@@ -348,7 +348,7 @@ async fn cancel_keeps_work_and_teardown_never_discards_it() {
 
     sup.cancel(&p, &t).await.unwrap();
     let (record, worker) = sup.task(&p, &t).unwrap();
-    assert_eq!(record.state, TaskState::Failed);
+    assert_eq!(record.state, TaskState::Cancelled);
     let g = worker.current.unwrap();
     assert!(g.exited.is_some());
     assert!(received(&env, "t1", &g.id).iter().any(|l| l == "/exit"));
@@ -369,6 +369,42 @@ async fn cancel_keeps_work_and_teardown_never_discards_it() {
     assert!(!path.exists());
     assert_eq!(env.worktrees.held(), 0);
     assert!(sup.task(&p, &t).unwrap().1.is_released());
+}
+
+#[tokio::test]
+async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    sup.steer(&p, &t, "ask now").await.unwrap();
+    eventually("a decision", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::NeedsDecision
+    })
+    .await;
+
+    sup.cancel(&p, &t).await.unwrap();
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Cancelled);
+    assert!(
+        record.open_decisions.is_empty(),
+        "the question is withdrawn"
+    );
+
+    assert!(matches!(
+        sup.answer(&p, &t, "k1", "left").await,
+        Err(CoreError::Refused(_))
+    ));
+    let t1 = sup.tick().await.unwrap();
+    assert_eq!(t1.recovered, 0);
+    let (record, worker) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Cancelled);
+    assert_eq!(worker.current.as_ref().unwrap().id, g.id, "no new worker");
+    assert!(
+        worker.undelivered().next().is_none(),
+        "nothing waits for one"
+    );
 }
 
 #[tokio::test]

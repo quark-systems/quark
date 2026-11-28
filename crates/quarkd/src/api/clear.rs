@@ -91,10 +91,10 @@ pub async fn clear_project_tasks(
     let discard = input.discard;
     let states = input
         .states
-        .unwrap_or_else(|| vec![TaskState::Done, TaskState::Failed]);
+        .unwrap_or_else(|| vec![TaskState::Done, TaskState::Failed, TaskState::Cancelled]);
     if let Some(s) = states.iter().find(|s| !clear::clearable(**s)) {
         return Err(ApiError::invalid(format!(
-            "only done and failed workers can be cleared, not {}",
+            "only done, failed and cancelled workers can be cleared, not {}",
             s.as_str()
         )));
     }

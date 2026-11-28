@@ -599,7 +599,7 @@ impl Store {
             if task.cleared_at.is_some() {
                 return Ok(task);
             }
-            if !matches!(task.state, TaskState::Done | TaskState::Failed) {
+            if !task.state.is_finished() {
                 return Err(StoreError::Conflict(format!(
                     "the worker is {}; cancel it or let it finish first",
                     task.state.as_str()
@@ -750,10 +750,7 @@ impl Store {
                         };
                         // A cleared task the engine picked up again is
                         // shown again.
-                        let cleared_at = old
-                            .cleared_at
-                            .clone()
-                            .filter(|_| matches!(state, TaskState::Done | TaskState::Failed));
+                        let cleared_at = old.cleared_at.clone().filter(|_| state.is_finished());
                         let changed = old.title != et.title
                             || old.kind != et.kind
                             || old.state != state
@@ -1373,15 +1370,78 @@ impl Store {
                 {
                     continue;
                 }
+                // A question the engine dropped because its task ended
+                // says why it closed.
+                let why = ended_task_reason(tx, old.task_id.as_deref())?;
                 let mut decision = Decision {
                     state: DecisionState::Answered,
                     answered_at: Some(now_rfc3339()),
+                    answer_why: why.map(|w| format!("Withdrawn: {w}")),
                     ..old
                 };
                 number_if_unset(tx, &mut decision)?;
                 mark_answered(tx, events, &decision)?;
             }
             Ok(())
+        })
+    }
+
+    /// The task decision `id` is about and why it no longer takes an
+    /// answer, when that task is done, failed or cancelled. The
+    /// coordinator's own questions are never about a task's worker, so they
+    /// always take one.
+    pub fn decision_task_ended(&self, id: &str) -> Result<Option<(String, String)>> {
+        self.read(|c| {
+            let row: Option<(String, Option<String>, Option<String>)> = c
+                .query_row(
+                    "SELECT d.engine_id, d.task_id, t.state
+                     FROM decisions d LEFT JOIN tasks t ON t.id = d.task_id
+                     WHERE d.id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((engine_id, Some(task_id), Some(state))) = row else {
+                return Ok(None);
+            };
+            if coordinator_decision_key(&engine_id).is_some()
+                || coordinator_prompt_key(&engine_id).is_some()
+            {
+                return Ok(None);
+            }
+            let state = TaskState::parse(&state);
+            Ok(state.is_finished().then(|| (task_id, ended_reason(state))))
+        })
+    }
+
+    /// Closes every decision still waiting on task `task_id` (its worker's
+    /// questions, and the daemon's own about it) because the task ended:
+    /// each is recorded as withdrawn with `reason`, and nothing is sent to
+    /// any worker. Returns the closed decisions.
+    pub fn withdraw_task_decisions(&self, task_id: &str, reason: &str) -> Result<Vec<Decision>> {
+        self.write(|tx, events| {
+            let open: Vec<Decision> = {
+                let mut stmt = tx.prepare(&format!(
+                    "{DECISION_SELECT} WHERE task_id = ?1
+                       AND state IN ('open', 'with_coordinator')
+                     ORDER BY rowid"
+                ))?;
+                let rows = stmt.query_map([task_id], decision_from_row)?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            let mut closed = Vec::with_capacity(open.len());
+            for old in open {
+                let mut d = Decision {
+                    state: DecisionState::Answered,
+                    answered_at: Some(now_rfc3339()),
+                    answer_why: Some(format!("Withdrawn: {}", reason.trim())),
+                    ..old
+                };
+                number_if_unset(tx, &mut d)?;
+                mark_answered(tx, events, &d)?;
+                closed.push(d);
+            }
+            Ok(closed)
         })
     }
 
@@ -1656,7 +1716,7 @@ impl Store {
         self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT t.id FROM tasks t JOIN events e ON e.subject = t.id
-                 WHERE t.state IN ('done', 'failed') AND t.updated_at < ?1
+                 WHERE t.state IN ('done', 'failed', 'cancelled') AND t.updated_at < ?1
                    AND e.type = 'worker.output'
                  GROUP BY t.id HAVING SUM(e.size) > ?2",
             )?;
@@ -1671,7 +1731,7 @@ impl Store {
         self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT t.id FROM tasks t
-                 WHERE t.state IN ('done', 'failed') AND t.updated_at < ?1
+                 WHERE t.state IN ('done', 'failed', 'cancelled') AND t.updated_at < ?1
                    AND EXISTS (SELECT 1 FROM events e
                                WHERE e.subject = t.id AND e.type = 'worker.output')",
             )?;
@@ -2117,6 +2177,32 @@ fn recorded_compaction_summary(entry: &quark_systems::TranscriptEntry) -> bool {
 
 /// Opens a decision for `hold` (answered at once when the hold already
 /// carries an answer).
+/// Why a decision about `task_id` closes when its task ended and nobody
+/// answered it, in words; `None` while the task is still going.
+fn ended_task_reason(tx: &Transaction, task_id: Option<&str>) -> Result<Option<String>> {
+    let Some(id) = task_id else {
+        return Ok(None);
+    };
+    let state: Option<String> = tx
+        .query_row("SELECT state FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+        .optional()?;
+    Ok(state
+        .map(|s| TaskState::parse(&s))
+        .filter(|s| s.is_finished())
+        .map(ended_reason))
+}
+
+/// How a finished task ended, as the decision log and a refused answer
+/// say it.
+pub(crate) fn ended_reason(state: TaskState) -> String {
+    match state {
+        TaskState::Cancelled => "the task was cancelled",
+        TaskState::Failed => "the task failed",
+        _ => "the task is done",
+    }
+    .to_string()
+}
+
 fn open_decision(
     tx: &Transaction,
     events: &mut Vec<Event>,

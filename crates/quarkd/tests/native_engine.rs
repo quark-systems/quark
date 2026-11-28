@@ -148,7 +148,7 @@ async fn reads_steers_answers_and_controls_natively() {
         .await
         .unwrap();
     let t = engine.snapshot(&ws).await.unwrap().tasks.remove(0);
-    assert_eq!(t.state, TaskState::Failed);
+    assert_eq!(t.state, TaskState::Cancelled);
     assert!(t.worktree.is_some(), "cancel keeps the worktree");
 }
 

@@ -6,7 +6,7 @@ import React, { KeyboardEvent, PointerEvent as ReactPointerEvent, useCallback, u
 import type { Task } from "../api";
 import { go, href } from "../nav";
 import { refreshTask, useStore } from "../store";
-import { ago, STATES } from "../util";
+import { ago, isActive, STATES } from "../util";
 import { useLabels } from "../persona";
 import { CoordinatorMark, CountBadge, cx, StatusDot, taskTone } from "../ui";
 import { BeadText } from "../ui/BeadText";
@@ -125,7 +125,7 @@ export function WorkList({ pid }: { pid: string }) {
         <section key={g.state.id} className="work-group" data-testid={`work-group-${g.state.id}`}>
           <div className="work-group-head"><StatusDot tone={taskTone(g.state.id)} />{g.state.id === "needs_decision" ? `Needs ${l.role("decision")}` : g.state.label}<span className="faint">{g.tasks.length}</span></div>
           {g.tasks.map((t) => (
-            <a key={t.id} className={cx("work-row", (t.state === "done" || t.state === "failed") && "ended")} href={href({ name: "task", id: t.id })} data-testid="work-row">
+            <a key={t.id} className={cx("work-row", !isActive(t.state) && "ended")} href={href({ name: "task", id: t.id })} data-testid="work-row">
               {t.harness ? <HarnessLogo harness={t.harness} size={14} /> : <span className="harness-logo harness-none" aria-hidden />}
               <span className="work-row-text">
                 <span className="work-row-title ellipsis"><BeadText text={t.title} project={pid} /></span>

@@ -39,7 +39,12 @@ pub struct NewProposal {
 }
 
 /// Tasks whose worker has finished: learnings are proposed from then on.
-const FINISHED: [TaskState; 3] = [TaskState::InReview, TaskState::Done, TaskState::Failed];
+const FINISHED: [TaskState; 4] = [
+    TaskState::InReview,
+    TaskState::Done,
+    TaskState::Failed,
+    TaskState::Cancelled,
+];
 
 const PROPOSAL_SELECT: &str = "SELECT id, project_id, text, evidence, source, state, proposed_at, \
                                decided_at, decided_by, entry FROM memory_proposals";

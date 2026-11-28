@@ -3,8 +3,8 @@
 
 import { enc, req } from "./client";
 
-export type PulseState = "working" | "needs_decision" | "blocked" | "paused" | "done" | "failed";
-export interface StatusCounts { working: number; needs_decision: number; blocked: number; paused: number; done: number; failed: number }
+export type PulseState = "working" | "needs_decision" | "blocked" | "paused" | "done" | "failed" | "cancelled";
+export interface StatusCounts { working: number; needs_decision: number; blocked: number; paused: number; done: number; failed: number; cancelled: number }
 export interface TaskPulse {
   /** The engine's id, as its events carry it; `task_id` and `title` when the daemon has the task. */
   engine_task: string; task_id?: string | null; title?: string | null; state: PulseState;

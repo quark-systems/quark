@@ -47,7 +47,7 @@ pub enum ClearError {
 
 /// Whether a task in `state` can be cleared.
 pub fn clearable(state: TaskState) -> bool {
-    matches!(state, TaskState::Done | TaskState::Failed)
+    state.is_finished()
 }
 
 async fn blocking<T: Send + 'static>(

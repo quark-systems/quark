@@ -712,6 +712,79 @@ async fn answering_a_decision_reaches_the_engine_and_records_who() {
 }
 
 #[tokio::test]
+async fn cancelling_withdraws_questions_and_old_answers_never_reach_a_worker() {
+    let h = harness().await;
+    let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
+    let ask = |key: &str| Hold {
+        id: format!("fix-login:{key}"),
+        task_id: Some("fix-login".into()),
+        question: format!("{key}?"),
+        answer: None,
+        answered_by: None,
+        brief: Default::default(),
+    };
+    h.engine.set_holds(vec![ask("flag"), ask("copy")]);
+    h.projector.refresh_all().await.unwrap();
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    assert_eq!(open.as_array().unwrap().len(), 2);
+    let did = open[0]["id"].as_str().unwrap().to_string();
+
+    // Cancelling closes both, saying why, and sends nothing to the worker.
+    let (status, _) = call(&h.app, "POST", &format!("/v1/tasks/{tid}:cancel"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    assert!(open.as_array().unwrap().is_empty());
+    let (_, d) = call(&h.app, "GET", &format!("/v1/decisions/{did}"), None).await;
+    assert_eq!(d["state"], "answered");
+    assert_eq!(d["answer"], Value::Null);
+    assert_eq!(d["answer_why"], "Withdrawn: the task was cancelled");
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .all(|w| !matches!(w, StubWrite::Answer { .. })));
+
+    // A question the engine still listed when the task ended takes no
+    // answer either: it closes, and the worker is never woken.
+    let cancelled = task(TaskState::Cancelled);
+    h.engine.set_snapshot(FleetSnapshot {
+        tasks: vec![task(TaskState::Running)],
+    });
+    h.engine.set_holds(vec![ask("late")]);
+    h.projector.refresh_all().await.unwrap();
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    let late = open[0]["id"].as_str().unwrap().to_string();
+    h.engine.set_snapshot(FleetSnapshot {
+        tasks: vec![cancelled],
+    });
+    h.projector.refresh_all().await.unwrap();
+    let (_, t) = call(&h.app, "GET", &format!("/v1/tasks/{tid}"), None).await;
+    assert_eq!(t["state"], "cancelled");
+    let before = h.engine.writes().len();
+    let (status, err) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/decisions/{late}:answer"),
+        Some(json!({"answer": "yes", "answered_by": "matt"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(err["error"]["code"], "task_ended");
+    assert!(err["error"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("The task was cancelled"));
+    assert_eq!(
+        h.engine.writes().len(),
+        before,
+        "nothing reached the engine"
+    );
+    let (_, d) = call(&h.app, "GET", &format!("/v1/decisions/{late}"), None).await;
+    assert_eq!(d["state"], "answered");
+    assert_eq!(d["answer_why"], "Withdrawn: the task was cancelled");
+}
+
+#[tokio::test]
 async fn decision_log_briefs_why_outcomes_and_rules() {
     let h = harness().await;
     project_with_task(&h, Some("/tmp/quark-ws")).await;

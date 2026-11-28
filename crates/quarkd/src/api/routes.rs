@@ -450,7 +450,8 @@ pub async fn task_action(
 /// Cancel a task's worker.
 ///
 /// Stops the worker and keeps its worktree and every uncommitted change;
-/// relaunch picks the task up again.
+/// relaunch picks the task up again. The task's open questions are
+/// withdrawn (`decision.answered`, with why), and it shows as `cancelled`.
 #[utoipa::path(
     post,
     path = "/v1/tasks/{id}:cancel",
@@ -467,11 +468,17 @@ pub async fn cancel_task(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let (ws, task) = engine_target(&state, id).await?;
+    let (ws, task) = engine_target(&state, id.clone()).await?;
     state
         .engine
         .control(&ws, &task, &TaskControl::Cancel)
         .await?;
+    // Its questions go with it: nobody answers them, and an answer must
+    // not bring the worker back.
+    db(&state, move |s| {
+        s.withdraw_task_decisions(&id, "the task was cancelled")
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -909,6 +916,24 @@ pub(crate) async fn answer(
     if !target.open {
         return Err(already_answered());
     }
+    let ended = {
+        let id = id.clone();
+        db(state, move |s| s.decision_task_ended(&id)).await?
+    };
+    if let Some((task_id, reason)) = ended {
+        // A question left over from a task that ended: an answer would
+        // bring its worker back. Close what is left and say why.
+        let why = reason.clone();
+        db(state, move |s| s.withdraw_task_decisions(&task_id, &why)).await?;
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "task_ended",
+            format!(
+                "{}, so its questions are closed and nothing was sent.",
+                capitalized(&reason)
+            ),
+        ));
+    }
     let Some(root) = target.workspace_path else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
@@ -1070,6 +1095,13 @@ pub async fn act_on_decision(
     Ok(Json(
         db(&state, move |s| s.act_on_decision(&id, &outcome)).await?,
     ))
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 fn already_answered() -> ApiError {

@@ -69,7 +69,7 @@ const ACCOUNT_SELECT: &str =
     "SELECT id, harness, label, config_dir, created_at, team_id FROM accounts";
 
 /// Tasks in these states have finished with their worker.
-const IDLE_TASK_STATES: &str = "('done', 'failed')";
+const IDLE_TASK_STATES: &str = "('done', 'failed', 'cancelled')";
 
 impl Store {
     /// Every added account, oldest first.

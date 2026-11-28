@@ -1007,6 +1007,14 @@ impl Supervisor {
         }
         self.refresh().await?;
         let record = self.ledger.states().get(project, task);
+        if let Some(state) = record.as_ref().map(|r| r.state).filter(|s| s.is_finished()) {
+            // An answer must never bring back a worker someone stopped or
+            // one that finished: it would be read by the next generation.
+            return Err(CoreError::Refused(format!(
+                "task {task} is {}; its questions are closed",
+                state.as_str()
+            )));
+        }
         let events = record
             .as_ref()
             .and_then(|r| crate::rules::answer_transitions(&r.open_decisions, key));
@@ -1112,10 +1120,8 @@ impl Supervisor {
         let _guard = self.lock(&key).await;
         self.refresh().await?;
         let w = self.worker(project, task)?;
-        if !matches!(
-            self.state(project, task),
-            TaskState::Done | TaskState::Failed
-        ) {
+        // Cancelling also withdraws the worker's open questions.
+        if !self.state(project, task).is_finished() {
             self.transition(project, task, TaskEvent::Cancelled).await?;
         }
         if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
@@ -1275,7 +1281,7 @@ impl Supervisor {
         self.refresh().await?;
         let w = self.worker(project, task)?;
         let state = self.state(project, task);
-        if !matches!(state, TaskState::Done | TaskState::Failed) {
+        if !state.is_finished() {
             return Err(CoreError::Refused(format!(
                 "task {task} is {}; cancel it or let it finish first",
                 state.as_str()

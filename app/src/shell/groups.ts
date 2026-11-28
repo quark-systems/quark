@@ -28,9 +28,10 @@ const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? o
 /** How long a failed worker stays in the list for you to look at. */
 export const FAILED_SHOWN_MS = 3 * 86400_000;
 
-/** Whether a worker has a row: unfinished, or failed recently. Done work leaves the list. */
+/** Whether a worker has a row: unfinished, or failed or cancelled recently. Done work leaves the list. */
 export function listed(t: Task, now: number): boolean {
-  return isActive(t.state) || (t.state === "failed" && now - Date.parse(t.updated_at) < FAILED_SHOWN_MS);
+  const ended = t.state === "failed" || t.state === "cancelled";
+  return isActive(t.state) || (ended && now - Date.parse(t.updated_at) < FAILED_SHOWN_MS);
 }
 
 /** Ids of archived projects, which the left list, home and attention queue leave out. */

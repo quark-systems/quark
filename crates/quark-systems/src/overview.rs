@@ -40,6 +40,9 @@ pub struct StatusCounts {
     pub paused: u32,
     pub done: u32,
     pub failed: u32,
+    /// Stopped on purpose by a person or the coordinator.
+    #[serde(default)]
+    pub cancelled: u32,
 }
 
 /// Coarse state of one task, from its last status line and open decisions.
@@ -52,12 +55,18 @@ pub enum PulseState {
     Paused,
     Done,
     Failed,
+    /// Stopped on purpose; nothing waits on it.
+    Cancelled,
 }
 
 impl PulseState {
-    /// Done and failed tasks are finished; the rest still need watching.
+    /// Done, failed and cancelled tasks are finished; the rest still need
+    /// watching.
     pub fn is_open(self) -> bool {
-        !matches!(self, PulseState::Done | PulseState::Failed)
+        !matches!(
+            self,
+            PulseState::Done | PulseState::Failed | PulseState::Cancelled
+        )
     }
 }
 

@@ -199,7 +199,7 @@ async fn stop(state: &AppState, project: &Project) -> Result<Vec<EngineTask>, Ap
 
 /// Whether the task may still have a worker to stop.
 fn open(state: TaskState) -> bool {
-    !matches!(state, TaskState::Done | TaskState::Failed)
+    !state.is_finished()
 }
 
 /// Closes the coordinator's window. Its conversation is kept, so it

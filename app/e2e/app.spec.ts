@@ -345,7 +345,7 @@ test("worker view: terminal, steering, transcript, changes, cancel and relaunch"
   // Cancel needs a confirmation; relaunch brings it back.
   await page.getByTestId("cancel").click();
   await page.getByTestId("confirm-cancel").click();
-  await expect(page.getByTestId("task-state")).toHaveText("Failed");
+  await expect(page.getByTestId("task-state")).toHaveText("Cancelled");
   await expect(page.locator(".state-note")).toContainText("Cancelled from the app");
   await page.getByTestId("relaunch").click();
   await expect(page.getByTestId("task-state")).toHaveText("Running");
@@ -1362,7 +1362,7 @@ test("overview: live status now, and what changed since you last looked", async 
   await expect(tasks.first()).not.toHaveAttribute("data-state", /done|failed/);
   await expect(tasks.filter({ hasText: "Event stream" })).toHaveCount(1);
 
-  // Start from a clean slate, then a worker fails and is relaunched while we are away.
+  // Start from a clean slate, then a worker is cancelled and relaunched while we are away.
   await expect(page.getByTestId("overview-summary")).toBeVisible();
   const mark = page.getByTestId("overview-mark-read");
   if (await mark.isVisible()) await mark.click();
@@ -1379,12 +1379,12 @@ test("overview: live status now, and what changed since you last looked", async 
 
   await page.getByTestId("nav-overview").click();
   await expect(page.getByTestId("overview-digest")).toContainText("Since you last looked");
-  await expect(page.getByTestId("overview-summary")).toHaveText("1 failed and 1 worker started.");
+  // A cancel is on purpose, so it is not counted as a failure.
+  await expect(page.getByTestId("overview-summary")).toHaveText("1 worker started.");
   const highlights = page.getByTestId("overview-highlight");
-  await expect(highlights).toHaveCount(2);
+  await expect(highlights).toHaveCount(1);
   await expect(highlights.first()).toHaveAttribute("data-kind", "spawned");
-  await expect(highlights.nth(1)).toContainText("Cancelled from the app");
-  await highlights.nth(1).getByRole("link", { name: "Event stream" }).click();
+  await highlights.first().getByRole("link", { name: "Event stream" }).click();
   await expect(page).toHaveURL(/#\/t\//);
   await expect(page.getByTestId("task-state")).toBeVisible();
 
@@ -1773,19 +1773,19 @@ test("finished workers can be cleared one at a time or a column at once", async 
     for (const t of found) await post(`/v1/tasks/${t.id}:cancel`);
     return Object.fromEntries(found.map((t: any) => [t.title, t.id]));
   });
-  const failed = page.getByTestId("col-failed");
-  await expect(failed.getByTestId("task-card")).toHaveCount(2);
+  const cancelled = page.getByTestId("col-cancelled");
+  await expect(cancelled.getByTestId("task-card")).toHaveCount(2);
 
   // A column at once: the one holding unpushed work stays and says why.
-  await failed.getByTestId("clear-failed").click();
-  await failed.getByTestId("clear-failed").click();
-  await expect(failed.getByTestId("clear-failed-note")).toContainText(
-    "Cleared 1 failed worker. Kept Fix the unpushed release branch: its worktree has 2 unpushed commits.");
-  await expect(failed.getByTestId("discard-failed")).toBeVisible();
-  await expect(failed.getByTestId("task-card")).toHaveText([/Fix the unpushed release branch/]);
+  await cancelled.getByTestId("clear-cancelled").click();
+  await cancelled.getByTestId("clear-cancelled").click();
+  await expect(cancelled.getByTestId("clear-cancelled-note")).toContainText(
+    "Cleared 1 cancelled worker. Kept Fix the unpushed release branch: its worktree has 2 unpushed commits.");
+  await expect(cancelled.getByTestId("discard-cancelled")).toBeVisible();
+  await expect(cancelled.getByTestId("task-card")).toHaveText([/Fix the unpushed release branch/]);
 
   // One at a time, from the worker: it refuses while work has not landed.
-  await failed.getByTestId("task-card").click();
+  await cancelled.getByTestId("task-card").click();
   await page.getByTestId("clear").click();
   await page.getByTestId("confirm-clear").click();
   await expect(page.getByRole("alert")).toContainText("2 unpushed commits");
@@ -1795,10 +1795,10 @@ test("finished workers can be cleared one at a time or a column at once", async 
   await expect(page.getByTestId("clear")).toHaveCount(0);
   await expect(page.getByTestId("discard")).toHaveCount(0);
 
-  // Failed again, its work can be discarded on purpose, behind a confirmation.
+  // Cancelled again, its work can be discarded on purpose, behind a confirmation.
   await page.getByTestId("cancel").click();
   await page.getByTestId("confirm-cancel").click();
-  await expect(page.getByTestId("task-state")).toHaveText("Failed");
+  await expect(page.getByTestId("task-state")).toHaveText("Cancelled");
   await page.getByTestId("clear").click();
   await page.getByTestId("confirm-clear").click();
   await page.getByTestId("discard").click();

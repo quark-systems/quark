@@ -157,8 +157,7 @@ impl NativeVerify {
         else {
             return Ok(());
         };
-        if matches!(record.state, TaskState::Done | TaskState::Failed)
-            || record.pull_request.as_deref().is_some_and(|pr| pr != url)
+        if record.state.is_finished() || record.pull_request.as_deref().is_some_and(|pr| pr != url)
         {
             return Ok(());
         }

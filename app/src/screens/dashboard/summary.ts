@@ -24,6 +24,7 @@ export const PULSE: Record<PulseState, { label: string; color: string }> = {
   paused: { label: "Paused", color: "var(--yellow)" },
   done: { label: "Done today", color: "var(--green)" },
   failed: { label: "Failed today", color: "var(--red)" },
+  cancelled: { label: "Cancelled today", color: "var(--fg-faint)" },
 };
 
 const n = (k: number, one: string, many = one + "s") => `${k} ${k === 1 ? one : many}`;

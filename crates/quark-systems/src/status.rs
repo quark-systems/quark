@@ -67,7 +67,7 @@ impl Tone {
             TaskState::InReview => Tone::Ready,
             TaskState::Failed => Tone::Failed,
             TaskState::Paused | TaskState::Queued => Tone::Parked,
-            TaskState::Done | TaskState::Unknown => Tone::Idle,
+            TaskState::Done | TaskState::Cancelled | TaskState::Unknown => Tone::Idle,
         }
     }
 }

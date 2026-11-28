@@ -325,6 +325,7 @@ fn pulse(t: &TaskPulse) -> String {
         PulseState::Paused => "paused",
         PulseState::Done => "done",
         PulseState::Failed => "failed",
+        PulseState::Cancelled => "cancelled",
     };
     let who = t.title.as_deref().unwrap_or(&t.engine_task);
     let mut line = format!("- {who}: {state} since {}", t.at);

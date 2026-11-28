@@ -513,7 +513,22 @@ impl Hands for EngineHands {
                     .control(&ws, task.as_str(), &TaskControl::Cancel)
                     .await
                     .map_err(core)?;
-                Ok(format!("Cancelled {task}; its worktree is kept."))
+                let (store, pid, engine_task) =
+                    (self.store.clone(), ws.project_id.clone(), task.to_string());
+                let withdrawn = blocking(move || {
+                    match store.task_ids_by_engine(&pid)?.remove(engine_task.as_str()) {
+                        Some(id) => store.withdraw_task_decisions(&id, "the task was cancelled"),
+                        None => Ok(Vec::new()),
+                    }
+                })
+                .await?;
+                Ok(match withdrawn.len() {
+                    0 => format!("Cancelled {task}; its worktree is kept."),
+                    n => format!(
+                        "Cancelled {task}; its worktree is kept and its {n} open question{} withdrawn.",
+                        if n == 1 { " is" } else { "s are" }
+                    ),
+                })
             }
             ToolCall::Clear { task, discard, .. } => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());

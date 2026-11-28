@@ -21,6 +21,14 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Answering an old question from a cancelled task no longer brings its worker back. Cancelling
+  a task now withdraws its open questions, and the decision log records each as withdrawn
+  because the task was cancelled. An answer to a question whose task is cancelled, failed or
+  done is refused with `409 task_ended` ("The task was cancelled, so its questions are closed
+  and nothing was sent.") and never reaches a worker. A cancelled task now shows as
+  **Cancelled** (task state `cancelled`), not Failed, and never appears under Needs you; Failed
+  again means the worker or the engine failed. Tasks cancelled before this release show as
+  cancelled after the upgrade, and their leftover questions close.
 - Worker terminals no longer lose most of their text after a GPU reset. When WebKit's GPU
   process restarts, the glyph atlas that open WebGL terminals share is wiped; the terminal's restored WebGL context took that wiped atlas back, so every character
   drawn before the restart showed blank (keeping its layout and colors) until the app restarted.

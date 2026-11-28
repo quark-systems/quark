@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use quark_systems::{
-    AgentConfig, CoordinatorSwitch, DecisionState, Project, SwitchKind, SwitchState, TaskState,
+    AgentConfig, CoordinatorSwitch, DecisionState, Project, SwitchKind, SwitchState,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -298,7 +298,7 @@ impl Switches {
             .collect();
         let tasks: Vec<String> = tasks
             .iter()
-            .filter(|t| !matches!(t.state, TaskState::Done | TaskState::Failed))
+            .filter(|t| !t.state.is_finished())
             .map(|t| format!("- {} {} ({:?})", t.id, one_line(&t.title), t.state).to_lowercase())
             .collect();
         let text = handoff_text(s, &now(), &decisions, &tasks);

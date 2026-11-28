@@ -15,7 +15,8 @@ use time::{Duration, OffsetDateTime};
 /// How long a failed worker stays listed for you to look at.
 pub const FAILED_SHOWN: Duration = Duration::days(3);
 
-/// Whether a worker is listed: unfinished, or failed within [`FAILED_SHOWN`].
+/// Whether a worker is listed: unfinished, or failed or cancelled within
+/// [`FAILED_SHOWN`].
 /// Cleared workers never are.
 fn listed(t: &Task, now: OffsetDateTime) -> bool {
     if t.cleared_at.is_some() {
@@ -23,7 +24,7 @@ fn listed(t: &Task, now: OffsetDateTime) -> bool {
     }
     match t.state {
         TaskState::Done => false,
-        TaskState::Failed => {
+        TaskState::Failed | TaskState::Cancelled => {
             OffsetDateTime::parse(&t.updated_at, &Rfc3339).is_ok_and(|at| now - at < FAILED_SHOWN)
         }
         _ => true,

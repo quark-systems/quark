@@ -15,6 +15,9 @@ describe("attentionQueue", () => {
   it("holds open decisions, red open PRs and stuck workers, oldest first", () => {
     expect(q.map((i) => i.key)).toEqual(["pr:p1", "decision:d1", "worker:t1"]);
   });
+  it("leaves out a worker cancelled on purpose", () => {
+    expect(attentionQueue({}, {}, { t4: task("t4", "cancelled", "2026-10-08T00:00:00Z") })).toEqual([]);
+  });
   it("leaves out archived projects", () => {
     expect(attentionQueue({ d1: dec("d1", "2026-10-08T03:00:00Z") }, {}, {}, new Set(["p"]))).toEqual([]);
   });

@@ -260,7 +260,7 @@ impl TaskFold {
             TaskEvent::Completed if self.verb == "done" => ("completed", None),
             TaskEvent::Completed => ("done", None),
             TaskEvent::Failed { reason } => ("failed", Some(reason)),
-            TaskEvent::Cancelled => ("failed", Some("cancelled")),
+            TaskEvent::Cancelled => ("cancelled", None),
         };
         if let Some(note) = note.filter(|n| !n.is_empty()) {
             self.note = clip(note);
@@ -280,6 +280,7 @@ impl TaskFold {
         match self.verb.as_str() {
             "done" | "completed" => PulseState::Done,
             "failed" => PulseState::Failed,
+            "cancelled" => PulseState::Cancelled,
             "blocked" => PulseState::Blocked,
             _ if !self.open.is_empty() => PulseState::NeedsDecision,
             "needs-decision" => PulseState::NeedsDecision,
@@ -305,6 +306,7 @@ impl ProjectFold {
                 PulseState::Paused => &mut counts.paused,
                 PulseState::Done => &mut counts.done,
                 PulseState::Failed => &mut counts.failed,
+                PulseState::Cancelled => &mut counts.cancelled,
             } += 1;
             tasks.push(TaskPulse {
                 engine_task: id.clone(),

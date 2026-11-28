@@ -309,10 +309,10 @@ export async function refreshTask(id: string): Promise<Task> {
 }
 
 /**
- * Clears a project's done or failed workers and says what happened, in a line, with how many
+ * Clears a project's done, failed or cancelled workers and says what happened, in a line, with how many
  * were kept for work that has not landed. `discard` throws that work away instead.
  */
-export async function clearWorkers(pid: string, state: "done" | "failed", discard = false): Promise<{ note: string; unlanded: number }> {
+export async function clearWorkers(pid: string, state: "done" | "failed" | "cancelled", discard = false): Promise<{ note: string; unlanded: number }> {
   const r = await api.clearTasks(pid, [state], discard);
   const n = r.cleared.length;
   const cleared = n === 0 ? "Nothing cleared." : `Cleared ${n} ${state} ${n === 1 ? "worker" : "workers"}${discard ? ", discarding their work" : ""}.`;

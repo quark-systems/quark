@@ -68,12 +68,12 @@ export function ProjectBoard({ id }: { id: string }) {
           {columns.map((c) => (
             <div className="col" key={c.id} data-testid={`col-${c.id}`}>
               <div className="col-head"><span className="swatch" style={{ background: c.color }} />{c.id === "needs_decision" ? `Needs ${l.role("decision")}` : c.label}<span className="n">{c.tasks.length}</span>
-                {(c.id === "failed" || c.id === "done") && c.tasks.length > 0 && (
+                {clearable(c.id) && c.tasks.length > 0 && (
                   <ClearColumn pid={id} state={c.id} onNote={(n) => setNotes((m) => ({ ...m, [c.id]: n }))} />
                 )}
               </div>
               <div className="col-body">
-                {notes[c.id] && (c.id === "failed" || c.id === "done") && (
+                {notes[c.id] && clearable(c.id) && (
                   <ClearNote pid={id} state={c.id} note={notes[c.id]!} onNote={(n) => setNotes((m) => ({ ...m, [c.id]: n }))} />
                 )}
                 {c.tasks.map((t) => (
@@ -102,11 +102,15 @@ export function Conversation({ id, worker }: { id: string; worker?: string }) {
   );
 }
 
-/** Clears every worker in the done or failed column; ones whose working copy holds work stay, and the column says why. */
+/** Columns whose workers Clear all takes off the board. */
+type ClearState = "done" | "failed" | "cancelled";
+const clearable = (s: string): s is ClearState => s === "done" || s === "failed" || s === "cancelled";
+
+/** Clears every worker in the done, failed or cancelled column; ones whose working copy holds work stay, and the column says why. */
 type ClearResult = { note: string; unlanded: number };
 
 /** What Clear all did; when it kept workers for work that has not landed, a second, confirmed step discards that work. */
-function ClearNote({ pid, state, note, onNote }: { pid: string; state: "done" | "failed"; note: ClearResult; onNote: (note: ClearResult | null) => void }) {
+function ClearNote({ pid, state, note, onNote }: { pid: string; state: ClearState; note: ClearResult; onNote: (note: ClearResult | null) => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
@@ -134,7 +138,7 @@ function ClearNote({ pid, state, note, onNote }: { pid: string; state: "done" | 
   );
 }
 
-function ClearColumn({ pid, state, onNote }: { pid: string; state: "done" | "failed"; onNote: (note: ClearResult | null) => void }) {
+function ClearColumn({ pid, state, onNote }: { pid: string; state: ClearState; onNote: (note: ClearResult | null) => void }) {
   const [confirming, setConfirming] = useState(false);
   const [busy, setBusy] = useState(false);
   useEffect(() => {

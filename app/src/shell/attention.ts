@@ -24,7 +24,8 @@ export function attentionQueue(decisions: Record<string, Decision>, prs: Record<
     items.push({ key: "pr:" + p.id, kind: "pr", title: p.title ?? `${p.repo}#${p.number}`, projectId: p.project_id, since: time(p.updated_at ?? p.opened_at), route: { name: "pulls", project: p.project_id, id: p.id } });
   }
   for (const t of Object.values(tasks)) {
-    // A worker waiting on a decision is reached through that decision.
+    // A worker waiting on a decision is reached through that decision. A cancelled one
+    // was stopped on purpose and waits on nobody.
     if ((t.state !== "failed" && t.state !== "blocked") || asked.has(t.id)) continue;
     items.push({ key: "worker:" + t.id, kind: "worker", title: t.title, projectId: t.project_id, since: t.updated_at, route: { name: "task", id: t.id } });
   }

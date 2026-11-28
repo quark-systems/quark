@@ -18,6 +18,8 @@ export function taskTone(state: TaskState): Tone {
     case "failed": return "failed";
     case "paused":
     case "queued": return "parked";
+    // Stopped on purpose: nothing waits on it.
+    case "cancelled":
     default: return "idle";
   }
 }

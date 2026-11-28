@@ -9,10 +9,12 @@ export const STATES: { id: TaskState; label: string; color: string }[] = [
   { id: "in_review", label: "In review", color: "var(--yellow)" },
   { id: "done", label: "Done", color: "var(--green)" },
   { id: "failed", label: "Failed", color: "var(--red)" },
+  { id: "cancelled", label: "Cancelled", color: "var(--fg-faint)" },
   { id: "unknown", label: "Unknown", color: "var(--fg-faint)" },
 ];
 export const stateMeta = (s: TaskState) => STATES.find((x) => x.id === s) ?? STATES[STATES.length - 1];
-export const isActive = (s: TaskState) => s !== "done" && s !== "failed";
+/** Whether a worker may still run: not done, failed or cancelled. */
+export const isActive = (s: TaskState) => s !== "done" && s !== "failed" && s !== "cancelled";
 
 export function ago(ts: string | undefined | null): string {
   const t = ts ? Date.parse(ts) : NaN;

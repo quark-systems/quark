@@ -26,11 +26,24 @@ pub enum TaskState {
     Paused,
     InReview,
     Done,
+    /// The worker or the engine failed; the worktree is kept.
     Failed,
+    /// A person or the coordinator stopped the task on purpose; the
+    /// worktree is kept and a relaunch picks the task up again.
+    Cancelled,
     Unknown,
 }
 
 impl TaskState {
+    /// Done, failed or cancelled: no worker runs for it and none is
+    /// started again unless someone relaunches it.
+    pub fn is_finished(self) -> bool {
+        matches!(
+            self,
+            TaskState::Done | TaskState::Failed | TaskState::Cancelled
+        )
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             TaskState::Queued => "queued",
@@ -41,6 +54,7 @@ impl TaskState {
             TaskState::InReview => "in_review",
             TaskState::Done => "done",
             TaskState::Failed => "failed",
+            TaskState::Cancelled => "cancelled",
             TaskState::Unknown => "unknown",
         }
     }
@@ -55,6 +69,7 @@ impl TaskState {
             "in_review" => TaskState::InReview,
             "done" => TaskState::Done,
             "failed" => TaskState::Failed,
+            "cancelled" => TaskState::Cancelled,
             _ => TaskState::Unknown,
         }
     }
@@ -303,6 +318,7 @@ mod tests {
             TaskState::InReview,
             TaskState::Done,
             TaskState::Failed,
+            TaskState::Cancelled,
             TaskState::Unknown,
         ] {
             assert_eq!(TaskState::parse(s.as_str()), s);

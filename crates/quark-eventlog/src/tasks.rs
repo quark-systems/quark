@@ -70,6 +70,9 @@ impl TaskRecord {
                 self.open_decisions.remove(key);
             }
             TaskEvent::InReview { pull_request } => self.pull_request = pull_request.clone(),
+            // Cancelling withdraws the worker's questions: nobody answers
+            // them, and a relaunch asks again whatever still matters.
+            TaskEvent::Cancelled => self.open_decisions.clear(),
             _ => {}
         }
     }
@@ -298,6 +301,43 @@ mod tests {
         assert_eq!(r.generation.as_deref(), Some("g1"));
         assert!(r.open_decisions.contains("k"));
         assert_eq!(r.seq, Seq(3));
+    }
+
+    #[tokio::test]
+    async fn cancelling_withdraws_open_questions() {
+        let log = Arc::new(MemoryEventLog::new());
+        let (p, t) = ids();
+        let ledger = TaskLedger::open(log.clone(), HostId::from("h"))
+            .await
+            .unwrap();
+        for e in [
+            TaskEvent::Queued { title: "x".into() },
+            TaskEvent::Started {
+                generation: "g1".into(),
+            },
+            TaskEvent::DecisionNeeded {
+                key: "k".into(),
+                question: "?".into(),
+            },
+        ] {
+            ledger.record(p.clone(), t.clone(), e).await.unwrap();
+        }
+        let (_, s) = ledger
+            .record(p.clone(), t.clone(), TaskEvent::Cancelled)
+            .await
+            .unwrap();
+        assert_eq!(s, TaskState::Cancelled);
+        assert!(ledger
+            .states()
+            .get(&p, &t)
+            .unwrap()
+            .open_decisions
+            .is_empty());
+        // Replayed, the question stays withdrawn.
+        let again = TaskLedger::open(log, HostId::from("h")).await.unwrap();
+        let r = again.states().get(&p, &t).unwrap();
+        assert_eq!(r.state, TaskState::Cancelled);
+        assert!(r.open_decisions.is_empty());
     }
 
     #[tokio::test]

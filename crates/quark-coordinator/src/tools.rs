@@ -99,9 +99,10 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<Agent>,
     },
-    /// Stop a task. Its worktree and any unlanded work are kept.
+    /// Stop a task: it shows as cancelled and its open questions are
+    /// withdrawn. Its worktree and any unlanded work are kept.
     Cancel { task: TaskId, reason: String },
-    /// Clean up a done or failed task: stop its session, give its worktree
+    /// Clean up a done, failed or cancelled task: stop its session, give its worktree
     /// back and take it off the board, keeping its history. A worktree with
     /// unlanded work is kept and the task stays, unless `discard`, which
     /// throws away uncommitted changes (commits stay on the branch).
@@ -445,7 +446,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "cancel",
-            description: "Stop a task. Its worktree and any unlanded work are kept.",
+            description: "Stop a task. It shows as cancelled, not failed, and its open questions are withdrawn, so there is no need to answer them first; an answer to one later is refused and never relaunches it. Its worktree and any unlanded work are kept.",
             input_schema: object(
                 json!({"task": text("Task id."), "reason": text("Why.")}),
                 &["task", "reason"],
@@ -453,7 +454,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "clear",
-            description: "Clean up a done or failed task once nobody needs it: stops its session, gives its worktree back and takes it off the board, keeping its history. Refused while the task is working, and when its worktree holds work that has not landed unless `discard` is set (a merged task's pre-squash commits do not count). Clearing a cleared task again frees a worktree an earlier clear left leased. Set `discard` only when the user said to throw that work away.",
+            description: "Clean up a done, failed or cancelled task once nobody needs it: stops its session, gives its worktree back and takes it off the board, keeping its history. Refused while the task is working, and when its worktree holds work that has not landed unless `discard` is set (a merged task's pre-squash commits do not count). Clearing a cleared task again frees a worktree an earlier clear left leased. Set `discard` only when the user said to throw that work away.",
             input_schema: object(
                 json!({
                     "task": text("Task id."),

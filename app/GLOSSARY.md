@@ -101,6 +101,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: done (until merged), complete.
 - **Failed**: a worker or check stopped with an error and nobody is fixing it. Red dot.
   _Avoid_: errored, broken, crashed.
+- **Cancelled**: a worker someone stopped on purpose. Its working copy is kept, its open questions are withdrawn, and it never shows under Needs you; Relaunch picks it up again. Grey dot, like idle.
+  _Avoid_: failed, killed, aborted.
 - **Parked**: a worker that is not running and is waiting on something else. Dimmed row.
   _Avoid_: paused (in the left list), archived, sleeping.
 

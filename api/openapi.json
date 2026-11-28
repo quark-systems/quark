@@ -6587,7 +6587,7 @@
           "tasks"
         ],
         "summary": "Cancel a task's worker.",
-        "description": "Stops the worker and keeps its worktree and every uncommitted change;\nrelaunch picks the task up again.",
+        "description": "Stops the worker and keeps its worktree and every uncommitted change;\nrelaunch picks the task up again. The task's open questions are\nwithdrawn (`decision.answered`, with why), and it shows as `cancelled`.",
         "operationId": "cancel_task",
         "parameters": [
           {
@@ -14183,7 +14183,8 @@
           "blocked",
           "paused",
           "done",
-          "failed"
+          "failed",
+          "cancelled"
         ]
       },
       "PutDispatchDefaults": {
@@ -14867,6 +14868,12 @@
             "format": "int32",
             "minimum": 0
           },
+          "cancelled": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Stopped on purpose by a person or the coordinator.",
+            "minimum": 0
+          },
           "done": {
             "type": "integer",
             "format": "int32",
@@ -15483,6 +15490,7 @@
           "in_review",
           "done",
           "failed",
+          "cancelled",
           "unknown"
         ]
       },

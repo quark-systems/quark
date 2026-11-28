@@ -33,6 +33,8 @@ enum Outcome {
     Open,
     Done,
     Failed,
+    /// Stopped on purpose: counted as neither done nor failed.
+    Cancelled,
 }
 
 #[derive(Default)]
@@ -126,7 +128,8 @@ pub fn compute(
                         continue
                     }
                     TaskEvent::InReview { .. } | TaskEvent::Completed => Outcome::Done,
-                    TaskEvent::Failed { .. } | TaskEvent::Cancelled => Outcome::Failed,
+                    TaskEvent::Failed { .. } => Outcome::Failed,
+                    TaskEvent::Cancelled => Outcome::Cancelled,
                     _ => continue,
                 };
                 story.last = Some((outcome, e.ts));
@@ -173,7 +176,7 @@ pub fn compute(
                     d.failed += 1;
                 }
             }
-            Outcome::Open => {}
+            Outcome::Open | Outcome::Cancelled => {}
         }
     }
     throughput.per_day = per_day;

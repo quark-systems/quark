@@ -5,7 +5,7 @@ import { enc, req } from "./client";
 
 export type TaskState =
   | "queued" | "running" | "needs_decision" | "blocked" | "paused"
-  | "in_review" | "done" | "failed" | "unknown";
+  | "in_review" | "done" | "failed" | "cancelled" | "unknown";
 export type TaskKind = "ship" | "scout";
 export interface Task {
   id: string; project_id: string; title: string; state: TaskState;
@@ -79,7 +79,7 @@ export const tasksApi = {
   /** With `discard`, work that has not landed is thrown away; commits stay on the worker's branch. */
   clearTask: (id: string, discard = false) =>
     req<void>("POST", `/v1/tasks/${enc(id)}:clear`, discard ? { discard } : undefined),
-  clearTasks: (pid: string, states: TaskState[] = ["done", "failed"], discard = false) =>
+  clearTasks: (pid: string, states: TaskState[] = ["done", "failed", "cancelled"], discard = false) =>
     req<ClearedTasks>("POST", `/v1/projects/${enc(pid)}/tasks:clear`, { states, discard }),
   brief: (id: string) => req<TaskBrief>("GET", `/v1/tasks/${enc(id)}/brief`),
   changes: (id: string) => req<TaskChanges>("GET", `/v1/tasks/${enc(id)}/changes`),

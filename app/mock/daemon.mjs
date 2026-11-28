@@ -546,15 +546,17 @@ function projectHostsOf(proj, hours) {
 
 // GET /v1/projects/{id}/overview: the dashboard's Overview tab. quarkd folds its event log; the mock
 // folds the tasks it holds for live status and its own task events for the digest after `since`.
-const PULSE = { queued: "working", running: "working", in_review: "working", unknown: "working", needs_decision: "needs_decision", blocked: "blocked", paused: "paused", done: "done", failed: "failed" };
+/** Done, failed or cancelled: no worker runs for it. */
+const ended = (t) => t.state === "done" || t.state === "failed" || t.state === "cancelled";
+const PULSE = { queued: "working", running: "working", in_review: "working", unknown: "working", needs_decision: "needs_decision", blocked: "blocked", paused: "paused", done: "done", failed: "failed", cancelled: "cancelled" };
 function overviewOf(proj, since) {
   const mine = events.filter((e) => e.project_id === proj.id && e.type === "task.event");
-  const counts = { working: 0, needs_decision: 0, blocked: 0, paused: 0, done: 0, failed: 0 };
+  const counts = { working: 0, needs_decision: 0, blocked: 0, paused: 0, done: 0, failed: 0, cancelled: 0 };
   const open = new Set([...decisions.values()].filter((d) => d.project_id === proj.id && d.state === "open" && d.task_id).map((d) => d.task_id));
   const day = Date.now() - 86_400_000;
   const list = [...tasks.values()].filter((t) => t.project_id === proj.id)
     .map((t) => ({ t, state: open.has(t.id) ? "needs_decision" : PULSE[t.state] ?? "working" }))
-    .filter(({ t, state }) => !(state === "done" || state === "failed") || Date.parse(t.updated_at) > day);
+    .filter(({ t, state }) => !(state === "done" || state === "failed" || state === "cancelled") || Date.parse(t.updated_at) > day);
   const live = list.map(({ t, state }) => {
     counts[state]++;
     const d = dispatches.get(t.id)?.at(-1);
@@ -1818,8 +1820,8 @@ const server = http.createServer(async (req, res) => {
     const id = decodeURIComponent(r[1]);
     if (!projects.has(id)) return notFound(res);
     const b = await readJson(req).catch(() => null);
-    const states = b?.states ?? ["done", "failed"];
-    if (states.some((s) => s !== "done" && s !== "failed")) return invalid(res, "only done and failed workers can be cleared");
+    const states = b?.states ?? ["done", "failed", "cancelled"];
+    if (states.some((s) => !["done", "failed", "cancelled"].includes(s))) return invalid(res, "only done, failed and cancelled workers can be cleared");
     const out = { cleared: [], kept: [] };
     for (const t of tasks.values()) {
       if (t.project_id !== id || t.cleared_at || !states.includes(t.state)) continue;
@@ -1880,6 +1882,13 @@ const server = http.createServer(async (req, res) => {
     const d = decisions.get(decodeURIComponent(r[1]));
     if (!d) return notFound(res);
     if (d.state !== "open") return send(res, 409, { error: { code: "already_answered", message: "the decision is already answered" } });
+    const asker = d.task_id && tasks.get(d.task_id);
+    if (asker && ended(asker)) {
+      const why = asker.state === "cancelled" ? "the task was cancelled" : asker.state === "failed" ? "the task failed" : "the task is done";
+      Object.assign(d, { state: "answered", answered_at: now(), answer_why: `Withdrawn: ${why}` });
+      emit("decision.answered", { ...d }, d.project_id);
+      return send(res, 409, { error: { code: "task_ended", message: `${why[0].toUpperCase()}${why.slice(1)}, so its questions are closed and nothing was sent.` } });
+    }
     const b = await readJson(req);
     const answer = typeof b?.answer === "string" ? b.answer.trim() : "";
     if (!answer) return invalid(res, "answer is required");
@@ -2401,19 +2410,25 @@ const server = http.createServer(async (req, res) => {
       return send(res, 204);
     }
     if (rest === ":cancel" && req.method === "POST") {
-      if (task.state === "done" || task.state === "failed") return send(res, 409, { error: { code: "conflict", message: "task already finished" } });
-      setState(task, "failed", "Cancelled from the app");
+      if (ended(task)) return send(res, 409, { error: { code: "conflict", message: "task already finished" } });
+      setState(task, "cancelled", "Cancelled from the app");
+      // Its questions go with it, as quarkd withdraws them.
+      for (const d of decisions.values()) {
+        if (d.task_id !== task.id || d.state !== "open") continue;
+        Object.assign(d, { state: "answered", answered_at: now(), answer_why: "Withdrawn: the task was cancelled" });
+        emit("decision.answered", { ...d }, d.project_id);
+      }
       output(task, "\r\n\x1b[31m[worker exited: cancelled]\x1b[0m\r\n");
       return send(res, 204);
     }
     if (rest === ":interrupt" && req.method === "POST") {
-      if (task.state === "done" || task.state === "failed") return send(res, 409, { error: { code: "refused", message: `task ${task.id} has no running worker` } });
+      if (ended(task)) return send(res, 409, { error: { code: "refused", message: `task ${task.id} has no running worker` } });
       output(task, "\r\n\x1b[33m[interrupted by user]\x1b[0m\r\n$ ");
       return send(res, 204);
     }
     if (rest === ":clear" && req.method === "POST") {
       if (task.cleared_at) return send(res, 204);
-      if (task.state !== "done" && task.state !== "failed") return send(res, 409, { error: { code: "conflict", message: `the worker is ${task.state}; cancel it or let it finish first` } });
+      if (!ended(task)) return send(res, 409, { error: { code: "conflict", message: `the worker is ${task.state}; cancel it or let it finish first` } });
       const b = await readJson(req);
       const kept = clearTask(task, b?.discard === true);
       if (kept) return send(res, 409, { error: { code: "unlanded_work", message: `Not cleared: the worker's worktree has ${kept}. Push or discard that work, then clear it again.` } });

@@ -21,7 +21,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_systems::{AccountFailover, AgentConfig, Decision, FailoverOutcome, Task, TaskState};
+use quark_systems::{AccountFailover, AgentConfig, Decision, FailoverOutcome, Task};
 use quark_transcript::RateLimit;
 
 use crate::accounts::{AccountError, Accounts, Holder, Lease};
@@ -81,7 +81,7 @@ impl Failover {
         limit: &RateLimit,
     ) -> Result<Option<AccountFailover>, FailoverError> {
         let task = self.task(task_id).await?;
-        if matches!(task.state, TaskState::Done | TaskState::Failed) {
+        if task.state.is_finished() {
             return Ok(None);
         }
         if let (Some(ts), Some(last)) = (&limit.ts, task.failovers.last()) {

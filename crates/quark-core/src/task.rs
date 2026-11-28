@@ -49,7 +49,7 @@ pub trait TaskMachine: Send + Sync {
 /// | From | Event | To |
 /// |---|---|---|
 /// | `Unknown` | `Queued` | `Queued` |
-/// | `Queued`, `Running`, `Blocked`, `Paused`, `Failed`, `InReview` | `Started` | `Running` |
+/// | `Queued`, `Running`, `Blocked`, `Paused`, `Failed`, `Cancelled`, `InReview` | `Started` | `Running` |
 /// | `Running` | `DecisionNeeded` | `NeedsDecision` |
 /// | `NeedsDecision` | `DecisionAnswered` | `Running` |
 /// | any other | `DecisionAnswered` | unchanged (the worker moved on) |
@@ -58,18 +58,27 @@ pub trait TaskMachine: Send + Sync {
 /// | `Running`, `NeedsDecision`, `InReview` | `InReview` | `InReview` (a later pull request) |
 /// | `InReview` | `Completed` | `Done` |
 /// | `Running`, `NeedsDecision` | `Completed` | `Done` (reports, local-only) |
-/// | any but `Done`, `Failed` | `Failed` / `Cancelled` | `Failed` |
+/// | any but `Done`, `Failed`, `Cancelled` | `Failed` | `Failed` |
+/// | any but `Done`, `Failed`, `Cancelled` | `Cancelled` | `Cancelled` |
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ReferenceMachine;
 
 impl TaskMachine for ReferenceMachine {
     fn apply(&self, state: TaskState, event: &TaskEvent) -> Result<TaskState> {
         use TaskState as S;
-        let terminal = matches!(state, S::Done);
+        // Nothing fails or is cancelled once it ended; a deliberate cancel
+        // stays a cancel, not a failure, whatever its worker does after.
+        let ended = matches!(state, S::Done | S::Failed | S::Cancelled);
         let next = match (state, event) {
             (S::Unknown, TaskEvent::Queued { .. }) => Some(S::Queued),
             (
-                S::Queued | S::Running | S::Blocked | S::Paused | S::Failed | S::InReview,
+                S::Queued
+                | S::Running
+                | S::Blocked
+                | S::Paused
+                | S::Failed
+                | S::Cancelled
+                | S::InReview,
                 TaskEvent::Started { .. },
             ) => Some(S::Running),
             (S::Running, TaskEvent::DecisionNeeded { .. }) => Some(S::NeedsDecision),
@@ -87,9 +96,8 @@ impl TaskMachine for ReferenceMachine {
                 Some(S::InReview)
             }
             (S::InReview | S::Running | S::NeedsDecision, TaskEvent::Completed) => Some(S::Done),
-            (s, TaskEvent::Failed { .. } | TaskEvent::Cancelled) if !terminal && s != S::Failed => {
-                Some(S::Failed)
-            }
+            (_, TaskEvent::Failed { .. }) if !ended => Some(S::Failed),
+            (_, TaskEvent::Cancelled) if !ended => Some(S::Cancelled),
             _ => None,
         };
         next.ok_or_else(|| CoreError::IllegalTransition(format!("{} on {event:?}", state.as_str())))
@@ -194,6 +202,34 @@ mod tests {
             pr("2"),
         ]);
         assert_eq!(s, Ok(TaskState::InReview));
+    }
+
+    #[test]
+    fn a_cancel_is_not_a_failure() {
+        let started = [
+            TaskEvent::Queued { title: "t".into() },
+            TaskEvent::Started {
+                generation: "1".into(),
+            },
+        ];
+        let cancelled = [&started[..], &[TaskEvent::Cancelled]].concat();
+        assert_eq!(run(&cancelled), Ok(TaskState::Cancelled));
+        let late_failure = TaskEvent::Failed {
+            reason: "exited".into(),
+        };
+        assert!(run(&[&cancelled[..], std::slice::from_ref(&late_failure)].concat()).is_err());
+        // Relaunched after the cancel, then cancelled again.
+        let again = [
+            &cancelled[..],
+            &[
+                TaskEvent::Started {
+                    generation: "2".into(),
+                },
+                TaskEvent::Cancelled,
+            ],
+        ]
+        .concat();
+        assert_eq!(run(&again), Ok(TaskState::Cancelled));
     }
 
     #[test]
