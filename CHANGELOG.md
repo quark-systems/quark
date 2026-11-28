@@ -21,6 +21,10 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Worker terminals no longer lose most of their text after a GPU reset. When WebKit's GPU
+  process restarts, the glyph atlas that open WebGL terminals share is wiped; the terminal's restored WebGL context took that wiped atlas back, so every character
+  drawn before the restart showed blank (keeping its layout and colors) until the app restarted.
+  The app now rebuilds the shared atlas whenever a terminal's WebGL context comes back.
 - A coordinator with many memories now starts its session with all of them. Claude Code shows
   only a short preview of a session-start hook's output over about 10 KB, so a Project with
   about 20 memories reached its coordinator with only the first few. The coordinator now starts

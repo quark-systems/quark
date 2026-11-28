@@ -18,6 +18,19 @@ if (typeof window !== "undefined") {
   });
 }
 
+// A WebGL context that comes back after a loss (WebKit restarted its GPU process) reuses the glyph atlas that every terminal with the same font shares, but
+// the restart also wiped that atlas's canvases. Every glyph drawn before it then renders blank until
+// the app restarts, while new glyphs draw fine: a worker's screen keeps its layout and colors with
+// most of its text missing. Rebuild the shared atlas once the addon has set itself up again.
+// (@xterm/addon-webgl 0.20.0-beta.333 retires the wiped atlas itself; drop this once on it.)
+export function rebuildGlyphAtlases() {
+  for (const term of live) term.clearTextureAtlas();
+}
+if (typeof document !== "undefined") {
+  // Capture: the event does not bubble. Deferred so the addon's own restore handler runs first.
+  document.addEventListener("webglcontextrestored", () => setTimeout(rebuildGlyphAtlases), true);
+}
+
 export function createXterm(o: AdapterOptions, cb: AdapterCallbacks): TermAdapter {
   const term = new Terminal({
     cols: o.cols, rows: o.rows, fontFamily: o.fontFamily, fontSize: o.fontSize, lineHeight: o.lineHeight,
@@ -42,7 +55,8 @@ export function createXterm(o: AdapterOptions, cb: AdapterCallbacks): TermAdapte
       if (o.renderer !== "dom") {
         try {
           const gl = new WebglAddon();
-          gl.onContextLoss(() => { gl.dispose(); kind = "xterm-dom"; });
+          // Not restored: draw this one with the DOM renderer, and rebuild the atlas the others share.
+          gl.onContextLoss(() => { gl.dispose(); kind = "xterm-dom"; rebuildGlyphAtlases(); });
           term.loadAddon(gl);
         } catch (e) { console.warn("webgl addon failed", e); kind = "xterm-dom"; }
       }
