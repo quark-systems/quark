@@ -59,6 +59,12 @@ busy = "hooks"
 turn_end = "hooks"
 summary = "Kiro hooks (UserPromptSubmit, Stop)"
 idle_patterns = ["ask a question or describe a task"]
+# Kiro prints these in red when a turn dies on a dropped connection, then
+# waits at its prompt until someone types.
+stall_patterns = [
+  "Your connection was interrupted",
+  "is having trouble responding right now",
+]
 
 # Ctrl+C exits Kiro, so interrupt is Escape only.
 [keys]

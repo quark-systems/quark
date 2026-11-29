@@ -49,6 +49,8 @@ const TROUBLE_KINDS: &[(&str, Severity)] = &[
     // the coordinator); one that stays quiet for hours is the task finding.
     ("supervisor.stale", Severity::Info),
     ("supervisor.exited", Severity::Warn),
+    // A stalled worker is nudged to carry on; it escalates by itself.
+    ("supervisor.stalled", Severity::Info),
     ("dispatch.spawn_failed", Severity::Error),
     ("dispatch.host_unhealthy", Severity::Warn),
     ("dispatch.escalated", Severity::Info),

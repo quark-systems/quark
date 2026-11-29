@@ -6,6 +6,17 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Added
+
+- Workers that stall now carry on by themselves. When a worker's turn stops on a connection error
+  (Kiro's "Your connection was interrupted", Claude Code's "API Error: Connection error", Codex's
+  "stream disconnected") or the Mac slept or restarted under it, Quark asks it to carry on, waiting
+  1, 2, 4 and 8 minutes between attempts. One that keeps stalling is marked unhealthy and its task
+  blocked, which wakes the coordinator. See
+  [Stalled workers](docs/engine/supervision.md#stalled-workers).
+
 ## 0.3.2
 
 ### Added

@@ -33,6 +33,8 @@ events = { notify = "turn_end" }
 busy = "pane"
 turn_end = "hooks"
 summary = "Codex notify hook for turn end; busy state from the screen"
+# Codex gives up after its own reconnect attempts with this line.
+stall_patterns = ["stream disconnected before completion", "error sending request for url"]
 
 [transcript]
 format = "codex-rollout"

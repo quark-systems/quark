@@ -1171,3 +1171,64 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escalated() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let mut config = env.config();
+    config.stall_settle = std::time::Duration::from_millis(500);
+    config.stall_retries = 1;
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+
+    // The agent's turn dies on a dropped connection (the terminal's echo of
+    // its error line).
+    show(
+        &pty,
+        &g.session,
+        "Your connection was interrupted. Please try again.\n",
+    )
+    .await;
+    eventually("the worker asked to carry on", async || {
+        sup.tick().await.unwrap();
+        received(&env, "t1", &g.id)
+            .iter()
+            .any(|l| l.contains("stopped on a connection error"))
+    })
+    .await;
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Running);
+
+    // It keeps stalling: past its allowance it is marked unhealthy and its
+    // task blocked, which wakes the coordinator.
+    show(
+        &pty,
+        &g.session,
+        "Your connection was interrupted. Please try again.\n",
+    )
+    .await;
+    eventually("the stall escalated", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Blocked
+    })
+    .await;
+    let (_, w) = sup.task(&p, &t).unwrap();
+    let reason = &w.health().unwrap().reason;
+    assert!(reason.starts_with("the worker keeps stalling"), "{reason}");
+
+    // Someone gets it going: the error scrolls away and the task resumes.
+    show(&pty, &g.session, &"working\n".repeat(16)).await;
+    eventually("the worker healthy again", async || {
+        sup.tick().await.unwrap();
+        let (record, w) = sup.task(&p, &t).unwrap();
+        record.state == TaskState::Running && w.health().is_none()
+    })
+    .await;
+}

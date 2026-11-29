@@ -34,6 +34,7 @@ events = { BeforeAgent = "busy", AfterAgent = "turn_end" }
 busy = "hooks"
 turn_end = "hooks"
 summary = "Gemini CLI hooks (BeforeAgent, AfterAgent)"
+stall_patterns = ["[API Error: fetch failed", "ECONNRESET", "socket hang up"]
 
 [keys]
 interrupt = ["Escape"]

@@ -88,13 +88,21 @@ pub enum SupervisorEvent {
         code: Option<i32>,
     },
     /// The worker of `generation` cannot work until a person acts: its
-    /// agent's sign-in was refused. Cleared by [`SupervisorEvent::Healthy`]
+    /// agent's sign-in was refused, or it keeps stalling. Cleared by [`SupervisorEvent::Healthy`]
     /// or by the next generation.
     Unhealthy { generation: String, reason: String },
     /// The worker of `generation` is working again.
     Healthy { generation: String },
     /// The worker of `generation` has shown no activity for `idle_secs`.
     Stale { generation: String, idle_secs: u64 },
+    /// The worker of `generation` stalled (`reason`: a connection error on
+    /// its screen, or the host slept or restarted under it) and was asked
+    /// to carry on; `attempt` counts from 1.
+    Stalled {
+        generation: String,
+        reason: String,
+        attempt: u32,
+    },
     /// Worker messages up to and including `through` have been turned into
     /// task transitions.
     Handled { through: Seq },
@@ -115,6 +123,7 @@ impl SupervisorEvent {
             SupervisorEvent::Unhealthy { .. } => "unhealthy",
             SupervisorEvent::Healthy { .. } => "healthy",
             SupervisorEvent::Stale { .. } => "stale",
+            SupervisorEvent::Stalled { .. } => "stalled",
             SupervisorEvent::Handled { .. } => "handled",
             SupervisorEvent::Released { .. } => "released",
         };

@@ -38,6 +38,14 @@ events = { UserPromptSubmit = "busy", Stop = "turn_end" }
 busy = "hooks"
 turn_end = "hooks"
 summary = "Claude Code hooks (UserPromptSubmit, Stop)"
+# Claude Code's "API Error:" turns that pass by themselves. quarkd also reads
+# them from the session log; a nudge either way moves the other on.
+stall_patterns = [
+  "went to sleep mid-response",
+  "Can't reach the API server",
+  "API Error: Connection error",
+  "API Error: Request timed out",
+]
 
 [transcript]
 format = "claude-jsonl"

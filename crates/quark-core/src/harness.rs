@@ -229,6 +229,14 @@ pub struct TurnSignals {
     /// Pane text that means the agent is waiting, for `pane` signals.
     #[serde(default)]
     pub idle_patterns: Vec<String>,
+    /// Screen text the harness prints when a turn dies on an error that
+    /// passes by itself (the connection dropped, the host slept mid-reply)
+    /// and then waits at its prompt. Shown near the bottom of a screen that
+    /// stays still, it means the worker stalled and is asked to carry on.
+    /// Never a rate limit or a refused sign-in: carrying on does not help
+    /// those.
+    #[serde(default)]
+    pub stall_patterns: Vec<String>,
 }
 
 /// Where the session log lives.

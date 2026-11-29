@@ -27,6 +27,7 @@ use crate::fleet::{is_worker_message, Fleet, Generation, Worker};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
 use crate::ready;
+use crate::stall;
 
 /// Events read per batch when replaying or handling worker messages.
 const BATCH: usize = 512;
@@ -77,6 +78,14 @@ pub struct Config {
     /// menu) must stay on a worker's screen before it is asked as the
     /// worker's question. Long enough for one the agent clears itself.
     pub prompt_after: Duration,
+    /// How long a stalled worker's screen (a connection error at the bottom,
+    /// or its idle prompt unchanged since the host slept or restarted) must
+    /// stay still before it is asked to carry on. Each further attempt
+    /// waits twice as long as the one before ([`crate::stall`]).
+    pub stall_settle: Duration,
+    /// Times a stalled worker is asked to carry on before it is marked
+    /// unhealthy and its task blocked, which wakes the coordinator.
+    pub stall_retries: u32,
     /// Times in a row the supervisor relaunches a worker whose session
     /// ended unexpectedly before failing the task.
     pub max_recoveries: u32,
@@ -101,6 +110,8 @@ impl Config {
             brief_confirm: Duration::from_secs(10),
             stale_after: Duration::from_secs(15 * 60),
             prompt_after: Duration::from_secs(10),
+            stall_settle: Duration::from_secs(60),
+            stall_retries: 4,
             max_recoveries: 2,
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
@@ -184,6 +195,8 @@ pub struct Tick {
     /// Prompts on workers' screens asked as their question, or closed
     /// because they went away.
     pub prompts: usize,
+    /// Stalled workers asked to carry on, escalated, or recovered.
+    pub stalls: usize,
     pub resumed_spawns: usize,
     /// Done tasks' worktrees given back to the pool.
     pub released: usize,
@@ -221,7 +234,25 @@ struct Watch {
     stale_reported: bool,
     /// The prompt on the worker's screen, while one is.
     prompt: Option<PromptSeen>,
+    stall: stall::Stall,
 }
+
+/// The supervisor's view of time passing, to notice the host sleeping or
+/// quarkd having been down ([`crate::stall`]).
+#[derive(Default)]
+struct Clock {
+    /// The last pass, on both clocks.
+    last: Option<(Instant, SystemTime)>,
+    /// When a sleep or restart was last noticed.
+    woke: Option<Instant>,
+    /// When the heartbeat file was last written.
+    beat: Option<Instant>,
+}
+
+/// How often the heartbeat file is written.
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(15);
+/// The heartbeat file in the state directory: the last pass's wall time.
+const HEARTBEAT: &str = "heartbeat";
 
 /// A prompt the supervisor sees on a worker's screen.
 struct PromptSeen {
@@ -266,6 +297,7 @@ pub struct Supervisor {
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<Key, Watch>>,
+    clock: Mutex<Clock>,
     handling: tokio::sync::Mutex<Seq>,
 }
 
@@ -304,6 +336,7 @@ impl Supervisor {
             memory: None,
             locks: Mutex::default(),
             watches: Mutex::default(),
+            clock: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
     }
@@ -1376,10 +1409,12 @@ impl Supervisor {
     /// 4. Notice ended sessions: relaunch an active task's worker (up to
     ///    [`Config::max_recoveries`] times in a row), else fail the task.
     /// 5. Deliver steering messages that are still waiting.
-    /// 6. Report workers that have shown no activity for
+    /// 6. Ask stalled workers to carry on ([`crate::stall`]).
+    /// 7. Report workers that have shown no activity for
     ///    [`Config::stale_after`].
     pub async fn tick(&self) -> Result<Tick> {
         let mut t = Tick::default();
+        self.note_clock();
         self.refresh().await?;
         let sessions: HashMap<SessionId, SessionInfo> = self
             .sessions
@@ -1506,6 +1541,19 @@ impl Supervisor {
         if w.health().is_some_and(|u| u.reason == reason) {
             return Ok(false);
         }
+        self.unhealthy_locked(project, task, &g, reason).await?;
+        Ok(true)
+    }
+
+    /// Record the worker of `g` unhealthy for `reason` and block its task.
+    /// The caller holds the task's lock.
+    async fn unhealthy_locked(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        g: &Generation,
+        reason: &str,
+    ) -> Result<()> {
         self.record(
             project,
             task,
@@ -1534,7 +1582,7 @@ impl Supervisor {
             )
             .await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     /// The task's unhealthy worker is working again (someone signed its
@@ -1556,18 +1604,30 @@ impl Supervisor {
         let Some(u) = w.health().cloned() else {
             return Ok(false);
         };
+        self.healthy_locked(project, task, &u.generation).await?;
+        Ok(true)
+    }
+
+    /// Record the worker of `generation` healthy again and resume a task
+    /// its ill health blocked. The caller holds the task's lock.
+    async fn healthy_locked(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        generation: &str,
+    ) -> Result<()> {
         self.record(
             project,
             task,
             SupervisorEvent::Healthy {
-                generation: u.generation.clone(),
+                generation: generation.to_string(),
             },
         )
         .await?;
         if self.state(project, task) == TaskState::Blocked {
             self.transition(project, task, TaskEvent::Resumed).await?;
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn poll_status_files(&self) {
@@ -1765,6 +1825,11 @@ impl Supervisor {
             if let Some(snap) = &snap {
                 if matches!(state, TaskState::Running | TaskState::NeedsDecision) {
                     t.prompts += self.check_prompt(key, &g, snap).await?;
+                }
+            }
+            if matches!(state, TaskState::Running | TaskState::Blocked) {
+                if let Some(snap) = &snap {
+                    t.stalls += self.check_stall(key, &g, &w, snap, state).await?;
                 }
             }
             t.delivered += self.deliver(project, task).await?;
@@ -2008,6 +2073,131 @@ impl Supervisor {
         Ok(said)
     }
 
+    /// Notice the host sleeping (the wall clock jumped past the monotonic
+    /// one since the last pass) or quarkd having been down (the heartbeat
+    /// file the last run wrote is old), and keep the heartbeat.
+    fn note_clock(&self) {
+        let (now, wall) = (Instant::now(), SystemTime::now());
+        let file = self.config.state_dir.join(HEARTBEAT);
+        let mut c = self.clock.lock().unwrap();
+        let gap = match c.last {
+            Some((mono_at, wall_at)) => stall::slept(
+                now.saturating_duration_since(mono_at),
+                wall.duration_since(wall_at).unwrap_or_default(),
+            ),
+            None => std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map(|secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+                .and_then(|beat| wall.duration_since(beat).ok())
+                .is_some_and(|down| down >= stall::WAKE_GAP),
+        };
+        if gap {
+            tracing::info!("the host slept or quarkd was down; looking for stalled workers");
+            c.woke = Some(now);
+        }
+        c.last = Some((now, wall));
+        if c.beat
+            .is_none_or(|b| now.saturating_duration_since(b) >= HEARTBEAT_EVERY)
+        {
+            c.beat = Some(now);
+            let secs = wall
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let _ = std::fs::create_dir_all(&self.config.state_dir);
+            if let Err(e) = std::fs::write(&file, secs.to_string()) {
+                tracing::debug!(error = %e, "writing the supervisor heartbeat");
+            }
+        }
+    }
+
+    /// Ask a stalled worker to carry on, escalate one that keeps stalling,
+    /// and clear the escalation once it gets going ([`crate::stall`]). The
+    /// caller holds the task's lock. Returns 1 when it acted.
+    async fn check_stall(
+        &self,
+        key: &Key,
+        g: &Generation,
+        w: &Worker,
+        snap: &Snapshot,
+        state: TaskState,
+    ) -> Result<usize> {
+        let Some(m) = self.manifests.resolve(&g.harness) else {
+            return Ok(0);
+        };
+        let screen = ready::viewport(snap);
+        let raw = String::from_utf8_lossy(&snap.bytes);
+        let judged = ready::judge(m, snap, &raw);
+        let seen = stall::Seen {
+            screen: hash(&snap.bytes),
+            error: stall::error_line(&screen, &m.turn_signals.stall_patterns),
+            idle: judged == ready::Screen::Idle,
+            dialog: matches!(judged, ready::Screen::Answer(_) | ready::Screen::Busy)
+                || ready::shows_menu(&screen)
+                || self.prompt_on_screen(key, &g.id),
+            blocked: state == TaskState::Blocked,
+            woke: self.clock.lock().unwrap().woke,
+        };
+        let limits = stall::Limits {
+            settle: self.config.stall_settle,
+            retries: self.config.stall_retries,
+        };
+        let act = {
+            let mut watches = self.watches.lock().unwrap();
+            let Some(watch) = watches.get_mut(key).filter(|x| x.generation == g.id) else {
+                return Ok(0);
+            };
+            watch.stall.observe(&seen, limits, Instant::now())
+        };
+        let (project, task) = key;
+        match act {
+            stall::Act::Nothing => return Ok(0),
+            stall::Act::Nudge { cause, attempt } => {
+                tracing::info!(%project, %task, attempt, cause = %cause.describe(), "a worker stalled; asking it to carry on");
+                self.record(
+                    project,
+                    task,
+                    SupervisorEvent::Stalled {
+                        generation: g.id.clone(),
+                        reason: cause.describe(),
+                        attempt,
+                    },
+                )
+                .await?;
+                self.record(
+                    project,
+                    task,
+                    SupervisorEvent::Steer {
+                        id: uuid::Uuid::new_v4().simple().to_string(),
+                        text: cause.message(),
+                    },
+                )
+                .await?;
+            }
+            stall::Act::Escalate { cause, attempts } => {
+                let reason = format!(
+                    "{}: {}, and it was asked to carry on {attempts} times without getting \
+                     going. Look at its screen, then steer, relaunch or cancel it.",
+                    stall::REASON,
+                    cause.describe()
+                );
+                tracing::warn!(%project, %task, %reason, "a worker keeps stalling; escalating");
+                if state == TaskState::Running {
+                    self.unhealthy_locked(project, task, g, &reason).await?;
+                }
+            }
+            stall::Act::Recovered => match w.health() {
+                Some(u) if u.reason.starts_with(stall::REASON) => {
+                    tracing::info!(%project, %task, "a stalled worker got going again");
+                    self.healthy_locked(project, task, &u.generation).await?;
+                }
+                _ => return Ok(0),
+            },
+        }
+        Ok(1)
+    }
+
     async fn check_stale(&self, key: &Key, g: &Generation, snap: &Snapshot) -> Result<usize> {
         let screen = hash(&snap.bytes);
         let idle = {
@@ -2050,6 +2240,7 @@ impl Watch {
             active_at: Instant::now(),
             stale_reported: false,
             prompt: None,
+            stall: stall::Stall::default(),
         }
     }
 }

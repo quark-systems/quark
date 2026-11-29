@@ -292,7 +292,9 @@ impl Worker {
                 }
             }
             SupervisorEvent::Released { outcome } => self.released = Some(outcome),
-            SupervisorEvent::Stale { .. } | SupervisorEvent::Handled { .. } => {}
+            SupervisorEvent::Stale { .. }
+            | SupervisorEvent::Stalled { .. }
+            | SupervisorEvent::Handled { .. } => {}
         }
     }
 }

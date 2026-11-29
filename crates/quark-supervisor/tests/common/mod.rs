@@ -84,6 +84,7 @@ resume = ["--continue"]
 busy = "none"
 turn_end = "none"
 idle_patterns = ["fake agent ready"]
+stall_patterns = ["connection was interrupted"]
 [keys]
 interrupt = ["{interrupt}"]
 exit = "/exit"
