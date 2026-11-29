@@ -6,7 +6,7 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.3.2
 
 ### Added
 
@@ -18,6 +18,17 @@ page lists every merged pull request.
   Project has learned (each memory's key and first line), and the worker can read one in full
   with the `recall` tool or `curl -s "$QUARK_MEMORY_URL?key=<key>"`. Workers still use the
   repo's own Beads database for the repo's issues and memories; the Project's stays separate.
+- A pull request's Diff tab has a tree of the changed files beside the diff, as on GitHub:
+  folders first, a mark for each added, modified, deleted or renamed file, a filter box, and a
+  Viewed box per file that collapses it and is kept per pull request. Clicking a file scrolls
+  the diff to it. The tree can be hidden.
+- A conflicting pull request now shows which files conflict. quarkd works it out with a trial
+  `git merge-tree` in the Project's clone, without moving any branch or working tree
+  (`GET /v1/pull-requests/{id}/conflicts`); the file tree marks those files and the diff counts
+  them.
+- The coordinator can steer a worker now, without waiting for its running tool to finish:
+  Quark interrupts the worker's turn, then sends the message as its next prompt. It is
+  `interrupt: true` on the coordinator's steer tool and on `POST /v1/tasks/{id}/messages`.
 
 ### Fixed
 
@@ -84,6 +95,10 @@ page lists every merged pull request.
   about to read, and it asked again, without end: the terminal showed nothing more until it
   was attached again, and `quark-ptyd` kept a core busy repainting. The viewer now skips to
   the end of what is buffered before it asks. The fix takes effect when `quark-ptyd` restarts.
+- IBM Bob agents start again on a machine whose environment sets `BOB_API_KEY`. From Bob 2.1,
+  Bob refuses to start when `BOB_API_KEY` and `BOBSHELL_API_KEY` differ, and Quark set the
+  account's key under `BOBSHELL_API_KEY`, so every Bob coordinator and worker exited at
+  startup and the coordinator was restarted forever. Quark now sets `BOB_API_KEY` only.
 
 ## 0.3.1
 
