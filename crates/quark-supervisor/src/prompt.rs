@@ -227,11 +227,13 @@ const MAX_FOOTER_LINES: usize = 2;
 const MAX_LABEL: usize = 100;
 
 /// Whether a line is a menu's key hint: arrows to move, a key to select
-/// (Kiro CLI), or IBM Bob's `Press Enter to confirm`.
+/// (Kiro CLI `↑↓ to navigate · ↵ to select`, the Antigravity CLI
+/// `↑/↓ Navigate · enter Confirm`), or IBM Bob's `Press Enter to confirm`.
 fn nav_hint(line: &str) -> bool {
     let l = unframe(line).to_lowercase();
-    ((l.contains("↑↓") || l.contains("to navigate")) && (l.contains("select") || l.contains('↵')))
-        || l.starts_with("press enter to confirm")
+    let moves = l.contains("↑↓") || l.contains("↑/↓") || l.contains("navigate");
+    let picks = l.contains("select") || l.contains('↵') || l.contains("confirm");
+    (moves && picks) || l.starts_with("press enter to confirm")
 }
 
 /// Where a row's text starts, in characters, with frame characters counted
@@ -468,6 +470,43 @@ esc to cancel                                                                   
         assert_eq!(a.choice("4"), Ok(3));
         // agy's idle prompt box, `> ` and a hint, is no menu.
         assert!(detect("> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n? for shortcuts").is_none());
+    }
+
+    // The Antigravity CLI's folder trust question, unnumbered, from a
+    // worker on Matt's Mac (2026-11-29).
+    const AGY_TRUST: &str = "\
+Accessing workspace:
+
+/Users/msanchez/.treehouse/selah-db47d6/1/selah
+
+Do you trust the contents of this project?
+
+Antigravity CLI requires permission to read, edit, and execute files here.
+
+> Yes, I trust this folder
+  No, exit
+
+  ↑/↓ Navigate · enter Confirm
+                                                          auto · Gemini 4 Neon · high
+";
+
+    #[test]
+    fn reads_agys_trust_question() {
+        let a = detect(AGY_TRUST).unwrap();
+        assert_eq!(a.options, ["Yes, I trust this folder", "No, exit"]);
+        assert_eq!(a.selected, 0);
+        assert!(
+            a.context
+                .iter()
+                .any(|l| l == "Do you trust the contents of this project?"),
+            "{:?}",
+            a.context
+        );
+        assert_eq!(a.choice("2"), Ok(1));
+        let moved = AGY_TRUST
+            .replace("> Yes, I trust", "  Yes, I trust")
+            .replace("  No, exit", "> No, exit");
+        assert_eq!(detect(&moved).unwrap().selected, 1);
     }
 
     // IBM Bob 2.1 asking to run a command outside its workspace, from the

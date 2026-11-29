@@ -718,6 +718,17 @@ impl Supervisor {
                 hooks_live.then_some(before_launch),
             )
             .await?;
+        } else if !manifest.launch.dialogs.is_empty() {
+            // A brief on the command line is never typed, so nothing waits
+            // for the agent's start-up questions (agy's folder trust); answer
+            // them in the background while the agent starts.
+            let sessions = self.sessions.clone();
+            let session = info.id.clone();
+            let wait = self.config.ready_timeout;
+            let manifest = manifest.clone();
+            tokio::spawn(async move {
+                answer_dialogs(sessions.as_ref(), &session, &manifest, wait).await;
+            });
         }
         // Missed steering went into the brief, so it has been delivered.
         for s in steers {
@@ -2116,6 +2127,40 @@ fn visible(text: &str) -> bool {
 
 fn io(path: &Path, e: std::io::Error) -> CoreError {
     CoreError::Backend(format!("{}: {e}", path.display()))
+}
+
+/// Answer the start-up questions `manifest` lists (`launch.dialogs`) on
+/// `session`'s screen for up to `wait`, for a harness whose brief rides on
+/// its command line. Stops once an idle pattern shows or the session is
+/// gone.
+async fn answer_dialogs(
+    sessions: &dyn SessionBackend,
+    session: &SessionId,
+    manifest: &HarnessManifest,
+    wait: Duration,
+) {
+    let deadline = Instant::now() + wait;
+    let mut keys = 0;
+    while Instant::now() < deadline && keys < MAX_DIALOG_KEYS {
+        let Ok(snap) = sessions.snapshot(session).await else {
+            return;
+        };
+        let text = String::from_utf8_lossy(&snap.bytes);
+        match ready::judge(manifest, &snap, &text) {
+            ready::Screen::Idle => return,
+            ready::Screen::Answer(key) => {
+                keys += 1;
+                if let Err(e) = sessions.input(session, key).await {
+                    tracing::warn!(session = %session.0, error = %e, "could not answer a start-up question");
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                continue;
+            }
+            ready::Screen::Busy | ready::Screen::Unknown => {}
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
 
 #[cfg(test)]

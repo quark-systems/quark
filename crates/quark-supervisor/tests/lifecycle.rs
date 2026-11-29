@@ -694,6 +694,51 @@ exit = "/exit"
     .await;
 }
 
+/// agy's way: the brief rides on the command line, so no brief is typed,
+/// and the start-up dialog is still answered.
+#[tokio::test]
+async fn start_up_dialogs_are_answered_for_a_brief_on_the_command_line() {
+    let mut env = Env::new();
+    let agent = env.dir.path().join("dialog.sh");
+    std::fs::write(&agent, DIALOG_AGENT).unwrap();
+    let manifest = quark_harness::parse(&format!(
+        r#"
+schema = 1
+id = "fake"
+name = "Fake agent"
+efforts = ["low", "high"]
+[detect]
+bins = ["sh"]
+[launch]
+argv = ["sh", "{agent}", "--prompt={{prompt}}"]
+prompt_via = "argv"
+[[launch.dialogs]]
+detect = ["running in trust all tools mode", "No, exit", "Yes, I accept", "to navigate"]
+options = ["No, exit", "Yes, I accept", "Yes, and don't ask again"]
+choose = "Yes, I accept"
+cursor = "❯"
+[turn_signals]
+busy = "none"
+turn_end = "none"
+idle_patterns = ["ready for work"]
+[keys]
+interrupt = ["C-c"]
+exit = "/exit"
+"#,
+        agent = agent.display()
+    ))
+    .unwrap();
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([manifest]));
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let g = w.current.unwrap();
+    eventually("the dialog answered", async || {
+        received(&env, "t1", &g.id).first().map(String::as_str) == Some("chose 1")
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_model_the_catalog_does_not_list_is_refused() {
     let mut env = Env::new();
