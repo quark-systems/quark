@@ -23,7 +23,7 @@ mod provider;
 pub mod shadow;
 pub mod treehouse;
 
-pub use native::{AcquirePlan, DestroyOptions, NativePool, ReleasePlan};
+pub use native::{AcquirePlan, DestroyOptions, NativePool, ReleasePlan, Retention};
 pub use provider::{holder_label, parse_holder, TreehouseProvider};
 pub use shadow::ShadowPool;
 pub use treehouse::{

@@ -18,18 +18,29 @@
 //! 3.x: an older one answers differently by design, so against one quarkd
 //! says which version it found and runs the native pool alone.
 //!
+//! The native pool keeps its pools in Quark's home, `~/.quark/worktrees`
+//! ([`pools_dir`]), unless treehouse's `root` is configured (`TREEHOUSE_ROOT`
+//! or `root` in `~/.config/treehouse/config.toml`). The pools quarkd made
+//! under `~/.treehouse` before are drained, not moved: their leased slots
+//! keep working in place, and each goes once it is returned and disposable.
+//! [`sweep_loop`] removes disposable slots hourly beyond the few returned
+//! ones each pool keeps warm ([`Retention`]); `quarkd worktrees` shows what
+//! a sweep would remove. The treehouse fallback keeps `~/.treehouse`.
+//!
 //! One pool serves the whole daemon ([`pool`] makes it once; [`shared`]
 //! hands it out), and the same pool frees disk for dispatch ([`IdlePrune`])
 //! and removes a deleted Project's slots ([`retire_workspace`]).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::{EventLog, HostId, Result};
 use quark_dispatch::IdlePool;
 use quark_worktree::{
-    Cleanup, NativePool, Pool, ShadowPool, TreehouseCli, TreehouseProvider, TREEHOUSE_VERSION,
+    Cleanup, NativePool, Pool, Retention, ShadowPool, TreehouseCli, TreehouseProvider,
+    TREEHOUSE_VERSION,
 };
 
 use crate::store::Store;
@@ -76,6 +87,31 @@ impl Mode {
 }
 
 static POOL: OnceLock<Arc<dyn Pool>> = OnceLock::new();
+static HOME: OnceLock<PathBuf> = OnceLock::new();
+
+/// Keep the native pool's pools under this Quark home (set once, before the
+/// first [`pool`]); [`crate::config::default_home`] otherwise.
+pub fn use_home(home: &Path) {
+    let _ = HOME.set(home.to_path_buf());
+}
+
+/// Where the native pool keeps its pools: `<home>/worktrees`.
+pub fn pools_dir(home: &Path) -> PathBuf {
+    home.join("worktrees")
+}
+
+/// The native pool quarkd runs, on the pools under `home`.
+pub fn native_pool(home: &Path) -> NativePool {
+    NativePool::in_home(pools_dir(home)).with_retention(Retention::from_env())
+}
+
+fn native() -> NativePool {
+    let home = HOME
+        .get()
+        .cloned()
+        .unwrap_or_else(crate::config::default_home);
+    native_pool(&home)
+}
 static SHADOWING: OnceLock<bool> = OnceLock::new();
 
 /// Whether the daemon's pool is the native one shadowing treehouse.
@@ -103,7 +139,7 @@ async fn make(mode: Mode, log: Arc<dyn EventLog>, host: HostId) -> (Arc<dyn Pool
     match mode {
         Mode::Native => {
             tracing::info!("worktrees come from the native pool");
-            (Arc::new(NativePool::new()), false)
+            (Arc::new(native()), false)
         }
         Mode::Treehouse => {
             let treehouse = TreehouseCli::new();
@@ -138,6 +174,64 @@ async fn make(mode: Mode, log: Arc<dyn EventLog>, host: HostId) -> (Arc<dyn Pool
             }
         },
     }
+}
+
+/// How often [`sweep_loop`] sweeps; the first sweep waits [`FIRST_SWEEP`].
+pub const SWEEP_INTERVAL: Duration = Duration::from_secs(60 * 60);
+const FIRST_SWEEP: Duration = Duration::from_secs(5 * 60);
+
+/// Sweep the daemon's pool ([`Pool::sweep`]) every [`SWEEP_INTERVAL`]:
+/// disposable worktree slots beyond the few each pool keeps warm go.
+/// Only the native pool sweeps; treehouse and the shadow do nothing.
+pub async fn sweep_loop(log: Arc<dyn EventLog>, host: HostId) {
+    tokio::time::sleep(FIRST_SWEEP).await;
+    loop {
+        let p = pool(log.clone(), host.clone()).await;
+        match p.sweep(false).await {
+            Ok(out) => {
+                if !out.removed.is_empty() {
+                    tracing::info!(summary = %out.summary(), "swept idle worktrees");
+                }
+                for k in &out.kept {
+                    tracing::debug!(path = %k.path.display(), reason = %k.reason, "worktree kept by the sweep");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "worktree sweep failed"),
+        }
+        tokio::time::sleep(SWEEP_INTERVAL).await;
+    }
+}
+
+/// `quarkd worktrees`' report of a sweep: what it removes (or would, unless
+/// `applied`) and what it keeps, with why.
+pub fn render_sweep(out: &Cleanup, applied: bool) -> String {
+    let mut s = String::new();
+    let verb = if applied { "Removed" } else { "Would remove" };
+    s.push_str(&format!(
+        "{verb} {} idle worktree slot(s), {}\n",
+        out.removed.len(),
+        gb(out.freed_bytes())
+    ));
+    for r in &out.removed {
+        s.push_str(&format!("  {:>9}  {}\n", gb(r.bytes), r.path.display()));
+    }
+    if !out.kept.is_empty() {
+        s.push_str(&format!(
+            "Kept {} (never removed by a sweep):\n",
+            out.kept.len()
+        ));
+        for k in &out.kept {
+            s.push_str(&format!("  {}  ({})\n", k.path.display(), k.reason));
+        }
+    }
+    if !applied && !out.removed.is_empty() {
+        s.push_str("Nothing was changed. Run with --apply to remove them now; quarkd also sweeps hourly.\n");
+    }
+    s
+}
+
+fn gb(bytes: u64) -> String {
+    format!("{:.1} GB", bytes as f64 / (1u64 << 30) as f64)
 }
 
 /// Every repo clone of every Project with a workspace.

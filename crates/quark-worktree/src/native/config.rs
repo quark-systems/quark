@@ -142,8 +142,13 @@ fn parse_go_bool(v: &str) -> Option<bool> {
 }
 
 /// `<root>/.treehouse` for an explicit or configured `root`, else
-/// `~/.treehouse`.
-pub fn pool_root(repo: &Path, root: Option<&Path>, cfg: &Config) -> Result<PathBuf> {
+/// `pools` when given (Quark's `~/.quark/worktrees`), else `~/.treehouse`.
+pub fn pool_root(
+    repo: &Path,
+    root: Option<&Path>,
+    cfg: &Config,
+    pools: Option<&Path>,
+) -> Result<PathBuf> {
     let root = match root {
         Some(r) => r.to_string_lossy().into_owned(),
         None => match std::env::var("TREEHOUSE_ROOT") {
@@ -152,6 +157,9 @@ pub fn pool_root(repo: &Path, root: Option<&Path>, cfg: &Config) -> Result<PathB
         },
     };
     if root.is_empty() {
+        if let Some(p) = pools {
+            return Ok(p.to_path_buf());
+        }
         return home()
             .map(|h| h.join(".treehouse"))
             .ok_or_else(|| CoreError::Backend("no home directory for the pool".into()));
@@ -165,14 +173,25 @@ pub fn pool_root(repo: &Path, root: Option<&Path>, cfg: &Config) -> Result<PathB
     Ok(base.join(".treehouse"))
 }
 
-/// The pool directory of the primary checkout `repo`.
-pub fn pool_dir(repo: &Path, root: Option<&Path>, cfg: &Config) -> Result<PathBuf> {
+/// The pool directory of the primary checkout `repo` (see [`pool_root`]).
+pub fn pool_dir(
+    repo: &Path,
+    root: Option<&Path>,
+    cfg: &Config,
+    pools: Option<&Path>,
+) -> Result<PathBuf> {
+    Ok(pool_root(repo, root, cfg, pools)?.join(pool_name(repo)))
+}
+
+/// `<repo dir name>-<short hash of the origin url>`, the pool's directory
+/// name under its root.
+pub fn pool_name(repo: &Path) -> String {
     let hash_input = git::remote_url(repo).unwrap_or_else(|_| repo.to_string_lossy().into_owned());
     let name = repo
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    Ok(pool_root(repo, root, cfg)?.join(format!("{name}-{}", short_hash(&hash_input))))
+    format!("{name}-{}", short_hash(&hash_input))
 }
 
 /// treehouse's `ShortHash`: the first 3 bytes of SHA-256, hex.
@@ -261,6 +280,44 @@ pub fn ensure_excluded(treehouse_dir: &Path) {
         .and_then(|mut f| {
             std::io::Write::write_all(&mut f, format!("{prefix}{entry}\n").as_bytes())
         });
+}
+
+/// Files tools leave in a worktree that are never work: the Beads CLI's
+/// `.beads.gate.lock`. Untracked, they would keep a finished worker's
+/// worktree from being returned.
+pub const TOOL_FILES: &[&str] = &[".beads.gate.lock"];
+
+/// Add [`TOOL_FILES`] to the `info/exclude` of `repo`'s common git dir,
+/// shared by all its worktrees, so `git status` does not count them. Best
+/// effort; already-present lines are not added again.
+pub fn exclude_tool_files(repo: &Path) {
+    let Ok(common) = git::common_git_dir(repo) else {
+        return;
+    };
+    let exclude = common.join("info/exclude");
+    let existing = std::fs::read_to_string(&exclude).unwrap_or_default();
+    let missing: Vec<&str> = TOOL_FILES
+        .iter()
+        .copied()
+        .filter(|f| !existing.lines().any(|l| l.trim() == *f))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    let mut add = String::new();
+    if !existing.is_empty() && !existing.ends_with('\n') {
+        add.push('\n');
+    }
+    for f in missing {
+        add.push_str(f);
+        add.push('\n');
+    }
+    let _ = std::fs::create_dir_all(common.join("info"));
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&exclude)
+        .and_then(|mut f| std::io::Write::write_all(&mut f, add.as_bytes()));
 }
 
 #[cfg(test)]

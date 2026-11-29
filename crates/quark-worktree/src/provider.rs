@@ -249,6 +249,10 @@ impl<P: Pool> TreehouseProvider<P> {
                 !work.is_landed()
             }
         };
+        // Tool lock files (a Beads gate lock) are not work to keep.
+        let wt = entry.path.clone();
+        let _ = tokio::task::spawn_blocking(move || crate::native::config::exclude_tool_files(&wt))
+            .await;
         let work = checks::landed_work(&entry.path).await?;
         let outcome = if keeps(&work) {
             ReturnOutcome::Kept { work }

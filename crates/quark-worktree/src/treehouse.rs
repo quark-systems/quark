@@ -177,6 +177,14 @@ pub trait Pool: Send + Sync {
     /// (as [`Pool::prune`] defines it, whether or not anything is busy); a
     /// slot that is not comes back in [`Cleanup::kept`] with the reason.
     async fn destroy(&self, repo: &Path, path: &Path) -> Result<Cleanup>;
+
+    /// Routine cleanup of every pool this implementation keeps, whatever
+    /// repo it belongs to: remove disposable slots beyond what it keeps warm
+    /// for reuse. With `dry_run`, only report. Pools it cannot enumerate
+    /// (treehouse's) are left to [`Pool::prune`].
+    async fn sweep(&self, _dry_run: bool) -> Result<Cleanup> {
+        Ok(Cleanup::default())
+    }
 }
 
 #[async_trait]
@@ -205,6 +213,10 @@ impl<P: Pool + ?Sized> Pool for Arc<P> {
 
     async fn destroy(&self, repo: &Path, path: &Path) -> Result<Cleanup> {
         (**self).destroy(repo, path).await
+    }
+
+    async fn sweep(&self, dry_run: bool) -> Result<Cleanup> {
+        (**self).sweep(dry_run).await
     }
 }
 

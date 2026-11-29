@@ -187,9 +187,30 @@ impl NativePool {
 
     /// treehouse `prune [--yes]` in `repo`: with `dry_run`, what would be
     /// removed (nothing changes but the healed state); otherwise remove it.
+    ///
+    /// When Quark keeps its pools in its own home ([`NativePool::in_home`]),
+    /// `repo`'s old pool under `~/.treehouse` is pruned too, keeping
+    /// nothing warm there.
     pub fn prune_blocking(&self, repo: &Path, dry_run: bool) -> Result<Cleanup> {
         let ctx = self.ctx(repo)?;
-        let pool = ctx.pool;
+        let mut out = self.prune_pool(&ctx.pool, &ctx.cfg.hooks.pre_destroy, dry_run, None)?;
+        if let Some(legacy) = &ctx.legacy {
+            out.extend(self.prune_pool(legacy, &ctx.cfg.hooks.pre_destroy, dry_run, None)?);
+        }
+        Ok(out)
+    }
+
+    /// Prune the pool directory `pool`. With `retention`, the most recently
+    /// returned disposable slots it allows stay, warm for the next task;
+    /// without, every disposable slot goes (treehouse's prune).
+    pub(super) fn prune_pool(
+        &self,
+        pool: &Path,
+        pre_destroy: &[String],
+        dry_run: bool,
+        retention: Option<&super::retention::Retention>,
+    ) -> Result<Cleanup> {
+        let pool = pool.to_path_buf();
         if !state::is_pool_dir(&pool) {
             return Ok(Cleanup::default());
         }
@@ -210,6 +231,11 @@ impl NativePool {
                 Verdict::Remove(bytes) => {
                     planned.insert(wt.path.clone(), bytes);
                 }
+            }
+        }
+        if let Some(r) = retention {
+            for path in r.warm(&entries, &planned, time::OffsetDateTime::now_utc()) {
+                planned.remove(&path);
             }
         }
         if dry_run || planned.is_empty() {
@@ -245,7 +271,7 @@ impl NativePool {
         }
 
         for wt in &reserved {
-            hooks::run("pre_destroy", &ctx.cfg.hooks.pre_destroy, &wt.path);
+            hooks::run("pre_destroy", pre_destroy, &wt.path);
         }
 
         let _lock = locked(&pool)?;

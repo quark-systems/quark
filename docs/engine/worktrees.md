@@ -33,6 +33,16 @@ Because both work on the same pool state, switching between them needs no migrat
 
 quarkd uses them in two places. When a host runs low on disk, dispatch's `IdlePool` prunes every Project repo's pool once per episode (`dispatch.pruned`). When a Project is deleted, its clones' slots are destroyed (only disposable ones) before the clones are, so none is left pointing at a deleted repository.
 
+## Where quarkd keeps pools, and the sweep
+
+quarkd's native pool (`NativePool::in_home`) keeps its pools in Quark's home, `~/.quark/worktrees/<repo>-<hash>/<n>/<repo>`, not `~/.treehouse`, unless treehouse's `root` is configured (`TREEHOUSE_ROOT`, or `root` in `treehouse.toml` / `~/.config/treehouse/config.toml`), which still wins. The treehouse fallback (`QUARK_WORKTREE_POOL=treehouse`) and the shadow keep `~/.treehouse`.
+
+The pools quarkd made under `~/.treehouse` before are drained, never moved, so a live worker never sees its directory change and harness session logs keyed by the path stay valid. Their slots stay listed (a lease there is still found and released), but no new task is handed one. A slot released there is destroyed at once when it is disposable, and the sweep removes the disposable rest.
+
+treehouse keeps every returned slot for reuse with its ignored build output (`node_modules`, `target`), up to `max_trees` per repo, which across many repos grows without bound. quarkd sweeps hourly (`native_worktrees::sweep_loop`, `Pool::sweep`): every pool under `~/.quark/worktrees` keeps its 2 most recently returned disposable slots, if returned within 3 days (`QUARK_WORKTREE_KEEP_IDLE`, `QUARK_WORKTREE_IDLE_DAYS`; the return time is `quark_returned_at` in the slot's state entry), and every pool under `~/.treehouse` keeps none. Disposable means what prune means; leased, dirty, unlanded, in-use and orphaned slots are never swept. `quarkd worktrees` prints what a sweep would remove and what it keeps with why; `--apply` runs it now.
+
+A done task's worktree is offered back when it finishes and, while kept for work that had not landed, again every 30 minutes (`RETRY_KEPT`). The Beads CLI's `.beads.gate.lock` is added to the repo's `info/exclude` (`config::TOOL_FILES`) so it no longer counts as uncommitted work. Failed and cancelled tasks keep their worktree (a relaunch picks it up) until they are cleared.
+
 Not ported, and refused with an error naming the setting and the fallback (`QUARK_WORKTREE_POOL=treehouse`): jj workspaces (experimental in treehouse; Quark's provider works in git terms). Also not ported, because Quark never asked treehouse for them: interactive acquisition (firstmate's `treehouse get` subshell; its owner reservations are still read and respected), `get --include-file` manifests, `prune --prune-orphans` (it deletes slots whose content cannot be verified), and `destroy --all` (it crosses clones sharing a pool; quarkd retires one clone's slots by name instead). Where the APFS pass differs from treehouse's: a file with extended attributes is kept rather than cloned with its attributes copied over, and the report counts logical bytes only.
 The native pool records its own owner reservation to the second; treehouse compares them to the millisecond, so treehouse running at the same moment as a native prune would not see that prune's reservation as alive.
 

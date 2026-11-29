@@ -46,6 +46,7 @@ mod hooks;
 mod placement;
 pub mod procs;
 mod recovery;
+mod retention;
 mod seed;
 pub mod state;
 
@@ -60,6 +61,7 @@ use serde::Serialize;
 
 pub use self::cleanup::DestroyOptions;
 use self::config::Config;
+pub use self::retention::Retention;
 use self::state::{Entry, Lock, State, INCOMPLETE_HOLDER, RECOVERED_HOLDER};
 use crate::treehouse::{Cleanup, LeaseInfo, Pool, PoolEntry, Release};
 
@@ -96,6 +98,12 @@ pub enum ReleasePlan {
 pub struct NativePool {
     root: Option<PathBuf>,
     fetch: bool,
+    /// Where pools live when nothing is configured: Quark's
+    /// `~/.quark/worktrees` ([`NativePool::in_home`]); `None` is treehouse's
+    /// `~/.treehouse`.
+    pools: Option<PathBuf>,
+    /// How many returned slots [`Pool::sweep`] keeps warm, and for how long.
+    retention: Retention,
 }
 
 impl Default for NativePool {
@@ -109,6 +117,9 @@ struct Ctx {
     repo: PathBuf,
     cfg: Config,
     pool: PathBuf,
+    /// The repo's old pool under `~/.treehouse`, when [`NativePool::in_home`]
+    /// moved it: drained, never handed out from.
+    legacy: Option<PathBuf>,
 }
 
 /// Why slots were passed over, for the "pool is full" message.
@@ -125,7 +136,28 @@ impl NativePool {
         Self {
             root: None,
             fetch: true,
+            pools: None,
+            retention: Retention::default(),
         }
+    }
+
+    /// Pools under `pools` (Quark's `<home>/worktrees`) instead of
+    /// `~/.treehouse`, unless `root` is configured. Each repo's old pool
+    /// under `~/.treehouse` is drained, never handed out from: its slots
+    /// still lease and release where they are, a returned one is removed
+    /// once disposable, and [`Pool::sweep`] removes the disposable rest.
+    /// Nothing is moved, so a live worker never sees its directory change.
+    pub fn in_home(pools: impl Into<PathBuf>) -> Self {
+        Self {
+            pools: Some(pools.into()),
+            ..Self::new()
+        }
+    }
+
+    /// Keep returned slots as `retention` says ([`Pool::sweep`]).
+    pub fn with_retention(mut self, retention: Retention) -> Self {
+        self.retention = retention;
+        self
     }
 
     /// Keep pools under `root` (treehouse's `--root`).
@@ -142,11 +174,17 @@ impl NativePool {
 
     fn ctx(&self, repo: &Path) -> Result<Ctx> {
         let cfg = Config::load(repo)?;
-        let pool = config::pool_dir(repo, self.root.as_deref(), &cfg)?;
+        let pool = config::pool_dir(repo, self.root.as_deref(), &cfg, self.pools.as_deref())?;
+        let legacy = match self.pools {
+            Some(_) => Some(config::pool_dir(repo, self.root.as_deref(), &cfg, None)?)
+                .filter(|l| l != &pool),
+            None => None,
+        };
         Ok(Ctx {
             repo: repo.to_path_buf(),
             cfg,
             pool,
+            legacy,
         })
     }
 
@@ -366,6 +404,7 @@ impl NativePool {
         base: Option<&str>,
     ) -> Result<LeaseInfo> {
         let ctx = self.ctx(repo)?;
+        config::exclude_tool_files(repo);
         let info = self.acquire_locked(&ctx, holder, branch, base)?;
         hooks::run("post_create", &ctx.cfg.hooks.post_create, &info.path);
         Ok(info)
@@ -646,6 +685,7 @@ impl NativePool {
             let _lock = locked(&pool)?;
             Self::releasable(&mut state::read(&pool)?, path, lease_id)?;
         }
+        config::exclude_tool_files(path);
         if let Some(reason) = Self::dirty_reason(path) {
             return Ok(Release::NotReturned(reason));
         }
@@ -702,6 +742,7 @@ impl NativePool {
             stop_processes(path)?;
         }
         wt.release();
+        retention::mark_returned(wt);
         state::write(&pool, state)?;
         Ok(Release::Returned)
     }
@@ -711,19 +752,30 @@ impl NativePool {
     /// Every slot of `repo`'s pool as `treehouse status --json` reports it.
     /// With `write_back`, the healed state is written as treehouse does;
     /// without, nothing on disk changes (for the shadow).
+    ///
+    /// The slots of the repo's old pool under `~/.treehouse`, when
+    /// [`NativePool::in_home`] moved it, come after the current pool's.
     pub fn list_blocking(&self, repo: &Path, write_back: bool) -> Result<Vec<PoolEntry>> {
         let ctx = self.ctx(repo)?;
-        if !ctx.pool.exists() && !write_back {
+        let mut out = Self::list_pool(&ctx.pool, write_back)?;
+        if let Some(legacy) = ctx.legacy.filter(|l| state::is_pool_dir(l)) {
+            out.extend(Self::list_pool(&legacy, write_back)?);
+        }
+        Ok(out)
+    }
+
+    fn list_pool(pool: &Path, write_back: bool) -> Result<Vec<PoolEntry>> {
+        if !pool.exists() && !write_back {
             return Ok(Vec::new());
         }
         let _lock = if write_back {
-            locked(&ctx.pool)?
+            locked(pool)?
         } else {
-            Lock::take(&ctx.pool)?
+            Lock::take(pool)?
         };
-        let state = heal(state::read(&ctx.pool)?);
+        let state = heal(state::read(pool)?);
         if write_back {
-            state::write(&ctx.pool, state.clone())?;
+            state::write(pool, state.clone())?;
         }
         let cwd = std::env::current_dir().unwrap_or_default();
         let processes = procs::Snapshot::take();
@@ -731,7 +783,7 @@ impl NativePool {
             .worktrees
             .iter()
             .filter(|w| !w.destroying)
-            .map(|w| status_of(&ctx.pool, w, &cwd, &processes))
+            .map(|w| status_of(pool, w, &cwd, &processes))
             .collect())
     }
 }
@@ -1000,7 +1052,14 @@ impl Pool for NativePool {
             path.to_path_buf(),
             lease_id.to_string(),
         );
-        blocking(move || me.release_blocking(&repo, &path, &id)).await
+        blocking(move || {
+            let release = me.release_blocking(&repo, &path, &id)?;
+            if release == Release::Returned {
+                me.drain_returned(&repo, &path);
+            }
+            Ok(release)
+        })
+        .await
     }
 
     async fn list(&self, repo: &Path) -> Result<Vec<PoolEntry>> {
@@ -1016,5 +1075,10 @@ impl Pool for NativePool {
     async fn destroy(&self, repo: &Path, path: &Path) -> Result<Cleanup> {
         let (me, repo, path) = (self.clone(), repo.to_path_buf(), path.to_path_buf());
         blocking(move || me.destroy_blocking(&repo, &path, DestroyOptions::default(), false)).await
+    }
+
+    async fn sweep(&self, dry_run: bool) -> Result<Cleanup> {
+        let me = self.clone();
+        blocking(move || me.sweep_blocking(dry_run)).await
     }
 }

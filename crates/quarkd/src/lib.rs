@@ -122,6 +122,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             migrated.to
         );
     }
+    native_worktrees::use_home(&config.home);
     std::fs::create_dir_all(config.home.join("logs"))
         .with_context(|| format!("creating {}", config.home.display()))?;
     let db_path = config.db_path();
@@ -275,6 +276,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     } else {
         (None, None)
     };
+    // Idle worktree slots do not pile up (the old ~/.treehouse pools drain).
+    let sweep_task =
+        native_engine.then(|| tokio::spawn(native_worktrees::sweep_loop(log.clone(), host())));
     let projector_task = tokio::spawn(projector.run(config.refresh_interval));
     // Coordinators come back after the tmux server is lost or a reboot.
     let recovery_task = native_engine.then(|| {
@@ -490,6 +494,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     pr_task.abort();
     housekeeping_task.abort();
+    if let Some(t) = sweep_task {
+        t.abort();
+    }
     if let Some(t) = clone_sync_task {
         t.abort();
     }

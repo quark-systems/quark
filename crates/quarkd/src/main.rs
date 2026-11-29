@@ -71,6 +71,21 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show which idle worktree slots the hourly sweep removes, under
+    /// `<home>/worktrees` and the old `~/.treehouse` pools, and which it
+    /// keeps and why. Changes nothing unless `--apply`. Slots that are
+    /// leased or in use are never candidates and are not listed.
+    Worktrees {
+        /// Quark home directory [default: $QUARK_HOME or ~/.quark]
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// Remove them now instead of only reporting.
+        #[arg(long)]
+        apply: bool,
+        /// Print the report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check that this machine has what Quark needs (git, tmux, gh signed
     /// in, a coordinator agent, treehouse, ...). Exits 1 when a required
     /// check fails. The app's setup screen shows the same checks.
@@ -429,6 +444,17 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             let done =
                 quarkd::update_install::run(&home, &host, quarkd::update_install::HEALTH_GATE)?;
             println!("{:?}: Quark {}", done.phase, done.installed());
+            Ok(())
+        }
+        Command::Worktrees { home, apply, json } => {
+            let home = home.unwrap_or_else(config::default_home);
+            let pool = quarkd::native_worktrees::native_pool(&home);
+            let out = tokio::task::spawn_blocking(move || pool.sweep_blocking(!apply)).await??;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                print!("{}", quarkd::native_worktrees::render_sweep(&out, apply));
+            }
             Ok(())
         }
         Command::Compat { json } => {

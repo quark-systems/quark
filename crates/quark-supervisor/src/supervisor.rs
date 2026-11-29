@@ -298,8 +298,16 @@ pub struct Supervisor {
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
+    /// When a done task's worktree was last offered back to the pool, so
+    /// one kept for its work is retried every [`RETRY_KEPT`], not every tick.
+    give_backs: Mutex<HashMap<Key, std::time::Instant>>,
     handling: tokio::sync::Mutex<Seq>,
 }
+
+/// How often a done task whose worktree was kept (it held work that had not
+/// landed) offers it back again: the work may have landed since, or the
+/// file that kept it gone.
+pub const RETRY_KEPT: Duration = Duration::from_secs(30 * 60);
 
 impl Supervisor {
     /// A supervisor recovered from `log`. Call [`Supervisor::recover`]
@@ -337,6 +345,7 @@ impl Supervisor {
             locks: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
+            give_backs: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
     }
@@ -1314,6 +1323,20 @@ impl Supervisor {
         self.give_back_locked(project, task, discard).await
     }
 
+    /// Whether a done task's worktree should be offered back now: always the
+    /// first time, then once every [`RETRY_KEPT`].
+    fn give_back_due(&self, key: &Key, first: bool) -> bool {
+        let now = std::time::Instant::now();
+        let mut tried = self.give_backs.lock().unwrap();
+        match tried.get(key) {
+            Some(at) if !first && now.duration_since(*at) < RETRY_KEPT => false,
+            _ => {
+                tried.insert(key.clone(), now);
+                true
+            }
+        }
+    }
+
     /// [`Self::give_back`] with the task's lock already held.
     async fn give_back_locked(
         &self,
@@ -1359,6 +1382,10 @@ impl Supervisor {
             Err(CoreError::NotFound(_)) => ReturnOutcome::Returned,
             other => other?,
         };
+        if outcome != ReturnOutcome::Returned && w.released.as_ref() == Some(&outcome) {
+            // Kept again, for the same work: nothing new to record.
+            return Ok(outcome);
+        }
         self.record(
             project,
             task,
@@ -1759,10 +1786,13 @@ impl Supervisor {
             TaskState::Running | TaskState::NeedsDecision | TaskState::Blocked | TaskState::Paused
         );
 
-        if state == TaskState::Done && w.worktree.is_some() && w.released.is_none() {
+        if state == TaskState::Done && w.worktree.is_some() && !w.is_released() {
             // Done tasks are never relaunched, so their worktree goes back
             // to the pool. One with work that has not landed is kept, and
-            // not tried again; clearing the task asks again.
+            // tried again every RETRY_KEPT; clearing the task asks at once.
+            if !self.give_back_due(key, w.released.is_none()) {
+                return Ok(());
+            }
             if let ReturnOutcome::Returned = self.give_back_locked(project, task, false).await? {
                 t.released += 1;
             }
