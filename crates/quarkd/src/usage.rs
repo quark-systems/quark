@@ -347,6 +347,7 @@ fn read_bob(
                     credit_unit: Some(BOBCOIN.to_string()),
                 }],
                 context: None,
+                context_percent: None,
             },
         ));
         logs.bob.insert(t.id, now);

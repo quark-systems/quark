@@ -696,13 +696,16 @@ impl Routes {
         let known = self.cursors.lock().unwrap().get(&path).cloned();
         let first = known.is_none();
         let cursor = known.unwrap_or_default();
-        let p = path.clone();
-        let read = tokio::task::spawn_blocking(move || read_turns(&p, &cursor, format, true)).await;
+        let log = path.clone();
+        let read =
+            tokio::task::spawn_blocking(move || read_turns(&log, &cursor, format, true)).await;
         let Ok(Ok((turns, next))) = read else {
             return (Usage::default(), None);
         };
         self.cursors.lock().unwrap().insert(path, next);
-        let context = turns.last().and_then(|t| t.context);
+        let context = turns
+            .last()
+            .and_then(|t| crate::compaction::turn_context(t, p.agent_config.as_ref()));
         let counted = if first {
             &turns[turns.len().saturating_sub(1)..]
         } else {

@@ -14,6 +14,8 @@
 //! - Kiro: no token counts; each turn's `usage_summary` carries the
 //!   credits it was billed (`promptTurnSummaries[].usage`, unit `credit`).
 //!   The model is the session's, from the `session.json` beside the log.
+//!   How full the context is comes only as a share of the model's window,
+//!   in `session_metadata` events keyed `contextUsage`.
 //! - Antigravity: each `PLANNER_RESPONSE` step's `model`, `input_tokens`
 //!   (outside the cache), `cache_read_tokens` and `output_tokens`. Turns
 //!   are keyed by their prompt's `step_index`, which stays the same when agy
@@ -100,6 +102,10 @@ pub struct TurnUsage {
     /// counts (Kiro).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context: Option<u64>,
+    /// How full the context was when the turn ended, as a percentage of the
+    /// model's window, for a harness that reports only that (Kiro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_percent: Option<f64>,
 }
 
 /// The unit of Kiro's billing.
@@ -259,6 +265,8 @@ struct Builder {
     codex_total: Option<u64>,
     /// The input of the last call seen.
     context: Option<u64>,
+    /// The last share of the window the harness reported.
+    context_percent: Option<f64>,
 }
 
 impl Builder {
@@ -271,6 +279,7 @@ impl Builder {
             anon: 0,
             codex_total: None,
             context: None,
+            context_percent: None,
         }
     }
 
@@ -403,6 +412,14 @@ impl Builder {
             }
             SessionFormat::Kiro => {
                 let Some(p) = v.get("payload") else { return };
+                if str_at(p, "type") == Some("session_metadata")
+                    && str_at(p, "key") == Some("contextUsage")
+                {
+                    if let Some(pct) = p.pointer("/value/usagePercentage").and_then(Value::as_f64) {
+                        self.context_percent = Some(pct);
+                    }
+                    return;
+                }
                 if str_at(p, "type") != Some("usage_summary") {
                     return;
                 }
@@ -446,6 +463,7 @@ impl Builder {
             continued: self.continued,
             models: by_model.into_values().collect(),
             context: self.context,
+            context_percent: self.context_percent,
         })
     }
 }
@@ -693,6 +711,10 @@ mod tests {
                 json!({"id": "u1", "timestamp": "2026-10-21T10:00:00Z", "payload": {"type": "user", "content": "go"}}),
                 json!({"id": "s1", "payload": {"type": "turn_start", "executionId": "e1"}}),
                 json!({"id": "a1", "payload": {"type": "assistant", "content": "done"}}),
+                json!({"id": "m1", "payload": {"type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": 8.5}, "executionId": "e1"}}),
+                json!({"id": "m2", "payload": {"type": "session_metadata", "key": "contextUsage",
+                    "value": {"usagePercentage": 9.25}, "executionId": "e1"}}),
                 summary("e1", 1.5),
                 // Written again for the same execution: counted once.
                 summary("e1", 1.5),
@@ -712,8 +734,12 @@ mod tests {
         assert_eq!((m.input, m.output, m.calls), (0, 0, 1));
         assert_eq!(m.credits, Some(1.5));
         assert_eq!(m.credit_unit.as_deref(), Some(KIRO_CREDIT));
+        // Kiro reports how full the context is only as a share: the last one.
+        assert_eq!(turns[0].context, None);
+        assert_eq!(turns[0].context_percent, Some(9.25));
         let (rest, _) = read_turns(&path, &cur, SessionFormat::Kiro, true).unwrap();
         assert_eq!(rest[0].id, "u2");
         assert_eq!(rest[0].models[0].credits, Some(0.25));
+        assert_eq!(rest[0].context_percent, None);
     }
 }

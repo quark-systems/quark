@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex};
 use quark_systems::{
     AgentConfig, CompactionPhase, CompactionSettings, CoordinatorContext, Project,
 };
-use quark_transcript::{locate, read_turns, SessionFormat, SessionRoots, UsageCursor};
+use quark_transcript::{locate, read_turns, SessionFormat, SessionRoots, TurnUsage, UsageCursor};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
@@ -278,7 +278,12 @@ impl Compactor {
             if on_bob {
                 read_bob(&self.bob_db, Path::new(root), &mut read);
             } else {
-                read_log(&self.roots, Path::new(root), &mut read);
+                read_log(
+                    &self.roots,
+                    Path::new(root),
+                    project.agent_config.as_ref(),
+                    &mut read,
+                );
             }
         }
         let compacted_at = last_compaction
@@ -341,7 +346,7 @@ impl Compactor {
 
 /// Read the turns `l`'s log gained since it was last read, keeping the
 /// context and model of the last one. A newer log is read from its start.
-fn read_log(roots: &SessionRoots, root: &Path, l: &mut Live) {
+fn read_log(roots: &SessionRoots, root: &Path, agent: Option<&AgentConfig>, l: &mut Live) {
     let Some((path, format)) = newest_log(roots, root) else {
         return;
     };
@@ -352,21 +357,39 @@ fn read_log(roots: &SessionRoots, root: &Path, l: &mut Live) {
     let Ok((turns, next)) = read_turns(&path, &cursor, format, true) else {
         return;
     };
-    if let Some(t) = turns.iter().rev().find(|t| t.context.is_some()) {
-        l.context = t.context;
-        l.model = t
-            .models
-            .iter()
-            .rev()
-            .map(|m| m.model.clone())
-            .find(|m| !m.is_empty())
-            .or(l.model.take());
+    if let Some((t, context)) = turns
+        .iter()
+        .rev()
+        .find_map(|t| turn_context(t, agent).map(|c| (t, c)))
+    {
+        l.context = Some(context);
+        l.model = turn_model(t).or(l.model.take());
         l.measured_at = std::fs::metadata(&path)
             .and_then(|m| m.modified())
             .ok()
             .and_then(|t| OffsetDateTime::from(t).format(&Rfc3339).ok());
     }
     l.log = Some((path, next));
+}
+
+/// The model of a turn's last call that named one.
+fn turn_model(t: &TurnUsage) -> Option<String> {
+    t.models
+        .iter()
+        .rev()
+        .map(|m| m.model.clone())
+        .find(|m| !m.is_empty())
+}
+
+/// How full the context was when turn `t` ended, in tokens: the input of
+/// its last call, or, for a harness that reports only a share of the
+/// window (Kiro), that share of the window of the turn's model.
+pub fn turn_context(t: &TurnUsage, agent: Option<&AgentConfig>) -> Option<u64> {
+    t.context.or_else(|| {
+        let pct = t.context_percent.filter(|p| p.is_finite() && *p >= 0.0)?;
+        let window = window_tokens(agent, turn_model(t).as_deref(), None)?;
+        Some((window as f64 * pct / 100.0).round() as u64)
+    })
 }
 
 /// What Bob's database says about the conversation of the coordinator on
@@ -651,7 +674,19 @@ async fn compact(
         project_id: p.id,
         root: PathBuf::from(root),
     };
-    Ok(chat.send(&ws, &format!("/compact {KEEP}")).await?)
+    Ok(chat
+        .send(&ws, &compact_command(p.agent_config.as_ref()))
+        .await?)
+}
+
+/// What compacts the coordinator's harness: `/compact` with what to keep,
+/// or bare for Kiro, whose `/compact` takes no instructions (the wrap up
+/// before it has saved what matters).
+fn compact_command(agent: Option<&AgentConfig>) -> String {
+    match agent.map(|a| crate::engine::engine_harness(&a.harness)) {
+        Some("kiro") => "/compact".to_string(),
+        _ => format!("/compact {KEEP}"),
+    }
 }
 
 #[cfg(test)]
@@ -740,6 +775,84 @@ mod tests {
             c.threshold(&project.id, project.agent_config.as_ref(), ctx.compaction),
             ctx.compact_at_tokens
         );
+    }
+
+    #[test]
+    fn a_coordinator_on_kiro_reads_its_context_as_a_share_of_the_window() {
+        use quark_systems::CreateProject;
+        let dir = tempfile::tempdir().unwrap();
+        let ws = std::fs::canonicalize(dir.path()).unwrap().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let kiro = dir.path().join("kiro");
+        let sess = kiro.join("sessions/abc/sess_1");
+        std::fs::create_dir_all(&sess).unwrap();
+        std::fs::write(
+            sess.join("session.json"),
+            serde_json::json!({"id": "sess_1", "modelId": "claude-opus-5.5",
+                "workspacePaths": [ws.display().to_string()]})
+            .to_string(),
+        )
+        .unwrap();
+        let lines = [
+            serde_json::json!({"id": "u1", "timestamp": "2026-11-30T21:31:20Z",
+                "payload": {"type": "user", "content": "wake"}}),
+            serde_json::json!({"id": "m1", "payload": {"type": "session_metadata",
+                "key": "contextUsage", "value": {"usagePercentage": 74.5}}}),
+            serde_json::json!({"id": "s1", "payload": {"type": "usage_summary",
+                "executionId": "e1", "promptTurnSummaries": [{"unit": "credit", "usage": 2.5}]}}),
+            serde_json::json!({"id": "x1", "payload": {"type": "turn_end", "executionId": "e1"}}),
+        ];
+        let log: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        std::fs::write(sess.join("messages.jsonl"), log).unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let project = store
+            .create_project(CreateProject {
+                name: "Tempo".into(),
+                goal: None,
+                workspace_path: Some(ws.display().to_string()),
+                repos: vec![],
+                agent_config: Some(AgentConfig {
+                    harness: "kiro".into(),
+                    model: Some("claude-opus-5.5".into()),
+                    effort: Some("medium".into()),
+                    pool: None,
+                }),
+                dispatch_preset: None,
+                delivery: None,
+            })
+            .unwrap();
+        let roots = SessionRoots {
+            kiro: vec![kiro],
+            ..Default::default()
+        };
+        let c = Compactor::new(
+            CompactionSettings {
+                auto: true,
+                at_percent: 70,
+            },
+            roots,
+        );
+        let ctx = c.context(&store, &project).unwrap();
+        assert_eq!(ctx.window_tokens, Some(1_000_000));
+        assert_eq!(ctx.context_tokens, Some(745_000));
+        assert!(ctx.measured_at.is_some());
+        assert_eq!(ctx.compact_at_tokens, Some(700_000));
+    }
+
+    #[test]
+    fn kiro_compacts_with_a_bare_command() {
+        let agent = |harness: &str| AgentConfig {
+            harness: harness.into(),
+            model: None,
+            effort: None,
+            pool: None,
+        };
+        assert_eq!(compact_command(Some(&agent("kiro"))), "/compact");
+        assert_eq!(
+            compact_command(Some(&agent("claude-code"))),
+            format!("/compact {KEEP}")
+        );
+        assert_eq!(compact_command(None), format!("/compact {KEEP}"));
     }
 
     #[test]

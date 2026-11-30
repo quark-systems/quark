@@ -336,7 +336,9 @@ impl Store {
         })
     }
 
-    /// The newest compaction the coordinator's conversation recorded.
+    /// The newest compaction the coordinator's conversation recorded. A
+    /// switch to another harness starts a new conversation once it commits,
+    /// so a compaction from before it belongs to the old one and is left out.
     pub fn last_coordinator_compaction(
         &self,
         project_id: &str,
@@ -347,6 +349,9 @@ impl Store {
                  FROM events
                  WHERE type = ?1 AND json_extract(payload, '$.coordinator_id') = ?2
                    AND json_extract(payload, '$.entry.role') = 'compaction'
+                   AND seq > (SELECT COALESCE(MAX(after_seq), 0) FROM coordinator_switches
+                              WHERE project_id = ?2 AND kind = 'handoff'
+                                AND state IN ('switching', 'starting', 'briefing', 'done'))
                  ORDER BY seq DESC LIMIT 1",
                 params![EventType::CoordinatorMessage.as_str(), project_id],
                 |r| {
@@ -533,5 +538,40 @@ mod tests {
         let last = store.last_coordinator_compaction(&p).unwrap().unwrap();
         assert_eq!(last.text, "second");
         assert_eq!(last.at.as_deref(), Some("2026-10-23T10:00:00Z"));
+
+        // A change to another harness starts a new conversation: the old
+        // one's compactions are not its, once the switch commits.
+        let kiro = quark_systems::AgentConfig {
+            harness: "kiro".into(),
+            model: None,
+            effort: None,
+            pool: None,
+        };
+        let s = store
+            .start_switch(&p, &kiro, quark_systems::SwitchKind::Handoff)
+            .unwrap();
+        assert_eq!(
+            store.last_coordinator_compaction(&p).unwrap().unwrap().text,
+            "second"
+        );
+        store.commit_switch(&s.id, None).unwrap();
+        assert_eq!(store.last_coordinator_compaction(&p).unwrap(), None);
+        store
+            .apply_transcript(
+                &p,
+                &source,
+                "/kiro",
+                10,
+                &[entry(
+                    TranscriptRole::Compaction,
+                    "third",
+                    "2026-10-24T10:00:00Z",
+                )],
+            )
+            .unwrap();
+        assert_eq!(
+            store.last_coordinator_compaction(&p).unwrap().unwrap().text,
+            "third"
+        );
     }
 }
