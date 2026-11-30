@@ -25,6 +25,7 @@
 
 pub mod events;
 mod fleet;
+pub mod hosts;
 pub mod launch;
 pub mod prompt;
 mod ready;
@@ -35,6 +36,7 @@ mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{Fleet, Generation, Steer, SteerStatus, Unhealthy, Worker};
+pub use hosts::{HostPlace, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use ready::dialog_key;
 pub use secrets::Secrets;

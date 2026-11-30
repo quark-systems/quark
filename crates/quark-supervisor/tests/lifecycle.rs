@@ -1233,3 +1233,91 @@ async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escala
     })
     .await;
 }
+
+/// A worker host that is this machine under another directory.
+struct HereAsThere {
+    root: std::path::PathBuf,
+}
+
+impl quark_supervisor::WorkerHosts for HereAsThere {
+    fn place(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        (host.as_str() == "m1").then(|| {
+            Arc::new(HereAsThere {
+                root: self.root.clone(),
+            }) as Arc<dyn quark_supervisor::HostPlace>
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::HostPlace for HereAsThere {
+    fn state_dir(&self) -> std::path::PathBuf {
+        self.root.clone()
+    }
+
+    fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+        quark_supervisor::WorkerUrls {
+            base: "http://127.0.0.1:1/v1/worker".into(),
+        }
+    }
+
+    async fn write_private(&self, path: &std::path::Path, bytes: &[u8]) -> quark_core::Result<()> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        f.write_all(bytes).unwrap();
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        _: &quark_core::HarnessManifest,
+        _: &std::path::Path,
+        _: &std::collections::BTreeMap<String, String>,
+    ) -> quark_core::Result<Option<bool>> {
+        Ok(None)
+    }
+}
+
+#[tokio::test]
+async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let there = env.dir.path().join("there");
+    let sup = env
+        .supervisor(pty.clone())
+        .await
+        .with_hosts(Arc::new(HereAsThere {
+            root: there.clone(),
+        }));
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    req.assignment.env.insert("SECRET".into(), "s3cret".into());
+    let w = sup.spawn(req).await.unwrap();
+    let g = w.current.clone().unwrap();
+    assert!(g.dir.starts_with(&there), "{}", g.dir.display());
+    eventually("the brief, there", async || {
+        std::fs::read_to_string(g.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    // The environment reached the agent through a file it removed, never
+    // the session's command line.
+    assert!(!g.dir.join(quark_supervisor::hosts::ENV_FILE).exists());
+    let screen =
+        String::from_utf8_lossy(&pty.snapshot(&g.session).await.unwrap().bytes).into_owned();
+    assert!(!screen.contains("s3cret"));
+    // A host that is not connected is refused, not run here.
+    let mut req = env.request("t2");
+    req.assignment.host = Some(quark_core::HostId::from("gone"));
+    assert!(sup.spawn(req).await.is_err());
+}

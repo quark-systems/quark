@@ -1,13 +1,29 @@
 //! `quark-relay serve [--listen-port N]`: run the relay on stdin/stdout.
+//! `quark-relay prepare`: ready a harness's config for a worker's folder
+//! (JSON on stdin, see `quark_relay::prepare`).
 //! `quark-relay version`: print the version.
 
-const USAGE: &str = "usage: quark-relay serve [--listen-port N] | quark-relay version";
+const USAGE: &str =
+    "usage: quark-relay serve [--listen-port N] | quark-relay prepare | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
         Some("version") | Some("--version") => println!("{}", env!("CARGO_PKG_VERSION")),
+        Some("prepare") => {
+            let req: quark_relay::prepare::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay prepare: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let answer = quark_relay::prepare::run(&req, home.as_deref());
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
         Some("serve") => {
             let port = match args.get(1).map(String::as_str) {
                 None => 0,

@@ -58,6 +58,8 @@ pub struct NativeSupervision {
     pub sessions: Arc<RoutedSessions>,
     /// The supervisor's worktrees, by host.
     pub worktrees: Arc<RoutedWorktrees>,
+    /// Where the supervisor launches workers on worker hosts.
+    pub places: crate::worker_hosts::Places,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -88,6 +90,7 @@ impl NativeSupervision {
             TreehouseProvider::new(pool).with_events(log.clone(), host.clone()),
         )));
         let sessions = Arc::new(RoutedSessions::new(Arc::new(sessions)));
+        let places = crate::worker_hosts::Places::default();
         let (manifests, errors) = ManifestRegistry::load(&config.home.join("harnesses"));
         for e in errors {
             tracing::warn!(path = %e.path.display(), error = %e.error, "harness manifest skipped");
@@ -107,6 +110,7 @@ impl NativeSupervision {
             )
             .await?
             .with_conversations(Arc::new(Transcripts::from_env()))
+            .with_hosts(Arc::new(places.clone()))
             .with_secrets(Arc::new(crate::secrets::Keychain::default()))
             .with_memory(Arc::new(crate::beads::WorkerMemory::new(
                 std::env::var_os("QUARK_BD").map(Into::into),
@@ -120,6 +124,7 @@ impl NativeSupervision {
             supervisor,
             sessions,
             worktrees,
+            places,
             task,
         })
     }

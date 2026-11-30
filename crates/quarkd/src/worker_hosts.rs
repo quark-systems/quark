@@ -29,7 +29,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -219,14 +219,93 @@ pub struct Wiring {
     pub remotes: Arc<RwLock<BTreeSet<HostId>>>,
     /// quarkd's own address, which workers reach through each relay.
     pub upstream: SocketAddr,
+    /// What the supervisor launches remote workers through.
+    pub places: Places,
 }
 
-/// The live link to each connected host.
-pub type Links = Arc<RwLock<BTreeMap<HostId, Arc<Link>>>>;
+/// Each connected host, as the supervisor launches workers there.
+#[derive(Clone, Default)]
+pub struct Places(Arc<RwLock<BTreeMap<HostId, Arc<Place>>>>);
+
+impl quark_supervisor::WorkerHosts for Places {
+    fn place(&self, host: &HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        self.0
+            .read()
+            .unwrap()
+            .get(host)
+            .map(|p| p.clone() as Arc<dyn quark_supervisor::HostPlace>)
+    }
+}
+
+/// One connected host.
+pub struct Place {
+    link: Arc<Link>,
+    exec: Arc<dyn Exec>,
+    /// The login's home there.
+    home: PathBuf,
+    relay: String,
+}
+
+#[async_trait::async_trait]
+impl quark_supervisor::HostPlace for Place {
+    fn state_dir(&self) -> PathBuf {
+        self.home.join(".quark").join("workers")
+    }
+
+    fn worker_urls(&self) -> quark_supervisor::WorkerUrls {
+        quark_supervisor::WorkerUrls {
+            base: format!(
+                "http://127.0.0.1:{}{}",
+                self.link.listen_port(),
+                crate::native::WORKER_PREFIX
+            ),
+        }
+    }
+
+    async fn write_private(&self, path: &Path, bytes: &[u8]) -> quark_core::Result<()> {
+        let path = path.to_string_lossy().into_owned();
+        self.exec
+            .run(
+                &Cmd::sh(
+                    r#"umask 077 && mkdir -p "$(dirname "$1")" && cat > "$1""#,
+                    [path.clone()],
+                )
+                .stdin(bytes.to_vec()),
+            )
+            .await?
+            .check(&format!("writing {path}"))?;
+        Ok(())
+    }
+
+    async fn prepare(
+        &self,
+        manifest: &quark_core::HarnessManifest,
+        folder: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> quark_core::Result<Option<bool>> {
+        let req = quark_relay::prepare::Request {
+            manifest: manifest.clone(),
+            folder: folder.to_path_buf(),
+            env: env.clone(),
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let out = self
+            .exec
+            .run(&Cmd::new([self.relay.as_str(), "prepare"]).stdin(body))
+            .await?
+            .check("quark-relay prepare")?;
+        let answer: quark_relay::prepare::Answer = serde_json::from_slice(&out.stdout)
+            .map_err(|e| CoreError::Backend(format!("quark-relay prepare: {e}")))?;
+        if let Some(e) = answer.error {
+            return Err(CoreError::Backend(e));
+        }
+        Ok(answer.hooks_reach_quark)
+    }
+}
 
 /// Every worker host's connection loop.
 pub struct WorkerHosts {
-    pub links: Links,
+    places: Places,
     tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
@@ -235,7 +314,6 @@ impl WorkerHosts {
     /// hosts file, no hosts.
     pub async fn start(home: &Path, wiring: Wiring) -> anyhow::Result<Self> {
         let (file, backends) = load(home)?;
-        let links: Links = Arc::default();
         let local: Arc<dyn Exec> = Arc::new(LocalRuntime::new(crate::host()));
         let boxd: Option<Arc<dyn Backend>> = file
             .hosts
@@ -300,19 +378,21 @@ impl WorkerHosts {
                 snapshot: boxd_spec.snapshot.clone(),
                 wiring: wiring.clone(),
                 local: local.clone(),
-                links: links.clone(),
             };
             tasks.push(tokio::spawn(conn.run()));
         }
-        Ok(Self { links, tasks })
+        Ok(Self {
+            places: wiring.places.clone(),
+            tasks,
+        })
     }
 
     pub fn stop(self) {
         for t in self.tasks {
             t.abort();
         }
-        for l in self.links.read().unwrap().values() {
-            l.close();
+        for p in self.places.0.read().unwrap().values() {
+            p.link.close();
         }
     }
 }
@@ -326,7 +406,6 @@ struct Connection {
     snapshot: Option<String>,
     wiring: Wiring,
     local: Arc<dyn Exec>,
-    links: Links,
 }
 
 impl Connection {
@@ -335,12 +414,18 @@ impl Connection {
         let mut failures = 0usize;
         loop {
             match self.connect().await {
-                Ok(link) => {
+                Ok((link, rt, home)) => {
                     failures = 0;
-                    tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), "worker host connected");
-                    let rt: Arc<dyn Exec> =
-                        Arc::new(RelayRuntime::new(id.clone(), self.kind(), link.clone()));
-                    self.links.write().unwrap().insert(id.clone(), link.clone());
+                    tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
+                    self.wiring.places.0.write().unwrap().insert(
+                        id.clone(),
+                        Arc::new(Place {
+                            link: link.clone(),
+                            exec: rt.clone(),
+                            home,
+                            relay: self.relay.clone(),
+                        }),
+                    );
                     self.wiring.sessions.set_host(
                         id.clone(),
                         Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET)),
@@ -352,7 +437,7 @@ impl Connection {
                     self.health(Health::Healthy).await;
                     link.closed().await;
                     tracing::warn!(host = %id, "worker host link ended; reconnecting");
-                    self.links.write().unwrap().remove(&id);
+                    self.wiring.places.0.write().unwrap().remove(&id);
                     self.wiring.sessions.unset_host(&id);
                     self.wiring.worktrees.unset_host(&id);
                     self.health(Health::Unreachable {
@@ -384,8 +469,32 @@ impl Connection {
         }
     }
 
+    /// The relay up, and the login's home through it.
+    async fn connect(&self) -> anyhow::Result<(Arc<Link>, Arc<dyn Exec>, PathBuf)> {
+        let link = self.start_relay().await?;
+        let rt: Arc<dyn Exec> = Arc::new(RelayRuntime::new(
+            self.host.id.clone(),
+            self.kind(),
+            link.clone(),
+        ));
+        let home = rt
+            .run(&Cmd::sh(r#"printf %s "$HOME""#, Vec::<String>::new()))
+            .await
+            .and_then(|o| o.check("reading $HOME"));
+        match home {
+            Ok(o) if o.stdout_str().starts_with('/') => {
+                let home = PathBuf::from(o.stdout_str());
+                Ok((link, rt, home))
+            }
+            other => {
+                link.close();
+                bail!("no home directory on {}: {other:?}", self.host.id)
+            }
+        }
+    }
+
     /// Bring the machine up if it is a backend's, then start the relay.
-    async fn connect(&self) -> anyhow::Result<Arc<Link>> {
+    async fn start_relay(&self) -> anyhow::Result<Arc<Link>> {
         let command = vec![self.relay.clone(), "serve".into()];
         let carrier = match (&self.reach, &self.backend) {
             (Reach::Machine { machine, .. }, Some(b)) => {

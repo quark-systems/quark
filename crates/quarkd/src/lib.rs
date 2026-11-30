@@ -192,6 +192,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 )),
                 remotes: d.worker_hosts(),
                 upstream: config.listen,
+                places: n.places.clone(),
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
                 Ok(w) => Some(w),

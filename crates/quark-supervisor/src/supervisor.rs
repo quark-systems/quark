@@ -295,6 +295,7 @@ pub struct Supervisor {
     conversations: Option<Arc<dyn Conversations>>,
     secrets: Option<Arc<dyn crate::Secrets>>,
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
+    hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
@@ -342,12 +343,19 @@ impl Supervisor {
             conversations: None,
             secrets: None,
             memory: None,
+            hosts: None,
             locks: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
             give_backs: Mutex::default(),
             handling: tokio::sync::Mutex::new(handled),
         })
+    }
+
+    /// Where tasks assigned to a worker host launch.
+    pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
+        self.hosts = Some(hosts);
+        self
     }
 
     /// Recovered workers continue their conversation when `conversations`
@@ -640,14 +648,30 @@ impl Supervisor {
             }
         }
 
+        // A worker on a worker host keeps its files there and reaches
+        // quarkd through that host's relay.
+        let place = match &a.host {
+            None => None,
+            Some(h) => Some(
+                self.hosts
+                    .as_ref()
+                    .and_then(|w| w.place(h))
+                    .ok_or_else(|| {
+                        CoreError::Backend(format!("worker host {h} is not connected"))
+                    })?,
+            ),
+        };
         let generation = uuid::Uuid::new_v4().simple().to_string();
-        let dir = self
-            .config
-            .state_dir
+        let dir = place
+            .as_ref()
+            .map_or_else(|| self.config.state_dir.clone(), |p| p.state_dir())
             .join(path_safe(project.as_str()))
             .join(path_safe(task.as_str()))
             .join(&generation);
-        std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        if place.is_none() {
+            std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
+        }
+        let urls = place.as_ref().map(|p| p.worker_urls());
         let steers: Vec<_> = w.undelivered().cloned().collect();
         // A resumed conversation already has its brief, memory included.
         let memory = match resume {
@@ -668,33 +692,48 @@ impl Supervisor {
             note,
             steers: &steers,
             extra_env: &env,
-            urls: self.config.worker_urls.as_ref(),
+            urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             resume,
         })?;
         let brief_path = dir.join(launch::BRIEF_FILE);
-        std::fs::write(&brief_path, &plan.brief).map_err(|e| io(&brief_path, e))?;
+        match &place {
+            Some(p) => p.write_private(&brief_path, plan.brief.as_bytes()).await?,
+            None => std::fs::write(&brief_path, &plan.brief).map_err(|e| io(&brief_path, e))?,
+        }
 
         // Claude Code opens a new worktree on its trust question, where the
-        // brief's Enter means "No, exit".
-        if let Err(e) = quark_harness::prepare_folder(
-            &manifest,
-            &worktree.path,
-            &plan.env,
-            self.config.agent_home.as_deref(),
-        ) {
-            tracing::warn!(%project, %task, error = %e, "could not pre-trust the worker's worktree");
-        }
-        for warning in quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref())
-        {
-            tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
-        }
-        // A brief is confirmed by the busy hook only when that hook can
-        // reach quarkd; otherwise waiting for it always times out.
-        let hooks_live = quark_harness::hooks_reach_quark(
-            &manifest,
-            &plan.env,
-            self.config.agent_home.as_deref(),
-        ) != Some(false);
+        // brief's Enter means "No, exit". A brief is confirmed by the busy
+        // hook only when that hook can reach quarkd; otherwise waiting for
+        // it always times out.
+        let hooks_live = match &place {
+            Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
+                Ok(reach) => reach != Some(false),
+                Err(e) => {
+                    tracing::warn!(%project, %task, error = %e, "could not prepare the worker's harness on its host");
+                    false
+                }
+            },
+            None => {
+                if let Err(e) = quark_harness::prepare_folder(
+                    &manifest,
+                    &worktree.path,
+                    &plan.env,
+                    self.config.agent_home.as_deref(),
+                ) {
+                    tracing::warn!(%project, %task, error = %e, "could not pre-trust the worker's worktree");
+                }
+                for warning in
+                    quark_harness::launch_warnings(&manifest, self.config.agent_home.as_deref())
+                {
+                    tracing::warn!(%project, %task, harness = %manifest.id, "{warning}");
+                }
+                quark_harness::hooks_reach_quark(
+                    &manifest,
+                    &plan.env,
+                    self.config.agent_home.as_deref(),
+                ) != Some(false)
+            }
+        };
         let mut policy = a.policy.clone();
         for p in [&worktree.path, &dir] {
             if !policy.writable.contains(p) {
@@ -704,16 +743,28 @@ impl Supervisor {
         let plan_env = crate::secrets::resolve(plan.env, self.secrets.as_deref())
             .await
             .map_err(CoreError::Invalid)?;
-        let (argv, env) = self
-            .isolation
-            .wrap(&ProcessSpec {
-                argv: plan.argv,
-                cwd: worktree.path.clone(),
-                env: plan_env,
-                mode: a.isolation,
-                policy,
-            })
-            .await?;
+        let (argv, env) = match &place {
+            // Isolation is this machine's; a worker host is the boundary.
+            // The environment goes in a private file, not on tmux's command
+            // line.
+            Some(p) => {
+                let file = dir.join(crate::hosts::ENV_FILE);
+                p.write_private(&file, crate::hosts::env_file(&plan_env)?.as_bytes())
+                    .await?;
+                (crate::hosts::sourced(&file, plan.argv), BTreeMap::new())
+            }
+            None => {
+                self.isolation
+                    .wrap(&ProcessSpec {
+                        argv: plan.argv,
+                        cwd: worktree.path.clone(),
+                        env: plan_env,
+                        mode: a.isolation,
+                        policy,
+                    })
+                    .await?
+            }
+        };
         // The agent's `ready` hook can fire as soon as it starts.
         let before_launch = self.log.head().await?;
         let info = self

@@ -1137,9 +1137,11 @@ dependencies = [
  "async-trait",
  "base64",
  "quark-core",
+ "quark-harness",
  "quark-runtime",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
 ]

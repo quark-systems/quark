@@ -1,0 +1,110 @@
+//! Worker hosts as the supervisor sees them: where a remote worker's
+//! generation files go and how it reaches quarkd
+//! (`docs/engine/remote-workers.md`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use quark_core::{HarnessManifest, HostId, Result};
+
+use crate::launch::WorkerUrls;
+
+/// File the remote launcher sources the worker's environment from, in the
+/// generation directory. It removes it once read.
+pub const ENV_FILE: &str = "env";
+
+/// The worker hosts quarkd is connected to.
+pub trait WorkerHosts: Send + Sync {
+    /// `None` while `host` is not connected.
+    fn place(&self, host: &HostId) -> Option<Arc<dyn HostPlace>>;
+}
+
+/// One connected worker host.
+#[async_trait]
+pub trait HostPlace: Send + Sync {
+    /// Where generations' files live on the host, as the supervisor's
+    /// `state_dir` is here.
+    fn state_dir(&self) -> PathBuf;
+
+    /// Where workers on the host reach the worker protocol.
+    fn worker_urls(&self) -> WorkerUrls;
+
+    /// Write `bytes` to `path` on the host, readable by its user only,
+    /// making its directory (also private) first.
+    async fn write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
+
+    /// Prepare the harness's own config there for `folder` as
+    /// `quark_harness::prepare_folder` does here. `Some(true)` when the
+    /// harness's hooks reach quarkd, as `quark_harness::hooks_reach_quark`.
+    async fn prepare(
+        &self,
+        manifest: &HarnessManifest,
+        folder: &Path,
+        env: &BTreeMap<String, String>,
+    ) -> Result<Option<bool>>;
+}
+
+/// `env` as a file for `sh`'s `.`: one `export K='v'` per line.
+pub fn env_file(env: &BTreeMap<String, String>) -> Result<String> {
+    let mut out = String::new();
+    for (k, v) in env {
+        if k.is_empty()
+            || k.starts_with(|c: char| c.is_ascii_digit())
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(quark_core::CoreError::Invalid(format!(
+                "environment variable name {k:?}"
+            )));
+        }
+        out.push_str(&format!("export {k}='{}'\n", v.replace('\'', r"'\''")));
+    }
+    Ok(out)
+}
+
+/// `argv` started after sourcing and removing `env_file`.
+pub fn sourced(env_file: &Path, argv: Vec<String>) -> Vec<String> {
+    let mut v = vec![
+        "/bin/sh".to_string(),
+        "-c".to_string(),
+        r#"f=$1; shift; . "$f" && rm -f "$f" && exec "$@""#.to_string(),
+        "sh".to_string(),
+        env_file.to_string_lossy().into_owned(),
+    ];
+    v.extend(argv);
+    v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn env_files_quote_values_and_refuse_odd_names() {
+        let mut env = BTreeMap::new();
+        env.insert("A_1".to_string(), "it's $x".to_string());
+        assert_eq!(env_file(&env).unwrap(), "export A_1='it'\\''s $x'\n");
+        env.insert("1A".to_string(), String::new());
+        assert!(env_file(&env).is_err());
+    }
+
+    #[test]
+    fn sourced_commands_run_with_the_env_and_remove_it() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(ENV_FILE);
+        let mut env = BTreeMap::new();
+        env.insert("Q".to_string(), "v w".to_string());
+        std::fs::write(&f, env_file(&env).unwrap()).unwrap();
+        let argv = sourced(
+            &f,
+            vec!["sh".into(), "-c".into(), "printf %s \"$Q\"".into()],
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "v w");
+        assert!(!f.exists());
+    }
+}

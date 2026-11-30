@@ -307,3 +307,41 @@ async fn live_carrier() {
     eprintln!("worker -> quarkd: {:?}", out.stdout_str());
     assert_eq!(out.stdout_str(), "PING", "{}", out.stderr_str());
 }
+
+#[tokio::test]
+async fn prepare_trusts_a_claude_workers_folder_on_the_host() {
+    let link = Link::start(&carrier(), upstream().await).await.unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let manifest = quark_harness::builtin()
+        .iter()
+        .find(|m| {
+            m.hooks
+                .as_ref()
+                .is_some_and(|h| h.install == "claude-settings")
+        })
+        .expect("a Claude Code manifest")
+        .as_ref()
+        .clone();
+    let req = quark_relay::prepare::Request {
+        manifest,
+        folder: folder.path().to_path_buf(),
+        env: [(
+            "CLAUDE_CONFIG_DIR".to_string(),
+            config.path().to_string_lossy().into_owned(),
+        )]
+        .into(),
+    };
+    let out = link
+        .exec(
+            &Cmd::new([env!("CARGO_BIN_EXE_quark-relay"), "prepare"])
+                .stdin(serde_json::to_vec(&req).unwrap()),
+        )
+        .await
+        .unwrap();
+    let answer: quark_relay::prepare::Answer =
+        serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    assert_eq!(answer.error, None);
+    let state = std::fs::read_to_string(config.path().join(".claude.json")).unwrap();
+    assert!(state.contains("hasTrustDialogAccepted"), "{state}");
+}
