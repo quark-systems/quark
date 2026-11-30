@@ -109,7 +109,7 @@ A host takes a new worker only when all of these hold:
 | Check | Default | Where it is set |
 |---|---|---|
 | health is `healthy` (degraded and unreachable hosts take nothing new) | | host registry |
-| the host runs the Project (an empty list runs every Project) | | `Host.projects` |
+| the host runs the Project (an empty list runs every Project not pinned elsewhere; a Project some host lists runs only on the hosts that list it) | | `Host.projects` |
 | fewer workers than `Capacity.max_workers` (0 is no cap) | no cap | `QUARK_MAX_WORKERS` for this host |
 | CPU at most `max_cpu` | 90% | `Limits.host` / `Limits.hosts` |
 | memory pressure at most `max_memory_pressure` | 75% | same |
