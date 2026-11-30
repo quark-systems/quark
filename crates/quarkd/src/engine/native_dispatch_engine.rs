@@ -138,10 +138,7 @@ impl NativeDispatch {
         let roots = Arc::new(Roots::default());
         let accounts = Arc::new(LateAccounts::default());
         let spawner = Arc::new(RecordingSpawner {
-            inner: LocalSpawner {
-                host: parts.host.clone(),
-                supervisor: supervisor.clone(),
-            },
+            inner: LocalSpawner::new(parts.host.clone(), supervisor.clone()),
             failures: Mutex::default(),
         });
         let dispatcher = Dispatcher::open(

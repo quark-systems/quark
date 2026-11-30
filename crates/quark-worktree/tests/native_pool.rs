@@ -72,6 +72,7 @@ impl Fixture {
             repo: self.repo.clone(),
             branch: branch.into(),
             base: None,
+            host: None,
         }
     }
 }

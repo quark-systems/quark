@@ -567,6 +567,7 @@ impl Supervisor {
                         repo: a.repo.clone(),
                         branch: a.branch.clone(),
                         base: a.base.clone(),
+                        host: a.host.clone(),
                     })
                     .await?;
                 self.record(project, task, SupervisorEvent::Worktree { worktree: wt })
@@ -720,6 +721,7 @@ impl Supervisor {
                 argv,
                 env,
                 size: self.config.size,
+                host: a.host.clone(),
             })
             .await?;
         self.record(
@@ -1823,6 +1825,10 @@ impl Supervisor {
             let info = (g.backend == self.sessions.name())
                 .then(|| sessions.get(&g.session))
                 .flatten();
+            // Its host is out of reach: the session may well be running.
+            if info.is_none() && self.sessions.unknown(&g.session) {
+                return Ok(());
+            }
             if !info.is_some_and(|i| i.alive) {
                 let code = info.and_then(|i| i.exit_code);
                 if info.is_some() {

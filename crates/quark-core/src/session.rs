@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{Result, TaskId};
+use crate::{HostId, Result, TaskId};
 
 /// Backend-assigned session id, stable while the session lives.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -24,6 +24,10 @@ pub struct SessionSpec {
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub size: TermSize,
+    /// The worker host to run on; this machine when `None`. Backends that
+    /// serve one machine ignore it; a router sends the session to the host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostId>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -101,6 +105,13 @@ pub trait SessionBackend: Send + Sync {
     async fn snapshot(&self, id: &SessionId) -> Result<Snapshot>;
 
     async fn kill(&self, id: &SessionId) -> Result<()>;
+
+    /// Whether this backend cannot tell right now if session `id` lives (its
+    /// host is out of reach). A session missing from [`Self::list`] and
+    /// `unknown` must not be taken for ended.
+    fn unknown(&self, _id: &SessionId) -> bool {
+        false
+    }
 
     /// Every session this backend knows, including ones that survived a
     /// daemon restart.

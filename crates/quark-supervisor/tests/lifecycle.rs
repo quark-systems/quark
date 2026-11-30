@@ -593,6 +593,7 @@ async fn interrupted_spawn_is_finished_and_orphans_are_killed() {
             argv: vec!["sleep".into(), "30".into()],
             env: Default::default(),
             size: Default::default(),
+            host: None,
         })
         .await
         .unwrap();

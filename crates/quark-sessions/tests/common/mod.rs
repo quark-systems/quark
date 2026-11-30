@@ -12,6 +12,7 @@ pub fn spec(name: &str, argv: &[&str]) -> SessionSpec {
         argv: argv.iter().map(|s| s.to_string()).collect(),
         env: Default::default(),
         size: TermSize { cols: 80, rows: 24 },
+        host: None,
     }
 }
 

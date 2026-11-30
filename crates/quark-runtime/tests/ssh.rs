@@ -131,6 +131,7 @@ async fn tmux_sessions_over_ssh_survive_the_connection() {
         ],
         env: [("GREETING".to_string(), "hi there".to_string())].into(),
         size: TermSize { cols: 100, rows: 30 },
+        host: None,
     };
     let s = tmux.create(&spec).await.unwrap();
     // A second backend over a new "connection" sees the same session.

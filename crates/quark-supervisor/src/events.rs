@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use quark_core::isolation::{IsolationMode, Policy};
 use quark_core::session::SessionId;
 use quark_core::worktree::{ReturnOutcome, Worktree};
-use quark_core::{EventKind, Seq};
+use quark_core::{EventKind, HostId, Seq};
 use serde::{Deserialize, Serialize};
 
 /// The prefix every supervisor event kind starts with.
@@ -42,6 +42,10 @@ pub struct Assignment {
     /// Extra environment, such as the harness's account variable.
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The worker host the task runs on; this machine when `None`. A task
+    /// never moves host (`docs/engine/remote-workers.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostId>,
 }
 
 /// Why a worker generation started.

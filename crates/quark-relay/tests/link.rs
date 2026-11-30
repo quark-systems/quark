@@ -246,6 +246,7 @@ async fn tmux_sessions_run_over_the_relay() {
             ],
             env: Default::default(),
             size: Default::default(),
+            host: None,
         })
         .await
         .unwrap();

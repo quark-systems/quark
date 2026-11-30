@@ -551,6 +551,7 @@ fn bash(task: &str) -> SessionSpec {
         argv: vec!["bash".into(), "--norc".into(), "--noprofile".into()],
         env: [("PS1".to_string(), "$ ".to_string())].into(),
         size: TermSize { cols: 80, rows: 24 },
+        host: None,
     }
 }
 

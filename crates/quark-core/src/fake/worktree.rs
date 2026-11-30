@@ -145,6 +145,7 @@ mod tests {
             repo: "/repo".into(),
             branch: "b".into(),
             base: None,
+            host: None,
         }
     }
 

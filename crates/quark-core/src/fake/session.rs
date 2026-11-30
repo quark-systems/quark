@@ -22,11 +22,19 @@ pub struct Pty {
 #[derive(Debug, Default, Clone)]
 pub struct FakeSessions {
     sessions: Arc<Mutex<BTreeMap<SessionId, Pty>>>,
+    /// Listing fails, as a host out of reach would.
+    fail_list: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FakeSessions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Make [`SessionBackend::list`] fail (or work again).
+    pub fn fail_list(&self, fail: bool) {
+        self.fail_list
+            .store(fail, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn with<T>(&self, id: &SessionId, f: impl FnOnce(&mut Pty) -> T) -> Result<T> {
@@ -121,6 +129,9 @@ impl SessionBackend for FakeSessions {
     }
 
     async fn list(&self) -> Result<Vec<SessionInfo>> {
+        if self.fail_list.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(CoreError::Backend("host out of reach".into()));
+        }
         Ok(self
             .sessions
             .lock()
@@ -146,6 +157,7 @@ mod tests {
                 argv: vec!["sh".into()],
                 env: Default::default(),
                 size: TermSize::default(),
+                host: None,
             })
             .await
             .unwrap();

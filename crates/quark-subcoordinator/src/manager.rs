@@ -801,6 +801,7 @@ impl SubCoordinators {
                 argv,
                 env: env_vars,
                 size: self.config.size,
+                host: None,
             })
             .await?;
         self.record(

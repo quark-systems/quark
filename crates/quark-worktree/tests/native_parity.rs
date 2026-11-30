@@ -396,6 +396,7 @@ async fn shadow_lifecycle_has_no_divergence() {
         repo: fx.repo.clone(),
         branch: branch.into(),
         base: None,
+        host: None,
     };
 
     let one = provider.get(&request("t1", "feat-1")).await.unwrap();

@@ -164,6 +164,7 @@ exit = "/exit"
                 isolation: IsolationMode::Native,
                 policy: Default::default(),
                 env: BTreeMap::new(),
+                host: None,
             },
         }
     }

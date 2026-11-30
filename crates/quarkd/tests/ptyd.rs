@@ -42,6 +42,7 @@ async fn quarkd_serves_the_pty_supervisor() {
             argv: vec!["/bin/sh".into()],
             env: Default::default(),
             size: TermSize { cols: 80, rows: 24 },
+            host: None,
         })
         .await
         .unwrap();

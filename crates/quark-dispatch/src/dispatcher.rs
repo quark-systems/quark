@@ -51,27 +51,48 @@ pub trait Spawner: Send + Sync {
     async fn has(&self, host: &HostId, project: &ProjectId, task: &TaskId) -> Result<bool>;
 }
 
-/// The supervisor of this host. Placements on other hosts are refused
-/// until their runtimes land.
+/// This machine's supervisor, which also runs workers on the worker hosts
+/// it serves (`docs/engine/remote-workers.md`). Placements on any other
+/// host are refused.
 pub struct LocalSpawner {
     pub host: HostId,
     pub supervisor: Arc<Supervisor>,
+    /// Worker hosts this supervisor's sessions and worktrees reach.
+    pub remotes: Arc<std::sync::RwLock<std::collections::BTreeSet<HostId>>>,
+}
+
+impl LocalSpawner {
+    pub fn new(host: HostId, supervisor: Arc<Supervisor>) -> Self {
+        Self {
+            host,
+            supervisor,
+            remotes: Arc::default(),
+        }
+    }
+
+    fn serves(&self, host: &HostId) -> bool {
+        host == &self.host || self.remotes.read().unwrap().contains(host)
+    }
 }
 
 #[async_trait]
 impl Spawner for LocalSpawner {
-    async fn spawn(&self, host: &HostId, request: SpawnRequest) -> Result<()> {
-        if host != &self.host {
+    async fn spawn(&self, host: &HostId, mut request: SpawnRequest) -> Result<()> {
+        if !self.serves(host) {
             return Err(CoreError::Unsupported(format!("spawning on host {host}")));
         }
+        request.assignment.host = (host != &self.host).then(|| host.clone());
         self.supervisor.spawn(request).await.map(drop)
     }
 
     async fn has(&self, host: &HostId, project: &ProjectId, task: &TaskId) -> Result<bool> {
-        if host != &self.host {
+        if !self.serves(host) {
             return Err(CoreError::Unsupported(format!("host {host}")));
         }
-        Ok(self.supervisor.task(project, task).is_some())
+        Ok(self
+            .supervisor
+            .task(project, task)
+            .is_some_and(|(_, w)| w.assignment.host.as_ref().unwrap_or(&self.host) == host))
     }
 }
 
@@ -844,6 +865,8 @@ impl Dispatcher {
                 isolation: r.isolation,
                 policy: r.policy.clone(),
                 env,
+                // The spawner says whether the host is this machine.
+                host: None,
             },
         };
         let (project, task) = key;

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
-use crate::{ProjectId, Result, TaskId};
+use crate::{HostId, ProjectId, Result, TaskId};
 
 /// What a caller wants a worktree for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -24,6 +24,9 @@ pub struct WorktreeRequest {
     pub branch: String,
     /// Commit-ish to start from; the default branch's tip when `None`.
     pub base: Option<String>,
+    /// The worker host the worktree is for; this machine when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<HostId>,
 }
 
 /// A worktree held by a task or a lease.

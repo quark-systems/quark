@@ -12,6 +12,7 @@ pub(crate) fn spec(argv: &[&str]) -> SessionSpec {
         argv: argv.iter().map(|s| s.to_string()).collect(),
         env: [("QUARK_TEST".to_string(), "hello".to_string())].into(),
         size: TermSize { cols: 40, rows: 10 },
+        host: None,
     }
 }
 
