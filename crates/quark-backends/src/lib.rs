@@ -2,8 +2,8 @@
 //! on (`docs/engine/remote-workers.md`).
 //!
 //! A [`Backend`] creates, wakes, hibernates and destroys [`Machine`]s and
-//! says how to reach each one over SSH, so the rest of the engine treats a
-//! machine like any SSH worker host (`quark_runtime::SshRuntime`). What a
+//! gives the carrier command whose stdin and stdout reach a machine, which
+//! quarkd runs `quark-relay` over (`docs/engine/remote-workers.md`). What a
 //! backend can do differs (some keep memory across sleep, some cannot fork),
 //! so each one states its [`Capabilities`] and callers branch on those, never
 //! on the backend's name.
@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::Result;
-use quark_runtime::SshTarget;
+use quark_runtime::Cmd;
 use serde::{Deserialize, Serialize};
 
 /// What a backend's machines can do.
@@ -37,7 +37,7 @@ pub struct Capabilities {
     pub fork: bool,
     /// A machine can be saved as a snapshot that new machines start from.
     pub snapshot: bool,
-    /// Machines are reached over SSH.
+    /// Machines also take SSH (the carrier never needs it).
     pub ssh: bool,
     /// Longest a machine may live, if the provider caps it.
     pub max_lifetime: Option<Duration>,
@@ -122,6 +122,8 @@ pub trait Backend: Send + Sync {
     /// first; absent is fine.
     async fn destroy(&self, name: &str) -> Result<()>;
 
-    /// How to reach a machine over SSH.
-    fn ssh_target(&self, machine: &Machine) -> SshTarget;
+    /// A command that runs `command` on machine `name` with its stdin and
+    /// stdout joined to the caller's, for as long as it runs: the carrier
+    /// `quark-relay` is started over.
+    async fn carrier(&self, name: &str, command: &[String]) -> Result<Cmd>;
 }

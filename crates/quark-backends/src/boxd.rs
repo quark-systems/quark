@@ -8,9 +8,9 @@
 //! stdin and never put on a command line. With no key ([`CliLogin`], or a
 //! [`KeySource`] answering `NotFound`) the CLI uses its own `boxd login`.
 //!
-//! Machines are reached over SSH at `<name>.boxd`, the host alias the CLI
-//! keeps in `~/.ssh/config` once the person has run `boxd login` (which
-//! also links their SSH key; boxd allows that only interactively).
+//! Machines are reached through `boxd machine exec`, which goes through
+//! boxd's API, not SSH: corporate VPNs that block SSH to boxd's high ports
+//! let it through (`docs/engine/remote-workers.md`, "Why not SSH").
 //!
 //! boxd's states map as: pending, starting, migrating and waking are
 //! [`MachineState::Starting`]; suspended (the CLI's "standby"),
@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quark_core::{CoreError, Result};
-use quark_runtime::{Cmd, Exec, Output, SshTarget};
+use quark_runtime::{Cmd, Exec, Output};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -296,13 +296,32 @@ impl Backend for Boxd {
         Ok(())
     }
 
-    fn ssh_target(&self, machine: &Machine) -> SshTarget {
-        // Other regions' machines are named `<name>.<region>` in the CLI.
-        let host = match self.config.region.as_deref() {
-            None | Some("fra") => format!("{}.boxd", machine.name),
-            Some(r) => format!("{}.{r}.boxd", machine.name),
-        };
-        SshTarget::new(host)
+    /// `boxd machine exec <name> [--region r] -- <command>` in plain mode
+    /// (`--json` would merge stderr into stdout and buffer the output).
+    /// boxd checks the token when the stream opens, so a stream outlives
+    /// the token's hour.
+    async fn carrier(&self, name: &str, command: &[String]) -> Result<Cmd> {
+        check_name(name)?;
+        if command.is_empty() {
+            return Err(CoreError::Invalid("empty carrier command".into()));
+        }
+        let token = self.token().await?;
+        let mut argv = vec![
+            self.config.cli.clone(),
+            "machine".into(),
+            "exec".into(),
+            name.into(),
+        ];
+        if let Some(r) = &self.config.region {
+            argv.extend(["--region".into(), r.clone()]);
+        }
+        argv.push("--".into());
+        argv.extend(command.iter().cloned());
+        let mut cmd = Cmd::new(argv);
+        if let Some(t) = token {
+            cmd = cmd.env("BOXD_TOKEN", t);
+        }
+        Ok(cmd)
     }
 }
 
@@ -604,7 +623,15 @@ mod tests {
             fake.lines()[1],
             "boxd machine new quark-t1 --vcpu 4 --from-snapshot quark-worker --label quark/task=t1 --json --region nyc"
         );
-        assert_eq!(b.ssh_target(&m).destination, "quark-t1.nyc.boxd");
+        let c = b
+            .carrier(&m.name, &["quark-relay".into(), "serve".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            c.argv.join(" "),
+            "boxd machine exec quark-t1 --region nyc -- quark-relay serve"
+        );
+        assert_eq!(c.env.get("BOXD_TOKEN").map(String::as_str), Some("jwt-1"));
     }
 
     #[tokio::test]
