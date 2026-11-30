@@ -9,8 +9,8 @@
 //!
 //! Session ids are the session names, which stay stable across a tmux
 //! server's lifetime. There is no live output stream over a runtime yet:
-//! [`SessionBackend::attach`] is unsupported and viewers poll
-//! [`SessionBackend::snapshot`].
+//! [`SessionBackend::attach`] polls the screen every [`POLL_EVERY`] and
+//! sends a repaint when it changed.
 //!
 //! Needs tmux 3.2 or later (`new-session -e`).
 
@@ -18,7 +18,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use quark_core::session::{
-    OutputStream, SessionBackend, SessionId, SessionInfo, SessionSpec, Snapshot, TermSize,
+    Output as Chunk, OutputStream, SessionBackend, SessionId, SessionInfo, SessionSpec, Snapshot,
+    TermSize,
 };
 use quark_core::{CoreError, Result};
 
@@ -54,6 +55,34 @@ impl TmuxSessions {
         let mut cmd = Cmd::new(argv);
         cmd.stdin = stdin;
         self.exec.run(&cmd).await
+    }
+
+    /// The session's screen as terminal output: a reset, the lines (with
+    /// the history when `history`), then the cursor put back.
+    async fn screen(&self, id: &SessionId, history: bool) -> Result<Screen> {
+        let target = Self::target(id);
+        let mut args = vec![
+            "display-message",
+            "-p",
+            "-t",
+            &target,
+            "#{pane_dead} #{cursor_x} #{cursor_y}",
+            ";",
+            "capture-pane",
+            "-p",
+            "-e",
+            "-t",
+            &target,
+        ];
+        if history {
+            args.extend(["-S", "-"]);
+        }
+        let out = self.tmux(&args, None).await?;
+        if missing(&out) {
+            return Err(CoreError::NotFound(format!("session {}", id.0)));
+        }
+        let out = out.check(&format!("reading session {}", id.0))?;
+        Ok(repaint(&out.stdout))
     }
 
     /// Whether session `name` exists and its program has ended.
@@ -164,10 +193,18 @@ impl SessionBackend for TmuxSessions {
         })
     }
 
-    async fn attach(&self, _id: &SessionId) -> Result<Box<dyn OutputStream>> {
-        Err(CoreError::Unsupported(
-            "live output from tmux over a runtime; poll snapshot".into(),
-        ))
+    /// Over a runtime there is no live stream, so the screen is polled: the
+    /// first chunk is the whole history, each later one a repaint of the
+    /// visible screen whenever it changed.
+    async fn attach(&self, id: &SessionId) -> Result<Box<dyn OutputStream>> {
+        let first = self.screen(id, true).await?;
+        Ok(Box::new(Poll {
+            sessions: self.clone(),
+            id: id.clone(),
+            first: Some(first.bytes.clone()),
+            last: Vec::new(),
+            ended: false,
+        }))
     }
 
     async fn input(&self, id: &SessionId, bytes: &[u8]) -> Result<()> {
@@ -279,6 +316,81 @@ impl SessionBackend for TmuxSessions {
     }
 }
 
+/// A polled screen.
+struct Screen {
+    dead: bool,
+    bytes: Vec<u8>,
+}
+
+/// `display-message` then `capture-pane` output as a repaint.
+fn repaint(out: &[u8]) -> Screen {
+    let split = out.iter().position(|b| *b == b'\n').unwrap_or(out.len());
+    let head = String::from_utf8_lossy(&out[..split]).into_owned();
+    let mut f = head.split_whitespace();
+    let dead = f.next() == Some("1");
+    let x: u32 = f.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let y: u32 = f.next().and_then(|n| n.parse().ok()).unwrap_or(0);
+    let mut body = out.get(split + 1..).unwrap_or_default();
+    // The last line's newline would scroll the screen by one.
+    if body.last() == Some(&b'\n') {
+        body = &body[..body.len() - 1];
+    }
+    let mut bytes = b"\x1b[H\x1b[2J\x1b[3J".to_vec();
+    for (i, line) in body.split(|b| *b == b'\n').enumerate() {
+        if i > 0 {
+            bytes.extend_from_slice(b"\r\n");
+        }
+        bytes.extend_from_slice(line);
+    }
+    bytes.extend_from_slice(format!("\x1b[0m\x1b[{};{}H", y + 1, x + 1).as_bytes());
+    Screen { dead, bytes }
+}
+
+/// How often an attached tmux session's screen is read again.
+pub const POLL_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// [`TmuxSessions::attach`]'s stream.
+struct Poll {
+    sessions: TmuxSessions,
+    id: SessionId,
+    first: Option<Vec<u8>>,
+    last: Vec<u8>,
+    ended: bool,
+}
+
+#[async_trait]
+impl OutputStream for Poll {
+    async fn next(&mut self) -> Option<Chunk> {
+        if let Some(data) = self.first.take() {
+            return Some(Chunk::Bytes { data });
+        }
+        if self.ended {
+            return None;
+        }
+        loop {
+            tokio::time::sleep(POLL_EVERY).await;
+            match self.sessions.screen(&self.id, false).await {
+                Ok(s) if s.dead => {
+                    self.ended = true;
+                    return Some(Chunk::Exited { code: None });
+                }
+                Ok(s) if s.bytes != self.last => {
+                    self.last = s.bytes.clone();
+                    return Some(Chunk::Bytes { data: s.bytes });
+                }
+                Ok(_) => {}
+                Err(CoreError::NotFound(_)) => {
+                    self.ended = true;
+                    return Some(Chunk::Exited { code: None });
+                }
+                // Unknown: the stream breaks off and the viewer opens it
+                // again, rather than calling the session over.
+                Err(_) => return None,
+            }
+        }
+    }
+}
+
 /// One `list-sessions` line. A dead pane's exit status is best effort:
 /// tmux sometimes marks a pane dead without ever recording its status or
 /// signal, so an exited session can report no code.
@@ -311,6 +423,14 @@ mod tests {
         assert_eq!((s.alive, s.exit_code), (false, Some(5)));
         let s = parse_session("a|b|1|0").unwrap();
         assert_eq!((s.name.as_str(), s.exit_code), ("a|b", Some(0)));
+    }
+
+    #[test]
+    fn screens_repaint_with_the_cursor_put_back() {
+        let s = repaint(b"0 3 1\nab\ncd\n");
+        assert!(!s.dead);
+        assert_eq!(s.bytes, b"\x1b[H\x1b[2J\x1b[3Jab\r\ncd\x1b[0m\x1b[2;4H");
+        assert!(repaint(b"1 0 0\n").dead);
     }
 
     #[test]

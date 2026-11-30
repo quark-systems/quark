@@ -155,10 +155,12 @@ OAuth files are never copied.
 
 ## Terminals
 
-`TmuxSessions::attach` is unsupported over a runtime. The app's terminal
-for a remote worker polls `snapshot` (about 4 per second while a viewer is
-open) and sends keys through `input`; over the relay these are cheap
-channel calls, not new execs. Live streaming arrives with `quark-ptyd` on
+`TmuxSessions::attach` polls the screen over the runtime: the first chunk
+is the history, then a repaint of the visible screen whenever it changed,
+read every 250 ms while a viewer is attached. Each read is one relay exec,
+so with a corporate VPN in the path (about 0.7–0.9 s a round trip on the
+first live run) a remote terminal refreshes about once a second. Keys go
+through `input`. Live streaming arrives with `quark-ptyd` on
 nodes (6.2).
 
 ## Gates and landing
