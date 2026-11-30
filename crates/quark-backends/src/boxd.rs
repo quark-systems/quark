@@ -5,15 +5,19 @@
 //! behind the same [`Backend`] later. The account's API key (`bxd_…`) is
 //! exchanged for a one-hour token (`POST /api/v1/auth/token`) that the CLI
 //! reads from `BOXD_TOKEN`; the key itself is sent only on that request's
-//! stdin and never put on a command line.
+//! stdin and never put on a command line. With no key ([`CliLogin`], or a
+//! [`KeySource`] answering `NotFound`) the CLI uses its own `boxd login`.
 //!
 //! Machines are reached over SSH at `<name>.boxd`, the host alias the CLI
 //! keeps in `~/.ssh/config` once the person has run `boxd login` (which
 //! also links their SSH key; boxd allows that only interactively).
 //!
-//! boxd's states map as: pending, starting and migrating are
-//! [`MachineState::Starting`]; suspended (the CLI's "standby") and
-//! hibernated are [`MachineState::Sleeping`].
+//! boxd's states map as: pending, starting, migrating and waking are
+//! [`MachineState::Starting`]; suspended (the CLI's "standby"),
+//! hibernating and hibernated are [`MachineState::Sleeping`]. Shapes
+//! checked against boxd 0.3.10: `machine list` entries carry no `id`,
+//! `machine new` prints no status, and a missing machine is a plain-text
+//! error on stderr even with `--json`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,6 +45,16 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 #[async_trait]
 pub trait KeySource: Send + Sync {
     async fn key(&self) -> Result<String>;
+}
+
+/// No key: the CLI uses the person's own `boxd login`.
+pub struct CliLogin;
+
+#[async_trait]
+impl KeySource for CliLogin {
+    async fn key(&self) -> Result<String> {
+        Err(CoreError::NotFound("boxd API key".into()))
+    }
 }
 
 /// A key held in memory, for tests and for `BOXD_API_KEY`.
@@ -96,14 +110,20 @@ impl Boxd {
         }
     }
 
-    async fn token(&self) -> Result<String> {
+    /// A token for the key, or `None` when there is no key and the CLI's
+    /// own `boxd login` is used instead.
+    async fn token(&self) -> Result<Option<String>> {
         let mut held = self.token.lock().await;
         if let Some((t, at)) = held.as_ref() {
             if at.elapsed() < TOKEN_TTL {
-                return Ok(t.clone());
+                return Ok(Some(t.clone()));
             }
         }
-        let key = self.key.key().await?;
+        let key = match self.key.key().await {
+            Ok(k) => k,
+            Err(CoreError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
         let body = serde_json::json!({ "api_key": key }).to_string();
         let out = self
             .exec
@@ -132,7 +152,7 @@ impl Boxd {
         let t: TokenResponse = serde_json::from_slice(&out.stdout)
             .map_err(|e| CoreError::Backend(format!("boxd token response: {e}")))?;
         *held = Some((t.token.clone(), Instant::now()));
-        Ok(t.token)
+        Ok(Some(t.token))
     }
 
     /// `boxd <args> --json [--region r]` with the token in its environment.
@@ -145,9 +165,11 @@ impl Boxd {
         if let Some(r) = &self.config.region {
             argv.extend(["--region".into(), r.clone()]);
         }
-        self.exec
-            .run(&Cmd::new(argv).env("BOXD_TOKEN", token).timeout(timeout))
-            .await
+        let mut cmd = Cmd::new(argv).timeout(timeout);
+        if let Some(t) = token {
+            cmd = cmd.env("BOXD_TOKEN", t);
+        }
+        self.exec.run(&cmd).await
     }
 
     async fn machine_cmd(&self, verb: &str, name: &str) -> Result<()> {
@@ -186,14 +208,31 @@ impl Backend for Boxd {
         if let Some(image) = &spec.image {
             args.extend(["--from-snapshot", image.as_str()]);
         }
+        let labels: Vec<String> = spec
+            .labels
+            .iter()
+            .map(|(k, v)| {
+                check_label(k)?;
+                Ok(format!("{k}={v}"))
+            })
+            .collect::<Result<_>>()?;
+        for l in &labels {
+            args.extend(["--label", l.as_str()]);
+        }
         let out = self
             .cli(&args, CREATE_TIMEOUT)
             .await?
             .check(&format!("creating boxd machine {}", spec.name))?;
-        let mut m = parse_machine(&json(&out)?)?;
-        // The CLI takes no labels; keep the caller's on the record.
-        m.labels = spec.labels.clone();
-        Ok(m)
+        // `new` prints no status or size; read the machine back for them.
+        let made = parse_machine(&json(&out)?)?;
+        match self.get(&spec.name).await {
+            Ok(Some(m)) => Ok(m),
+            _ => Ok(Machine {
+                state: MachineState::Starting,
+                labels: spec.labels.clone(),
+                ..made
+            }),
+        }
     }
 
     async fn get(&self, name: &str) -> Result<Option<Machine>> {
@@ -282,9 +321,24 @@ fn check_name(name: &str) -> Result<()> {
     }
 }
 
+/// boxd 0.3.10 says `error: no machine "<name>" in <region>`, on stderr
+/// as plain text even with `--json`.
 fn not_found(out: &Output) -> bool {
     let e = format!("{} {}", out.stderr_str(), out.stdout_str()).to_lowercase();
-    e.contains("not found") || e.contains("no such machine") || e.contains("notfound")
+    e.contains("no machine \"") || e.contains("not found") || e.contains("notfound")
+}
+
+/// boxd label keys: lowercase a-z, 0-9, `.`, `_`, `/`, `-`.
+fn check_label(key: &str) -> Result<()> {
+    let ok = !key.is_empty()
+        && key.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '_' | '/' | '-')
+        });
+    if ok {
+        Ok(())
+    } else {
+        Err(CoreError::Invalid(format!("boxd label key {key:?}")))
+    }
 }
 
 fn json(out: &Output) -> Result<Value> {
@@ -323,9 +377,14 @@ fn parse_machine(v: &Value) -> Result<Machine> {
 
 fn state(s: Option<&str>) -> MachineState {
     match s.map(str::to_ascii_lowercase).as_deref() {
-        Some("pending" | "starting" | "migrating") => MachineState::Starting,
+        Some("pending" | "starting" | "migrating" | "waking" | "resuming") => {
+            MachineState::Starting
+        }
         Some("running") => MachineState::Running,
-        Some("suspended" | "standby" | "hibernated") => MachineState::Sleeping,
+        // `hibernate` answers `hibernating`, and `get` then says `standby`.
+        Some("suspended" | "standby" | "hibernated" | "hibernating" | "suspending") => {
+            MachineState::Sleeping
+        }
         Some("stopped") => MachineState::Stopped,
         Some("failed") => MachineState::Failed,
         Some("destroyed") => MachineState::Destroyed,
@@ -456,12 +515,25 @@ mod tests {
     async fn missing_machine_is_none_and_destroy_of_it_is_fine() {
         let fake = Fake::new(vec![
             ("curl", ok(TOKEN)),
-            ("machine get", fail("error: machine \"w9\" not found")),
-            ("machine remove", fail("Error: NotFound")),
+            ("machine get", fail("error: no machine \"w9\" in fra")),
+            ("machine remove", fail("error: no machine \"w9\" in fra")),
         ]);
         let b = boxd(fake, None);
         assert_eq!(b.get("w9").await.unwrap(), None);
         b.destroy("w9").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn without_a_key_the_cli_login_is_used() {
+        let fake = Fake::new(vec![(
+            "machine get",
+            ok(r#"{"name":"w1","status":"running"}"#),
+        )]);
+        let b = Boxd::new(fake.clone(), Arc::new(CliLogin), Config::default());
+        b.get("w1").await.unwrap();
+        let seen = fake.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert!(!seen[0].env.contains_key("BOXD_TOKEN"));
     }
 
     #[tokio::test]
@@ -506,7 +578,15 @@ mod tests {
             ("curl", ok(TOKEN)),
             (
                 "machine new",
-                ok(r#"{"name":"quark-t1","id":"x","status":"running"}"#),
+                ok(
+                    r#"{"boot":"3ms","id":"x","name":"quark-t1","paused_automations":0,"source":"standalone","url":"quark-t1.boxd.sh"}"#,
+                ),
+            ),
+            (
+                "machine get",
+                ok(
+                    r#"{"name":"quark-t1","id":"x","status":"running","size":"4 vCPU · 16 GiB","labels":{"quark/task":"t1"},"vcpu":4,"memory_bytes":17179869184}"#,
+                ),
             ),
         ]);
         let b = boxd(fake.clone(), Some("nyc"));
@@ -519,10 +599,10 @@ mod tests {
         spec.labels.insert("quark/task".into(), "t1".into());
         let m = b.create(&spec).await.unwrap();
         assert_eq!(m.labels.get("quark/task").map(String::as_str), Some("t1"));
-        let line = fake.lines().pop().unwrap();
+        assert_eq!((m.state, m.cpus), (MachineState::Running, 4));
         assert_eq!(
-            line,
-            "boxd machine new quark-t1 --vcpu 4 --from-snapshot quark-worker --json --region nyc"
+            fake.lines()[1],
+            "boxd machine new quark-t1 --vcpu 4 --from-snapshot quark-worker --label quark/task=t1 --json --region nyc"
         );
         assert_eq!(b.ssh_target(&m).destination, "quark-t1.nyc.boxd");
     }
@@ -530,7 +610,7 @@ mod tests {
     #[tokio::test]
     async fn list_reads_an_array_or_a_wrapper() {
         for out in [
-            r#"[{"name":"a","status":"running"},{"name":"b","status":"standby"}]"#,
+            r#"[{"name":"a","status":"running","size":"2x8G","url":"a.boxd.sh","source":"standalone","sharing":"private","ttl":"-","labels":{},"delete_at_ms":0,"vcpu":2,"memory_bytes":8589934592},{"name":"b","status":"standby"}]"#,
             r#"{"machines":[{"name":"a","status":"running"},{"name":"b","status":"standby"}]}"#,
         ] {
             let fake = Fake::new(vec![("curl", ok(TOKEN)), ("machine list", ok(out))]);
