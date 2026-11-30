@@ -66,6 +66,19 @@ choice:
 - **Hosted machines on demand.** When no host has room and a backend can
   make more, dispatch asks the backend for a machine (6.4). The PoC uses a
   fixed set of boxd machines.
+- **Backend settings.** Each backend's account settings live in
+  `~/.quark/backends.yaml`, editable later from Settings › Hosts. For boxd:
+  `region` (`nyc` or `fra`; machines go where it says, and Frankfurt adds
+  latency from US machines), default size and snapshot. The API key stays in
+  the Keychain (`quark/backends/boxd`); without one the CLI's own
+  `boxd login` is used.
+
+  ```yaml
+  boxd:
+    region: nyc
+    vcpu: 2
+    snapshot: quark-worker
+  ```
 
 ## Reaching quarkd from a worker host
 
