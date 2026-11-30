@@ -1,0 +1,21 @@
+[package]
+name = "quark-backends"
+description = "Worker backends for the native Quark engine: create, wake, hibernate and destroy the machines remote workers run on, behind one contract. boxd first."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+quark-core.workspace = true
+quark-runtime.workspace = true
+async-trait.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true }
+tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true }

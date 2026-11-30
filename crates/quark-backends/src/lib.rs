@@ -1,0 +1,127 @@
+//! Worker backends: what makes and manages the machines remote workers run
+//! on (`docs/engine/remote-workers.md`).
+//!
+//! A [`Backend`] creates, wakes, hibernates and destroys [`Machine`]s and
+//! says how to reach each one over SSH, so the rest of the engine treats a
+//! machine like any SSH worker host (`quark_runtime::SshRuntime`). What a
+//! backend can do differs (some keep memory across sleep, some cannot fork),
+//! so each one states its [`Capabilities`] and callers branch on those, never
+//! on the backend's name.
+//!
+//! This trait is the published contract for bring-your-own backends: a
+//! driver in this crate ([`boxd`] first) or, later, an external driver
+//! process speaking the same verbs.
+//!
+//! Errors follow `quark_runtime`: an `Err` from a call whose outcome is
+//! unknown (the provider did not answer) is "try again later", never proof
+//! that a machine is gone.
+
+pub mod boxd;
+
+use std::collections::BTreeMap;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use quark_core::Result;
+use quark_runtime::SshTarget;
+use serde::{Deserialize, Serialize};
+
+/// What a backend's machines can do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Capabilities {
+    /// A machine's disk survives sleep and restarts.
+    pub persistent_disk: bool,
+    /// A machine can sleep with its memory kept and wake where it was.
+    pub hibernate: bool,
+    /// A running machine can be copied, processes and all.
+    pub fork: bool,
+    /// A machine can be saved as a snapshot that new machines start from.
+    pub snapshot: bool,
+    /// Machines are reached over SSH.
+    pub ssh: bool,
+    /// Longest a machine may live, if the provider caps it.
+    pub max_lifetime: Option<Duration>,
+}
+
+/// Where a machine is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MachineState {
+    /// Being made or booting.
+    Starting,
+    Running,
+    /// Asleep with memory kept; wakes in moments.
+    Sleeping,
+    /// Off with its disk kept.
+    Stopped,
+    Failed,
+    Destroyed,
+    /// A state this driver does not know.
+    Unknown,
+}
+
+impl MachineState {
+    /// Whether waking it makes sense: it exists and is not running.
+    pub fn wakeable(self) -> bool {
+        matches!(self, MachineState::Sleeping | MachineState::Stopped)
+    }
+}
+
+/// One machine as a backend reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Machine {
+    /// The provider's id, stable for the machine's life.
+    pub id: String,
+    /// Unique among the account's machines.
+    pub name: String,
+    pub state: MachineState,
+    pub cpus: u32,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+    /// The provider's labels, where it keeps them.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+}
+
+/// What a new machine should be.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineSpec {
+    /// Unique among the account's machines.
+    pub name: String,
+    /// The snapshot or image to start from; the provider's default when
+    /// `None`.
+    pub image: Option<String>,
+    pub cpus: Option<u32>,
+    /// Labels to find it by later, such as the Project and task it serves.
+    pub labels: BTreeMap<String, String>,
+}
+
+/// Makes and manages worker machines.
+#[async_trait]
+pub trait Backend: Send + Sync {
+    /// Short name such as `boxd`.
+    fn name(&self) -> &'static str;
+
+    fn capabilities(&self) -> Capabilities;
+
+    async fn create(&self, spec: &MachineSpec) -> Result<Machine>;
+
+    /// `None` when the provider says it has no such machine.
+    async fn get(&self, name: &str) -> Result<Option<Machine>>;
+
+    async fn list(&self) -> Result<Vec<Machine>>;
+
+    /// Wake a sleeping or stopped machine; running is fine.
+    async fn wake(&self, name: &str) -> Result<()>;
+
+    /// Put a machine to sleep, keeping memory where the backend can
+    /// ([`Capabilities::hibernate`]), else stopping it.
+    async fn hibernate(&self, name: &str) -> Result<()>;
+
+    /// Delete a machine and its disk. Callers check its work has landed
+    /// first; absent is fine.
+    async fn destroy(&self, name: &str) -> Result<()>;
+
+    /// How to reach a machine over SSH.
+    fn ssh_target(&self, machine: &Machine) -> SshTarget;
+}

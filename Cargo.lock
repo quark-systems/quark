@@ -998,6 +998,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-backends"
+version = "0.3.2"
+dependencies = [
+ "async-trait",
+ "quark-core",
+ "quark-runtime",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "quark-coordinator"
 version = "0.3.2"
 dependencies = [
