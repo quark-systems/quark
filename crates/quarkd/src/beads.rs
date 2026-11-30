@@ -208,7 +208,7 @@ impl quark_worker::ProjectMemory for WorkerMemory {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         let backend = |m: String| quark_core::CoreError::Backend(format!("bd memories: {m}"));
-        let out = match tokio::time::timeout(PRIME_TIMEOUT, cmd.output()).await {
+        let out = match tokio::time::timeout(PRIME_TIMEOUT, output_retrying_busy(&mut cmd)).await {
             Ok(Ok(out)) => out,
             Ok(Err(e)) => return Err(backend(e.to_string())),
             Err(_) => {
@@ -223,6 +223,23 @@ impl quark_worker::ProjectMemory for WorkerMemory {
             return Err(backend(err.lines().next().unwrap_or("failed").to_string()));
         }
         parse_memories(&out.stdout).map_err(|e| backend(format!("unreadable output: {e}")))
+    }
+}
+
+/// `cmd.output()`, tried again briefly on `ETXTBSY`: a `bd` written just
+/// now (as tests do) can be busy while another thread's freshly forked
+/// child still holds its write handle (as in `quark_runtime`'s local runs).
+async fn output_retrying_busy(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    const TEXT_FILE_BUSY: i32 = 26;
+    let mut tries = 0u64;
+    loop {
+        match cmd.output().await {
+            Err(e) if e.raw_os_error() == Some(TEXT_FILE_BUSY) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10 * tries)).await;
+            }
+            r => return r,
+        }
     }
 }
 
