@@ -35,6 +35,9 @@ pub trait HostPlace: Send + Sync {
     /// making its directory (also private) first.
     async fn write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
 
+    /// Remove `path` on the host; absent is fine.
+    async fn remove(&self, path: &Path) -> Result<()>;
+
     /// Prepare the harness's own config there for `folder` as
     /// `quark_harness::prepare_folder` does here. `Some(true)` when the
     /// harness's hooks reach quarkd, as `quark_harness::hooks_reach_quark`.

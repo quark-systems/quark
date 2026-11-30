@@ -778,7 +778,19 @@ impl Supervisor {
                 size: self.config.size,
                 host: a.host.clone(),
             })
-            .await?;
+            .await;
+        let info = match (info, &place) {
+            (Ok(info), _) => info,
+            // The session never read its environment file; it holds keys.
+            (Err(e), Some(p)) => {
+                let file = dir.join(crate::hosts::ENV_FILE);
+                if let Err(r) = p.remove(&file).await {
+                    tracing::warn!(%project, %task, error = %r, "could not remove the worker's environment file on its host");
+                }
+                return Err(e);
+            }
+            (Err(e), None) => return Err(e),
+        };
         self.record(
             project,
             task,

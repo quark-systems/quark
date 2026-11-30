@@ -209,6 +209,9 @@ struct State {
     known: HashSet<Key>,
     /// Running tasks and the host they run on, from task transitions.
     active: HashMap<Key, HostId>,
+    /// Where each task was last placed. Task events carry the recording
+    /// host (this machine's supervisor), not the worker host it runs on.
+    placed: HashMap<Key, HostId>,
     samples: HashMap<HostId, HostSample>,
     /// Hosts with an open unhealthy decision.
     reported: HashSet<HostId>,
@@ -242,10 +245,13 @@ impl State {
         if kind == kinds::TASK {
             match e.decode::<TaskEvent>() {
                 Ok(TaskEvent::Started { .. }) => {
-                    self.active.insert(key, e.host.clone());
+                    let host = self.placed.get(&key).cloned();
+                    self.active
+                        .insert(key, host.unwrap_or_else(|| e.host.clone()));
                 }
                 Ok(TaskEvent::Completed | TaskEvent::Failed { .. } | TaskEvent::Cancelled) => {
                     self.active.remove(&key);
+                    self.placed.remove(&key);
                 }
                 _ => {}
             }
@@ -286,6 +292,7 @@ impl State {
             }
             DispatchEvent::Held { reason, .. } => p.held = Some(reason),
             DispatchEvent::Placed { host, .. } => {
+                self.placed.insert(key.clone(), host.clone());
                 if let Stage::Chosen { choice } = &p.stage {
                     p.stage = Stage::Placed {
                         choice: choice.clone(),

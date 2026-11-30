@@ -1276,6 +1276,11 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(())
     }
 
+    async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
+        let _ = std::fs::remove_file(path);
+        Ok(())
+    }
+
     async fn prepare(
         &self,
         _: &quark_core::HarnessManifest,

@@ -50,6 +50,13 @@ pub const BACKENDS_FILE: &str = "backends.yaml";
 pub const BOXD_RELAY: &str = "/home/boxd/.quark/bin/quark-relay";
 /// Where `quark-relay` is over SSH, from the login's home.
 pub const SSH_RELAY: &str = ".quark/bin/quark-relay";
+/// Where workers on a host reach quarkd, unless the host says.
+pub const RELAY_PORT: u16 = 47_311;
+
+fn default_relay_port() -> u16 {
+    RELAY_PORT
+}
+
 /// The tmux server workers run in on a worker host.
 pub const TMUX_SOCKET: &str = "quark";
 /// Waits between connection attempts, doubling to the last.
@@ -86,6 +93,10 @@ pub struct HostConfig {
     /// Path of `quark-relay` on the host.
     #[serde(default)]
     pub relay: Option<String>,
+    /// Port on the host's loopback where workers reach quarkd. Fixed, so a
+    /// worker's URLs still work after the link is started again.
+    #[serde(default = "default_relay_port")]
+    pub relay_port: u16,
     /// Projects placed here; empty for any.
     #[serde(default)]
     pub projects: Vec<ProjectId>,
@@ -274,6 +285,15 @@ impl quark_supervisor::HostPlace for Place {
             )
             .await?
             .check(&format!("writing {path}"))?;
+        Ok(())
+    }
+
+    async fn remove(&self, path: &Path) -> quark_core::Result<()> {
+        let path = path.to_string_lossy().into_owned();
+        self.exec
+            .run(&Cmd::new(["rm", "-f", "--", path.as_str()]))
+            .await?
+            .check(&format!("removing {path}"))?;
         Ok(())
     }
 
@@ -495,7 +515,12 @@ impl Connection {
 
     /// Bring the machine up if it is a backend's, then start the relay.
     async fn start_relay(&self) -> anyhow::Result<Arc<Link>> {
-        let command = vec![self.relay.clone(), "serve".into()];
+        let command = vec![
+            self.relay.clone(),
+            "serve".into(),
+            "--listen-port".into(),
+            self.host.relay_port.to_string(),
+        ];
         let carrier = match (&self.reach, &self.backend) {
             (Reach::Machine { machine, .. }, Some(b)) => {
                 self.ensure_machine(b.as_ref(), machine).await?;

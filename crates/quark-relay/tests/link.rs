@@ -345,3 +345,35 @@ async fn prepare_trusts_a_claude_workers_folder_on_the_host() {
     let state = std::fs::read_to_string(config.path().join(".claude.json")).unwrap();
     assert!(state.contains("hasTrustDialogAccepted"), "{state}");
 }
+
+#[tokio::test]
+async fn a_fixed_listen_port_is_taken_over_by_the_next_link() {
+    let port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let carrier = Cmd::new([
+        env!("CARGO_BIN_EXE_quark-relay").to_string(),
+        "serve".into(),
+        "--listen-port".into(),
+        port.to_string(),
+    ]);
+    let up = upstream().await;
+    let first = Link::start(&carrier, up).await.unwrap();
+    assert_eq!(first.listen_port(), port);
+    // The next link starts while the first still holds the port.
+    let next = {
+        let carrier = carrier.clone();
+        tokio::spawn(async move { Link::start(&carrier, up).await })
+    };
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    first.close();
+    let next = next.await.unwrap().unwrap();
+    assert_eq!(next.listen_port(), port);
+    let mut s = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    s.write_all(b"again").await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut back = Vec::new();
+    s.read_to_end(&mut back).await.unwrap();
+    assert_eq!(back, b"AGAIN");
+}

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use quark_core::event::kinds;
@@ -83,6 +84,10 @@ impl TaskDirectory for MemoryTasks {
     }
 }
 
+/// How long a message from a generation not yet bound to its task waits
+/// for its launch to be recorded.
+pub const LAUNCH_GRACE: Duration = Duration::from_secs(5);
+
 /// The [`WorkerProtocol`] every transport feeds.
 ///
 /// `receive` appends a `worker.message` event and only then answers, so an
@@ -154,7 +159,7 @@ impl Recorder {
         &self,
         who: &WorkerIdentity,
     ) -> Result<(ProjectId, BTreeMap<String, String>)> {
-        let binding = self.binding(&who.task).await?;
+        let binding = self.binding_of(&who.task, &who.generation).await?;
         if binding.generation != who.generation {
             return Err(CoreError::Refused(format!(
                 "worker generation {} on task {} was replaced; stop working on it",
@@ -166,6 +171,22 @@ impl Recorder {
             None => BTreeMap::new(),
         };
         Ok((binding.project, memories))
+    }
+
+    /// The task's binding as `generation` sees it. A worker can speak (a
+    /// start-up hook) before its launch is recorded, more so on a worker
+    /// host a round trip away, so a generation not bound yet is given
+    /// [`LAUNCH_GRACE`] to appear before the binding is taken as it stands.
+    async fn binding_of(&self, task: &TaskId, generation: &str) -> Result<Binding> {
+        let deadline = tokio::time::Instant::now() + LAUNCH_GRACE;
+        loop {
+            let found = self.tasks.binding(task).await?;
+            let bound = found.as_ref().is_some_and(|b| b.generation == generation);
+            if bound || tokio::time::Instant::now() >= deadline {
+                return found.ok_or_else(|| CoreError::NotFound(format!("task {task}")));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     /// The task's binding, or `NotFound`.
@@ -181,7 +202,9 @@ impl Recorder {
     /// file, a retried POST) records it once.
     pub async fn receive_as(&self, id: EventId, envelope: WorkerEnvelope) -> Result<EventId> {
         validate(&envelope.message)?;
-        let binding = self.binding(&envelope.task).await?;
+        let binding = self
+            .binding_of(&envelope.task, &envelope.generation)
+            .await?;
         let current = binding.generation == envelope.generation;
         let mut event = NewEvent::typed(
             self.host.clone(),
@@ -295,6 +318,25 @@ pub(crate) mod tests {
         let err = rec.receive(learned("g2")).await.unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)), "{err}");
         assert!(log.events().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_message_before_its_launch_is_recorded_waits_for_it() {
+        let (rec, log, tasks) = setup();
+        let later = tasks.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            later.bind(
+                "t1",
+                Binding {
+                    project: ProjectId::from("p"),
+                    generation: "g3".into(),
+                    hook_events: BTreeMap::new(),
+                },
+            );
+        });
+        rec.receive(learned("g3")).await.unwrap();
+        assert_eq!(log.events().len(), 1);
     }
 
     #[tokio::test]

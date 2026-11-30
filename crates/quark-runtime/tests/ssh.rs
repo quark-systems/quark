@@ -163,6 +163,11 @@ async fn tmux_sessions_over_ssh_survive_the_connection() {
     // tmux records the exit status on a best-effort basis; when it has one,
     // it is the process's.
     assert!(matches!(exited, Some(Some(5)) | Some(None)), "{exited:?}");
+    // A relaunch under the same name replaces the ended session; a live
+    // one is refused.
+    let s = tmux.create(&spec).await.unwrap();
+    wait_for(&tmux, &s.id, "ready hi there").await;
+    assert!(tmux.create(&spec).await.is_err());
     tmux.kill(&s.id).await.unwrap();
     tmux.kill(&s.id).await.unwrap();
     assert!(tmux

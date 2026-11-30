@@ -26,7 +26,7 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let listener = TcpListener::bind(("127.0.0.1", listen_port)).await?;
+    let listener = bind(listen_port).await?;
     let port = listener.local_addr()?.port();
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     let writer = tokio::spawn(async move {
@@ -52,10 +52,20 @@ where
     let runtime = Arc::new(LocalRuntime::new(HostId::from("relay")));
 
     let result = loop {
-        let f = match frame::read(&mut input).await {
-            Ok(Some(f)) => f,
-            Ok(None) => break Ok(()),
-            Err(e) => break Err(e),
+        // quarkd pings every PING_EVERY; a link this quiet is gone even if
+        // the carrier never closed our stdin, and the port must be freed
+        // for the next relay.
+        let f = match tokio::time::timeout(crate::client::PING_DEAD, frame::read(&mut input)).await
+        {
+            Ok(Ok(Some(f))) => f,
+            Ok(Ok(None)) => break Ok(()),
+            Ok(Err(e)) => break Err(e),
+            Err(_) => {
+                break Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "nothing from quarkd; the link is gone",
+                ))
+            }
         };
         match f.kind {
             Kind::Exec => {
@@ -92,6 +102,27 @@ where
     let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     result
 }
+
+/// The listen port. A fixed port may still be held by the relay of a link
+/// that just ended, which lets go once it notices; wait for it a while.
+async fn bind(port: u16) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + BIND_WAIT;
+    loop {
+        match TcpListener::bind(("127.0.0.1", port)).await {
+            Err(e)
+                if port != 0
+                    && e.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Longest to wait for a fixed listen port to come free.
+const BIND_WAIT: Duration = Duration::from_secs(20);
 
 async fn run(runtime: &LocalRuntime, req: ExecRequest) -> ExecResult {
     let mut cmd = Cmd::new(req.argv).timeout(Duration::from_millis(req.timeout_ms.max(1)));

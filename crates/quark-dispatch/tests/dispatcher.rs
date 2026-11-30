@@ -33,8 +33,10 @@ struct FakeHosts {
 #[async_trait]
 impl Spawner for FakeHosts {
     async fn spawn(&self, host: &HostId, request: SpawnRequest) -> Result<()> {
+        // As the one supervisor records it: from this machine, wherever
+        // the worker runs.
         let started = NewEvent::typed(
-            host.clone(),
+            "mac".into(),
             request.project.clone(),
             Some(request.task.clone()),
             kinds::TASK,
@@ -329,6 +331,30 @@ async fn resolves_chooses_an_account_and_places_by_capacity() {
     let t = d.tick().await.unwrap();
     assert_eq!(t.spawned, 1);
     assert!(d.pending().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn workers_count_against_the_host_they_were_placed_on() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let mut remote = host("nyc", 1);
+    remote.projects = vec!["p".into()];
+    rig.hosts.register(remote).await.unwrap();
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    for t in ["t1", "t2"] {
+        d.submit("p".into(), t.into(), request(t)).await.unwrap();
+    }
+    let t = d.tick().await.unwrap();
+    // p is pinned to nyc, which takes one worker: the second waits even
+    // though the Mac has room.
+    assert_eq!((t.spawned, t.held), (1, 1));
+    assert_eq!(rig.fake.spawned.lock().unwrap()[0].0.as_str(), "nyc");
+    d.tick().await.unwrap();
+    assert_eq!(rig.fake.spawned.lock().unwrap().len(), 1);
+    rig.finish("t1").await;
+    assert_eq!(d.tick().await.unwrap().spawned, 1);
 }
 
 #[tokio::test]

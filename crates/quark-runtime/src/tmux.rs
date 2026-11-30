@@ -56,6 +56,18 @@ impl TmuxSessions {
         self.exec.run(&cmd).await
     }
 
+    /// Whether session `name` exists and its program has ended.
+    async fn dead(&self, name: &str) -> Result<bool> {
+        let target = format!("={name}:");
+        let out = self
+            .tmux(
+                &["display-message", "-p", "-t", &target, "#{pane_dead}"],
+                None,
+            )
+            .await?;
+        Ok(out.code == Some(0) && out.stdout_str().trim() == "1")
+    }
+
     fn target(id: &SessionId) -> String {
         format!("={}:", id.0)
     }
@@ -133,9 +145,15 @@ impl SessionBackend for TmuxSessions {
             args.extend(["-e", e]);
         }
         args.push(&command);
-        self.tmux(&args, None)
-            .await?
-            .check(&format!("starting session {}", spec.name))?;
+        let mut out = self.tmux(&args, None).await?;
+        // `remain-on-exit` keeps an ended session under its name; a
+        // relaunch with that name replaces it. A live one is never touched.
+        if out.stderr_str().contains("duplicate session") && self.dead(&spec.name).await? {
+            self.tmux(&["kill-session", "-t", &format!("={}", spec.name)], None)
+                .await?;
+            out = self.tmux(&args, None).await?;
+        }
+        out.check(&format!("starting session {}", spec.name))?;
         Ok(SessionInfo {
             id: SessionId(spec.name.clone()),
             name: spec.name.clone(),
