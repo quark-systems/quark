@@ -232,6 +232,8 @@ pub struct Wiring {
     pub upstream: SocketAddr,
     /// What the supervisor launches remote workers through.
     pub places: Places,
+    /// Where worker host samples are recorded.
+    pub log: Arc<dyn quark_core::EventLog>,
 }
 
 /// Each connected host, as the supervisor launches workers there.
@@ -452,10 +454,14 @@ impl Connection {
                     );
                     self.wiring.worktrees.set_host(
                         id.clone(),
-                        Arc::new(CloneWorktrees::new(rt, self.local.clone())),
+                        Arc::new(CloneWorktrees::new(rt.clone(), self.local.clone())),
                     );
                     self.health(Health::Healthy).await;
-                    link.closed().await;
+                    // Telemetry and health while the link is up.
+                    tokio::select! {
+                        _ = link.closed() => {}
+                        _ = self.watch(rt.as_ref()) => {}
+                    }
                     // A link that went silent is over but its carrier may
                     // still run; end it.
                     link.close();
@@ -476,6 +482,41 @@ impl Connection {
                     failures += 1;
                 }
             }
+        }
+    }
+
+    /// Sample the host every [`SAMPLE_EVERY`] for admission control, and
+    /// mark it degraded while its disk cannot be written (it can then take
+    /// no clone or worker).
+    async fn watch(&self, rt: &dyn Exec) {
+        let mut degraded = false;
+        loop {
+            match sample(rt, &self.host.id).await {
+                Ok((s, writable)) => {
+                    match quark_hosts::recorder::sample_event(&s) {
+                        Ok(e) => {
+                            if let Err(e) = self.wiring.log.append(e).await {
+                                tracing::warn!(host = %self.host.id, error = %e, "could not record a worker host sample");
+                            }
+                        }
+                        Err(e) => tracing::warn!(error = %e, "worker host sample"),
+                    }
+                    if !writable && !degraded {
+                        tracing::warn!(host = %self.host.id, "worker host's disk is read-only");
+                        self.health(Health::Degraded {
+                            reason: "its disk is read-only".into(),
+                        })
+                        .await;
+                    } else if writable && degraded {
+                        self.health(Health::Healthy).await;
+                    }
+                    degraded = !writable;
+                }
+                Err(e) => {
+                    tracing::debug!(host = %self.host.id, error = %e, "worker host sample failed")
+                }
+            }
+            tokio::time::sleep(SAMPLE_EVERY).await;
         }
     }
 
@@ -573,6 +614,65 @@ impl Connection {
     }
 }
 
+/// How often a connected worker host is sampled.
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
+
+/// One Linux host's load, memory and free disk, and whether its home can
+/// be written.
+const SAMPLE_SCRIPT: &str = r#"cpus=$(nproc 2>/dev/null || echo 1)
+read l1 _ < /proc/loadavg
+mt=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+ma=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+df=$(df -Pk "$HOME" | awk 'NR==2{print $4}')
+w=0
+mkdir -p "$HOME/.quark" 2>/dev/null && : > "$HOME/.quark/.probe" 2>/dev/null && rm -f "$HOME/.quark/.probe" && w=1
+echo "$cpus $l1 $mt $ma $df $w""#;
+
+async fn sample(
+    rt: &dyn Exec,
+    host: &HostId,
+) -> anyhow::Result<(quark_core::telemetry::HostSample, bool)> {
+    let out = rt
+        .run(&Cmd::sh(SAMPLE_SCRIPT, Vec::<String>::new()).timeout(Duration::from_secs(20)))
+        .await?
+        .check("sampling the host")?;
+    parse_sample(&out.stdout_str(), host)
+}
+
+fn parse_sample(
+    line: &str,
+    host: &HostId,
+) -> anyhow::Result<(quark_core::telemetry::HostSample, bool)> {
+    let f: Vec<&str> = line.split_whitespace().collect();
+    let [cpus, load, total, avail, free, writable] = f.as_slice() else {
+        bail!("unexpected sample {line:?}");
+    };
+    let cpus: f64 = cpus.parse::<f64>().unwrap_or(1.0).max(1.0);
+    let load: f64 = load.parse().unwrap_or(0.0);
+    let total: u64 = total.parse().unwrap_or(0);
+    let avail: u64 = avail.parse().unwrap_or(0);
+    let free: u64 = free.parse().unwrap_or(0);
+    let used = total.saturating_sub(avail);
+    Ok((
+        quark_core::telemetry::HostSample {
+            host: host.clone(),
+            ts: time::OffsetDateTime::now_utc(),
+            cpu: (load / cpus).min(1.0),
+            memory_used_bytes: used * 1024,
+            memory_total_bytes: total * 1024,
+            memory_pressure: if total == 0 {
+                0.0
+            } else {
+                used as f64 / total as f64
+            },
+            disk_free_bytes: free * 1024,
+            quark_disk: Default::default(),
+            usage: Vec::new(),
+        },
+        *writable == "1",
+    ))
+}
+
 /// `ssh -T` to `dest`, running `command` in its login shell.
 fn ssh_carrier(dest: &str, command: &[String]) -> Cmd {
     let line = quark_runtime::quote::line(command);
@@ -642,6 +742,19 @@ mod tests {
             write(d.path(), HOSTS_FILE, bad);
             assert!(load(d.path()).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn samples_parse_and_say_whether_the_disk_is_writable() {
+        let (s, w) =
+            parse_sample("4 2.0 8000000 6000000 50000000 1\n", &HostId::from("h")).unwrap();
+        assert!(w);
+        assert_eq!(s.cpu, 0.5);
+        assert_eq!(s.memory_total_bytes, 8_000_000 * 1024);
+        assert!((s.memory_pressure - 0.25).abs() < 1e-9);
+        assert_eq!(s.disk_free_bytes, 50_000_000 * 1024);
+        assert!(!parse_sample("4 2.0 8 6 5 0", &HostId::from("h")).unwrap().1);
+        assert!(parse_sample("oops", &HostId::from("h")).is_err());
     }
 
     #[test]
