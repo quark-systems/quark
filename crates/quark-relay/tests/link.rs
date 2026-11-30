@@ -35,6 +35,74 @@ async fn upstream() -> SocketAddr {
     addr
 }
 
+/// A tiny HTTP server standing in for quarkd's worker routes: answers each
+/// request with its body uppercased, without waiting for the client to stop
+/// sending (real HTTP clients never half-close).
+async fn http_upstream() -> SocketAddr {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = s.read(&mut buf).await.unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    let Some(end) = req.windows(4).position(|w| w == b"\r\n\r\n") else {
+                        continue;
+                    };
+                    let head = String::from_utf8_lossy(&req[..end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if req.len() >= end + 4 + len {
+                        break req[end + 4..end + 4 + len].to_ascii_uppercase();
+                    }
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).await.unwrap();
+                s.write_all(&body).await.unwrap();
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test]
+async fn an_http_worker_gets_its_answer_without_half_closing() {
+    if std::process::Command::new("curl")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let link = Link::start(&carrier(), http_upstream().await)
+        .await
+        .unwrap();
+    let out = link
+        .exec(
+            &Cmd::sh(
+                "printf ping | curl -sS --max-time 10 --data-binary @- http://127.0.0.1:$1/",
+                [link.listen_port().to_string()],
+            )
+            .timeout(Duration::from_secs(20)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(out.stdout_str(), "PING", "{}", out.stderr_str());
+}
+
 #[tokio::test]
 async fn commands_run_with_stdin_env_cwd_and_exit_codes() {
     let link = Link::start(&carrier(), upstream().await).await.unwrap();
@@ -206,7 +274,7 @@ async fn live_carrier() {
         return;
     };
     let started = std::time::Instant::now();
-    let link = Link::start(&Cmd::new(line.split_whitespace()), upstream().await)
+    let link = Link::start(&Cmd::new(line.split_whitespace()), http_upstream().await)
         .await
         .unwrap();
     eprintln!(
@@ -230,11 +298,11 @@ async fn live_carrier() {
     let port = link.listen_port().to_string();
     let out = link
         .exec(&Cmd::sh(
-            "printf ping | curl -s --data-binary @- http://127.0.0.1:$1/ || true",
+            "printf ping | curl -sS --max-time 20 --data-binary @- http://127.0.0.1:$1/",
             [port],
         ))
         .await
         .unwrap();
     eprintln!("worker -> quarkd: {:?}", out.stdout_str());
-    assert!(out.stdout_str().contains("PING"));
+    assert_eq!(out.stdout_str(), "PING", "{}", out.stderr_str());
 }
