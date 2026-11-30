@@ -156,10 +156,19 @@ pub fn admit(
         };
     }
 
+    // A Project some host names runs only on the hosts that name it.
+    let pinned = hosts.iter().any(|v| v.host.projects.contains(project));
     let mut refusals = Vec::new();
     // (load, cpu, index, notes)
     let mut fits: Vec<(f64, f64, usize, Vec<String>)> = Vec::new();
     for (i, v) in hosts.iter().enumerate() {
+        if pinned && !v.host.projects.contains(project) {
+            refusals.push(Refusal {
+                host: v.host.id.clone(),
+                reason: format!("is not one of the hosts Project {project} is pinned to"),
+            });
+            continue;
+        }
         match check(project, v, limits, pl, now) {
             Ok((cpu, notes)) => {
                 let running = v.total() as f64;
@@ -374,6 +383,26 @@ mod tests {
         ];
         let a = admit(&"p".into(), &hosts, &Limits::default(), now);
         assert_eq!(a.host().unwrap().as_str(), "b");
+    }
+
+    #[test]
+    fn a_pinned_project_runs_only_on_its_hosts() {
+        let now = OffsetDateTime::now_utc();
+        let mut remote = host("remote", 4);
+        remote.projects = vec!["p".into()];
+        let hosts = vec![
+            view(
+                host("local", 4),
+                Some(sample("local", now, 0.0, 0.0, 100)),
+                &[],
+            ),
+            view(remote, None, &[("p", 3)]),
+        ];
+        let a = admit(&"p".into(), &hosts, &Limits::default(), now);
+        assert_eq!(a.host().unwrap().as_str(), "remote");
+        // Other Projects still go anywhere they fit.
+        let a = admit(&"q".into(), &hosts, &Limits::default(), now);
+        assert_eq!(a.host().unwrap().as_str(), "local");
     }
 
     #[test]

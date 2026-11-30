@@ -1,6 +1,6 @@
 # Remote workers (Phase 6 proof of concept)
 
-Status: proposed, 2026-11-30. Plan: Phase 6 §6a (remote workers on boxd,
+Status: steps 1–4 built (quark#345), live journey next, 2026-11-30. Plan: Phase 6 §6a (remote workers on boxd,
 driven by the local quarkd). Transport decided by Matt 2026-11-30: no SSH
 to boxd machines; everything rides one `boxd machine exec` stream per
 machine, so it works behind corporate VPNs that block SSH.
@@ -83,8 +83,9 @@ behind the contracts it already uses, by routing on the placement, so its
 | `WorktreeProvider` | native worktree pool | `RoutedWorktrees`: local requests go to the pool; a request with a placement goes to `CloneWorktrees` on that host, which clones the repo's `origin` into `~/.quark/work/<task>` over `Exec`, creates the branch from `base`, and on return checks for unpushed work before deleting (`ReturnOutcome::Kept` otherwise). Ids carry the host like sessions. |
 | `Isolation` | Seatbelt / bubblewrap | Not applied on a worker host: the machine is the sandbox. A host can later opt into bubblewrap. |
 | Worker protocol | HTTP on quarkd's loopback port, file fallback | Same HTTP routes reached through the relay's `listen` channel. The status file lives on the host; the file fallback is off for remote workers in the PoC. |
-| Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home, written with `quark_runtime::fs` over `Exec`. The Mac keeps its copy for the brief and records. |
-| Transcripts (`Conversations`) | harness session files on the Mac | Offset reads over `Exec` (`quark_runtime::fs`) from the host's harness home. Resume after a lost session works the same way when the files are there. |
+| Generation state dir | `~/.quark/workers/<project>/<task>/<gen>` on the Mac | The same path under the host's home (`HostPlace::state_dir`), the brief and env file written private (umask 077) over `Exec`. |
+| Harness config | `quark_harness::prepare_folder` (trust, hooks) | `quark-relay prepare` runs the same code on the host, under its home, and says whether the hooks reach quarkd. |
+| Transcripts (`Conversations`) | harness session files on the Mac | Not yet: a lost remote session relaunches fresh instead of resuming. Next: offset reads over `Exec`. |
 
 `SessionSpec` and `WorktreeRequest` gain an optional `host: Option<HostId>`.
 `None` is the local machine, so every existing caller is unchanged.
@@ -96,13 +97,31 @@ health, `Host.projects`, `Capacity.max_workers`, CPU and memory from
 telemetry, least loaded wins. What is missing is everything after the
 choice:
 
-- **Spawner.** `LocalSpawner` refuses placements on other hosts. It becomes
-  a `HostSpawner` that hands any registered worker host's placement to the
-  one supervisor with `SpawnRequest.host` set.
-- **Registration.** Worker hosts come from `~/.quark/hosts.yaml` (a boxd
-  machine name or an SSH target, `max_workers`, the Projects it runs) and register as
-  `RuntimeKind::Ssh` or `Hosted`. Which Projects may use a host is the
-  existing `Host.projects` list.
+- **Spawner.** `LocalSpawner` takes placements on this machine and on
+  every configured worker host (`remotes`), handing them to the one
+  supervisor with `Assignment.host` set.
+- **Registration.** Worker hosts come from `~/.quark/hosts.yaml` and
+  register as `RuntimeKind::Hosted` (a backend's machine) or `Ssh`,
+  unreachable until their relay is up (`quarkd::worker_hosts`). Which
+  Projects may use a host is the existing `Host.projects` list. A Project
+  that some host lists is **pinned**: it runs only on the hosts that list
+  it, so pinning Selah to a boxd host keeps it off the Mac.
+
+  ```yaml
+  hosts:
+    - id: nyc-1
+      backend: boxd
+      machine: quark-nyc-1   # woken if asleep; created if missing
+      projects: [prj_…]
+      max_workers: 4
+      # relay: /home/boxd/.quark/bin/quark-relay  (the default on boxd)
+    - id: devbox
+      ssh: me@devbox        # relay defaults to ~/.quark/bin/quark-relay
+  ```
+
+  The machine needs `quark-relay` (Linux build), `git`, `tmux` and the
+  harnesses at hand. The PoC installs the relay by hand; a release asset
+  and an upload on connect come next.
 - **Telemetry.** A remote host has no sampler of its own: quarkd probes it
   over `Exec` every minute (`quark_runtime::probe` plus `df`/`free`). A host
   with no fresh sample is judged by worker count alone, as today.
@@ -126,10 +145,10 @@ choice:
 ## Credentials
 
 Keys and tokens are resolved on the Mac (`crate::secrets`, quark#228) and
-never land in the session's command line: the launch writes them to a
-0600 env file in the generation's state dir on the host over the relay's
-`exec` stdin,
-and the session command sources then deletes it. Claude Code runs with
+never land in the session's command line: the launch writes the whole
+worker environment to a 0600 `env` file in the generation's state dir on
+the host over the relay's `exec` stdin, and the session command
+(`/bin/sh -c '. env && rm env && exec …'`) sources then deletes it. Claude Code runs with
 `CLAUDE_CODE_OAUTH_TOKEN` from a setup-token; pushes use a fine-grained
 GitHub token in a credential helper scoped to the clone. Subscription
 OAuth files are never copied.
