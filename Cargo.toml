@@ -25,6 +25,7 @@ quark-worktree = { path = "crates/quark-worktree" }
 quark-triggers = { path = "crates/quark-triggers" }
 quark-runtime = { path = "crates/quark-runtime" }
 quark-backends = { path = "crates/quark-backends" }
+quark-relay = { path = "crates/quark-relay" }
 quark-subcoordinator = { path = "crates/quark-subcoordinator" }
 quark-verify = { path = "crates/quark-verify" }
 quark-persona = { path = "crates/quark-persona" }
