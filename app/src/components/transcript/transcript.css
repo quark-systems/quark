@@ -9,7 +9,9 @@
 /* Each row takes the column's width: no percentage padding, which WebKit resolves against
    a different width while sizing the rows than when drawing them, so text overlapped. */
 .chat-log.tx { padding-inline: 16px; gap: 20px; }
-.chat-log.tx > :not(.tx-jump) { width: 100%; max-width: 760px; margin-inline: auto; }
+/* The column follows the window: 760px reads well on a laptop, and wider windows widen it
+   (90% of the pane, up to 1400px) so tables and long answers use the room. */
+.chat-log.tx > :not(.tx-jump) { width: 100%; max-width: max(760px, min(90%, 1400px)); margin-inline: auto; }
 .chat-log .tx-text { font-size: 14px; }
 .chat-log .tx-bubble { font-size: 14px; }
 .tx-author { display: flex; align-items: baseline; gap: 6px; font-size: 12px; color: var(--fg-faint); }
