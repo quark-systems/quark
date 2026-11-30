@@ -20,7 +20,9 @@ fn embedded_quarkbar(exe: &Path) -> Option<PathBuf> {
 }
 
 /// Opens the embedded QuarkBar in the background, unless the app was pointed at another
-/// daemon. Opening a running QuarkBar does nothing, so this runs on every launch.
+/// daemon. Opening a running QuarkBar does nothing, and beside another copy (a build from
+/// source) the older build quits (mac/Sources/QuarkMenuBar/SingleInstance.swift), so this
+/// runs on every launch.
 pub fn start_quarkbar(_app: &AppHandle) {
     if !cfg!(target_os = "macos") || std::env::var_os("QUARK_DAEMON").is_some() {
         return;

@@ -9,6 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: StatusItemController!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before anything else, so a copy that quits never shows an icon, notifies, or
+        // makes itself a login item. A link it was opened with has been passed on by now.
+        guard SingleInstance.claim() else { return NSApp.terminate(nil) }
         store = Store()
         daemon = Daemon(store: store)
         notifier = Notifier(store: store)

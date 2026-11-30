@@ -17,6 +17,11 @@ page lists every merged pull request.
   blocked, which wakes the coordinator. See
   [Stalled workers](docs/engine/supervision.md#stalled-workers).
 
+### Fixed
+
+- Only one QuarkBar runs at a time. With a build from source and an installed Quark on the same
+  Mac, opening Quark or clicking a notification started a second one; now the newer build stays.
+
 ## 0.3.2
 
 ### Added

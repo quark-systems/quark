@@ -39,6 +39,9 @@ something quarkd doesn't answer yet, add it to quarkd, not here.
   quarkd leave it. quarkd runs from a login
   shell, so it finds tmux, gh and the harness CLIs. Its output goes to
   `~/Library/Logs/Quark/quarkd.log`.
+- **One at a time:** when two copies run (the one inside Quark.app and a build
+  from source), the newer build stays and the other quits. With the same
+  build, the one already running stays.
 - **Address:** QuarkBar talks to `QUARK_DAEMON` when that is set, as the
   desktop app does, and otherwise to `http://127.0.0.1:7380`.
 

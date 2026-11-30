@@ -167,4 +167,22 @@ final class QuarkKitTests: XCTestCase {
         XCTAssertEqual(projectSections(status.projects, collections: collections, grouped: false).map(\.name), [nil])
         XCTAssertEqual(projectSections(status.projects, collections: [], grouped: true).first?.projects.count, 3)
     }
+
+    func testOneBarStays() {
+        let t = Date(timeIntervalSince1970: 1000)
+        func bar(_ pid: Int32, build: Int, at launched: Date?) -> BarInstance {
+            BarInstance(pid: pid, build: build, launched: launched)
+        }
+        // The newer build stays, whichever opened first.
+        XCTAssertTrue(bar(2, build: 375, at: t + 60).outranks(bar(1, build: 372, at: t)))
+        XCTAssertFalse(bar(2, build: 372, at: t + 60).outranks(bar(1, build: 375, at: t)))
+        // The same build: the one already running stays.
+        XCTAssertTrue(bar(2, build: 372, at: t).outranks(bar(1, build: 372, at: t + 60)))
+        // Exactly one of any two stays, also when launched together or with no launch date.
+        for (a, b) in [(bar(1, build: 1, at: t), bar(2, build: 1, at: t)),
+                       (bar(1, build: 1, at: nil), bar(2, build: 1, at: nil)),
+                       (bar(1, build: 1, at: nil), bar(2, build: 1, at: t))] {
+            XCTAssertNotEqual(a.outranks(b), b.outranks(a))
+        }
+    }
 }
