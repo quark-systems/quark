@@ -173,6 +173,11 @@ impl NativeDispatch {
 
     /// Where pool accounts come from. Until it is set, every worker runs
     /// under its harness's default configuration.
+    /// Hosts besides this one that tasks may be spawned on.
+    pub fn worker_hosts(&self) -> Arc<std::sync::RwLock<std::collections::BTreeSet<HostId>>> {
+        self.spawner.inner.remotes.clone()
+    }
+
     pub fn set_accounts(&self, accounts: Arc<dyn Accounts>) {
         if self.accounts.0.set(accounts).is_err() {
             tracing::warn!("dispatch accounts were already set");

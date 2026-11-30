@@ -616,7 +616,11 @@ impl Supervisor {
             .worktree
             .clone()
             .ok_or_else(|| CoreError::Invalid(format!("task {task} has no worktree")))?;
-        assert_isolated(&worktree.path, &a.repo)?;
+        // A worker host's clone is its own repository, not a linked
+        // worktree of this machine's checkout.
+        if a.host.is_none() {
+            assert_isolated(&worktree.path, &a.repo)?;
+        }
 
         if let Some(model) = model.as_deref() {
             match quark_harness::catalog::check(&manifest, model, quark_harness::catalog::TIMEOUT)
