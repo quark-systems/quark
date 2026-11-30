@@ -60,7 +60,7 @@ pub async fn ingest(
     body: &Value,
     id: Option<EventId>,
 ) -> Result<EventId> {
-    let binding = recorder.binding(&who.task).await?;
+    let binding = recorder.binding_of(&who.task, &who.generation).await?;
     let message = hook_message(&binding.hook_events, event, body)?;
     recorder
         .receive_as(

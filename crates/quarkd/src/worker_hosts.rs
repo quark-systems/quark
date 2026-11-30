@@ -456,6 +456,9 @@ impl Connection {
                     );
                     self.health(Health::Healthy).await;
                     link.closed().await;
+                    // A link that went silent is over but its carrier may
+                    // still run; end it.
+                    link.close();
                     tracing::warn!(host = %id, "worker host link ended; reconnecting");
                     self.wiring.places.0.write().unwrap().remove(&id);
                     self.wiring.sessions.unset_host(&id);

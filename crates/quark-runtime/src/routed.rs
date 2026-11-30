@@ -188,6 +188,15 @@ impl SessionBackend for RoutedSessions {
                 }
             }
         }
+        // A host that is not served right now (its link is down) still has
+        // its sessions; report them as last seen.
+        let served: BTreeSet<HostId> = self.hosts.read().unwrap().keys().cloned().collect();
+        let dark: Vec<HostId> = self.dark.lock().unwrap().iter().cloned().collect();
+        for host in dark.into_iter().filter(|h| !served.contains(h)) {
+            if let Some(list) = self.last.lock().unwrap().get(&host) {
+                all.extend(list.iter().cloned());
+            }
+        }
         Ok(all)
     }
 }
@@ -252,6 +261,8 @@ mod tests {
 
         r.unset_host(&m1);
         assert!(r.unknown(&b.id));
+        // Its sessions are still listed while it is away.
+        assert!(r.list().await.unwrap().iter().any(|s| s.id == b.id));
         assert!(r.snapshot(&b.id).await.is_err());
     }
 

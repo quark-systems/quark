@@ -177,7 +177,7 @@ impl Recorder {
     /// start-up hook) before its launch is recorded, more so on a worker
     /// host a round trip away, so a generation not bound yet is given
     /// [`LAUNCH_GRACE`] to appear before the binding is taken as it stands.
-    async fn binding_of(&self, task: &TaskId, generation: &str) -> Result<Binding> {
+    pub async fn binding_of(&self, task: &TaskId, generation: &str) -> Result<Binding> {
         let deadline = tokio::time::Instant::now() + LAUNCH_GRACE;
         loop {
             let found = self.tasks.binding(task).await?;

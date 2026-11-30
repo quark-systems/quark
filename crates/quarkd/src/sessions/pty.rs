@@ -423,6 +423,10 @@ async fn pump_once(
         }
     };
     let Some(info) = info.filter(|i| i.alive) else {
+        // A worker host out of reach has not ended its sessions: try again.
+        if backend.unknown(session) {
+            return Pumped::Broken { streamed: false };
+        }
         return Pumped::Exited;
     };
     match hub.upgrade() {
@@ -433,7 +437,7 @@ async fn pump_once(
     let size = backend.snapshot(session).await.ok().map(|s| s.size);
     let mut stream = match backend.attach(session).await {
         Ok(s) => s,
-        Err(CoreError::NotFound(_)) => return Pumped::Exited,
+        Err(CoreError::NotFound(_)) if !backend.unknown(session) => return Pumped::Exited,
         Err(e) => {
             tracing::debug!(terminal = %terminal_id, error = %e, "PTY attach failed");
             return Pumped::Broken { streamed: false };
