@@ -904,12 +904,20 @@ test("accounts: add a second Claude account and see both with health and quota",
   // Both Claude accounts, each with health and quota; the new one's quota streams in.
   const rows = claude.getByTestId("account-row");
   await expect(rows).toHaveCount(2);
-  const work = rows.filter({ hasText: "Work" });
+  const work = rows.filter({ hasText: "/home/demo/.claude-work" });
   await expect(work).toContainText("/home/demo/.claude-work");
   await expect(work.getByTestId("account-health")).toHaveText("Logged in");
   await expect(work.locator(".pill.accent")).toHaveText("max");
   await expect(work.getByTestId("account-quota")).toContainText("100% left");
   await expect(rows.first().getByTestId("account-quota")).toContainText("62% left");
+
+  // Each account keeps its own token for worker hosts; only its last four characters show.
+  const hostToken = work.locator(".kept-token");
+  await hostToken.getByRole("button", { name: "Set host token" }).click();
+  await hostToken.getByLabel("host token").fill("sk-ant-oat01-demo9876");
+  await hostToken.getByRole("button", { name: "Save" }).click();
+  await expect(hostToken).toContainText("Kept, ends in 9876");
+  await expect(rows.first().locator(".kept-token")).toContainText("No host token");
 
   // The same directory again is refused with the daemon's message.
   await form.getByLabel("Config directory").fill("/home/demo/.claude-work");
