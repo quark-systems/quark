@@ -35,6 +35,12 @@ use tokio::task::AbortHandle;
 
 use super::{check_seq, Chunk, SessionError};
 
+/// How often an ended session the engine still names is looked at again.
+#[cfg(not(test))]
+const RECHECK_ENDED: std::time::Duration = std::time::Duration::from_secs(5);
+#[cfg(test)]
+const RECHECK_ENDED: std::time::Duration = std::time::Duration::from_millis(200);
+
 /// What starts a PTY endpoint.
 pub const PREFIX: &str = "pty:";
 
@@ -64,9 +70,11 @@ pub(super) struct PtyHub {
 #[derive(Default)]
 struct State {
     routes: HashMap<String, Route>,
-    /// Sessions whose program exited, with their Project. They are not
-    /// attached again while the engine still names them.
-    ended: HashMap<SessionId, String>,
+    /// Sessions whose program exited, with their Project and when. They
+    /// are not attached again while the engine still names them, except to
+    /// look again every [`RECHECK_ENDED`]: a tmux session on a worker host
+    /// keeps its id (the task's name) when the worker is relaunched.
+    ended: HashMap<SessionId, (String, std::time::Instant)>,
     /// Bumped on every attach; a stream forwards only while its route
     /// carries its epoch.
     epoch: u64,
@@ -139,8 +147,10 @@ impl PtyHub {
                 }
                 keep
             });
-            st.ended
-                .retain(|s, p| p != project_id || tasks.iter().any(|(_, t)| t == s));
+            st.ended.retain(|s, (p, at)| {
+                p != project_id
+                    || (tasks.iter().any(|(_, t)| t == s) && at.elapsed() < RECHECK_ENDED)
+            });
             for (id, session) in tasks {
                 // A terminal another Project already has stays with it.
                 if st.routes.contains_key(&id) || st.ended.contains_key(&session) {
@@ -263,7 +273,8 @@ impl PtyHub {
         let (session, project) = (route.session.clone(), route.terminal.project_id.clone());
         st.routes.remove(terminal_id);
         if exited {
-            st.ended.insert(session, project);
+            st.ended
+                .insert(session, (project, std::time::Instant::now()));
         }
     }
 
@@ -553,6 +564,78 @@ mod tests {
                 pid: Some(4242),
             }])
         }
+    }
+
+    /// One session that has ended until `alive` is set: a tmux session
+    /// relaunched under the same name.
+    #[derive(Default)]
+    struct Reused {
+        alive: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl SessionBackend for Reused {
+        fn name(&self) -> &'static str {
+            "reused"
+        }
+        async fn create(&self, _: &SessionSpec) -> quark_core::Result<SessionInfo> {
+            Err(CoreError::Unsupported("not in this test".into()))
+        }
+        async fn attach(&self, _: &SessionId) -> quark_core::Result<Box<dyn OutputStream>> {
+            Ok(Box::new(Script {
+                chunks: vec![b"back".to_vec()].into_iter(),
+                stay: true,
+            }))
+        }
+        async fn input(&self, _: &SessionId, _: &[u8]) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn resize(&self, _: &SessionId, _: TermSize) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn snapshot(&self, _: &SessionId) -> quark_core::Result<Snapshot> {
+            Ok(Snapshot {
+                size: TermSize::default(),
+                bytes: Vec::new(),
+            })
+        }
+        async fn kill(&self, _: &SessionId) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn list(&self) -> quark_core::Result<Vec<SessionInfo>> {
+            Ok(vec![SessionInfo {
+                id: SessionId("m1~t1".into()),
+                name: "t1".into(),
+                task: None,
+                alive: self.alive.load(Ordering::SeqCst),
+                exit_code: None,
+                pid: None,
+            }])
+        }
+    }
+
+    #[tokio::test]
+    async fn a_session_relaunched_under_its_old_id_gets_its_terminal_back() {
+        let (sink, rx) = std::sync::mpsc::channel();
+        let backend = Arc::new(Reused::default());
+        let hub = PtyHub::new(backend.clone(), sink);
+        let tasks = || vec![("t1".to_string(), SessionId("m1~t1".into()))];
+        hub.sync("p1", tasks());
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hub.owns("t1") && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(!hub.owns("t1"), "an ended session has no terminal");
+        backend.alive.store(true, Ordering::SeqCst);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut back = false;
+        while !back && tokio::time::Instant::now() < deadline {
+            hub.sync("p1", tasks());
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            back = rx.try_iter().any(|c| c.data == b"back");
+        }
+        assert!(back, "the relaunched session is attached again");
+        hub.detach();
     }
 
     #[tokio::test]
