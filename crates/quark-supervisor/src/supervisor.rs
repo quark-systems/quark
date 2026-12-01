@@ -478,6 +478,21 @@ impl Supervisor {
         Ok(out)
     }
 
+    /// Whether a worker on worker host `host` is at work (queued or
+    /// running). One waiting in review or on a person is not: its host may
+    /// sleep, and is woken when the worker is told something.
+    pub fn busy_on(&self, host: &HostId) -> bool {
+        let states = self.ledger.states();
+        self.fleet.all().iter().any(|w| {
+            w.assignment.host.as_ref() == Some(host)
+                && !w.is_released()
+                && matches!(
+                    states.state(&w.project, &w.task),
+                    TaskState::Queued | TaskState::Running
+                )
+        })
+    }
+
     fn state(&self, project: &ProjectId, task: &TaskId) -> TaskState {
         self.ledger.states().state(project, task)
     }
@@ -1916,7 +1931,14 @@ impl Supervisor {
                 .then(|| sessions.get(&g.session))
                 .flatten();
             // Its host is out of reach: the session may well be running.
+            // A message for it wakes the host (it may be asleep) and is
+            // delivered once it connects.
             if info.is_none() && self.sessions.unknown(&g.session) {
+                if let (Some(h), Some(hosts)) = (&w.assignment.host, &self.hosts) {
+                    if w.undelivered().next().is_some() {
+                        hosts.wake(h);
+                    }
+                }
                 return Ok(());
             }
             if !info.is_some_and(|i| i.alive) {

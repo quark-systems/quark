@@ -124,9 +124,13 @@ choice:
   uploads `quark-relay` when the host has none or an older one: from
   `~/.quark/bin/quark-relay-<target>` if present, else the release asset
   of quarkd's own version.
-- **Idle machines sleep.** A backend's machine with no live session for
-  `idle_minutes` (default 15) is put to sleep through the backend and the
-  host's health becomes `asleep`. Admission still places workers there
+- **Idle machines sleep.** A backend's machine with no worker at work
+  (queued or running) for `idle_minutes` (default 15) is put to sleep
+  through the backend and the host's health becomes `asleep`. Workers
+  waiting in review or on a person don't keep it awake: boxd hibernation
+  keeps memory, so their sessions carry on after a wake, and a message for
+  one of them (a steer, an answer, a review comment or a CI failure, all
+  sent as steers) wakes the host and is delivered once it connects. Admission still places workers there
   (after awake hosts at the same load); the supervisor's
   `WorkerHosts::ready` then wakes the machine and waits up to five minutes
   for its relay before cloning. A machine found asleep when quarkd starts

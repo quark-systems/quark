@@ -24,6 +24,10 @@ pub trait WorkerHosts: Send + Sync {
 
     /// `host` while it is connected, without waking it.
     fn connected(&self, host: &HostId) -> Option<Arc<dyn HostPlace>>;
+
+    /// Ask `host` to wake and connect, without waiting for it: a worker
+    /// there has something to be told.
+    fn wake(&self, host: &HostId);
 }
 
 /// One connected worker host.

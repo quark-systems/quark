@@ -211,6 +211,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 places: n.places.clone(),
                 log: Arc::new(events.clone()),
                 credentials: credentials.clone(),
+                busy: {
+                    let s = n.supervisor.clone();
+                    Arc::new(move |h: &quark_core::HostId| s.busy_on(h))
+                },
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
                 Ok(w) => Some(w),

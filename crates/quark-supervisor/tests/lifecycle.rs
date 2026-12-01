@@ -1243,6 +1243,8 @@ struct HereAsThere {
 
 #[async_trait::async_trait]
 impl quark_supervisor::WorkerHosts for HereAsThere {
+    fn wake(&self, _: &quark_core::HostId) {}
+
     fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
         (host.as_str() == "m1").then(|| {
             Arc::new(HereAsThere {
@@ -1360,6 +1362,8 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     assert!(!screen.contains("s3cret"));
     // Its reports are read where it writes them, on the host.
     let (p, t) = ids("t1");
+    let m1 = quark_core::HostId::from("m1");
+    assert!(sup.busy_on(&m1));
     sup.steer(&p, &t, "ship").await.unwrap();
     eventually("review", async || {
         sup.tick().await.unwrap();
@@ -1367,6 +1371,8 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     })
     .await;
     assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
+    // Waiting in review, it no longer keeps its host awake.
+    assert!(!sup.busy_on(&m1));
     // A host that is not connected is refused, not run here.
     let mut req = env.request("t2");
     req.assignment.host = Some(quark_core::HostId::from("gone"));
