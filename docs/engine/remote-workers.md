@@ -174,6 +174,14 @@ GitHub token file and helper over the relay. Clones rewrite
 `git@github.com:` remotes to https so the helper applies, and `prepare`
 marks Claude onboarding done in the worker's `.claude.json`.
 
+## Reports
+
+A remote worker appends its report lines to its status file in its
+generation dir on the host. The supervisor's poll reads that file over the
+relay from the last offset (`HostPlace::read_from`) while the host is
+connected, and records the lines as it does for a local file. Hooks and the
+worker MCP route reach quarkd through the relay's listen port.
+
 ## Terminals
 
 `TmuxSessions::attach` polls the screen over the runtime: the first chunk

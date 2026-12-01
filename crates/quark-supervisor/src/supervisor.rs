@@ -1737,13 +1737,13 @@ impl Supervisor {
     }
 
     async fn poll_status_files(&self) {
-        let workers: Vec<(Key, Generation)> = self
+        let workers: Vec<(Key, Generation, Option<HostId>)> = self
             .fleet
             .all()
             .into_iter()
-            .filter_map(|w| Some(((w.project, w.task), w.current?)))
+            .filter_map(|w| Some(((w.project, w.task), w.current?, w.assignment.host)))
             .collect();
-        for (key, g) in workers {
+        for (key, g, host) in workers {
             let mut status = {
                 let mut watches = self.watches.lock().unwrap();
                 let watch = watches
@@ -1757,7 +1757,20 @@ impl Supervisor {
                 watch.status.clone()
             };
             let before = status.offset();
-            match status.poll(&self.recorder).await {
+            // A worker on a worker host writes its status file there.
+            let polled = match host {
+                None => status.poll(&self.recorder).await,
+                Some(h) => {
+                    let Some(place) = self.hosts.as_ref().and_then(|w| w.connected(&h)) else {
+                        continue;
+                    };
+                    match place.read_from(status.path(), before).await {
+                        Ok(read) => status.poll_read(read, &self.recorder).await,
+                        Err(e) => Err(e),
+                    }
+                }
+            };
+            match polled {
                 Ok(_) => {}
                 Err(e) => tracing::warn!(task = %key.1, error = %e, "reading status file"),
             }

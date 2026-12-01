@@ -319,8 +319,24 @@ impl Places {
     }
 }
 
+/// Prints where reading `$1` from byte `$2` starts (`0` when the file is
+/// now shorter), a newline, then the bytes from there. A missing file is
+/// empty.
+const READ_FROM: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo 0; exit 0; }; n=$(wc -c < "$f"); [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f""#;
+
+fn parse_read_from(out: &[u8]) -> Option<(u64, Vec<u8>)> {
+    let nl = out.iter().position(|b| *b == b'\n')?;
+    let start = std::str::from_utf8(&out[..nl]).ok()?.trim().parse().ok()?;
+    Some((start, out[nl + 1..].to_vec()))
+}
+
 #[async_trait::async_trait]
 impl quark_supervisor::WorkerHosts for Places {
+    fn connected(&self, host: &HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        self.get(host)
+            .map(|p| p as Arc<dyn quark_supervisor::HostPlace>)
+    }
+
     async fn ready(
         &self,
         host: &HostId,
@@ -407,6 +423,17 @@ impl quark_supervisor::HostPlace for Place {
             .await?
             .check(&format!("writing {path}"))?;
         Ok(())
+    }
+
+    async fn read_from(&self, path: &Path, offset: u64) -> quark_core::Result<(u64, Vec<u8>)> {
+        let path = path.to_string_lossy().into_owned();
+        let out = self
+            .exec
+            .run(&Cmd::sh(READ_FROM, [path.clone(), offset.to_string()]))
+            .await?
+            .check(&format!("reading {path}"))?;
+        parse_read_from(&out.stdout)
+            .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
     }
 
     async fn remove(&self, path: &Path) -> quark_core::Result<()> {
@@ -1132,6 +1159,29 @@ mod tests {
             write(d.path(), HOSTS_FILE, bad);
             assert!(load(d.path()).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn status_files_read_from_an_offset_on_the_host() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("status");
+        let exec = LocalRuntime::new(crate::host());
+        let read = |offset: u64| {
+            let cmd = Cmd::sh(
+                READ_FROM,
+                [f.to_string_lossy().into_owned(), offset.to_string()],
+            );
+            let exec = &exec;
+            async move { parse_read_from(&exec.run(&cmd).await.unwrap().stdout).unwrap() }
+        };
+        assert_eq!(read(0).await, (0, Vec::new()));
+        std::fs::write(&f, "working: a\ndone: b\n").unwrap();
+        assert_eq!(read(0).await, (0, b"working: a\ndone: b\n".to_vec()));
+        assert_eq!(read(11).await, (11, b"done: b\n".to_vec()));
+        assert_eq!(read(19).await, (19, Vec::new()));
+        // Shorter than the offset: replaced, read from the start.
+        std::fs::write(&f, "x\n").unwrap();
+        assert_eq!(read(19).await, (0, b"x\n".to_vec()));
     }
 
     #[tokio::test]

@@ -21,6 +21,9 @@ pub trait WorkerHosts: Send + Sync {
     /// `host`, connected: woken first if it is asleep, then waited for
     /// while it connects. An error when it does not come up in time.
     async fn ready(&self, host: &HostId) -> Result<Arc<dyn HostPlace>>;
+
+    /// `host` while it is connected, without waking it.
+    fn connected(&self, host: &HostId) -> Option<Arc<dyn HostPlace>>;
 }
 
 /// One connected worker host.
@@ -42,6 +45,11 @@ pub trait HostPlace: Send + Sync {
     fn env(&self) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
+
+    /// The bytes of `path` on the host from `offset` to its end, and where
+    /// they start: `offset`, or `0` when the file is now shorter (it was
+    /// replaced). A missing file is empty.
+    async fn read_from(&self, path: &Path, offset: u64) -> Result<(u64, Vec<u8>)>;
 
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;

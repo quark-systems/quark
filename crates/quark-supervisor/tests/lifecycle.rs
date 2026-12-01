@@ -1237,10 +1237,21 @@ async fn a_worker_stalled_on_a_connection_error_is_asked_to_carry_on_then_escala
 /// A worker host that is this machine under another directory.
 struct HereAsThere {
     root: std::path::PathBuf,
+    /// Status file reads made through the host.
+    reads: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 #[async_trait::async_trait]
 impl quark_supervisor::WorkerHosts for HereAsThere {
+    fn connected(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
+        (host.as_str() == "m1").then(|| {
+            Arc::new(HereAsThere {
+                root: self.root.clone(),
+                reads: self.reads.clone(),
+            }) as Arc<dyn quark_supervisor::HostPlace>
+        })
+    }
+
     async fn ready(
         &self,
         host: &quark_core::HostId,
@@ -1248,6 +1259,7 @@ impl quark_supervisor::WorkerHosts for HereAsThere {
         match host.as_str() {
             "m1" => Ok(Arc::new(HereAsThere {
                 root: self.root.clone(),
+                reads: self.reads.clone(),
             })),
             _ => Err(quark_core::CoreError::Backend(format!(
                 "worker host {host} is not connected"
@@ -1283,6 +1295,22 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(())
     }
 
+    async fn read_from(
+        &self,
+        path: &std::path::Path,
+        offset: u64,
+    ) -> quark_core::Result<(u64, Vec<u8>)> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = std::fs::read(path).unwrap_or_default();
+        let start = if (bytes.len() as u64) < offset {
+            0
+        } else {
+            offset
+        };
+        Ok((start, bytes[start as usize..].to_vec()))
+    }
+
     async fn remove(&self, path: &std::path::Path) -> quark_core::Result<()> {
         let _ = std::fs::remove_file(path);
         Ok(())
@@ -1303,11 +1331,13 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());
     let there = env.dir.path().join("there");
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let sup = env
         .supervisor(pty.clone())
         .await
         .with_hosts(Arc::new(HereAsThere {
             root: there.clone(),
+            reads: reads.clone(),
         }));
     let mut req = env.request("t1");
     req.assignment.host = Some(quark_core::HostId::from("m1"));
@@ -1328,6 +1358,15 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     let screen =
         String::from_utf8_lossy(&pty.snapshot(&g.session).await.unwrap().bytes).into_owned();
     assert!(!screen.contains("s3cret"));
+    // Its reports are read where it writes them, on the host.
+    let (p, t) = ids("t1");
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    assert!(reads.load(std::sync::atomic::Ordering::Relaxed) > 0);
     // A host that is not connected is refused, not run here.
     let mut req = env.request("t2");
     req.assignment.host = Some(quark_core::HostId::from("gone"));

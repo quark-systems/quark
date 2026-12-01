@@ -19,7 +19,7 @@
 //! records nothing twice.
 
 use std::io::{Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -191,7 +191,23 @@ impl StatusFile {
     /// the start. Stops without advancing on a log failure, so the next
     /// poll retries the same line.
     pub async fn poll(&mut self, recorder: &Recorder) -> Result<Polled> {
-        let (start, bytes) = self.read_new()?;
+        let read = self.read_new()?;
+        self.poll_read(read, recorder).await
+    }
+
+    /// The file's path, as the worker writes it.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// As [`StatusFile::poll`], with the file read elsewhere (such as on a
+    /// worker host): `start` is where `bytes` begin, from
+    /// [`StatusFile::offset`] or `0` when the file was replaced.
+    pub async fn poll_read(
+        &mut self,
+        (start, bytes): (u64, Vec<u8>),
+        recorder: &Recorder,
+    ) -> Result<Polled> {
         self.offset = start;
         let mut polled = Polled::default();
         let mut at = start;
