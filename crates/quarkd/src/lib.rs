@@ -194,6 +194,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 upstream: config.listen,
                 places: n.places.clone(),
                 log: Arc::new(events.clone()),
+                secrets: Arc::new(crate::secrets::Keychain::default()),
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
                 Ok(w) => Some(w),

@@ -82,7 +82,7 @@ impl CloneWorktrees {
                 repo.display()
             )));
         }
-        Ok(url)
+        Ok(over_https(&url))
     }
 
     /// What has not landed in the clone at `path`.
@@ -139,6 +139,18 @@ fn safe(s: &str) -> Result<&str> {
         Ok(s)
     } else {
         Err(CoreError::Invalid(format!("{s:?} as a path part")))
+    }
+}
+
+/// A GitHub SSH remote as its HTTPS URL: a worker host has no SSH key for
+/// GitHub, and its git authenticates over HTTPS with the host's token.
+fn over_https(url: &str) -> String {
+    let path = url
+        .strip_prefix("git@github.com:")
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"));
+    match path {
+        Some(p) => format!("https://github.com/{p}"),
+        None => url.to_string(),
     }
 }
 
@@ -329,6 +341,19 @@ mod tests {
     use quark_core::{HostId, ProjectId, TaskId};
 
     use super::*;
+
+    #[test]
+    fn github_ssh_remotes_clone_over_https() {
+        assert_eq!(
+            over_https("git@github.com:mattsanchez/selah.git"),
+            "https://github.com/mattsanchez/selah.git"
+        );
+        assert_eq!(
+            over_https("ssh://git@github.com/o/r"),
+            "https://github.com/o/r"
+        );
+        assert_eq!(over_https("/srv/r.git"), "/srv/r.git");
+    }
     use crate::LocalRuntime;
 
     fn git(dir: &Path, args: &[&str]) -> String {

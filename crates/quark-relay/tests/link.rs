@@ -344,6 +344,7 @@ async fn prepare_trusts_a_claude_workers_folder_on_the_host() {
     assert_eq!(answer.error, None);
     let state = std::fs::read_to_string(config.path().join(".claude.json")).unwrap();
     assert!(state.contains("hasTrustDialogAccepted"), "{state}");
+    assert!(state.contains("hasCompletedOnboarding"), "{state}");
 }
 
 #[tokio::test]

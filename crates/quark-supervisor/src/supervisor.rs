@@ -678,7 +678,7 @@ impl Supervisor {
             true => None,
             false => self.memory_section(project, task).await,
         };
-        let plan = launch::plan(&launch::Inputs {
+        let mut plan = launch::plan(&launch::Inputs {
             manifest: &manifest,
             project,
             task,
@@ -695,6 +695,9 @@ impl Supervisor {
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             resume,
         })?;
+        if let Some(p) = &place {
+            crate::hosts::host_env(&mut plan.env, &manifest, p.env());
+        }
         let brief_path = dir.join(launch::BRIEF_FILE);
         match &place {
             Some(p) => p.write_private(&brief_path, plan.brief.as_bytes()).await?,

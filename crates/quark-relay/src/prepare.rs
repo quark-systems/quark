@@ -30,11 +30,52 @@ pub struct Answer {
 
 /// Prepare `req.folder` for the harness under `home`.
 pub fn run(req: &Request, home: Option<&Path>) -> Answer {
-    let error = quark_harness::prepare_folder(&req.manifest, &req.folder, &req.env, home)
+    let mut error = quark_harness::prepare_folder(&req.manifest, &req.folder, &req.env, home)
         .err()
         .map(|e| e.to_string());
+    // A worker host's Claude Code signs in with a token, never through its
+    // first-run screens, which would take the worker's brief as answers.
+    if error.is_none() && is_claude(&req.manifest) {
+        if let Some(home) = home {
+            error = onboarded(&req.env, home).err().map(|e| e.to_string());
+        }
+    }
     Answer {
         error,
         hooks_reach_quark: quark_harness::hooks_reach_quark(&req.manifest, &req.env, home),
     }
+}
+
+fn is_claude(m: &HarnessManifest) -> bool {
+    m.hooks
+        .as_ref()
+        .is_some_and(|h| h.install == "claude-settings")
+}
+
+/// Mark Claude Code's first run done in its state file.
+fn onboarded(env: &BTreeMap<String, String>, home: &Path) -> std::io::Result<()> {
+    let state = match env.get("CLAUDE_CONFIG_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join(".claude.json"),
+        None => home.join(".claude.json"),
+    };
+    let mut v: serde_json::Value = match std::fs::read_to_string(&state) {
+        Ok(s) if !s.trim().is_empty() => serde_json::from_str(&s)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+        Ok(_) => serde_json::json!({}),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e),
+    };
+    let Some(obj) = v.as_object_mut() else {
+        return Ok(());
+    };
+    if obj.get("hasCompletedOnboarding") == Some(&serde_json::Value::Bool(true)) {
+        return Ok(());
+    }
+    obj.insert("hasCompletedOnboarding".into(), true.into());
+    if let Some(dir) = state.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = state.with_extension("json.quark-tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
+    std::fs::rename(tmp, state)
 }

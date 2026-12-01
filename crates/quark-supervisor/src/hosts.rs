@@ -35,6 +35,12 @@ pub trait HostPlace: Send + Sync {
     /// making its directory (also private) first.
     async fn write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
 
+    /// Variables every worker there starts with, such as references to the
+    /// host's credentials (`QUARK_SECRET_<VAR>=keychain:<service>`).
+    fn env(&self) -> BTreeMap<String, String> {
+        BTreeMap::new()
+    }
+
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;
 
@@ -47,6 +53,22 @@ pub trait HostPlace: Send + Sync {
         folder: &Path,
         env: &BTreeMap<String, String>,
     ) -> Result<Option<bool>>;
+}
+
+/// A launch's environment as a worker host needs it: an account's config
+/// directory is this machine's, so it is dropped (the host's own
+/// credentials stand in), and the host's variables are added.
+pub fn host_env(
+    env: &mut BTreeMap<String, String>,
+    manifest: &HarnessManifest,
+    host: BTreeMap<String, String>,
+) {
+    if let Some(var) = manifest.account.as_ref().and_then(|a| a.env.as_ref()) {
+        env.remove(var);
+    }
+    for (k, v) in host {
+        env.entry(k).or_insert(v);
+    }
 }
 
 /// `env` as a file for `sh`'s `.`: one `export K='v'` per line.
@@ -82,6 +104,36 @@ pub fn sourced(env_file: &Path, argv: Vec<String>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_launch_drops_this_machines_account_dir_and_adds_the_hosts_env() {
+        let m = quark_harness::builtin()
+            .iter()
+            .find(|m| {
+                m.account
+                    .as_ref()
+                    .is_some_and(|a| a.env.as_deref() == Some("CLAUDE_CONFIG_DIR"))
+            })
+            .unwrap();
+        let mut env = BTreeMap::from([
+            (
+                "CLAUDE_CONFIG_DIR".to_string(),
+                "/Users/me/.quark/accounts/a".to_string(),
+            ),
+            ("A".to_string(), "mine".to_string()),
+        ]);
+        let host = BTreeMap::from([
+            ("A".to_string(), "theirs".to_string()),
+            (
+                "QUARK_SECRET_GH_TOKEN".to_string(),
+                "keychain:x".to_string(),
+            ),
+        ]);
+        host_env(&mut env, m, host);
+        assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(env["A"], "mine");
+        assert_eq!(env["QUARK_SECRET_GH_TOKEN"], "keychain:x");
+    }
 
     #[test]
     fn env_files_quote_values_and_refuse_odd_names() {
