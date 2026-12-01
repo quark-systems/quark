@@ -1210,6 +1210,7 @@ async fn switches_a_coordinators_agent_resumed_and_by_handoff() {
         ts: None,
         tool: None,
         turn_end: false,
+        compaction: None,
     };
     store
         .apply_transcript(

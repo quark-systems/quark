@@ -18,8 +18,44 @@ pub enum TranscriptRole {
     /// What a tool returned; `text` holds its output.
     ToolResult,
     /// The harness compacted the conversation here: what came before is now
-    /// a summary. `text` says who compacted it and at what size.
+    /// a summary. `text` says who compacted it and at what size;
+    /// [`TranscriptEntry::compaction`] says the same as data.
     Compaction,
+    /// The summary a compaction left in place of the conversation before it,
+    /// as Markdown. It follows its `compaction` entry; a reader that sees one
+    /// without a `compaction` before it shows it as a compaction of its own.
+    CompactionSummary,
+}
+
+/// What started a compaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// The harness compacted on its own, as the context filled.
+    Auto,
+    /// Someone asked: a `/compact` typed by a person or by Quark.
+    Manual,
+}
+
+/// A compaction as data, on a `compaction` entry: what the harness's log
+/// recorded about it. Fields the harness does not record are absent.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CompactionInfo {
+    /// The harness that compacted, by its display name (`Claude Code`,
+    /// `Kiro`).
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger: Option<CompactionTrigger>,
+    /// Tokens in context just before the compaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_before: Option<u64>,
+    /// Tokens in context just after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_after: Option<u64>,
+    /// How many log entries the summary replaced, for a harness that counts
+    /// them rather than tokens (Kiro).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub messages_before: Option<u64>,
 }
 
 /// One entry of a coordinator or worker transcript, parsed from the harness's
@@ -51,6 +87,9 @@ pub struct TranscriptEntry {
     /// predates this field still sees the turn answered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub turn_end: bool,
+    /// The compaction as data, on a `compaction` entry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<CompactionInfo>,
 }
 
 /// What kind of work a tool call does.

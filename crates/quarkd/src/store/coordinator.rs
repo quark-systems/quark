@@ -283,6 +283,7 @@ impl Store {
             ts: Some(now_rfc3339()),
             tool: None,
             turn_end: false,
+            compaction: None,
         };
         self.write(|tx, events| {
             append_event(
@@ -518,6 +519,7 @@ mod tests {
             ts: Some(ts.into()),
             tool: None,
             turn_end: false,
+            compaction: None,
         };
         let source = TranscriptSource::Coordinator {
             project_id: p.clone(),

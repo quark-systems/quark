@@ -6,6 +6,13 @@
 //! are bookkeeping (the last carries the turn's credits, read by
 //! [`crate::read_turns`]).
 //!
+//! A compaction is a `tombstone` of kind `summarization` (its metadata
+//! counts the log entries it replaced), then an assistant event whose
+//! `operationType` is `Summary` holding the summary: a
+//! [`TranscriptRole::Compaction`] entry and a
+//! [`TranscriptRole::CompactionSummary`] entry. The reply Kiro writes
+//! after it is an ordinary assistant event.
+//!
 //! A message typed while Kiro works steers the running turn: Kiro records
 //! it wrapped in a `[LIVE STEERING …]` note that asks the model to report
 //! how it handled it as `[STEERING <id>: …]`. The wrapper is read as the
@@ -14,7 +21,9 @@
 
 use serde_json::Value;
 
-use crate::{entry, str_at, tool_call, tool_entry, TranscriptEntry, TranscriptRole};
+use crate::{
+    entry, str_at, tool_call, tool_entry, CompactionInfo, TranscriptEntry, TranscriptRole,
+};
 
 pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
     let Some(p) = v.get("payload") else {
@@ -31,6 +40,21 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
         Some("user") => entry(TranscriptRole::User, unsteer(&content), ts)
             .into_iter()
             .collect(),
+        Some("tombstone") if str_at(p, "kind") == Some("summarization") => {
+            let info = CompactionInfo {
+                harness: "Kiro".into(),
+                messages_before: p
+                    .pointer("/metadata/truncatedMessageCount")
+                    .and_then(Value::as_u64),
+                ..CompactionInfo::default()
+            };
+            vec![crate::compaction(info, ts)]
+        }
+        Some("assistant") if str_at(p, "operationType") == Some("Summary") => {
+            crate::compaction_summary(&content, ts)
+                .into_iter()
+                .collect()
+        }
         Some("assistant") => {
             let role = if str_at(p, "operationType") == Some("Reasoning") {
                 TranscriptRole::Thinking
@@ -175,6 +199,38 @@ mod tests {
         let plain = "Use [brackets] freely.";
         let e = parse(&json!({"payload": {"type": "assistant", "content": plain}}));
         assert_eq!(e[0].text, plain);
+    }
+
+    #[test]
+    fn reads_a_compaction_and_its_summary() {
+        // Shapes from a Kiro CLI V3 log (2026-12-01).
+        let lines = [
+            json!({"id": "t", "timestamp": "2026-12-01T16:44:13.620Z", "payload": {
+                "type": "tombstone", "kind": "summarization",
+                "effectiveFromMessageId": "context_snapshot_fc77",
+                "metadata": {"truncatedMessageCount": 7335, "truncatedAt": "2026-12-01T16:44:13.620Z"}}}),
+            json!({"id": "s", "timestamp": "2026-12-01T16:44:13.620Z", "payload": {
+                "type": "assistant", "operationType": "Summary", "executionId": "e1",
+                "content": "## Overview\nI'm the coordinator.\n\n## Goal\nShip it."}}),
+            json!({"id": "r", "payload": {"type": "assistant", "operationType": "Say",
+                "content": "Ahoy captain."}}),
+        ];
+        let e: Vec<_> = lines.iter().flat_map(parse).collect();
+        let roles: Vec<_> = e.iter().map(|e| e.role).collect();
+        assert_eq!(
+            roles,
+            [
+                TranscriptRole::Compaction,
+                TranscriptRole::CompactionSummary,
+                TranscriptRole::Assistant
+            ]
+        );
+        let info = e[0].compaction.as_ref().unwrap();
+        assert_eq!(info.harness, "Kiro");
+        assert_eq!(info.messages_before, Some(7335));
+        assert_eq!(e[0].text, "Kiro compacted the conversation");
+        assert!(e[1].text.starts_with("## Overview"));
+        assert_eq!(e[2].text, "Ahoy captain.");
     }
 
     #[test]

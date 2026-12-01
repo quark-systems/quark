@@ -39,7 +39,8 @@ mod usage;
 pub use bob::parse_bob_message;
 pub use locate::{locate, locate_since, SessionRoots};
 pub use quark_systems::{
-    ToolDiffLine, ToolDiffLineKind, ToolInfo, ToolKind, TranscriptEntry, TranscriptRole,
+    CompactionInfo, CompactionTrigger, ToolDiffLine, ToolDiffLineKind, ToolInfo, ToolKind,
+    TranscriptEntry, TranscriptRole,
 };
 pub use rate_limit::{ApiError, RateLimit};
 pub use reader::{read_from, read_inputs, ReadBatch, MAX_BATCH_BYTES};
@@ -51,6 +52,10 @@ use serde_json::Value;
 /// Longest `text` an entry carries; longer text is cut on a character
 /// boundary and marked `truncated`.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+/// Longest compaction summary an entry carries: a summary is the whole
+/// conversation's memory, so it gets more room than a message.
+pub const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 
 /// A harness session-log format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -189,6 +194,7 @@ pub(crate) fn entry(role: TranscriptRole, text: &str, ts: Option<&str>) -> Optio
         ts: ts.map(str::to_string),
         tool: None,
         turn_end: false,
+        compaction: None,
     })
 }
 
@@ -207,6 +213,7 @@ pub(crate) fn turn_end(ts: Option<&str>) -> TranscriptEntry {
         ts: ts.map(str::to_string),
         tool: None,
         turn_end: true,
+        compaction: None,
     }
 }
 
@@ -231,6 +238,7 @@ pub(crate) fn tool_entry(
         ts: ts.map(str::to_string),
         tool: None,
         turn_end: false,
+        compaction: None,
     }
 }
 
@@ -259,11 +267,64 @@ pub(crate) fn tool_call(
     e
 }
 
+/// A `compaction` entry: `text` is the one-line account readers without
+/// [`TranscriptEntry::compaction`] show, built from `info`.
+pub(crate) fn compaction(info: CompactionInfo, ts: Option<&str>) -> TranscriptEntry {
+    let by = match info.trigger {
+        Some(CompactionTrigger::Auto) => {
+            format!("{} compacted the conversation on its own", info.harness)
+        }
+        _ => format!("{} compacted the conversation", info.harness),
+    };
+    let size = info
+        .tokens_before
+        .map(|t| format!(" at {}k tokens", (t + 500) / 1000))
+        .unwrap_or_default();
+    TranscriptEntry {
+        role: TranscriptRole::Compaction,
+        text: format!("{by}{size}"),
+        tool_name: None,
+        tool_call_id: None,
+        is_error: false,
+        truncated: false,
+        ts: ts.map(str::to_string),
+        tool: None,
+        turn_end: false,
+        compaction: Some(info),
+    }
+}
+
+/// A `compaction_summary` entry, capped at [`MAX_SUMMARY_BYTES`]; none for
+/// a blank summary.
+pub(crate) fn compaction_summary(text: &str, ts: Option<&str>) -> Option<TranscriptEntry> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (text, truncated) = cap_at(trimmed, MAX_SUMMARY_BYTES);
+    Some(TranscriptEntry {
+        role: TranscriptRole::CompactionSummary,
+        text,
+        tool_name: None,
+        tool_call_id: None,
+        is_error: false,
+        truncated,
+        ts: ts.map(str::to_string),
+        tool: None,
+        turn_end: false,
+        compaction: None,
+    })
+}
+
 fn cap(s: &str) -> (String, bool) {
-    if s.len() <= MAX_TEXT_BYTES {
+    cap_at(s, MAX_TEXT_BYTES)
+}
+
+fn cap_at(s: &str, max: usize) -> (String, bool) {
+    if s.len() <= max {
         return (s.to_string(), false);
     }
-    let mut end = MAX_TEXT_BYTES;
+    let mut end = max;
     while !s.is_char_boundary(end) {
         end -= 1;
     }

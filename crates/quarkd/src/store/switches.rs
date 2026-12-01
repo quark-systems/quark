@@ -393,6 +393,7 @@ mod tests {
             ts: None,
             tool: None,
             turn_end: false,
+            compaction: None,
         };
         store
             .apply_transcript(&p, &source, "/log", 1, &[said("before")])

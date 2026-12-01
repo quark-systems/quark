@@ -1129,6 +1129,7 @@ fn coordinator_entry(
         ts: None,
         tool: None,
         turn_end: false,
+        compaction: None,
     }
 }
 

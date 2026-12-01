@@ -14,8 +14,9 @@
 //!   and output).
 //! - `CHECKPOINT` from the system is a compaction (`/compact`, or agy on its
 //!   own): its content is the summary that replaces the conversation before
-//!   it. It is one [`TranscriptRole::Compaction`] entry, and the `/compact`
-//!   prompt that asked for it is left out.
+//!   it. It is a [`TranscriptRole::Compaction`] entry followed by that
+//!   summary as a [`TranscriptRole::CompactionSummary`] entry, and the
+//!   `/compact` prompt that asked for it is left out.
 //! - `SYSTEM_MESSAGE` steps are notes agy or a hook added (a hook's injected
 //!   context, a `Stop` hook's reason to go on): not conversation.
 //!
@@ -27,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 
-use crate::{entry, str_at, tool_call, tool_entry, TranscriptEntry, TranscriptRole};
+use crate::{
+    entry, str_at, tool_call, tool_entry, CompactionInfo, TranscriptEntry, TranscriptRole,
+};
 
 pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
     let ts = str_at(v, "created_at");
@@ -70,13 +73,20 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
             false,
             ts,
         )],
-        (Some("CHECKPOINT"), _) if is_compaction(content) => entry(
-            TranscriptRole::Compaction,
-            "The conversation was compacted",
-            ts,
-        )
-        .into_iter()
-        .collect(),
+        (Some("CHECKPOINT"), _) if is_compaction(content) => {
+            let info = CompactionInfo {
+                harness: "Antigravity".into(),
+                ..CompactionInfo::default()
+            };
+            // The summary under agy's own heading.
+            let body = content
+                .trim_start()
+                .split_once('\n')
+                .map_or("", |(_, rest)| rest);
+            let mut out = vec![crate::compaction(info, ts)];
+            out.extend(crate::compaction_summary(body, ts));
+            out
+        }
         _ => Vec::new(),
     }
 }

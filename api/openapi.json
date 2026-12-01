@@ -8821,6 +8821,56 @@
           }
         }
       },
+      "CompactionInfo": {
+        "type": "object",
+        "description": "A compaction as data, on a `compaction` entry: what the harness's log\nrecorded about it. Fields the harness does not record are absent.",
+        "required": [
+          "harness"
+        ],
+        "properties": {
+          "harness": {
+            "type": "string",
+            "description": "The harness that compacted, by its display name (`Claude Code`,\n`Kiro`)."
+          },
+          "messages_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "How many log entries the summary replaced, for a harness that counts\nthem rather than tokens (Kiro).",
+            "minimum": 0
+          },
+          "tokens_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Tokens in context just after it.",
+            "minimum": 0
+          },
+          "tokens_before": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Tokens in context just before the compaction.",
+            "minimum": 0
+          },
+          "trigger": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompactionTrigger"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "CompactionPhase": {
         "type": "string",
         "description": "Where a Quark-run compaction is.",
@@ -8868,6 +8918,14 @@
             "type": "boolean"
           }
         }
+      },
+      "CompactionTrigger": {
+        "type": "string",
+        "description": "What started a compaction.",
+        "enum": [
+          "auto",
+          "manual"
+        ]
       },
       "ConfigIssue": {
         "type": "object",
@@ -16286,6 +16344,17 @@
           "truncated"
         ],
         "properties": {
+          "compaction": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CompactionInfo",
+                "description": "The compaction as data, on a `compaction` entry."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "is_error": {
             "type": "boolean",
             "description": "`true` when a tool reported failure."
@@ -16376,7 +16445,8 @@
           "thinking",
           "tool_call",
           "tool_result",
-          "compaction"
+          "compaction",
+          "compaction_summary"
         ]
       },
       "TriggerRule": {

@@ -230,10 +230,20 @@ test("coordinator header: its agent, a context meter, compaction settings and Co
   await expect(pop.getByTestId("compaction-line")).toHaveText("Compacts when the context is 70% full (190k tokens), after a wrap up.");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/01-context-popover.png` });
   await pop.getByTestId("compact-now").click();
-  await expect(chat.getByTestId("transcript-compaction")).toContainText("The conversation was compacted at");
+  const card = chat.getByTestId("transcript-compaction");
+  await expect(card.getByTestId("compaction-facts")).toContainText(/Codex · asked to compact · at \d+k tokens/);
   await expect(pop.getByTestId("last-compaction")).toContainText("Last compacted");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/02-compacted.png` });
   await page.keyboard.press("Escape");
+  // The summary is folded away, then browsable by section; it never shows as raw Markdown.
+  await expect(card.getByTestId("compaction-section-body")).toHaveCount(0);
+  await expect(chat).not.toContainText("## Overview");
+  await card.getByTestId("compaction-toggle").click();
+  await expect(card.getByTestId("compaction-section")).toHaveText(["Overview", "Goal", "User Intent", "Decisions", "Technical", "Status", "Next", "Appendix"]);
+  await expect(card.getByTestId("compaction-section-body")).toContainText("Two workers are running");
+  await card.getByRole("tab", { name: "Decisions" }).click();
+  await expect(card.getByTestId("compaction-section-body")).toContainText("Inter for body text");
+  if (process.env.SHOTS) await card.screenshot({ path: `${process.env.SHOTS}/03-compaction-card.png` });
 
   await page.getByTestId("nav-settings").click();
   const section = page.getByTestId("settings-compaction");

@@ -294,6 +294,7 @@ impl Store {
                     ts: Some(now_rfc3339()),
                     tool: None,
                     turn_end: false,
+                    compaction: None,
                 };
                 record(tx, events, &m, &entry)?;
             }
@@ -382,6 +383,7 @@ mod tests {
             ts: None,
             tool: None,
             turn_end: false,
+            compaction: None,
         }
     }
 

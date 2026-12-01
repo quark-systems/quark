@@ -21,12 +21,15 @@
 
 use serde_json::Value;
 
-use crate::{entry, str_at, text_of, tool_call, tool_entry, TranscriptEntry, TranscriptRole};
+use crate::{
+    entry, str_at, text_of, tool_call, tool_entry, CompactionInfo, CompactionTrigger,
+    TranscriptEntry, TranscriptRole,
+};
 
 pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
     let kind = str_at(v, "type");
     if kind == Some("system") && str_at(v, "subtype") == Some("compact_boundary") {
-        return compaction(v).into_iter().collect();
+        return vec![compaction(v)];
     }
     if !matches!(kind, Some("user" | "assistant")) {
         return Vec::new();
@@ -34,13 +37,16 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
     let flag = |k: &str| v.get(k).and_then(Value::as_bool).unwrap_or(false);
     // A compaction writes its summary of the earlier conversation as a user
     // line: the harness's note to itself, not something anyone sent.
+    if flag("isCompactSummary") {
+        let content = v.get("message").and_then(|m| m.get("content"));
+        let text = text_of(content.unwrap_or(&Value::Null));
+        return crate::compaction_summary(&summary_body(&text), str_at(v, "timestamp"))
+            .into_iter()
+            .collect();
+    }
     // A queued notice written only to the log opened no turn: kept, it would
     // read as a prompt still waiting for its answer.
-    if flag("isSidechain")
-        || flag("isMeta")
-        || flag("isCompactSummary")
-        || flag("queueTranscriptOnly")
-    {
+    if flag("isSidechain") || flag("isMeta") || flag("queueTranscriptOnly") {
         return Vec::new();
     }
     let ts = str_at(v, "timestamp");
@@ -129,21 +135,58 @@ pub(crate) fn input(v: &Value) -> Vec<String> {
 
 /// The entry a `compact_boundary` line stands for: who compacted the
 /// conversation (`compactMetadata.trigger`: `auto` is Claude Code on its
-/// own, `manual` a `/compact`) and how big it was (`preTokens`).
-fn compaction(v: &Value) -> Option<TranscriptEntry> {
+/// own, `manual` a `/compact`) and how big it was (`preTokens`, and
+/// `postTokens` where recorded).
+fn compaction(v: &Value) -> TranscriptEntry {
     let meta = v.get("compactMetadata");
-    let auto = meta.and_then(|m| str_at(m, "trigger")) == Some("auto");
-    let size = meta
-        .and_then(|m| m.get("preTokens"))
-        .and_then(Value::as_u64)
-        .map(|t| format!(" at {}k tokens", (t + 500) / 1000))
-        .unwrap_or_default();
-    let text = if auto {
-        format!("Claude Code compacted the conversation on its own{size}")
-    } else {
-        format!("The conversation was compacted{size}")
+    let num = |k: &str| meta.and_then(|m| m.get(k)).and_then(Value::as_u64);
+    let trigger = match meta.and_then(|m| str_at(m, "trigger")) {
+        Some("auto") => Some(CompactionTrigger::Auto),
+        Some("manual") => Some(CompactionTrigger::Manual),
+        _ => None,
     };
-    entry(TranscriptRole::Compaction, &text, str_at(v, "timestamp"))
+    crate::compaction(
+        CompactionInfo {
+            harness: "Claude Code".into(),
+            trigger,
+            tokens_before: num("preTokens"),
+            tokens_after: num("postTokens"),
+            messages_before: None,
+        },
+        str_at(v, "timestamp"),
+    )
+}
+
+/// The summary in a compaction's user line, without the notes Claude Code
+/// wraps it in for the model: the opening "This session is being continued
+/// …" line, an `<analysis>` draft, and the closing request to carry on.
+fn summary_body(text: &str) -> String {
+    let mut body = text.trim().to_string();
+    if let (Some(a), Some(b)) = (body.find("<analysis>"), body.find("</analysis>")) {
+        if a < b {
+            body.replace_range(a..b + "</analysis>".len(), "");
+        }
+    }
+    if body
+        .trim_start()
+        .starts_with("This session is being continued")
+    {
+        body = body
+            .trim_start()
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .to_string();
+    }
+    if let Some(i) = body.rfind("\n\n") {
+        let last = body[i..].trim_start();
+        if last.starts_with("Please continue the conversation") {
+            body.truncate(i);
+        }
+    }
+    let body = body.trim();
+    let body = body.strip_prefix("<summary>").unwrap_or(body);
+    let body = body.strip_suffix("</summary>").unwrap_or(body);
+    body.trim().to_string()
 }
 
 /// Whether a user line is the `/compact` command Claude Code logs before
@@ -186,15 +229,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_compaction_summary_is_not_a_message() {
-        let line = |extra: &str| {
-            serde_json::from_str::<Value>(&format!(
-                r#"{{"type":"user"{extra},"timestamp":"2026-10-13T19:09:11Z","message":{{"role":"user","content":"This session is being continued from a previous conversation."}}}}"#
-            ))
-            .unwrap()
+    fn a_compaction_summary_is_its_own_entry_not_a_message() {
+        let line = |extra: &str, content: &str| {
+            serde_json::json!({"type": "user", "isCompactSummary": extra == "summary",
+                "timestamp": "2026-10-13T19:09:11Z",
+                "message": {"role": "user", "content": content}})
         };
-        assert!(parse(&line(r#","isCompactSummary":true"#)).is_empty());
-        assert_eq!(parse(&line("")).len(), 1);
+        let said = "This session is being continued from a previous conversation that ran out of context. The summary below covers the earlier portion of the conversation.\n\n<analysis>drafting</analysis>\n\nSummary:\n1. Primary Request and Intent:\n   Ship it.\n\nPlease continue the conversation from where we left it off without asking the user any further questions.";
+        let e = parse(&line("summary", said));
+        assert_eq!(e.len(), 1);
+        assert_eq!(e[0].role, TranscriptRole::CompactionSummary);
+        assert_eq!(
+            e[0].text,
+            "Summary:\n1. Primary Request and Intent:\n   Ship it."
+        );
+        assert_eq!(e[0].ts.as_deref(), Some("2026-10-13T19:09:11Z"));
+        assert_eq!(parse(&line("", said))[0].role, TranscriptRole::User);
     }
 
     #[test]
@@ -225,7 +275,15 @@ mod tests {
         let manual = parse(&v(
             r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual"}}"#,
         ));
-        assert_eq!(manual[0].text, "The conversation was compacted");
+        assert_eq!(manual[0].text, "Claude Code compacted the conversation");
+        let info = auto[0].compaction.as_ref().unwrap();
+        assert_eq!(info.harness, "Claude Code");
+        assert_eq!(info.trigger, Some(CompactionTrigger::Auto));
+        assert_eq!(info.tokens_before, Some(167450));
+        assert_eq!(
+            manual[0].compaction.as_ref().unwrap().trigger,
+            Some(CompactionTrigger::Manual)
+        );
         assert!(parse(&v(
             r#"{"type":"system","subtype":"informational","content":"x"}"#
         ))

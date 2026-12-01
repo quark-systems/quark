@@ -33,6 +33,33 @@ describe("groupTurns", () => {
     expect(g[2].parts.map((p) => p.kind)).toEqual(["text"]);
   });
 
+  it("attaches a compaction's summary to it and keeps the reply after it a message", () => {
+    const summary = "## Overview\nCoordinator.\n## Goal\nShip.";
+    const g = groupTurns([
+      item("user"),
+      item("tool_call"),
+      item("compaction", { text: "Kiro compacted the conversation" }),
+      item("compaction_summary", { text: summary }),
+      item("assistant", { text: "Ahoy captain." }),
+    ]);
+    expect(g).toHaveLength(3);
+    expect(g[1].compaction?.text).toBe("Kiro compacted the conversation");
+    expect(g[1].summary?.text).toBe(summary);
+    expect(g[2].parts).toHaveLength(1);
+    expect(g[2].parts[0].kind === "text" && g[2].parts[0].item.text).toBe("Ahoy captain.");
+  });
+
+  it("reads a summary with no compaction before it, or one recorded as a reply, as a compaction", () => {
+    const recorded = "## Overview\nx\n\n## Goal\nx\n\n## User Intent\nx\n\n## Decisions\nx\n\n## Status\nx\n\n## Next\nx";
+    const g = groupTurns([item("user"), item("assistant", { text: recorded }), item("assistant", { text: "Ahoy." })]);
+    expect(g.map((t) => !!t.compaction)).toEqual([false, true, false]);
+    expect(g[1].summary?.text).toBe(recorded);
+    expect(g[1].compaction?.text).toBe("The conversation was compacted");
+    // An ordinary reply with an Overview heading stays a reply.
+    expect(groupTurns([item("assistant", { text: "## Overview\nAll good." })])[0].compaction).toBeUndefined();
+    expect(groupTurns([item("compaction_summary", { text: "s" })])[0].summary?.text).toBe("s");
+  });
+
   it("splits on prompts and pairs results with calls by id", () => {
     const g = groupTurns([
       item("user", { ts: "2026-10-07T10:00:00Z" }),

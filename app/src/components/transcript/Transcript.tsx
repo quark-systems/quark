@@ -5,6 +5,7 @@
 import React, { useMemo, useRef, useState } from "react";
 import type { CoordinatorCommand, TranscriptItem } from "../../api";
 import { neutralCommandLabel, TranscriptContext, TranscriptSettings } from "./context";
+import { CompactionCard } from "./CompactionCard";
 import { useScrollAnchor } from "./hooks";
 import { Icon } from "./Icon";
 import { placePending, PendingPrompt } from "./pending";
@@ -87,10 +88,7 @@ export function Transcript({ items, agent, actions = false, project, children, e
             <React.Fragment key={t.key}>
               {label && <div className="tx-break" role="separator"><span>{label}</span></div>}
               {t.compaction
-                ? <div className="tx-break tx-compaction" role="separator" data-testid="transcript-compaction"
-                  title={t.compaction.ts ? new Date(t.compaction.ts).toLocaleString() : undefined}>
-                  <span>{t.compaction.text}. What came before is now a summary.</span>
-                </div>
+                ? <CompactionCard compaction={t.compaction} summary={t.summary} />
                 : <TurnView turn={t} />}
             </React.Fragment>
           );

@@ -3,6 +3,7 @@
 // result), then what it wrote back. The turn layout follows MonoCode's agent
 // transcript (https://github.com/hardbeat920/monocode, MIT).
 import type { ToolKind, TranscriptItem } from "../../api";
+import { isRecordedSummary } from "./compaction";
 import { EngineEvent, engineCommandTitle, engineEvent, isListening } from "./events";
 
 export type StepStatus = "running" | "ok" | "error";
@@ -38,6 +39,8 @@ export interface Turn {
   ended?: boolean;
   /** Not a turn but the point where the harness compacted the conversation. */
   compaction?: TranscriptItem;
+  /** The summary that compaction left, when the log recorded it. */
+  summary?: TranscriptItem;
 }
 
 const ms = (ts?: string | null) => {
@@ -59,11 +62,22 @@ export function groupTurns(items: TranscriptItem[], stoppedThrough?: number): Tu
     return cur;
   };
 
+  const marker = (compaction: TranscriptItem, summary?: TranscriptItem) => {
+    // What follows starts a turn of its own.
+    turns.push({ key: compaction.id, compaction, summary, parts: [], live: false, startedAt: ms(compaction.ts), endedAt: ms(compaction.ts) });
+    cur = undefined;
+  };
+
   for (const item of items) {
     if (item.role === "compaction") {
-      // What follows starts a turn of its own.
-      turns.push({ key: item.id, compaction: item, parts: [], live: false, startedAt: ms(item.ts), endedAt: ms(item.ts) });
-      cur = undefined;
+      marker(item);
+      continue;
+    }
+    if (item.role === "compaction_summary" || isRecordedSummary(item)) {
+      // The summary belongs to the compaction just before it; one without is a compaction of its own.
+      const last = turns[turns.length - 1];
+      if (!cur && last?.compaction && !last.summary) last.summary = item;
+      else marker({ ...item, role: "compaction", text: "The conversation was compacted" }, item);
       continue;
     }
     if (item.role === "user") {

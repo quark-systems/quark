@@ -152,8 +152,25 @@ a.tx-wake-worker:hover { text-decoration: underline; }
 .tx-command-slash, .tx-command-by { font-size: 11px; color: var(--fg-faint); }
 .tx-command-detail { font-size: 12px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tx-command-status { flex: none; font-size: 11px; color: var(--fg-faint); }
-.tx-compaction { color: var(--fg-dim); margin: 6px 0; }
-.tx-compaction::before, .tx-compaction::after { border-top-style: dashed; }
+/* A compaction: a card across the conversation, its summary folded away until asked for. */
+.tx-compact { align-self: stretch; display: flex; flex-direction: column; margin: 6px 0; border: 1px dashed var(--line-2); border-radius: var(--radius-m); background: var(--surface-1); }
+.tx-compact-head { display: flex; align-items: center; gap: 10px; padding: 8px 10px 8px 8px; }
+.tx-compact-mark { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: var(--bg-3); color: var(--fg-dim); }
+.tx-compact-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tx-compact-title { display: flex; align-items: baseline; gap: 8px; color: var(--fg); font: 500 13px var(--sans); }
+.tx-compact-title time { font-size: 11px; font-weight: 400; color: var(--fg-faint); }
+.tx-compact-facts { font-size: 12px; color: var(--fg-dim); overflow-wrap: anywhere; }
+.tx-compact-toggle, .tx-compact-copy { flex: none; display: inline-flex; align-items: center; gap: 4px; border: 1px solid var(--line-2); border-radius: 6px; background: var(--bg-2); padding: 3px 8px; color: var(--fg-dim); font: 12px var(--sans); cursor: pointer; }
+.tx-compact-toggle:hover, .tx-compact-copy:hover { color: var(--fg); background: var(--bg-3); }
+.tx-compact-summary { display: flex; flex-direction: column; gap: 8px; padding: 0 10px 10px; border-top: 1px solid var(--line); }
+.tx-compact-bar { display: flex; align-items: flex-start; gap: 8px; padding-top: 8px; }
+.tx-compact-tabs { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; gap: 4px; }
+.tx-compact-copy { margin-left: auto; }
+.tx-compact-tab { border: 1px solid transparent; border-radius: 6px; background: none; padding: 2px 8px; color: var(--fg-dim); font: 12px var(--sans); cursor: pointer; }
+.tx-compact-tab:hover { background: var(--bg-2); color: var(--fg); }
+.tx-compact-tab[aria-selected="true"] { border-color: var(--line-2); background: var(--bg-3); color: var(--fg); font-weight: 500; }
+.tx-compact-section { max-height: 420px; overflow-y: auto; padding: 2px 2px 0; font-size: 13px; }
+.tx-compact-section-title { margin-bottom: 4px; color: var(--fg-dim); font: 600 11px var(--sans); letter-spacing: .04em; text-transform: uppercase; }
 /* A message about a decision, worker or PR: the object's card on top, then what was asked. */
 .tx-bubble.tx-about { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-width: min(320px, 100%); }
 .tx-about-body { padding: 0 5px 2px; }

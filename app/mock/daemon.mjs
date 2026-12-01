@@ -678,6 +678,22 @@ function transcript(task, role, text, extra) {
   transcripts.get(task.id).push({ ...entry, id: e.seq });
 }
 
+// The summary a harness leaves when it compacts, in Kiro's sections.
+const COMPACTION_SUMMARY = [
+  "## Overview", "I'm the coordinator for this Project. Two workers are running and one decision is open.",
+  "## Goal", "Ship the website redesign.\n\nConstraints:\n- Keep the current URLs.\n- No new dependencies.",
+  "## User Intent", "- \"Merge when green, don't wait on me.\"",
+  "## Decisions", "- **Typography:** Inter for body text. Rejected: a serif.",
+  "## Technical", "- Build with `npm run build`; previews deploy per branch.",
+  "## Status", "Done: the header and footer.\n\nNow: the pricing page.",
+  "## Next", "- Review the pricing page PR.",
+  "## Appendix - Conversation Outline", "- user: start the redesign → agent: two workers started.",
+].join("\n");
+
+function harnessName(h) {
+  return { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", kiro: "Kiro", bob: "Bob", pi: "Pi" }[h] ?? "The harness";
+}
+
 function chat(projectId, role, text, extra) {
   const entry = entryOf(role, text, extra);
   const e = emit("coordinator.message", { coordinator_id: projectId, entry }, projectId);
@@ -2337,9 +2353,11 @@ const server = http.createServer(async (req, res) => {
     if (!chats.has(cid)) return notFound(res);
     const tokens = coordinatorContextOf(projects.get(cid)).context_tokens ?? 0;
     setTimeout(() => {
-      const text = `The conversation was compacted at ${Math.round(tokens / 1000)}k tokens`;
-      const c = chat(cid, "compaction", text);
-      lastCompaction.set(cid, { at: c?.ts ?? now(), text });
+      const harness = harnessName(projects.get(cid)?.agent_config?.harness);
+      const text = `${harness} compacted the conversation at ${Math.round(tokens / 1000)}k tokens`;
+      chat(cid, "compaction", text, { compaction: { harness, trigger: "manual", tokens_before: tokens } });
+      chat(cid, "compaction_summary", COMPACTION_SUMMARY);
+      lastCompaction.set(cid, { at: now(), text });
     }, QUIET ? 50 : 800);
     return send(res, 202, { coordinator_id: cid, confirmed: false, accepted_at: now() });
   }

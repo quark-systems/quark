@@ -1892,6 +1892,8 @@ async fn run_command(
         quark_systems::DispatchPreset,
         quark_systems::TranscriptEntry,
         quark_systems::TranscriptRole,
+        quark_systems::CompactionInfo,
+        quark_systems::CompactionTrigger,
         quark_systems::ToolInfo,
         quark_systems::ToolKind,
         quark_systems::ToolDiffLine,

@@ -4,8 +4,21 @@ import { enc, req } from "./client";
 import type { AgentConfig } from "./projects";
 import type { CompactionSettings } from "./settings";
 
-/** `compaction`: the harness compacted the conversation here; `text` says who and at what size. */
-export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction";
+/**
+ * `compaction`: the harness compacted the conversation here; `text` says who and at what size, and
+ * `compaction` the same as data. `compaction_summary`: the summary it left, as Markdown, right after.
+ */
+export type TranscriptRole = "user" | "assistant" | "thinking" | "tool_call" | "tool_result" | "compaction" | "compaction_summary";
+/** What the harness's log recorded about a compaction; fields it does not record are absent. */
+export interface CompactionInfo {
+  /** The harness by its display name: "Claude Code", "Kiro". */
+  harness: string;
+  trigger?: "auto" | "manual";
+  tokens_before?: number;
+  tokens_after?: number;
+  /** Log entries the summary replaced, for a harness that counts those rather than tokens (Kiro). */
+  messages_before?: number;
+}
 export type ToolKind = "read" | "edit" | "write" | "shell" | "search" | "web" | "agent" | "plan" | "other";
 export interface ToolDiffLine { kind: "add" | "del" | "context"; text: string }
 /** A readable summary of a tool call, from the daemon. */
@@ -20,6 +33,8 @@ export interface TranscriptEntry {
   tool?: ToolInfo;
   /** The harness ended its turn here (an `assistant` entry with empty text); absent otherwise. */
   turn_end?: boolean;
+  /** On `compaction` entries. */
+  compaction?: CompactionInfo;
 }
 /** A transcript entry with its id: the `seq` of the event that carried it. */
 export interface TranscriptItem extends TranscriptEntry {
