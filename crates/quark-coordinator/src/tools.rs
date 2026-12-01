@@ -515,7 +515,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "remember",
-            description: "Propose a fact for Project memory.",
+            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `bd create`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change.",
             input_schema: object(json!({"fact": text("The fact, standing alone.")}), &["fact"]),
         },
         ToolSpec {

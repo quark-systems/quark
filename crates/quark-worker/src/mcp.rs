@@ -27,8 +27,10 @@ pub mod codes {
 const INSTRUCTIONS: &str = "Tell the coordinator about your work with these tools \
 instead of writing status into chat. Use `report` when your state changes \
 (working, blocked, paused), `ask` for a question only a person can answer, \
-`learned` for a fact worth keeping in Project memory, and `done` once the \
-deliverable is ready. `recall` reads what the Project has learned (its memory); \
+`learned` for a durable fact worth keeping in Project memory, and `done` once the \
+deliverable is ready. Work you leave undone (a bug you found, a follow-up, a \
+cleanup) is not a `learned` fact: list it under `Follow-ups:` in your `done` \
+summary and the coordinator files it as an issue. `recall` reads what the Project has learned (its memory); \
 it is separate from any Beads database the repo keeps, which you use as the \
 repo's own instructions say. If a call says this worker was replaced, stop.";
 
@@ -214,7 +216,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "learned",
-            "description": "Record a durable fact about the Project worth keeping for future workers, such as a build quirk. Not for task progress.",
+            "description": "Record a durable fact about the Project worth keeping for future workers, such as a build quirk. Not for task progress, and not for work still to do: a bug, follow-up, cleanup or unaddressed review comment goes under `Follow-ups:` in your `done` summary, where the coordinator files it as an issue.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -240,7 +242,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "summary": { "type": "string", "description": "What changed and what a reviewer should know" },
+                    "summary": { "type": "string", "description": "What changed and what a reviewer should know, then any work left undone under `Follow-ups:`, one line each" },
                     "pull_request": { "type": "string", "description": "The pull request URL, if there is one" }
                 },
                 "required": ["summary"]

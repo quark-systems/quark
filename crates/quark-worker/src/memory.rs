@@ -106,7 +106,8 @@ pub fn brief_section(memories: &BTreeMap<String, String>) -> Option<String> {
          database the repo has (use the repo's own `bd` as its instructions say). Each line \
          is a memory's key and how it starts. Read one in full with the `recall` tool, or \
          with `curl -s \"$QUARK_MEMORY_URL?key=<key>\"` (`?query=<words>` searches, no \
-         argument lists them all). Report something worth keeping with a `learned` report.\n\n{}",
+         argument lists them all). Report a durable fact worth keeping with a `learned` report; \
+         work still to do goes under `Follow-ups:` in your `done` summary instead.\n\n{}",
         index(memories, MAX_INDEX_BYTES)
     ))
 }
