@@ -400,6 +400,7 @@ impl WorkerHosts {
                 snapshot: boxd_spec.snapshot.clone(),
                 wiring: wiring.clone(),
                 local: local.clone(),
+                quark_home: home.to_path_buf(),
             };
             tasks.push(tokio::spawn(conn.run()));
         }
@@ -420,6 +421,8 @@ impl WorkerHosts {
 }
 
 struct Connection {
+    /// quarkd's home, where relay builds for worker hosts are kept.
+    quark_home: PathBuf,
     host: HostConfig,
     reach: Reach,
     relay: String,
@@ -559,28 +562,92 @@ impl Connection {
 
     /// Bring the machine up if it is a backend's, then start the relay.
     async fn start_relay(&self) -> anyhow::Result<Arc<Link>> {
+        if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
+            self.ensure_machine(b.as_ref(), machine).await?;
+        }
         let command = vec![
             self.relay.clone(),
             "serve".into(),
             "--listen-port".into(),
             self.host.relay_port.to_string(),
         ];
-        let carrier = match (&self.reach, &self.backend) {
-            (Reach::Machine { machine, .. }, Some(b)) => {
-                self.ensure_machine(b.as_ref(), machine).await?;
-                b.carrier(machine, &command).await?
+        let first = Link::start(
+            &self.carrier(&command).await?,
+            upstream(self.wiring.upstream),
+        )
+        .await;
+        let err = match first {
+            Ok(link) if link.version() == RELAY_VERSION => return Ok(link),
+            Ok(link) => {
+                // An older relay works (the protocol matched); replace it
+                // for the next link when this quarkd's build is at hand.
+                if let Err(e) = self.install_relay().await {
+                    tracing::info!(host = %self.host.id, have = link.version(), want = RELAY_VERSION, error = %format!("{e:#}"), "worker host keeps its relay");
+                }
+                return Ok(link);
             }
-            (Reach::Ssh(dest), _) => ssh_carrier(dest, &command),
-            (Reach::Machine { backend, .. }, None) => bail!("no backend {backend}"),
+            Err(e) => e,
         };
-        Link::start(&carrier, upstream(self.wiring.upstream))
-            .await
-            .with_context(|| {
-                format!(
-                    "starting {} on {} (is quark-relay installed there?)",
-                    self.relay, self.host.id
-                )
-            })
+        tracing::info!(host = %self.host.id, error = %err, "relay did not start; installing it");
+        self.install_relay().await.with_context(|| {
+            format!("installing quark-relay on {} (after: {err})", self.host.id)
+        })?;
+        Link::start(
+            &self.carrier(&command).await?,
+            upstream(self.wiring.upstream),
+        )
+        .await
+        .with_context(|| format!("starting {} on {}", self.relay, self.host.id))
+    }
+
+    /// The carrier that runs `command` on the host.
+    async fn carrier(&self, command: &[String]) -> anyhow::Result<Cmd> {
+        Ok(match (&self.reach, &self.backend) {
+            (Reach::Machine { machine, .. }, Some(b)) => b.carrier(machine, command).await?,
+            (Reach::Ssh(dest), _) => ssh_carrier(dest, command),
+            (Reach::Machine { backend, .. }, None) => bail!("no backend {backend}"),
+        })
+    }
+
+    /// Run `command` on the host once over its carrier, without a relay.
+    async fn run_once(&self, command: &[String], stdin: Option<Vec<u8>>) -> anyhow::Result<String> {
+        let mut cmd = self
+            .carrier(command)
+            .await?
+            .timeout(Duration::from_secs(180));
+        cmd.stdin = stdin;
+        let out = self
+            .local
+            .run(&cmd)
+            .await?
+            .check("running on the worker host")?;
+        Ok(out.stdout_str())
+    }
+
+    /// Put this quarkd's build of `quark-relay` on the host.
+    async fn install_relay(&self) -> anyhow::Result<()> {
+        let arch = self
+            .run_once(&["uname".into(), "-m".into()], None)
+            .await?
+            .trim()
+            .to_string();
+        let target = relay_target(&arch)?;
+        let binary = relay_binary(&self.quark_home, &target, self.local.as_ref()).await?;
+        let script = r#"set -e; d=$(dirname "$1"); mkdir -p "$d"; cat > "$1.new"; chmod 755 "$1.new"; mv -f "$1.new" "$1"; "$1" version"#;
+        let version = self
+            .run_once(
+                &[
+                    "sh".into(),
+                    "-c".into(),
+                    script.into(),
+                    "sh".into(),
+                    self.relay.clone(),
+                ],
+                Some(binary),
+            )
+            .await?;
+        tracing::info!(host = %self.host.id, relay = %self.relay, version = version.trim(), "installed quark-relay");
+        Ok(())
     }
 
     async fn ensure_machine(&self, b: &dyn Backend, name: &str) -> anyhow::Result<()> {
@@ -596,10 +663,7 @@ impl Connection {
                     labels,
                 })
                 .await?;
-                bail!(
-                    "created machine {name}; install quark-relay there at {}",
-                    self.relay
-                )
+                Ok(())
             }
             Some(m) => match m.state {
                 MachineState::Running | MachineState::Starting => Ok(()),
@@ -612,6 +676,53 @@ impl Connection {
             },
         }
     }
+}
+
+/// The relay this quarkd was built with.
+pub const RELAY_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Where release builds of the relay are published.
+const RELAY_RELEASES: &str = "https://github.com/quark-systems/quark/releases/download";
+
+/// The release target for a host's `uname -m`.
+fn relay_target(arch: &str) -> anyhow::Result<String> {
+    match arch {
+        "x86_64" | "amd64" => Ok("x86_64-unknown-linux-musl".into()),
+        "aarch64" | "arm64" => Ok("aarch64-unknown-linux-musl".into()),
+        other => bail!("no quark-relay build for {other}"),
+    }
+}
+
+/// This quarkd's relay for `target`: `<home>/bin/quark-relay-<target>`,
+/// fetched from this version's release when it is not there yet.
+async fn relay_binary(home: &Path, target: &str, local: &dyn Exec) -> anyhow::Result<Vec<u8>> {
+    let path = home.join("bin").join(format!("quark-relay-{target}"));
+    if let Ok(b) = std::fs::read(&path) {
+        return Ok(b);
+    }
+    std::fs::create_dir_all(path.parent().unwrap_or(home))?;
+    let url = format!("{RELAY_RELEASES}/v{RELAY_VERSION}/quark-relay-{target}");
+    let part = path.with_extension("part");
+    let part_s = part.to_string_lossy().into_owned();
+    local
+        .run(
+            &Cmd::new([
+                "curl",
+                "-fsSL",
+                "--max-time",
+                "120",
+                "-o",
+                part_s.as_str(),
+                url.as_str(),
+            ])
+            .timeout(Duration::from_secs(150)),
+        )
+        .await?
+        .check(&format!(
+            "downloading {url} (or put a build at {})",
+            path.display()
+        ))?;
+    std::fs::rename(&part, &path)?;
+    Ok(std::fs::read(&path)?)
 }
 
 /// How often a connected worker host is sampled.
@@ -755,6 +866,24 @@ mod tests {
         assert_eq!(s.disk_free_bytes, 50_000_000 * 1024);
         assert!(!parse_sample("4 2.0 8 6 5 0", &HostId::from("h")).unwrap().1);
         assert!(parse_sample("oops", &HostId::from("h")).is_err());
+    }
+
+    #[tokio::test]
+    async fn relay_builds_come_from_the_home_first() {
+        assert_eq!(relay_target("x86_64").unwrap(), "x86_64-unknown-linux-musl");
+        assert!(relay_target("riscv64").is_err());
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("bin")).unwrap();
+        std::fs::write(
+            d.path().join("bin/quark-relay-x86_64-unknown-linux-musl"),
+            b"elf",
+        )
+        .unwrap();
+        let local = LocalRuntime::new(HostId::from("here"));
+        let b = relay_binary(d.path(), "x86_64-unknown-linux-musl", &local)
+            .await
+            .unwrap();
+        assert_eq!(b, b"elf");
     }
 
     #[test]

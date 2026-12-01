@@ -73,10 +73,18 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p quarkd
+      # quarkd installs this on worker hosts (docs/engine/remote-workers.md):
+      # static, so it runs on any Linux machine.
+      - name: quark-relay for worker hosts
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
+          rustup target add x86_64-unknown-linux-musl
+          cargo build --release --locked -p quark-relay --target x86_64-unknown-linux-musl
       - name: Package
         run: |
           mkdir -p dist
           tar -czf dist/quarkd-x86_64-unknown-linux-gnu.tar.gz -C target/release quarkd
+          cp -f target/x86_64-unknown-linux-musl/release/quark-relay dist/quark-relay-x86_64-unknown-linux-musl
           cp -f packaging/wsl/install.sh dist/install-wsl.sh
       - uses: actions/upload-artifact@v4
         with:
@@ -303,6 +311,7 @@ jobs:
           ls -l dist
           compgen -G 'dist/*.dmg' >/dev/null || { echo "::error::no dmg"; exit 1; }
           test -s dist/quarkd-x86_64-unknown-linux-gnu.tar.gz || { echo "::error::no Linux quarkd"; exit 1; }
+          test -s dist/quark-relay-x86_64-unknown-linux-musl || { echo "::error::no quark-relay for worker hosts"; exit 1; }
           if [ -n "$UPDATER" ]; then
             # Updates need the signed bundle, and latest.json listing it for Apple silicon.
             test -s dist/Quark.app.tar.gz && test -s dist/Quark.app.tar.gz.sig || { echo "::error::no signed update bundle"; exit 1; }
