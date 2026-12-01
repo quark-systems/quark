@@ -78,6 +78,9 @@ pub struct EngineTask {
     /// is an earlier task's.
     #[serde(skip)]
     pub worktree_at: Option<std::time::SystemTime>,
+    /// The worker host the task runs on; `None` for this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     /// Why the task's worker cannot work until a person acts, such as its
     /// agent's sign-in being refused. `None` while it is healthy, or when
     /// the engine does not say.

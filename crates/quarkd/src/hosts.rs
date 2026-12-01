@@ -26,8 +26,8 @@ use quark_eventlog::SqliteEventLog;
 use quark_hosts::registry::HostChange;
 use quark_systems::{
     HostCapacity, HostHealth, HostHealthStatus, HostPoint, HostReading, HostRuntime, HostView,
-    HostWorktrees, HostsView, ProjectHostSlice, ProjectHosts, ProjectUsage, QuarkDiskUse,
-    UsagePart, UsagePoint, WorktreeSlotState, WorktreeSlotView, SERIES_POINTS,
+    HostWorktrees, HostsView, PinnedProject, ProjectHostSlice, ProjectHosts, ProjectUsage,
+    QuarkDiskUse, UsagePart, UsagePoint, WorktreeSlotState, WorktreeSlotView, SERIES_POINTS,
 };
 use serde::{Deserialize, Serialize};
 use time::format_description::well_known::Rfc3339;
@@ -218,6 +218,15 @@ impl HostsModel {
                     latest: latest.map(reading),
                     series: thin(&window, host_point),
                     projects,
+                    pinned: f
+                        .host
+                        .iter()
+                        .flat_map(|h| &h.projects)
+                        .map(|p| PinnedProject {
+                            project_id: p.to_string(),
+                            project_name: names.projects.get(p.as_str()).cloned(),
+                        })
+                        .collect(),
                     worktrees: f.pools.as_ref().map(|(at, r)| worktrees(*at, r)),
                 }
             })

@@ -18,6 +18,10 @@ export interface UsagePart {
   engine_task?: string | null; task_id?: string | null; title?: string | null;
   cpu: number; memory_bytes: number; disk_bytes: number;
 }
+export interface PinnedProject {
+  project_id: string; project_name: string | null;
+}
+
 export interface ProjectUsage {
   project_id: string; project_name?: string | null; cpu: number; memory_bytes: number; disk_bytes: number; parts: UsagePart[];
 }
@@ -32,6 +36,8 @@ export interface HostView {
   capacity: HostCapacity; health: HostHealth; latest?: HostReading | null;
   /** Oldest first, at most 120 points. */
   series: HostPoint[]; projects: ProjectUsage[]; worktrees?: HostWorktrees | null;
+  /** Projects pinned to this host; empty when any Project may run here. */
+  pinned?: PinnedProject[];
 }
 export interface HostsView { hours: number; hosts: HostView[]; error?: string | null }
 export interface UsagePoint { at: string; cpu: number; memory_bytes: number; disk_bytes: number }

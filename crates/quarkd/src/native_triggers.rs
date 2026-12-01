@@ -514,6 +514,7 @@ mod tests {
                         terminal: None,
                         worktree: None,
                         worktree_at: None,
+                        host: None,
                         unhealthy: None,
                         unanswered_since: None,
                     }],

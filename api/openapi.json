@@ -11415,6 +11415,13 @@
             "type": "string",
             "description": "`macos` or `linux`."
           },
+          "pinned": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PinnedProject"
+            },
+            "description": "The Projects pinned to this host: they run only on hosts that list\nthem. Empty when any Project may run here."
+          },
           "projects": {
             "type": "array",
             "items": {
@@ -12944,6 +12951,25 @@
           "rolled_back",
           "failed"
         ]
+      },
+      "PinnedProject": {
+        "type": "object",
+        "description": "A Project a host is pinned to.",
+        "required": [
+          "project_id"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project's name, when the daemon knows the Project."
+          }
+        }
       },
       "PlanAccountChange": {
         "type": "object",
@@ -15101,6 +15127,13 @@
               "string",
               "null"
             ]
+          },
+          "host": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The worker host the task runs on, such as a boxd machine; absent for\nthis machine."
           },
           "id": {
             "type": "string"

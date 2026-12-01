@@ -125,6 +125,10 @@ pub struct Task {
     /// kept. Absent while the task is shown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleared_at: Option<String>,
+    /// The worker host the task runs on, such as a boxd machine; absent for
+    /// this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

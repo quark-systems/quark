@@ -457,6 +457,7 @@ fn queued_task(p: &Pending) -> EngineTask {
         terminal: None,
         worktree: None,
         worktree_at: None,
+        host: None,
         unhealthy: None,
         unanswered_since: None,
     }

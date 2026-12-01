@@ -46,6 +46,7 @@ fn engine_task(id: &str, worktree: Option<PathBuf>) -> EngineTask {
         terminal: None,
         worktree,
         worktree_at: None,
+        host: None,
         unhealthy: None,
         unanswered_since: None,
     }

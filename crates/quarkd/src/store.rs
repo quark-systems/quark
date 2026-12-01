@@ -705,6 +705,7 @@ impl Store {
                             model: None,
                             branch: None,
                             cleared_at: None,
+                            host: None,
                             created_at: now.clone(),
                             updated_at: now,
                         };
@@ -822,22 +823,23 @@ impl Store {
     }
 
     /// Records the model a task's worker was started with (`None` for the
-    /// harness default) and the branch its working copy has out, emitting
-    /// `task.state_changed` when the task's model or branch changed.
+    /// harness default), the branch its working copy has out and the worker
+    /// host it runs on, emitting `task.state_changed` when any changed.
     pub fn set_task_agent(
         &self,
         project_id: &str,
         engine_id: &str,
         model: Option<&str>,
         branch: Option<&str>,
+        host: Option<&str>,
     ) -> Result<()> {
         self.update_task_agent(
             project_id,
             engine_id,
-            "UPDATE tasks SET model = ?3, branch = ?4
+            "UPDATE tasks SET model = ?3, branch = ?4, host = ?5
              WHERE project_id = ?1 AND engine_id = ?2
-               AND (model IS NOT ?3 OR branch IS NOT ?4)",
-            params![project_id, engine_id, model, branch],
+               AND (model IS NOT ?3 OR branch IS NOT ?4 OR host IS NOT ?5)",
+            params![project_id, engine_id, model, branch, host],
         )
     }
 
@@ -2071,10 +2073,10 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at";
+                            COALESCE(model_seen, model), branch, cleared_at, host";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at FROM tasks";
+                           COALESCE(model_seen, model), branch, cleared_at, host FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
     task_from_row_at(r, 0)
@@ -2101,6 +2103,7 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         model: r.get(i + 12)?,
         branch: r.get(i + 13)?,
         cleared_at: r.get(i + 14)?,
+        host: r.get(i + 15)?,
     })
 }
 
@@ -2407,6 +2410,7 @@ mod tests {
             pull_request_url: None,
             worktree: None,
             worktree_at: None,
+            host: None,
             unhealthy: None,
             unanswered_since: None,
             terminal: None,
@@ -2420,6 +2424,27 @@ mod tests {
             note: note.into(),
             raw: format!("{kind}: {note}"),
         }
+    }
+
+    #[test]
+    fn a_task_on_a_worker_host_says_which() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        store
+            .apply_snapshot(
+                &p.id,
+                &FleetSnapshot {
+                    tasks: vec![engine_task("a", TaskState::Running)],
+                },
+            )
+            .unwrap();
+        assert_eq!(store.list_tasks(&p.id).unwrap()[0].host, None);
+        store
+            .set_task_agent(&p.id, "a", None, Some("quark/a"), Some("nyc-1"))
+            .unwrap();
+        let t = &store.list_tasks(&p.id).unwrap()[0];
+        assert_eq!(t.host.as_deref(), Some("nyc-1"));
+        assert_eq!(serde_json::to_value(t).unwrap()["host"], "nyc-1");
     }
 
     #[test]

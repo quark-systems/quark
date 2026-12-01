@@ -103,6 +103,7 @@ async fn harness() -> Harness {
                     terminal: None,
                     worktree: None,
                     worktree_at: None,
+                    host: None,
                     unhealthy: None,
                     unanswered_since: None,
                 }],
@@ -1235,6 +1236,7 @@ async fn stacked() -> Harness {
         terminal: None,
         worktree: None,
         worktree_at: None,
+        host: None,
         unhealthy: None,
         unanswered_since: None,
     };

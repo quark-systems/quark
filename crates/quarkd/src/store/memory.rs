@@ -356,6 +356,7 @@ mod tests {
                         pull_request_url: Some("https://github.com/o/r/pull/7".into()),
                         worktree: None,
                         worktree_at: None,
+                        host: None,
                         unhealthy: None,
                         unanswered_since: None,
                         terminal: None,

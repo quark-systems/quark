@@ -72,6 +72,10 @@ pub struct HostView {
     pub series: Vec<HostPoint>,
     /// Each Project's share of the newest sample, largest memory first.
     pub projects: Vec<ProjectUsage>,
+    /// The Projects pinned to this host: they run only on hosts that list
+    /// them. Empty when any Project may run here.
+    #[serde(default)]
+    pub pinned: Vec<PinnedProject>,
     /// The worktree pools on this host; absent when never reported.
     pub worktrees: Option<HostWorktrees>,
 }
@@ -112,6 +116,14 @@ pub struct HostPoint {
     pub memory_used_bytes: u64,
     pub memory_pressure: f64,
     pub disk_free_bytes: u64,
+}
+
+/// A Project a host is pinned to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PinnedProject {
+    pub project_id: String,
+    /// The Project's name, when the daemon knows the Project.
+    pub project_name: Option<String>,
 }
 
 /// One Project's share of a host.

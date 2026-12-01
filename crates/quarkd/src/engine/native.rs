@@ -204,6 +204,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
             .filter(|_| !worker.is_released())
             .map(|w| w.path.clone()),
         worktree_at: worker.worktree_at,
+        host: worker.assignment.host.as_ref().map(|h| h.to_string()),
         unhealthy: worker.health().map(|u| u.reason.clone()),
         unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
     }

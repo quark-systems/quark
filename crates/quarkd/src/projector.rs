@@ -442,18 +442,26 @@ impl Projector {
     ) {
         let store = self.store.clone();
         let project_id = ws.project_id.clone();
-        let tasks: Vec<(String, Option<PathBuf>)> = tasks
+        let tasks: Vec<(String, Option<PathBuf>, Option<String>)> = tasks
             .iter()
             .filter(|t| models.contains_key(&t.id))
-            .map(|t| (t.id.clone(), t.worktree.clone()))
+            .map(|t| (t.id.clone(), t.worktree.clone(), t.host.clone()))
             .collect();
         let res = tokio::task::spawn_blocking(move || {
-            for (id, worktree) in tasks {
+            for (id, worktree, host) in tasks {
+                // A worker host's clone is not on this disk.
                 let branch = worktree
                     .as_deref()
+                    .filter(|_| host.is_none())
                     .and_then(crate::worktree::current_branch);
                 let model = models.get(&id).cloned().flatten();
-                store.set_task_agent(&project_id, &id, model.as_deref(), branch.as_deref())?;
+                store.set_task_agent(
+                    &project_id,
+                    &id,
+                    model.as_deref(),
+                    branch.as_deref(),
+                    host.as_deref(),
+                )?;
             }
             Ok::<_, crate::store::StoreError>(())
         })
