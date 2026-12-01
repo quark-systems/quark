@@ -64,6 +64,13 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 - **Changes**: what a worker changed in its working copy, file by file.
   _Avoid_: diff (as a tab name), patch.
 
+- **Worker host**: a machine other than this Mac that workers can run on (a cloud machine or an SSH host), listed under Hosts.
+  _Avoid_: remote, node, server, box, sandbox.
+- **Host token**: the token an account's workers sign in with on a worker host, where the account's login on this Mac does not reach. Set on Accounts; for Claude Code it comes from `claude setup-token`.
+  _Avoid_: setup token (except when naming the command), OAuth token, credential.
+- **GitHub token**: the token a project's workers on worker hosts clone, push and open PRs with, set in the project's Settings and used by no other project. Only its last four characters are shown.
+  _Avoid_: PAT, access token, credential.
+
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.
 

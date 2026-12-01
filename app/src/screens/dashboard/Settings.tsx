@@ -2,7 +2,7 @@
 // the coordinator's agent and compaction and each source's holdout tests change here; delivery is shown as chosen at creation;
 // issue sync rules are edited here; dispatch rules, pools and memory are summarized with a link to the screen that edits them.
 import React, { useEffect, useState } from "react";
-import { api, ApiError, CompactionSettings, NotAvailable, Project, ProjectSettings, SourceVerification } from "../../api";
+import { api, ApiError, CompactionSettings, NotAvailable, Project, ProjectCredentials, ProjectSettings, SourceVerification } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
 import { errText } from "../../util";
@@ -16,6 +16,7 @@ import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ChangeAgent } from "../../components/ChangeAgent";
 import { ProjectRepos } from "../../components/ProjectRepos";
+import { KeptToken } from "../../components/KeptToken";
 import { Button, TextInput } from "../../ui";
 import "./settings.css";
 import "./overview.css";
@@ -69,6 +70,13 @@ export function Settings({ project: pid }: { project: string }) {
             <ProjectRepos project={project} />
             <p className="faint">An added repository or local folder is cloned into the project's workspace and its coordinator is told.
               A removed one is set aside in the workspace, never deleted; the repository itself is never touched.</p>
+          </Section>
+
+          <Section title="GitHub token" testId="settings-github-token">
+            <GithubToken pid={pid} />
+            <p className="faint">Workers of this project on worker hosts clone, push and open PRs with it: a fine-grained token for
+              the project's repositories. It is kept in the Keychain and used by no other project. Workers on this Mac use its own
+              git and gh sign-in.</p>
           </Section>
 
           <Section title="Merging" testId="settings-merging">
@@ -170,6 +178,23 @@ export function Settings({ project: pid }: { project: string }) {
         </div>
       </div>
     </>
+  );
+}
+
+function GithubToken({ pid }: { pid: string }) {
+  const connected = useStore((s) => s.connected);
+  const [creds, setCreds] = useState<ProjectCredentials | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    api.projectCredentials(pid).then(setCreds)
+      .catch((e) => { if (!(e instanceof NotAvailable)) setErr(errText(e)); });
+  }, [pid, connected]);
+  if (err) return <div className="set-error" role="alert">{err}</div>;
+  if (!creds) return null;
+  return (
+    <KeptToken kept={creds.github_token} what="GitHub token" testId="settings-github-token" placeholder="github_pat_…"
+      onSave={async (t) => setCreds(await api.setProjectGithubToken(pid, t))}
+      onForget={async () => setCreds(await api.clearProjectGithubToken(pid))} />
   );
 }
 

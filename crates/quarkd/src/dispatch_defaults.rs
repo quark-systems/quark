@@ -318,6 +318,8 @@ mod tests {
             transcript: false,
             account_env: None,
             key_env: None,
+            host_token_env: None,
+            host_token_command: None,
         }
     }
 

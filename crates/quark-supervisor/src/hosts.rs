@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use quark_core::{HarnessManifest, HostId, Result};
+use quark_core::{HarnessManifest, HostId, ProjectId, Result};
 
 use crate::launch::WorkerUrls;
 
@@ -40,9 +40,9 @@ pub trait HostPlace: Send + Sync {
     /// making its directory (also private) first.
     async fn write_private(&self, path: &Path, bytes: &[u8]) -> Result<()>;
 
-    /// Variables every worker there starts with, such as references to the
-    /// host's credentials (`QUARK_SECRET_<VAR>=keychain:<service>`).
-    fn env(&self) -> BTreeMap<String, String> {
+    /// Variables `project`'s workers there start with, such as references
+    /// to the Project's credentials (`QUARK_SECRET_<VAR>=keychain:<service>`).
+    fn env(&self, _project: &ProjectId) -> BTreeMap<String, String> {
         BTreeMap::new()
     }
 
@@ -66,8 +66,9 @@ pub trait HostPlace: Send + Sync {
 }
 
 /// A launch's environment as a worker host needs it: an account's config
-/// directory is this machine's, so it is dropped (the host's own
-/// credentials stand in), and the host's variables are added.
+/// directory is this machine's, so it is dropped, references left for
+/// worker hosts (`QUARK_HOST_SECRET_<VAR>`, such as the account's host
+/// token) become ordinary ones, and the host's variables are added.
 pub fn host_env(
     env: &mut BTreeMap<String, String>,
     manifest: &HarnessManifest,
@@ -75,6 +76,18 @@ pub fn host_env(
 ) {
     if let Some(var) = manifest.account.as_ref().and_then(|a| a.env.as_ref()) {
         env.remove(var);
+    }
+    let for_hosts: Vec<String> = env
+        .keys()
+        .filter(|k| k.starts_with(crate::secrets::HOST_PREFIX))
+        .cloned()
+        .collect();
+    for k in for_hosts {
+        let v = env.remove(&k).unwrap_or_default();
+        let var = &k[crate::secrets::HOST_PREFIX.len()..];
+        if !var.is_empty() {
+            env.insert(format!("{}{var}", crate::secrets::PREFIX), v);
+        }
     }
     for (k, v) in host {
         env.entry(k).or_insert(v);
@@ -131,6 +144,10 @@ mod tests {
                 "/Users/me/.quark/accounts/a".to_string(),
             ),
             ("A".to_string(), "mine".to_string()),
+            (
+                "QUARK_HOST_SECRET_CLAUDE_CODE_OAUTH_TOKEN".to_string(),
+                "keychain:quark/accounts/a/host-token".to_string(),
+            ),
         ]);
         let host = BTreeMap::from([
             ("A".to_string(), "theirs".to_string()),
@@ -143,6 +160,11 @@ mod tests {
         assert!(!env.contains_key("CLAUDE_CONFIG_DIR"));
         assert_eq!(env["A"], "mine");
         assert_eq!(env["QUARK_SECRET_GH_TOKEN"], "keychain:x");
+        assert_eq!(
+            env["QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN"],
+            "keychain:quark/accounts/a/host-token"
+        );
+        assert!(!env.keys().any(|k| k.starts_with("QUARK_HOST_SECRET_")));
     }
 
     #[test]

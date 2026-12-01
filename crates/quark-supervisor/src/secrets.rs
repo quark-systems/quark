@@ -4,6 +4,11 @@
 //! such as an account's API key travels as a reference instead:
 //! `QUARK_SECRET_<VAR>=keychain:<service>`. The supervisor resolves it into
 //! `<VAR>` only for the session it starts ([`resolve`]).
+//!
+//! A reference that applies only when the session starts on a worker host,
+//! such as an account's token for hosts, is `QUARK_HOST_SECRET_<VAR>`: a
+//! host launch turns it into an ordinary reference
+//! ([`crate::hosts::host_env`]) and a launch on this machine drops it.
 
 use std::collections::BTreeMap;
 
@@ -11,6 +16,8 @@ use async_trait::async_trait;
 
 /// The prefix of a variable holding a secret reference.
 pub const PREFIX: &str = "QUARK_SECRET_";
+/// The prefix of a reference that applies only on a worker host.
+pub const HOST_PREFIX: &str = "QUARK_HOST_SECRET_";
 /// The scheme of a Keychain reference.
 pub const KEYCHAIN: &str = "keychain:";
 
@@ -25,7 +32,16 @@ pub fn reference(var: &str, service: &str) -> (String, String) {
     (format!("{PREFIX}{var}"), format!("{KEYCHAIN}{service}"))
 }
 
-/// `env` with every secret reference replaced by its secret.
+/// The worker-host-only reference variable for `var`'s secret in `service`.
+pub fn host_reference(var: &str, service: &str) -> (String, String) {
+    (
+        format!("{HOST_PREFIX}{var}"),
+        format!("{KEYCHAIN}{service}"),
+    )
+}
+
+/// `env` with every secret reference replaced by its secret. References
+/// left for worker hosts only are dropped.
 pub async fn resolve(
     env: BTreeMap<String, String>,
     secrets: Option<&dyn Secrets>,
@@ -33,6 +49,9 @@ pub async fn resolve(
     let mut out = BTreeMap::new();
     let mut refs = Vec::new();
     for (k, v) in env {
+        if k.starts_with(HOST_PREFIX) {
+            continue;
+        }
         match k.strip_prefix(PREFIX) {
             Some(var) if !var.is_empty() => refs.push((var.to_string(), v)),
             _ => {
@@ -84,6 +103,9 @@ mod tests {
             ])
         );
         assert!(resolve(env, None).await.is_err());
+        // A host-only reference never reaches a launch here.
+        let env = BTreeMap::from([host_reference("TOKEN", "quark/acc_1")]);
+        assert!(resolve(env, None).await.unwrap().is_empty());
         let missing = BTreeMap::from([reference("K", "quark/acc_2")]);
         assert!(resolve(missing, Some(&One))
             .await

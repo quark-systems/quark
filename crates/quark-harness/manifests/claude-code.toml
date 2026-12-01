@@ -29,6 +29,9 @@ auth_env = ["ANTHROPIC_API_KEY"]
 auth_files = [".credentials.json"]
 # On macOS the login lives in the Keychain, not in .credentials.json.
 auth_keychain = ["Claude Code-credentials"]
+# Workers on worker hosts sign in with the account's kept setup-token.
+host_token_env = "CLAUDE_CODE_OAUTH_TOKEN"
+host_token_command = "claude setup-token"
 
 [hooks]
 install = "claude-settings"

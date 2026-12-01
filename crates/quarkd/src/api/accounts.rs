@@ -213,6 +213,52 @@ pub async fn clear_key(
     Ok(Json(state.accounts.clear_default_key(&id).await?))
 }
 
+/// Keep a token the account's workers sign in with on worker hosts, where
+/// its config directory does not reach (for Claude Code, the output of
+/// `claude setup-token`). Kept in the Keychain; never returned. Only for a
+/// harness with `host_token_env`.
+#[utoipa::path(
+    put,
+    path = "/v1/accounts/{id}/host-token",
+    tag = "accounts",
+    params(("id" = String, Path, description = "Account id")),
+    request_body = quark_systems::SetCredential,
+    responses(
+        (status = 200, body = Account),
+        (status = 400, body = ErrorBody, description = "The harness takes no host token, or the token is not one word"),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn set_host_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<quark_systems::SetCredential>,
+) -> Result<Json<Account>, ApiError> {
+    Ok(Json(
+        state.accounts.set_host_token(&id, &input.token).await?,
+    ))
+}
+
+/// Forget the account's host token: its workers no longer start on worker
+/// hosts signed in.
+#[utoipa::path(
+    delete,
+    path = "/v1/accounts/{id}/host-token",
+    tag = "accounts",
+    params(("id" = String, Path, description = "Account id")),
+    responses(
+        (status = 200, body = Account),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn clear_host_token(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Account>, ApiError> {
+    Ok(Json(state.accounts.clear_host_token(&id).await?))
+}
+
 /// What disabling or removing an account touches, before anything changes.
 ///
 /// Lists the tasks and coordinators running under the account (they keep
@@ -510,6 +556,8 @@ async fn settle(
         keychain_grant,
         set_key,
         clear_key,
+        set_host_token,
+        clear_host_token,
         plan,
         disable,
         remove,
@@ -537,6 +585,10 @@ pub(super) fn router() -> axum::Router<AppState> {
         )
         .route("/v1/accounts/{id}/keychain-grant", post(keychain_grant))
         .route("/v1/accounts/{id}/key", put(set_key).delete(clear_key))
+        .route(
+            "/v1/accounts/{id}/host-token",
+            put(set_host_token).delete(clear_host_token),
+        )
         .route("/v1/accounts/{id}/plan", post(plan))
         .route("/v1/accounts/{id}/disable", post(disable))
         .route("/v1/accounts/{id}/remove", post(remove))

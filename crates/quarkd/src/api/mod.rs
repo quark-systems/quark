@@ -6,6 +6,7 @@ pub(crate) mod automation;
 mod beads;
 mod clear;
 mod collections;
+mod credentials;
 mod dashboard;
 mod decision_beads;
 mod decisions;
@@ -199,6 +200,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_repos::router,
         openapi: <project_repos::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: credentials::router,
+        openapi: <credentials::Api as OpenApi>::openapi,
     },
 ];
 

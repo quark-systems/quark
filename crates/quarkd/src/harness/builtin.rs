@@ -160,6 +160,14 @@ impl Harness for ManifestHarness {
         self.m.account.as_ref()?.team_env.as_deref()
     }
 
+    fn host_token_env(&self) -> Option<&str> {
+        self.m.account.as_ref()?.host_token_env.as_deref()
+    }
+
+    fn host_token_command(&self) -> Option<&str> {
+        self.m.account.as_ref()?.host_token_command.as_deref()
+    }
+
     fn default_config_dir(&self, env: &HostEnv) -> Option<PathBuf> {
         self.config_dir(env, &Account::default())
     }

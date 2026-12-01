@@ -161,18 +161,19 @@ the host over the relay's `exec` stdin, and the session command
 OAuth files are never copied, and a host launch drops this Mac's account
 dir variables (`manifest.account.env`, e.g. `CLAUDE_CONFIG_DIR`).
 
-Two Keychain items on the Mac feed every worker host:
+Credentials belong to an owner, never to every host
+([credentials.md](credentials.md)):
 
-| Service | Holds | On the host |
+| Owner | Kept as | On the host |
 |---|---|---|
-| `quark/hosts/claude-token` | token from `claude setup-token` | `CLAUDE_CODE_OAUTH_TOKEN` in the launch env |
-| `quark/hosts/github-token` | fine-grained GitHub token | `GH_TOKEN` in the launch env, plus `~/.quark/github-token` (0600) behind a global git credential helper for `https://github.com` |
+| An account (Claude Code: from `claude setup-token`) | `quark/accounts/<id>/host-token` | `CLAUDE_CODE_OAUTH_TOKEN` in the launch env of workers leased that account |
+| A Project | `quark/projects/<pid>/github-token` | `GH_TOKEN` in the launch env of the Project's workers, plus `~/.quark/credentials/<pid>/github-token` (0600) behind a credential helper in each of the Project's clones (`credential.https://github.com.helper`, the clone's own config) |
 
-Store them with `security add-generic-password -a quark -s <service> -w`
-(it prompts for the value). When the host connects, quarkd writes the
-GitHub token file and helper over the relay. Clones rewrite
-`git@github.com:` remotes to https so the helper applies, and `prepare`
-marks Claude onboarding done in the worker's `.claude.json`.
+Both are set in the app (Accounts; a Project's Settings › GitHub token). Clones
+rewrite `git@github.com:` remotes to https so the helper applies, and
+`prepare` marks Claude onboarding done in the worker's `.claude.json`. A
+worker whose account or Project has none starts without it and relies on
+whatever the host has itself.
 
 ## Reports
 

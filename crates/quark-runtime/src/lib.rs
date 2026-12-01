@@ -33,4 +33,4 @@ pub use probe::Probe;
 pub use routed::RoutedSessions;
 pub use ssh::{SshRuntime, SshTarget};
 pub use tmux::{TmuxSessions, DEFAULT_SOCKET as TMUX_SOCKET};
-pub use worktrees::{CloneWorktrees, RoutedWorktrees};
+pub use worktrees::{CloneCredentials, CloneWorktrees, RoutedWorktrees};

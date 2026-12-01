@@ -21,6 +21,7 @@ pub mod coordinator_commands;
 pub mod coordinator_hands;
 pub mod coordinator_http;
 pub mod coordinator_prompt;
+pub mod credentials;
 pub mod crew_dispatch;
 pub mod diagnose;
 pub mod dispatch;
@@ -129,6 +130,21 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let db_path = config.db_path();
     let store =
         Arc::new(Store::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?);
+    // Account and Project credentials, kept in the Keychain. The one-for-
+    // every-host items earlier builds read move to their owners first.
+    let credentials = Arc::new(credentials::Credentials::new(
+        store.clone(),
+        Arc::new(crate::secrets::Keychain::default()),
+    ));
+    if cfg!(target_os = "macos") {
+        let projects: Vec<String> = store
+            .list_projects()
+            .map(|ps| ps.into_iter().map(|p| p.id).collect())
+            .unwrap_or_default();
+        credentials
+            .migrate_host_globals(&store::default_account_id("claude-code"), &projects)
+            .await;
+    }
     let sessions = Sessions::detect(config.tmux.as_deref(), config.run_dir(), store.clone());
     let native_engine = engine == EngineKind::Native;
     // The engine opens its windows on the shared server, so it must be up
@@ -194,7 +210,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 upstream: config.listen,
                 places: n.places.clone(),
                 log: Arc::new(events.clone()),
-                secrets: Arc::new(crate::secrets::Keychain::default()),
+                credentials: credentials.clone(),
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
                 Ok(w) => Some(w),
@@ -239,12 +255,15 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let quota_readers = accounts::LocalReaders {
         readers: native_dispatch::account_readings(&config),
     };
-    let accounts = Arc::new(accounts::Accounts::new(
-        store.clone(),
-        harnesses.clone(),
-        Arc::new(quota_readers),
-        engine.account_envs(),
-    ));
+    let accounts = Arc::new(
+        accounts::Accounts::new(
+            store.clone(),
+            harnesses.clone(),
+            Arc::new(quota_readers),
+            engine.account_envs(),
+        )
+        .with_credentials(credentials.clone()),
+    );
     let quota_task = tokio::spawn(accounts.clone().run(config.quota_refresh_interval));
     let removals_task = tokio::spawn(
         accounts

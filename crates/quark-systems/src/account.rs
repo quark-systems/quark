@@ -84,6 +84,37 @@ pub struct Account {
     /// The account is removed once the work running under it finishes.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub removing: bool,
+    /// The token workers under this account sign in with on worker hosts
+    /// (`HarnessInfo.host_token_env`), when one is kept. The token itself
+    /// is in the Keychain and never returned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_token: Option<KeptCredential>,
+}
+
+/// A credential Quark keeps in the Keychain, as the API shows it: never the
+/// secret, only enough to recognise it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct KeptCredential {
+    /// The secret's last four characters.
+    pub hint: String,
+    /// When it was set (RFC 3339).
+    pub set_at: String,
+}
+
+/// Keep a credential: `PUT /v1/accounts/{id}/host-token`,
+/// `PUT /v1/projects/{id}/github-token`.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SetCredential {
+    /// The secret. One word: no spaces, quotes or backslashes.
+    pub token: String,
+}
+
+/// The credentials kept for a Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectCredentials {
+    /// The GitHub token the Project's workers on worker hosts clone, push
+    /// and open pull requests with.
+    pub github_token: Option<KeptCredential>,
 }
 
 fn enabled() -> bool {

@@ -174,6 +174,17 @@ pub trait Harness: Send + Sync {
         None
     }
 
+    /// The variable that signs the harness in on a worker host from the
+    /// token kept for an account, when it takes one.
+    fn host_token_env(&self) -> Option<&str> {
+        None
+    }
+
+    /// The command that makes a host token.
+    fn host_token_command(&self) -> Option<&str> {
+        None
+    }
+
     /// Whether the harness takes accounts beyond its default.
     fn multi_account(&self) -> bool {
         self.account_env().is_some() || self.key_env().is_some()
@@ -457,6 +468,8 @@ impl HarnessRegistry {
                     transcript: h.transcript(&self.env, &account).is_some(),
                     account_env: h.account_env().map(Into::into),
                     key_env: h.key_env().map(Into::into),
+                    host_token_env: h.host_token_env().map(Into::into),
+                    host_token_command: h.host_token_command().map(Into::into),
                 }
             })
             .collect();

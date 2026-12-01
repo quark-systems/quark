@@ -339,6 +339,113 @@
         }
       }
     },
+    "/v1/accounts/{id}/host-token": {
+      "put": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Keep a token the account's workers sign in with on worker hosts, where\nits config directory does not reach (for Claude Code, the output of\n`claude setup-token`). Kept in the Keychain; never returned. Only for a\nharness with `host_token_env`.",
+        "operationId": "set_host_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The harness takes no host token, or the token is not one word",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "Forget the account's host token: its workers no longer start on worker\nhosts signed in.",
+        "operationId": "clear_host_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Account id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Account"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/accounts/{id}/key": {
       "put": {
         "tags": [
@@ -3346,6 +3453,46 @@
         }
       }
     },
+    "/v1/projects/{id}/credentials": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The credentials kept for a Project: only when each was set and its last\nfour characters.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/dispatch": {
       "get": {
         "tags": [
@@ -3579,6 +3726,104 @@
           },
           "409": {
             "description": "`dispatch.yaml` does not compile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/github-token": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Keep a GitHub token for the Project, replacing any earlier one. Its\nworkers on worker hosts clone, push and use `gh` with it (a\nfine-grained token for the Project's repos). This machine's workers\nkeep using its own git and `gh` sign-in.",
+        "operationId": "set_github_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not one word, or the Keychain refused it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Forget the Project's GitHub token, from the Keychain too.",
+        "operationId": "clear_github_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -7286,6 +7531,17 @@
           "health": {
             "$ref": "#/components/schemas/HarnessAuth",
             "description": "Credential health from the harness adapter."
+          },
+          "host_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeptCredential",
+                "description": "The token workers under this account sign in with on worker hosts\n(`HarnessInfo.host_token_env`), when one is kept. The token itself\nis in the Keychain and never returned."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "id": {
             "type": "string",
@@ -11019,6 +11275,20 @@
             },
             "description": "Accepted effort levels; empty when the harness has no effort control."
           },
+          "host_token_command": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The command that makes such a token, e.g. `claude setup-token`."
+          },
+          "host_token_env": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Environment variable that signs the harness in on a worker host from\na token kept for the account (see `PUT /v1/accounts/{id}/host-token`)."
+          },
           "id": {
             "type": "string",
             "description": "Stable id used in agent configs and dispatch rules, e.g. `claude-code`."
@@ -12117,6 +12387,24 @@
           },
           "title": {
             "type": "string"
+          }
+        }
+      },
+      "KeptCredential": {
+        "type": "object",
+        "description": "A credential Quark keeps in the Keychain, as the API shows it: never the\nsecret, only enough to recognise it.",
+        "required": [
+          "hint",
+          "set_at"
+        ],
+        "properties": {
+          "hint": {
+            "type": "string",
+            "description": "The secret's last four characters."
+          },
+          "set_at": {
+            "type": "string",
+            "description": "When it was set (RFC 3339)."
           }
         }
       },
@@ -13401,6 +13689,23 @@
           }
         }
       },
+      "ProjectCredentials": {
+        "type": "object",
+        "description": "The credentials kept for a Project.",
+        "properties": {
+          "github_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeptCredential",
+                "description": "The GitHub token the Project's workers on worker hosts clone, push\nand open pull requests with."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "ProjectDeleted": {
         "type": "object",
         "description": "Payload of `project.deleted`: the Project is gone with everything Quark\nkept for it.",
@@ -14634,6 +14939,19 @@
           "api_key": {
             "type": "string",
             "description": "Never returned or logged."
+          }
+        }
+      },
+      "SetCredential": {
+        "type": "object",
+        "description": "Keep a credential: `PUT /v1/accounts/{id}/host-token`,\n`PUT /v1/projects/{id}/github-token`.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "The secret. One word: no spaces, quotes or backslashes."
           }
         }
       },

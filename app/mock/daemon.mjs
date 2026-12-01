@@ -1432,6 +1432,11 @@ const ACCOUNT_ENV = { "claude-code": "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME", p
 const QUOTA_PROVIDER = { "claude-code": "claude", codex: "codex", bob: "bob" };
 // Harnesses whose extra accounts are API keys kept in the Keychain.
 const KEY_ENV = { bob: "BOB_API_KEY", kiro: "KIRO_API_KEY" };
+// Harnesses whose workers on worker hosts sign in with an account's host token, and the command that makes one.
+const HOST_TOKEN = { "claude-code": ["CLAUDE_CODE_OAUTH_TOKEN", "claude setup-token"] };
+// Each project's kept GitHub token, as quarkd shows it: last four characters and when it was set.
+const projectGithubTokens = new Map();
+const kept = (token) => ({ hint: token.slice(-4), set_at: now() });
 
 const quotaReading = (remaining, plan, minutesToReset = 140) => ({
   state: "known", remaining_percent: remaining, plan, detail: null, checked_at: now(),
@@ -1491,7 +1496,8 @@ const HARNESSES = [
     install: { installed: true, version: "2.1.0", install_hint: "" }, models: { selection: "free_form", discovery: null } },
 ].map((h) => ({
   auth: { state: "configured", detail: null }, supervision: { confidence: "high", source: "hooks" }, transcript: true,
-  account_env: ACCOUNT_ENV[h.id] ?? null, key_env: KEY_ENV[h.id] ?? null, ...h,
+  account_env: ACCOUNT_ENV[h.id] ?? null, key_env: KEY_ENV[h.id] ?? null,
+  host_token_env: HOST_TOKEN[h.id]?.[0] ?? null, host_token_command: HOST_TOKEN[h.id]?.[1] ?? null, ...h,
 }));
 
 function provision(proj) {
@@ -2176,6 +2182,38 @@ const server = http.createServer(async (req, res) => {
     // Read its quota shortly after, like quarkd does in the background.
     if (QUOTA_PROVIDER[h.id]) setTimeout(() => readQuota(account, quotaReading(100, "max", 300)), QUIET ? 150 : 900);
     return send(res, 201, accountList().find((a) => a.id === account.id));
+  }
+  if ((r = m(/^\/v1\/accounts\/([^/]+)\/host-token$/))) {
+    // Like quarkd: the token stays in the Keychain; the account shows its last four characters.
+    const a = accounts.get(decodeURIComponent(r[1]));
+    if (!a) return notFound(res);
+    if (!HOST_TOKEN[a.harness]) return invalid(res, `${a.harness} takes no token for worker hosts`);
+    if (req.method === "PUT") {
+      const token = String((await readJson(req))?.token ?? "").trim();
+      if (!token || /[\s"\\]/.test(token)) return invalid(res, "the token must be one word: no spaces, quotes or backslashes");
+      a.host_token = kept(token);
+      return send(res, 200, accountList().find((x) => x.id === a.id));
+    }
+    if (req.method === "DELETE") {
+      delete a.host_token;
+      return send(res, 200, accountList().find((x) => x.id === a.id));
+    }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/(credentials|github-token)$/))) {
+    const pid = decodeURIComponent(r[1]);
+    if (!projects.has(pid)) return notFound(res);
+    const creds = () => ({ github_token: projectGithubTokens.get(pid) ?? null });
+    if (r[2] === "credentials" && req.method === "GET") return send(res, 200, creds());
+    if (r[2] === "github-token" && req.method === "PUT") {
+      const token = String((await readJson(req))?.token ?? "").trim();
+      if (!token || /[\s"\\]/.test(token)) return invalid(res, "the token must be one word: no spaces, quotes or backslashes");
+      projectGithubTokens.set(pid, kept(token));
+      return send(res, 200, creds());
+    }
+    if (r[2] === "github-token" && req.method === "DELETE") {
+      projectGithubTokens.delete(pid);
+      return send(res, 200, creds());
+    }
   }
   if ((r = m(/^\/v1\/accounts\/([^/]+)\/key$/))) {
     // Like quarkd: a default account of a key harness keeps a key in the Keychain.

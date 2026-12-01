@@ -506,6 +506,7 @@ default:
             enabled: true,
             availability: quark_systems::AccountAvailability::Enabled,
             removing: false,
+            host_token: None,
         }
     }
 

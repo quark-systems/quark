@@ -15,6 +15,7 @@ import { Button, FormError, Select, Toggle } from "../ui";
 import { loadAccounts, setAccounts, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
+import { KeptToken } from "../components/KeptToken";
 
 export function Accounts() {
   const byId = useStore((s) => s.accounts);
@@ -66,7 +67,8 @@ export function Accounts() {
                 <h2>{g.name} <span className="count faint">{g.accounts.length}</span></h2>
                 {g.accounts.map((a) => (
                   <AccountRow key={a.id} account={a} onError={setErr}
-                    keyEnv={harnesses.find((h) => h.id === a.harness)?.key_env ?? null} />
+                    keyEnv={harnesses.find((h) => h.id === a.harness)?.key_env ?? null}
+                    harness={harnesses.find((h) => h.id === a.harness)} />
                 ))}
               </section>
             ))}
@@ -83,10 +85,11 @@ export function Accounts() {
   );
 }
 
-function AccountRow({ account: a, onError, keyEnv }: {
+function AccountRow({ account: a, onError, keyEnv, harness }: {
   account: Account; onError: (e: string | null) => void;
   /** The harness's API key variable, when it signs in with keys. */
   keyEnv: string | null;
+  harness?: HarnessInfo;
 }) {
   const h = healthMeta[a.health.state];
   const q = a.quota;
@@ -251,6 +254,17 @@ function AccountRow({ account: a, onError, keyEnv }: {
           </button>
         )}
       </div>
+      {harness?.host_token_env && (
+        <div className="account-host-token">
+          <span className="faint">Worker hosts</span>
+          <KeptToken kept={a.host_token} what="host token" testId={`host-token-${a.id}`}
+            placeholder={harness.host_token_env}
+            onSave={async (t) => { await api.setHostToken(a.id, t); setAccounts(await api.accounts()); }}
+            onForget={async () => { await api.clearHostToken(a.id); setAccounts(await api.accounts()); }} />
+          <span className="faint">Workers under this account sign in with it on worker hosts, where this Mac's login does not reach.
+            {harness.host_token_command && <> Make one with <span className="mono">{harness.host_token_command}</span>, signed in as this account.</>}</span>
+        </div>
+      )}
       {change && (
         <AccountChange account={a} action={change} onError={onError}
           onDone={async () => { setChange(null); setAccounts(await api.accounts()); }}

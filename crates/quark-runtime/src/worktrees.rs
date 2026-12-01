@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use quark_core::worktree::{
     Holder, LandedWork, ProviderStatus, ReturnOutcome, Worktree, WorktreeProvider, WorktreeRequest,
 };
-use quark_core::{CoreError, HostId, Result};
+use quark_core::{CoreError, HostId, ProjectId, Result};
 use tokio::sync::OnceCell;
 
 use crate::exec::{Cmd, Exec};
@@ -25,11 +25,25 @@ const SEP: char = '~';
 /// Cloning a large repo over a slow link takes a while.
 const CLONE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+/// The credentials a Project's clones on worker hosts authenticate with.
+#[async_trait]
+pub trait CloneCredentials: Send + Sync {
+    /// The GitHub token `project`'s clones fetch and push with, when one
+    /// is kept.
+    async fn github_token(&self, project: &ProjectId) -> Option<String>;
+}
+
 /// One clone per task under `~/.quark/work/<project>/<task>` on a host.
+///
+/// With [`CloneCredentials`], a Project's GitHub token is written to
+/// `~/.quark/credentials/<project>/github-token` (0600) on the host and
+/// each of the Project's clones reads it through a credential helper in its
+/// own config, so one Project's token never serves another's clones.
 pub struct CloneWorktrees {
     remote: Arc<dyn Exec>,
     local: Arc<dyn Exec>,
     home: OnceCell<PathBuf>,
+    credentials: Option<Arc<dyn CloneCredentials>>,
 }
 
 impl CloneWorktrees {
@@ -40,7 +54,14 @@ impl CloneWorktrees {
             remote,
             local,
             home: OnceCell::new(),
+            credentials: None,
         }
+    }
+
+    /// Authenticate each Project's clones with its own credentials.
+    pub fn with_credentials(mut self, credentials: Arc<dyn CloneCredentials>) -> Self {
+        self.credentials = Some(credentials);
+        self
     }
 
     async fn home(&self) -> Result<&PathBuf> {
@@ -164,16 +185,35 @@ impl WorktreeProvider for CloneWorktrees {
             .join(safe(request.project.as_str())?)
             .join(safe(request.task.as_str())?);
         let url = self.origin(&request.repo).await?;
+        let project = safe(request.project.as_str())?;
+        let token_file = home
+            .join(".quark")
+            .join("credentials")
+            .join(project)
+            .join("github-token");
+        let token = match &self.credentials {
+            Some(c) => c.github_token(&request.project).await,
+            None => None,
+        };
         // A clone a crash left behind is reused; the branch is (re)made
-        // from the base only when it does not exist yet.
+        // from the base only when it does not exist yet. The Project's
+        // token (on stdin) is refreshed on every get, and is removed when
+        // none is kept; the clone's helper reads it only while it exists.
         let script = r#"set -e
-path="$1"; url="$2"; branch="$3"; base="$4"
+path="$1"; url="$2"; branch="$3"; base="$4"; tokens="$5"; has_token="$6"
+if [ "$has_token" = 1 ]; then
+  (umask 077; mkdir -p "$(dirname "$tokens")"; cat > "$tokens")
+else
+  rm -f "$tokens"
+fi
+helper='!f() { test "$1" = get || exit 0; test -f "'"$tokens"'" || exit 0; echo username=x-access-token; printf "password=%s\n" "$(cat "'"$tokens"'")"; }; f'
 if [ ! -d "$path/.git" ]; then
   rm -rf "$path"
   mkdir -p "$(dirname "$path")"
-  git clone --quiet "$url" "$path"
+  git -c "credential.https://github.com.helper=$helper" clone --quiet "$url" "$path"
 fi
 cd "$path"
+git config "credential.https://github.com.helper" "$helper"
 if git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
   git checkout --quiet "$branch"
 else
@@ -191,8 +231,11 @@ fi"#;
                         url,
                         request.branch.clone(),
                         request.base.clone().unwrap_or_default(),
+                        token_file.to_string_lossy().into_owned(),
+                        if token.is_some() { "1" } else { "0" }.to_string(),
                     ],
                 )
+                .stdin(token.unwrap_or_default().into_bytes())
                 .timeout(CLONE_TIMEOUT),
             )
             .await?
@@ -496,6 +539,54 @@ mod tests {
             ReturnOutcome::Returned
         );
         assert!(!wt.path.exists());
+    }
+
+    struct Tokens(Option<String>);
+
+    #[async_trait]
+    impl CloneCredentials for Tokens {
+        async fn github_token(&self, project: &ProjectId) -> Option<String> {
+            (project.as_str() == "p1").then(|| self.0.clone()).flatten()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_projects_clones_authenticate_with_its_own_token() {
+        use std::os::unix::fs::PermissionsExt;
+        let w = world();
+        let p = provider(&w).with_credentials(Arc::new(Tokens(Some("ghp_p1".into()))));
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        let file = w.home.join(".quark/credentials/p1/github-token");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "ghp_p1");
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // The clone's own helper hands git the token for github.com.
+        let out = std::process::Command::new("git")
+            .args(["credential", "fill"])
+            .current_dir(&wt.path)
+            .env("HOME", &w.home)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut c| {
+                use std::io::Write;
+                c.stdin
+                    .take()
+                    .unwrap()
+                    .write_all(b"protocol=https\nhost=github.com\n\n")?;
+                c.wait_with_output()
+            })
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("username=x-access-token"), "{text}");
+        assert!(text.contains("password=ghp_p1"), "{text}");
+
+        // A token no longer kept is removed from the host.
+        let p = provider(&w).with_credentials(Arc::new(Tokens(None)));
+        p.get(&request(&w, None)).await.unwrap();
+        assert!(!file.exists());
     }
 
     #[tokio::test]

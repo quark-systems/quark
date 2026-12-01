@@ -121,6 +121,11 @@ pub async fn delete_project(
     let _ = state.sessions.sync(&project.id, Vec::new()).await;
     let _ = state.sessions.set_coordinator(&project.id, None).await;
     db(&state, move |s| s.delete_project(&id)).await?;
+    state
+        .accounts
+        .credentials()
+        .forget_owner(crate::credentials::PROJECT, &project.id)
+        .await;
     tracing::info!(project = %project.id, name = %project.name, "Project deleted");
     Ok(StatusCode::NO_CONTENT)
 }

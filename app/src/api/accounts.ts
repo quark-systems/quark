@@ -48,7 +48,13 @@ export interface Account {
   availability?: AccountAvailability;
   /** Removed once the work running under it finishes. */
   removing?: boolean;
+  /** The token its workers sign in with on worker hosts (`HarnessInfo.host_token_env`); absent when none is kept. */
+  host_token?: KeptCredential | null;
 }
+/** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
+export interface KeptCredential { hint: string; set_at: string }
+/** What is kept for a project: the GitHub token its workers on worker hosts clone, push and open PRs with. */
+export interface ProjectCredentials { github_token?: KeptCredential | null }
 export type AccountAvailability = "enabled" | "draining" | "disabled";
 export type AccountChangeAction = "disable" | "remove";
 /** One task or coordinator running under an account. */
@@ -111,4 +117,12 @@ export const accountsApi = {
   setAccountKey: (id: string, apiKey: string) => req<Account>("PUT", `/v1/accounts/${enc(id)}/key`, { api_key: apiKey }),
   /** Forgets a default account's kept key; it signs in from quarkd's environment again. */
   clearAccountKey: (id: string) => req<Account>("DELETE", `/v1/accounts/${enc(id)}/key`),
+  /** Keeps the token the account's workers sign in with on worker hosts (Claude Code: `claude setup-token`). */
+  setHostToken: (id: string, token: string) => req<Account>("PUT", `/v1/accounts/${enc(id)}/host-token`, { token }),
+  clearHostToken: (id: string) => req<Account>("DELETE", `/v1/accounts/${enc(id)}/host-token`),
+  projectCredentials: (projectId: string) => req<ProjectCredentials>("GET", `/v1/projects/${enc(projectId)}/credentials`),
+  /** Keeps the project's GitHub token for its workers on worker hosts. */
+  setProjectGithubToken: (projectId: string, token: string) =>
+    req<ProjectCredentials>("PUT", `/v1/projects/${enc(projectId)}/github-token`, { token }),
+  clearProjectGithubToken: (projectId: string) => req<ProjectCredentials>("DELETE", `/v1/projects/${enc(projectId)}/github-token`),
 };

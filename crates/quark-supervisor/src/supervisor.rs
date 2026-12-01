@@ -703,7 +703,7 @@ impl Supervisor {
             resume,
         })?;
         if let Some(p) = &place {
-            crate::hosts::host_env(&mut plan.env, &manifest, p.env());
+            crate::hosts::host_env(&mut plan.env, &manifest, p.env(project));
         }
         let brief_path = dir.join(launch::BRIEF_FILE);
         match &place {

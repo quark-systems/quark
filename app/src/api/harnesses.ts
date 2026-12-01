@@ -16,6 +16,10 @@ export interface HarnessInfo {
   account_env?: string | null;
   /** Variable that signs the harness in with an API key, when its extra accounts are keys (IBM Bob). */
   key_env?: string | null;
+  /** Variable its workers on worker hosts sign in with, from the account's host token (Claude Code: CLAUDE_CODE_OAUTH_TOKEN). */
+  host_token_env?: string | null;
+  /** The command that makes a host token, e.g. `claude setup-token`. */
+  host_token_command?: string | null;
 }
 export type AuthState = "configured" | "not_configured" | "unknown";
 export interface HarnessAuth { state: AuthState; detail?: string | null }

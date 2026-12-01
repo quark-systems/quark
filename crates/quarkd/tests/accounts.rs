@@ -1219,3 +1219,125 @@ async fn account_changes_are_announced() {
         .collect();
     assert_eq!(changes, want);
 }
+
+#[tokio::test]
+async fn accounts_keep_their_own_token_for_worker_hosts() {
+    let s = setup();
+    const TOKEN: &str = "sk-ant-oat01-secret4321";
+    let dir = s.claude_dir("work");
+    let added = add(
+        &s,
+        json!({"harness": "claude-code", "label": "Work", "config_dir": dir}),
+    )
+    .await;
+    let id = added["id"].as_str().unwrap().to_string();
+    assert!(added.get("host_token").is_none(), "{added}");
+
+    // Claude Code takes one, named on its harness.
+    let (_, harnesses) = call(&s.app, "GET", "/v1/harnesses", None).await;
+    let claude = harnesses
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "claude-code")
+        .unwrap();
+    assert_eq!(claude["host_token_env"], "CLAUDE_CODE_OAUTH_TOKEN");
+
+    let (status, account) = call(
+        &s.app,
+        "PUT",
+        &format!("/v1/accounts/{id}/host-token"),
+        Some(json!({"token": TOKEN})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{account}");
+    assert!(!account.to_string().contains(TOKEN), "{account}");
+    assert_eq!(account["host_token"]["hint"], "4321");
+    assert_eq!(
+        s.secrets.services(),
+        [format!("quark/accounts/{id}/host-token")]
+    );
+    // Only the other account's launches carry it, and only for hosts.
+    let pool = s.accounts.pool_accounts("claude-code").await.unwrap();
+    let mine = pool.iter().find(|a| a.id == id).unwrap();
+    assert_eq!(
+        mine.env.get("QUARK_HOST_SECRET_CLAUDE_CODE_OAUTH_TOKEN"),
+        Some(&format!("keychain:quark/accounts/{id}/host-token"))
+    );
+    assert_eq!(mine.env.get("CLAUDE_CONFIG_DIR"), Some(&dir));
+    let default = pool.iter().find(|a| a.id == "default-claude-code").unwrap();
+    assert!(default.env.is_empty());
+
+    // Removing the account forgets its token.
+    let (status, _) = call(&s.app, "DELETE", &format!("/v1/accounts/{id}"), None).await;
+    assert!(status.is_success(), "{status}");
+    assert!(s.secrets.services().is_empty());
+}
+
+#[tokio::test]
+async fn projects_keep_their_own_github_token() {
+    let s = setup();
+    let a = project(&s, "alpha").await;
+    let b = project(&s, "beta").await;
+    let (status, creds) = call(
+        &s.app,
+        "GET",
+        &format!("/v1/projects/{a}/credentials"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{creds}");
+    assert_eq!(creds["github_token"], Value::Null);
+
+    let (status, creds) = call(
+        &s.app,
+        "PUT",
+        &format!("/v1/projects/{a}/github-token"),
+        Some(json!({"token": "github_pat_aaaa1111"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{creds}");
+    assert_eq!(creds["github_token"]["hint"], "1111");
+    assert!(!creds.to_string().contains("github_pat"));
+    let (_, other) = call(
+        &s.app,
+        "GET",
+        &format!("/v1/projects/{b}/credentials"),
+        None,
+    )
+    .await;
+    assert_eq!(other["github_token"], Value::Null);
+    assert_eq!(
+        s.accounts.credentials().github_token(&a).await.as_deref(),
+        Some("github_pat_aaaa1111")
+    );
+    assert_eq!(s.accounts.credentials().github_token(&b).await, None);
+
+    let (status, _) = call(
+        &s.app,
+        "PUT",
+        &format!("/v1/projects/{a}/github-token"),
+        Some(json!({"token": "two words"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &s.app,
+        "PUT",
+        "/v1/projects/prj_missing/github-token",
+        Some(json!({"token": "x"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, creds) = call(
+        &s.app,
+        "DELETE",
+        &format!("/v1/projects/{a}/github-token"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{creds}");
+    assert_eq!(creds["github_token"], Value::Null);
+    assert!(s.secrets.services().is_empty());
+}

@@ -256,8 +256,8 @@ pub struct Wiring {
     pub places: Places,
     /// Where worker host samples are recorded.
     pub log: Arc<dyn quark_core::EventLog>,
-    /// Where the host credentials are kept (the Keychain).
-    pub secrets: Arc<dyn quark_supervisor::Secrets>,
+    /// The Projects' credentials (their GitHub tokens).
+    pub credentials: Arc<crate::credentials::Credentials>,
 }
 
 /// Each connected host, as the supervisor launches workers there, and the
@@ -385,15 +385,26 @@ pub struct Place {
     /// The login's home there.
     home: PathBuf,
     relay: String,
-    /// What every worker there starts with: references to the host
-    /// credentials kept in the Keychain.
-    env: BTreeMap<String, String>,
+    /// Where each Project's workers find its credentials.
+    credentials: Arc<crate::credentials::Credentials>,
 }
 
 #[async_trait::async_trait]
 impl quark_supervisor::HostPlace for Place {
-    fn env(&self) -> BTreeMap<String, String> {
-        self.env.clone()
+    /// `GH_TOKEN` for `gh`, from the Project's GitHub token. (git reads the
+    /// same token through the clone's helper, see [`CloneWorktrees`].)
+    fn env(&self, project: &ProjectId) -> BTreeMap<String, String> {
+        use crate::credentials::{service, GITHUB_TOKEN, PROJECT};
+        match self
+            .credentials
+            .kept(PROJECT, project.as_str(), GITHUB_TOKEN)
+        {
+            Ok(Some(_)) => BTreeMap::from([quark_supervisor::secrets::reference(
+                "GH_TOKEN",
+                &service(PROJECT, project.as_str(), GITHUB_TOKEN),
+            )]),
+            _ => BTreeMap::new(),
+        }
     }
 
     fn state_dir(&self) -> PathBuf {
@@ -551,7 +562,6 @@ impl WorkerHosts {
                 wiring: wiring.clone(),
                 local: local.clone(),
                 quark_home: home.to_path_buf(),
-                secrets: wiring.secrets.clone(),
             };
             tasks.push(tokio::spawn(conn.run()));
         }
@@ -579,8 +589,6 @@ struct Connection {
     wake: tokio::sync::watch::Receiver<u64>,
     /// quarkd's home, where relay builds for worker hosts are kept.
     quark_home: PathBuf,
-    /// Where the host credentials are read.
-    secrets: Arc<dyn quark_supervisor::Secrets>,
     host: HostConfig,
     reach: Reach,
     relay: String,
@@ -608,12 +616,15 @@ impl Connection {
                 Ok((link, rt, home)) => {
                     failures = 0;
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
-                    let env = credentials(rt.as_ref(), &home, &self.secrets).await;
+                    forget_host_wide_github_token(rt.as_ref()).await;
                     let tmux = Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET));
                     self.wiring.sessions.set_host(id.clone(), tmux.clone());
                     self.wiring.worktrees.set_host(
                         id.clone(),
-                        Arc::new(CloneWorktrees::new(rt.clone(), self.local.clone())),
+                        Arc::new(
+                            CloneWorktrees::new(rt.clone(), self.local.clone())
+                                .with_credentials(self.wiring.credentials.clone()),
+                        ),
                     );
                     self.health(Health::Healthy).await;
                     // Places last: the host is ready when a placement sees it.
@@ -624,7 +635,7 @@ impl Connection {
                             exec: rt.clone(),
                             home,
                             relay: self.relay.clone(),
-                            env,
+                            credentials: self.wiring.credentials.clone(),
                         }),
                         &self.demand,
                     );
@@ -911,67 +922,22 @@ impl Connection {
     }
 }
 
-/// Keychain service of the Claude Code token workers on worker hosts use
-/// (`claude setup-token`). Accounts' config directories are this machine's
-/// and do not travel.
-pub const CLAUDE_TOKEN_SERVICE: &str = "quark/hosts/claude-token";
-/// Keychain service of the GitHub token workers on worker hosts clone,
-/// push and open pull requests with: a fine-grained token for the repos
-/// they work on.
-pub const GITHUB_TOKEN_SERVICE: &str = "quark/hosts/github-token";
-
-/// Ready a host's credentials and say what workers there start with.
-/// The GitHub token is written to a private file the host's git reads
-/// through a credential helper (so quarkd's clones work too); workers also
-/// get it as `GH_TOKEN` for `gh`. Missing credentials are left out, with a
-/// warning: workers then rely on whatever the host has itself.
-async fn credentials(
-    rt: &dyn Exec,
-    home: &Path,
-    secrets: &Arc<dyn quark_supervisor::Secrets>,
-) -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    match secrets.get(CLAUDE_TOKEN_SERVICE).await {
-        Ok(_) => {
-            let (k, v) = quark_supervisor::secrets::reference(
-                "CLAUDE_CODE_OAUTH_TOKEN",
-                CLAUDE_TOKEN_SERVICE,
-            );
-            env.insert(k, v);
-        }
-        Err(e) => {
-            tracing::warn!(service = CLAUDE_TOKEN_SERVICE, error = %e, "no Claude Code token for worker hosts")
-        }
+/// Undo what earlier builds (quark#349) set up on every host: one GitHub
+/// token for every Project, behind a global git credential helper. Each
+/// Project's clones now carry their own helper ([`CloneWorktrees`]).
+async fn forget_host_wide_github_token(rt: &dyn Exec) {
+    let script = r#"key=credential.https://github.com.helper
+case "$(git config --global --get "$key" 2>/dev/null)" in
+  *'.quark/github-token'*) git config --global --unset "$key" || true ;;
+esac
+rm -f "$HOME/.quark/github-token""#;
+    if let Err(e) = rt
+        .run(&Cmd::sh(script, Vec::<String>::new()))
+        .await
+        .and_then(|o| o.check("removing the host-wide GitHub token"))
+    {
+        tracing::warn!(error = %e, "could not remove the host-wide GitHub token from a worker host");
     }
-    match secrets.get(GITHUB_TOKEN_SERVICE).await {
-        Ok(token) => {
-            let file = home.join(".quark").join("github-token");
-            let script = r#"set -e; umask 077; mkdir -p "$(dirname "$1")"; cat > "$1"
-git config --global credential.https://github.com.helper '!f() { test "$1" = get || exit 0; echo username=x-access-token; printf "password=%s
-" "$(cat "$HOME/.quark/github-token")"; }; f'"#;
-            let run = rt
-                .run(
-                    &Cmd::sh(script, [file.to_string_lossy().into_owned()])
-                        .stdin(token.into_bytes()),
-                )
-                .await
-                .and_then(|o| o.check("writing the GitHub token"));
-            match run {
-                Ok(_) => {
-                    let (k, v) =
-                        quark_supervisor::secrets::reference("GH_TOKEN", GITHUB_TOKEN_SERVICE);
-                    env.insert(k, v);
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not put the GitHub token on a worker host")
-                }
-            }
-        }
-        Err(e) => {
-            tracing::warn!(service = GITHUB_TOKEN_SERVICE, error = %e, "no GitHub token for worker hosts")
-        }
-    }
-    env
 }
 
 /// The relay this quarkd was built with.

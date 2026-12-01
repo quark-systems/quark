@@ -168,4 +168,11 @@ pub struct HarnessInfo {
     /// its extra accounts are keys rather than config directories.
     #[serde(default)]
     pub key_env: Option<String>,
+    /// Environment variable that signs the harness in on a worker host from
+    /// a token kept for the account (see `PUT /v1/accounts/{id}/host-token`).
+    #[serde(default)]
+    pub host_token_env: Option<String>,
+    /// The command that makes such a token, e.g. `claude setup-token`.
+    #[serde(default)]
+    pub host_token_command: Option<String>,
 }

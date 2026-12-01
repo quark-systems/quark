@@ -199,6 +199,16 @@ pub struct Account {
     /// as `["--team-id", "{env:BOB_TEAM_ID}"]` in `launch.optional`.
     #[serde(default)]
     pub team_env: Option<String>,
+    /// Variable that signs the harness in on a worker host, from a token
+    /// the person keeps for the account (`CLAUDE_CODE_OAUTH_TOKEN` from
+    /// `claude setup-token`). An account's config directory is this
+    /// machine's and does not travel.
+    #[serde(default)]
+    pub host_token_env: Option<String>,
+    /// The command that makes a host token, shown where the person sets
+    /// one.
+    #[serde(default)]
+    pub host_token_command: Option<String>,
 }
 
 /// Harness hooks that post events to quarkd.

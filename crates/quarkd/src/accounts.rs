@@ -41,6 +41,7 @@ use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+use crate::credentials::{self, Credentials};
 use crate::harness::{self, pool_name_ok, Harness, HarnessRegistry};
 use crate::now_rfc3339;
 use crate::secrets::{Keychain, SecretStore};
@@ -279,6 +280,8 @@ pub struct Accounts {
     quota: Arc<dyn QuotaReader>,
     /// Where key accounts' keys are kept.
     secrets: Arc<dyn SecretStore>,
+    /// Accounts' host tokens.
+    credentials: Arc<Credentials>,
     /// Account variables the engine carries onto a launch.
     forwarded: &'static [&'static str],
     /// Serializes choices so two starts never pick the same idle account
@@ -293,11 +296,13 @@ impl Accounts {
         quota: Arc<dyn QuotaReader>,
         forwarded: &'static [&'static str],
     ) -> Self {
+        let secrets: Arc<dyn SecretStore> = Arc::new(Keychain::default());
         Self {
+            credentials: Arc::new(Credentials::new(store.clone(), secrets.clone())),
             store,
             harnesses,
             quota,
-            secrets: Arc::new(Keychain::default()),
+            secrets,
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
         }
@@ -305,8 +310,60 @@ impl Accounts {
 
     /// Keep key accounts' keys in `secrets` instead of the Keychain.
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
+        self.credentials = Arc::new(Credentials::new(self.store.clone(), secrets.clone()));
         self.secrets = secrets;
         self
+    }
+
+    /// Account and Project credentials.
+    pub fn credentials(&self) -> &Arc<Credentials> {
+        &self.credentials
+    }
+
+    /// Keep accounts' host tokens with `credentials`, shared with the rest
+    /// of quarkd.
+    pub fn with_credentials(mut self, credentials: Arc<Credentials>) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// Keeps `token` as account `id`'s host token: what its workers sign in
+    /// with on worker hosts (`HarnessInfo.host_token_env`), where its config
+    /// directory does not reach. Replaces an earlier one.
+    pub async fn set_host_token(&self, id: &str, token: &str) -> Result<Account> {
+        let account = self.get(id).await?;
+        self.host_token_harness(&account)?;
+        self.credentials
+            .set(credentials::ACCOUNT, id, credentials::HOST_TOKEN, token)
+            .await?;
+        tracing::info!(account = %id, "kept a host token for the account");
+        self.announce(id, AccountChange::Updated).await;
+        self.get(id).await
+    }
+
+    /// Forgets account `id`'s host token.
+    pub async fn clear_host_token(&self, id: &str) -> Result<Account> {
+        let account = self.get(id).await?;
+        self.host_token_harness(&account)?;
+        self.credentials
+            .clear(credentials::ACCOUNT, id, credentials::HOST_TOKEN)
+            .await?;
+        self.announce(id, AccountChange::Updated).await;
+        self.get(id).await
+    }
+
+    fn host_token_harness(&self, account: &Account) -> Result<()> {
+        let h = self
+            .harnesses
+            .get(&account.harness)
+            .ok_or(AccountError::NotFound)?;
+        if h.host_token_env().is_none() {
+            return Err(AccountError::Invalid(format!(
+                "{} takes no token for worker hosts",
+                h.name()
+            )));
+        }
+        Ok(())
     }
 
     /// Every account: per harness, its default account (when the harness is
@@ -327,6 +384,7 @@ impl Accounts {
         })
         .await
         .map_err(|e| AccountError::Store(StoreError::Invalid(e.to_string())))??;
+        let host_tokens = self.credentials.host_tokens()?;
 
         let env = self.harnesses.env();
         let mut out = Vec::new();
@@ -349,6 +407,10 @@ impl Accounts {
                         ),
                     })
             };
+            let host_token = |id: &str| {
+                h.host_token_env()
+                    .and_then(|_| host_tokens.get(id).cloned())
+            };
             let default_id = default_account_id(h.id());
             // A kept key signs the default login in wherever quarkd runs.
             let keyed = h.key_env().is_some() && kept.contains(&default_id);
@@ -364,6 +426,7 @@ impl Accounts {
             };
             let (enabled, availability, removing) = standing(&states, &leases, &default_id);
             out.push(Account {
+                host_token: host_token(&default_id),
                 enabled,
                 availability,
                 removing,
@@ -419,6 +482,7 @@ impl Accounts {
                     active_tasks: leases.get(&r.id).copied().unwrap_or(0),
                     launchable,
                     created_at: Some(r.created_at.clone()),
+                    host_token: host_token(&r.id),
                 });
             }
         }
@@ -702,6 +766,9 @@ impl Accounts {
         for id in &done {
             tracing::info!(account = %id, "removed the account now that its work finished");
             self.announce(id, AccountChange::Removed).await;
+            self.credentials
+                .forget_owner(credentials::ACCOUNT, id)
+                .await;
             if let Some(r) = rows
                 .iter()
                 .find(|r| &r.id == id && r.key_service().is_some())
@@ -737,6 +804,9 @@ impl Accounts {
     }
 
     async fn forget_key(&self, account: &Account) {
+        self.credentials
+            .forget_owner(credentials::ACCOUNT, &account.id)
+            .await;
         if account.api_key && !account.default {
             if let Err(e) = self.secrets.delete(&key_service(&account.id)).await {
                 tracing::warn!(account = %account.id, error = %e, "could not remove the account's key from the Keychain");
@@ -1069,8 +1139,12 @@ impl Accounts {
 /// The environment that starts `h` under account `a`: nothing for the
 /// default account, the account variable naming its directory, or a key
 /// account's key reference and team.
+///
+/// An account with a host token also carries a reference to it for worker
+/// hosts only (`QUARK_HOST_SECRET_<host_token_env>`), which a launch on a
+/// worker host signs in with in place of the config directory.
 fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
-    account_env(
+    let mut env: Vec<(String, String)> = account_env(
         h,
         &a.id,
         a.config_dir.as_deref(),
@@ -1079,7 +1153,14 @@ fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
     )
     .into_iter()
     .filter(|_| !a.default || a.api_key)
-    .collect()
+    .collect();
+    if let (Some(var), Some(_)) = (h.host_token_env(), &a.host_token) {
+        env.push(quark_supervisor::secrets::host_reference(
+            var,
+            &credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN),
+        ));
+    }
+    env
 }
 
 fn account_env(
