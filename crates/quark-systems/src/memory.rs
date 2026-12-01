@@ -23,6 +23,19 @@ pub enum MemoryProposalState {
     Filed,
 }
 
+/// What a proposal would do to Project memory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryChange {
+    /// Keep a new memory.
+    #[default]
+    Add,
+    /// Replace the text of the memory named by `target`.
+    Revise,
+    /// Remove the memory named by `target`.
+    Forget,
+}
+
 /// What a learning rests on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MemoryEvidence {
@@ -84,6 +97,16 @@ pub struct MemoryProposal {
     /// The issue it was filed as, once filed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue_id: Option<String>,
+    /// What accepting it does: add a memory (with `text`), revise the
+    /// memory `target` to `text`, or forget `target`.
+    #[serde(default)]
+    pub change: MemoryChange,
+    /// The Beads memory key a revision or a forget is about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// Why the coordinator proposed the change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 /// Accept a memory proposal, optionally edited.

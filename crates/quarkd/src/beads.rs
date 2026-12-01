@@ -886,6 +886,33 @@ impl Beads {
         Ok(())
     }
 
+    /// Replaces the text of the existing memory `key`.
+    pub async fn revise(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        key: &str,
+        text: &str,
+    ) -> Result<(), BeadsError> {
+        if key.is_empty()
+            || key.len() > 200
+            || key.starts_with('-')
+            || key.chars().any(char::is_control)
+        {
+            return Err(BeadsError::Invalid("not a memory key".into()));
+        }
+        let dir = Self::ready_dir(home, project_id)?;
+        let raw: BTreeMap<String, serde_json::Value> = self.json(&dir, &["memories"]).await?;
+        if !raw.contains_key(key) {
+            return Err(BeadsError::NotFound(format!("no memory {key}")));
+        }
+        self.bd(&dir, &["remember", "--key", key, "--", text], &[])
+            .await?;
+        changed(store, project_id, None, "memory");
+        Ok(())
+    }
+
     pub async fn forget(
         &self,
         store: &Store,

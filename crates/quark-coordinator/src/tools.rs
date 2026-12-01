@@ -149,6 +149,14 @@ pub enum ToolCall {
     TellUser { text: String },
     /// Keep a fact in Project memory (as a proposal the user reviews).
     Remember { fact: String },
+    /// Propose replacing a Project memory's text.
+    ReviseMemory {
+        key: String,
+        text: String,
+        why: String,
+    },
+    /// Propose removing a Project memory.
+    ForgetMemory { key: String, why: String },
     /// Mark an inbound message handled.
     AckMessage { channel: String, id: String },
 }
@@ -171,6 +179,8 @@ impl ToolCall {
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
             ToolCall::TellUser { .. } => "tell_user",
             ToolCall::Remember { .. } => "remember",
+            ToolCall::ReviseMemory { .. } => "revise_memory",
+            ToolCall::ForgetMemory { .. } => "forget_memory",
             ToolCall::AckMessage { .. } => "ack_message",
         }
     }
@@ -334,6 +344,15 @@ impl ToolCall {
             }
             ToolCall::TellUser { .. } => Err(TELL_USER_RETIRED.into()),
             ToolCall::Remember { fact } => blank("fact", fact),
+            ToolCall::ReviseMemory { key, text, why } => {
+                blank("key", key)?;
+                blank("text", text)?;
+                blank("why", why)
+            }
+            ToolCall::ForgetMemory { key, why } => {
+                blank("key", key)?;
+                blank("why", why)
+            }
             ToolCall::AckMessage { channel, id } => {
                 blank("channel", channel)?;
                 blank("id", id)
@@ -549,6 +568,29 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(json!({"fact": text("The fact, standing alone.")}), &["fact"]),
         },
         ToolSpec {
+            name: "revise_memory",
+            description: "Propose replacing a Project memory's text, which the user reviews: when it went stale, was wrong, or duplicates another (revise one to say both, then forget the other). Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: change it only when the user asked.",
+            input_schema: object(
+                json!({
+                    "key": text("The memory's key."),
+                    "text": text("Its new text, standing alone."),
+                    "why": text("One line on why, for the user's review.")
+                }),
+                &["key", "text", "why"],
+            ),
+        },
+        ToolSpec {
+            name: "forget_memory",
+            description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
+            input_schema: object(
+                json!({
+                    "key": text("The memory's key."),
+                    "why": text("One line on why, for the user's review.")
+                }),
+                &["key", "why"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -621,6 +663,8 @@ mod tests {
             }),
             "withdraw_decision" => json!({"number": 3, "reason": "covered by D-4"}),
             "remember" => json!({"fact": "f"}),
+            "revise_memory" => json!({"key": "k", "text": "t", "why": "w"}),
+            "forget_memory" => json!({"key": "k", "why": "w"}),
             "ack_message" => json!({"channel": "inbox", "id": "1"}),
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),

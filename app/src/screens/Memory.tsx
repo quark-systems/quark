@@ -170,7 +170,7 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
           </div>
           {tab === "proposed" && proposed.map((m) => row(m.id, (
             <>
-              <span className="q">{m.text}</span>
+              <span className="q">{changeLabel(m)}{m.text}</span>
               <span className="meta">
                 <span className="ellipsis">proposed by {m.source}{m.evidence.task_title ? ` · ${m.evidence.task_title}` : ""}</span>
                 <span className="spacer" />
@@ -283,6 +283,13 @@ function EvidenceLinks({ ev }: { ev: MemoryEvidence }) {
   );
 }
 
+/** What a revision or forget proposal does, before its text in the list. */
+function changeLabel(m: MemoryProposal): string {
+  if (m.change === "revise") return `Revise ${m.target}: `;
+  if (m.change === "forget") return `Forget ${m.target}: `;
+  return "";
+}
+
 function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDecided }: {
   m: MemoryProposal; beadsReady: boolean; scopes: ReturnType<typeof scopeChoices>; actions: React.MutableRefObject<Actions>; armed: boolean;
   onReject: () => void; onDecided: (m: MemoryProposal) => void;
@@ -295,6 +302,7 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
   const [unavailable, setUnavailable] = useState(false);
   const box = useRef<HTMLTextAreaElement>(null);
   const edited = text.trim() !== m.text.trim();
+  const change = m.change ?? "add";
 
   const decide = async (accept: boolean) => {
     if (busy || (accept && !text.trim())) return;
@@ -333,20 +341,25 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
   return (
     <div className="issue" data-testid="memory-detail">
       <div className="issue-head">
-        <div><span className="mem-kind">Proposed · learning</span> <span className="faint small-text">· from the {m.source} · {ago(m.proposed_at)}</span></div>
+        <div><span className="mem-kind">{change === "revise" ? "Proposed · revision" : change === "forget" ? "Proposed · forget" : "Proposed · learning"}</span> <span className="faint small-text">· from the {m.source} · {ago(m.proposed_at)}</span></div>
       </div>
+      {change !== "add" && (
+        <p className="small-text">
+          {change === "revise" ? "Replaces the text of" : "Removes"} the memory <code>{m.target}</code>.{m.reason ? <> Why: {m.reason}</> : null}
+        </p>
+      )}
       {unavailable ? (
         <Unavailable what="Reviewing memory" endpoint={`POST /v1/projects/${m.project_id}/memory/proposals/${m.id}:accept`} />
       ) : (
         <form className="issue" style={{ padding: 0 }} onSubmit={(e) => { e.preventDefault(); void decide(true); }}>
-          <textarea ref={box} className="mem-text" aria-label="Memory entry" value={text} rows={4}
+          {change !== "forget" && <textarea ref={box} className="mem-text" aria-label="Memory entry" value={text} rows={4}
             onChange={(e) => setText(e.target.value)}
             onKeyDown={(e) => {
               if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void decide(true); }
               if (e.key === "Escape") { e.preventDefault(); e.currentTarget.blur(); }
-            }} />
+            }} />}
           <EvidenceLinks ev={m.evidence} />
-          <fieldset className="mem-scope">
+          {change === "add" && <fieldset className="mem-scope">
             <legend className="issue-label">Who should know</legend>
             {scopes.map((s) => (
               <label key={s.scope}>
@@ -354,10 +367,10 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
                 <span>{s.label} <span className="faint">· {s.hint}</span></span>
               </label>
             ))}
-          </fieldset>
+          </fieldset>}
           <div className="mem-actions">
-            <button className="btn big primary" type="submit" disabled={busy || !text.trim()}>{busy ? "Saving…" : edited ? "Accept edited" : "Accept"}</button>
-            {beadsReady && <button className="btn big" type="button" disabled={busy || !text.trim()} onClick={() => void toIssue()} data-testid="memory-file">File as issue</button>}
+            <button className="btn big primary" type="submit" disabled={busy || !text.trim()}>{busy ? "Saving…" : change === "forget" ? "Forget it" : change === "revise" ? (edited ? "Replace with edited" : "Replace it") : edited ? "Accept edited" : "Accept"}</button>
+            {beadsReady && change === "add" && <button className="btn big" type="button" disabled={busy || !text.trim()} onClick={() => void toIssue()} data-testid="memory-file">File as issue</button>}
             <button className={"btn big" + (armed ? " danger" : " quiet")} type="button" disabled={busy} onClick={onReject} data-testid="memory-reject">
               {armed ? "Reject? Press x again" : "Reject"}
             </button>

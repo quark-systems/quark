@@ -12712,6 +12712,15 @@
           }
         }
       },
+      "MemoryChange": {
+        "type": "string",
+        "description": "What a proposal would do to Project memory.",
+        "enum": [
+          "add",
+          "revise",
+          "forget"
+        ]
+      },
       "MemoryCommit": {
         "type": "object",
         "description": "A Project repo commit that touched `memory/`.",
@@ -12871,6 +12880,10 @@
           "proposed_at"
         ],
         "properties": {
+          "change": {
+            "$ref": "#/components/schemas/MemoryChange",
+            "description": "What accepting it does: add a memory (with `text`), revise the\nmemory `target` to `text`, or forget `target`."
+          },
           "decided_at": {
             "type": [
               "string",
@@ -12914,11 +12927,25 @@
             "type": "string",
             "description": "When it was proposed (RFC 3339 UTC)."
           },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the coordinator proposed the change."
+          },
           "source": {
             "$ref": "#/components/schemas/MemorySource"
           },
           "state": {
             "$ref": "#/components/schemas/MemoryProposalState"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Beads memory key a revision or a forget is about."
           },
           "text": {
             "type": "string",

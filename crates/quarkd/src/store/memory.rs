@@ -6,8 +6,8 @@
 //! live in the Project repo (`crate::memory`).
 
 use quark_systems::{
-    EventType, MemoryEntry, MemoryEvidence, MemoryProposal, MemoryProposalState, MemorySource,
-    TaskState,
+    EventType, MemoryChange, MemoryEntry, MemoryEvidence, MemoryProposal, MemoryProposalState,
+    MemorySource, TaskState,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
@@ -36,6 +36,10 @@ pub struct NewProposal {
     pub text: String,
     pub evidence: MemoryEvidence,
     pub source: MemorySource,
+    /// Add, revise or forget; with `target` for the last two.
+    pub change: MemoryChange,
+    pub target: Option<String>,
+    pub reason: Option<String>,
 }
 
 /// Tasks whose worker has finished: learnings are proposed from then on.
@@ -47,7 +51,8 @@ const FINISHED: [TaskState; 4] = [
 ];
 
 const PROPOSAL_SELECT: &str = "SELECT id, project_id, text, evidence, source, state, proposed_at, \
-                               decided_at, decided_by, entry, issue_id FROM memory_proposals";
+                               decided_at, decided_by, entry, issue_id, change, target, reason \
+                               FROM memory_proposals";
 
 fn state_str(s: MemoryProposalState) -> &'static str {
     match s {
@@ -55,6 +60,15 @@ fn state_str(s: MemoryProposalState) -> &'static str {
         MemoryProposalState::Accepted => "accepted",
         MemoryProposalState::Rejected => "rejected",
         MemoryProposalState::Filed => "filed",
+    }
+}
+
+/// NULL for an addition, so older rows and older readers agree.
+fn change_str(c: MemoryChange) -> Option<&'static str> {
+    match c {
+        MemoryChange::Add => None,
+        MemoryChange::Revise => Some("revise"),
+        MemoryChange::Forget => Some("forget"),
     }
 }
 
@@ -104,6 +118,13 @@ fn proposal_from_row(r: &Row) -> rusqlite::Result<MemoryProposal> {
             None => None,
         },
         issue_id: r.get(10)?,
+        change: match r.get::<_, Option<String>>(11)?.as_deref() {
+            Some("revise") => MemoryChange::Revise,
+            Some("forget") => MemoryChange::Forget,
+            _ => MemoryChange::Add,
+        },
+        target: r.get(12)?,
+        reason: r.get(13)?,
     })
 }
 
@@ -178,11 +199,14 @@ impl Store {
                 decided_by: None,
                 entry: None,
                 issue_id: None,
+                change: p.change,
+                target: p.target,
+                reason: p.reason,
             };
             let inserted = tx.execute(
                 "INSERT INTO memory_proposals (id, project_id, task_id, task_event_id, text,
-                     evidence, source, state, proposed_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     evidence, source, state, proposed_at, change, target, reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                  ON CONFLICT (task_event_id) DO NOTHING",
                 params![
                     proposal.id,
@@ -194,6 +218,9 @@ impl Store {
                     source_str(proposal.source),
                     state_str(proposal.state),
                     proposal.proposed_at,
+                    change_str(proposal.change),
+                    proposal.target,
+                    proposal.reason,
                 ],
             )?;
             if inserted == 0 {
@@ -420,6 +447,9 @@ mod tests {
                             text: l.note,
                             evidence: MemoryEvidence::default(),
                             source: MemorySource::Worker,
+                            change: MemoryChange::Add,
+                            target: None,
+                            reason: None,
                         },
                     )
                     .unwrap()

@@ -19,7 +19,7 @@ use async_trait::async_trait;
 use quark_coordinator::tools::Agent;
 use quark_coordinator::{Brain, Hands, ToolCall, Turn};
 use quark_core::{CoreError, ProjectId, Result};
-use quark_systems::{AgentConfig, MemoryEvidence, MemorySource, OutboxState};
+use quark_systems::{AgentConfig, MemoryChange, MemoryEvidence, MemorySource, OutboxState};
 use time::OffsetDateTime;
 
 use crate::chat::{ChatError, CoordinatorInput, Delivery};
@@ -356,6 +356,28 @@ fn agent_config(a: &Agent) -> AgentConfig {
 
 /// What the coordinator is told about a task it started or picked an
 /// agent for.
+/// A coordinator's proposal to revise or forget the memory `key`.
+fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Result<NewProposal> {
+    let key = key.trim();
+    if key.len() > 200 || key.starts_with('-') || key.chars().any(char::is_control) {
+        return Err(CoreError::Invalid(format!("{key:?} is not a memory key")));
+    }
+    let why = why.trim();
+    if why.len() > 1000 || why.contains('\n') {
+        return Err(CoreError::Invalid("`why` is one line".into()));
+    }
+    Ok(NewProposal {
+        task_event_id: None,
+        task_id: None,
+        text: text.trim().to_string(),
+        evidence: MemoryEvidence::default(),
+        source: MemorySource::Coordinator,
+        change,
+        target: Some(key.to_string()),
+        reason: Some(why.to_string()),
+    })
+}
+
 fn started(s: &TaskStart) -> String {
     let t = &s.task_id;
     match &s.outcome {
@@ -613,10 +635,32 @@ impl Hands for EngineHands {
                     text: fact.trim().to_string(),
                     evidence: MemoryEvidence::default(),
                     source: MemorySource::Coordinator,
+                    change: MemoryChange::Add,
+                    target: None,
+                    reason: None,
                 };
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
                 blocking(move || store.propose_memory(&pid, proposal)).await?;
                 Ok("Proposed for Project memory; the user reviews it.".into())
+            }
+            ToolCall::ReviseMemory { key, text, why } => {
+                crate::memory::validate_text(text).map_err(CoreError::Invalid)?;
+                let proposal = change_proposal(MemoryChange::Revise, key, text, why)?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                blocking(move || store.propose_memory(&pid, proposal)).await?;
+                Ok(format!(
+                    "Proposed revising memory {}; the user reviews it.",
+                    key.trim()
+                ))
+            }
+            ToolCall::ForgetMemory { key, why } => {
+                let proposal = change_proposal(MemoryChange::Forget, key, why, why)?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                blocking(move || store.propose_memory(&pid, proposal)).await?;
+                Ok(format!(
+                    "Proposed forgetting memory {}; the user reviews it.",
+                    key.trim()
+                ))
             }
             ToolCall::StartTask {
                 title,
@@ -938,6 +982,56 @@ mod tests {
         let proposals = store.list_memory_proposals(p.as_str(), None).unwrap();
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].source, MemorySource::Coordinator);
+        assert!(engine.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn revise_and_forget_memory_are_proposals_for_review() {
+        let (store, engine, p) = setup();
+        let hands = EngineHands::new(store.clone(), engine.clone());
+        let out = hands
+            .run(
+                &p,
+                &ToolCall::ReviseMemory {
+                    key: "build-quirk".into(),
+                    text: "Run tests with --test-threads=2.".into(),
+                    why: "The limit was raised.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("revising memory build-quirk"), "{out}");
+        hands
+            .run(
+                &p,
+                &ToolCall::ForgetMemory {
+                    key: "old-stack".into(),
+                    why: "The stack was deleted.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let refused = hands
+            .run(
+                &p,
+                &ToolCall::ForgetMemory {
+                    key: "--all".into(),
+                    why: "x".into(),
+                },
+            )
+            .await;
+        assert!(refused.is_err());
+        let proposals = store.list_memory_proposals(p.as_str(), None).unwrap();
+        assert_eq!(proposals.len(), 2);
+        assert_eq!(proposals[0].change, MemoryChange::Revise);
+        assert_eq!(proposals[0].target.as_deref(), Some("build-quirk"));
+        assert_eq!(proposals[0].text, "Run tests with --test-threads=2.");
+        assert_eq!(
+            proposals[0].reason.as_deref(),
+            Some("The limit was raised.")
+        );
+        assert_eq!(proposals[1].change, MemoryChange::Forget);
+        assert_eq!(proposals[1].target.as_deref(), Some("old-stack"));
         assert!(engine.writes().is_empty());
     }
 

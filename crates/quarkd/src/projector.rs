@@ -795,6 +795,9 @@ impl Projector {
                     files,
                 },
                 source: learning.source,
+                change: quark_systems::MemoryChange::Add,
+                target: None,
+                reason: None,
             };
             let store = self.store.clone();
             let project_id = ws.project_id.clone();

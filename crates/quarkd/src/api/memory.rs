@@ -9,9 +9,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    AcceptMemoryProposal, DraftIssue, ErrorBody, FileMemoryProposal, MemoryCommit, MemoryEntry,
-    MemoryProposal, MemoryProposalState, MemoryScope, PromoteMemoryEntry, RejectMemoryProposal,
-    UserMemoryEntry,
+    AcceptMemoryProposal, DraftIssue, ErrorBody, FileMemoryProposal, MemoryChange, MemoryCommit,
+    MemoryEntry, MemoryProposal, MemoryProposalState, MemoryScope, PromoteMemoryEntry,
+    RejectMemoryProposal, UserMemoryEntry,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -155,6 +155,9 @@ pub async fn accept(
         let p = project_id.clone();
         db(&state, move |s| s.get_project(&p)).await?
     };
+    if proposal.change != MemoryChange::Add {
+        return accept_change(&state, project_id, project, proposal, text, who).await;
+    }
     let scope = input.scope.unwrap_or_default();
 
     let mut entry = MemoryEntry {
@@ -256,6 +259,86 @@ pub async fn accept(
             tell_coordinator(&state, project_id, root, &entry, scope == MemoryScope::Repo)
         }
         _ => {}
+    }
+    Ok(Json(accepted))
+}
+
+/// Accepts a proposal to revise or forget the Beads memory it targets.
+async fn accept_change(
+    state: &AppState,
+    project_id: String,
+    project: quark_systems::Project,
+    proposal: MemoryProposal,
+    text: String,
+    who: String,
+) -> Result<Json<MemoryProposal>, ApiError> {
+    let Some(key) = proposal.target.clone() else {
+        return Err(ApiError::invalid("the proposal names no memory"));
+    };
+    if !super::beads::ready(state, &project_id).await {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_beads",
+            "revising or forgetting a memory needs the Project's Beads database",
+        ));
+    }
+    let home = &state.layout.home;
+    let revise = proposal.change == MemoryChange::Revise;
+    if revise {
+        state
+            .beads
+            .revise(&state.store, home, &project_id, &key, &text)
+            .await?;
+    } else {
+        state
+            .beads
+            .forget(&state.store, home, &project_id, &key)
+            .await?;
+    }
+    let entry = MemoryEntry {
+        id: key.clone(),
+        project_id: project_id.clone(),
+        path: format!("beads:{key}"),
+        text: text.clone(),
+        evidence: proposal.evidence.clone(),
+        source: Some(proposal.source),
+        date: Some(proposal.proposed_at.clone()),
+        accepted_at: Some(crate::now_rfc3339()),
+        accepted_by: Some(who.clone()),
+        proposal_id: Some(proposal.id.clone()),
+        commit: None,
+        beads_key: Some(key.clone()),
+    };
+    let accepted = {
+        let (p, i, e) = (project_id.clone(), proposal.id.clone(), entry);
+        db(state, move |s| s.accept_memory_proposal(&p, &i, &who, e))
+            .await
+            .map_err(|e| match e.code() {
+                "conflict" => already_decided("the proposal is already decided".into()),
+                _ => e,
+            })?
+    };
+    if let Some(root) = project.workspace_path.map(PathBuf::from) {
+        let note = if revise {
+            crate::chat::engine_note(
+                &format!(
+                    "Project memory: the user accepted your revision of `{key}`. It now reads:"
+                ),
+                &text,
+            )
+        } else {
+            crate::chat::engine_note(
+                &format!("Project memory: the user accepted forgetting `{key}`; it is gone."),
+                "",
+            )
+        };
+        let chat = state.chat.clone();
+        tokio::spawn(async move {
+            let ws = WorkspaceRef { project_id, root };
+            if let Err(e) = chat.send(&ws, &note).await {
+                tracing::info!(project = %ws.project_id, error = %e, "coordinator not told about a memory change");
+            }
+        });
     }
     Ok(Json(accepted))
 }

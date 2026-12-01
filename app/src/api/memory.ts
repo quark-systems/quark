@@ -21,7 +21,13 @@ export interface MemoryProposal {
   entry?: MemoryEntry | null;
   /** The issue it was filed as, once filed. */
   issue_id?: string | null;
+  /** What accepting does: add a memory, revise the memory `target` to `text`, or forget `target`. */
+  change?: MemoryChange;
+  target?: string | null;
+  /** Why the coordinator proposed a revision or a forget. */
+  reason?: string | null;
 }
+export type MemoryChange = "add" | "revise" | "forget";
 /** Who should know: this Project (its Beads memories, or `memory/` without Beads), all of the user's
  * Projects (user-level memory), or anyone working in the repo (also asks the coordinator for a PR to AGENTS.md). */
 export type MemoryScope = "project" | "user" | "repo";
