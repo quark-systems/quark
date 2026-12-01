@@ -68,6 +68,10 @@ pub enum ToolCall {
         agent: Option<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// The Beads issue the task works on: the engine claims it when the
+        /// task starts and closes it when its work lands.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
     },
     /// Send a running worker a message.
     Steer {
@@ -258,10 +262,18 @@ impl ToolCall {
                 title,
                 brief,
                 agent,
+                issue,
                 ..
             } => {
                 blank("title", title)?;
                 blank("brief", brief)?;
+                if let Some(i) = issue {
+                    if !is_issue_id(i) {
+                        return Err(format!(
+                            "`issue` {i:?} is not an issue id such as quark-e1c"
+                        ));
+                    }
+                }
                 match agent {
                     Some(_) => Err(START_TASK_AGENT.into()),
                     None => Ok(()),
@@ -331,6 +343,23 @@ impl ToolCall {
 }
 
 /// Why `start_task` refuses an `agent`, and what to do instead.
+/// Whether `s` reads as a Beads issue id: a prefix, a dash, then letters,
+/// digits, dots or dashes (`quark-e1c`, `gluon-12.3`).
+pub fn is_issue_id(s: &str) -> bool {
+    let Some((prefix, rest)) = s.split_once('-') else {
+        return false;
+    };
+    s.len() <= 64
+        && !prefix.is_empty()
+        && !rest.is_empty()
+        && prefix
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
 pub const START_TASK_AGENT: &str =
     "start_task takes no `agent`: dispatch picks the agent from the \
      Project's dispatch rules. Give the rule the task fits as `rule`, or leave it out and dispatch \
@@ -403,7 +432,8 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "title": text("A few words naming the task; for an issue, its id and a short title (`quark-e1c: detect secrets`)."),
                     "brief": text("The worker's instructions."),
                     "repo": text("The Project repo to work in, when there is more than one."),
-                    "rule": rule_schema()
+                    "rule": rule_schema(),
+                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not run `bd update` or `bd close` on it yourself.")
                 }),
                 &["title", "brief"],
             ),
@@ -574,7 +604,9 @@ mod tests {
     #[test]
     fn every_listed_tool_parses_and_round_trips() {
         let args = |name: &str| match name {
-            "start_task" => json!({"title": "t", "brief": "b", "rule": "rule_1"}),
+            "start_task" => {
+                json!({"title": "t", "brief": "b", "rule": "rule_1", "issue": "quark-e1c"})
+            }
             "steer" => json!({"task": "t1", "text": "x"}),
             "answer" => json!({"task": "t1", "key": "k", "answer": "a"}),
             "choose_profile" => json!({"task": "t1", "rule": "rule_2"}),
@@ -601,6 +633,30 @@ mod tests {
             let v = serde_json::to_value(&call).unwrap();
             assert_eq!(serde_json::from_value::<ToolCall>(v).unwrap(), call);
         }
+    }
+
+    #[test]
+    fn a_task_names_its_issue_by_id() {
+        for ok in ["quark-e1c", "gluon-12.3", "qk-44", "my_proj-a-b"] {
+            assert!(is_issue_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "e1c",
+            "-x",
+            "quark-",
+            "quark e1c",
+            "quark-e1c; rm",
+            "--help",
+        ] {
+            assert!(!is_issue_id(bad), "{bad}");
+        }
+        let err = ToolCall::parse(
+            "start_task",
+            &json!({"title": "t", "brief": "b", "issue": "--all"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("not an issue id"), "{err}");
     }
 
     #[test]

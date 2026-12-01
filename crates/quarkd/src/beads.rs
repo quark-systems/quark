@@ -835,6 +835,57 @@ impl Beads {
         Ok(key)
     }
 
+    /// The issue's status (`open`, `in_progress`, `closed`...).
+    pub async fn issue_status(
+        &self,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+    ) -> Result<String, BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let raw = self.raw_issues(&dir).await?;
+        raw.into_iter()
+            .find(|i| i.id == id)
+            .map(|i| i.status)
+            .ok_or_else(|| BeadsError::NotFound(format!("no issue {id}")))
+    }
+
+    /// Sets the issue's status: `in_progress` to claim it, `open` to give
+    /// it back.
+    pub async fn set_issue_status(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        status: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["update", id, "--status", status], &[])
+            .await?;
+        changed(store, project_id, Some(id.to_string()), "update");
+        Ok(())
+    }
+
+    /// Closes the issue with `reason`.
+    pub async fn close_issue(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["close", id, "--reason", reason], &[])
+            .await?;
+        changed(store, project_id, Some(id.to_string()), "close");
+        Ok(())
+    }
+
     pub async fn forget(
         &self,
         store: &Store,
@@ -1248,6 +1299,7 @@ fn graph_plan(drafts: &[DraftIssue]) -> Result<serde_json::Value, BeadsError> {
 
 fn valid_id(id: &str) -> Result<(), BeadsError> {
     if id.is_empty()
+        || id.starts_with('-')
         || id.len() > 128
         || !id
             .chars()

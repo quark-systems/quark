@@ -496,6 +496,7 @@ async fn an_escalation_a_tool_already_reported_does_not_wake() {
         repo: None,
         agent: None,
         rule: None,
+        issue: None,
     };
     let told = c.call(&p(), start).await.unwrap();
     assert!(told.contains("Pick with choose_profile"), "{told}");

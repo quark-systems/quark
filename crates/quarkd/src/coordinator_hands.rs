@@ -624,6 +624,7 @@ impl Hands for EngineHands {
                 repo,
                 agent,
                 rule,
+                issue,
             } => {
                 let task = NewTask {
                     title: title.clone(),
@@ -633,7 +634,16 @@ impl Hands for EngineHands {
                     rule: rule.clone(),
                 };
                 let start = self.engine.start_task(&ws, &task).await.map_err(core)?;
-                Ok(started(&start))
+                let mut out = started(&start);
+                if let Some(issue) = issue {
+                    let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                    let (tid, iid) = (start.task_id.clone(), issue.clone());
+                    blocking(move || store.link_task_issue(&pid, &tid, &iid)).await?;
+                    out.push_str(&format!(
+                        " It works on {issue}: Quark claims the issue while the task runs and closes it when the work lands."
+                    ));
+                }
+                Ok(out)
             }
             ToolCall::ChooseProfile { task, agent, rule } => {
                 let start = match (agent, rule) {
@@ -934,18 +944,24 @@ mod tests {
     #[tokio::test]
     async fn start_task_and_choose_profile_go_to_the_engines_dispatch() {
         let (store, engine, p) = setup();
-        let hands = EngineHands::new(store, engine.clone());
+        let hands = EngineHands::new(store.clone(), engine.clone());
         let start = ToolCall::StartTask {
             title: "Fix the parser".into(),
             brief: "It drops trailing commas.".into(),
             repo: Some("app".into()),
             agent: None,
             rule: None,
+            issue: Some("qk-7".into()),
         };
         let out = hands.run(&p, &start).await.unwrap();
         assert!(
             out.starts_with("Created stub-1") && out.contains("choose_profile"),
             "{out}"
+        );
+        assert!(out.contains("It works on qk-7"), "{out}");
+        assert_eq!(
+            store.task_issue(p.as_str(), "stub-1").unwrap().as_deref(),
+            Some("qk-7")
         );
         let choose = ToolCall::ChooseProfile {
             task: TaskId::from("stub-1"),

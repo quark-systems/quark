@@ -30,6 +30,7 @@ mod repositories;
 mod routes;
 mod setup;
 mod status;
+mod task_issues;
 mod terminals;
 mod update;
 
@@ -51,6 +52,7 @@ use crate::store::Store;
 pub use decision_beads::{reconcile as reconcile_decision_beads, spawn as spawn_decision_beads};
 pub use error::ApiError;
 pub use openapi::ApiDoc;
+pub use task_issues::spawn as spawn_task_issues;
 
 #[derive(Clone)]
 pub struct AppState {
