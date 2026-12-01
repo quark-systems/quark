@@ -11273,7 +11273,8 @@
         "enum": [
           "healthy",
           "degraded",
-          "unreachable"
+          "unreachable",
+          "asleep"
         ]
       },
       "HostPoint": {

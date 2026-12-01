@@ -352,6 +352,11 @@ fn health(f: &HostFold) -> HostHealth {
             reason: Some(reason.clone()),
             since,
         },
+        Some(Health::Asleep) => HostHealth {
+            status: HostHealthStatus::Asleep,
+            reason: None,
+            since,
+        },
         // Sampled but never registered: it reports, so it is reachable.
         None => HostHealth {
             status: HostHealthStatus::Healthy,

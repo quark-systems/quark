@@ -1239,13 +1239,20 @@ struct HereAsThere {
     root: std::path::PathBuf,
 }
 
+#[async_trait::async_trait]
 impl quark_supervisor::WorkerHosts for HereAsThere {
-    fn place(&self, host: &quark_core::HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
-        (host.as_str() == "m1").then(|| {
-            Arc::new(HereAsThere {
+    async fn ready(
+        &self,
+        host: &quark_core::HostId,
+    ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        match host.as_str() {
+            "m1" => Ok(Arc::new(HereAsThere {
                 root: self.root.clone(),
-            }) as Arc<dyn quark_supervisor::HostPlace>
-        })
+            })),
+            _ => Err(quark_core::CoreError::Backend(format!(
+                "worker host {host} is not connected"
+            ))),
+        }
     }
 }
 

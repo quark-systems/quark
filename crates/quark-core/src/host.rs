@@ -34,8 +34,15 @@ pub struct Capacity {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Health {
     Healthy,
-    Degraded { reason: String },
-    Unreachable { reason: String },
+    Degraded {
+        reason: String,
+    },
+    Unreachable {
+        reason: String,
+    },
+    /// A backend's machine put to sleep while idle. Admission places
+    /// workers here as on a healthy host; placing one wakes it.
+    Asleep,
 }
 
 /// A registered host and what runs on it.

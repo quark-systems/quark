@@ -216,8 +216,10 @@ fn check(
     now: OffsetDateTime,
 ) -> Result<(f64, Vec<String>), String> {
     let h = &v.host;
+    let mut notes = Vec::new();
     match &h.health {
         Health::Healthy => {}
+        Health::Asleep => notes.push(format!("host {} is asleep; placing wakes it", h.id)),
         Health::Degraded { reason } => return Err(format!("is degraded: {reason}")),
         Health::Unreachable { reason } => return Err(format!("is unreachable: {reason}")),
     }
@@ -255,7 +257,8 @@ fn check(
                 h.id
             ),
         };
-        return Ok((0.0, vec![note]));
+        notes.push(note);
+        return Ok((0.0, notes));
     };
     if s.disk_free_bytes < hl.min_disk_free_bytes {
         return Err(format!(
@@ -278,7 +281,7 @@ fn check(
             hl.max_cpu * 100.0
         ));
     }
-    Ok((s.cpu, Vec::new()))
+    Ok((s.cpu, notes))
 }
 
 /// Hosts whose latest fresh sample is under their free-disk threshold.
@@ -403,6 +406,29 @@ mod tests {
         // Other Projects still go anywhere they fit.
         let a = admit(&"q".into(), &hosts, &Limits::default(), now);
         assert_eq!(a.host().unwrap().as_str(), "local");
+    }
+
+    #[test]
+    fn an_asleep_host_takes_work_but_an_awake_one_goes_first() {
+        let now = OffsetDateTime::now_utc();
+        let mut asleep = host("asleep", 4);
+        asleep.health = Health::Asleep;
+        let hosts = vec![
+            view(asleep.clone(), None, &[]),
+            view(
+                host("awake", 4),
+                Some(sample("awake", now, 0.9, 0.1, 100)),
+                &[],
+            ),
+        ];
+        let a = admit(&"p".into(), &hosts, &Limits::default(), now);
+        assert_eq!(a.host().unwrap().as_str(), "awake");
+        let a = admit(&"p".into(), &hosts[..1], &Limits::default(), now);
+        let Admission::Place { host, notes } = a else {
+            panic!("an asleep host should take the worker: {a:?}");
+        };
+        assert_eq!(host.as_str(), "asleep");
+        assert!(notes.iter().any(|n| n.contains("asleep")), "{notes:?}");
     }
 
     #[test]

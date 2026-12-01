@@ -8,7 +8,9 @@
 //! supervisor's [`RoutedSessions`] and [`RoutedWorktrees`], and the host is
 //! healthy in the host registry, so admission control can place workers
 //! there. When the link ends the host goes dark (its sessions are unknown,
-//! not ended) and is connected again with backoff.
+//! not ended) and is connected again with backoff. A backend's machine that
+//! runs no worker for `idle_minutes` is put to sleep and stays so until a
+//! placement asks [`Places`] for it.
 //!
 //! ```yaml
 //! # <home>/hosts.yaml
@@ -31,7 +33,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use quark_backends::boxd::{self, Boxd, KeySource};
@@ -56,6 +58,12 @@ pub const RELAY_PORT: u16 = 47_311;
 fn default_relay_port() -> u16 {
     RELAY_PORT
 }
+
+/// Minutes a backend's machine sits idle before it sleeps, unless the host
+/// says.
+pub const IDLE_MINUTES: u32 = 15;
+/// How long a placement waits for a host to wake and connect.
+const READY_WAIT: Duration = Duration::from_secs(300);
 
 /// The tmux server workers run in on a worker host.
 pub const TMUX_SOCKET: &str = "quark";
@@ -105,6 +113,11 @@ pub struct HostConfig {
     pub max_workers: u32,
     #[serde(default)]
     pub cpus: u32,
+    /// Minutes a backend's machine runs with no worker before it is put to
+    /// sleep (placing a worker wakes it); `0` keeps it running. Hosts
+    /// reached over SSH are never put to sleep.
+    #[serde(default)]
+    pub idle_minutes: Option<u32>,
 }
 
 /// `<home>/backends.yaml`.
@@ -167,6 +180,15 @@ impl HostConfig {
                 "host {}: give either `backend` and `machine`, or `ssh`",
                 self.id
             ),
+        }
+    }
+
+    /// How long the host may sit with no worker before its machine is put
+    /// to sleep, if ever.
+    fn idle_after(&self, reach: &Reach) -> Option<Duration> {
+        match (reach, self.idle_minutes.unwrap_or(IDLE_MINUTES)) {
+            (Reach::Ssh(_), _) | (_, 0) => None,
+            (Reach::Machine { .. }, m) => Some(Duration::from_secs(u64::from(m) * 60)),
         }
     }
 
@@ -238,17 +260,105 @@ pub struct Wiring {
     pub secrets: Arc<dyn quark_supervisor::Secrets>,
 }
 
-/// Each connected host, as the supervisor launches workers there.
-#[derive(Clone, Default)]
-pub struct Places(Arc<RwLock<BTreeMap<HostId, Arc<Place>>>>);
+/// Each connected host, as the supervisor launches workers there, and the
+/// wake requests of the ones that are not.
+#[derive(Clone)]
+pub struct Places {
+    connected: Arc<RwLock<BTreeMap<HostId, Arc<Place>>>>,
+    demand: Arc<RwLock<BTreeMap<HostId, Arc<Demand>>>>,
+    /// How long a placement waits for a host to connect.
+    wait: Duration,
+}
 
+impl Default for Places {
+    fn default() -> Self {
+        Self {
+            connected: Arc::default(),
+            demand: Arc::default(),
+            wait: READY_WAIT,
+        }
+    }
+}
+
+/// Wake requests and connections of one host.
+struct Demand {
+    /// Bumped by each request for the host while it is not connected.
+    wake: tokio::sync::watch::Sender<u64>,
+    /// Told each time the host connects.
+    up: tokio::sync::Notify,
+    /// When a worker was last placed there, which keeps the host awake.
+    /// Held while a placement takes the host and while an idle host is
+    /// taken away, so the two never cross.
+    used: std::sync::Mutex<Instant>,
+}
+
+impl Places {
+    fn get(&self, host: &HostId) -> Option<Arc<Place>> {
+        self.connected.read().unwrap().get(host).cloned()
+    }
+
+    /// Add `host`, whose wake requests the returned receiver sees.
+    fn expect(&self, host: HostId) -> (Arc<Demand>, tokio::sync::watch::Receiver<u64>) {
+        let (wake, rx) = tokio::sync::watch::channel(0);
+        let d = Arc::new(Demand {
+            wake,
+            up: tokio::sync::Notify::new(),
+            used: std::sync::Mutex::new(Instant::now()),
+        });
+        self.demand.write().unwrap().insert(host, d.clone());
+        (d, rx)
+    }
+
+    fn connect(&self, host: HostId, place: Arc<Place>, d: &Demand) {
+        self.connected.write().unwrap().insert(host, place);
+        d.up.notify_waiters();
+    }
+
+    fn disconnect(&self, host: &HostId) {
+        self.connected.write().unwrap().remove(host);
+    }
+}
+
+#[async_trait::async_trait]
 impl quark_supervisor::WorkerHosts for Places {
-    fn place(&self, host: &HostId) -> Option<Arc<dyn quark_supervisor::HostPlace>> {
-        self.0
+    async fn ready(
+        &self,
+        host: &HostId,
+    ) -> quark_core::Result<Arc<dyn quark_supervisor::HostPlace>> {
+        let d = self
+            .demand
             .read()
             .unwrap()
             .get(host)
-            .map(|p| p.clone() as Arc<dyn quark_supervisor::HostPlace>)
+            .cloned()
+            .ok_or_else(|| CoreError::NotFound(format!("worker host {host}")))?;
+        {
+            let mut used = d.used.lock().unwrap();
+            *used = Instant::now();
+            if let Some(p) = self.get(host) {
+                return Ok(p);
+            }
+            d.wake.send_modify(|n| *n += 1);
+        }
+        tracing::info!(%host, "waiting for worker host to wake and connect");
+        let wait = async {
+            loop {
+                let up = d.up.notified();
+                tokio::pin!(up);
+                up.as_mut().enable();
+                if let Some(p) = self.get(host) {
+                    return p;
+                }
+                up.await;
+            }
+        };
+        match tokio::time::timeout(self.wait, wait).await {
+            Ok(p) => Ok(p),
+            Err(_) => Err(CoreError::Backend(format!(
+                "worker host {host} did not connect within {}s",
+                self.wait.as_secs_f32()
+            ))),
+        }
     }
 }
 
@@ -400,7 +510,11 @@ impl WorkerHosts {
                 })
                 .await
                 .with_context(|| format!("registering worker host {}", h.id))?;
+            let (demand, wake) = wiring.places.expect(h.id.clone());
             let conn = Connection {
+                idle_after: h.idle_after(&reach),
+                demand,
+                wake,
                 relay: h.relay(&reach),
                 reach,
                 host: h,
@@ -424,13 +538,18 @@ impl WorkerHosts {
         for t in self.tasks {
             t.abort();
         }
-        for p in self.places.0.read().unwrap().values() {
+        for p in self.places.connected.read().unwrap().values() {
             p.link.close();
         }
     }
 }
 
 struct Connection {
+    /// How long the host may go without a worker before its machine sleeps.
+    idle_after: Option<Duration>,
+    demand: Arc<Demand>,
+    /// Wake requests seen so far.
+    wake: tokio::sync::watch::Receiver<u64>,
     /// quarkd's home, where relay builds for worker hosts are kept.
     quark_home: PathBuf,
     /// Where the host credentials are read.
@@ -448,14 +567,30 @@ struct Connection {
 impl Connection {
     async fn run(self) {
         let id = self.host.id.clone();
+        let mut wake = self.wake.clone();
         let mut failures = 0usize;
+        // A machine found asleep stays so until a worker is placed there.
+        if self.idle_after.is_some() && self.machine_asleep().await {
+            tracing::info!(host = %id, "worker host is asleep");
+            self.health(Health::Asleep).await;
+            let _ = wake.changed().await;
+            tracing::info!(host = %id, "waking worker host for a worker");
+        }
         loop {
             match self.connect().await {
                 Ok((link, rt, home)) => {
                     failures = 0;
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
                     let env = credentials(rt.as_ref(), &home, &self.secrets).await;
-                    self.wiring.places.0.write().unwrap().insert(
+                    let tmux = Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET));
+                    self.wiring.sessions.set_host(id.clone(), tmux.clone());
+                    self.wiring.worktrees.set_host(
+                        id.clone(),
+                        Arc::new(CloneWorktrees::new(rt.clone(), self.local.clone())),
+                    );
+                    self.health(Health::Healthy).await;
+                    // Places last: the host is ready when a placement sees it.
+                    self.wiring.places.connect(
                         id.clone(),
                         Arc::new(Place {
                             link: link.clone(),
@@ -464,28 +599,27 @@ impl Connection {
                             relay: self.relay.clone(),
                             env,
                         }),
+                        &self.demand,
                     );
-                    self.wiring.sessions.set_host(
-                        id.clone(),
-                        Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET)),
-                    );
-                    self.wiring.worktrees.set_host(
-                        id.clone(),
-                        Arc::new(CloneWorktrees::new(rt.clone(), self.local.clone())),
-                    );
-                    self.health(Health::Healthy).await;
-                    // Telemetry and health while the link is up.
-                    tokio::select! {
-                        _ = link.closed() => {}
-                        _ = self.watch(rt.as_ref()) => {}
-                    }
+                    // Telemetry and health while the link is up, until the
+                    // link ends or the host has been idle long enough.
+                    let idle = tokio::select! {
+                        _ = link.closed() => false,
+                        _ = self.watch(rt.as_ref(), tmux.as_ref(), &mut wake) => true,
+                    };
                     // A link that went silent is over but its carrier may
                     // still run; end it.
                     link.close();
-                    tracing::warn!(host = %id, "worker host link ended; reconnecting");
-                    self.wiring.places.0.write().unwrap().remove(&id);
+                    self.wiring.places.disconnect(&id);
                     self.wiring.sessions.unset_host(&id);
                     self.wiring.worktrees.unset_host(&id);
+                    if idle {
+                        self.sleep().await;
+                        let _ = wake.changed().await;
+                        tracing::info!(host = %id, "waking worker host for a worker");
+                        continue;
+                    }
+                    tracing::warn!(host = %id, "worker host link ended; reconnecting");
                     self.health(Health::Unreachable {
                         reason: "the relay link ended".into(),
                     })
@@ -504,10 +638,37 @@ impl Connection {
 
     /// Sample the host every [`SAMPLE_EVERY`] for admission control, and
     /// mark it degraded while its disk cannot be written (it can then take
-    /// no clone or worker).
-    async fn watch(&self, rt: &dyn Exec) {
+    /// no clone or worker). Returns once the host has run no worker for
+    /// `idle_after` (never without it), with placements already turned
+    /// away from it and the wake requests made so far marked seen.
+    async fn watch(
+        &self,
+        rt: &dyn Exec,
+        tmux: &TmuxSessions,
+        wake: &mut tokio::sync::watch::Receiver<u64>,
+    ) {
         let mut degraded = false;
+        let mut idle_since: Option<Instant> = None;
         loop {
+            if let Some(after) = self.idle_after {
+                match quark_core::session::SessionBackend::list(tmux).await {
+                    Ok(s) if s.iter().all(|s| !s.alive) => {
+                        let since = *idle_since.get_or_insert_with(Instant::now);
+                        let used = self.demand.used.lock().unwrap();
+                        if since.elapsed() >= after && used.elapsed() >= after {
+                            wake.borrow_and_update();
+                            self.wiring.places.disconnect(&self.host.id);
+                            tracing::info!(host = %self.host.id, idle_secs = after.as_secs(), "worker host is idle");
+                            return;
+                        }
+                    }
+                    Ok(_) => idle_since = None,
+                    Err(e) => {
+                        idle_since = None;
+                        tracing::debug!(host = %self.host.id, error = %e, "could not list worker host sessions");
+                    }
+                }
+            }
             match sample(rt, &self.host.id).await {
                 Ok((s, writable)) => {
                     match quark_hosts::recorder::sample_event(&s) {
@@ -535,6 +696,37 @@ impl Connection {
             }
             tokio::time::sleep(SAMPLE_EVERY).await;
         }
+    }
+
+    /// Whether the host's backend machine is asleep or stopped now.
+    async fn machine_asleep(&self) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        match b.get(machine).await {
+            Ok(Some(m)) => matches!(m.state, MachineState::Sleeping | MachineState::Stopped),
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!(host = %self.host.id, error = %format!("{e:#}"), "could not read worker machine state");
+                false
+            }
+        }
+    }
+
+    /// Put the idle host's machine to sleep. It counts as asleep even when
+    /// the backend refuses, so the next placement still wakes it.
+    async fn sleep(&self) {
+        if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
+            match b.hibernate(machine).await {
+                Ok(()) => {
+                    tracing::info!(host = %self.host.id, machine = %machine, "worker machine asleep")
+                }
+                Err(e) => {
+                    tracing::warn!(host = %self.host.id, machine = %machine, error = %format!("{e:#}"), "could not put worker machine to sleep")
+                }
+            }
+        }
+        self.health(Health::Asleep).await;
     }
 
     fn kind(&self) -> RuntimeKind {
@@ -919,6 +1111,16 @@ mod tests {
         assert_eq!(h.hosts[0].relay(&h.hosts[0].reach().unwrap()), BOXD_RELAY);
         assert_eq!(h.hosts[1].reach().unwrap(), Reach::Ssh("me@devbox".into()));
         assert_eq!(b.boxd.unwrap().region.as_deref(), Some("nyc"));
+        // Backend machines sleep after the default idle time; SSH hosts never.
+        let idle = |i: usize| h.hosts[i].idle_after(&h.hosts[i].reach().unwrap());
+        assert_eq!(
+            idle(0),
+            Some(Duration::from_secs(u64::from(IDLE_MINUTES) * 60))
+        );
+        assert_eq!(idle(1), None);
+        let mut never = h.hosts[0].clone();
+        never.idle_minutes = Some(0);
+        assert_eq!(never.idle_after(&never.reach().unwrap()), None);
 
         for bad in [
             "hosts:\n  - id: a~b\n    ssh: x\n",
@@ -930,6 +1132,24 @@ mod tests {
             write(d.path(), HOSTS_FILE, bad);
             assert!(load(d.path()).is_err(), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn placing_on_a_host_that_is_not_connected_asks_it_to_wake() {
+        use quark_supervisor::WorkerHosts as _;
+        let places = Places {
+            wait: Duration::from_millis(50),
+            ..Places::default()
+        };
+        let err = places.ready(&HostId::from("nope")).await.err().unwrap();
+        assert!(matches!(err, CoreError::NotFound(_)), "{err}");
+
+        let (_, mut wake) = places.expect(HostId::from("nyc-1"));
+        let err = places.ready(&HostId::from("nyc-1")).await.err().unwrap();
+        // Nothing connected it, so the wait ran out, but the wake was asked.
+        assert!(err.to_string().contains("did not connect"), "{err}");
+        assert!(wake.has_changed().unwrap());
+        assert_eq!(*wake.borrow_and_update(), 1);
     }
 
     #[test]

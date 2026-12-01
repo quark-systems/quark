@@ -114,14 +114,23 @@ choice:
       machine: quark-nyc-1   # woken if asleep; created if missing
       projects: [prj_…]
       max_workers: 4
+      idle_minutes: 15       # sleep after this long with no worker; 0 never
       # relay: /home/boxd/.quark/bin/quark-relay  (the default on boxd)
     - id: devbox
       ssh: me@devbox        # relay defaults to ~/.quark/bin/quark-relay
   ```
 
-  The machine needs `quark-relay` (Linux build), `git`, `tmux` and the
-  harnesses at hand. The PoC installs the relay by hand; a release asset
-  and an upload on connect come next.
+  The machine needs `git`, `tmux` and the harnesses at hand. quarkd
+  uploads `quark-relay` when the host has none or an older one: from
+  `~/.quark/bin/quark-relay-<target>` if present, else the release asset
+  of quarkd's own version.
+- **Idle machines sleep.** A backend's machine with no live session for
+  `idle_minutes` (default 15) is put to sleep through the backend and the
+  host's health becomes `asleep`. Admission still places workers there
+  (after awake hosts at the same load); the supervisor's
+  `WorkerHosts::ready` then wakes the machine and waits up to five minutes
+  for its relay before cloning. A machine found asleep when quarkd starts
+  stays asleep until a worker is placed. SSH hosts never sleep.
 - **Telemetry.** A remote host has no sampler of its own: quarkd probes it
   over `Exec` every minute (`quark_runtime::probe` plus `df`/`free`). A host
   with no fresh sample is judged by worker count alone, as today.

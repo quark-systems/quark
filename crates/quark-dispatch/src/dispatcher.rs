@@ -909,7 +909,8 @@ impl Dispatcher {
     ) -> Result<usize> {
         let mut alerts = 0;
         for h in hosts {
-            if h.health == Health::Healthy {
+            // A sleeping host is not a sick one.
+            if matches!(h.health, Health::Healthy | Health::Asleep) {
                 s.unhealthy_since.remove(&h.id);
                 if s.reported.contains(&h.id) {
                     self.record(

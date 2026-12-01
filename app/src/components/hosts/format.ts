@@ -26,6 +26,7 @@ export const HEALTH: Record<HostHealthStatus, { label: string; color: string }> 
   healthy: { label: "Healthy", color: "var(--green)" },
   degraded: { label: "Degraded", color: "var(--yellow)" },
   unreachable: { label: "Unreachable", color: "var(--red)" },
+  asleep: { label: "Asleep", color: "var(--fg-dim)" },
 };
 
 export const RUNTIME: Record<HostRuntime, string> = {

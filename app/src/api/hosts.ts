@@ -3,7 +3,7 @@
 import { enc, req } from "./client";
 
 export type HostRuntime = "local" | "ssh" | "hosted" | "private_cloud";
-export type HostHealthStatus = "healthy" | "degraded" | "unreachable";
+export type HostHealthStatus = "healthy" | "degraded" | "unreachable" | "asleep";
 export interface HostHealth { status: HostHealthStatus; reason?: string | null; since?: string | null }
 export interface HostCapacity { cpus: number; memory_bytes: number; disk_bytes: number; max_workers: number }
 export interface QuarkDiskUse { worktrees_bytes: number; logs_bytes: number; caches_bytes: number; event_log_bytes: number }

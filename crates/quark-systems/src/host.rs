@@ -31,6 +31,8 @@ pub enum HostHealthStatus {
     Healthy,
     Degraded,
     Unreachable,
+    /// A backend's machine asleep while idle; placing a worker wakes it.
+    Asleep,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

@@ -16,9 +16,11 @@ use crate::launch::WorkerUrls;
 pub const ENV_FILE: &str = "env";
 
 /// The worker hosts quarkd is connected to.
+#[async_trait]
 pub trait WorkerHosts: Send + Sync {
-    /// `None` while `host` is not connected.
-    fn place(&self, host: &HostId) -> Option<Arc<dyn HostPlace>>;
+    /// `host`, connected: woken first if it is asleep, then waited for
+    /// while it connects. An error when it does not come up in time.
+    async fn ready(&self, host: &HostId) -> Result<Arc<dyn HostPlace>>;
 }
 
 /// One connected worker host.

@@ -353,6 +353,16 @@ impl Supervisor {
     }
 
     /// Where tasks assigned to a worker host launch.
+    /// Worker host `h`, woken and connected.
+    async fn host_ready(&self, h: &HostId) -> Result<Arc<dyn crate::hosts::HostPlace>> {
+        match &self.hosts {
+            Some(w) => w.ready(h).await,
+            None => Err(CoreError::Backend(format!(
+                "worker host {h} is not connected"
+            ))),
+        }
+    }
+
     pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
         self.hosts = Some(hosts);
         self
@@ -567,6 +577,10 @@ impl Supervisor {
         let result = async {
             if w.worktree.is_none() {
                 let a = &w.assignment;
+                // A sleeping worker host is woken before its clone.
+                if let Some(h) = &a.host {
+                    self.host_ready(h).await?;
+                }
                 let wt = self
                     .worktrees
                     .get(&WorktreeRequest {
@@ -652,14 +666,7 @@ impl Supervisor {
         // quarkd through that host's relay.
         let place = match &a.host {
             None => None,
-            Some(h) => Some(
-                self.hosts
-                    .as_ref()
-                    .and_then(|w| w.place(h))
-                    .ok_or_else(|| {
-                        CoreError::Backend(format!("worker host {h} is not connected"))
-                    })?,
-            ),
+            Some(h) => Some(self.host_ready(h).await?),
         };
         let generation = uuid::Uuid::new_v4().simple().to_string();
         let dir = place
