@@ -75,16 +75,23 @@ macro_rules! landed_sql {
 /// never read counts as landed.
 pub(super) const LANDED: &str = landed_sql!();
 
-/// SQL: every pull request the task `tasks` owns landed or was closed
+/// SQL: every pull request the task `tasks` reported landed or was closed
 /// unmerged, and at least one landed. A task that opened several, such as a
-/// stack, is done only once the last of them lands.
+/// stack, is done only once the last of them lands. Pull requests are
+/// matched by URL, not by which task owns them: a task that worked on
+/// another task's pull request (a review, a rebase) is done when it lands.
+/// One the PR center has not recorded yet counts as not landed.
 pub(super) const TASK_LANDED: &str = concat!(
-    "(EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.task_id = tasks.id AND ",
+    "(EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+        ON pr.project_id = tasks.project_id AND pr.url = tp.url
+        WHERE tp.task_id = tasks.id AND ",
     landed_sql!(),
-    ") AND NOT EXISTS (SELECT 1 FROM pull_requests pr
-        WHERE pr.task_id = tasks.id AND pr.state <> 'closed' AND NOT ",
+    ") AND NOT EXISTS (SELECT 1 FROM task_pull_requests tp LEFT JOIN pull_requests pr
+        ON pr.project_id = tasks.project_id AND pr.url = tp.url
+        WHERE tp.task_id = tasks.id
+          AND (pr.id IS NULL OR (pr.state <> 'closed' AND NOT ",
     landed_sql!(),
-    "))"
+    "))))"
 );
 
 /// SQL: the pull request `pr` merged into another branch and its change
@@ -1542,6 +1549,26 @@ mod tests {
             .apply_snapshot(&project_id, &FleetSnapshot { tasks: vec![] })
             .unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+    }
+
+    #[test]
+    fn a_task_that_worked_on_another_tasks_pull_request_is_done_when_it_lands() {
+        let (store, project_id) = store_with_pr();
+        // A review task reports the pull request the first task opened.
+        let mut snap = in_review_snapshot();
+        let mut review = snap.tasks[0].clone();
+        review.id = "review-pr-16".into();
+        review.title = "Review".into();
+        snap.tasks.push(review);
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        store.finish_landed().unwrap();
+        // The engine still reports both in review.
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        let tasks = store.list_tasks(&project_id).unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert!(tasks.iter().all(|t| t.state == TaskState::Done), "{tasks:?}");
     }
 
     #[test]
