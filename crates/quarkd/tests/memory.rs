@@ -202,7 +202,8 @@ async fn learnings_become_reviewed_memory() {
     let list = list.as_array().unwrap().clone();
     assert_eq!(list.len(), 2, "{list:?}");
     let (a, b) = (&list[0], &list[1]);
-    assert_eq!(a["state"], "proposed");
+    // A worker's learning waits for the coordinator to vet it.
+    assert_eq!(a["state"], "triage");
     assert_eq!(a["source"], "worker");
     assert_eq!(a["text"], "Run the gates on the committed head.");
     assert_eq!(a["evidence"]["task_title"], "Fix #42");
@@ -401,7 +402,7 @@ async fn accepted(h: &Harness, pid: &str, text: &str) -> Value {
         .push_status("fix-42", line(&format!("learned: {text}")));
     h.projector.refresh_all().await.unwrap();
     let uri = format!("/v1/projects/{pid}/memory/proposals");
-    let (_, list) = call(&h.app, "GET", &format!("{uri}?state=proposed"), None).await;
+    let (_, list) = call(&h.app, "GET", &format!("{uri}?state=triage"), None).await;
     let id = list[0]["id"].as_str().unwrap().to_string();
     let (status, accepted) = call(&h.app, "POST", &format!("{uri}/{id}:accept"), None).await;
     assert_eq!(status, StatusCode::OK, "{accepted}");

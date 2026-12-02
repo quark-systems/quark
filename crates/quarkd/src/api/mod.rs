@@ -19,6 +19,7 @@ mod harnesses;
 mod hosts;
 mod lifecycle;
 mod memory;
+mod memory_triage;
 mod metrics;
 mod openapi;
 mod overview;
@@ -51,6 +52,7 @@ use crate::store::Store;
 
 pub use decision_beads::{reconcile as reconcile_decision_beads, spawn as spawn_decision_beads};
 pub use error::ApiError;
+pub use memory_triage::spawn as spawn_memory_triage;
 pub use openapi::ApiDoc;
 pub use task_issues::spawn as spawn_task_issues;
 

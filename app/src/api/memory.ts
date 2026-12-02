@@ -2,7 +2,7 @@ import { enc, req } from "./client";
 
 // Project memory (journey J8, quark#29): learnings from finished tasks, reviewed as proposals.
 export type MemorySource = "worker" | "coordinator";
-export type MemoryProposalState = "proposed" | "accepted" | "rejected" | "filed";
+export type MemoryProposalState = "triage" | "proposed" | "accepted" | "rejected" | "filed" | "withdrawn";
 export interface MemoryEvidence {
   task_id?: string | null; task_title?: string | null; pull_request_url?: string | null; files: string[];
 }

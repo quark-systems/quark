@@ -7,7 +7,7 @@
 
 use quark_systems::{
     EventType, MemoryChange, MemoryEntry, MemoryEvidence, MemoryProposal, MemoryProposalState,
-    MemorySource, TaskState,
+    MemorySource, MemoryVerdict, TaskState,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
@@ -56,10 +56,12 @@ const PROPOSAL_SELECT: &str = "SELECT id, project_id, text, evidence, source, st
 
 fn state_str(s: MemoryProposalState) -> &'static str {
     match s {
+        MemoryProposalState::Triage => "triage",
         MemoryProposalState::Proposed => "proposed",
         MemoryProposalState::Accepted => "accepted",
         MemoryProposalState::Rejected => "rejected",
         MemoryProposalState::Filed => "filed",
+        MemoryProposalState::Withdrawn => "withdrawn",
     }
 }
 
@@ -102,6 +104,8 @@ fn proposal_from_row(r: &Row) -> rusqlite::Result<MemoryProposal> {
             "accepted" => MemoryProposalState::Accepted,
             "rejected" => MemoryProposalState::Rejected,
             "filed" => MemoryProposalState::Filed,
+            "withdrawn" => MemoryProposalState::Withdrawn,
+            "triage" => MemoryProposalState::Triage,
             _ => MemoryProposalState::Proposed,
         },
         proposed_at: r.get(6)?,
@@ -193,7 +197,11 @@ impl Store {
                 text: p.text,
                 evidence: p.evidence,
                 source: p.source,
-                state: MemoryProposalState::Proposed,
+                // A worker's learning goes to the coordinator to vet first.
+                state: match p.source {
+                    MemorySource::Worker => MemoryProposalState::Triage,
+                    MemorySource::Coordinator => MemoryProposalState::Proposed,
+                },
                 proposed_at: now_rfc3339(),
                 decided_at: None,
                 decided_by: None,
@@ -329,12 +337,99 @@ impl Store {
             Ok(proposal)
         })
     }
+
+    /// Withdraws a pending proposal the coordinator made, keeping `reason`,
+    /// and emits `memory.withdrawn`. Refused for a worker's proposal;
+    /// conflicts when it is already decided.
+    pub fn withdraw_memory_proposal(
+        &self,
+        project_id: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<MemoryProposal> {
+        self.write(|tx, events| {
+            let old = undecided(tx, project_id, id)?;
+            if old.source != MemorySource::Coordinator {
+                return Err(StoreError::Conflict(
+                    "only the coordinator's own proposals can be withdrawn; the user reviews a worker's"
+                        .into(),
+                ));
+            }
+            let proposal = MemoryProposal {
+                state: MemoryProposalState::Withdrawn,
+                decided_at: Some(now_rfc3339()),
+                decided_by: Some("coordinator".into()),
+                reason: Some(reason.trim().to_string()),
+                ..old
+            };
+            decide(tx, events, &proposal, EventType::MemoryWithdrawn)?;
+            Ok(proposal)
+        })
+    }
+
+    /// The coordinator's verdict on a worker's learning it has not vetted
+    /// yet: endorsed ones go to the user (`memory.proposed`), filed ones
+    /// name their issue (`memory.filed`), dropped ones are withdrawn
+    /// (`memory.withdrawn`). `note` is the coordinator's reason. Conflicts
+    /// when the proposal is not waiting for the coordinator.
+    pub fn vet_memory_proposal(
+        &self,
+        project_id: &str,
+        id: &str,
+        verdict: MemoryVerdict,
+        note: &str,
+    ) -> Result<MemoryProposal> {
+        self.write(|tx, events| {
+            let old = get_proposal(tx, project_id, id)?;
+            if old.state != MemoryProposalState::Triage {
+                return Err(StoreError::Conflict(format!(
+                    "the proposal is not waiting to be vetted; it is {}",
+                    state_str(old.state)
+                )));
+            }
+            let reason = Some(note.trim().to_string());
+            let (proposal, event) = match verdict {
+                MemoryVerdict::Endorse { text } => (
+                    MemoryProposal {
+                        text: text.unwrap_or_else(|| old.text.clone()),
+                        state: MemoryProposalState::Proposed,
+                        reason,
+                        ..old
+                    },
+                    EventType::MemoryProposed,
+                ),
+                MemoryVerdict::File { issue } => (
+                    MemoryProposal {
+                        state: MemoryProposalState::Filed,
+                        decided_at: Some(now_rfc3339()),
+                        decided_by: Some("coordinator".into()),
+                        issue_id: Some(issue),
+                        reason,
+                        ..old
+                    },
+                    EventType::MemoryFiled,
+                ),
+                MemoryVerdict::Drop => (
+                    MemoryProposal {
+                        state: MemoryProposalState::Withdrawn,
+                        decided_at: Some(now_rfc3339()),
+                        decided_by: Some("coordinator".into()),
+                        reason,
+                        ..old
+                    },
+                    EventType::MemoryWithdrawn,
+                ),
+            };
+            decide(tx, events, &proposal, event)?;
+            Ok(proposal)
+        })
+    }
 }
 
 /// The proposal, while it is still awaiting review.
 fn undecided(tx: &Transaction, project_id: &str, id: &str) -> Result<MemoryProposal> {
     let p = get_proposal(tx, project_id, id)?;
-    if p.state != MemoryProposalState::Proposed {
+    if !p.state.is_open() {
         return Err(StoreError::Conflict(format!(
             "the proposal is already {}",
             state_str(p.state)
@@ -352,7 +447,7 @@ fn decide(
     let entry = p.entry.as_ref().map(serde_json::to_string).transpose()?;
     tx.execute(
         "UPDATE memory_proposals SET text = ?2, state = ?3, decided_at = ?4, decided_by = ?5,
-             entry = ?6, issue_id = ?7
+             entry = ?6, issue_id = ?7, reason = ?8
          WHERE id = ?1",
         params![
             p.id,
@@ -361,7 +456,8 @@ fn decide(
             p.decided_at,
             p.decided_by,
             entry,
-            p.issue_id
+            p.issue_id,
+            p.reason
         ],
     )?;
     append_event(
@@ -498,13 +594,118 @@ mod tests {
             .apply_status(&task, 3, &[line("learned", "Later too.")], 4)
             .unwrap();
         assert_eq!(propose_pending(&store, &project).len(), 1);
+        // A worker's learnings wait for the coordinator to vet them first.
         assert_eq!(
             store
-                .list_memory_proposals(&project, Some(MemoryProposalState::Proposed))
+                .list_memory_proposals(&project, Some(MemoryProposalState::Triage))
                 .unwrap()
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn the_coordinator_vets_a_workers_learning_once() {
+        let (store, project, task) = setup(TaskState::Done);
+        store
+            .apply_status(
+                &task,
+                0,
+                &[
+                    line("learned", "a"),
+                    line("learned", "b"),
+                    line("learned", "c"),
+                ],
+                3,
+            )
+            .unwrap();
+        let made = propose_pending(&store, &project);
+        assert!(made.iter().all(|m| m.state == MemoryProposalState::Triage));
+        let (a, b, c) = (&made[0].id, &made[1].id, &made[2].id);
+
+        let seq = store.last_seq().unwrap();
+        let sent = store
+            .vet_memory_proposal(
+                &project,
+                a,
+                MemoryVerdict::Endorse {
+                    text: Some("a, tightened".into()),
+                },
+                "a real build quirk",
+            )
+            .unwrap();
+        assert_eq!(sent.state, MemoryProposalState::Proposed);
+        assert_eq!(sent.text, "a, tightened");
+        assert_eq!(sent.decided_at, None);
+        assert_eq!(
+            store.events_after(seq, 10).unwrap()[0].event_type,
+            EventType::MemoryProposed
+        );
+        assert!(matches!(
+            store.vet_memory_proposal(&project, a, MemoryVerdict::Drop, "again"),
+            Err(StoreError::Conflict(_))
+        ));
+
+        let filed = store
+            .vet_memory_proposal(
+                &project,
+                b,
+                MemoryVerdict::File {
+                    issue: "qk-9".into(),
+                },
+                "a follow-up",
+            )
+            .unwrap();
+        assert_eq!(filed.state, MemoryProposalState::Filed);
+        assert_eq!(filed.issue_id.as_deref(), Some("qk-9"));
+        let dropped = store
+            .vet_memory_proposal(&project, c, MemoryVerdict::Drop, "progress")
+            .unwrap();
+        assert_eq!(dropped.state, MemoryProposalState::Withdrawn);
+        assert_eq!(dropped.decided_by.as_deref(), Some("coordinator"));
+        assert_eq!(dropped.reason.as_deref(), Some("progress"));
+    }
+
+    #[test]
+    fn only_the_coordinators_own_pending_proposals_are_withdrawn() {
+        let (store, project, task) = setup(TaskState::Done);
+        store
+            .apply_status(&task, 0, &[line("learned", "from a worker")], 1)
+            .unwrap();
+        let worker = propose_pending(&store, &project).remove(0);
+        let mine = store
+            .propose_memory(
+                &project,
+                NewProposal {
+                    task_event_id: None,
+                    task_id: None,
+                    text: "the stack exists".into(),
+                    evidence: MemoryEvidence::default(),
+                    source: MemorySource::Coordinator,
+                    change: MemoryChange::Add,
+                    target: None,
+                    reason: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            store.withdraw_memory_proposal(&project, &worker.id, "no"),
+            Err(StoreError::Conflict(_))
+        ));
+        let seq = store.last_seq().unwrap();
+        let gone = store
+            .withdraw_memory_proposal(&project, &mine.id, "the stack was deleted")
+            .unwrap();
+        assert_eq!(gone.state, MemoryProposalState::Withdrawn);
+        assert_eq!(gone.reason.as_deref(), Some("the stack was deleted"));
+        assert_eq!(store.get_memory_proposal(&project, &mine.id).unwrap(), gone);
+        let events = store.events_after(seq, 10).unwrap();
+        assert_eq!(events[0].event_type, EventType::MemoryWithdrawn);
+        assert!(matches!(
+            store.withdraw_memory_proposal(&project, &mine.id, "again"),
+            Err(StoreError::Conflict(_))
+        ));
     }
 
     #[test]

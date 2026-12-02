@@ -285,6 +285,7 @@ function EvidenceLinks({ ev }: { ev: MemoryEvidence }) {
 
 /** What a revision or forget proposal does, before its text in the list. */
 function changeLabel(m: MemoryProposal): string {
+  if (m.state === "triage") return "With the coordinator · ";
   if (m.change === "revise") return `Revise ${m.target}: `;
   if (m.change === "forget") return `Forget ${m.target}: `;
   return "";
@@ -343,6 +344,12 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
       <div className="issue-head">
         <div><span className="mem-kind">{change === "revise" ? "Proposed · revision" : change === "forget" ? "Proposed · forget" : "Proposed · learning"}</span> <span className="faint small-text">· from the {m.source} · {ago(m.proposed_at)}</span></div>
       </div>
+      {m.state === "triage" && (
+        <p className="small-text">The coordinator has not vetted this learning yet. It may file it as an issue or drop it; you can decide it now instead.</p>
+      )}
+      {m.state === "proposed" && m.source === "worker" && m.reason && (
+        <p className="small-text">Coordinator: {m.reason}</p>
+      )}
       {change !== "add" && (
         <p className="small-text">
           {change === "revise" ? "Replaces the text of" : "Removes"} the memory <code>{m.target}</code>.{m.reason ? <> Why: {m.reason}</> : null}

@@ -16,11 +16,40 @@ pub enum MemorySource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum MemoryProposalState {
+    /// A worker's learning the coordinator has not vetted yet; the user
+    /// can still decide it.
+    Triage,
+    /// Waiting for the user's review.
     Proposed,
     Accepted,
     Rejected,
     /// Filed as an issue instead: it was work, not a fact to keep.
     Filed,
+    /// Withdrawn by the coordinator that proposed it, or dropped by the
+    /// coordinator when vetting a worker's, with its `reason`.
+    Withdrawn,
+}
+
+impl MemoryProposalState {
+    /// Not decided yet: with the coordinator or with the user.
+    pub fn is_open(self) -> bool {
+        matches!(
+            self,
+            MemoryProposalState::Triage | MemoryProposalState::Proposed
+        )
+    }
+}
+
+/// What the coordinator does with a worker's learning when it vets it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryVerdict {
+    /// Send it on for the user's review, with `text` in place of the
+    /// worker's when given.
+    Endorse { text: Option<String> },
+    /// It was work: the coordinator filed it as this issue.
+    File { issue: String },
+    /// Not worth keeping.
+    Drop,
 }
 
 /// What a proposal would do to Project memory.

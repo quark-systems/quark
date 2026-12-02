@@ -157,6 +157,27 @@ pub enum ToolCall {
     },
     /// Propose removing a Project memory.
     ForgetMemory { key: String, why: String },
+    /// The Project's memory proposals: pending ones, or every one with how
+    /// it was decided.
+    MemoryProposals {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        state: Option<String>,
+    },
+    /// Withdraw a pending memory proposal the coordinator made.
+    WithdrawMemory { id: String, reason: String },
+    /// Vet a worker's memory proposal before the user sees it.
+    VetMemory {
+        id: String,
+        /// endorse, file or drop.
+        verdict: String,
+        /// endorse: the text to send on in place of the worker's.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        /// file: the issue it was filed as.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        issue: Option<String>,
+        reason: String,
+    },
     /// Mark an inbound message handled.
     AckMessage { channel: String, id: String },
 }
@@ -181,6 +202,9 @@ impl ToolCall {
             ToolCall::Remember { .. } => "remember",
             ToolCall::ReviseMemory { .. } => "revise_memory",
             ToolCall::ForgetMemory { .. } => "forget_memory",
+            ToolCall::MemoryProposals { .. } => "memory_proposals",
+            ToolCall::WithdrawMemory { .. } => "withdraw_memory",
+            ToolCall::VetMemory { .. } => "vet_memory",
             ToolCall::AckMessage { .. } => "ack_message",
         }
     }
@@ -194,6 +218,7 @@ impl ToolCall {
                 | ToolCall::Task { .. }
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
+                | ToolCall::MemoryProposals { .. }
         )
     }
 
@@ -352,6 +377,39 @@ impl ToolCall {
             ToolCall::ForgetMemory { key, why } => {
                 blank("key", key)?;
                 blank("why", why)
+            }
+            ToolCall::MemoryProposals { state } => match state.as_deref() {
+                None | Some("pending") | Some("all") => Ok(()),
+                Some(s) => Err(format!("`state` is pending or all, not {s:?}")),
+            },
+            ToolCall::WithdrawMemory { id, reason } => {
+                blank("id", id)?;
+                blank("reason", reason)
+            }
+            ToolCall::VetMemory {
+                id,
+                verdict,
+                text,
+                issue,
+                reason,
+            } => {
+                blank("id", id)?;
+                blank("reason", reason)?;
+                match verdict.as_str() {
+                    "endorse" => match text {
+                        Some(t) => blank("text", t),
+                        None => Ok(()),
+                    },
+                    "file" => match issue {
+                        Some(i) if is_issue_id(i) => Ok(()),
+                        _ => Err(
+                            "`file` needs `issue`: the id of the issue you filed with `bd create`"
+                                .into(),
+                        ),
+                    },
+                    "drop" => Ok(()),
+                    v => Err(format!("`verdict` is endorse, file or drop, not {v:?}")),
+                }
             }
             ToolCall::AckMessage { channel, id } => {
                 blank("channel", channel)?;
@@ -580,6 +638,36 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "memory_proposals",
+            description: "The Project's memory proposals: what you and workers proposed and how the user decided each (accepted, rejected, filed as an issue, withdrawn). Only an accepted proposal is memory; a pending one is not yet, and a rejected, filed or withdrawn one never is, so never rely on or cite it. Read it before you propose, revise or forget memory, and before you refer to a memory you proposed.",
+            input_schema: object(
+                json!({"state": {"type": "string", "enum": ["pending", "all"], "description": "pending (the default) lists proposals awaiting review; all adds the decided ones, newest first."}}),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "vet_memory",
+            description: "Vet a worker's memory proposal before the user sees it; workers' learnings wait on you first, listed by memory_proposals as [needs your vetting]. Sort it by the What goes where rule: `endorse` a durable fact (give `text` to tighten it or merge in context; it then goes to the user's review), `file` work that has a done-state (create the issue with `bd create` first and pass its id as `issue`), or `drop` progress, snapshot state, duplicates of an existing memory, or anything not worth keeping. `reason` is one line the user sees.",
+            input_schema: object(
+                json!({
+                    "id": text("The proposal's id (mpr_…)."),
+                    "verdict": {"type": "string", "enum": ["endorse", "file", "drop"]},
+                    "text": text("endorse only: the text to send on instead of the worker's."),
+                    "issue": text("file only: the issue's id from `bd create`."),
+                    "reason": text("Why, in one line.")
+                }),
+                &["id", "verdict", "reason"],
+            ),
+        },
+        ToolSpec {
+            name: "withdraw_memory",
+            description: "Withdraw a pending memory proposal you made that no longer holds: it went stale, was wrong, is really work (file the issue), or another proposal covers it. It leaves the user's review queue and is kept in the history with your reason. You can withdraw only your own pending proposals; a worker's goes to the user.",
+            input_schema: object(
+                json!({"id": text("The proposal's id (mpr_…) from memory_proposals."), "reason": text("Why, in one line.")}),
+                &["id", "reason"],
+            ),
+        },
+        ToolSpec {
             name: "forget_memory",
             description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
             input_schema: object(
@@ -665,6 +753,11 @@ mod tests {
             "remember" => json!({"fact": "f"}),
             "revise_memory" => json!({"key": "k", "text": "t", "why": "w"}),
             "forget_memory" => json!({"key": "k", "why": "w"}),
+            "memory_proposals" => json!({"state": "all"}),
+            "withdraw_memory" => json!({"id": "mpr_1", "reason": "r"}),
+            "vet_memory" => {
+                json!({"id": "mpr_1", "verdict": "file", "issue": "quark-e1c", "reason": "r"})
+            }
             "ack_message" => json!({"channel": "inbox", "id": "1"}),
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),

@@ -18,6 +18,10 @@ describe("pendingProposals", () => {
     ];
     expect(pendingProposals(all, "p1").map((m) => m.id)).toEqual(["a", "b"]);
   });
+  it("puts learnings the coordinator has not vetted after those waiting on the user", () => {
+    const all = [proposal("t", { state: "triage", proposed_at: "2026-10-01T00:00:00Z" }), proposal("p"), proposal("w", { state: "withdrawn" })];
+    expect(pendingProposals(all, "p1").map((m) => m.id)).toEqual(["p", "t"]);
+  });
 });
 
 describe("sortEntries", () => {

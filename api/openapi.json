@@ -10846,6 +10846,7 @@
           "memory.accepted",
           "memory.rejected",
           "memory.filed",
+          "memory.withdrawn",
           "beads.status",
           "beads.changed",
           "issue_draft.updated",
@@ -12956,10 +12957,12 @@
       "MemoryProposalState": {
         "type": "string",
         "enum": [
+          "triage",
           "proposed",
           "accepted",
           "rejected",
-          "filed"
+          "filed",
+          "withdrawn"
         ]
       },
       "MemoryScope": {

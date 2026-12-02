@@ -19,7 +19,10 @@ use async_trait::async_trait;
 use quark_coordinator::tools::Agent;
 use quark_coordinator::{Brain, Hands, ToolCall, Turn};
 use quark_core::{CoreError, ProjectId, Result};
-use quark_systems::{AgentConfig, MemoryChange, MemoryEvidence, MemorySource, OutboxState};
+use quark_systems::{
+    AgentConfig, MemoryChange, MemoryEvidence, MemoryProposalState, MemorySource, MemoryVerdict,
+    OutboxState,
+};
 use time::OffsetDateTime;
 
 use crate::chat::{ChatError, CoordinatorInput, Delivery};
@@ -356,6 +359,70 @@ fn agent_config(a: &Agent) -> AgentConfig {
 
 /// What the coordinator is told about a task it started or picked an
 /// agent for.
+/// Most proposals `memory_proposals` lists.
+const MAX_PROPOSAL_LINES: usize = 40;
+
+/// One line per proposal, newest first: id, state, who, when, what.
+fn proposal_lines(list: &[quark_systems::MemoryProposal], all: bool) -> String {
+    if list.is_empty() {
+        return if all {
+            "No memory proposals.".into()
+        } else {
+            "No memory proposals are waiting for review.".into()
+        };
+    }
+    let mut out = String::new();
+    for m in list.iter().take(MAX_PROPOSAL_LINES) {
+        let state = match m.state {
+            MemoryProposalState::Triage => "needs your vetting".to_string(),
+            MemoryProposalState::Proposed => "with the user for review".to_string(),
+            MemoryProposalState::Accepted => {
+                match m.entry.as_ref().and_then(|e| e.beads_key.as_deref()) {
+                    Some(key) => format!("accepted as {key}"),
+                    None => "accepted".into(),
+                }
+            }
+            MemoryProposalState::Rejected => "rejected: not memory".into(),
+            MemoryProposalState::Filed => match &m.issue_id {
+                Some(i) => format!("filed as issue {i}: not memory"),
+                None => "filed as an issue: not memory".into(),
+            },
+            MemoryProposalState::Withdrawn => "withdrawn: not memory".into(),
+        };
+        let change = match (m.change, m.target.as_deref()) {
+            (MemoryChange::Revise, Some(k)) => format!("revise {k}: "),
+            (MemoryChange::Forget, Some(k)) => format!("forget {k}: "),
+            _ => String::new(),
+        };
+        let date = m.proposed_at.get(..10).unwrap_or(&m.proposed_at);
+        let mut text: String = m.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        if text.chars().count() > 200 {
+            text = format!("{}…", text.chars().take(199).collect::<String>());
+        }
+        out.push_str(&format!(
+            "- {} [{state}] from the {}, {date}: {change}{text}",
+            m.id,
+            match m.source {
+                MemorySource::Worker => "worker",
+                MemorySource::Coordinator => "coordinator",
+            }
+        ));
+        if m.state == MemoryProposalState::Withdrawn {
+            if let Some(r) = &m.reason {
+                out.push_str(&format!(" (why: {r})"));
+            }
+        }
+        out.push('\n');
+    }
+    if list.len() > MAX_PROPOSAL_LINES {
+        out.push_str(&format!(
+            "- …and {} older.\n",
+            list.len() - MAX_PROPOSAL_LINES
+        ));
+    }
+    out
+}
+
 /// A coordinator's proposal to revise or forget the memory `key`.
 fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Result<NewProposal> {
     let key = key.trim();
@@ -661,6 +728,68 @@ impl Hands for EngineHands {
                     "Proposed forgetting memory {}; the user reviews it.",
                     key.trim()
                 ))
+            }
+            ToolCall::MemoryProposals { state } => {
+                let all = state.as_deref() == Some("all");
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let mut list = blocking(move || store.list_memory_proposals(&pid, None)).await?;
+                if !all {
+                    list.retain(|m| m.state.is_open());
+                }
+                list.reverse();
+                Ok(proposal_lines(&list, all))
+            }
+            ToolCall::WithdrawMemory { id, reason } => {
+                let reason = reason.trim();
+                if reason.len() > 1000 || reason.contains('\n') {
+                    return Err(CoreError::Invalid("`reason` is one line".into()));
+                }
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (i, r) = (id.trim().to_string(), reason.to_string());
+                blocking_refused(format!("there is no memory proposal {id}"), move || {
+                    store.withdraw_memory_proposal(&pid, &i, &r)
+                })
+                .await?;
+                Ok(format!(
+                    "Withdrew memory proposal {}; it is off the user's review queue and never becomes memory.",
+                    id.trim()
+                ))
+            }
+            ToolCall::VetMemory {
+                id,
+                verdict,
+                text,
+                issue,
+                reason,
+            } => {
+                let reason = reason.trim();
+                if reason.len() > 1000 || reason.contains('\n') {
+                    return Err(CoreError::Invalid("`reason` is one line".into()));
+                }
+                let verdict = match (verdict.as_str(), issue) {
+                    ("endorse", _) => {
+                        if let Some(t) = text {
+                            crate::memory::validate_text(t).map_err(CoreError::Invalid)?;
+                        }
+                        MemoryVerdict::Endorse {
+                            text: text.as_ref().map(|t| t.trim().to_string()),
+                        }
+                    }
+                    ("file", Some(i)) => MemoryVerdict::File { issue: i.clone() },
+                    _ => MemoryVerdict::Drop,
+                };
+                let told = match &verdict {
+                    MemoryVerdict::Endorse { .. } => "sent it on for the user's review",
+                    MemoryVerdict::File { .. } => "recorded it as filed; it will not be memory",
+                    MemoryVerdict::Drop => "dropped it; it will not be memory",
+                };
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (i, r) = (id.trim().to_string(), reason.to_string());
+                blocking_refused(format!("there is no memory proposal {id}"), move || {
+                    store.vet_memory_proposal(&pid, &i, verdict, &r)
+                })
+                .await?;
+                Ok(format!("Vetted memory proposal {}: {told}.", id.trim()))
             }
             ToolCall::StartTask {
                 title,
@@ -983,6 +1112,122 @@ mod tests {
         let proposals = store.list_memory_proposals(p.as_str(), None).unwrap();
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].source, MemorySource::Coordinator);
+        assert!(engine.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_vets_workers_learnings() {
+        let (store, engine, p) = setup();
+        let hands = EngineHands::new(store.clone(), engine.clone());
+        let learned = store
+            .propose_memory(
+                p.as_str(),
+                NewProposal {
+                    task_event_id: None,
+                    task_id: None,
+                    text: "the gateway needs an override".into(),
+                    evidence: MemoryEvidence::default(),
+                    source: MemorySource::Worker,
+                    change: MemoryChange::Add,
+                    target: None,
+                    reason: None,
+                },
+            )
+            .unwrap()
+            .unwrap();
+        let listed = hands
+            .run(&p, &ToolCall::MemoryProposals { state: None })
+            .await
+            .unwrap();
+        assert!(
+            listed.contains(&format!(
+                "{} [needs your vetting] from the worker",
+                learned.id
+            )),
+            "{listed}"
+        );
+        let out = hands
+            .run(
+                &p,
+                &ToolCall::VetMemory {
+                    id: learned.id.clone(),
+                    verdict: "file".into(),
+                    text: None,
+                    issue: Some("qk-3".into()),
+                    reason: "It is a follow-up.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("recorded it as filed"), "{out}");
+        let after = store.get_memory_proposal(p.as_str(), &learned.id).unwrap();
+        assert_eq!(after.state, MemoryProposalState::Filed);
+        assert_eq!(after.issue_id.as_deref(), Some("qk-3"));
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_lists_and_withdraws_its_memory_proposals() {
+        let (store, engine, p) = setup();
+        let hands = EngineHands::new(store.clone(), engine.clone());
+        for fact in ["Keep it small.", "The box is up."] {
+            hands
+                .run(&p, &ToolCall::Remember { fact: fact.into() })
+                .await
+                .unwrap();
+        }
+        let list = store.list_memory_proposals(p.as_str(), None).unwrap();
+        let (keep, drop) = (list[0].id.clone(), list[1].id.clone());
+        store
+            .reject_memory_proposal(p.as_str(), &keep, "matt")
+            .unwrap();
+        let pending = hands
+            .run(&p, &ToolCall::MemoryProposals { state: None })
+            .await
+            .unwrap();
+        assert!(
+            pending.contains(&drop) && !pending.contains(&keep),
+            "{pending}"
+        );
+        let out = hands
+            .run(
+                &p,
+                &ToolCall::WithdrawMemory {
+                    id: drop.clone(),
+                    reason: "The box was torn down.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.starts_with("Withdrew memory proposal"), "{out}");
+        let all = hands
+            .run(
+                &p,
+                &ToolCall::MemoryProposals {
+                    state: Some("all".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(all.contains("[rejected: not memory]"), "{all}");
+        assert!(
+            all.contains("[withdrawn: not memory]") && all.contains("why: The box was torn down."),
+            "{all}"
+        );
+        let none = hands
+            .run(&p, &ToolCall::MemoryProposals { state: None })
+            .await
+            .unwrap();
+        assert_eq!(none, "No memory proposals are waiting for review.");
+        let refused = hands
+            .run(
+                &p,
+                &ToolCall::WithdrawMemory {
+                    id: keep,
+                    reason: "x".into(),
+                },
+            )
+            .await;
+        assert!(refused.is_err());
         assert!(engine.writes().is_empty());
     }
 

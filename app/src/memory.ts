@@ -1,10 +1,12 @@
 // Ordering and lookups for the Memory screen, kept pure so they are easy to test.
 import type { MemoryEntry, MemoryProposal, UserMemoryEntry } from "./api";
 
-/** A Project's proposals awaiting review, oldest first, like open decisions. */
+/** A Project's proposals awaiting review, oldest first, like open decisions; workers' learnings
+ * the coordinator has not vetted yet come after them, since they may still be filed or dropped. */
 export function pendingProposals(all: MemoryProposal[], projectId: string): MemoryProposal[] {
-  return all.filter((m) => m.project_id === projectId && m.state === "proposed")
-    .sort((a, b) => a.proposed_at.localeCompare(b.proposed_at) || a.id.localeCompare(b.id));
+  const rank = (m: MemoryProposal) => (m.state === "proposed" ? 0 : 1);
+  return all.filter((m) => m.project_id === projectId && (m.state === "proposed" || m.state === "triage"))
+    .sort((a, b) => rank(a) - rank(b) || a.proposed_at.localeCompare(b.proposed_at) || a.id.localeCompare(b.id));
 }
 
 /** Entries newest first; hand-written files, which carry no date, come last by path. */

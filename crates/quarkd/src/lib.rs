@@ -509,6 +509,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     };
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
+    let memory_triage_task = api::spawn_memory_triage(state.clone());
     let mut app = api::router(state);
     if let Some(n) = &native {
         app = app.nest(native::WORKER_PREFIX, n.worker_router());
@@ -535,6 +536,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     usage_task.abort();
     decision_beads_task.abort();
     task_issues_task.abort();
+    memory_triage_task.abort();
     if let Some(t) = triggers_task {
         t.abort();
     }

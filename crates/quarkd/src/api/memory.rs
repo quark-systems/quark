@@ -142,7 +142,7 @@ pub async fn accept(
         let (p, i) = (project_id.clone(), id.clone());
         db(&state, move |s| s.get_memory_proposal(&p, &i)).await?
     };
-    if proposal.state != MemoryProposalState::Proposed {
+    if !proposal.state.is_open() {
         return Err(already_decided("the proposal is already decided".into()));
     }
     let text = match input.text.as_deref().map(str::trim) {
@@ -419,16 +419,51 @@ pub async fn reject(
 ) -> Result<Json<MemoryProposal>, ApiError> {
     let who = decided_by(input.decided_by.as_deref())?;
     let _one = COMMITTING.lock().await;
-    Ok(Json(
-        db(&state, move |s| {
-            s.reject_memory_proposal(&project_id, &id, &who)
-        })
+    let pid = project_id.clone();
+    let rejected = db(&state, move |s| s.reject_memory_proposal(&pid, &id, &who))
         .await
         .map_err(|e| match e.code() {
             "conflict" => already_decided("the proposal is already decided".into()),
             _ => e,
-        })?,
-    ))
+        })?;
+    tell_coordinator_not_memory(&state, project_id, &rejected).await;
+    Ok(Json(rejected))
+}
+
+/// Tells the coordinator that a proposal it made will not be memory, so it
+/// stops relying on it. In the background, like [`tell_coordinator`].
+async fn tell_coordinator_not_memory(state: &AppState, project_id: String, p: &MemoryProposal) {
+    if p.source != quark_systems::MemorySource::Coordinator {
+        return;
+    }
+    let what = match (&p.state, &p.issue_id) {
+        (MemoryProposalState::Filed, Some(issue)) => format!(
+            "Project memory: the user filed your memory proposal {} as issue {issue} instead. \
+             It is not memory: treat it as that issue's work, and never cite it as something the Project knows. It read:",
+            p.id
+        ),
+        _ => format!(
+            "Project memory: the user rejected your memory proposal {}. It is not memory: \
+             do not rely on it, cite it or propose it again unless the user asks. It read:",
+            p.id
+        ),
+    };
+    let note = crate::chat::engine_note(&what, &p.text);
+    let root = {
+        let pid = project_id.clone();
+        match db(state, move |s| s.get_project(&pid)).await {
+            Ok(project) => project.workspace_path.map(PathBuf::from),
+            Err(_) => None,
+        }
+    };
+    let Some(root) = root else { return };
+    let chat = state.chat.clone();
+    tokio::spawn(async move {
+        let ws = WorkspaceRef { project_id, root };
+        if let Err(e) = chat.send(&ws, &note).await {
+            tracing::info!(project = %ws.project_id, error = %e, "coordinator not told about a declined proposal");
+        }
+    });
 }
 
 /// Most characters of a title taken from a proposal's text.
@@ -515,7 +550,7 @@ pub async fn file(
         let (p, i) = (project_id.clone(), id.clone());
         db(&state, move |s| s.get_memory_proposal(&p, &i)).await?
     };
-    if proposal.state != MemoryProposalState::Proposed {
+    if !proposal.state.is_open() {
         return Err(already_decided("the proposal is already decided".into()));
     }
     let edited = match input.text.as_deref().map(str::trim) {
@@ -552,16 +587,17 @@ pub async fn file(
             "bd created no issue",
         ));
     };
-    Ok(Json(
-        db(&state, move |s| {
-            s.file_memory_proposal(&project_id, &id, &who, edited, &issue)
-        })
-        .await
-        .map_err(|e| match e.code() {
-            "conflict" => already_decided("the proposal is already decided".into()),
-            _ => e,
-        })?,
-    ))
+    let pid = project_id.clone();
+    let filed = db(&state, move |s| {
+        s.file_memory_proposal(&pid, &id, &who, edited, &issue)
+    })
+    .await
+    .map_err(|e| match e.code() {
+        "conflict" => already_decided("the proposal is already decided".into()),
+        _ => e,
+    })?;
+    tell_coordinator_not_memory(&state, project_id, &filed).await;
+    Ok(Json(filed))
 }
 
 /// The Project's memory: every entry on the Project repo's `main` under
