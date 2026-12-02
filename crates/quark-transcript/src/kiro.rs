@@ -37,8 +37,9 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
             .or_else(|| str_at(p, "callId"))
     };
     match str_at(p, "type") {
-        Some("user") => entry(TranscriptRole::User, unsteer(&content), ts)
+        Some("user") => unsteer(&content)
             .into_iter()
+            .filter_map(|text| entry(TranscriptRole::User, text, ts))
             .collect(),
         Some("tombstone") if str_at(p, "kind") == Some("summarization") => {
             let info = CompactionInfo {
@@ -109,21 +110,33 @@ fn text(v: &Value) -> String {
 /// Opens the note Kiro wraps a steering message in.
 const STEERING: &str = "[LIVE STEERING";
 
-/// The message a steering note wraps (`<user_message id="steer-…">…
-/// </user_message>`), or `text` itself when it is not one.
-fn unsteer(text: &str) -> &str {
+/// The messages steering notes wrap (`<user_message id="steer-…">…
+/// </user_message>`), or `text` itself when it is not one. Kiro writes the
+/// steers that queued up during one tool call as a single user event, one
+/// note after another, so each note's message is read on its own.
+fn unsteer(text: &str) -> Vec<&str> {
+    const OPEN: &str = "<user_message";
+    const CLOSE: &str = "</user_message>";
     if !text.trim_start().starts_with(STEERING) {
-        return text;
+        return vec![text];
     }
-    let inner = text
-        .find("<user_message")
-        .and_then(|i| text[i..].find('>').map(|j| i + j + 1))
-        .and_then(|start| {
-            text[start..]
-                .rfind("</user_message>")
-                .map(|end| &text[start..start + end])
-        });
-    inner.map_or(text, str::trim)
+    let mut messages = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(OPEN) {
+        let Some(start) = rest[i..].find('>').map(|j| i + j + 1) else {
+            break;
+        };
+        let Some(end) = rest[start..].find(CLOSE).map(|j| start + j) else {
+            break;
+        };
+        messages.push(rest[start..end].trim());
+        rest = &rest[end + CLOSE.len()..];
+    }
+    if messages.is_empty() {
+        vec![text]
+    } else {
+        messages
+    }
 }
 
 /// `text` without the `[STEERING steer-…: …]` reports a steering note asks
@@ -199,6 +212,30 @@ mod tests {
         let plain = "Use [brackets] freely.";
         let e = parse(&json!({"payload": {"type": "assistant", "content": plain}}));
         assert_eq!(e[0].text, plain);
+    }
+
+    #[test]
+    fn reads_each_message_of_steering_notes_written_together() {
+        let note = |id: &str, msg: &str| {
+            format!("[LIVE STEERING - New message from user]\n\nThe user sent a new message while you are working. As the currently active agent, adjust your approach if necessary based on this guidance.\n\n<user_message id=\"{id}\">\n{msg}\n</user_message>\n\nIMPORTANT: After completing your work, include a brief note about how you handled this steering message. Use this exact format:\n\n[STEERING {id}: <describe what you did or why it wasn't applicable>]")
+        };
+        let first = "About \"t1: ship it\" (#/t/tsk_1):\nwhy did this stop?";
+        let second = "About \"t1: ship it\" (#/t/tsk_1):\nwhat are you doing?";
+        let both = format!(
+            "{}\n\n{}",
+            note("steer-d276", first),
+            note("steer-b531", second)
+        );
+        let e = parse(&json!({"payload": {"type": "user", "content": both}}));
+        let texts: Vec<_> = e.iter().map(|e| e.text.as_str()).collect();
+        assert_eq!(texts, [first, second]);
+        assert!(e.iter().all(|e| e.role == TranscriptRole::User));
+        // The same notes as separate content blocks.
+        let blocks = json!([{"kind": "text", "data": note("steer-1", first)},
+                            {"kind": "text", "data": note("steer-2", second)}]);
+        let e = parse(&json!({"payload": {"type": "user", "content": blocks}}));
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[1].text, second);
     }
 
     #[test]
