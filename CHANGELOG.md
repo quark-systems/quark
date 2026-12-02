@@ -25,6 +25,10 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Workers are told never to search the home folder or the whole disk. A Kiro worker's `find ~`
+  made macOS ask for Desktop, Documents, Downloads, Photos and Full Disk Access in QuarkBar's
+  name, since workers run under the terminal helper QuarkBar's quarkd started.
+
 - Only one QuarkBar runs at a time. With a build from source and an installed Quark on the same
   Mac, opening Quark or clicking a notification started a second one; now the newer build stays.
 

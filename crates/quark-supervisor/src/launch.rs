@@ -195,6 +195,14 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
         }
         out.push('\n');
     }
+    // `find ~` from a worker made macOS ask the user, in QuarkBar's name, for
+    // Desktop, Documents, Downloads, Photos and Full Disk Access.
+    out.push_str(
+        "\nSearch only this worktree and paths you were given or know exactly. Never search \
+         the home folder or the whole disk (such as `find ~`, `find /` or `rg ~`): on macOS \
+         that asks the user for access to their private folders. If you cannot find a file, \
+         ask for its path.\n",
+    );
     out.push_str(&format!(
         "\nReport progress by appending one line per event to {}, such as \
          `working: <note>`, `blocked: <reason>`, `needs-decision [key=<slug>]: <question>`, \
@@ -352,6 +360,8 @@ mod tests {
         assert!(!p.brief.contains("Fix the parser."), "{}", p.brief);
         assert!(p.brief.contains("- use the new API"));
         assert!(p.brief.contains("/state/p/t1/g1/status"));
+        // Resumed or not, a worker is told not to search the home folder.
+        assert!(p.brief.contains("Never search the home folder"));
 
         // A harness that cannot resume starts as it always does.
         i.resume = false;
