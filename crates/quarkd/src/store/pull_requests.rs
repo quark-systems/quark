@@ -1568,7 +1568,10 @@ mod tests {
         store.apply_snapshot(&project_id, &snap).unwrap();
         let tasks = store.list_tasks(&project_id).unwrap();
         assert_eq!(tasks.len(), 2);
-        assert!(tasks.iter().all(|t| t.state == TaskState::Done), "{tasks:?}");
+        assert!(
+            tasks.iter().all(|t| t.state == TaskState::Done),
+            "{tasks:?}"
+        );
     }
 
     #[test]
