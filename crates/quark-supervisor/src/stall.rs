@@ -428,6 +428,81 @@ mod tests {
         );
     }
 
+    fn kiro_patterns() -> Vec<String> {
+        quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "kiro")
+            .expect("kiro manifest")
+            .turn_signals
+            .stall_patterns
+            .clone()
+    }
+
+    /// A real Kiro 3.8.1 screen after a turn died on a transient error:
+    /// the error, then about eight lines of chrome below it.
+    fn kiro_screen(error: &str) -> String {
+        format!(
+            "  Reading crates/foo/src/lib.rs\n\n● {error}\n\n▸ Credits: turn 12.04 • session 80.11 | Time: 4m 2s\n\nTrust All Tools active, confirmations are off · /quit to exit\n\nDefault · claude-opus-5.5 · medium · 31%\n~/src/tempo (tempo/hdfk)\n\n› ask a question or describe a task\n"
+        )
+    }
+
+    #[test]
+    fn finds_kiro_transient_errors_on_a_real_screen() {
+        let pats = kiro_patterns();
+        for line in [
+            "Kiro cannot reach the network. Check your connection and try again.",
+            "A network error occurred. Please try again.",
+            "The model service returned a temporary error. Please try again.",
+        ] {
+            assert_eq!(
+                error_line(&kiro_screen(line), &pats).as_deref(),
+                Some(line),
+                "{line}"
+            );
+        }
+        // Errors that do not pass by themselves are not stalls.
+        for line in [
+            "You are not signed in. Run kiro-cli login.",
+            "You have reached your usage limit for this month.",
+            "Proxy authentication required (407).",
+            "TLS handshake failed: certificate verify failed.",
+        ] {
+            assert_eq!(error_line(&kiro_screen(line), &pats), None, "{line}");
+        }
+    }
+
+    #[test]
+    fn a_turn_that_dies_on_a_network_error_after_a_wake_is_nudged() {
+        // Tempo, after the lid opened: the wake pass saw Kiro busy, then
+        // its turn died 15s later with Kiro's network error.
+        let pats = kiro_patterns();
+        let screen =
+            kiro_screen("Kiro cannot reach the network. Check your connection and try again.");
+        let mut s = Stall::default();
+        let t0 = Instant::now();
+        let woke = Some(t0);
+        let busy = Seen { woke, ..working(1) };
+        assert_eq!(s.observe(&busy, LIMITS, t0), Act::Nothing);
+        let died = Seen {
+            screen: 2,
+            error: error_line(&screen, &pats),
+            idle: true,
+            dialog: false,
+            blocked: false,
+            woke,
+        };
+        assert_eq!(s.observe(&died, LIMITS, t0 + secs(15)), Act::Nothing);
+        assert_eq!(
+            s.observe(&died, LIMITS, t0 + secs(15) + LIMITS.settle),
+            Act::Nudge {
+                cause: Cause::Error(
+                    "Kiro cannot reach the network. Check your connection and try again.".into()
+                ),
+                attempt: 1
+            }
+        );
+    }
+
     #[test]
     fn a_clock_jump_is_a_sleep() {
         assert!(!slept(secs(2), secs(3)));

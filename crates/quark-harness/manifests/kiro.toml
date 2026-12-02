@@ -59,11 +59,16 @@ busy = "hooks"
 turn_end = "hooks"
 summary = "Kiro hooks (UserPromptSubmit, Stop)"
 idle_patterns = ["ask a question or describe a task"]
-# Kiro prints these in red when a turn dies on a dropped connection, then
-# waits at its prompt until someone types.
+# Kiro prints these in red when a turn dies on a dropped connection or a
+# transient service error (3.7.1-3.8.1), then waits at its prompt until
+# someone types. Errors that do not pass by themselves (auth, usage
+# overage, proxy 407, TLS) are left out on purpose.
 stall_patterns = [
   "Your connection was interrupted",
   "is having trouble responding right now",
+  "Kiro cannot reach the network",
+  "A network error occurred",
+  "The model service returned a temporary error",
 ]
 
 # Ctrl+C exits Kiro, so interrupt is Escape only.
