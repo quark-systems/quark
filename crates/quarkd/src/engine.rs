@@ -62,7 +62,13 @@ pub struct EngineTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_source: Option<String>,
     pub harness: Option<String>,
+    /// The newest pull request the task reported.
     pub pull_request_url: Option<String>,
+    /// Every pull request the task reported, in the order reported (a
+    /// stack's bottom one first). Empty when the engine keeps only one;
+    /// `pull_request_url` is always among them when both are set.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pull_request_urls: Vec<String>,
     /// The terminal the task runs in: a tmux `session:window` target, or
     /// `pty:<session id>` for a session of the PTY supervisor
     /// ([`crate::sessions::pty::target`]). Terminal sessions map windows

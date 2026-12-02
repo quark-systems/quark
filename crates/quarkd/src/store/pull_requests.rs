@@ -55,18 +55,37 @@ pub struct CoordinatorMerge {
     pub workspace_path: Option<String>,
 }
 
-/// SQL: the pull request `pr` merged and its change reached the default
-/// branch. A merge into another branch lands only when that branch's own
-/// pull request merged into the default branch at or after it; merged
-/// before, it never carries the change. A row whose default branch was
-/// never read counts as landed.
-pub(super) const LANDED: &str = "(pr.state = 'merged' AND (pr.default_branch IS NULL
+/// The SQL of [`LANDED`], as a literal so [`TASK_LANDED`] can reuse it.
+macro_rules! landed_sql {
+    () => {
+        "(pr.state = 'merged' AND (pr.default_branch IS NULL
     OR pr.base_ref IS NULL OR pr.base_ref = pr.default_branch
     OR EXISTS (SELECT 1 FROM pull_requests parent
         WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
           AND parent.head_ref = pr.base_ref AND parent.state = 'merged'
           AND parent.base_ref = parent.default_branch
-          AND parent.merged_at >= pr.merged_at)))";
+          AND parent.merged_at >= pr.merged_at)))"
+    };
+}
+
+/// SQL: the pull request `pr` merged and its change reached the default
+/// branch. A merge into another branch lands only when that branch's own
+/// pull request merged into the default branch at or after it; merged
+/// before, it never carries the change. A row whose default branch was
+/// never read counts as landed.
+pub(super) const LANDED: &str = landed_sql!();
+
+/// SQL: every pull request the task `tasks` owns landed or was closed
+/// unmerged, and at least one landed. A task that opened several, such as a
+/// stack, is done only once the last of them lands.
+pub(super) const TASK_LANDED: &str = concat!(
+    "(EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.task_id = tasks.id AND ",
+    landed_sql!(),
+    ") AND NOT EXISTS (SELECT 1 FROM pull_requests pr
+        WHERE pr.task_id = tasks.id AND pr.state <> 'closed' AND NOT ",
+    landed_sql!(),
+    "))"
+);
 
 /// SQL: the pull request `pr` merged into another branch and its change
 /// will not reach the default branch: no pull request of that branch is
@@ -116,8 +135,9 @@ impl Store {
         self.write(|tx, events| {
             let sources: Vec<(String, String, String)> = {
                 let mut stmt = tx.prepare(
-                    "SELECT id, project_id, pull_request_url FROM tasks
-                     WHERE pull_request_url IS NOT NULL ORDER BY created_at, id",
+                    "SELECT t.id, t.project_id, tp.url FROM task_pull_requests tp
+                     JOIN tasks t ON t.id = tp.task_id
+                     ORDER BY t.created_at, t.id, tp.created_at, tp.rowid",
                 )?;
                 let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 rows.collect::<std::result::Result<_, _>>()?
@@ -317,20 +337,19 @@ impl Store {
             }
 
             let new = get_pr(tx, id)?;
-            // A merge finishes the task that opened the pull request. The
-            // snapshot projection does the same for merges it sees later.
-            if new.state == PullRequestState::Merged && landed(tx, id)? {
+            // A merge finishes the task that opened the pull request once
+            // every other pull request it opened landed too (or was closed).
+            // The snapshot projection does the same for merges it sees later.
+            if new.state.is_final() {
                 if let Some(task_id) = &new.task_id {
                     let task = tx
                         .query_row(
-                            &format!("{TASK_SELECT} WHERE id = ?1"),
+                            &format!("{TASK_SELECT} WHERE id = ?1 AND {TASK_LANDED}"),
                             [task_id],
                             task_from_row,
                         )
                         .optional()?;
-                    if let Some(task) =
-                        task.filter(|t| t.pull_request_url.as_ref() == Some(&new.url))
-                    {
+                    if let Some(task) = task {
                         finish_task(tx, events, &task)?;
                     }
                 }
@@ -539,10 +558,7 @@ impl Store {
         self.write(|tx, events| {
             let tasks: Vec<quark_systems::Task> = {
                 let mut stmt = tx.prepare(&format!(
-                    "{TASK_SELECT} WHERE state <> 'done' AND id IN (
-                         SELECT pr.task_id FROM pull_requests pr
-                         WHERE pr.task_id = tasks.id AND pr.url = tasks.pull_request_url
-                           AND {LANDED})"
+                    "{TASK_SELECT} WHERE state <> 'done' AND {TASK_LANDED}"
                 ))?;
                 let rows = stmt.query_map([], task_from_row)?;
                 rows.collect::<std::result::Result<_, _>>()?
@@ -640,6 +656,28 @@ impl Store {
                          AND parent.state IN ('open', 'draft'))",
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+        })
+    }
+
+    /// The open pull request that `id` is stacked on: its base is that
+    /// one's branch, not the default branch. Returns that pull request's
+    /// URL, the base branch and the default branch. A stack merges from the
+    /// bottom up, so `id` waits for it.
+    pub fn stacked_on(&self, id: &str) -> Result<Option<(String, String, String)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT parent.url, pr.base_ref, COALESCE(pr.default_branch, parent.base_ref, 'the default branch')
+                 FROM pull_requests pr JOIN pull_requests parent
+                   ON parent.project_id = pr.project_id AND parent.repo = pr.repo
+                  AND parent.head_ref = pr.base_ref AND parent.id <> pr.id
+                 WHERE pr.id = ?1 AND pr.base_ref IS NOT NULL
+                   AND (pr.default_branch IS NULL OR pr.base_ref <> pr.default_branch)
+                   AND parent.state IN ('open', 'draft')
+                 ORDER BY parent.created_at, parent.id LIMIT 1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?)
         })
@@ -794,16 +832,6 @@ pub fn artifact_path(id: &str) -> Option<String> {
         .decode(id)
         .ok()?;
     String::from_utf8(bytes).ok()
-}
-
-/// Whether the pull request `id` merged and its change reached the default
-/// branch (see [`LANDED`]).
-fn landed(tx: &Transaction, id: &str) -> Result<bool> {
-    Ok(tx.query_row(
-        &format!("SELECT EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.id = ?1 AND {LANDED})"),
-        [id],
-        |r| r.get(0),
-    )?)
 }
 
 fn emit_pr(tx: &Transaction, events: &mut Vec<quark_systems::Event>, id: &str) -> Result<()> {
@@ -1170,6 +1198,7 @@ mod tests {
                         state_source: None,
                         harness: None,
                         pull_request_url: Some(URL.into()),
+                        pull_request_urls: Vec::new(),
                         terminal: None,
                         worktree: None,
                         worktree_at: None,
@@ -1416,6 +1445,7 @@ mod tests {
             state_source: None,
             harness: None,
             pull_request_url: Some(URL.into()),
+            pull_request_urls: Vec::new(),
             terminal: None,
             worktree: None,
             worktree_at: None,
@@ -1512,6 +1542,83 @@ mod tests {
             .apply_snapshot(&project_id, &FleetSnapshot { tasks: vec![] })
             .unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+    }
+
+    #[test]
+    fn a_stack_keeps_every_pull_request_and_finishes_when_the_last_lands() {
+        const BOTTOM: &str = "https://github.com/quark-systems/quark/pull/20";
+        const TOP: &str = "https://github.com/quark-systems/quark/pull/21";
+        let (store, project_id) = store_with_pr();
+        // The worker reported the stack, but the engine's newest is the top:
+        // the bottom one is still tracked.
+        let mut snap = in_review_snapshot();
+        snap.tasks[0].pull_request_url = Some(TOP.into());
+        snap.tasks[0].pull_request_urls = vec![BOTTOM.into(), TOP.into()];
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        // A later snapshot with only the newest loses nothing.
+        snap.tasks[0].pull_request_urls.clear();
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        let targets = store.ensure_pull_requests().unwrap();
+        let id = |url: &str| targets.iter().find(|t| t.url == url).unwrap().id.clone();
+        let (first, bottom, top) = (id(URL), id(BOTTOM), id(TOP));
+        let task = pr_task(&store, &project_id);
+        for pr in [&first, &bottom, &top] {
+            assert_eq!(
+                store.get_pull_request(pr).unwrap().task_id.as_deref(),
+                Some(task.id.as_str())
+            );
+        }
+
+        let at = |head: &str, base: &str| ForgePr {
+            head_ref: Some(head.into()),
+            base_ref: Some(base.into()),
+            default_branch: Some("main".into()),
+            ..forge_pr(CheckStatus::Success)
+        };
+        // The first pull request was replaced by the stack and closed.
+        store
+            .apply_forge_pr(
+                &first,
+                &ForgePr {
+                    state: PullRequestState::Closed,
+                    ..at("old", "main")
+                },
+            )
+            .unwrap();
+        store
+            .apply_forge_pr(&bottom, &at("feat-a", "main"))
+            .unwrap();
+        store.apply_forge_pr(&top, &at("feat-b", "feat-a")).unwrap();
+        // The top waits for the bottom; the bottom stands on main.
+        let (below, base, default_branch) = store.stacked_on(&top).unwrap().unwrap();
+        assert_eq!((below.as_str(), base.as_str()), (BOTTOM, "feat-a"));
+        assert_eq!(default_branch, "main");
+        assert!(store.stacked_on(&bottom).unwrap().is_none());
+
+        // The bottom merges: the task stays in review for the top, which
+        // its worker is told to retarget.
+        let merged = |head: &str, base: &str| ForgePr {
+            state: PullRequestState::Merged,
+            merged_at: Some("2026-10-03T00:00:00Z".into()),
+            closed_at: Some("2026-10-03T00:00:00Z".into()),
+            ..at(head, base)
+        };
+        store
+            .apply_forge_pr(&bottom, &merged("feat-a", "main"))
+            .unwrap();
+        store.finish_landed().unwrap();
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::InReview);
+        let retarget = store.needing_retarget().unwrap();
+        assert_eq!(retarget.len(), 1);
+        assert_eq!(retarget[0].owner.pull_request.url, TOP);
+        assert!(store.stacked_on(&top).unwrap().is_none());
+
+        // Retargeted and merged: every pull request landed, so it is done.
+        store
+            .apply_forge_pr(&top, &merged("feat-b", "main"))
+            .unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
     #[test]

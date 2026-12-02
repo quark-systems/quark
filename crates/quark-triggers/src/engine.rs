@@ -779,14 +779,11 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
                 WorkerMessage::Ask { question, .. } => {
                     Some((Occasion::Decision, format!("{task}asks: {question}")))
                 }
-                WorkerMessage::Done {
-                    summary,
-                    pull_request,
-                } => Some((
+                ref m @ WorkerMessage::Done { ref summary, .. } => Some((
                     Occasion::Done,
-                    match pull_request {
-                        Some(pr) => format!("{task}done: {summary} ({pr})"),
-                        None => format!("{task}done: {summary}"),
+                    match m.pull_requests() {
+                        prs if prs.is_empty() => format!("{task}done: {summary}"),
+                        prs => format!("{task}done: {summary} ({})", prs.join(", ")),
                     },
                 )),
                 WorkerMessage::Learned { .. } | WorkerMessage::Signal { .. } => None,

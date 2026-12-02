@@ -41,16 +41,19 @@ pub fn message_transitions(
                 });
             }
         }
-        WorkerMessage::Done { pull_request, .. } => {
+        m @ WorkerMessage::Done { .. } => {
             if paused {
                 events.push(TaskEvent::Resumed);
             }
-            events.push(match pull_request {
-                Some(pr) => TaskEvent::InReview {
-                    pull_request: Some(pr.clone()),
-                },
-                None => TaskEvent::Completed,
-            });
+            let prs = m.pull_requests();
+            if prs.is_empty() {
+                events.push(TaskEvent::Completed);
+            }
+            // One `InReview` per pull request, in order: the task keeps
+            // every one, so a stack's lower ones are never lost.
+            events.extend(prs.into_iter().map(|pr| TaskEvent::InReview {
+                pull_request: Some(pr),
+            }));
         }
         WorkerMessage::Learned { .. } | WorkerMessage::Signal { .. } => {}
     }
@@ -68,4 +71,39 @@ pub fn answer_transitions(open_decisions: &BTreeSet<String>, key: &str) -> Optio
     Some(vec![TaskEvent::DecisionAnswered {
         key: key.to_string(),
     }])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_done_with_a_stack_reports_every_pull_request_in_order() {
+        let done = WorkerMessage::Done {
+            summary: "stack".into(),
+            pull_request: Some("https://github.com/o/r/pull/20".into()),
+            more_pull_requests: vec!["https://github.com/o/r/pull/21".into()],
+        };
+        let events = message_transitions(TaskState::Running, &BTreeSet::new(), &done);
+        assert_eq!(
+            events,
+            vec![
+                TaskEvent::InReview {
+                    pull_request: Some("https://github.com/o/r/pull/20".into())
+                },
+                TaskEvent::InReview {
+                    pull_request: Some("https://github.com/o/r/pull/21".into())
+                },
+            ]
+        );
+        let plain = WorkerMessage::Done {
+            summary: "report".into(),
+            pull_request: None,
+            more_pull_requests: vec![],
+        };
+        assert_eq!(
+            message_transitions(TaskState::Running, &BTreeSet::new(), &plain),
+            vec![TaskEvent::Completed]
+        );
+    }
 }

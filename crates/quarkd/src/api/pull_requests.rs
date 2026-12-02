@@ -36,6 +36,7 @@ fn pr_error(e: PrError) -> ApiError {
         PrError::Forge(e) => forge_error(e),
         PrError::NoOwner(m) => ApiError::new(StatusCode::CONFLICT, "no_owner", m),
         PrError::OffDefault(m) => ApiError::new(StatusCode::CONFLICT, "off_default_branch", m),
+        PrError::Stacked(m) => ApiError::new(StatusCode::CONFLICT, "stacked", m),
     }
 }
 
@@ -322,7 +323,7 @@ pub async fn action(
         (status = 200, body = PullRequest),
         (status = 400, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, description = "The merge was refused: not green, conflicting, already merged, or no owning task", body = ErrorBody),
+        (status = 409, description = "The merge was refused: not green, conflicting, already merged, stacked on a pull request still open (`stacked`), or no owning task", body = ErrorBody),
         (status = 502, description = "The engine failed the call", body = ErrorBody)
     )
 )]

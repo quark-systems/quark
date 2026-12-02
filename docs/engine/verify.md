@@ -37,6 +37,13 @@ A merge counts as landed only when its change reaches the repository's default b
 - **Before merge.** The worker is told once to retarget an open pull request whose base branch's pull request already merged. Quark's merge refuses it (`off_default_branch`), and standing approval merges only pull requests based on the default branch.
 - **Unknown default branch.** A row whose default branch was never read counts as landed, as before.
 
+### Several pull requests per task
+
+A task can open more than one pull request, such as a stack where each is based on the branch of the one below. The worker names every one in `done` (the MCP tool's `pull_requests`, or every URL in a status file's `done:` line), bottom first. Each becomes an `InReview` transition, the engine's task keeps all of them (`TaskRecord::pull_requests`), and quarkd keeps every one it was ever told in `task_pull_requests`, so the PR center tracks each and links it to the task.
+
+- **Bottom up.** Quark's merge refuses a pull request stacked on another that is still open (`stacked`); merge the one below first. Once it merges, the worker is told to retarget the next one (above), and it merges from the default branch like any other. Standing approval already merges only pull requests based on the default branch, so it works up the stack on its own.
+- **Done when all land.** Merging one of a task's pull requests completes the task only when none of its others is still open. quarkd moves the task to done once every one of its pull requests landed or was closed, and at least one landed, so a linked issue closes only then (its note lists every pull request).
+
 ## Pieces
 
 | Type | Does |

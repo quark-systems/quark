@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- A task can open several pull requests, including a stack where each is based on the one below.
+  Workers name every one when they finish, the PR center tracks each and links it to the task, and
+  the task (and its issue) is done only once all of them land. Merging goes from the bottom up: a
+  stacked pull request's merge waits for the one below, which the PR view and the worker's PR tab
+  show. See [Several pull requests per task](docs/engine/verify.md#several-pull-requests-per-task).
+
 - Workers that stall now carry on by themselves. When a worker's turn stops on a connection error
   (Kiro's "Your connection was interrupted", Claude Code's "API Error: Connection error", Codex's
   "stream disconnected") or the Mac slept or restarted under it, Quark asks it to carry on, waiting

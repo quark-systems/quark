@@ -327,6 +327,7 @@ mod tests {
                 WorkerMessage::Done {
                     summary: "fix".into(),
                     pull_request: Some("https://x/pr/1".into()),
+                    more_pull_requests: vec![],
                 },
             ),
             &away,

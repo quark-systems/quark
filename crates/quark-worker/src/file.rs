@@ -33,7 +33,8 @@ use crate::recorder::{Recorder, WorkerIdentity};
 ///
 /// `<verb>[ corr=<id>][ [key=<slug>]]: <note>` maps by verb: `done` to
 /// [`WorkerMessage::Done`] (the pull request is the first URL ending in
-/// `/pull/<n>`, as firstmate finds it), `needs-decision` or `ask` to
+/// `/pull/<n>`, as firstmate finds it; any later ones are the rest of a
+/// stack, in order), `needs-decision` or `ask` to
 /// [`WorkerMessage::Ask`] (key `default` when none is stated, before the
 /// colon or at the head of the note), `learned` to
 /// [`WorkerMessage::Learned`], and any other verb to
@@ -81,10 +82,14 @@ pub fn parse_status_line(line: &str) -> Result<Option<WorkerMessage>> {
     }
     let note = note.to_string();
     Ok(Some(match verb.as_str() {
-        "done" => WorkerMessage::Done {
-            pull_request: pull_request_in(&note),
-            summary: if note.is_empty() { "done".into() } else { note },
-        },
+        "done" => {
+            let mut prs = pull_requests_in(&note).into_iter();
+            WorkerMessage::Done {
+                pull_request: prs.next(),
+                more_pull_requests: prs.collect(),
+                summary: if note.is_empty() { "done".into() } else { note },
+            }
+        }
         "needs-decision" | "ask" => WorkerMessage::Ask {
             key: key.unwrap_or_else(|| "default".into()),
             question: note,
@@ -112,9 +117,10 @@ fn valid_key(k: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// The first `https?://...` URL ending in `/pull/<n>`, as firstmate's
-/// fleet snapshot finds a pull request in a status log.
-pub(crate) fn pull_request_in(note: &str) -> Option<String> {
+/// Every `https?://...` URL ending in `/pull/<n>`, in order and each once,
+/// as firstmate's fleet snapshot finds a pull request in a status log.
+pub(crate) fn pull_requests_in(note: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
     let mut from = 0;
     while let Some(i) = note[from..].find("http") {
         let start = from + i;
@@ -123,9 +129,10 @@ pub(crate) fn pull_request_in(note: &str) -> Option<String> {
             .iter()
             .find(|s| tail.starts_with(**s))
             .map(|s| s.len());
+        let mut next = start + 4;
         if let Some(scheme) = scheme {
             let end = tail
-                .find(|c: char| c.is_whitespace() || c == ')' || c == '"')
+                .find(|c: char| c.is_whitespace() || c == ')' || c == '"' || c == ',')
                 .unwrap_or(tail.len());
             let url = &tail[..end];
             // The longest prefix of the URL that ends in /pull/<digits>.
@@ -143,12 +150,15 @@ pub(crate) fn pull_request_in(note: &str) -> Option<String> {
                 at = digits_at;
             }
             if let Some(b) = best {
-                return Some(b.to_string());
+                if !out.iter().any(|o| o == b) {
+                    out.push(b.to_string());
+                }
+                next = start + end.max(4);
             }
         }
-        from = start + 4;
+        from = next;
     }
-    None
+    out
 }
 
 /// What one [`StatusFile::poll`] did.
@@ -346,8 +356,21 @@ mod tests {
             parse("done: PR https://github.com/o/r/pull/12. checks green"),
             WorkerMessage::Done {
                 summary: "PR https://github.com/o/r/pull/12. checks green".into(),
-                pull_request: Some("https://github.com/o/r/pull/12".into())
+                pull_request: Some("https://github.com/o/r/pull/12".into()),
+                more_pull_requests: vec![],
             }
+        );
+        // A stack names every pull request, bottom first.
+        assert_eq!(
+            parse(
+                "done: stack https://github.com/o/r/pull/20, then \
+                 https://github.com/o/r/pull/21 (on #20); https://github.com/o/r/pull/20"
+            )
+            .pull_requests(),
+            vec![
+                "https://github.com/o/r/pull/20".to_string(),
+                "https://github.com/o/r/pull/21".to_string()
+            ]
         );
         let ask = |key: &str| WorkerMessage::Ask {
             key: key.into(),

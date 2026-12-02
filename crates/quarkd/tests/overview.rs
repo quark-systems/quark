@@ -76,6 +76,7 @@ async fn overview_reports_live_status_and_what_changed_since() {
                     state_source: None,
                     harness: Some("claude".into()),
                     pull_request_url: None,
+                    pull_request_urls: Vec::new(),
                     terminal: None,
                     worktree: None,
                     worktree_at: None,

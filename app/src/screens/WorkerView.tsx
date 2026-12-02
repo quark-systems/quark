@@ -11,6 +11,7 @@ import { externalLink } from "../links";
 import { loadFullTranscript, loadTranscript, refreshTask, useStore } from "../store";
 import { attach, getTerm, resetTerm, setTyping, TermHandle } from "../terminal";
 import { ago, errText, isActive, stateMeta } from "../util";
+import { stackedOn, stackOrder } from "../prs";
 import { DiffFile, parseUnifiedDiff } from "../components/diff/model";
 import { FileDiff } from "../components/diff/DiffView";
 import { Unavailable } from "../components/Unavailable";
@@ -71,7 +72,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
   const body = (t: PaneTab) => <>
     {t === "transcript" && <div className="tab-body"><TranscriptPanel taskId={id} /></div>}
     {t === "changes" && <div className="tab-body"><ChangesPanel taskId={id} stateKey={task.state + task.updated_at + ":" + activity} /></div>}
-    {t === "pr" && <div className="tab-body"><PrPanel prId={pr?.id ?? null} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
+    {t === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
     {t === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
     {t === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
   </>;
@@ -136,7 +137,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         {cleared}
         <PaneTabs tab={tab} setTab={setTab} tabs={["transcript", ...views]} />
         {tab === "transcript" ? transcript : <>
-          {tab === "pr" && <div className="tab-body"><PrPanel prId={pr?.id ?? null} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
+          {tab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
           {tab === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
           {tab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
         </>}
@@ -155,7 +156,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
       <aside className="worker-pane" aria-label="Work">
         <PaneResizer width={paneWidth} onWidth={setPaneWidth} />
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
-        {paneTab === "pr" && <div className="tab-body"><PrPanel prId={pr?.id ?? null} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
+        {paneTab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
         {paneTab === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
         {paneTab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
       </aside>
@@ -256,17 +257,24 @@ function PaneResizer({ width, onWidth }: { width: number | null; onWidth: (w: nu
 }
 
 /** The worker's PR in brief, with a link to its full view in the PR center. */
-function PrPanel({ prId, url }: { prId: string | null; url: string | null }) {
-  const pr = useStore((s) => (prId ? s.pullRequests[prId] : undefined));
+/** Every PR the task opened, bottom of a stack first. */
+function PrPanel({ taskId, url }: { taskId: string; url: string | null }) {
+  const all = useStore((s) => s.pullRequests);
+  const prs = useMemo(() => stackOrder(Object.values(all).filter((p) => p.task_id === taskId)), [all, taskId]);
   return (
     <div className="side-pad pr-brief" data-testid="worker-pr">
-      {pr ? (
-        <>
-          <div className="pr-brief-title">{pr.title ?? `${pr.repo}#${pr.number}`} <span className="faint mono">#{pr.number}</span></div>
-          <div className="faint">{pr.state} · checks {pr.checks_state} · {pr.repo}</div>
-          <a className="btn" href={href({ name: "pulls", project: pr.project_id, id: pr.id })}>Open the PR</a>
-        </>
-      ) : url ? <a href={url} target="_blank" rel="noreferrer">{url}</a> : null}
+      {prs.length > 1 && <div className="faint">{prs.length} pull requests{prs.some((p) => stackedOn(p, prs)) ? ", merged from the bottom up" : ""}</div>}
+      {prs.map((pr) => {
+        const below = stackedOn(pr, prs);
+        return (
+          <div key={pr.id} data-testid="worker-pr-item">
+            <div className="pr-brief-title">{pr.title ?? `${pr.repo}#${pr.number}`} <span className="faint mono">#{pr.number}</span></div>
+            <div className="faint">{pr.state} · checks {pr.checks_state} · {pr.repo}{below && <> · stacked on #{below.number}</>}</div>
+            <a className="btn" href={href({ name: "pulls", project: pr.project_id, id: pr.id })}>Open the PR</a>
+          </div>
+        );
+      })}
+      {prs.length === 0 && url ? <a href={url} target="_blank" rel="noreferrer">{url}</a> : null}
     </div>
   );
 }

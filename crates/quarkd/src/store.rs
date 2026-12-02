@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::engine::{FleetSnapshot, Hold, StatusEntry};
+use crate::engine::{EngineTask, FleetSnapshot, Hold, StatusEntry};
 use quark_systems::{
     AgentConfig, CreateProject, Decision, DecisionBrief, DecisionState, DeliveryPolicy,
     DispatchPreset, DispatchRecord, DispatchTrigger, Event, EventType, Project, ProjectDeleted,
@@ -677,10 +677,10 @@ impl Store {
                 }
             }
 
-            // A task whose pull request merged is done, whatever the engine
-            // still reports for it; this and `apply_forge_pr` are the only
-            // places that move a task there.
-            let merged = merged_pull_requests(tx, project_id)?;
+            // A task whose pull requests all landed is done, whatever the
+            // engine still reports for it; this and `apply_forge_pr` are the
+            // only places that move a task there.
+            let landed = landed_tasks(tx, project_id)?;
             let mut read: HashSet<&str> = HashSet::new();
             for et in &snapshot.tasks {
                 read.insert(&et.id);
@@ -735,6 +735,7 @@ impl Store {
                                 worktree_at
                             ],
                         )?;
+                        record_task_pull_requests(tx, &task.id, et)?;
                         append_event(
                             tx,
                             events,
@@ -744,11 +745,8 @@ impl Store {
                         )?;
                     }
                     Some(old) => {
-                        let (state, state_note) = if et
-                            .pull_request_url
-                            .as_ref()
-                            .is_some_and(|u| merged.contains(u))
-                        {
+                        record_task_pull_requests(tx, &old.id, et)?;
+                        let (state, state_note) = if landed.contains(&old.id) {
                             merged_state(old)
                         } else {
                             (et.state, et.state_note.clone())
@@ -818,8 +816,8 @@ impl Store {
             // Tasks the snapshot no longer lists (the engine cleaned them up
             // after their merge) or could not read just now.
             for (engine_id, old) in &existing {
-                if !read.contains(engine_id.as_str()) {
-                    finish_if_merged(tx, events, &merged, old)?;
+                if !read.contains(engine_id.as_str()) && landed.contains(&old.id) {
+                    finish_task(tx, events, old)?;
                 }
             }
             Ok(())
@@ -1897,15 +1895,29 @@ impl Store {
     }
 }
 
-/// URLs of the Project's pull requests that merged and landed on the
-/// default branch.
-fn merged_pull_requests(tx: &Transaction, project_id: &str) -> Result<HashSet<String>> {
+/// Ids of the Project's tasks whose pull requests all landed (see
+/// [`pull_requests::TASK_LANDED`]).
+fn landed_tasks(tx: &Transaction, project_id: &str) -> Result<HashSet<String>> {
     let mut stmt = tx.prepare(&format!(
-        "SELECT pr.url FROM pull_requests pr WHERE pr.project_id = ?1 AND {}",
-        pull_requests::LANDED
+        "SELECT tasks.id FROM tasks WHERE tasks.project_id = ?1 AND {}",
+        pull_requests::TASK_LANDED
     ))?;
     let rows = stmt.query_map([project_id], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
+/// Keeps every pull request the engine reports for a task, so one it
+/// reported before its newest is still tracked.
+fn record_task_pull_requests(tx: &Transaction, task_id: &str, et: &EngineTask) -> Result<()> {
+    let now = now_rfc3339();
+    for url in et.pull_request_urls.iter().chain(&et.pull_request_url) {
+        tx.execute(
+            "INSERT OR IGNORE INTO task_pull_requests (task_id, url, created_at)
+             VALUES (?1, ?2, ?3)",
+            params![task_id, url, now],
+        )?;
+    }
+    Ok(())
 }
 
 /// The state and note a task has once its pull request merged. A task that
@@ -1920,24 +1932,7 @@ fn merged_state(old: &Task) -> (TaskState, Option<String>) {
 
 const MERGED_NOTE: &str = "Pull request merged";
 
-/// Moves `task` to done when its pull request is among `merged`.
-fn finish_if_merged(
-    tx: &Transaction,
-    events: &mut Vec<Event>,
-    merged: &HashSet<String>,
-    task: &Task,
-) -> Result<()> {
-    if task
-        .pull_request_url
-        .as_ref()
-        .is_some_and(|u| merged.contains(u))
-    {
-        finish_task(tx, events, task)?;
-    }
-    Ok(())
-}
-
-/// Moves a task whose pull request merged to done and emits
+/// Moves a task whose pull requests landed to done and emits
 /// `task.state_changed`; a task already done is left alone.
 fn finish_task(tx: &Transaction, events: &mut Vec<Event>, old: &Task) -> Result<()> {
     if old.state == TaskState::Done {
@@ -2412,6 +2407,7 @@ mod tests {
             state_source: None,
             harness: Some("claude".into()),
             pull_request_url: None,
+            pull_request_urls: Vec::new(),
             worktree: None,
             worktree_at: None,
             host: None,

@@ -75,14 +75,41 @@ export function countByState(prs: PullRequest[], projectId: string | null): Reco
  * Why Merge is not a plain click, or null when the PR is ready. `hard` blockers are ones the
  * daemon's guarded merge refuses (not open, conflicting, not green); a soft one needs a second click.
  */
-export function mergeBlocker(pr: PullRequest): { reason: string; hard: boolean } | null {
+export function mergeBlocker(pr: PullRequest, below?: PullRequest | null): { reason: string; hard: boolean } | null {
   if (pr.state === "draft") return { reason: "This PR is a draft.", hard: true };
   if (pr.state !== "open") return { reason: `This PR is ${pr.state}.`, hard: true };
+  if (below) return { reason: `Stacked on #${below.number}: merge that one first.`, hard: true };
   if (pr.mergeable === "conflicting") return { reason: "This PR has merge conflicts.", hard: true };
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
   if (pr.review_decision === "changes_requested") return { reason: "A reviewer requested changes.", hard: false };
   return null;
+}
+
+/**
+ * The open PR that `pr` is stacked on: one in the same repo whose head branch is `pr`'s base.
+ * A stack merges from the bottom up; once the one below merges, this one moves onto the default branch.
+ */
+export function stackedOn(pr: PullRequest, all: Iterable<PullRequest>): PullRequest | null {
+  if (!pr.base_ref) return null;
+  for (const p of all) {
+    if (p.id !== pr.id && p.project_id === pr.project_id && p.repo === pr.repo && p.head_ref === pr.base_ref
+      && (p.state === "open" || p.state === "draft")) return p;
+  }
+  return null;
+}
+
+/** A task's PRs bottom of the stack first: each after the one whose head branch it is based on, otherwise oldest first. */
+export function stackOrder(prs: PullRequest[]): PullRequest[] {
+  const byHead = new Map(prs.filter((p) => p.head_ref).map((p) => [p.head_ref as string, p]));
+  const depth = (p: PullRequest, seen = new Set<string>()): number => {
+    const below = p.base_ref ? byHead.get(p.base_ref) : undefined;
+    if (!below || seen.has(below.id)) return 0;
+    seen.add(p.id);
+    return 1 + depth(below, seen);
+  };
+  const opened = (p: PullRequest) => p.opened_at ?? "";
+  return [...prs].sort((a, b) => depth(a) - depth(b) || opened(a).localeCompare(opened(b)) || a.number - b.number);
 }
 
 /** The PR's title, or its number until the forge has been read. */

@@ -193,6 +193,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
                 .unwrap_or_else(|| worker.assignment.harness.clone()),
         ),
         pull_request_url: record.pull_request.clone(),
+        pull_request_urls: record.pull_requests.clone(),
         // The current generation's PTY session while its program runs; a
         // relaunch names the new one, and the terminal follows it.
         terminal: current
@@ -784,15 +785,14 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
         // `learned`, not `note`: the projector turns lines of this kind
         // into memory proposals.
         WorkerMessage::Learned { fact } => (crate::memory::LEARNED_VERB.into(), None, fact.clone()),
-        WorkerMessage::Done {
-            summary,
-            pull_request,
-        } => (
+        m @ WorkerMessage::Done { summary, .. } => (
             "done".into(),
             None,
-            match pull_request {
-                Some(pr) => format!("PR {pr} {summary}").trim().to_string(),
-                None => summary.clone(),
+            match m.pull_requests() {
+                prs if prs.is_empty() => summary.clone(),
+                prs => format!("PR {} {summary}", prs.join(" PR "))
+                    .trim()
+                    .to_string(),
             },
         ),
         WorkerMessage::Signal { .. } => return None,

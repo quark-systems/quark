@@ -198,7 +198,9 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
     out.push_str(&format!(
         "\nReport progress by appending one line per event to {}, such as \
          `working: <note>`, `blocked: <reason>`, `needs-decision [key=<slug>]: <question>`, \
-         `learned: <fact>` or `done: <PR url or summary>`. Work you leave undone \
+         `learned: <fact>` or `done: <PR url or summary>`. If you opened more than one \
+         pull request, such as a stack, name every URL in the `done` line, the bottom one \
+         first. Work you leave undone \
          is not a `learned` fact: list it under `Follow-ups:` in the `done` summary.\n",
         status.display()
     ));

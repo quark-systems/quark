@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use quark_core::{CoreError, EventLog, HostId, ProjectId, TaskId};
+use quark_eventlog::TaskRecord;
 use quark_supervisor::Supervisor;
 use quark_systems::{
     ArtifactKind, Evidence, EvidenceArtifact, Gate, GateCase, GateKind, GateState, MergeMethod,
@@ -72,9 +73,11 @@ impl NativeVerify {
                 record.state.as_str()
             )));
         }
-        if let Some(pr) = record.pull_request.as_deref().filter(|pr| *pr != url) {
+        let opened = task_pull_requests(&record);
+        if !opened.is_empty() && !opened.iter().any(|pr| pr == url) {
             return Err(EngineError::Invalid(format!(
-                "task {task} opened {pr}, not {url}"
+                "task {task} opened {}, not {url}",
+                opened.join(", ")
             )));
         }
         let checkout = worker.assignment.repo.clone();
@@ -119,7 +122,7 @@ impl NativeVerify {
         }
         match landing.outcome {
             Outcome::Merged { .. } => {
-                if record.state != TaskState::Done {
+                if record.state != TaskState::Done && self.rest_closed(&record, url).await {
                     supervisor.complete(&project, task).await.map_err(core)?;
                 }
                 crate::clone_sync::after_merge(worker.assignment.repo.clone());
@@ -127,7 +130,8 @@ impl NativeVerify {
             }
             Outcome::AlreadyMerged => {
                 if record.state != TaskState::Done {
-                    self.land_outside(supervisor, &project, task, url).await?;
+                    self.land_outside(supervisor, &project, &record, url)
+                        .await?;
                 }
                 crate::clone_sync::after_merge(worker.assignment.repo.clone());
                 Ok(())
@@ -157,11 +161,13 @@ impl NativeVerify {
         else {
             return Ok(());
         };
-        if record.state.is_finished() || record.pull_request.as_deref().is_some_and(|pr| pr != url)
+        let opened = task_pull_requests(&record);
+        if record.state.is_finished() || (!opened.is_empty() && !opened.iter().any(|pr| pr == url))
         {
             return Ok(());
         }
-        self.land_outside(supervisor, &project, task, url).await?;
+        self.land_outside(supervisor, &project, &record, url)
+            .await?;
         crate::clone_sync::after_merge(worker.assignment.repo.clone());
         Ok(())
     }
@@ -216,23 +222,46 @@ impl NativeVerify {
     }
 
     /// Record the merge first: a lost completion is retried, a lost record
-    /// would leave the coordinator waiting.
+    /// would leave the coordinator waiting. The task completes once none of
+    /// its other pull requests is still open.
     async fn land_outside(
         &self,
         supervisor: &Supervisor,
         project: &ProjectId,
-        task: &TaskId,
+        record: &TaskRecord,
         url: &str,
     ) -> Result<(), EngineError> {
         if self
             .merge
-            .record_outside(project, Some(task), url)
+            .record_outside(project, Some(&record.task), url)
             .await
             .map_err(core)?
+            && self.rest_closed(record, url).await
         {
-            supervisor.complete(project, task).await.map_err(core)?;
+            supervisor
+                .complete(project, &record.task)
+                .await
+                .map_err(core)?;
         }
         Ok(())
+    }
+
+    /// Whether every pull request `record` opened besides `url` is merged
+    /// or closed, so merging `url` finishes the task. A stack's lower pull
+    /// request merging leaves the task open for the ones above it. A failed
+    /// read keeps the task open; the next merge report tries again.
+    async fn rest_closed(&self, record: &TaskRecord, url: &str) -> bool {
+        let rest: Vec<String> = task_pull_requests(record)
+            .into_iter()
+            .filter(|pr| pr != url)
+            .collect();
+        match self.merge.all_closed(&rest).await {
+            Ok(closed) => closed,
+            Err(e) => {
+                tracing::warn!(task = %record.task, error = %e, "could not read the task's other pull requests");
+                false
+            }
+        }
     }
 
     /// The Project's red-main episode waiting on a person, as its decision
@@ -525,6 +554,18 @@ pub fn evidence(
         completed_at: Some(completed_at.clone()),
         gates: out,
     }
+}
+
+/// Every pull request the task reported, in order; the newest alone for a
+/// record written before tasks kept them all.
+fn task_pull_requests(record: &TaskRecord) -> Vec<String> {
+    let mut prs = record.pull_requests.clone();
+    if let Some(pr) = &record.pull_request {
+        if !prs.contains(pr) {
+            prs.push(pr.clone());
+        }
+    }
+    prs
 }
 
 #[cfg(test)]

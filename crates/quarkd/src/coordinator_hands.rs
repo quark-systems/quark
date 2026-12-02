@@ -756,6 +756,7 @@ mod tests {
             state_source: None,
             harness: None,
             pull_request_url: None,
+            pull_request_urls: Vec::new(),
             terminal: None,
             worktree: None,
             worktree_at: None,

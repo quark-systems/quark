@@ -57,6 +57,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: ticket, bead (in copy), backlog item, card.
 - **PR**: a pull request a worker opened.
   _Avoid_: pull (alone), merge request, change request.
+- **Stacked PR**: a PR based on another open PR's branch, not the default branch. A worker can open several PRs for one task; a stack merges from the bottom up, and the task is done once every PR landed.
 - **Check**: one CI result on a PR. Checks are green, red or running.
   _Avoid_: build, job, pipeline (in copy).
 - **Clear**: take a done or failed worker off the board and the left list: its terminal is closed and its working copy given back, and its history is kept. A working copy holding work that has not landed is kept; that worker stays and says why, and **Discard work and clear** throws away its uncommitted changes on purpose (its commits stay on its branch).

@@ -40,6 +40,7 @@ fn task(id: &str, terminal: Option<&str>, worktree: Option<PathBuf>) -> EngineTa
         state_source: None,
         harness: Some("claude".into()),
         pull_request_url: None,
+        pull_request_urls: Vec::new(),
         terminal: terminal.map(Into::into),
         worktree,
         worktree_at: None,

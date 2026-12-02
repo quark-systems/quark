@@ -411,6 +411,7 @@ mod tests {
                         state_source: None,
                         harness: None,
                         pull_request_url: Some("https://github.com/o/r/pull/7".into()),
+                        pull_request_urls: Vec::new(),
                         worktree: None,
                         worktree_at: None,
                         host: None,

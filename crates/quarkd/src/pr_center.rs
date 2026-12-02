@@ -465,6 +465,10 @@ pub enum PrError {
     /// it would not land its change.
     #[error("{0}")]
     OffDefault(String),
+    /// The pull request is stacked on another that is still open: the
+    /// stack merges from the bottom up.
+    #[error("{0}")]
+    Stacked(String),
 }
 
 /// How long standing approval waits after a head's `tries`th try that ended
@@ -487,7 +491,8 @@ fn ends_on_its_own(e: &PrError) -> bool {
             | EngineError::WorkspaceNotFound(_),
         )
         | PrError::NoOwner(_)
-        | PrError::OffDefault(_) => false,
+        | PrError::OffDefault(_)
+        | PrError::Stacked(_) => false,
         // A read or write failed before anything was decided.
         PrError::Engine(EngineError::Command(_) | EngineError::Parse(_) | EngineError::Io(_))
         | PrError::Store(_)
@@ -590,6 +595,21 @@ pub async fn merge(
 ) -> Result<PullRequest, PrError> {
     let (ws, task) = owner_target(owner)?;
     let pr = &owner.pull_request;
+    let below = {
+        let store = store.clone();
+        let id = pr.id.clone();
+        tokio::task::spawn_blocking(move || store.stacked_on(&id))
+            .await
+            .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))??
+    };
+    if let Some((below, base, default_branch)) = below {
+        return Err(PrError::Stacked(format!(
+            "{} is stacked on {below}, which is still open: merge {below} first. Once it \
+             has merged, this one moves onto {default_branch} and merges from there \
+             (its base is {base} until then).",
+            pr.url
+        )));
+    }
     let off = {
         let store = store.clone();
         let id = pr.id.clone();

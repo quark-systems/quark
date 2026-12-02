@@ -43,6 +43,7 @@ fn engine_task(id: &str, worktree: Option<PathBuf>) -> EngineTask {
         state_source: None,
         harness: Some("claude".into()),
         pull_request_url: None,
+        pull_request_urls: Vec::new(),
         terminal: None,
         worktree,
         worktree_at: None,

@@ -21,6 +21,8 @@ pub struct TaskIssueLink {
     /// The task's state; `None` until the board shows the task.
     pub task_state: Option<TaskState>,
     pub task_title: Option<String>,
+    /// Every pull request the task opened, comma-separated in the order
+    /// reported (a stack's bottom one first).
     pub pull_request_url: Option<String>,
 }
 
@@ -55,7 +57,10 @@ impl Store {
     pub fn open_task_issues(&self, project_id: &str) -> Result<Vec<TaskIssueLink>> {
         self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT ti.engine_id, ti.issue_id, ti.state, t.state, t.title, t.pull_request_url
+                "SELECT ti.engine_id, ti.issue_id, ti.state, t.state, t.title,
+                     COALESCE((SELECT group_concat(url, ', ') FROM (
+                         SELECT url FROM task_pull_requests WHERE task_id = t.id
+                         ORDER BY created_at, rowid)), t.pull_request_url)
                  FROM task_issues ti
                  LEFT JOIN tasks t ON t.project_id = ti.project_id AND t.engine_id = ti.engine_id
                  WHERE ti.project_id = ?1 AND ti.state IN ('linked', 'claimed')

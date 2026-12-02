@@ -28,7 +28,8 @@ const INSTRUCTIONS: &str = "Tell the coordinator about your work with these tool
 instead of writing status into chat. Use `report` when your state changes \
 (working, blocked, paused), `ask` for a question only a person can answer, \
 `learned` for a durable fact worth keeping in Project memory, and `done` once the \
-deliverable is ready. Work you leave undone (a bug you found, a follow-up, a \
+deliverable is ready. If you opened more than one pull request, such as a stack, list \
+every one in `done`'s `pull_requests`, the bottom one first. Work you leave undone (a bug you found, a follow-up, a \
 cleanup) is not a `learned` fact: list it under `Follow-ups:` in your `done` \
 summary and the coordinator files it as an issue. `recall` reads what the Project has learned (its memory); \
 it is separate from any Beads database the repo keeps, which you use as the \
@@ -166,10 +167,29 @@ fn tool_message(name: &str, args: &Value) -> Result<WorkerMessage, ToolError> {
         "learned" => WorkerMessage::Learned {
             fact: text("fact")?,
         },
-        "done" => WorkerMessage::Done {
-            summary: text("summary")?,
-            pull_request: optional("pull_request"),
-        },
+        "done" => {
+            let mut prs: Vec<String> = Vec::new();
+            let listed = args
+                .get("pull_requests")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            for pr in optional("pull_request").into_iter().chain(listed) {
+                if !prs.contains(&pr) {
+                    prs.push(pr);
+                }
+            }
+            let mut prs = prs.into_iter();
+            WorkerMessage::Done {
+                summary: text("summary")?,
+                pull_request: prs.next(),
+                more_pull_requests: prs.collect(),
+            }
+        }
         _ => return Err(ToolError::Unknown),
     })
 }
@@ -243,7 +263,8 @@ pub fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "summary": { "type": "string", "description": "What changed and what a reviewer should know, then any work left undone under `Follow-ups:`, one line each" },
-                    "pull_request": { "type": "string", "description": "The pull request URL, if there is one" }
+                    "pull_request": { "type": "string", "description": "The pull request URL, if there is one" },
+                    "pull_requests": { "type": "array", "items": { "type": "string" }, "description": "Every pull request URL when you opened more than one, such as a stack: the bottom one (based on the default branch) first, then each one based on the one before" }
                 },
                 "required": ["summary"]
             }
@@ -369,7 +390,8 @@ mod tests {
                 },
                 WorkerMessage::Done {
                     summary: "added X".into(),
-                    pull_request: Some("https://github.com/o/r/pull/1".into())
+                    pull_request: Some("https://github.com/o/r/pull/1".into()),
+                    more_pull_requests: vec![],
                 },
             ]
         );

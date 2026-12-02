@@ -454,6 +454,7 @@ fn queued_task(p: &Pending) -> EngineTask {
         state_source: Some(super::native::SOURCE.to_string()),
         harness,
         pull_request_url: None,
+        pull_request_urls: Vec::new(),
         terminal: None,
         worktree: None,
         worktree_at: None,

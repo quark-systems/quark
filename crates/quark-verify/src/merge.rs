@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quark_core::verify::{Change, Verdict, VerifyPipeline};
-use quark_core::{EventLog, HostId, NewEvent, ProjectId, Result, Seq, TaskId};
+use quark_core::{EventId, EventLog, HostId, NewEvent, ProjectId, Result, Seq, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::forge::{parse_pull_url, Forge, MergeMethod, PullState};
@@ -408,14 +408,37 @@ impl GuardedMerge {
             method: MergeMethod::default(),
             outside: true,
         };
-        let event = NewEvent::typed(
+        let mut event = NewEvent::typed(
             self.host.clone(),
             project.clone(),
             task.cloned(),
             kinds::MERGED,
             &merged,
         )?;
+        // One record per merge, however often it is reported: a task with
+        // several pull requests hears of each merge while the rest are open.
+        event.id = EventId(uuid::Uuid::new_v5(
+            &uuid::Uuid::NAMESPACE_URL,
+            format!(
+                "quark-verify/merged-outside\0{}\0{}\0{pull_request}",
+                project.0,
+                task.map(|t| t.0.as_str()).unwrap_or("")
+            )
+            .as_bytes(),
+        ));
         self.log.append(event).await?;
+        Ok(true)
+    }
+
+    /// Whether every one of `pull_requests` is merged or closed on the
+    /// forge: none is still open.
+    pub async fn all_closed(&self, pull_requests: &[String]) -> Result<bool> {
+        for url in pull_requests {
+            let (repo, number) = parse_pull_url(url)?;
+            if self.forge.pull_request(&repo, number).await?.state == PullState::Open {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -982,5 +1005,38 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_outside_merge_is_recorded_once_and_a_stack_waits_for_its_open_ones() {
+        let r = Repo::new();
+        let p = ProjectId::from("p");
+        let t = TaskId::from("t1");
+        let mut pull = r.forge.pull_request("acme/app", 1).await.unwrap();
+        let mut above = pull.clone();
+        above.base = "b".into();
+        r.forge.set_pull("acme/app", 2, above);
+        pull.state = PullState::Merged;
+        r.forge.set_pull("acme/app", 1, pull);
+        assert!(r.merge.record_outside(&p, Some(&t), URL).await.unwrap());
+        assert!(r.merge.record_outside(&p, Some(&t), URL).await.unwrap());
+        let merged = r
+            .log
+            .read(Seq::ZERO, 100)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.kind.0 == kinds::MERGED)
+            .count();
+        assert_eq!(merged, 1);
+
+        let top = "https://github.com/acme/app/pull/2".to_string();
+        assert!(r.merge.all_closed(&[URL.to_string()]).await.unwrap());
+        assert!(!r
+            .merge
+            .all_closed(&[URL.to_string(), top.clone()])
+            .await
+            .unwrap());
+        assert!(r.merge.all_closed(&[]).await.unwrap());
     }
 }

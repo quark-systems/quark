@@ -402,6 +402,7 @@ fn engine_task(id: &str, harness: &str, state: TaskState) -> EngineTask {
         state_source: None,
         harness: Some(harness.into()),
         pull_request_url: None,
+        pull_request_urls: Vec::new(),
         terminal: None,
         worktree: None,
         worktree_at: None,

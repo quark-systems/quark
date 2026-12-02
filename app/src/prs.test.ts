@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, traceViewerUrl } from "./prs";
+import { caseCounts, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -54,6 +54,15 @@ describe("PR helpers", () => {
     expect(mergeBlocker(pr({ mergeable: "conflicting" }))?.reason).toMatch(/conflicts/);
     expect(mergeBlocker(pr({ state: "draft" }))?.hard).toBe(true);
     expect(mergeBlocker(pr({ review_decision: "changes_requested" }))?.hard).toBe(false);
+  });
+  it("finds the PR a stacked one sits on and orders a stack bottom first", () => {
+    const bottom = pr({ id: "b20", number: 20, head_ref: "feat-a", base_ref: "main", opened_at: "2026-10-02T11:00:00Z" });
+    const top = pr({ id: "b21", number: 21, head_ref: "feat-b", base_ref: "feat-a", opened_at: "2026-10-02T10:00:00Z" });
+    expect(stackedOn(top, [bottom, top])?.id).toBe("b20");
+    expect(stackedOn(bottom, [bottom, top])).toBeNull();
+    expect(stackedOn(top, [{ ...bottom, state: "merged" }, top])).toBeNull();
+    expect(mergeBlocker(top, bottom)).toEqual({ reason: "Stacked on #20: merge that one first.", hard: true });
+    expect(stackOrder([top, bottom]).map((p) => p.number)).toEqual([20, 21]);
   });
   it("puts failing checks first", () => {
     const checks = sortChecks([

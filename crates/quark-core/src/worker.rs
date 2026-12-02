@@ -32,10 +32,36 @@ pub enum WorkerMessage {
     /// The deliverable is ready: a pull request, a branch or a report.
     Done {
         summary: String,
+        /// The pull request, or the first of several: a stack lists its
+        /// bottom one here.
         pull_request: Option<String>,
+        /// Every further pull request of the same deliverable, in order: a
+        /// stack's next one up comes next.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        more_pull_requests: Vec<String>,
     },
     /// A harness signal from hooks (`busy`, `turn_end`).
     Signal { signal: String },
+}
+
+impl WorkerMessage {
+    /// Every pull request a `done` names, in order, each once.
+    pub fn pull_requests(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        if let WorkerMessage::Done {
+            pull_request,
+            more_pull_requests,
+            ..
+        } = self
+        {
+            for pr in pull_request.iter().chain(more_pull_requests) {
+                if !out.contains(pr) {
+                    out.push(pr.clone());
+                }
+            }
+        }
+        out
+    }
 }
 
 /// Which transport a message came in on.

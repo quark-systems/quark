@@ -16,7 +16,7 @@ import { StandingApproval } from "../components/StandingApproval";
 import { EvidencePanel, EvidenceSummary } from "../components/Evidence";
 import { Unavailable } from "../components/Unavailable";
 import { useAutoGrow } from "../components/Composer";
-import { evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks } from "../prs";
+import { evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks, stackedOn } from "../prs";
 import { useDraft } from "../drafts";
 
 /** One PR; given a project it sits in that project's Pull requests tab and leads back to it. */
@@ -77,6 +77,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
       </div>
       <div className="state-note">
         <span className="mono">{pr.head_ref ?? "?"} → {pr.base_ref ?? "?"}</span>
+        <StackedNote pr={pr} />
         {pr.author && <> · by {pr.author}</>}
         {project && <> · <a href={href({ name: "project", id: project.id })}>{project.name}</a></>}
         {pr.task_id && <> · <a href={href({ name: "task", id: pr.task_id })}>worker</a></>}
@@ -133,11 +134,23 @@ function EvidenceBadge({ ev }: { ev: Evidence }) {
 
 // ---- merge ----
 
+/** The open PR this one is stacked on, from the PRs the daemon tracks. */
+function useStackedOn(pr: PullRequest): PullRequest | null {
+  const all = useStore((s) => s.pullRequests);
+  return useMemo(() => stackedOn(pr, Object.values(all)), [pr, all]);
+}
+
+function StackedNote({ pr }: { pr: PullRequest }) {
+  const below = useStackedOn(pr);
+  if (!below) return null;
+  return <> · stacked on <a href={href({ name: "pulls", project: below.project_id, id: below.id })} data-testid="pr-stacked-on">#{below.number}</a></>;
+}
+
 /** The merge button. Its result shows under the header, where a long refusal has room. */
 function PrActions({ pr }: { pr: PullRequest }) {
   const busy = useStore((s) => s.merges[pr.id]?.busy ?? false);
   const [confirming, setConfirming] = useState(false);
-  const blocker = mergeBlocker(pr);
+  const blocker = mergeBlocker(pr, useStackedOn(pr));
 
   useEffect(() => {
     if (!confirming) return;

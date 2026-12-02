@@ -152,6 +152,7 @@ impl Rig {
                     .split_whitespace()
                     .find(|w| w.starts_with("https://"))
                     .map(str::to_string),
+                more_pull_requests: vec![],
                 summary: note,
             },
             "needs-decision" => WorkerMessage::Ask {

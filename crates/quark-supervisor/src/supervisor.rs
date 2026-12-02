@@ -1863,11 +1863,9 @@ impl Supervisor {
             match self.transition(project, &env.task, e).await {
                 Ok(()) => n += 1,
                 Err(err) => {
-                    if let quark_core::WorkerMessage::Done {
-                        pull_request: Some(pr),
-                        ..
-                    } = &env.message
-                    {
+                    let prs = env.message.pull_requests();
+                    if !prs.is_empty() {
+                        let pr = prs.join(", ");
                         tracing::warn!(task = %env.task, %pr, error = %err, "a pull request the worker reported was not recorded");
                     } else {
                         tracing::info!(task = %env.task, error = %err, "worker message changes nothing");

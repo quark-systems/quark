@@ -35,7 +35,12 @@ pub struct TaskRecord {
     pub title: Option<String>,
     /// The current worker's generation, from the last `Started`.
     pub generation: Option<String>,
+    /// The newest pull request the task reported.
     pub pull_request: Option<String>,
+    /// Every pull request the task reported, in the order reported: a
+    /// stack's bottom one first. One task can open several.
+    #[serde(default)]
+    pub pull_requests: Vec<String>,
     /// Keys of decisions asked and not yet answered.
     pub open_decisions: BTreeSet<String>,
     /// The seq of the last transition applied.
@@ -53,6 +58,7 @@ impl TaskRecord {
             title: None,
             generation: None,
             pull_request: None,
+            pull_requests: Vec::new(),
             open_decisions: BTreeSet::new(),
             seq: Seq::ZERO,
             rejected: 0,
@@ -69,7 +75,14 @@ impl TaskRecord {
             TaskEvent::DecisionAnswered { key } => {
                 self.open_decisions.remove(key);
             }
-            TaskEvent::InReview { pull_request } => self.pull_request = pull_request.clone(),
+            TaskEvent::InReview { pull_request } => {
+                if let Some(pr) = pull_request {
+                    if !self.pull_requests.contains(pr) {
+                        self.pull_requests.push(pr.clone());
+                    }
+                }
+                self.pull_request = pull_request.clone();
+            }
             // Cancelling withdraws the worker's questions: nobody answers
             // them, and a relaunch asks again whatever still matters.
             TaskEvent::Cancelled => self.open_decisions.clear(),
@@ -301,6 +314,42 @@ mod tests {
         assert_eq!(r.generation.as_deref(), Some("g1"));
         assert!(r.open_decisions.contains("k"));
         assert_eq!(r.seq, Seq(3));
+    }
+
+    #[tokio::test]
+    async fn a_task_keeps_every_pull_request_it_reports() {
+        let log = Arc::new(MemoryEventLog::new());
+        let (p, t) = ids();
+        let ledger = TaskLedger::open(log.clone(), HostId::from("h"))
+            .await
+            .unwrap();
+        let pr = |n: u32| TaskEvent::InReview {
+            pull_request: Some(format!("https://github.com/o/r/pull/{n}")),
+        };
+        for e in [
+            TaskEvent::Queued { title: "x".into() },
+            TaskEvent::Started {
+                generation: "g1".into(),
+            },
+            pr(20),
+            pr(21),
+            pr(20),
+        ] {
+            ledger.record(p.clone(), t.clone(), e).await.unwrap();
+        }
+        let again = TaskLedger::open(log, HostId::from("h")).await.unwrap();
+        let r = again.states().get(&p, &t).unwrap();
+        assert_eq!(
+            r.pull_requests,
+            [
+                "https://github.com/o/r/pull/20",
+                "https://github.com/o/r/pull/21"
+            ]
+        );
+        assert_eq!(
+            r.pull_request.as_deref(),
+            Some("https://github.com/o/r/pull/20")
+        );
     }
 
     #[tokio::test]

@@ -13,7 +13,7 @@ It sits on the native supervisor (`quark-supervisor`, slice 4), native verificat
 | `send_message`, `answer`, `control` | `Supervisor::steer`, `answer`, `cancel`, `relaunch` |
 | `start_task`, `choose_profile` | `NativeDispatch` (`engine/native_dispatch_engine.rs`) over `quark_dispatch::Dispatcher` |
 | `resolve_dispatch`, `resolve_description`, `set_crew_dispatch` | the same, on the Project's rules |
-| `merge_pull_request` | `quark_verify::GuardedMerge` (below), then `Supervisor::complete` |
+| `merge_pull_request` | `quark_verify::GuardedMerge` (below), then `Supervisor::complete` once none of the task's other pull requests is open |
 | `set_standing_approval` | `verify.standing_approval` events, one per repo |
 | `set_gates`, `gate_evidence`, `gate_artifact` | `config/gates.json` (schema `quark.gates.v1`; the older `fm.gates.v1` is still read) and `verify/<task>/` under the Project workspace root |
 

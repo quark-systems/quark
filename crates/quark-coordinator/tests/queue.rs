@@ -183,6 +183,7 @@ async fn native_batches_items_into_turns_and_waits_for_the_turn_to_end() {
         WorkerMessage::Done {
             summary: "fix".into(),
             pull_request: Some("https://github.com/x/y/pull/9".into()),
+            more_pull_requests: vec![],
         },
     )
     .await;

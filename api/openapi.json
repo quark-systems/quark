@@ -6090,7 +6090,7 @@
             }
           },
           "409": {
-            "description": "The merge was refused: not green, conflicting, already merged, or no owning task",
+            "description": "The merge was refused: not green, conflicting, already merged, stacked on a pull request still open (`stacked`), or no owning task",
             "content": {
               "application/json": {
                 "schema": {
