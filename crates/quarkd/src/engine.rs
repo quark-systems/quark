@@ -472,6 +472,19 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Every pull request `task_id` opened (`urls`) was closed without
+    /// merging, so nothing is left for it to land. The engine marks the
+    /// task failed, which wakes the coordinator, and stops its worker.
+    /// Repeating it, or a task already finished, is a no-op.
+    async fn pull_requests_closed(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _urls: &[String],
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Set whether green pull requests for the workspace's `repos` merge
     /// without asking a person (standing approval).
     async fn set_standing_approval(
@@ -817,6 +830,10 @@ pub enum StubWrite {
         url: String,
         base: String,
         default_branch: String,
+    },
+    PullRequestsClosed {
+        task_id: String,
+        urls: Vec<String>,
     },
     StandingApproval {
         repos: Vec<String>,
@@ -1264,6 +1281,18 @@ impl EngineAdapter for StubEngine {
             url: url.into(),
             base: base.into(),
             default_branch: default_branch.into(),
+        })
+    }
+
+    async fn pull_requests_closed(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        urls: &[String],
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::PullRequestsClosed {
+            task_id: task_id.into(),
+            urls: urls.to_vec(),
         })
     }
 

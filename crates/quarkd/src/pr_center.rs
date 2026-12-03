@@ -123,6 +123,7 @@ impl PrCenter {
         self.merged_outside().await;
         self.coordinator_merges().await;
         self.stranded().await;
+        self.abandoned().await;
         self.tell_workers().await;
         self.retargets().await;
         self.standing_approval().await;
@@ -259,6 +260,42 @@ impl PrCenter {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => tracing::warn!(pr = %s.url, error = %e, "stranded merge not marked"),
                 Err(e) => tracing::warn!(pr = %s.url, error = %e, "stranded marking panicked"),
+            }
+        }
+    }
+
+    /// Fails each task in review whose every pull request was closed
+    /// unmerged: nothing is left for it to land, so it would otherwise stay
+    /// in review for good. Failing it wakes the coordinator. A failed call
+    /// is retried next pass; the engine ignores a task already finished.
+    async fn abandoned(&self) {
+        let store = self.store.clone();
+        let tasks = match tokio::task::spawn_blocking(move || store.abandoned_tasks()).await {
+            Ok(Ok(t)) => t,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "listing abandoned tasks failed");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "abandoned task listing panicked");
+                return;
+            }
+        };
+        for a in tasks {
+            let Some(root) = a.task.workspace_path.as_ref() else {
+                continue;
+            };
+            let ws = WorkspaceRef {
+                project_id: a.task.project_id.clone(),
+                root: root.into(),
+            };
+            tracing::info!(task = %a.task.engine_id, "every pull request closed unmerged; failing the task");
+            if let Err(e) = self
+                .engine
+                .pull_requests_closed(&ws, &a.task.engine_id, &a.urls)
+                .await
+            {
+                tracing::warn!(task = %a.task.engine_id, error = %e, "task not failed for its closed pull requests");
             }
         }
     }
@@ -583,6 +620,19 @@ pub fn owner_target(owner: &PrOwner) -> Result<(WorkspaceRef, String), PrError> 
         },
         task.engine_id.clone(),
     ))
+}
+
+/// Closes the pull request on its forge without merging it, then reads it
+/// back. Any pull request can be closed, whatever its task's state, so none
+/// is left with no way out. A task whose pull requests all end closed fails
+/// on the next pass (see [`PrCenter::refresh`]).
+pub async fn close(
+    store: &Arc<Store>,
+    forge: &dyn Forge,
+    pr: &PullRequest,
+) -> Result<PullRequest, PrError> {
+    forge.close(&pr.url).await?;
+    sync(store, forge, &pr.id, &pr.url).await
 }
 
 /// Merges through the engine, then reads the result back from the forge.

@@ -2586,6 +2586,16 @@ const server = http.createServer(async (req, res) => {
       if (task) setState(task, "done", "Merged from the PR center");
       return send(res, 200, pr);
     }
+    if (rest === ":close" && req.method === "POST") {
+      // Any open PR closes, whatever its task's state; a task left with nothing to land fails.
+      if (pr.state === "merged" || pr.state === "closed")
+        return send(res, 409, { error: { code: "close_refused", message: `the pull request is already ${pr.state}` } });
+      pr.state = "closed"; pr.closed_at = pr.updated_at = now();
+      emit("pr.updated", { ...pr }, pr.project_id);
+      const task = pr.task_id && tasks.get(pr.task_id);
+      if (task && task.state === "in_review") setState(task, "failed", "Its pull request was closed without merging");
+      return send(res, 200, pr);
+    }
   }
   if (p === "/mock/pr-comments" && req.method === "GET") return send(res, 200, prComments);
   // Its base moves on: the next merge rebases it first, as the native engine's guarded merge does.

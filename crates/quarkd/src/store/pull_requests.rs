@@ -55,6 +55,13 @@ pub struct CoordinatorMerge {
     pub workspace_path: Option<String>,
 }
 
+/// A task in review whose every pull request was closed unmerged.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AbandonedTask {
+    pub task: TaskTarget,
+    pub urls: Vec<String>,
+}
+
 /// The SQL of [`LANDED`], as a literal so [`TASK_LANDED`] can reuse it.
 macro_rules! landed_sql {
     () => {
@@ -496,6 +503,47 @@ impl Store {
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
         ids.iter().map(|id| self.pull_request_owner(id)).collect()
+    }
+
+    /// Tasks in review whose every pull request was closed without merging:
+    /// nothing is left to land, so nothing would ever finish them. Each with
+    /// its engine coordinates and the pull requests, in the order reported.
+    pub fn abandoned_tasks(&self) -> Result<Vec<AbandonedTask>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT t.id, t.project_id, t.engine_id, p.workspace_path
+                 FROM tasks t JOIN projects p ON p.id = t.project_id
+                 WHERE t.state = 'in_review'
+                   AND EXISTS (SELECT 1 FROM task_pull_requests tp WHERE tp.task_id = t.id)
+                   AND NOT EXISTS (SELECT 1 FROM task_pull_requests tp
+                       LEFT JOIN pull_requests pr
+                         ON pr.project_id = t.project_id AND pr.url = tp.url
+                       WHERE tp.task_id = t.id AND (pr.id IS NULL OR pr.state <> 'closed'))
+                 ORDER BY t.created_at, t.id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    TaskTarget {
+                        project_id: r.get(1)?,
+                        engine_id: r.get(2)?,
+                        workspace_path: r.get(3)?,
+                    },
+                ))
+            })?;
+            let tasks: Vec<(String, TaskTarget)> = rows.collect::<std::result::Result<_, _>>()?;
+            let mut out = Vec::with_capacity(tasks.len());
+            for (id, task) in tasks {
+                let mut stmt = c.prepare(
+                    "SELECT url FROM task_pull_requests WHERE task_id = ?1 ORDER BY rowid",
+                )?;
+                let urls = stmt
+                    .query_map([&id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                out.push(AbandonedTask { task, urls });
+            }
+            Ok(out)
+        })
     }
 
     /// Open pull requests a task owns that cannot merge until its worker
@@ -1680,6 +1728,31 @@ mod tests {
             .apply_forge_pr(&id, &forge_pr(CheckStatus::Failure))
             .unwrap();
         assert!(store.standing_approval_ready().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_task_in_review_with_only_closed_pull_requests_is_abandoned() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        assert!(store.abandoned_tasks().unwrap().is_empty());
+        let closed = ForgePr {
+            state: PullRequestState::Closed,
+            closed_at: Some("2026-10-03T00:00:00Z".into()),
+            ..forge_pr(CheckStatus::Success)
+        };
+        store.apply_forge_pr(&id, &closed).unwrap();
+        let abandoned = store.abandoned_tasks().unwrap();
+        assert_eq!(abandoned.len(), 1);
+        assert_eq!(abandoned[0].task.engine_id, "ship-pr-center");
+        assert_eq!(abandoned[0].urls, vec![URL.to_string()]);
+        // Once the task failed (or was cancelled), it is left alone.
+        store
+            .apply_snapshot(&project_id, &pr_snapshot(TaskState::Failed))
+            .unwrap();
+        assert!(store.abandoned_tasks().unwrap().is_empty());
     }
 
     #[test]

@@ -1277,6 +1277,31 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Mark the task failed for `reason` and stop its worker, as when its
+    /// pull requests were all closed without merging. A finished task is
+    /// left as it is.
+    pub async fn fail(&self, project: &ProjectId, task: &TaskId, reason: &str) -> Result<()> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        if self.state(project, task).is_finished() {
+            return Ok(());
+        }
+        self.transition(
+            project,
+            task,
+            TaskEvent::Failed {
+                reason: reason.to_string(),
+            },
+        )
+        .await?;
+        if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
+            self.stop(project, task, &g).await?;
+        }
+        Ok(())
+    }
+
     /// Ask the generation's agent to exit, then kill its session, and
     /// record that it ended.
     async fn stop(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {

@@ -457,6 +457,21 @@ export async function mergePullRequest(id: string) {
   }
 }
 
+export async function closePullRequest(id: string) {
+  const mark = (m: MergeAttempt) => set({ merges: { ...state.merges, [id]: m } });
+  mark({ busy: true, note: null });
+  try {
+    const closed = await api.closePullRequest(id);
+    if (closed && typeof closed === "object") setPullRequest(closed);
+    else await refreshPullRequest(id).catch(() => undefined);
+    mark({ busy: false, note: { ok: true, text: "Closed without merging" } });
+  } catch (e) {
+    const text = e instanceof NotAvailable ? "Closing is not available from this daemon yet"
+      : `Not closed: ${e instanceof Error ? e.message : String(e)}`;
+    mark({ busy: false, note: { ok: false, text } });
+  }
+}
+
 export function setPullRequest(pr: PullRequest) {
   set({ pullRequests: { ...state.pullRequests, [pr.id]: pr } });
 }

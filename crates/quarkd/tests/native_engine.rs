@@ -422,6 +422,28 @@ fn sha(dir: &std::path::Path, rev: &str) -> String {
     common::git(dir, &["rev-parse", rev]).trim().to_string()
 }
 
+/// A task in review whose pull requests were all closed unmerged fails,
+/// which wakes its coordinator; a finished task is left as it is.
+#[tokio::test]
+async fn a_task_whose_pull_requests_all_closed_fails() {
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let engine = NativeEngine::new(env.log(), sup.clone());
+    let ws = ws(&env);
+    sup.spawn(env.request("t1")).await.unwrap();
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    let urls = vec!["https://github.com/o/r/pull/7".to_string()];
+    engine.pull_requests_closed(&ws, "t1", &urls).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Failed);
+    // Again: a no-op.
+    engine.pull_requests_closed(&ws, "t1", &urls).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Failed);
+}
+
 /// A cancelled task's pull request is not stranded: a person can still
 /// merge it, and the merge lands the task (quark: "task ... is cancelled,
 /// so its pull request is not merged").

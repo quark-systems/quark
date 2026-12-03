@@ -511,6 +511,25 @@ impl EngineAdapter for NativeEngine {
             .await
     }
 
+    async fn pull_requests_closed(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        urls: &[String],
+    ) -> Result<(), EngineError> {
+        let reason = match urls {
+            [one] => format!("its pull request {one} was closed without merging"),
+            many => format!(
+                "its pull requests {} were all closed without merging",
+                many.join(", ")
+            ),
+        };
+        self.supervisor
+            .fail(&project(ws), &task_id(task)?, &reason)
+            .await
+            .map_err(engine_error)
+    }
+
     async fn pull_request_stranded(
         &self,
         ws: &WorkspaceRef,

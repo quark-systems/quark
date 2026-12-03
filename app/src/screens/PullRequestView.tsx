@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, Evidence, NotAvailable, PullRequest } from "../api";
 import { href } from "../nav";
 import { externalLink } from "../links";
-import { mergePullRequest, refreshPullRequest, useStore } from "../store";
+import { closePullRequest, mergePullRequest, refreshPullRequest, useStore } from "../store";
 import { ago, errText } from "../util";
 import { DiffFile, parseUnifiedDiff } from "../components/diff/model";
 import { DiffFocus, LineComment, OnComment } from "../components/diff/DiffView";
@@ -146,24 +146,33 @@ function StackedNote({ pr }: { pr: PullRequest }) {
   return <> · stacked on <a href={href({ name: "pulls", project: below.project_id, id: below.id })} data-testid="pr-stacked-on">#{below.number}</a></>;
 }
 
-/** The merge button. Its result shows under the header, where a long refusal has room. */
+/** The merge and close buttons. Their result shows under the header, where a long refusal has room. */
 function PrActions({ pr }: { pr: PullRequest }) {
   const busy = useStore((s) => s.merges[pr.id]?.busy ?? false);
   const [confirming, setConfirming] = useState(false);
+  const [closing, setClosing] = useState(false);
   const blocker = mergeBlocker(pr, useStackedOn(pr));
 
   useEffect(() => {
-    if (!confirming) return;
-    const t = setTimeout(() => setConfirming(false), 4000);
+    if (!confirming && !closing) return;
+    const t = setTimeout(() => { setConfirming(false); setClosing(false); }, 4000);
     return () => clearTimeout(t);
-  }, [confirming]);
+  }, [confirming, closing]);
 
   const merge = () => { setConfirming(false); void mergePullRequest(pr.id); };
+  const close = () => { setClosing(false); void closePullRequest(pr.id); };
 
   if (pr.state === "merged") return <div className="controls"><span className="pill accent">merged {ago(pr.merged_at)}</span></div>;
+  if (pr.state === "closed") return <div className="controls"><span className="pill">closed {ago(pr.closed_at)}</span></div>;
   return (
     <div className="controls">
       {blocker && <span className="faint small-text ellipsis" data-testid="merge-blocker" title={blocker.reason}>{blocker.reason}</span>}
+      {closing ? (
+        <button className="btn danger" onClick={close} disabled={busy} data-testid="confirm-close">Close without merging</button>
+      ) : (
+        <button className="btn" disabled={busy} data-testid="close-pr" title="Close this pull request without merging it"
+          onClick={() => setClosing(true)}>Close</button>
+      )}
       {confirming ? (
         <button className="btn danger" onClick={merge} data-testid="confirm-merge">Merge anyway</button>
       ) : (

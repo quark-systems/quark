@@ -290,7 +290,7 @@ pub async fn action(
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/pull-requests/{id}:merge",
+            "use POST /v1/pull-requests/{id}:merge or :close",
         ));
     };
     match action {
@@ -304,6 +304,7 @@ pub async fn action(
             };
             merge(state, Path(id.to_string()), input).await
         }
+        "close" => close(state, Path(id.to_string())).await,
         _ => Err(ApiError::not_found()),
     }
 }
@@ -373,6 +374,47 @@ pub async fn merge(
         e => pr_error(e),
     })?;
     Ok(Json(merged))
+}
+
+/// Close a pull request without merging it.
+///
+/// Works whatever state the owning task is in, and for pull requests no
+/// task owns. A task whose every pull request ends closed, none merged, is
+/// marked failed and its coordinator told. Returns the pull request as
+/// read from the forge after closing it.
+#[utoipa::path(
+    post,
+    path = "/v1/pull-requests/{id}:close",
+    tag = "pull-requests",
+    params(("id" = String, Path, description = "Pull request id")),
+    responses(
+        (status = 200, body = PullRequest),
+        (status = 404, body = ErrorBody),
+        (status = 409, description = "The pull request is already merged or closed", body = ErrorBody),
+        (status = 502, description = "The forge failed the call", body = ErrorBody)
+    )
+)]
+pub async fn close(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PullRequest>, ApiError> {
+    let pr = db(&state, move |s| s.get_pull_request(&id)).await?;
+    if pr.state.is_final() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "close_refused",
+            format!("the pull request is already {}", pr.state.as_str()),
+        ));
+    }
+    let closed =
+        tokio::spawn(
+            async move { pr_center::close(&state.store, state.forge.as_ref(), &pr).await },
+        )
+        .await
+        .map_err(|e| PrError::Store(crate::store::StoreError::Invalid(e.to_string())))
+        .and_then(|r| r)
+        .map_err(pr_error)?;
+    Ok(Json(closed))
 }
 
 /// Largest file served from a pull request, in bytes.
@@ -603,6 +645,7 @@ pub async fn artifact(
         conversation,
         comment,
         merge,
+        close,
         artifact
     ),
     components(schemas(

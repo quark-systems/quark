@@ -630,14 +630,67 @@ async fn merge_goes_through_the_engine_and_reads_back() {
     assert_eq!(body["error"]["code"], "merge_refused");
     assert_eq!(h.engine.writes().len(), 1);
 
-    let (status, _) = call(
+    // A merged pull request is not closed.
+    let (status, body) = call(
         &h.app,
         "POST",
         &format!("/v1/pull-requests/{id}:close"),
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "close_refused");
+    assert!(h.forge.closed().is_empty());
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:rebase"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// Any open pull request can be closed from Quark, and a task left with
+/// only closed pull requests fails, which tells its coordinator, instead
+/// of staying in review for good.
+#[tokio::test]
+async fn a_closed_pull_request_fails_a_task_left_with_nothing_to_land() {
+    let h = harness().await;
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let closed = |h: &Harness| {
+        h.engine
+            .writes()
+            .into_iter()
+            .filter(|w| matches!(w, StubWrite::PullRequestsClosed { .. }))
+            .collect::<Vec<_>>()
+    };
+    assert!(closed(&h).is_empty());
+
+    let (status, pr) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:close"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{pr}");
+    assert_eq!(pr["state"], "closed");
+    assert_eq!(h.forge.closed(), vec![URL.to_string()]);
+
+    h.center.refresh().await;
+    assert_eq!(
+        closed(&h),
+        vec![StubWrite::PullRequestsClosed {
+            task_id: "ship-pr-center".into(),
+            urls: vec![URL.into()],
+        }]
+    );
 }
 
 #[tokio::test]

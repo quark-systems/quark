@@ -169,6 +169,14 @@ pub trait Forge: Send + Sync {
         file: &FileRef<'_>,
         max: usize,
     ) -> Result<Option<(Vec<u8>, bool)>, ForgeError>;
+
+    /// Close the pull request at `url` without merging it. Closing one that
+    /// is already closed is a no-op.
+    async fn close(&self, _url: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Command(
+            "this forge cannot close pull requests".into(),
+        ))
+    }
 }
 
 /// One version of one file of a pull request.
@@ -426,6 +434,11 @@ pub fn parse_gh_comments(
 
 #[async_trait]
 impl Forge for GhForge {
+    async fn close(&self, url: &str) -> Result<(), ForgeError> {
+        Self::github(url)?;
+        self.run(&["pr", "close", url], 64 * 1024).await.map(drop)
+    }
+
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         Self::github(url)?;
         let (out, cut) = self
@@ -592,6 +605,7 @@ pub struct StubForge {
     repos: Mutex<Option<Vec<ForgeRepository>>>,
     files: Mutex<HashMap<(String, String, PrFileSide), Vec<u8>>>,
     default_branches: Mutex<HashMap<String, String>>,
+    closed: Mutex<Vec<String>>,
 }
 
 impl StubForge {
@@ -633,10 +647,27 @@ impl StubForge {
     pub fn reads(&self) -> Vec<String> {
         self.reads.lock().unwrap().clone()
     }
+
+    /// URLs closed with [`Forge::close`], oldest first.
+    pub fn closed(&self) -> Vec<String> {
+        self.closed.lock().unwrap().clone()
+    }
 }
 
 #[async_trait]
 impl Forge for StubForge {
+    async fn close(&self, url: &str) -> Result<(), ForgeError> {
+        let mut prs = self.prs.lock().unwrap();
+        let pr = prs
+            .get_mut(url)
+            .ok_or_else(|| ForgeError::Command(format!("no pull request at {url}")))?;
+        if pr.state != PullRequestState::Merged {
+            pr.state = PullRequestState::Closed;
+        }
+        self.closed.lock().unwrap().push(url.into());
+        Ok(())
+    }
+
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.reads.lock().unwrap().push(url.into());
         self.prs
