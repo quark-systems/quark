@@ -486,6 +486,22 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// The pull request at `url` (opened by `task_id`, when a task opened
+    /// it) is stacked on `base`, whose own pull request `below` was closed
+    /// without merging. The engine wakes the coordinator and leaves the
+    /// pull request as it is. Called once per pull request and base.
+    async fn pull_request_base_closed(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: Option<&str>,
+        _url: &str,
+        _base: &str,
+        _below: &str,
+        _default_branch: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Every pull request `task_id` opened (`urls`) was closed without
     /// merging, so nothing is left for it to land. The engine marks the
     /// task failed, which wakes the coordinator, and stops its worker.
@@ -853,6 +869,12 @@ pub enum StubWrite {
     PullRequestsClosed {
         task_id: String,
         urls: Vec<String>,
+    },
+    PullRequestBaseClosed {
+        task_id: Option<String>,
+        url: String,
+        base: String,
+        below: String,
     },
     StandingApproval {
         repos: Vec<String>,
@@ -1317,6 +1339,23 @@ impl EngineAdapter for StubEngine {
             url: url.into(),
             base: base.into(),
             default_branch: default_branch.into(),
+        })
+    }
+
+    async fn pull_request_base_closed(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: Option<&str>,
+        url: &str,
+        base: &str,
+        below: &str,
+        _default_branch: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::PullRequestBaseClosed {
+            task_id: task_id.map(str::to_string),
+            url: url.into(),
+            base: base.into(),
+            below: below.into(),
         })
     }
 

@@ -126,6 +126,7 @@ impl PrCenter {
         self.abandoned().await;
         self.tell_workers().await;
         self.retargets().await;
+        self.bases_closed().await;
         self.standing_approval().await;
     }
 
@@ -332,6 +333,72 @@ impl PrCenter {
                     self.flagged.lock().unwrap().insert(key);
                 }
                 Err(e) => tracing::warn!(pr = %pr.url, error = %e, "worker not told to retarget"),
+            }
+        }
+    }
+
+    /// Wakes the coordinator for each open pull request whose base branch's
+    /// pull request was closed unmerged. Quark does not retarget it (its
+    /// branch still carries the closed one's commits): the coordinator or a
+    /// person decides. Once per pull request and base while quarkd runs.
+    async fn bases_closed(&self) {
+        let store = self.store.clone();
+        let list = match tokio::task::spawn_blocking(move || store.base_closed()).await {
+            Ok(Ok(l)) => l,
+            Ok(Err(e)) => {
+                tracing::error!(error = %e, "listing pull requests on a closed base failed");
+                return;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "closed base listing panicked");
+                return;
+            }
+        };
+        for b in list {
+            let pr = &b.owner.pull_request;
+            let key = (pr.id.clone(), b.base.clone(), "base_closed");
+            if self.flagged.lock().unwrap().contains(&key) {
+                continue;
+            }
+            let (ws, task) = match owner_target(&b.owner) {
+                Ok((ws, task)) => (ws, Some(task)),
+                Err(_) => {
+                    let store = self.store.clone();
+                    let project_id = pr.project_id.clone();
+                    let root = tokio::task::spawn_blocking(move || store.get_project(&project_id))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .and_then(|p| p.workspace_path);
+                    let Some(root) = root else { continue };
+                    (
+                        WorkspaceRef {
+                            project_id: pr.project_id.clone(),
+                            root: root.into(),
+                        },
+                        None,
+                    )
+                }
+            };
+            match self
+                .engine
+                .pull_request_base_closed(
+                    &ws,
+                    task.as_deref(),
+                    &pr.url,
+                    &b.base,
+                    &b.below,
+                    &b.default_branch,
+                )
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(pr = %pr.url, below = %b.below, "told the coordinator its base was closed");
+                    self.flagged.lock().unwrap().insert(key);
+                }
+                Err(e) => {
+                    tracing::warn!(pr = %pr.url, error = %e, "coordinator not told of a closed base")
+                }
             }
         }
     }
@@ -683,6 +750,22 @@ pub async fn merge(
             "{} is stacked on {below}, which is still open: merge {below} first. Once it \
              has merged, this one moves onto {default_branch} and merges from there \
              (its base is {base} until then).",
+            pr.url
+        )));
+    }
+    let closed_below = {
+        let store = store.clone();
+        let id = pr.id.clone();
+        tokio::task::spawn_blocking(move || store.closed_below(&id))
+            .await
+            .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))??
+    };
+    if let Some((below, base, default_branch)) = closed_below {
+        return Err(PrError::OffDefault(format!(
+            "{} is stacked on {base}, whose pull request {below} was closed without merging. \
+             Its branch still carries {below}'s commits: rebase it onto {default_branch} \
+             without them and change its base to {default_branch}, retarget it to \
+             {default_branch} as it is to keep them, or close it.",
             pr.url
         )));
     }

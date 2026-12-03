@@ -261,6 +261,21 @@ impl NativeVerify {
             .map_err(core)
     }
 
+    /// `url` is stacked on `base`, whose pull request `below` was closed
+    /// unmerged: record it, which wakes the coordinator to decide.
+    pub async fn base_closed(
+        &self,
+        ws: &WorkspaceRef,
+        task: Option<&TaskId>,
+        closed: &quark_verify::BaseClosed,
+    ) -> Result<(), EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
+        self.merge
+            .record_base_closed(&project, task, closed)
+            .await
+            .map_err(core)
+    }
+
     /// Record the merge first: a lost completion is retried, a lost record
     /// would leave the coordinator waiting. The task completes once none of
     /// its other pull requests is still open.

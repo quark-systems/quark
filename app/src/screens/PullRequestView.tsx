@@ -16,7 +16,7 @@ import { StandingApproval } from "../components/StandingApproval";
 import { EvidencePanel, EvidenceSummary } from "../components/Evidence";
 import { Unavailable } from "../components/Unavailable";
 import { useAutoGrow } from "../components/Composer";
-import { evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks, stackedOn } from "../prs";
+import { closedBelow, evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks, stackedOn } from "../prs";
 import { useDraft } from "../drafts";
 
 /** One PR; given a project it sits in that project's Pull requests tab and leads back to it. */
@@ -134,6 +134,12 @@ function EvidenceBadge({ ev }: { ev: Evidence }) {
 
 // ---- merge ----
 
+/** The PR below this one that was closed without merging, leaving its base abandoned. */
+function useClosedBelow(pr: PullRequest): PullRequest | null {
+  const all = useStore((s) => s.pullRequests);
+  return useMemo(() => closedBelow(pr, Object.values(all)), [pr, all]);
+}
+
 /** The open PR this one is stacked on, from the PRs the daemon tracks. */
 function useStackedOn(pr: PullRequest): PullRequest | null {
   const all = useStore((s) => s.pullRequests);
@@ -151,7 +157,7 @@ function PrActions({ pr }: { pr: PullRequest }) {
   const busy = useStore((s) => s.merges[pr.id]?.busy ?? false);
   const [confirming, setConfirming] = useState(false);
   const [closing, setClosing] = useState(false);
-  const blocker = mergeBlocker(pr, useStackedOn(pr));
+  const blocker = mergeBlocker(pr, useStackedOn(pr), useClosedBelow(pr));
 
   useEffect(() => {
     if (!confirming && !closing) return;

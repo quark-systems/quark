@@ -109,6 +109,8 @@ const NEEDS: Record<string, [label: string, tone: WakeItem["tone"]]> = {
   "pick an agent": ["Pick an agent", "needs-you"],
   "spawn failed": ["Could not start", "failed"],
   "host unhealthy": ["Host unhealthy", "failed"],
+  "not landed": ["Not landed", "needs-you"],
+  "base closed": ["Base closed", "needs-you"],
   policy: ["Update", "idle"],
 };
 

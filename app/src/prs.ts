@@ -75,10 +75,14 @@ export function countByState(prs: PullRequest[], projectId: string | null): Reco
  * Why Merge is not a plain click, or null when the PR is ready. `hard` blockers are ones the
  * daemon's guarded merge refuses (not open, conflicting, not green); a soft one needs a second click.
  */
-export function mergeBlocker(pr: PullRequest, below?: PullRequest | null): { reason: string; hard: boolean } | null {
+export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closedBelow?: PullRequest | null): { reason: string; hard: boolean } | null {
   if (pr.state === "draft") return { reason: "This PR is a draft.", hard: true };
   if (pr.state !== "open") return { reason: `This PR is ${pr.state}.`, hard: true };
   if (below) return { reason: `Stacked on #${below.number}: merge that one first.`, hard: true };
+  if (closedBelow) return {
+    reason: `Stacked on #${closedBelow.number}, which was closed without merging: rebase this onto the default branch, retarget it, or close it.`,
+    hard: true,
+  };
   if (pr.mergeable === "conflicting") return { reason: "This PR has merge conflicts.", hard: true };
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
@@ -97,6 +101,21 @@ export function stackedOn(pr: PullRequest, all: Iterable<PullRequest>): PullRequ
       && (p.state === "open" || p.state === "draft")) return p;
   }
   return null;
+}
+
+/**
+ * The PR below `pr` that was closed without merging, when none of its base branch's PRs merged or is still open:
+ * the base was abandoned, and Quark leaves rebasing, retargeting or closing `pr` to a person or the coordinator.
+ */
+export function closedBelow(pr: PullRequest, all: Iterable<PullRequest>): PullRequest | null {
+  if (!pr.base_ref) return null;
+  let closed: PullRequest | null = null;
+  for (const p of all) {
+    if (p.id === pr.id || p.project_id !== pr.project_id || p.repo !== pr.repo || p.head_ref !== pr.base_ref) continue;
+    if (p.state !== "closed") return null;
+    closed ??= p;
+  }
+  return closed;
 }
 
 /** A task's PRs bottom of the stack first: each after the one whose head branch it is based on, otherwise oldest first. */

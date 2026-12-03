@@ -1517,3 +1517,61 @@ async fn a_pull_request_on_a_merged_base_is_flagged_and_not_merged() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "off_default_branch");
 }
+
+/// When the pull request below a stacked one closes unmerged, Quark does
+/// not retarget the one above (Matt, 2026-12-03): its worker is not told
+/// to, the coordinator is told once, and a merge says what to decide.
+#[tokio::test]
+async fn a_pull_request_on_a_closed_base_is_flagged_for_the_coordinator() {
+    let h = stacked().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let child = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["url"] == URL)
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut closed = forge_pr(PullRequestState::Closed, CheckStatus::Success);
+    closed.head_ref = Some("w1".into());
+    closed.closed_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(PARENT, closed);
+    h.center.refresh().await;
+    h.center.refresh().await;
+
+    let writes = h.engine.writes();
+    assert!(
+        !writes.iter().any(
+            |w| matches!(w, StubWrite::Message { task_id, .. } if task_id == "ship-pr-center")
+        ),
+        "{writes:?}"
+    );
+    let flagged: Vec<_> = writes
+        .into_iter()
+        .filter(|w| matches!(w, StubWrite::PullRequestBaseClosed { .. }))
+        .collect();
+    assert_eq!(
+        flagged,
+        vec![StubWrite::PullRequestBaseClosed {
+            task_id: Some("ship-pr-center".into()),
+            url: URL.into(),
+            base: "w1".into(),
+            below: PARENT.into(),
+        }]
+    );
+
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{child}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "off_default_branch");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("closed without merging"), "{message}");
+}

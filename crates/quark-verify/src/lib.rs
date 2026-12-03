@@ -23,7 +23,7 @@ pub mod rules;
 pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
 pub use merge::{
-    GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded,
+    BaseClosed, GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded,
     COORDINATOR_CHANGE,
 };
 pub use pipeline::{
@@ -47,6 +47,10 @@ pub mod kinds {
     /// nothing will carry its change on: it never landed. Payload:
     /// [`crate::Stranded`].
     pub const STRANDED: &str = "verify.stranded";
+    /// A stacked pull request whose base branch's own pull request was
+    /// closed without merging: its base is gone, and only a person or the
+    /// coordinator knows whether to rebase, retarget or close it.
+    pub const BASE_CLOSED: &str = "verify.base_closed";
     /// Standing approval was set for a repo. Payload:
     /// [`crate::StandingApproval`].
     pub const STANDING_APPROVAL: &str = "verify.standing_approval";

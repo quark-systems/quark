@@ -123,6 +123,19 @@ pub struct Stranded {
     pub default_branch: String,
 }
 
+/// Payload of a [`kinds::BASE_CLOSED`] event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaseClosed {
+    /// The stacked pull request, still open.
+    pub pull_request: String,
+    /// Its base branch.
+    pub base: String,
+    /// The base branch's own pull request, closed without merging.
+    pub below: String,
+    /// The repository's default branch.
+    pub default_branch: String,
+}
+
 /// Payload of a [`kinds::MERGED`] event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Merged {
@@ -469,6 +482,26 @@ impl GuardedMerge {
             task.cloned(),
             kinds::STRANDED,
             stranded,
+        )?;
+        self.log.append(event).await?;
+        Ok(())
+    }
+
+    /// Record that `closed.pull_request`'s base was abandoned, which wakes
+    /// the coordinator. Quark does not retarget it: the branch still holds
+    /// the closed pull request's commits.
+    pub async fn record_base_closed(
+        &self,
+        project: &ProjectId,
+        task: Option<&TaskId>,
+        closed: &BaseClosed,
+    ) -> Result<()> {
+        let event = NewEvent::typed(
+            self.host.clone(),
+            project.clone(),
+            task.cloned(),
+            kinds::BASE_CLOSED,
+            closed,
         )?;
         self.log.append(event).await?;
         Ok(())

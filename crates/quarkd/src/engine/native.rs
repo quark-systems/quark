@@ -520,6 +520,30 @@ impl EngineAdapter for NativeEngine {
             .await
     }
 
+    async fn pull_request_base_closed(
+        &self,
+        ws: &WorkspaceRef,
+        task: Option<&str>,
+        url: &str,
+        base: &str,
+        below: &str,
+        default_branch: &str,
+    ) -> Result<(), EngineError> {
+        let task = task.map(task_id).transpose()?;
+        self.verify
+            .base_closed(
+                ws,
+                task.as_ref(),
+                &quark_verify::BaseClosed {
+                    pull_request: url.to_string(),
+                    base: base.to_string(),
+                    below: below.to_string(),
+                    default_branch: default_branch.to_string(),
+                },
+            )
+            .await
+    }
+
     async fn pull_requests_closed(
         &self,
         ws: &WorkspaceRef,

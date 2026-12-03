@@ -46,7 +46,8 @@ pub use credentials::CredentialRow;
 pub use failover::is_daemon_decision;
 pub use memory::{NewProposal, PendingLearning};
 pub use pull_requests::{
-    artifact_id, artifact_path, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget, StrandedMerge,
+    artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
+    StrandedMerge,
 };
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
 

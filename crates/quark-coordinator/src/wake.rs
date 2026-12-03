@@ -48,6 +48,9 @@ pub enum Need {
     /// A pull request merged into a branch other than the default, and its
     /// change will not reach the default branch.
     Stranded,
+    /// A stacked pull request's base pull request was closed without
+    /// merging: rebase, retarget or close the one above is a judgment call.
+    BaseClosed,
     /// An occasion a Project's away policy routes to the coordinator
     /// although the default does not (progress, paused, stale, a rule that
     /// fired).
@@ -84,6 +87,7 @@ impl Need {
             Need::Answered => "answered",
             Need::Merged => "merged",
             Need::Stranded => "not landed",
+            Need::BaseClosed => "base closed",
             Need::Policy => "policy",
         }
     }
@@ -202,6 +206,34 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
                 "{task_prefix}{pr} merged into {base}, not {default}, and nothing will carry \
                  it to {default}: its change is not on {default}. Work waiting on it cannot \
                  start yet. Start a task to land the change on {default}."
+            ),
+            by_event(),
+        ));
+    }
+    // `quark_verify::kinds::BASE_CLOSED`: the pull request below a stacked
+    // one was closed unmerged. Quark does not retarget it.
+    if kind == "verify.base_closed" {
+        let field = |name: &str| {
+            e.payload
+                .get(name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        let (pr, base, below, default) = (
+            field("pull_request"),
+            field("base"),
+            field("below"),
+            field("default_branch"),
+        );
+        return Some(item(
+            Need::BaseClosed,
+            format!(
+                "{task_prefix}{pr} is stacked on {base}, whose pull request {below} was closed \
+                 without merging. Its branch still carries {below}'s commits, so it cannot \
+                 merge as it is. Decide: rebase it onto {default} without them (git rebase \
+                 --onto) and change its base to {default}, keep them by retargeting it to \
+                 {default} as it is, or close it."
             ),
             by_event(),
         ));
@@ -445,6 +477,29 @@ mod tests {
             "{}",
             m.summary
         );
+    }
+
+    #[test]
+    fn a_stacked_pull_request_on_a_closed_base_wakes_to_decide() {
+        let m = judgment(
+            &ev(
+                11,
+                Some("t1"),
+                "verify.base_closed",
+                json!({"pull_request": "https://x/pr/2", "base": "w1", "below": "https://x/pr/1", "default_branch": "main"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::BaseClosed);
+        assert!(
+            m.summary.starts_with(
+                "t1: https://x/pr/2 is stacked on w1, whose pull request https://x/pr/1 was closed"
+            ),
+            "{}",
+            m.summary
+        );
+        assert!(m.summary.contains("or close it"), "{}", m.summary);
     }
 
     #[test]

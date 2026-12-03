@@ -101,6 +101,16 @@ pub(super) const TASK_LANDED: &str = concat!(
     "))))"
 );
 
+/// SQL, with `below` a pull request whose head is `pr`'s base: `pr` is
+/// stacked off the default branch, `below` was closed without merging, and
+/// no pull request of that branch merged or is still open.
+const BELOW_CLOSED: &str = "pr.default_branch IS NOT NULL AND pr.base_ref IS NOT NULL
+    AND pr.base_ref <> pr.default_branch AND below.state = 'closed'
+    AND NOT EXISTS (SELECT 1 FROM pull_requests other
+        WHERE other.project_id = pr.project_id AND other.repo = pr.repo
+          AND other.head_ref = pr.base_ref AND other.id <> pr.id
+          AND other.state IN ('open', 'draft', 'merged'))";
+
 /// SQL: the pull request `pr` merged into another branch and its change
 /// will not reach the default branch: no pull request of that branch is
 /// still open to carry it there.
@@ -125,6 +135,20 @@ pub struct StrandedMerge {
     /// The owning task's engine id, when a task owns it.
     pub task: Option<String>,
     pub workspace_path: Option<String>,
+}
+
+/// An open pull request whose base branch's own pull request was closed
+/// without merging, and none merged or is still open: its base was
+/// abandoned. Quark flags it and leaves the fix to a person or the
+/// coordinator (Matt, 2026-12-03), since its branch still carries the
+/// closed pull request's commits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BaseClosed {
+    pub owner: PrOwner,
+    pub base: String,
+    /// The closed pull request below it.
+    pub below: String,
+    pub default_branch: String,
 }
 
 /// An open pull request whose base branch's own pull request already
@@ -681,7 +705,7 @@ impl Store {
                    AND EXISTS (SELECT 1 FROM pull_requests parent
                        WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
                          AND parent.head_ref = pr.base_ref
-                         AND parent.state IN ('merged', 'closed'))
+                         AND parent.state = 'merged')
                  ORDER BY pr.created_at, pr.id",
             )?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -696,6 +720,54 @@ impl Store {
                 })
             })
             .collect()
+    }
+
+    /// Open pull requests whose base was abandoned (see [`BaseClosed`]).
+    pub fn base_closed(&self) -> Result<Vec<BaseClosed>> {
+        let rows: Vec<(String, String, String, String)> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT pr.id, pr.base_ref, below.url, pr.default_branch FROM pull_requests pr
+                 JOIN pull_requests below
+                   ON below.project_id = pr.project_id AND below.repo = pr.repo
+                  AND below.head_ref = pr.base_ref AND below.id <> pr.id
+                 WHERE pr.state IN ('open', 'draft') AND {BELOW_CLOSED}
+                 ORDER BY pr.created_at, pr.id, below.created_at"
+            ))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })?;
+        let mut seen = std::collections::HashSet::new();
+        rows.into_iter()
+            .filter(|(id, ..)| seen.insert(id.clone()))
+            .map(|(id, base, below, default_branch)| {
+                Ok(BaseClosed {
+                    owner: self.pull_request_owner(&id)?,
+                    base,
+                    below,
+                    default_branch,
+                })
+            })
+            .collect()
+    }
+
+    /// The closed pull request below `id` when its base was abandoned (see
+    /// [`BaseClosed`]), with the base and default branch.
+    pub fn closed_below(&self, id: &str) -> Result<Option<(String, String, String)>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "SELECT below.url, pr.base_ref, pr.default_branch FROM pull_requests pr
+                     JOIN pull_requests below
+                       ON below.project_id = pr.project_id AND below.repo = pr.repo
+                      AND below.head_ref = pr.base_ref AND below.id <> pr.id
+                     WHERE pr.id = ?1 AND {BELOW_CLOSED}
+                     ORDER BY below.created_at LIMIT 1"
+                ),
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?)
+        })
     }
 
     /// The branch the pull request merges into and the repository's default

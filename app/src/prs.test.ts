@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PullRequest } from "./api";
 import { applyEvent, initialState } from "./store";
-import { caseCounts, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
+import { caseCounts, closedBelow, countByState, evidenceOutcome, filterPrs, formatBytes, formatMs, mergeBlocker, sortCases, sortChecks, stackedOn, stackOrder, traceViewerUrl } from "./prs";
 import { anchorOf } from "./components/diff/model";
 
 const pr = (over: Partial<PullRequest> = {}): PullRequest => ({
@@ -62,6 +62,15 @@ describe("PR helpers", () => {
     expect(stackedOn(bottom, [bottom, top])).toBeNull();
     expect(stackedOn(top, [{ ...bottom, state: "merged" }, top])).toBeNull();
     expect(mergeBlocker(top, bottom)).toEqual({ reason: "Stacked on #20: merge that one first.", hard: true });
+    // The PR below closed unmerged: flagged, not retargeted.
+    const closed = { ...bottom, state: "closed" as const };
+    expect(closedBelow(top, [closed, top])?.id).toBe("b20");
+    expect(closedBelow(top, [closed, { ...bottom, id: "b22", state: "open" as const }, top])).toBeNull();
+    expect(closedBelow(top, [{ ...bottom, state: "merged" as const }, top])).toBeNull();
+    expect(mergeBlocker(top, null, closed)).toEqual({
+      reason: "Stacked on #20, which was closed without merging: rebase this onto the default branch, retarget it, or close it.",
+      hard: true,
+    });
     expect(stackOrder([top, bottom]).map((p) => p.number)).toEqual([20, 21]);
   });
   it("puts failing checks first", () => {
