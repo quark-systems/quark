@@ -8,12 +8,17 @@ use quark_core::TaskEvent;
 use quark_systems::TaskState;
 
 /// The transitions one worker message asks for, in order. The supervisor
-/// records them until the machine refuses one.
+/// records them until the machine refuses one. A finished task's worker
+/// changes nothing: a late `done` must not turn a cancel or a failure into
+/// done (only a merge lands such a task).
 pub fn message_transitions(
     state: TaskState,
     open_decisions: &BTreeSet<String>,
     message: &WorkerMessage,
 ) -> Vec<TaskEvent> {
+    if state.is_finished() {
+        return Vec::new();
+    }
     let paused = matches!(state, TaskState::Blocked | TaskState::Paused);
     let mut events = Vec::new();
     match message {
@@ -105,5 +110,11 @@ mod tests {
             message_transitions(TaskState::Running, &BTreeSet::new(), &plain),
             vec![TaskEvent::Completed]
         );
+        // A late `done` from a cancelled or failed task's worker is not a
+        // landing.
+        for s in [TaskState::Cancelled, TaskState::Failed, TaskState::Done] {
+            assert!(message_transitions(s, &BTreeSet::new(), &plain).is_empty());
+            assert!(message_transitions(s, &BTreeSet::new(), &done).is_empty());
+        }
     }
 }

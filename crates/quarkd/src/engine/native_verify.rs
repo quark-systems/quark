@@ -64,15 +64,10 @@ impl NativeVerify {
             .into_iter()
             .find(|(_, w)| &w.task == task)
             .ok_or_else(|| EngineError::TaskNotFound(task.to_string()))?;
-        if !matches!(
-            record.state,
-            TaskState::InReview | TaskState::Running | TaskState::Done
-        ) {
-            return Err(EngineError::Invalid(format!(
-                "task {task} is {}, so its pull request is not merged",
-                record.state.as_str()
-            )));
-        }
+        // A pull request outlives its task: one a cancelled, failed or
+        // blocked task left open still merges, and the merge lands the
+        // task. Refusing it would strand the pull request, as no other
+        // state ever comes back to it.
         let opened = task_pull_requests(&record);
         if !opened.is_empty() && !opened.iter().any(|pr| pr == url) {
             return Err(EngineError::Invalid(format!(
@@ -142,8 +137,9 @@ impl NativeVerify {
 
     /// The forge reports `url` merged outside [`Self::merge`]: mark the task
     /// landed and record the merge, so the coordinator wakes for it as it
-    /// does for its own merges. A task that is gone, already finished, or
-    /// that opened another pull request is left alone.
+    /// does for its own merges. A cancelled or failed task lands too, as
+    /// [`Self::merge`] lands it. A task that is gone, already done, or that
+    /// opened another pull request is left alone.
     pub async fn merged_outside(
         &self,
         supervisor: &Supervisor,
@@ -162,7 +158,8 @@ impl NativeVerify {
             return Ok(());
         };
         let opened = task_pull_requests(&record);
-        if record.state.is_finished() || (!opened.is_empty() && !opened.iter().any(|pr| pr == url))
+        if record.state == TaskState::Done
+            || (!opened.is_empty() && !opened.iter().any(|pr| pr == url))
         {
             return Ok(());
         }

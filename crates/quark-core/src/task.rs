@@ -26,7 +26,9 @@ pub enum TaskEvent {
     Resumed,
     /// A pull request or ready branch is up for review.
     InReview { pull_request: Option<String> },
-    /// The work landed (merged, or the report was delivered).
+    /// The work landed (merged, or the report was delivered). A merge
+    /// lands a failed or cancelled task too: its pull request outlived it,
+    /// and the forge says the work is in.
     Completed,
     /// The work failed; the worktree is kept.
     Failed { reason: String },
@@ -58,6 +60,7 @@ pub trait TaskMachine: Send + Sync {
 /// | `Running`, `NeedsDecision`, `InReview` | `InReview` | `InReview` (a later pull request) |
 /// | `InReview` | `Completed` | `Done` |
 /// | `Running`, `NeedsDecision` | `Completed` | `Done` (reports, local-only) |
+/// | `Blocked`, `Paused`, `Failed`, `Cancelled` | `Completed` | `Done` (its pull request merged anyway) |
 /// | any but `Done`, `Failed`, `Cancelled` | `Failed` | `Failed` |
 /// | any but `Done`, `Failed`, `Cancelled` | `Cancelled` | `Cancelled` |
 #[derive(Debug, Clone, Copy, Default)]
@@ -96,6 +99,13 @@ impl TaskMachine for ReferenceMachine {
                 Some(S::InReview)
             }
             (S::InReview | S::Running | S::NeedsDecision, TaskEvent::Completed) => Some(S::Done),
+            // A pull request outlives its task: merged after the task
+            // failed, was cancelled or stopped, the work still landed.
+            // Workers' own messages never complete a finished task (see
+            // `quark_supervisor::rules`); only a merge does.
+            (S::Blocked | S::Paused | S::Failed | S::Cancelled, TaskEvent::Completed) => {
+                Some(S::Done)
+            }
             (_, TaskEvent::Failed { .. }) if !ended => Some(S::Failed),
             (_, TaskEvent::Cancelled) if !ended => Some(S::Cancelled),
             _ => None,
@@ -230,6 +240,31 @@ mod tests {
         ]
         .concat();
         assert_eq!(run(&again), Ok(TaskState::Cancelled));
+    }
+
+    #[test]
+    fn a_merge_lands_a_cancelled_or_failed_task() {
+        let started = [
+            TaskEvent::Queued { title: "t".into() },
+            TaskEvent::Started {
+                generation: "1".into(),
+            },
+            TaskEvent::InReview {
+                pull_request: Some("https://github.com/o/r/pull/1".into()),
+            },
+        ];
+        for end in [
+            TaskEvent::Cancelled,
+            TaskEvent::Failed {
+                reason: "crash".into(),
+            },
+        ] {
+            let s = run(&[&started[..], &[end, TaskEvent::Completed]].concat());
+            assert_eq!(s, Ok(TaskState::Done));
+        }
+        // Done stays done.
+        let twice = run(&[&started[..], &[TaskEvent::Completed, TaskEvent::Completed]].concat());
+        assert!(twice.is_err());
     }
 
     #[test]

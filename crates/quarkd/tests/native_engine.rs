@@ -422,6 +422,74 @@ fn sha(dir: &std::path::Path, rev: &str) -> String {
     common::git(dir, &["rev-parse", rev]).trim().to_string()
 }
 
+/// A cancelled task's pull request is not stranded: a person can still
+/// merge it, and the merge lands the task (quark: "task ... is cancelled,
+/// so its pull request is not merged").
+#[tokio::test]
+async fn a_cancelled_tasks_pull_request_still_merges_and_lands_it() {
+    use quark_verify::health::CheckRun;
+    use quark_verify::{FakeForge, PullHead, PullState};
+
+    let env = Env::new();
+    let origin = env.dir.path().join("origin.git");
+    common::git(
+        env.dir.path(),
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    common::git(
+        &env.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    common::git(&env.repo, &["push", "-q", "origin", "main"]);
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let forge = Arc::new(FakeForge::new());
+    let engine = NativeEngine::with_forge(env.log(), sup.clone(), forge.clone());
+    let ws = ws(&env);
+
+    sup.spawn(env.request("t1")).await.unwrap();
+    engine.send_message(&ws, "t1", "commit").await.unwrap();
+    eventually("a commit", async || {
+        sha(&env.repo, "quark/t1") != sha(&env.repo, "main")
+    })
+    .await;
+    common::git(&env.repo, &["push", "-q", "origin", "quark/t1"]);
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    engine
+        .control(&ws, "t1", &TaskControl::Cancel)
+        .await
+        .unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Cancelled);
+
+    let url = "https://github.com/o/r/pull/7";
+    let (main, head) = (sha(&env.repo, "main"), sha(&env.repo, "quark/t1"));
+    let green = || vec![CheckRun::new(1, "ci", "completed", Some("success"))];
+    forge.set_tip("o/r", "main", &main);
+    forge.set_checks(&main, green(), vec![]);
+    forge.set_checks(&head, green(), vec![]);
+    forge.set_behind(&main, &head, 0);
+    forge.set_pull(
+        "o/r",
+        7,
+        PullHead {
+            sha: head.clone(),
+            branch: "quark/t1".into(),
+            base: "main".into(),
+            state: PullState::Open,
+        },
+    );
+
+    engine
+        .merge_pull_request(&ws, "t1", url, None)
+        .await
+        .unwrap();
+    assert_eq!(forge.merges().len(), 1);
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Done);
+}
+
 #[tokio::test]
 async fn merges_through_the_gates_and_the_guard_then_lands_the_task() {
     use quark_systems::GateState;

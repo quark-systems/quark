@@ -516,7 +516,8 @@ impl Store {
 
     /// Open pull requests of Projects with standing approval that are ready
     /// to merge: not a draft, mergeable, every check passed and no review
-    /// holding them.
+    /// holding them. A cancelled task's pull request waits for a person:
+    /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
@@ -526,6 +527,8 @@ impl Store {
                    AND pr.review_decision IN ('approved', 'none')
                    AND pr.task_id IS NOT NULL AND pr.sync_error IS NULL
                    AND (pr.default_branch IS NULL OR pr.base_ref = pr.default_branch)
+                   AND NOT EXISTS (SELECT 1 FROM tasks t
+                       WHERE t.id = pr.task_id AND t.state = 'cancelled')
                  ORDER BY pr.created_at, pr.id",
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
@@ -1184,6 +1187,28 @@ mod tests {
 
     const URL: &str = "https://github.com/quark-systems/quark/pull/16";
 
+    fn pr_snapshot(state: TaskState) -> FleetSnapshot {
+        FleetSnapshot {
+            tasks: vec![EngineTask {
+                id: "ship-pr-center".into(),
+                title: "PR center".into(),
+                kind: None,
+                state,
+                state_note: None,
+                state_source: None,
+                harness: None,
+                pull_request_url: Some(URL.into()),
+                pull_request_urls: Vec::new(),
+                terminal: None,
+                worktree: None,
+                worktree_at: None,
+                host: None,
+                unhealthy: None,
+                unanswered_since: None,
+            }],
+        }
+    }
+
     fn store_with_pr() -> (Store, String) {
         let store = Store::open_in_memory().unwrap();
         let p = store
@@ -1193,28 +1218,7 @@ mod tests {
             })
             .unwrap();
         store
-            .apply_snapshot(
-                &p.id,
-                &FleetSnapshot {
-                    tasks: vec![EngineTask {
-                        id: "ship-pr-center".into(),
-                        title: "PR center".into(),
-                        kind: None,
-                        state: TaskState::InReview,
-                        state_note: None,
-                        state_source: None,
-                        harness: None,
-                        pull_request_url: Some(URL.into()),
-                        pull_request_urls: Vec::new(),
-                        terminal: None,
-                        worktree: None,
-                        worktree_at: None,
-                        host: None,
-                        unhealthy: None,
-                        unanswered_since: None,
-                    }],
-                },
-            )
+            .apply_snapshot(&p.id, &pr_snapshot(TaskState::InReview))
             .unwrap();
         (store, p.id)
     }
@@ -1674,6 +1678,29 @@ mod tests {
 
         store
             .apply_forge_pr(&id, &forge_pr(CheckStatus::Failure))
+            .unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+    }
+
+    #[test]
+    fn standing_approval_leaves_a_cancelled_tasks_pull_request_to_a_person() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_forge_pr(&id, &forge_pr(CheckStatus::Success))
+            .unwrap();
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
+        store
+            .apply_snapshot(&project_id, &pr_snapshot(TaskState::Cancelled))
             .unwrap();
         assert!(store.standing_approval_ready().unwrap().is_empty());
     }
