@@ -33,7 +33,7 @@ A `404` with an `ErrorBody` is a real "not found".
 | Persona packs | `GET /v1/personas`, `PUT /v1/personas/default`, `GET/PUT /v1/projects/{id}/persona` | N10 |
 | PR files | `GET /v1/pull-requests/{id}/files?path=&side=base\|head` | quark-e4v |
 | PR conversation | `PullRequest.body`, `GET /v1/pull-requests/{id}/comments` (`PrConversation`), `comment.updated` events | quark-ual |
-| PR center | `GET /v1/pull-requests`, `GET /v1/pull-requests/{id}`, `/diff`, `POST .../{id}/comments`, `POST .../{id}:merge`, `PATCH /v1/projects/{id}` `{standing_approval}`, `pr.updated`, `check.updated`, `review.updated` events; `GET .../{id}/evidence/artifacts/{artifact_id}` | quark#16, quark#20 |
+| PR center | `GET /v1/pull-requests`, `GET /v1/pull-requests/{id}`, `/diff`, `POST .../{id}/comments`, `POST .../{id}:merge`, `POST .../{id}:close`, `PATCH /v1/projects/{id}` `{standing_approval}`, `pr.updated`, `check.updated`, `review.updated` events; `GET .../{id}/evidence/artifacts/{artifact_id}` | quark#16, quark#20 |
 | Project settings | `GET/PATCH /v1/projects/{id}/settings` (`ProjectSettings`, `UpdateProjectSettings`) | D1 Dashboard: Settings |
 | Project icon | `PATCH /v1/projects/{id}` `{icon, icon_color}` (an empty string clears one); `Project.icon`, `icon_color` | project icons |
 | Project metrics | `GET /v1/projects/{id}/metrics?days=` (`ProjectMetrics`) | D3 Dashboard: Metrics |

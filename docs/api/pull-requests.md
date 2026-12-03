@@ -10,8 +10,10 @@ Traces, screenshots and logs are served at `/v1/pull-requests/{id}/evidence/arti
 ## Comments and merges
 
 - `POST /v1/pull-requests/{id}/comments` sends a review comment to the owning worker as a steering message.
-- `POST /v1/pull-requests/{id}:merge` runs the engine's guarded merge: rebase onto the base branch, re-verify, check main's health, then merge exactly the verified head ([Verification and merge](../engine/verify.md)).
-- A Project's `standing_approval` merges its green pull requests without asking.
+- `POST /v1/pull-requests/{id}:merge` runs the engine's guarded merge: rebase onto the base branch, re-verify, check main's health, then merge exactly the verified head ([Verification and merge](../engine/verify.md)). It works whatever state the owning task is in: a cancelled, failed, blocked or paused task's pull request still merges, and the merge marks the task done. A pull request no task owns (one the coordinator opened itself) merges from the workspace's checkout of its repo.
+- `POST /v1/pull-requests/{id}:close` closes a pull request without merging it, whatever its task's state.
+- A task in review whose every pull request was closed without merging is marked failed, which wakes its coordinator.
+- A Project's `standing_approval` merges its green pull requests without asking, except those of cancelled tasks and those no task owns.
 
 ## Events
 

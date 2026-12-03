@@ -22,7 +22,10 @@ pub mod rules;
 
 pub use forge::{FakeForge, Forge, GhForge, MergeMethod, PullHead, PullState};
 pub use guard::{EpisodeChange, GuardDecision, NativeGuard, Override, Target};
-pub use merge::{GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded};
+pub use merge::{
+    GuardedMerge, LandRequest, Landing, Merged, Outcome, StandingApproval, Stranded,
+    COORDINATOR_CHANGE,
+};
 pub use pipeline::{
     check_log, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate, JourneysGate,
     NativePipeline, PipelineTarget, RepoGates, GATES_SCHEMA, LEGACY_GATES_SCHEMA,

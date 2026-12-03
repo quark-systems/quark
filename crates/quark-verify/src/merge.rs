@@ -44,7 +44,10 @@ use crate::rules::Reason;
 #[derive(Debug, Clone)]
 pub struct LandRequest {
     pub project: ProjectId,
-    pub task: TaskId,
+    /// The task that opened the pull request; `None` for one no task owns
+    /// (the coordinator opened it itself). Its merge is recorded with no
+    /// task, which wakes the coordinator all the same.
+    pub task: Option<TaskId>,
     /// The GitHub pull request URL.
     pub pull_request: String,
     pub method: MergeMethod,
@@ -56,6 +59,9 @@ pub struct LandRequest {
     /// Where the gates run and leave their logs.
     pub scratch: PathBuf,
 }
+
+/// The task name a [`LandRequest`] with no task is verified under.
+pub const COORDINATOR_CHANGE: &str = "coordinator";
 
 /// How an attempt ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -239,7 +245,13 @@ impl GuardedMerge {
         }
         let mut change = Change {
             project: req.project.clone(),
-            task: req.task.clone(),
+            // A pull request no task owns is verified under the
+            // coordinator's name; only the guard's records and the scratch
+            // directory carry it.
+            task: req
+                .task
+                .clone()
+                .unwrap_or_else(|| TaskId::new(COORDINATOR_CHANGE)),
             pull_request: Some(req.pull_request.clone()),
             branch: pull.branch.clone(),
             head: pull.sha.clone(),
@@ -371,7 +383,7 @@ impl GuardedMerge {
         let event = NewEvent::typed(
             self.host.clone(),
             req.project.clone(),
-            Some(req.task.clone()),
+            req.task.clone(),
             kinds::MERGED,
             &merged,
         )?;
@@ -619,7 +631,7 @@ mod tests {
         fn request(&self, check: &str) -> LandRequest {
             LandRequest {
                 project: "p".into(),
-                task: "t1".into(),
+                task: Some("t1".into()),
                 pull_request: URL.into(),
                 method: MergeMethod::Squash,
                 checkout: self.checkout.clone(),

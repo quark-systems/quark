@@ -635,6 +635,13 @@ pub async fn close(
     sync(store, forge, &pr.id, &pr.url).await
 }
 
+/// Where a merge goes: the owning task, or the Project's workspace for a
+/// pull request no task owns.
+enum Target {
+    Task(WorkspaceRef, String),
+    Untasked(WorkspaceRef),
+}
+
 /// Merges through the engine, then reads the result back from the forge.
 pub async fn merge(
     store: &Arc<Store>,
@@ -643,8 +650,27 @@ pub async fn merge(
     owner: &PrOwner,
     method: Option<quark_systems::MergeMethod>,
 ) -> Result<PullRequest, PrError> {
-    let (ws, task) = owner_target(owner)?;
     let pr = &owner.pull_request;
+    let target = match owner_target(owner) {
+        Ok((ws, task)) => Target::Task(ws, task),
+        // No task owns it (the coordinator opened it itself): it merges
+        // through the same guarded merge from its Project's workspace.
+        Err(_) if owner.task.is_none() => {
+            let store = store.clone();
+            let project_id = pr.project_id.clone();
+            let project = tokio::task::spawn_blocking(move || store.get_project(&project_id))
+                .await
+                .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))??;
+            let root = project.workspace_path.ok_or(PrError::NoOwner(
+                "the pull request's Project has no workspace attached",
+            ))?;
+            Target::Untasked(WorkspaceRef {
+                project_id: pr.project_id.clone(),
+                root: root.into(),
+            })
+        }
+        Err(e) => return Err(e),
+    };
     let below = {
         let store = store.clone();
         let id = pr.id.clone();
@@ -674,9 +700,29 @@ pub async fn merge(
             pr.url
         )));
     }
-    engine
-        .merge_pull_request(&ws, &task, &pr.url, method)
-        .await?;
+    match target {
+        Target::Task(ws, task) => {
+            engine
+                .merge_pull_request(&ws, &task, &pr.url, method)
+                .await?
+        }
+        Target::Untasked(ws) => {
+            engine
+                .merge_untasked_pull_request(&ws, &pr.url, method)
+                .await?;
+            // The merge is recorded with no task, which already wakes the
+            // coordinator: the PR center need not tell it again.
+            let store = store.clone();
+            let id = pr.id.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || store.mark_merge_told(&id))
+                .await
+                .map_err(|e| StoreError::Invalid(e.to_string()))
+                .and_then(|r| r)
+            {
+                tracing::warn!(pr = %pr.url, error = %e, "merge not marked told");
+            }
+        }
+    }
     match sync(store, forge, &pr.id, &pr.url).await {
         Ok(pr) => Ok(pr),
         // Merged, but the read-back failed: report the last known state.

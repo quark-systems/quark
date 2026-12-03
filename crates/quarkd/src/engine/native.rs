@@ -500,6 +500,15 @@ impl EngineAdapter for NativeEngine {
             .await
     }
 
+    async fn merge_untasked_pull_request(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+    ) -> Result<(), EngineError> {
+        self.verify.merge_untasked(ws, url, method).await
+    }
+
     async fn pull_request_merged(
         &self,
         ws: &WorkspaceRef,

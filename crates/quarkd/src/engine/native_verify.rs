@@ -75,17 +75,77 @@ impl NativeVerify {
                 opened.join(", ")
             )));
         }
-        let checkout = worker.assignment.repo.clone();
+        let outcome = self
+            .land(ws, Some(task), worker.assignment.repo.clone(), url, method)
+            .await?;
+        match outcome {
+            Outcome::Merged { .. } => {
+                if record.state != TaskState::Done && self.rest_closed(&record, url).await {
+                    supervisor.complete(&project, task).await.map_err(core)?;
+                }
+                crate::clone_sync::after_merge(worker.assignment.repo.clone());
+                Ok(())
+            }
+            Outcome::AlreadyMerged => {
+                if record.state != TaskState::Done {
+                    self.land_outside(supervisor, &project, &record, url)
+                        .await?;
+                }
+                crate::clone_sync::after_merge(worker.assignment.repo.clone());
+                Ok(())
+            }
+            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+        }
+    }
+
+    /// Merge `url`, a pull request no task owns (the coordinator opened it
+    /// itself), through the same guarded merge. Its repo is the workspace's
+    /// checkout named like the pull request's repository, or its only one.
+    /// The merge is recorded with no task, which wakes the coordinator.
+    pub async fn merge_untasked(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+    ) -> Result<(), EngineError> {
+        let checkout = untasked_checkout(ws, url)?;
+        match self.land(ws, None, checkout.clone(), url, method).await? {
+            Outcome::Merged { .. } | Outcome::AlreadyMerged => {
+                crate::clone_sync::after_merge(checkout);
+                Ok(())
+            }
+            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
+        }
+    }
+
+    /// One guarded merge of `url` from `checkout`, with the repo's gates,
+    /// keeping the run's evidence under the task's (or the coordinator's)
+    /// verify directory.
+    async fn land(
+        &self,
+        ws: &WorkspaceRef,
+        task: Option<&TaskId>,
+        checkout: PathBuf,
+        url: &str,
+        method: Option<MergeMethod>,
+    ) -> Result<Outcome, EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
         let repo_name = checkout
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| EngineError::Invalid(format!("task {task} has no repo")))?;
+            .ok_or_else(|| EngineError::Invalid(format!("{url} has no repo checkout")))?;
         let gates = GatesConfig::load(&ws.root.join(GATES_CONFIG))
             .map_err(core)?
             .repos
             .remove(&repo_name)
             .unwrap_or_default();
-        let dir = task_dir(ws, task);
+        let dir = match task {
+            Some(t) => task_dir(ws, t),
+            None => ws
+                .root
+                .join(VERIFY_DIR)
+                .join(quark_verify::COORDINATOR_CHANGE),
+        };
         // Only the last run's logs are kept; its evidence lists them.
         let logs = quark_verify::logs_dir(&dir);
         if logs.exists() {
@@ -95,8 +155,8 @@ impl NativeVerify {
         let landing = self
             .merge
             .land(&LandRequest {
-                project: project.clone(),
-                task: task.clone(),
+                project,
+                task: task.cloned(),
                 pull_request: url.to_string(),
                 method: method.map(verify_method).unwrap_or_default(),
                 checkout,
@@ -115,24 +175,7 @@ impl NativeVerify {
             (Some(_), false) => remove_if_present(&dir.join(EVIDENCE))?,
             (None, _) => {}
         }
-        match landing.outcome {
-            Outcome::Merged { .. } => {
-                if record.state != TaskState::Done && self.rest_closed(&record, url).await {
-                    supervisor.complete(&project, task).await.map_err(core)?;
-                }
-                crate::clone_sync::after_merge(worker.assignment.repo.clone());
-                Ok(())
-            }
-            Outcome::AlreadyMerged => {
-                if record.state != TaskState::Done {
-                    self.land_outside(supervisor, &project, &record, url)
-                        .await?;
-                }
-                crate::clone_sync::after_merge(worker.assignment.repo.clone());
-                Ok(())
-            }
-            Outcome::Refused { reason, retry } => Err(EngineError::MergeRefused { reason, retry }),
-        }
+        Ok(landing.outcome)
     }
 
     /// The forge reports `url` merged outside [`Self::merge`]: mark the task
@@ -366,6 +409,23 @@ impl NativeVerify {
         super::listed_artifact(&e, path)?;
         Ok(task_dir(ws, task).join(path))
     }
+}
+
+/// The workspace checkout a pull request no task owns merges from: the
+/// repo named like the pull request's repository, else the workspace's only
+/// repo.
+fn untasked_checkout(ws: &WorkspaceRef, url: &str) -> Result<PathBuf, EngineError> {
+    let name = url
+        .split("/pull/")
+        .next()
+        .and_then(|repo| repo.rsplit('/').next())
+        .filter(|n| !n.is_empty());
+    if let Some(name) = name {
+        if let Ok(p) = super::native_dispatch_engine::source_repo(&ws.root, Some(name)) {
+            return Ok(p);
+        }
+    }
+    super::native_dispatch_engine::source_repo(&ws.root, None)
 }
 
 /// A non-empty relative path of normal components only.

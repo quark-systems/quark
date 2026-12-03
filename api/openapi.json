@@ -6032,6 +6032,67 @@
         }
       }
     },
+    "/v1/pull-requests/{id}:close": {
+      "post": {
+        "tags": [
+          "pull-requests"
+        ],
+        "summary": "Close a pull request without merging it.",
+        "description": "Works whatever state the owning task is in, and for pull requests no\ntask owns. A task whose every pull request ends closed, none merged, is\nmarked failed and its coordinator told. Returns the pull request as\nread from the forge after closing it.",
+        "operationId": "close",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pull request id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PullRequest"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The pull request is already merged or closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The forge failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/pull-requests/{id}:merge": {
       "post": {
         "tags": [

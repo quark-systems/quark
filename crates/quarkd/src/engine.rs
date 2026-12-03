@@ -431,6 +431,20 @@ pub trait EngineAdapter: Send + Sync {
         method: Option<MergeMethod>,
     ) -> Result<(), EngineError>;
 
+    /// Merge the pull request at `url`, one no task owns (the workspace's
+    /// coordinator opened it itself), through the same guarded merge. `Ok`
+    /// and errors as for [`EngineAdapter::merge_pull_request`].
+    async fn merge_untasked_pull_request(
+        &self,
+        _ws: &WorkspaceRef,
+        _url: &str,
+        _method: Option<MergeMethod>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Invalid(
+            "this engine merges only pull requests a task opened".into(),
+        ))
+    }
+
     /// The forge reports the pull request at `url`, which `task_id` opened,
     /// merged outside the engine's guarded merge: by a person on the forge,
     /// or by the worker itself. The engine marks the task landed and tells
@@ -814,6 +828,11 @@ pub enum StubWrite {
     },
     MergePullRequest {
         task_id: String,
+        url: String,
+        method: Option<MergeMethod>,
+    },
+    MergeUntaskedPullRequest {
+        project_id: String,
         url: String,
         method: Option<MergeMethod>,
     },
@@ -1240,6 +1259,23 @@ impl EngineAdapter for StubEngine {
         }
         self.accept(StubWrite::MergePullRequest {
             task_id: task_id.into(),
+            url: url.into(),
+            method,
+        })
+    }
+
+    async fn merge_untasked_pull_request(
+        &self,
+        ws: &WorkspaceRef,
+        url: &str,
+        method: Option<MergeMethod>,
+    ) -> Result<(), EngineError> {
+        *self.merge_attempts.lock().unwrap() += 1;
+        if let Some((reason, retry)) = self.merge_refusal.lock().unwrap().clone() {
+            return Err(EngineError::MergeRefused { reason, retry });
+        }
+        self.accept(StubWrite::MergeUntaskedPullRequest {
+            project_id: ws.project_id.clone(),
             url: url.into(),
             method,
         })
