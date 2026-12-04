@@ -13,7 +13,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 use crate::forge::Forge;
-use crate::health::{classify, green_checks};
+use crate::health::{classify, green_checks, ran_checks};
 use crate::kinds;
 use crate::rules::{
     dispatch_decision, merge_decision, observe, Decision, DispatchFacts, Episode, Freshness,
@@ -369,9 +369,12 @@ impl NativeGuard {
         };
         let _turn = self.turn.lock().await;
         let mut green = BTreeSet::new();
+        let mut ran = BTreeSet::new();
+        let mut settled = false;
         if o.status == MainStatus::Red {
             if let Ok((runs, statuses)) = self.forge.checks(&t.repo, &change.head).await {
                 green = green_checks(&runs, &statuses);
+                (ran, settled) = ran_checks(&runs, &statuses);
             }
         }
         let facts = MergeFacts {
@@ -382,6 +385,8 @@ impl NativeGuard {
             main: o.status,
             failing: o.episode.map(|e| e.checks).unwrap_or_default(),
             green,
+            ran,
+            settled,
         };
         let mut d = merge_decision(&facts);
         if let (Reason::HeadUnreadable, Err(why)) = (d.reason, behind) {

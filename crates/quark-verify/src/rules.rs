@@ -15,7 +15,10 @@
 //! 3. While main is red, only a change whose own run of every failing check
 //!    is green may merge (with rule 1 its head contains the red tip, so
 //!    merging it turns main green), and new dispatch is paused except one
-//!    fix-main task. Work already running continues.
+//!    fix-main task. Work already running continues. A failing check the
+//!    change has no run of at all never runs on pull requests (a push-only
+//!    workflow, say), so the change can't prove it either way: it doesn't
+//!    block a change whose own checks all passed.
 //! 4. Only a person overrides rule 3, by answering the episode's one
 //!    decision; the override lasts until main is green again.
 //! 5. A merge refuses when main's health can't be read; a dispatch goes ahead,
@@ -152,6 +155,9 @@ pub enum Reason {
     Overridden,
     MainUnknown,
     FixesMain,
+    /// Main is red only on checks pull requests never run, and the change
+    /// passed all of its own.
+    RedOffPulls,
     MainRed,
     FixMainClaimed,
     FixMainTaken,
@@ -168,6 +174,7 @@ impl Reason {
             Reason::Overridden => "overridden",
             Reason::MainUnknown => "main_unknown",
             Reason::FixesMain => "fixes_main",
+            Reason::RedOffPulls => "red_off_pulls",
             Reason::MainRed => "main_red",
             Reason::FixMainClaimed => "fix_main_claimed",
             Reason::FixMainTaken => "fix_main_taken",
@@ -260,6 +267,12 @@ pub struct MergeFacts {
     pub failing: Vec<String>,
     /// Checks the change passed on its own head.
     pub green: BTreeSet<String>,
+    /// Every check name with a run on the change's head, whatever its state.
+    /// A failing main check missing from this never runs on pull requests
+    /// (a push-only workflow, a Dependabot job), so the change can't prove it.
+    pub ran: BTreeSet<String>,
+    /// The change's head has checks and every one finished green.
+    pub settled: bool,
 }
 
 pub fn merge_decision(f: &MergeFacts) -> Decision {
@@ -306,23 +319,48 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
             let missing: Vec<&str> = f
                 .failing
                 .iter()
-                .filter(|c| !f.green.contains(*c))
+                .filter(|c| f.ran.contains(*c) && !f.green.contains(*c))
                 .map(String::as_str)
                 .collect();
-            if missing.is_empty() && !f.failing.is_empty() {
+            let off_pulls: Vec<&str> = f
+                .failing
+                .iter()
+                .filter(|c| !f.ran.contains(*c) && !f.green.contains(*c))
+                .map(String::as_str)
+                .collect();
+            if f.failing.is_empty() {
+                Decision::deny(
+                    Reason::MainRed,
+                    "main is red; only a change that turns it green may merge, and this one has no green run of: the failing checks",
+                )
+            } else if !missing.is_empty() {
+                Decision::deny(
+                    Reason::MainRed,
+                    format!(
+                        "main is red; only a change that turns it green may merge, and this one has no green run of: {}",
+                        missing.join(", ")
+                    ),
+                )
+            } else if off_pulls.is_empty() {
                 Decision::allow(
                     Reason::FixesMain,
                     "main is red and this change passes every failing check, so it may merge",
                 )
+            } else if f.settled {
+                Decision::allow(
+                    Reason::RedOffPulls,
+                    format!(
+                        "main is red only on checks that never run on pull requests ({}), and this change passed all of its own checks, so it may merge",
+                        off_pulls.join(", ")
+                    ),
+                )
             } else {
-                let missing = if missing.is_empty() {
-                    "the failing checks".to_string()
-                } else {
-                    missing.join(", ")
-                };
                 Decision::deny(
                     Reason::MainRed,
-                    format!("main is red; only a change that turns it green may merge, and this one has no green run of: {missing}"),
+                    format!(
+                        "main is red on checks that never run on pull requests ({}); this change may merge once all of its own checks pass",
+                        off_pulls.join(", ")
+                    ),
                 )
             }
         }
@@ -448,6 +486,8 @@ mod tests {
             main: MainStatus::Clear,
             failing: vec![],
             green: BTreeSet::new(),
+            ran: BTreeSet::new(),
+            settled: false,
         }
     }
 
@@ -492,6 +532,7 @@ mod tests {
             main: MainStatus::Red,
             failing: vec!["build".into(), "ci".into()],
             green: green.iter().map(|s| s.to_string()).collect(),
+            ran: ["build", "ci"].iter().map(|s| s.to_string()).collect(),
             ..facts()
         };
         let d = merge_decision(&red(&["ci"]));
@@ -501,6 +542,35 @@ mod tests {
             merge_decision(&red(&["ci", "build", "x"])).reason,
             Reason::FixesMain
         );
+        // A failing check that never runs on pull requests (Dependabot, a
+        // push-only workflow) doesn't strand a change whose own checks passed.
+        let off = |ran: &[&str], green: &[&str], settled| MergeFacts {
+            main: MainStatus::Red,
+            failing: vec!["Dependabot".into()],
+            green: green.iter().map(|s| s.to_string()).collect(),
+            ran: ran.iter().map(|s| s.to_string()).collect(),
+            settled,
+            ..facts()
+        };
+        let d = merge_decision(&off(&["ci"], &["ci"], true));
+        assert_eq!(d.reason, Reason::RedOffPulls);
+        assert!(d.allow);
+        assert!(d.message.contains("(Dependabot)"));
+        // Its own checks still running, failed, or absent: wait.
+        let d = merge_decision(&off(&["ci"], &[], false));
+        assert_eq!(d.reason, Reason::MainRed);
+        assert!(d.message.contains("once all of its own checks pass"));
+        assert!(!merge_decision(&off(&[], &[], false)).allow);
+        // A failing check the change ran and failed still blocks.
+        let d = merge_decision(&off(&["Dependabot", "ci"], &["ci"], false));
+        assert!(d.message.ends_with("no green run of: Dependabot"));
+        // Mixed: one failing check fixed here, one push-only.
+        let f = MergeFacts {
+            failing: vec!["ci".into(), "Windows smoke".into()],
+            ..off(&["ci"], &["ci"], true)
+        };
+        assert_eq!(merge_decision(&f).reason, Reason::RedOffPulls);
+
         // An episode with no recorded failing check proves nothing.
         let f = MergeFacts {
             main: MainStatus::Red,

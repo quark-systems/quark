@@ -10,6 +10,8 @@
 //!   `action_required`, or a status in `failure` or `error`, makes the commit
 //!   red. `cancelled`, `neutral`, `skipped` and `stale` are not evidence that
 //!   anything is broken.
+//! - Dependabot's own jobs don't count: a failed update is not a broken
+//!   main, and no pull request could turn it green.
 //! - Otherwise anything still running makes it pending, any checks at all make
 //!   it green, and a commit with no checks is `none`, which counts as green.
 
@@ -29,15 +31,38 @@ pub struct CheckRun {
     pub status: Option<String>,
     #[serde(default)]
     pub conclusion: Option<String>,
+    /// The GitHub App that created the run.
+    #[serde(default)]
+    pub app: Option<CheckApp>,
+}
+
+/// A check run's `app`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckApp {
+    #[serde(default)]
+    pub slug: Option<String>,
 }
 
 impl CheckRun {
+    /// A Dependabot job (its version updates run as `Dependabot` or
+    /// `Dependabot (<n>)` on the default branch's tip). Its failure means an
+    /// update couldn't be opened, not that main is broken, and no pull
+    /// request can ever turn it green.
+    pub fn is_dependabot(&self) -> bool {
+        self.app.as_ref().and_then(|a| a.slug.as_deref()) == Some("dependabot")
+            || self
+                .name
+                .as_deref()
+                .is_some_and(|n| n == "Dependabot" || n.starts_with("Dependabot ("))
+    }
+
     pub fn new(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> Self {
         Self {
             id,
             name: Some(name.into()),
             status: Some(status.into()),
             conclusion: conclusion.map(str::to_string),
+            app: None,
         }
     }
 }
@@ -133,6 +158,9 @@ pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> Heal
     let mut pending = false;
     let mut any = false;
     for run in newest_runs(runs) {
+        if run.is_dependabot() {
+            continue;
+        }
         any = true;
         let completed = run.status.as_deref() == Some("completed");
         let conclusion = run.conclusion.as_deref().unwrap_or("");
@@ -196,6 +224,33 @@ pub fn green_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> BTreeSet<St
     green
 }
 
+/// Every check name with a run on a commit, and whether the commit has checks
+/// and all of them finished green (newest run of each name; statuses too).
+pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<String>, bool) {
+    let mut ran = BTreeSet::new();
+    let mut settled = true;
+    for run in newest_runs(runs) {
+        if let Some(name) = &run.name {
+            ran.insert(name.clone());
+        }
+        let completed = run.status.as_deref() == Some("completed");
+        let conclusion = run.conclusion.as_deref().unwrap_or("");
+        if !completed || !GREEN_CONCLUSIONS.contains(&conclusion) {
+            settled = false;
+        }
+    }
+    for status in statuses {
+        if let Some(context) = &status.context {
+            ran.insert(context.clone());
+        }
+        if status.state.as_deref() != Some("success") {
+            settled = false;
+        }
+    }
+    let settled = settled && !ran.is_empty();
+    (ran, settled)
+}
+
 fn clean(name: &str) -> String {
     name.replace(['\n', '\r'], " ")
 }
@@ -206,6 +261,55 @@ mod tests {
 
     fn run(id: u64, name: &str, status: &str, conclusion: Option<&str>) -> CheckRun {
         CheckRun::new(id, name, status, conclusion)
+    }
+
+    #[test]
+    fn dependabot_jobs_never_make_main_red() {
+        let r = classify(
+            "t",
+            &[
+                run(1, "ci", "completed", Some("success")),
+                run(2, "Dependabot", "completed", Some("failure")),
+                run(3, "Dependabot (409)", "completed", Some("failure")),
+            ],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Green);
+        let mut by_app = run(4, "update npm", "completed", Some("failure"));
+        by_app.app = Some(CheckApp {
+            slug: Some("dependabot".into()),
+        });
+        assert_eq!(classify("t", &[by_app], &[]).state, HealthState::None);
+        // A user's check that merely mentions it still counts.
+        let r = classify(
+            "t",
+            &[run(
+                1,
+                "Dependabot auto-merge",
+                "completed",
+                Some("failure"),
+            )],
+            &[],
+        );
+        assert_eq!(r.state, HealthState::Red);
+    }
+
+    #[test]
+    fn ran_checks_and_settled() {
+        assert_eq!(ran_checks(&[], &[]), (BTreeSet::new(), false));
+        let (ran, settled) = ran_checks(
+            &[
+                run(1, "ci", "completed", Some("success")),
+                run(2, "lint", "completed", Some("skipped")),
+            ],
+            &[CommitStatus::new("ext", "success")],
+        );
+        assert_eq!(ran.len(), 3);
+        assert!(settled);
+        let (_, settled) = ran_checks(&[run(1, "ci", "in_progress", None)], &[]);
+        assert!(!settled);
+        let (_, settled) = ran_checks(&[run(1, "ci", "completed", Some("failure"))], &[]);
+        assert!(!settled);
     }
 
     #[test]
