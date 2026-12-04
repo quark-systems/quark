@@ -833,13 +833,46 @@ async fn standing_approval_merges_green_pull_requests_once_per_head() {
 #[derive(Clone, Default)]
 struct Logs(Arc<Mutex<Vec<(tracing::Level, String)>>>);
 
+thread_local! {
+    /// The capture this thread's events go to, while one is running.
+    static CAPTURE: std::cell::RefCell<Option<Logs>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Stops a capture when dropped.
+struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+    fn drop(&mut self) {
+        CAPTURE.with(|c| c.borrow_mut().take());
+    }
+}
+
+/// Forwards events to this thread's capture. It is the global subscriber, installed
+/// once: a per-test `set_default` raced other tests registering the same callsite
+/// with no subscriber, which cached the callsite as never enabled, so a capture
+/// would sometimes see nothing.
+struct Forward;
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Forward {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if let Some(logs) = CAPTURE.with(|c| c.borrow().clone()) {
+            logs.on_event(event);
+        }
+    }
+}
+
 impl Logs {
-    /// Start capturing; the guard stops it.
-    fn capture() -> (Self, tracing::subscriber::DefaultGuard) {
-        use tracing_subscriber::layer::SubscriberExt;
+    /// Start capturing this thread's events; the guard stops it.
+    fn capture() -> (Self, CaptureGuard) {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            use tracing_subscriber::layer::SubscriberExt;
+            tracing::subscriber::set_global_default(tracing_subscriber::registry().with(Forward))
+                .expect("no other global subscriber in this test binary");
+        });
         let logs = Self::default();
-        let subscriber = tracing_subscriber::registry().with(logs.clone());
-        (logs.clone(), tracing::subscriber::set_default(subscriber))
+        CAPTURE.with(|c| *c.borrow_mut() = Some(logs.clone()));
+        (logs, CaptureGuard)
     }
 
     /// Messages logged at `level` so far.
@@ -850,10 +883,8 @@ impl Logs {
             .map(|(_, m)| m.clone())
             .collect()
     }
-}
 
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Logs {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+    fn on_event(&self, event: &tracing::Event<'_>) {
         struct Message(String);
         impl tracing::field::Visit for Message {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
