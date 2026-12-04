@@ -1163,6 +1163,42 @@ mod tests {
         let after = store.get_memory_proposal(p.as_str(), &learned.id).unwrap();
         assert_eq!(after.state, MemoryProposalState::Filed);
         assert_eq!(after.issue_id.as_deref(), Some("qk-3"));
+
+        // The user's review queue is the coordinator's to manage too.
+        hands
+            .run(
+                &p,
+                &ToolCall::Remember {
+                    fact: "The box is up.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let queued = store
+            .list_memory_proposals(p.as_str(), Some(MemoryProposalState::Proposed))
+            .unwrap()
+            .remove(0);
+        let out = hands
+            .run(
+                &p,
+                &ToolCall::VetMemory {
+                    id: queued.id.clone(),
+                    verdict: "drop".into(),
+                    text: None,
+                    issue: None,
+                    reason: "Snapshot state.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(out.contains("dropped it"), "{out}");
+        assert_eq!(
+            store
+                .get_memory_proposal(p.as_str(), &queued.id)
+                .unwrap()
+                .state,
+            MemoryProposalState::Withdrawn
+        );
     }
 
     #[tokio::test]

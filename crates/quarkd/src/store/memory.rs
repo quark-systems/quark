@@ -367,11 +367,13 @@ impl Store {
         })
     }
 
-    /// The coordinator's verdict on a worker's learning it has not vetted
-    /// yet: endorsed ones go to the user (`memory.proposed`), filed ones
-    /// name their issue (`memory.filed`), dropped ones are withdrawn
-    /// (`memory.withdrawn`). `note` is the coordinator's reason. Conflicts
-    /// when the proposal is not waiting for the coordinator.
+    /// The coordinator's verdict on an open proposal, a worker's learning
+    /// it has not vetted yet or one already in the user's review queue:
+    /// endorsed ones wait for the user, with `text` in place of the old
+    /// when given (`memory.proposed`), filed ones name their issue
+    /// (`memory.filed`), dropped ones are withdrawn (`memory.withdrawn`).
+    /// `note` is the coordinator's reason. Conflicts when the proposal is
+    /// already decided.
     pub fn vet_memory_proposal(
         &self,
         project_id: &str,
@@ -381,9 +383,9 @@ impl Store {
     ) -> Result<MemoryProposal> {
         self.write(|tx, events| {
             let old = get_proposal(tx, project_id, id)?;
-            if old.state != MemoryProposalState::Triage {
+            if !old.state.is_open() {
                 return Err(StoreError::Conflict(format!(
-                    "the proposal is not waiting to be vetted; it is {}",
+                    "the proposal is already {}",
                     state_str(old.state)
                 )));
             }
@@ -641,10 +643,19 @@ mod tests {
             store.events_after(seq, 10).unwrap()[0].event_type,
             EventType::MemoryProposed
         );
-        assert!(matches!(
-            store.vet_memory_proposal(&project, a, MemoryVerdict::Drop, "again"),
-            Err(StoreError::Conflict(_))
-        ));
+        // One already in the user's queue can still be reworded or taken out.
+        let merged = store
+            .vet_memory_proposal(
+                &project,
+                a,
+                MemoryVerdict::Endorse {
+                    text: Some("a, with b merged in".into()),
+                },
+                "merged a duplicate",
+            )
+            .unwrap();
+        assert_eq!(merged.state, MemoryProposalState::Proposed);
+        assert_eq!(merged.text, "a, with b merged in");
 
         let filed = store
             .vet_memory_proposal(
@@ -664,6 +675,17 @@ mod tests {
         assert_eq!(dropped.state, MemoryProposalState::Withdrawn);
         assert_eq!(dropped.decided_by.as_deref(), Some("coordinator"));
         assert_eq!(dropped.reason.as_deref(), Some("progress"));
+        assert!(matches!(
+            store.vet_memory_proposal(&project, c, MemoryVerdict::Drop, "again"),
+            Err(StoreError::Conflict(_))
+        ));
+        assert!(matches!(
+            store.vet_memory_proposal(&project, a, MemoryVerdict::Drop, "dup"),
+            Ok(MemoryProposal {
+                state: MemoryProposalState::Withdrawn,
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -165,7 +165,8 @@ pub enum ToolCall {
     },
     /// Withdraw a pending memory proposal the coordinator made.
     WithdrawMemory { id: String, reason: String },
-    /// Vet a worker's memory proposal before the user sees it.
+    /// Vet an open memory proposal: a worker's learning, or one in the
+    /// user's review queue.
     VetMemory {
         id: String,
         /// endorse, file or drop.
@@ -647,7 +648,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "vet_memory",
-            description: "Vet a worker's memory proposal before the user sees it; workers' learnings wait on you first, listed by memory_proposals as [needs your vetting]. Sort it by the What goes where rule: `endorse` a durable fact (give `text` to tighten it or merge in context; it then goes to the user's review), `file` work that has a done-state (create the issue with `bd create` first and pass its id as `issue`), or `drop` progress, snapshot state, duplicates of an existing memory, or anything not worth keeping. `reason` is one line the user sees.",
+            description: "Manage any open memory proposal: a worker's learning waiting on you ([needs your vetting]) or one already in the user's review queue ([with the user for review]), yours or a worker's. Sort it by the What goes where rule: `endorse` a durable fact (give `text` to tighten it, or to merge a duplicate into it before you drop the other; it then waits for the user), `file` work that has a done-state (create the issue with `bd create` first and pass its id as `issue`), or `drop` progress, snapshot state, duplicates, anything stale or not worth keeping. Only the user accepts a proposal into memory. `reason` is one line the user sees.",
             input_schema: object(
                 json!({
                     "id": text("The proposal's id (mpr_…)."),
@@ -661,7 +662,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "withdraw_memory",
-            description: "Withdraw a pending memory proposal you made that no longer holds: it went stale, was wrong, is really work (file the issue), or another proposal covers it. It leaves the user's review queue and is kept in the history with your reason. You can withdraw only your own pending proposals; a worker's goes to the user.",
+            description: "Withdraw a pending memory proposal you made that no longer holds: it went stale, was wrong, or another proposal covers it. It leaves the user's review queue and is kept in the history with your reason. The same as `vet_memory` with `drop`, which also takes a worker's.",
             input_schema: object(
                 json!({"id": text("The proposal's id (mpr_…) from memory_proposals."), "reason": text("Why, in one line.")}),
                 &["id", "reason"],
