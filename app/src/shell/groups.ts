@@ -71,7 +71,9 @@ export function leftListGroups(projects: Record<string, Project>, tasks: Record<
   return Object.values(projects).filter((p) => !p.archived_at).sort((a, b) => a.name.localeCompare(b.name)).map((p) => {
     const ws = (byProject[p.id] ?? []).sort((a, b) => b.updated_at.localeCompare(a.updated_at));
     const waiting = waitingBy[p.id] ?? 0;
-    const parts = [waiting ? plural(waiting, "decision") : null, ws.length ? plural(ws.length, "worker") : null].filter(Boolean);
+    // Count only unfinished workers: failed and cancelled ones keep a row for a while but aren't working.
+    const working = ws.filter((t) => isActive(t.state)).length;
+    const parts = [waiting ? plural(waiting, "decision") : null, working ? plural(working, "worker") : null].filter(Boolean);
     return {
       project: p,
       swatch: swatchFor(p.id),

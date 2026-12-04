@@ -25,6 +25,18 @@ describe("leftListGroups", () => {
     const g = leftListGroups({ a: p("a", "A") }, { f1: t("f1", "a", "failed", "2026-10-07T00:00:00Z"), f2: t("f2", "a", "failed", "2026-10-01T00:00:00Z") }, {}, now);
     expect(g[0].workers.map((w) => [w.id, w.tone])).toEqual([["f1", "failed"]]);
   });
+  it("counts only unfinished workers, not the failed or cancelled rows still shown", () => {
+    const now = Date.parse("2026-10-08T00:00:00Z");
+    const g = leftListGroups({ a: p("a", "A"), b: p("b", "B") }, {
+      r1: t("r1", "a", "running", "2026-10-07T12:00:00Z"),
+      c1: t("c1", "a", "cancelled", "2026-10-07T00:00:00Z"),
+      f1: t("f1", "a", "failed", "2026-10-07T00:00:00Z"),
+      c2: t("c2", "b", "cancelled", "2026-10-07T00:00:00Z"),
+    }, {}, now);
+    expect(g[0].workers.map((w) => w.id)).toEqual(["r1", "c1", "f1"]);
+    expect(g[0].coordSub).toBe("1 worker");
+    expect(g[1].coordSub).toBe("Nothing waiting");
+  });
   it("leaves archived projects out", () => {
     const g = leftListGroups({ a: p("a", "A"), b: { ...p("b", "B"), archived_at: "2026-10-18T00:00:00Z" } }, { t1: t("t1", "b", "running") }, {});
     expect(g.map((x) => x.project.id)).toEqual(["a"]);
