@@ -8,6 +8,7 @@ import { putArtifact, useStore } from "../../store";
 import { ago, errText } from "../../util";
 import { artifactBySlug, makerOf, sortRows, taskArtifacts, toTable } from "../../artifacts";
 import { useLabels } from "../../persona";
+import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
 import { BeadMarkdown, Button, ButtonLink, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
 
 /** The library entry for `slug`, fetching it once when the store does not have it (an archived one). */
@@ -33,6 +34,7 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
   const [versions, setVersions] = useState<ArtifactVersion[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [mode, setMode] = useState<"view" | "compare" | "edit">("view");
   const current = a?.current_version;
   // A new version shows itself; an older one stays picked until you pick again.
   useEffect(() => { setPicked(null); }, [current]);
@@ -49,6 +51,8 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
   const old = n !== a.current_version;
   const file = shown ? baseName(shown.path) : a.file_name;
   const maker = makerOf(shown?.created_by ?? a.created_by, tasks, l.Role("coordinator"));
+  const text = isText(file, shown?.mime ?? a.mime);
+  const canCompare = text && !!versions && versions.length > 1 && n > Math.min(...versions.map((v) => v.n));
 
   const act = (f: () => Promise<Artifact>) => {
     setError(null); setBusy(true);
@@ -80,6 +84,9 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
               {versions.map((v) => <option key={v.n} value={String(v.n)}>{`v${v.n}${v.n === a.current_version ? " (current)" : ""}`}</option>)}
             </Select>
           ) : <span className="artifact-view-version" data-testid="artifact-version">v{a.current_version}</span>}
+          {canCompare && <IconButton label="Compare with an earlier version" aria-pressed={mode === "compare"} kind={mode === "compare" ? "secondary" : "quiet"}
+            onClick={() => setMode(mode === "compare" ? "view" : "compare")} data-testid="artifact-compare-toggle"><Icon name="compare" /></IconButton>}
+          {text && !old && mode !== "edit" && <IconButton label="Edit" onClick={() => setMode("edit")} data-testid="artifact-edit"><Icon name="edit" /></IconButton>}
           <IconButton label={a.pinned ? "Unpin" : "Pin"} aria-pressed={a.pinned} disabled={busy}
             onClick={() => act(() => api.updateArtifact(pid, a.id, { pinned: !a.pinned }))} data-testid="artifact-pin"><Icon name="pin" /></IconButton>
           <a className="artifact-view-icon" href={artifactContentUrl(pid, a.id, n)} download={file} aria-label="Download" title="Download"><Icon name="download" /></a>
@@ -97,7 +104,9 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
       {error && <div className="artifact-view-error" role="alert">{error}</div>}
       {a.summary && !old && <p className="artifact-view-summary">{a.summary}</p>}
       <div className="artifact-view-body">
-        <ArtifactBody artifact={a} n={n} file={file} mime={shown?.mime ?? a.mime} bytes={shown?.bytes ?? a.bytes} />
+        {mode === "edit" ? <ArtifactEditor key={a.id} artifact={a} onDone={() => setMode("view")} />
+          : mode === "compare" && canCompare && versions ? <ArtifactCompare artifact={a} versions={versions} n={n} />
+          : <ArtifactBody artifact={a} n={n} file={file} mime={shown?.mime ?? a.mime} bytes={shown?.bytes ?? a.bytes} />}
       </div>
       <footer className="artifact-view-foot">
         <span className="mono ellipsis" title={shown?.path}>{shown?.path ?? `library/${a.slug}/${a.file_name}`}</span>
@@ -111,14 +120,16 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
 }
 
 const IMAGE = /\.(png|jpe?g|gif|webp|svg)$/i;
-const TEXT = /\.(md|markdown|txt|csv|tsv|json|ya?ml|toml|mmd|mermaid|dot|log|html?|xml|[jt]sx?|rs|py|go|sh|css)$/i;
+const TEXT = /\.(md|markdown|txt|csv|tsv|json|ya?ml|toml|mmd|mermaid|dot|log|html?|xml|svg|[jt]sx?|rs|py|go|sh|css)$/i;
+/** Whether a version is text a person can read in a diff and edit (SVG included). */
+const isText = (file: string, mime: string) => TEXT.test(file) || mime.startsWith("text/") || mime === "application/json" || mime === "image/svg+xml";
 
 /** The content of one version, as its kind reads best. */
 function ArtifactBody({ artifact: a, n, file, mime, bytes }: { artifact: Artifact; n: number; file: string; mime: string; bytes: number }) {
   const pid = a.project_id;
   const url = artifactContentUrl(pid, a.id, n);
   const image = IMAGE.test(file) || mime.startsWith("image/");
-  const textual = !image && (TEXT.test(file) || mime.startsWith("text/") || mime === "application/json");
+  const textual = !image && isText(file, mime);
   const text = useFetched(textual ? url : null, "text");
   const blob = useFetched(image ? url : null, "blob", file.toLowerCase().endsWith(".svg") ? "image/svg+xml" : mime);
 

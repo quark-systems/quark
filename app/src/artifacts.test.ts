@@ -56,3 +56,24 @@ describe("data tables", () => {
     expect(sortRows(rows, null, false, "A")).toEqual([["a", "9"]]);
   });
 });
+
+describe("unifiedDiff", () => {
+  it("diffs two versions into hunks the diff view reads", async () => {
+    const { unifiedDiff, lineEdits } = await import("./artifacts");
+    const { parseUnifiedDiff } = await import("./components/diff/model");
+    expect(lineEdits(["a", "b", "c"], ["a", "x", "c"]).map((o) => o.kind)).toEqual(["ctx", "del", "add", "ctx"]);
+    const before = Array.from({ length: 20 }, (_, i) => `line ${i + 1}`).join("\n") + "\n";
+    const after = before.replace("line 3\n", "line three\n").replace("line 18\n", "") + "line 21\n";
+    const text = unifiedDiff(before, after, "library/p/plan.md", "library/p/plan.md");
+    const [f] = parseUnifiedDiff(text);
+    expect(f.path).toBe("library/p/plan.md");
+    expect([f.adds, f.dels]).toEqual([2, 2]);
+    expect(f.lines.filter((l) => l.kind === "hunk")).toHaveLength(2);
+    const added = f.lines.filter((l) => l.kind === "add");
+    expect(added.map((l) => [l.text, l.new])).toEqual([["line three", 3], ["line 21", 20]]);
+    expect(f.lines.find((l) => l.kind === "del" && l.text === "line 18")?.old).toBe(18);
+    // Identical texts have no hunks; an empty side is all adds.
+    expect(parseUnifiedDiff(unifiedDiff("same\n", "same\n", "a", "a"))[0]?.lines ?? []).toHaveLength(0);
+    expect(parseUnifiedDiff(unifiedDiff("", "one\ntwo\n", "a", "a"))[0].adds).toBe(2);
+  });
+});

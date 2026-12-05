@@ -355,6 +355,20 @@ pub fn repo_paths(project: &quark_systems::Project) -> Result<RepoPaths, Artifac
 /// Publish a version: commit it to the Project repo and record it in the
 /// index, which emits `artifact.published` or `artifact.updated`. One
 /// commit to a Project repo at a time ([`project_repo::COMMITTING`]).
+/// Seconds within which an agent's republish amends its newest version.
+pub const AMEND_SECS: i64 = 120;
+
+/// Whether `then` is at most `secs` before `now` (both RFC 3339).
+fn within(then: &str, now: &str, secs: i64) -> bool {
+    let parse = |t: &str| {
+        time::OffsetDateTime::parse(t, &time::format_description::well_known::Rfc3339).ok()
+    };
+    match (parse(then), parse(now)) {
+        (Some(a), Some(b)) => (b - a).whole_seconds() <= secs,
+        _ => false,
+    }
+}
+
 pub async fn publish(
     store: &Arc<Store>,
     project_id: &str,
@@ -425,7 +439,23 @@ fn publish_blocking(
         .or(existing.as_ref().map(|a| a.kind))
         .unwrap_or_else(|| infer_kind(&file_name, &v.body));
     let now = crate::now_rfc3339();
-    let n = existing.as_ref().map_or(1, |a| a.current_version + 1);
+    // An agent republishing within the amend window, with no note, replaces
+    // its own newest version instead of adding one, so a page refreshed every
+    // minute does not flood the history. People's edits, and versions with a
+    // note saying what changed, always add a version.
+    let amend = existing.as_ref().is_some_and(|a| {
+        v.created_by != "user"
+            && v.base.is_none()
+            && note.is_none()
+            && store
+                .artifact_version(&a.id, a.current_version)
+                .is_ok_and(|last| {
+                    last.created_by == v.created_by && within(&last.created_at, &now, AMEND_SECS)
+                })
+    });
+    let n = existing
+        .as_ref()
+        .map_or(1, |a| a.current_version + i64::from(!amend));
     let meta = Meta {
         id: existing
             .as_ref()
@@ -492,9 +522,14 @@ fn publish_blocking(
     }
     let sha256 = sha256_hex(&v.body);
     let mut message = format!(
-        "{} {} (v{n})\n\n",
-        if n == 1 { "Publish" } else { "Update" },
-        meta.title
+        "{} {} (v{n}{})\n\n",
+        if n == 1 && !amend {
+            "Publish"
+        } else {
+            "Update"
+        },
+        meta.title,
+        if amend { ", amended" } else { "" }
     );
     if let Some(note) = &note {
         message.push_str(&format!("{note}\n\n"));
@@ -806,6 +841,13 @@ fn scan_versions(bare: &Path, dir: &str, meta: &Meta) -> Result<Vec<ArtifactVers
             _ => (stored.len() as i64, sha256_hex(&stored)),
         };
         let file = path.rsplit('/').next().unwrap_or(path);
+        // An amend commit carries the version it replaced.
+        let amends = trailer(TRAILER_VERSION)
+            .and_then(|v| v.parse::<i64>().ok())
+            .is_some_and(|v| versions.last().is_some_and(|last| last.n == v));
+        if amends {
+            versions.pop();
+        }
         versions.push(ArtifactVersion {
             artifact_id: meta.id.clone(),
             n: versions.len() as i64 + 1,
@@ -1127,6 +1169,61 @@ pub(crate) mod tests {
             body: body.as_bytes().to_vec(),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn an_agent_republishing_quickly_amends_its_newest_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, p) = project_with_repo(dir.path());
+        let id = publish(&store, &p, doc("tick 1"))
+            .await
+            .unwrap()
+            .artifact
+            .id;
+        // Same maker, no note, inside the window: still version 1, newest bytes.
+        let amended = publish(&store, &p, doc("tick 2")).await.unwrap();
+        assert_eq!(amended.artifact.current_version, 1);
+        let project = store.get_project(&p).unwrap();
+        let v1 = store.artifact_version(&id, 1).unwrap();
+        assert_eq!(read_version(&project, &v1).unwrap(), b"tick 2");
+        // A note, or a person, adds a version.
+        let mut noted = doc("tick 3");
+        noted.note = Some("Final numbers".into());
+        assert_eq!(
+            publish(&store, &p, noted)
+                .await
+                .unwrap()
+                .artifact
+                .current_version,
+            2
+        );
+        let mut by_user = doc("tick 4");
+        by_user.created_by = "user".into();
+        assert_eq!(
+            publish(&store, &p, by_user)
+                .await
+                .unwrap()
+                .artifact
+                .current_version,
+            3
+        );
+        // Git keeps every commit; the index read back from it has the same three versions.
+        let bare = PathBuf::from(project.project_repo_path.clone().unwrap());
+        let found = scan(&bare, &p).unwrap();
+        let versions = &found[0].1;
+        assert_eq!(versions.len(), 3);
+        assert_eq!(versions[0].sha256, v1.sha256);
+        // Outside the window an agent's republish is a new version.
+        assert!(!within(
+            "2026-12-05T10:00:00Z",
+            "2026-12-05T10:02:01Z",
+            AMEND_SECS
+        ));
+        assert!(within(
+            "2026-12-05T10:00:00Z",
+            "2026-12-05T10:01:59Z",
+            AMEND_SECS
+        ));
     }
 
     #[tokio::test]

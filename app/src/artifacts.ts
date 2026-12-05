@@ -119,3 +119,64 @@ export function sortRows(rows: string[][], column: number | null, desc: boolean,
     return desc ? -r : r;
   });
 }
+
+type Op = { kind: "ctx" | "del" | "add"; text: string };
+
+/** The shortest line edit from `a` to `b` (Myers' O(ND) algorithm), as kept, deleted and added lines. */
+export function lineEdits(a: string[], b: string[]): Op[] {
+  const n = a.length, m = b.length, max = n + m, off = max + 1;
+  const v = new Int32Array(2 * max + 3);
+  const trace: Int32Array[] = [];
+  outer: for (let d = 0; d <= max; d++) {
+    trace.push(v.slice());
+    for (let k = -d; k <= d; k += 2) {
+      let x = k === -d || (k !== d && v[off + k - 1] < v[off + k + 1]) ? v[off + k + 1] : v[off + k - 1] + 1;
+      let y = x - k;
+      while (x < n && y < m && a[x] === b[y]) { x++; y++; }
+      v[off + k] = x;
+      if (x >= n && y >= m) break outer;
+    }
+  }
+  // Walk the trace back from the end.
+  const ops: Op[] = [];
+  let x = n, y = m;
+  for (let d = trace.length - 1; d >= 0; d--) {
+    const t = trace[d], k = x - y;
+    const prevK = k === -d || (k !== d && t[off + k - 1] < t[off + k + 1]) ? k + 1 : k - 1;
+    const px = t[off + prevK], py = px - prevK;
+    while (x > px && y > py) ops.push({ kind: "ctx", text: a[--x] }), y--;
+    if (d > 0) {
+      if (x === px) ops.push({ kind: "add", text: b[--y] });
+      else ops.push({ kind: "del", text: a[--x] });
+    }
+  }
+  return ops.reverse();
+}
+
+const linesOf = (t: string) => (t === "" ? [] : t.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n"));
+
+/** Two versions' text as a git-style unified diff with `context` lines around each change. */
+export function unifiedDiff(before: string, after: string, oldPath: string, newPath: string, context = 3): string {
+  const ops = lineEdits(linesOf(before), linesOf(after));
+  const out = [`diff --git a/${oldPath} b/${newPath}`, `--- a/${oldPath}`, `+++ b/${newPath}`];
+  let i = 0, o = 1, nn = 1;
+  while (i < ops.length) {
+    if (ops[i].kind === "ctx") { i++; o++; nn++; continue; }
+    // A hunk: back up `context` kept lines, then run until `2 * context` kept lines in a row.
+    const back = Math.min(context, (() => { let c = 0; for (let j = i - 1; j >= 0 && ops[j].kind === "ctx"; j--) c++; return c; })());
+    let start = i - back, os = o - back, ns = nn - back, end = i, quiet = 0;
+    while (end < ops.length && quiet < 2 * context + 1) { quiet = ops[end].kind === "ctx" ? quiet + 1 : 0; end++; }
+    if (quiet > context) end -= quiet - context;
+    const body: string[] = [];
+    let oc = 0, nc = 0;
+    for (let j = start; j < end; j++) {
+      const op = ops[j];
+      body.push((op.kind === "ctx" ? " " : op.kind === "del" ? "-" : "+") + op.text);
+      if (op.kind !== "add") oc++;
+      if (op.kind !== "del") nc++;
+    }
+    out.push(`@@ -${oc ? os : os - 1},${oc} +${nc ? ns : ns - 1},${nc} @@`, ...body);
+    o = os + oc; nn = ns + nc; i = end;
+  }
+  return out.join("\n") + "\n";
+}

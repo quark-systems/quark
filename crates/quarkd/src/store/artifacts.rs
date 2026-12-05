@@ -278,6 +278,22 @@ impl Store {
                 .optional()?
                 .is_some();
             upsert(tx, artifact)?;
+            // An amend replaces a version; the status line that made the old
+            // one stays handled, so it is not published again.
+            let replaced: Option<i64> = tx
+                .query_row(
+                    "SELECT task_event_id FROM artifact_versions WHERE artifact_id = ?1 AND n = ?2",
+                    params![version.artifact_id, version.n],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if let Some(old) = replaced.filter(|old| Some(*old) != task_event_id) {
+                tx.execute(
+                    "INSERT OR REPLACE INTO artifact_refusals (task_event_id, reason) VALUES (?1, ?2)",
+                    params![old, format!("amended into version {}", version.n)],
+                )?;
+            }
             insert_version(tx, version, task_event_id)?;
             let changed = ArtifactChanged {
                 artifact: get(tx, &artifact.project_id, &artifact.id)?,

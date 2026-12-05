@@ -53,3 +53,30 @@ test("library: pin and archive from the artifact", async ({ page }) => {
   await page.getByTestId("library-archived").click();
   await expect(page.getByTestId("artifact-card").filter({ hasText: "Release board" })).toBeVisible();
 });
+
+test("library: compare versions, and edit with a refusal when someone published meanwhile", async ({ page, request }) => {
+  await open(page, "#/p/quark/a/slice-3-rollout-plan");
+  const view = page.getByTestId("artifact-view");
+  await expect(view.getByTestId("artifact-prose")).toBeVisible();
+
+  // Compare shows what the newest version changed since the one before.
+  await view.getByTestId("artifact-compare-toggle").click();
+  const diff = view.getByTestId("artifact-compare");
+  await expect(diff.getByTestId("diff-view")).toContainText("Roll back with");
+  await view.getByTestId("artifact-compare-toggle").click();
+
+  // Edit, then someone publishes before you save: the save is refused and your text stays.
+  await view.getByTestId("artifact-edit").click();
+  const box = view.getByRole("textbox", { name: /^Edit / });
+  await expect(box).toHaveValue(/Slice 3 rollout plan/);
+  const current = Number((await view.getByRole("combobox", { name: "Version" }).textContent())?.match(/v(\d+)/)?.[1]);
+  await box.fill("# Slice 3 rollout plan\n\nMy edit.\n");
+  const pub = await request.post(`http://127.0.0.1:7392/v1/projects/quark/artifacts/slice-3-rollout-plan/versions?name=plan.md&base=${current}`, { data: "# Theirs\n" });
+  expect(pub.status()).toBe(201);
+  await view.getByTestId("artifact-save").click();
+  await expect(view.getByTestId("artifact-stale")).toBeVisible();
+  await expect(box).toHaveValue(/My edit\./);
+  await view.getByTestId("artifact-save-over").click();
+  await expect(view.getByTestId("artifact-editor")).toHaveCount(0);
+  await expect(view.getByTestId("artifact-prose")).toContainText("My edit.");
+});

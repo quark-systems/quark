@@ -750,7 +750,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "publish_artifact",
-            description: "Publish to the Project's library, where the user opens it beside your conversation: a plan, a report, a comparison of options, a review of a change, a dashboard page, a diagram. Use it when the output is easier to look at than to read in chat, and say in your reply what you published. Give a file in your workspace as `path`, or the text itself as `content` with `name`. Publishing again with the same `slug` (or title) adds a version instead of a new artifact. A page is one self-contained HTML file with no network access. Never put secrets in one.",
+            description: "Publish to the Project's library, where the user opens it beside your conversation: a plan, a report, a comparison of options, a review of a change, a dashboard page, a diagram. Use it when the output is easier to look at than to read in chat, and say in your reply what you published. Give a file in your workspace as `path`, or the text itself as `content` with `name`. Publishing again with the same `slug` (or title) adds a version instead of a new artifact; within two minutes and with no `note` it replaces your newest version instead, so a page you refresh often keeps one version. A page is one self-contained HTML file with no network access. Never put secrets in one.",
             input_schema: object(
                 json!({
                     "path": text("A file in your workspace, relative to it."),

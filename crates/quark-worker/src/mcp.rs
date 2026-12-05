@@ -289,7 +289,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "artifact",
-            "description": "Publish a file to the Project's library, where the user opens it beside the conversation: a plan, a review of a change, a comparison, a report, a dashboard page, a diagram, a screenshot or a recording. Use it when the output is easier to look at than to read in chat. To update one, publish again with the same `slug` (or title): it becomes a new version. Never put secrets in one.",
+            "description": "Publish a file to the Project's library, where the user opens it beside the conversation: a plan, a review of a change, a comparison, a report, a dashboard page, a diagram, a screenshot or a recording. Use it when the output is easier to look at than to read in chat. To update one, publish again with the same `slug` (or title): it becomes a new version (within two minutes and with no `note`, it replaces your newest version instead). Never put secrets in one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

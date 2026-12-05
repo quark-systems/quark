@@ -75,3 +75,8 @@
 .artifact-table-filter { font: 12px var(--sans); padding: 3px 8px; border: 1px solid var(--line-2); border-radius: var(--radius-s, 4px); background: var(--bg-1); color: var(--fg); }
 .artifact-table th button { all: unset; cursor: pointer; font-weight: 600; }
 .worker-artifacts { display: flex; flex-direction: column; gap: 2px; margin: 0 0 14px; }
+.artifact-compare { display: flex; flex-direction: column; min-height: 0; }
+.artifact-compare-bar { display: flex; align-items: center; gap: 8px; padding: 8px 14px; font-size: 12px; color: var(--fg-dim); border-bottom: 1px solid var(--line); }
+.artifact-editor { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 10px 14px; gap: 8px; }
+.artifact-editor-text { flex: 1; min-height: 280px; font: 12px/1.5 var(--mono); }
+.artifact-editor-bar { display: flex; align-items: center; gap: 8px; }
