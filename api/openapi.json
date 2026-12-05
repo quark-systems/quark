@@ -1414,7 +1414,7 @@
           "coordinators"
         ],
         "summary": "Compact a Project coordinator's conversation now.",
-        "description": "Served as `POST /v1/coordinators/{id}:compact`, with no body. Types the\nharness's `/compact` into the coordinator's session, with what the\nsummary must keep, and answers at once: the compaction shows in the\nconversation when the session log records it. No wrap up comes first;\nask for one before when the conversation holds something unsaved.",
+        "description": "Served as `POST /v1/coordinators/{id}:compact`, with no body. Types the\nharness's `/compact` into the coordinator's session, with what the\nsummary must keep where the harness takes instructions (Codex and Kiro\ndo not), and answers at once: the compaction shows in the conversation\nwhen the session log records it, and the command is typed once more if\nit does not. No wrap up comes first; ask for one before when the\nconversation holds something unsaved.",
         "operationId": "compact_coordinator",
         "parameters": [
           {

@@ -8,10 +8,28 @@
 //! of the model's context window, [`CompactionSettings`], default
 //! [`COMPACT_AT_PERCENT`]), the engine asks
 //! it to wrap up (save what only its conversation holds); when that turn
-//! ends, it types the harness's `/compact` with what the summary must keep.
-//! Every coordinator harness (Claude Code, Codex, Pi) has `/compact`. The
-//! compaction then shows in the conversation as the entry the session log
-//! records for it, whoever started it.
+//! ends, it types the harness's `/compact`, with what the summary must keep
+//! where the harness takes instructions ([`compact_command`]). Every
+//! coordinator harness has `/compact`. The compaction then shows in the
+//! conversation as the entry the session log records for it, whoever
+//! started it.
+//!
+//! Typing the command proves nothing: Codex sends a `/compact` that carries
+//! instructions to its model as an ordinary message, and refuses one typed
+//! while a turn runs, and either way nothing is compacted. So each typed
+//! command is an [`Attempt`], and the session log says what became of it
+//! ([`Seen`]): [`watch`] reads the log until the compaction shows, and a turn
+//! that ends meanwhile reads it too. A command that did not compact is
+//! typed once more (without instructions when the harness took them for a
+//! message), then given up on with a warning, and nothing is started again
+//! for [`COMPACT_TIMEOUT`].
+//!
+//! Both the wrap up and the command go in between turns, like a wake
+//! ([`crate::coordinator_hands`]): what follows a turn is settled before the
+//! wake queue hears the turn ended, the queue holds its wake while a step is
+//! about to be typed or a compaction has not shown yet
+//! ([`Compactor::holds_wakes`]), and a step waits for the next turn end when
+//! a message from the user is queued for this one.
 //!
 //! [`Compactor`] keeps where each coordinator's compaction is, in memory: a
 //! restart forgets a compaction under way, and the next full turn starts
@@ -26,11 +44,14 @@ use std::sync::{Arc, Mutex};
 use quark_systems::{
     AgentConfig, CompactionPhase, CompactionSettings, CoordinatorContext, Project,
 };
-use quark_transcript::{locate, read_turns, SessionFormat, SessionRoots, TurnUsage, UsageCursor};
+use quark_systems::{OutboxState, TranscriptEntry, TranscriptRole};
+use quark_transcript::{
+    locate, read_from, read_turns, SessionFormat, SessionRoots, TurnUsage, UsageCursor,
+};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
-use crate::chat::{ChatError, CoordinatorInput, Delivery};
+use crate::chat::{ChatError, CoordinatorInput};
 use crate::coordinator_commands::{self, Asked, CommandError};
 use crate::engine::WorkspaceRef;
 use crate::store::Store;
@@ -48,8 +69,28 @@ pub const KEEP: &str = "Keep the user's standing rules and preferences, the open
     every task under way with its id, branch and pull request, what you promised and have not \
     done yet, and what you were about to do next.";
 
-/// How long a `/compact` may go unseen before Quark stops waiting for it.
+/// How long a `/compact` may go unseen before Quark stops waiting for it,
+/// and how long it waits after giving one up before it starts another.
 const COMPACT_TIMEOUT: time::Duration = time::Duration::minutes(15);
+
+/// How long a typed `/compact` may go without a compaction in the session
+/// log before it is typed again, or given up on. A harness records the
+/// compaction when it is done, and summarising a full context takes minutes.
+const UNSEEN_AFTER: time::Duration = time::Duration::minutes(7);
+
+/// How many times `/compact` is typed for one compaction.
+const MAX_TRIES: u8 = 2;
+
+/// How often [`watch`] reads the session log.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// How long the wake queue is held for a step that is about to be typed.
+const PENDING_FOR: time::Duration = time::Duration::seconds(30);
+
+/// How long the wake queue is held for a typed `/compact` that has not
+/// shown. A wake typed into a harness that is still compacting after this
+/// waits in the harness's own queue.
+const HOLD_WAKES_FOR: time::Duration = time::Duration::minutes(3);
 
 /// What follows a coordinator turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +100,43 @@ pub enum Step {
     WrapUp {
         tokens: u64,
     },
-    /// Type `/compact`.
+    /// Type `/compact`: after the wrap up, or again when the one typed
+    /// before did not compact.
     Compact,
+}
+
+/// What a coordinator's session log holds after a `/compact` was typed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// A compaction, at `before` tokens when the log says.
+    Compacted { before: Option<u64> },
+    /// The command as a message from the user: the harness sent it to its
+    /// model instead of running it.
+    Prompt,
+    /// Another message started a turn, and no compaction.
+    Turn,
+    /// Nothing that says either way.
+    Nothing,
+}
+
+/// One typing of `/compact`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attempt {
+    /// Which typing this is for the compaction under way, from 1.
+    pub number: u8,
+    typed_at: OffsetDateTime,
+    /// The session log and its length just before the command was typed.
+    /// `None` when there was no log to read.
+    from: Option<(PathBuf, u64)>,
+}
+
+/// What [`watch`] does next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Watch {
+    Wait,
+    Done,
+    /// Type the command again.
+    Again,
 }
 
 /// Where each coordinator's compaction is, and what its log last said.
@@ -71,6 +147,9 @@ pub struct Compactor {
     /// IBM Bob's database (`~/.bob/db/bob.db`), where a coordinator on Bob
     /// keeps its conversation, context and model: Bob writes no session log.
     bob_db: PathBuf,
+    /// [`UNSEEN_AFTER`] and [`WATCH_EVERY`].
+    unseen_after: time::Duration,
+    watch_every: std::time::Duration,
     live: Mutex<HashMap<String, Live>>,
 }
 
@@ -89,6 +168,67 @@ struct Live {
     /// over Quark's own table.
     window: Option<u64>,
     measured_at: Option<String>,
+    /// The `/compact` typed last for the compaction under way.
+    attempt: Option<Attempt>,
+    /// When a step was decided that has not been typed yet.
+    pending: Option<OffsetDateTime>,
+    /// The harness took `/compact` with instructions for a message: type
+    /// it bare.
+    bare: bool,
+    /// Nothing is started before this: the last compaction was given up.
+    not_before: Option<OffsetDateTime>,
+    /// The context the conversation held after the last compaction. A
+    /// compaction that left it at the threshold or more is not repeated
+    /// until the context has grown by a quarter.
+    floor: Option<u64>,
+    /// How many turn ends' contexts `floor` is still taken from: the lower
+    /// of the first two after the compaction. Claude Code's `Stop` hook
+    /// runs before its log holds the turn's last reply, so the context
+    /// read at a turn end is the turn before's, and the first one after a
+    /// compaction is from before it.
+    floor_due: u8,
+}
+
+impl Live {
+    /// `project`'s conversation was compacted, at `before` tokens when the
+    /// session log says.
+    fn finished(&mut self, project: &str, before: Option<u64>) {
+        match before.or(Some(self.before).filter(|b| *b != u64::MAX && *b > 0)) {
+            Some(before) => {
+                tracing::info!(%project, before, "the coordinator's harness compacted its conversation")
+            }
+            None => {
+                tracing::info!(%project, "the coordinator's harness compacted its conversation")
+            }
+        }
+        self.phase = CompactionPhase::Idle;
+        self.attempt = None;
+        self.pending = None;
+        self.floor = None;
+        self.floor_due = 2;
+    }
+
+    /// A turn ended with `context` tokens: take [`Self::floor`] from it
+    /// while it is due.
+    fn measure_floor(&mut self, project: &str, context: Option<u64>) {
+        let (true, Some(tokens)) = (self.floor_due > 0, context) else {
+            return;
+        };
+        self.floor_due -= 1;
+        if self.floor.is_none_or(|f| tokens < f) {
+            self.floor = Some(tokens);
+            tracing::info!(%project, tokens, "the coordinator's context after its compaction");
+        }
+    }
+
+    /// The compaction under way is given up: nothing starts again for
+    /// [`COMPACT_TIMEOUT`].
+    fn given_up(&mut self, now: OffsetDateTime) {
+        self.phase = CompactionPhase::Idle;
+        self.attempt = None;
+        self.pending = None;
+        self.not_before = Some(now + COMPACT_TIMEOUT);
+    }
 }
 
 impl Default for Live {
@@ -102,6 +242,12 @@ impl Default for Live {
             model: None,
             window: None,
             measured_at: None,
+            attempt: None,
+            pending: None,
+            bare: false,
+            not_before: None,
+            floor: None,
+            floor_due: 0,
         }
     }
 }
@@ -124,8 +270,22 @@ impl Compactor {
             default,
             roots,
             bob_db: crate::transcripts::default_bob_db(),
+            unseen_after: UNSEEN_AFTER,
+            watch_every: WATCH_EVERY,
             live: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Wait `unseen_after` for a typed `/compact` to show in the session
+    /// log, reading the log every `watch_every`.
+    pub fn with_watch(
+        mut self,
+        unseen_after: std::time::Duration,
+        watch_every: std::time::Duration,
+    ) -> Self {
+        self.unseen_after = time::Duration::try_from(unseen_after).unwrap_or(UNSEEN_AFTER);
+        self.watch_every = watch_every;
+        self
     }
 
     /// The default threshold from `QUARK_COORDINATOR_COMPACT_AT_PERCENT`,
@@ -184,8 +344,16 @@ impl Compactor {
 
     /// Record a coordinator turn that ended with `context` tokens (when
     /// known), and say what follows it: compacting starts at `at` tokens.
-    pub fn turn_ended(&self, project: &str, context: Option<u64>, at: Option<u64>) -> Step {
-        self.turn_ended_at(project, context, at, OffsetDateTime::now_utc())
+    /// `seen` is what the session log holds after the `/compact` typed
+    /// last, when one was typed and the log could be read.
+    pub fn turn_ended(
+        &self,
+        project: &str,
+        context: Option<u64>,
+        at: Option<u64>,
+        seen: Option<Seen>,
+    ) -> Step {
+        self.turn_ended_at(project, context, at, seen, OffsetDateTime::now_utc())
     }
 
     fn turn_ended_at(
@@ -193,6 +361,7 @@ impl Compactor {
         project: &str,
         context: Option<u64>,
         at: Option<u64>,
+        seen: Option<Seen>,
         now: OffsetDateTime,
     ) -> Step {
         let mut live = self.live.lock().unwrap();
@@ -207,25 +376,68 @@ impl Compactor {
             CompactionPhase::WrappingUp => {
                 l.phase = CompactionPhase::Compacting;
                 l.since = now;
+                l.attempt = None;
+                l.pending = Some(now);
                 return Step::Compact;
             }
             CompactionPhase::Compacting => {
                 let shrank = context.is_some_and(|c| c < l.before);
-                if !shrank && now - l.since < COMPACT_TIMEOUT {
+                let logged = match seen {
+                    Some(Seen::Compacted { before }) => Some(before),
+                    _ => None,
+                };
+                if shrank || logged.is_some() {
+                    // Compacted, and nothing more until it fills again.
+                    l.finished(project, logged.flatten());
+                    l.measure_floor(project, context);
                     return Step::Nothing;
                 }
-                l.phase = CompactionPhase::Idle;
-                if shrank {
+                // A turn ran after the command and the log holds no
+                // compaction, so none is under way: the command did not
+                // compact.
+                if let Some(why @ (Seen::Prompt | Seen::Turn)) = seen {
+                    if why == Seen::Prompt {
+                        l.bare = true;
+                    }
+                    let tries = l.attempt.as_ref().map_or(0, |a| a.number);
+                    let why = match why {
+                        Seen::Prompt => "its harness sent the command to the model as a message",
+                        _ => "a turn ran instead and its session log records no compaction",
+                    };
+                    if tries < MAX_TRIES {
+                        tracing::warn!(%project, tries, why, "the coordinator was not compacted; typing the command again");
+                        l.since = now;
+                        l.pending = Some(now);
+                        return Step::Compact;
+                    }
+                    tracing::warn!(%project, tries, why, "the coordinator was not compacted; gave up on this compaction");
+                    l.given_up(now);
                     return Step::Nothing;
                 }
+                if now - l.since < COMPACT_TIMEOUT {
+                    return Step::Nothing;
+                }
+                tracing::warn!(%project, "the coordinator's compaction never showed; gave up on it");
+                l.given_up(now);
+                return Step::Nothing;
             }
             CompactionPhase::Idle => {}
         }
+        l.measure_floor(project, context);
+        if l.not_before.is_some_and(|t| now < t) {
+            return Step::Nothing;
+        }
         match (context, at) {
-            (Some(tokens), Some(at)) if at > 0 && tokens >= at => {
+            (Some(tokens), Some(at))
+                if at > 0
+                    && tokens >= at
+                    && l.floor.is_none_or(|f| f < at || tokens >= f + f / 4) =>
+            {
                 l.phase = CompactionPhase::WrappingUp;
                 l.since = now;
                 l.before = tokens;
+                l.pending = Some(now);
+                l.not_before = None;
                 Step::WrapUp { tokens }
             }
             _ => Step::Nothing,
@@ -245,12 +457,149 @@ impl Compactor {
         l.phase = CompactionPhase::Compacting;
         l.since = OffsetDateTime::now_utc();
         l.before = l.context.unwrap_or(u64::MAX);
+        l.attempt = None;
+        l.not_before = None;
     }
 
     /// A step could not be taken: nothing is under way.
     fn failed(&self, project: &str) {
         if let Some(l) = self.live.lock().unwrap().get_mut(project) {
             l.phase = CompactionPhase::Idle;
+            l.attempt = None;
+            l.pending = None;
+        }
+    }
+
+    /// The step [`Self::turn_ended`] decided is not taken at this turn end
+    /// (a message from the user goes in first, or the turn end was not
+    /// recorded): the next turn end decides it again.
+    pub fn deferred(&self, project: &str) {
+        if let Some(l) = self.live.lock().unwrap().get_mut(project) {
+            match l.phase {
+                CompactionPhase::WrappingUp => l.phase = CompactionPhase::Idle,
+                // The first `/compact`: the next turn end types it. One
+                // typed before stays as it is, and is read again then.
+                CompactionPhase::Compacting if l.attempt.is_none() => {
+                    l.phase = CompactionPhase::WrappingUp
+                }
+                _ => {}
+            }
+            l.pending = None;
+        }
+    }
+
+    /// Whether a wake must wait: a wrap up or `/compact` is about to be
+    /// typed into `project`'s coordinator, or a `/compact` was typed and has
+    /// not shown yet. Typed then, a wake would start a turn the command is
+    /// typed into, and Codex refuses `/compact` while a turn runs.
+    pub fn holds_wakes(&self, project: &str) -> bool {
+        self.holds_wakes_at(project, OffsetDateTime::now_utc())
+    }
+
+    fn holds_wakes_at(&self, project: &str, now: OffsetDateTime) -> bool {
+        self.live.lock().unwrap().get(project).is_some_and(|l| {
+            l.pending.is_some_and(|t| now - t < PENDING_FOR)
+                || (l.phase == CompactionPhase::Compacting
+                    && l.attempt
+                        .as_ref()
+                        .is_some_and(|a| now - a.typed_at < HOLD_WAKES_FOR))
+        })
+    }
+
+    /// The wrap up is being typed: the typing itself holds wakes from here.
+    fn typing_wrap_up(&self, project: &str) {
+        if let Some(l) = self.live.lock().unwrap().get_mut(project) {
+            l.pending = None;
+        }
+    }
+
+    /// `/compact` is about to be typed, after `from` in the session log.
+    /// Returns the attempt, and whether to type it without instructions.
+    fn typing(
+        &self,
+        project: &str,
+        from: Option<(PathBuf, u64)>,
+        now: OffsetDateTime,
+    ) -> (Attempt, bool) {
+        let mut live = self.live.lock().unwrap();
+        let l = live.entry(project.to_string()).or_default();
+        let a = Attempt {
+            number: l.attempt.as_ref().map_or(0, |a| a.number) + 1,
+            typed_at: now,
+            from,
+        };
+        l.attempt = Some(a.clone());
+        l.pending = None;
+        (a, l.bare)
+    }
+
+    /// Where `project`'s compaction is.
+    pub fn phase(&self, project: &str) -> CompactionPhase {
+        self.live
+            .lock()
+            .unwrap()
+            .get(project)
+            .map_or(CompactionPhase::Idle, |l| l.phase)
+    }
+
+    /// The `/compact` typed last for the compaction under way, if any.
+    pub fn attempt(&self, project: &str) -> Option<Attempt> {
+        let live = self.live.lock().unwrap();
+        let l = live.get(project)?;
+        (l.phase == CompactionPhase::Compacting)
+            .then(|| l.attempt.clone())
+            .flatten()
+    }
+
+    /// What `a`'s session log holds since it was typed: [`read_seen`].
+    pub fn seen_since(&self, root: &Path, a: &Attempt) -> Option<Seen> {
+        read_seen(&self.roots, root, a)
+    }
+
+    /// What [`watch`] does about attempt `number` of `project`, whose log
+    /// holds `seen` at `now`.
+    fn watched(&self, project: &str, number: u8, seen: Option<Seen>, now: OffsetDateTime) -> Watch {
+        let mut live = self.live.lock().unwrap();
+        let Some(l) = live.get_mut(project) else {
+            return Watch::Done;
+        };
+        let Some(a) = l.attempt.clone().filter(|a| a.number == number) else {
+            return Watch::Done;
+        };
+        if l.phase != CompactionPhase::Compacting {
+            return Watch::Done;
+        }
+        let waited = now - a.typed_at;
+        match seen {
+            Some(Seen::Compacted { before }) => {
+                l.finished(project, before);
+                Watch::Done
+            }
+            // No log to read (IBM Bob keeps none): a smaller context at a
+            // later turn end is what shows it.
+            None => Watch::Done,
+            Some(_) if waited < self.unseen_after => Watch::Wait,
+            Some(Seen::Nothing) if number < MAX_TRIES => {
+                tracing::warn!(
+                    %project,
+                    attempt = number,
+                    waited_secs = waited.whole_seconds(),
+                    "the coordinator's session log records no compaction and no turn since `/compact` was typed; typing it again"
+                );
+                Watch::Again
+            }
+            // A turn began after the command and its end did not settle
+            // this (it may still run), or the command was typed twice.
+            Some(_) => {
+                tracing::warn!(
+                    %project,
+                    attempt = number,
+                    waited_secs = waited.whole_seconds(),
+                    "the coordinator was not compacted: its session log records no compaction; gave up on this compaction"
+                );
+                l.given_up(now);
+                Watch::Done
+            }
         }
     }
 
@@ -301,7 +650,7 @@ impl Compactor {
         }
         // A compaction the log recorded after Quark started one ends it.
         if l.phase == CompactionPhase::Compacting && compacted_at.is_some_and(|t| t >= l.since) {
-            l.phase = CompactionPhase::Idle;
+            l.finished(&project.id, None);
         }
         // Compacted after the last turn ended: its size is not known again
         // until the next one ends.
@@ -564,42 +913,81 @@ fn openai_window(model: &str) -> Option<u64> {
     m.starts_with("gpt-5").then_some(GPT5_WINDOW)
 }
 
-/// After a coordinator turn that ended with `context` tokens, take the
-/// compaction step that follows, in the background.
-pub fn after_turn(
+/// What follows a coordinator turn that ended with `context` tokens. Called
+/// before the wake queue hears the turn ended, so the queue holds its wake
+/// while the step is typed ([`Compactor::holds_wakes`]). [`take_step`]
+/// takes the step, or [`Compactor::deferred`] puts it off.
+pub async fn next_step(
+    compactor: &Arc<Compactor>,
+    store: &Arc<Store>,
+    project: &str,
+    context: Option<u64>,
+) -> Step {
+    let (s, c) = (store.clone(), compactor.clone());
+    let id = project.to_string();
+    let read = tokio::task::spawn_blocking(move || {
+        let p = s.get_project(&id)?;
+        // What became of the `/compact` typed last, read now that a turn
+        // has ended.
+        let seen = match (c.attempt(&id), &p.workspace_path) {
+            (Some(a), Some(root)) => c.seen_since(Path::new(root), &a),
+            _ => None,
+        };
+        Ok::<_, crate::store::StoreError>((
+            s.compaction_settings(&id, c.defaults())?,
+            p.agent_config,
+            seen,
+        ))
+    })
+    .await;
+    let (settings, agent, seen) = match read {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            tracing::warn!(%project, error = %e, "could not read compaction settings");
+            return Step::Nothing;
+        }
+        Err(_) => return Step::Nothing,
+    };
+    if let Some(c) = context {
+        // The window follows the size seen, so read it with this turn's.
+        compactor.seen(project, c);
+    }
+    let at = compactor.threshold(project, agent.as_ref(), settings);
+    compactor.turn_ended(project, context, at, seen)
+}
+
+/// Take the compaction `step` that follows a coordinator's turn, in the
+/// background.
+pub fn take_step(
     compactor: Arc<Compactor>,
     store: Arc<Store>,
     events: quark_eventlog::SqliteEventLog,
     chat: Arc<dyn CoordinatorInput>,
     project: String,
-    context: Option<u64>,
+    step: Step,
 ) {
+    if step == Step::Nothing {
+        return;
+    }
     tokio::spawn(async move {
-        let s = store.clone();
-        let (id, default) = (project.clone(), compactor.defaults());
-        let read = tokio::task::spawn_blocking(move || {
-            Ok::<_, crate::store::StoreError>((
-                s.compaction_settings(&id, default)?,
-                s.get_project(&id)?.agent_config,
-            ))
+        // A message the user sent during the turn is typed in now
+        // ([`crate::outbox`]) and starts a turn, and a step typed into that
+        // turn would be lost: it waits for that turn's end.
+        let (s, id) = (store.clone(), project.clone());
+        let queued = tokio::task::spawn_blocking(move || {
+            s.coordinator_outbox(&id)
+                .map(|o| o.iter().any(|m| m.state == OutboxState::Queued))
         })
         .await;
-        let (settings, agent) = match read {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                tracing::warn!(%project, error = %e, "could not read compaction settings");
-                return;
-            }
-            Err(_) => return,
-        };
-        if let Some(c) = context {
-            // The window follows the size seen, so read it with this turn's.
-            compactor.seen(&project, c);
+        if matches!(queued, Ok(Ok(true))) {
+            compactor.deferred(&project);
+            tracing::info!(%project, ?step, "a message from the user goes in first; the compaction step waits for its turn to end");
+            return;
         }
-        let at = compactor.threshold(&project, agent.as_ref(), settings);
-        match compactor.turn_ended(&project, context, at) {
+        match step {
             Step::Nothing => {}
             Step::WrapUp { tokens } => {
+                compactor.typing_wrap_up(&project);
                 let ran = coordinator_commands::run(
                     &store,
                     &events,
@@ -619,13 +1007,7 @@ pub fn after_turn(
                     }
                 }
             }
-            Step::Compact => match compact(&store, chat.as_ref(), &project).await {
-                Ok(_) => tracing::info!(%project, "asked the coordinator's harness to compact"),
-                Err(e) => {
-                    compactor.failed(&project);
-                    tracing::warn!(%project, error = %e, "could not compact the coordinator");
-                }
-            },
+            Step::Compact => compact_and_watch(compactor, store, chat, project).await,
         }
     });
 }
@@ -647,21 +1029,85 @@ pub async fn compact_now(
         return Err(CommandError::NoWorkspace);
     }
     compactor.compact_asked(&project);
-    tokio::spawn(async move {
-        if let Err(e) = compact(&store, chat.as_ref(), &project).await {
-            compactor.failed(&project);
-            tracing::warn!(%project, error = %e, "could not compact the coordinator");
-        }
-    });
+    tokio::spawn(compact_and_watch(compactor, store, chat, project));
     Ok(())
 }
 
-/// Type `/compact` into the coordinator's session.
-async fn compact(
+/// Type `/compact` and [`watch`] the session log for the compaction, typing
+/// the command once more when nothing comes of it.
+async fn compact_and_watch(
+    compactor: Arc<Compactor>,
+    store: Arc<Store>,
+    chat: Arc<dyn CoordinatorInput>,
+    project: String,
+) {
+    loop {
+        let (ws, a, command) = match prepare(&compactor, &store, &project).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                compactor.failed(&project);
+                tracing::warn!(%project, error = %e, "could not compact the coordinator");
+                return;
+            }
+        };
+        let form = if command == "/compact" {
+            "/compact"
+        } else {
+            "/compact with what to keep"
+        };
+        tracing::info!(%project, attempt = a.number, command = form, "asked the coordinator's harness to compact");
+        // Typing waits for the session log to record the text as a message,
+        // which it never does for a command that ran. So the log is watched
+        // meanwhile: Codex compacts a small conversation before that wait
+        // is over.
+        let typing = {
+            let (compactor, chat, ws) = (compactor.clone(), chat.clone(), ws.clone());
+            tokio::spawn(async move {
+                if let Err(e) = chat.send(&ws, &command).await {
+                    compactor.failed(&ws.project_id);
+                    tracing::warn!(project = %ws.project_id, error = %e, "could not compact the coordinator");
+                }
+            })
+        };
+        let next = watch(&compactor, &ws, a.number).await;
+        let _ = typing.await;
+        if next != Watch::Again {
+            return;
+        }
+    }
+}
+
+/// Read the coordinator's session log every [`WATCH_EVERY`] until it shows
+/// what became of attempt `number`: the compaction, which ends it; nothing
+/// in [`UNSEEN_AFTER`], and the command is to be typed once more
+/// ([`Watch::Again`]); or a turn's end settles it first
+/// ([`Compactor::turn_ended`]).
+async fn watch(compactor: &Arc<Compactor>, ws: &WorkspaceRef, number: u8) -> Watch {
+    let project = ws.project_id.as_str();
+    loop {
+        tokio::time::sleep(compactor.watch_every).await;
+        let Some(a) = compactor.attempt(project).filter(|a| a.number == number) else {
+            return Watch::Done;
+        };
+        let (c, root) = (compactor.clone(), ws.root.clone());
+        let seen = tokio::task::spawn_blocking(move || c.seen_since(&root, &a))
+            .await
+            .unwrap_or(None);
+        match compactor.watched(project, number, seen, OffsetDateTime::now_utc()) {
+            Watch::Wait => {}
+            next => return next,
+        }
+    }
+}
+
+/// Make ready to type `/compact` into the coordinator's session as a new
+/// [`Attempt`]: note where its session log ends, and pick the command.
+/// Returns the workspace, the attempt and the command to type.
+async fn prepare(
+    compactor: &Arc<Compactor>,
     store: &Arc<Store>,
-    chat: &dyn CoordinatorInput,
     project: &str,
-) -> Result<Delivery, CommandError> {
+) -> Result<(WorkspaceRef, Attempt, String), CommandError> {
     let s = store.clone();
     let id = project.to_string();
     let p = tokio::task::spawn_blocking(move || s.get_project(&id))
@@ -674,19 +1120,77 @@ async fn compact(
         project_id: p.id,
         root: PathBuf::from(root),
     };
-    Ok(chat
-        .send(&ws, &compact_command(p.agent_config.as_ref()))
-        .await?)
+    // Where the log ends now: what it gains from here on says what became
+    // of the command.
+    let (c, r) = (compactor.clone(), ws.root.clone());
+    let from = tokio::task::spawn_blocking(move || {
+        let (path, _) = newest_log(&c.roots, &r)?;
+        let len = std::fs::metadata(&path).ok()?.len();
+        Some((path, len))
+    })
+    .await
+    .unwrap_or(None);
+    let (a, bare) = compactor.typing(project, from, OffsetDateTime::now_utc());
+    let command = compact_command(p.agent_config.as_ref(), bare);
+    Ok((ws, a, command))
 }
 
 /// What compacts the coordinator's harness: `/compact` with what to keep,
-/// or bare for Kiro, whose `/compact` takes no instructions (the wrap up
-/// before it has saved what matters).
-fn compact_command(agent: Option<&AgentConfig>) -> String {
+/// or bare for a harness whose `/compact` takes no instructions (the wrap up
+/// before it has saved what matters). Kiro's takes none. Codex's takes none
+/// either, and sends a `/compact` that has any to its model as a message,
+/// compacting nothing. `bare` is for any other harness seen to do that.
+fn compact_command(agent: Option<&AgentConfig>, bare: bool) -> String {
     match agent.map(|a| crate::engine::engine_harness(&a.harness)) {
-        Some("kiro") => "/compact".to_string(),
+        Some("kiro" | "codex") => "/compact".to_string(),
+        _ if bare => "/compact".to_string(),
         _ => format!("/compact {KEEP}"),
     }
+}
+
+/// What the coordinator's newest session log holds since attempt `a`'s
+/// `/compact` was typed. `None` when there is no log to read.
+fn read_seen(roots: &SessionRoots, root: &Path, a: &Attempt) -> Option<Seen> {
+    let (path, format) = newest_log(roots, root)?;
+    let (mut offset, since) = match &a.from {
+        Some((p, len)) if *p == path => (*len, None),
+        // Not the log the command was typed into (a new session's): only
+        // what it wrote after the command counts.
+        _ => (0, Some(a.typed_at)),
+    };
+    let mut seen = Seen::Nothing;
+    loop {
+        let batch = read_from(&path, offset, format).ok()?;
+        for (_, e) in &batch.entries {
+            if since.is_some_and(|t| !written_since(e, t)) {
+                continue;
+            }
+            match e.role {
+                TranscriptRole::Compaction => {
+                    return Some(Seen::Compacted {
+                        before: e.compaction.as_ref().and_then(|c| c.tokens_before),
+                    })
+                }
+                TranscriptRole::User if e.text.trim_start().starts_with("/compact") => {
+                    seen = Seen::Prompt
+                }
+                TranscriptRole::User if seen == Seen::Nothing => seen = Seen::Turn,
+                _ => {}
+            }
+        }
+        if batch.next_offset <= offset {
+            break;
+        }
+        offset = batch.next_offset;
+    }
+    Some(seen)
+}
+
+/// Whether the log wrote `e` at `t` or later, by its own timestamp.
+fn written_since(e: &TranscriptEntry, t: OffsetDateTime) -> bool {
+    e.ts.as_deref()
+        .and_then(|ts| OffsetDateTime::parse(ts, &Rfc3339).ok())
+        .is_some_and(|ts| ts >= t - time::Duration::seconds(2))
 }
 
 #[cfg(test)]
@@ -699,20 +1203,20 @@ mod tests {
     fn a_full_turn_wraps_up_then_compacts_then_waits_for_it_to_shrink() {
         let c = Compactor::default();
         let t0 = OffsetDateTime::now_utc();
-        assert_eq!(c.turn_ended_at("p", Some(90), ON, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(90), ON, None, t0), Step::Nothing);
         assert_eq!(
-            c.turn_ended_at("p", Some(120), ON, t0),
+            c.turn_ended_at("p", Some(120), ON, None, t0),
             Step::WrapUp { tokens: 120 }
         );
         // The wrap up's own turn.
-        assert_eq!(c.turn_ended_at("p", Some(130), ON, t0), Step::Compact);
+        assert_eq!(c.turn_ended_at("p", Some(130), ON, None, t0), Step::Compact);
         // Still full: the compaction has not shown yet.
-        assert_eq!(c.turn_ended_at("p", Some(135), ON, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(135), ON, None, t0), Step::Nothing);
         // Smaller: compacted, and nothing more until it fills again.
-        assert_eq!(c.turn_ended_at("p", Some(20), ON, t0), Step::Nothing);
-        assert_eq!(c.turn_ended_at("p", Some(60), ON, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(20), ON, None, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(60), ON, None, t0), Step::Nothing);
         assert_eq!(
-            c.turn_ended_at("p", Some(101), ON, t0),
+            c.turn_ended_at("p", Some(101), ON, None, t0),
             Step::WrapUp { tokens: 101 }
         );
     }
@@ -840,40 +1344,631 @@ mod tests {
     }
 
     #[test]
-    fn kiro_compacts_with_a_bare_command() {
+    fn kiro_and_codex_compact_with_a_bare_command() {
         let agent = |harness: &str| AgentConfig {
             harness: harness.into(),
             model: None,
             effort: None,
             pool: None,
         };
-        assert_eq!(compact_command(Some(&agent("kiro"))), "/compact");
+        assert_eq!(compact_command(Some(&agent("kiro")), false), "/compact");
+        // Codex sends `/compact <anything>` to its model as a message.
+        assert_eq!(compact_command(Some(&agent("codex")), false), "/compact");
         assert_eq!(
-            compact_command(Some(&agent("claude-code"))),
+            compact_command(Some(&agent("claude-code")), false),
             format!("/compact {KEEP}")
         );
-        assert_eq!(compact_command(None), format!("/compact {KEEP}"));
+        assert_eq!(compact_command(None, false), format!("/compact {KEEP}"));
+        // A harness seen to take the instructions for a message.
+        assert_eq!(compact_command(Some(&agent("pi")), true), "/compact");
     }
 
     #[test]
-    fn a_compaction_never_seen_is_given_up_on() {
+    fn a_compaction_never_seen_is_given_up_on_and_not_started_again_at_once() {
         let c = Compactor::default();
         let t0 = OffsetDateTime::now_utc();
-        c.turn_ended_at("p", Some(120), ON, t0);
-        c.turn_ended_at("p", Some(120), ON, t0);
+        c.turn_ended_at("p", Some(120), ON, None, t0);
+        c.turn_ended_at("p", Some(120), ON, None, t0);
+        assert_eq!(c.attempt("p"), None, "nothing was typed yet");
         let later = t0 + COMPACT_TIMEOUT + time::Duration::seconds(1);
         assert_eq!(
-            c.turn_ended_at("p", Some(125), ON, later),
+            c.turn_ended_at("p", Some(125), ON, None, later),
+            Step::Nothing
+        );
+        assert_eq!(c.phase("p"), CompactionPhase::Idle);
+        assert_eq!(
+            c.turn_ended_at("p", Some(126), ON, None, later),
+            Step::Nothing
+        );
+        let much_later = later + COMPACT_TIMEOUT + time::Duration::seconds(1);
+        assert_eq!(
+            c.turn_ended_at("p", Some(127), ON, None, much_later),
+            Step::WrapUp { tokens: 127 }
+        );
+    }
+
+    /// Wrap up, then `/compact` typed: where the Selah coordinator was each
+    /// time, with its "compaction" a message to the model.
+    fn compacting(c: &Compactor, t0: OffsetDateTime) -> Attempt {
+        assert_eq!(
+            c.turn_ended_at("p", Some(120), ON, None, t0),
+            Step::WrapUp { tokens: 120 }
+        );
+        assert_eq!(c.turn_ended_at("p", Some(130), ON, None, t0), Step::Compact);
+        c.typing("p", None, t0).0
+    }
+
+    #[test]
+    fn a_command_the_harness_took_for_a_message_is_typed_again_bare_then_given_up() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        assert_eq!(compacting(&c, t0).number, 1);
+        // The "compaction" was a turn: it ends bigger, and the log holds
+        // the command as a user message.
+        assert_eq!(
+            c.turn_ended_at("p", Some(135), ON, Some(Seen::Prompt), t0),
+            Step::Compact
+        );
+        assert_eq!(c.phase("p"), CompactionPhase::Compacting);
+        let (again, bare) = c.typing("p", None, t0);
+        assert_eq!((again.number, bare), (2, true));
+        // Typed twice: given up, and no wrap up starts at this turn end or
+        // the next, however full.
+        assert_eq!(
+            c.turn_ended_at("p", Some(140), ON, Some(Seen::Prompt), t0),
+            Step::Nothing
+        );
+        assert_eq!(c.phase("p"), CompactionPhase::Idle);
+        assert_eq!(c.turn_ended_at("p", Some(150), ON, None, t0), Step::Nothing);
+        let later = t0 + COMPACT_TIMEOUT + time::Duration::seconds(1);
+        assert_eq!(
+            c.turn_ended_at("p", Some(150), ON, None, later),
+            Step::WrapUp { tokens: 150 }
+        );
+    }
+
+    #[test]
+    fn a_command_typed_into_a_running_turn_is_typed_again_when_a_turn_ends() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        compacting(&c, t0);
+        // The turn it was typed into ends: nothing since says either way.
+        assert_eq!(
+            c.turn_ended_at("p", Some(131), ON, Some(Seen::Nothing), t0),
+            Step::Nothing
+        );
+        // A turn that began after it ends, and no compaction: Codex refused
+        // the command.
+        assert_eq!(
+            c.turn_ended_at("p", Some(133), ON, Some(Seen::Turn), t0),
+            Step::Compact
+        );
+        let (again, bare) = c.typing("p", None, t0);
+        assert_eq!((again.number, bare), (2, false));
+        // Compacted this time, though the context is not known smaller.
+        assert_eq!(
+            c.turn_ended_at(
+                "p",
+                None,
+                ON,
+                Some(Seen::Compacted { before: Some(133) }),
+                t0
+            ),
+            Step::Nothing
+        );
+        assert_eq!(c.phase("p"), CompactionPhase::Idle);
+        assert_eq!(c.attempt("p"), None);
+    }
+
+    #[test]
+    fn a_compaction_that_leaves_the_context_full_is_not_repeated_until_it_grows() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        let a = compacting(&c, t0);
+        // The watcher saw the compaction; the next turn ends over the
+        // threshold still (the threshold is under what a new conversation
+        // holds).
+        assert_eq!(
+            c.watched("p", a.number, Some(Seen::Compacted { before: None }), t0),
+            Watch::Done
+        );
+        assert_eq!(c.turn_ended_at("p", Some(110), ON, None, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(120), ON, None, t0), Step::Nothing);
+        assert_eq!(
+            c.turn_ended_at("p", Some(138), ON, None, t0),
+            Step::WrapUp { tokens: 138 }
+        );
+    }
+
+    /// Claude Code's turn-end hook reads the turn before's context, so the
+    /// first reading after a compaction is from before it.
+    #[test]
+    fn a_context_read_from_before_the_compaction_does_not_put_the_next_one_off() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        let a = compacting(&c, t0);
+        assert_eq!(
+            c.watched(
+                "p",
+                a.number,
+                Some(Seen::Compacted { before: Some(125) }),
+                t0
+            ),
+            Watch::Done
+        );
+        // The wrap up's turn, read late: over the threshold, and nothing
+        // starts on it.
+        assert_eq!(c.turn_ended_at("p", Some(125), ON, None, t0), Step::Nothing);
+        // What the compaction left.
+        assert_eq!(c.turn_ended_at("p", Some(40), ON, None, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(99), ON, None, t0), Step::Nothing);
+        assert_eq!(
+            c.turn_ended_at("p", Some(101), ON, None, t0),
+            Step::WrapUp { tokens: 101 }
+        );
+    }
+
+    #[test]
+    fn the_watcher_waits_then_types_once_more_then_gives_up() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        let a = compacting(&c, t0);
+        let soon = t0 + time::Duration::seconds(30);
+        let late = t0 + UNSEEN_AFTER + time::Duration::seconds(1);
+        assert_eq!(c.watched("p", 1, Some(Seen::Nothing), soon), Watch::Wait);
+        // A turn that began after the command is left to its end.
+        assert_eq!(c.watched("p", 1, Some(Seen::Turn), soon), Watch::Wait);
+        assert_eq!(c.watched("p", 1, Some(Seen::Nothing), late), Watch::Again);
+        let (b, _) = c.typing("p", None, late);
+        assert_eq!((a.number, b.number), (1, 2));
+        // The first attempt's watcher has nothing left to do.
+        assert_eq!(c.watched("p", 1, Some(Seen::Nothing), late), Watch::Done);
+        assert_eq!(c.phase("p"), CompactionPhase::Compacting);
+        let later = late + UNSEEN_AFTER + time::Duration::seconds(1);
+        assert_eq!(c.watched("p", 2, Some(Seen::Nothing), later), Watch::Done);
+        assert_eq!(c.phase("p"), CompactionPhase::Idle);
+        assert_eq!(
+            c.turn_ended_at("p", Some(140), ON, None, later),
+            Step::Nothing,
+            "given up: not started again at once"
+        );
+    }
+
+    #[test]
+    fn wakes_are_held_from_the_decision_until_the_compaction_shows() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        assert!(!c.holds_wakes_at("p", t0));
+        c.turn_ended_at("p", Some(120), ON, None, t0);
+        assert!(c.holds_wakes_at("p", t0), "the wrap up is about to go in");
+        // Its typing holds them from here (`CoordinatorInput::last_typed`).
+        c.typing_wrap_up("p");
+        assert!(!c.holds_wakes_at("p", t0));
+        c.turn_ended_at("p", Some(130), ON, None, t0);
+        assert!(c.holds_wakes_at("p", t0), "`/compact` is about to go in");
+        // A step never taken stops holding them.
+        assert!(!c.holds_wakes_at("p", t0 + PENDING_FOR));
+        let a = c.typing("p", None, t0).0;
+        assert!(c.holds_wakes_at("p", t0 + time::Duration::seconds(60)));
+        assert!(!c.holds_wakes_at("p", t0 + HOLD_WAKES_FOR));
+        c.watched("p", a.number, Some(Seen::Compacted { before: None }), t0);
+        assert!(!c.holds_wakes_at("p", t0));
+    }
+
+    #[test]
+    fn a_step_put_off_is_decided_again_at_the_next_turn_end() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        // A message from the user goes in instead of the wrap up.
+        assert_eq!(
+            c.turn_ended_at("p", Some(120), ON, None, t0),
+            Step::WrapUp { tokens: 120 }
+        );
+        c.deferred("p");
+        assert!(!c.holds_wakes_at("p", t0));
+        assert_eq!(
+            c.turn_ended_at("p", Some(125), ON, None, t0),
             Step::WrapUp { tokens: 125 }
         );
+        // And instead of `/compact`.
+        assert_eq!(c.turn_ended_at("p", Some(130), ON, None, t0), Step::Compact);
+        c.deferred("p");
+        assert_eq!(c.phase("p"), CompactionPhase::WrappingUp);
+        assert_eq!(c.turn_ended_at("p", Some(131), ON, None, t0), Step::Compact);
+    }
+
+    /// Recorded Codex 0.171 rollout lines (`quark-transcript`'s fixtures),
+    /// with the workspace path put in.
+    fn recorded(name: &str, ws: &Path) -> Vec<String> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../quark-transcript/tests/fixtures")
+            .join(name);
+        std::fs::read_to_string(path)
+            .unwrap()
+            .lines()
+            .map(|l| l.replace("/work/ws", &ws.display().to_string()))
+            .collect()
+    }
+
+    /// A Codex home with one rollout for the workspace `ws`.
+    struct Rollout {
+        _dir: tempfile::TempDir,
+        ws: PathBuf,
+        log: PathBuf,
+        roots: SessionRoots,
+    }
+
+    impl Rollout {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home = std::fs::canonicalize(dir.path()).unwrap();
+            let ws = home.join("ws");
+            std::fs::create_dir_all(&ws).unwrap();
+            let day = home.join(".codex/sessions/2026/12/05");
+            std::fs::create_dir_all(&day).unwrap();
+            let roots = SessionRoots {
+                codex: vec![home.join(".codex")],
+                ..Default::default()
+            };
+            Self {
+                _dir: dir,
+                ws,
+                log: day.join("rollout-2026-12-05T09-07-49-01a2.jsonl"),
+                roots,
+            }
+        }
+
+        fn append(&self, lines: &[String]) {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&self.log)
+                .unwrap();
+            for l in lines {
+                writeln!(f, "{l}").unwrap();
+            }
+        }
+
+        /// An attempt typed where the log ends now.
+        fn attempt(&self) -> Attempt {
+            Attempt {
+                number: 1,
+                typed_at: OffsetDateTime::now_utc(),
+                from: Some((
+                    self.log.clone(),
+                    std::fs::metadata(&self.log).unwrap().len(),
+                )),
+            }
+        }
+    }
+
+    #[test]
+    fn codex_logs_a_compact_with_instructions_as_a_message_and_no_compaction() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compact-as-prompt.jsonl", &r.ws);
+        // Up to the end of the wrap up's turn, where quarkd typed
+        // `/compact Keep the user's standing rules …`.
+        r.append(&lines[..9]);
+        let a = r.attempt();
+        assert_eq!(read_seen(&r.roots, &r.ws, &a), Some(Seen::Nothing));
+        // Codex ran a turn on it: the model answered with a summary, and
+        // the context grew from 28,420 to 29,409 tokens.
+        r.append(&lines[9..]);
+        assert_eq!(read_seen(&r.roots, &r.ws, &a), Some(Seen::Prompt));
+        let (turns, _) =
+            read_turns(&r.log, &UsageCursor::default(), SessionFormat::Codex, true).unwrap();
+        let contexts: Vec<_> = turns.iter().map(|t| t.context).collect();
+        assert_eq!(contexts, vec![Some(28_420), Some(29_409)]);
+    }
+
+    #[test]
+    fn codex_logs_a_bare_compact_as_a_compaction_and_the_next_turn_is_smaller() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        r.append(&lines[..5]);
+        let a = r.attempt();
+        assert_eq!(read_seen(&r.roots, &r.ws, &a), Some(Seen::Nothing));
+        // The compaction: a `compacted` line, a token count of zero, no
+        // user message and no turn-end notify.
+        r.append(&lines[5..12]);
+        assert_eq!(
+            read_seen(&r.roots, &r.ws, &a),
+            Some(Seen::Compacted {
+                before: Some(29_511)
+            })
+        );
+        // The next turn's context is read from its own last call, not from
+        // Codex's running total (341k by then) or the zero count.
+        r.append(&lines[12..]);
+        let (turns, _) =
+            read_turns(&r.log, &UsageCursor::default(), SessionFormat::Codex, true).unwrap();
+        assert_eq!(turns.last().unwrap().context, Some(28_271));
+        // A turn after the compaction does not hide it.
+        assert_eq!(
+            read_seen(&r.roots, &r.ws, &a),
+            Some(Seen::Compacted {
+                before: Some(29_511)
+            })
+        );
+        // Another log than the one typed into counts only what it wrote
+        // after the command: these lines are older.
+        let elsewhere = Attempt {
+            from: Some((r.ws.join("other.jsonl"), 0)),
+            ..a
+        };
+        assert_eq!(read_seen(&r.roots, &r.ws, &elsewhere), Some(Seen::Nothing));
+    }
+
+    /// A Project whose coordinator runs Codex in `r`'s workspace, a
+    /// compactor at 10% of Codex's window (27,200 tokens) that reads the
+    /// log every 10 ms, and what gets typed.
+    fn codex_coordinator(
+        r: &Rollout,
+        unseen_after: std::time::Duration,
+    ) -> (
+        Arc<Store>,
+        String,
+        Arc<Compactor>,
+        Arc<crate::chat::RecordingInput>,
+        quark_eventlog::SqliteEventLog,
+    ) {
+        use quark_systems::CreateProject;
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let project = store
+            .create_project(CreateProject {
+                name: "Selah".into(),
+                goal: None,
+                workspace_path: Some(r.ws.display().to_string()),
+                repos: vec![],
+                agent_config: Some(AgentConfig {
+                    harness: "codex".into(),
+                    model: Some("gpt-6.2-sol".into()),
+                    effort: Some("low".into()),
+                    pool: None,
+                }),
+                dispatch_preset: None,
+                delivery: None,
+            })
+            .unwrap();
+        let compactor = Arc::new(
+            Compactor::new(
+                CompactionSettings {
+                    auto: true,
+                    at_percent: 10,
+                },
+                r.roots.clone(),
+            )
+            .with_watch(unseen_after, std::time::Duration::from_millis(10)),
+        );
+        let events = quark_eventlog::SqliteEventLog::open(r.ws.join("../events.db")).unwrap();
+        (
+            store,
+            project.id,
+            compactor,
+            Arc::new(crate::chat::RecordingInput::new()),
+            events,
+        )
+    }
+
+    /// Wait until `done`, at most five seconds.
+    async fn until(what: &str, done: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting until {what}");
+    }
+
+    #[tokio::test]
+    async fn a_codex_coordinator_wraps_up_then_compacts_with_a_bare_command_and_is_seen_to() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        let (store, p, c, typed, events) =
+            codex_coordinator(&r, std::time::Duration::from_secs(60));
+        let step = |context| {
+            let (c, store, p) = (c.clone(), store.clone(), p.clone());
+            async move { next_step(&c, &store, &p, context).await }
+        };
+        let take = |s| {
+            take_step(
+                c.clone(),
+                store.clone(),
+                events.clone(),
+                typed.clone(),
+                p.clone(),
+                s,
+            )
+        };
+        r.append(&lines[..1]);
+
+        // A turn ends over the threshold: the wrap up.
+        let s = step(Some(28_212)).await;
+        assert_eq!(s, Step::WrapUp { tokens: 28_212 });
+        assert!(c.holds_wakes(&p));
+        take(s);
+        until("the wrap up is typed", || typed.sent().len() == 1).await;
+        assert!(typed.sent()[0]
+            .1
+            .starts_with("Engine note: Your context holds about 28k tokens"));
+
+        // The wrap up's turn ends: `/compact`, with nothing after it.
+        r.append(&lines[1..5]);
+        let s = step(Some(28_420)).await;
+        assert_eq!(s, Step::Compact);
+        take(s);
+        until("/compact is typed", || typed.sent().len() == 2).await;
+        assert_eq!(typed.sent()[1].1, "/compact");
+        assert_eq!(c.phase(&p), CompactionPhase::Compacting);
+        assert!(c.holds_wakes(&p), "no wake while it compacts");
+
+        // Codex records the compaction; no turn end is reported for it.
+        r.append(&lines[5..12]);
+        until("the compaction is seen", || {
+            c.phase(&p) == CompactionPhase::Idle
+        })
+        .await;
+        assert!(!c.holds_wakes(&p));
+        assert_eq!(c.attempt(&p), None);
+
+        // The next turn ends smaller, and nothing more is typed.
+        r.append(&lines[12..]);
+        assert_eq!(step(Some(28_271)).await, Step::Nothing);
+        assert_eq!(typed.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_compact_codex_refused_is_typed_again_when_the_turn_it_hit_ends() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        let (store, p, c, typed, events) =
+            codex_coordinator(&r, std::time::Duration::from_secs(60));
+        r.append(&lines[..5]);
+        c.turn_ended(&p, Some(28_212), Some(27_200), None);
+        let s = c.turn_ended(&p, Some(28_420), Some(27_200), None);
+        assert_eq!(s, Step::Compact);
+        take_step(
+            c.clone(),
+            store.clone(),
+            events.clone(),
+            typed.clone(),
+            p.clone(),
+            s,
+        );
+        until("/compact is typed", || typed.sent().len() == 1).await;
+
+        // A turn started just before it ("'/compact' is disabled while a
+        // task is in progress"): the log gains that turn and no compaction.
+        r.append(&lines[12..]);
+        let s = next_step(&c, &store, &p, Some(28_271)).await;
+        assert_eq!(s, Step::Compact, "typed again at that turn's end");
+        take_step(
+            c.clone(),
+            store.clone(),
+            events.clone(),
+            typed.clone(),
+            p.clone(),
+            s,
+        );
+        until("/compact is typed again", || typed.sent().len() == 2).await;
+        assert_eq!(typed.sent()[1].1, "/compact");
+        assert_eq!(c.attempt(&p).map(|a| a.number), Some(2));
+
+        // This one compacts.
+        r.append(&lines[5..12]);
+        until("the compaction is seen", || {
+            c.phase(&p) == CompactionPhase::Idle
+        })
+        .await;
+        assert_eq!(typed.sent().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_compact_that_never_shows_is_typed_once_more_then_given_up_with_nothing_started() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        let (store, p, c, typed, events) =
+            codex_coordinator(&r, std::time::Duration::from_millis(60));
+        r.append(&lines[..5]);
+        c.turn_ended(&p, Some(28_212), Some(27_200), None);
+        let s = c.turn_ended(&p, Some(28_420), Some(27_200), None);
+        take_step(
+            c.clone(),
+            store.clone(),
+            events.clone(),
+            typed.clone(),
+            p.clone(),
+            s,
+        );
+        // Nothing shows: typed a second time, then given up.
+        until("it is given up", || {
+            typed.sent().len() == 2 && c.phase(&p) == CompactionPhase::Idle
+        })
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert_eq!(typed.sent().len(), 2, "never a third time");
+        // Still full at the next turn end, and no new wrap up yet.
+        assert_eq!(next_step(&c, &store, &p, Some(29_000)).await, Step::Nothing);
+    }
+
+    #[tokio::test]
+    async fn a_compact_that_cannot_be_typed_leaves_nothing_under_way() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        let (store, p, c, typed, events) =
+            codex_coordinator(&r, std::time::Duration::from_secs(60));
+        r.append(&lines[..5]);
+        c.turn_ended(&p, Some(28_212), Some(27_200), None);
+        let s = c.turn_ended(&p, Some(28_420), Some(27_200), None);
+        // A prompt on its screen, or its terminal gone.
+        typed.set_outcome(Err("the coordinator has no live terminal".into()));
+        take_step(
+            c.clone(),
+            store.clone(),
+            events.clone(),
+            typed.clone(),
+            p.clone(),
+            s,
+        );
+        until("the failure is noted", || {
+            c.phase(&p) == CompactionPhase::Idle
+        })
+        .await;
+        assert!(!c.holds_wakes(&p));
+        assert_eq!(c.attempt(&p), None);
+        // The next full turn starts over with a wrap up.
+        typed.set_outcome(Ok(crate::chat::Delivery::Unconfirmed));
+        assert_eq!(
+            next_step(&c, &store, &p, Some(28_500)).await,
+            Step::WrapUp { tokens: 28_500 }
+        );
+    }
+
+    #[tokio::test]
+    async fn a_step_waits_for_a_queued_message_from_the_user() {
+        let r = Rollout::new();
+        let lines = recorded("codex-compacted.jsonl", &r.ws);
+        let (store, p, c, typed, events) =
+            codex_coordinator(&r, std::time::Duration::from_secs(60));
+        r.append(&lines[..5]);
+        store
+            .new_outbox_message(&p, "and the docs", OutboxState::Queued)
+            .unwrap();
+        let s = next_step(&c, &store, &p, Some(28_212)).await;
+        assert_eq!(s, Step::WrapUp { tokens: 28_212 });
+        take_step(
+            c.clone(),
+            store.clone(),
+            events.clone(),
+            typed.clone(),
+            p.clone(),
+            s,
+        );
+        until("the wrap up is put off", || {
+            c.phase(&p) == CompactionPhase::Idle
+        })
+        .await;
+        assert!(
+            typed.sent().is_empty(),
+            "the outbox types the message, not this"
+        );
+        assert!(!c.holds_wakes(&p));
     }
 
     #[test]
     fn off_or_unknown_never_compacts() {
         let c = Compactor::default();
-        assert_eq!(c.turn_ended("p", Some(1_000_000), None), Step::Nothing);
-        assert_eq!(c.turn_ended("p", None, ON), Step::Nothing);
-        assert_eq!(c.turn_ended("p", Some(1_000_000), Some(0)), Step::Nothing);
+        assert_eq!(
+            c.turn_ended("p", Some(1_000_000), None, None),
+            Step::Nothing
+        );
+        assert_eq!(c.turn_ended("p", None, ON, None), Step::Nothing);
+        assert_eq!(
+            c.turn_ended("p", Some(1_000_000), Some(0), None),
+            Step::Nothing
+        );
     }
 
     #[test]

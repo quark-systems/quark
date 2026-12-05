@@ -144,6 +144,11 @@ fn pending_lines(pending: &[(String, quark_systems::Decision)]) -> String {
 /// ([`crate::outbox`]): the turn's end.
 ///
 /// - `prompt`: a prompt on the coordinator's screen would take the typing.
+/// - `compacting`: the engine is about to type a wrap up or `/compact`, or
+///   typed `/compact` and the compaction has not shown yet
+///   ([`crate::compaction::Compactor::holds_wakes`]). A wake typed first
+///   would start the turn the command lands in, and Codex refuses `/compact`
+///   while a turn runs.
 /// - `message_waiting`: a message the user sent waits for the same turn end
 ///   and goes in first; the turn it starts then holds the wake.
 /// - `typed`: when quarkd last began typing into the coordinator
@@ -157,6 +162,7 @@ fn pending_lines(pending: &[(String, quark_systems::Decision)]) -> String {
 fn hold(
     now: OffsetDateTime,
     prompt: bool,
+    compacting: bool,
     message_waiting: bool,
     typed: Option<OffsetDateTime>,
     turn_ended: Option<OffsetDateTime>,
@@ -164,6 +170,9 @@ fn hold(
 ) -> Option<&'static str> {
     if prompt {
         return Some("a prompt is on its screen");
+    }
+    if compacting {
+        return Some("its conversation is being compacted");
     }
     if message_waiting {
         return Some("a message from the user goes in first");
@@ -182,11 +191,22 @@ fn hold(
 pub struct InputBrain {
     store: Arc<Store>,
     input: Arc<dyn CoordinatorInput>,
+    compactor: Option<Arc<crate::compaction::Compactor>>,
 }
 
 impl InputBrain {
     pub fn new(store: Arc<Store>, input: Arc<dyn CoordinatorInput>) -> Self {
-        Self { store, input }
+        Self {
+            store,
+            input,
+            compactor: None,
+        }
+    }
+
+    /// Hold a wake while `compactor` compacts its coordinator.
+    pub fn with_compactor(mut self, compactor: Arc<crate::compaction::Compactor>) -> Self {
+        self.compactor = Some(compactor);
+        self
     }
 }
 
@@ -213,6 +233,10 @@ impl Brain for InputBrain {
 
     async fn ready(&self, project: &ProjectId, turn_ended: Option<OffsetDateTime>) -> bool {
         let prompt = crate::coordinator_prompt::waiting(project.as_str());
+        let compacting = self
+            .compactor
+            .as_ref()
+            .is_some_and(|c| c.holds_wakes(project.as_str()));
         let typed = self.input.last_typed(project.as_str());
         let (store, pid) = (self.store.clone(), project.as_str().to_string());
         let read = tokio::task::spawn_blocking(move || {
@@ -236,6 +260,7 @@ impl Brain for InputBrain {
         let why = hold(
             OffsetDateTime::now_utc(),
             prompt,
+            compacting,
             message_waiting,
             typed,
             turn_ended,
@@ -1501,31 +1526,40 @@ mod tests {
         let now = OffsetDateTime::now_utc();
         let ago = |s: i64| Some(now - Duration::seconds(s));
         // Nothing typed since quarkd started, whatever the log says.
-        assert_eq!(hold(now, false, false, None, None, false), None);
-        assert_eq!(hold(now, false, false, None, ago(5), false), None);
+        assert_eq!(hold(now, false, false, false, None, None, false), None);
+        assert_eq!(hold(now, false, false, false, None, ago(5), false), None);
         // Typed after the last reported turn end: the turn is running, even
         // through a pause in its transcript shorter than the outbox waits.
         let turn = Some("it is in a turn");
-        assert_eq!(hold(now, false, false, ago(5), ago(60), false), turn);
-        assert_eq!(hold(now, false, false, ago(5), None, false), turn);
-        assert_eq!(hold(now, false, false, ago(5), ago(60), true), turn);
-        assert_eq!(hold(now, false, false, ago(600), ago(900), false), turn);
+        assert_eq!(hold(now, false, false, false, ago(5), ago(60), false), turn);
+        assert_eq!(hold(now, false, false, false, ago(5), None, false), turn);
+        assert_eq!(hold(now, false, false, false, ago(5), ago(60), true), turn);
+        assert_eq!(
+            hold(now, false, false, false, ago(600), ago(900), false),
+            turn
+        );
         // Its end was reported: the next wake goes in at once.
-        assert_eq!(hold(now, false, false, ago(5), ago(1), false), None);
-        assert_eq!(hold(now, false, false, ago(5), ago(5), false), None);
+        assert_eq!(hold(now, false, false, false, ago(5), ago(1), false), None);
+        assert_eq!(hold(now, false, false, false, ago(5), ago(5), false), None);
         // No end reported (an interrupted or restarted harness), and still
         // for as long as a queued message waits.
-        assert_eq!(hold(now, false, false, ago(31), ago(60), true), None);
-        assert_eq!(hold(now, false, false, ago(31), None, true), None);
+        assert_eq!(hold(now, false, false, false, ago(31), ago(60), true), None);
+        assert_eq!(hold(now, false, false, false, ago(31), None, true), None);
         // A prompt on the screen and the user's own waiting message come
         // first, even between turns.
         assert_eq!(
-            hold(now, true, false, None, None, true),
+            hold(now, true, false, false, None, None, true),
             Some("a prompt is on its screen")
         );
         assert_eq!(
-            hold(now, false, true, ago(5), ago(1), true),
+            hold(now, false, false, true, ago(5), ago(1), true),
             Some("a message from the user goes in first")
+        );
+        // So does a compaction: `/compact` typed into the wake's turn would
+        // be refused.
+        assert_eq!(
+            hold(now, false, true, false, None, ago(1), true),
+            Some("its conversation is being compacted")
         );
     }
 

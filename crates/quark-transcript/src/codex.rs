@@ -8,7 +8,11 @@
 //! envelope existed are not supported. A `compacted` line, where Codex
 //! replaced the conversation with a summary, is a
 //! [`TranscriptRole::Compaction`] entry followed by its summary (`message`)
-//! as a [`TranscriptRole::CompactionSummary`] entry. A `task_complete` or `turn_aborted`
+//! as a [`TranscriptRole::CompactionSummary`] entry. Codex 0.17x compacts on
+//! OpenAI's side: `message` is empty, so there is no summary entry, and the
+//! line carries the size of the conversation it replaced. Codex's `/compact`
+//! takes no instructions: typed with any, the whole line goes to the model as
+//! a user message, and nothing is compacted. A `task_complete` or `turn_aborted`
 //! event, Codex ending its turn, is a [`turn_end`] entry: a turn whose last
 //! step was a tool call, with an empty final message, would otherwise read as
 //! still running.
@@ -51,6 +55,12 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
         (Some("compacted"), _) => {
             let info = CompactionInfo {
                 harness: "Codex".into(),
+                // The input of the call that wrote the summary: the whole
+                // conversation, as it was. Codex 0.17x records it.
+                tokens_before: p
+                    .pointer("/latest_token_usage_record/usage/input_tokens")
+                    .and_then(Value::as_u64)
+                    .filter(|t| *t > 0),
                 ..CompactionInfo::default()
             };
             let mut out = vec![crate::compaction(info, ts)];

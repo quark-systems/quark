@@ -145,6 +145,52 @@ fn codex_item_rollout() {
     assert_eq!(entries[0].ts.as_deref(), Some("2026-11-15T23:17:42.421Z"));
 }
 
+/// Recorded from Codex 0.171: `/compact` typed with instructions is a
+/// message to the model, which answers it, and the rollout holds no
+/// compaction.
+#[test]
+fn codex_takes_a_compact_with_instructions_for_a_message() {
+    let entries = parse(SessionFormat::Codex, "codex-compact-as-prompt.jsonl");
+    let users: Vec<&str> = entries
+        .iter()
+        .filter(|e| e.role == User)
+        .map(|e| e.text.as_str())
+        .collect();
+    assert_eq!(users.len(), 2);
+    assert!(users[0].starts_with("Engine note: Your context holds about 28k tokens"));
+    assert!(users[1].starts_with("/compact Keep the user's standing rules and preferences"));
+    assert!(entries.iter().all(|e| e.role != TranscriptRole::Compaction));
+    // The model replied to it: a turn like any other.
+    assert_eq!(entries.last().map(|e| e.turn_end), Some(true));
+    assert!(entries.iter().filter(|e| e.role == Assistant).count() >= 3);
+}
+
+/// Recorded from Codex 0.171: a bare `/compact` leaves a `compacted` line
+/// with the size of the conversation it replaced, no user message and (the
+/// summary being kept on OpenAI's side) no summary text.
+#[test]
+fn codex_records_a_bare_compact_as_a_compaction() {
+    let entries = parse(SessionFormat::Codex, "codex-compacted.jsonl");
+    let at = entries
+        .iter()
+        .position(|e| e.role == TranscriptRole::Compaction)
+        .expect("a compaction entry");
+    let c = &entries[at];
+    assert_eq!(c.text, "Codex compacted the conversation at 30k tokens");
+    assert_eq!(c.ts.as_deref(), Some("2026-12-05T15:11:45.614Z"));
+    let info = c.compaction.as_ref().unwrap();
+    assert_eq!(info.harness, "Codex");
+    assert_eq!(info.tokens_before, Some(29_511));
+    assert!(entries
+        .iter()
+        .all(|e| e.role != TranscriptRole::CompactionSummary));
+    // Its task ends like a turn, and the next message is the user's.
+    assert!(entries[at + 1].turn_end);
+    assert_eq!(entries[at + 2].role, User);
+    assert!(entries[at + 2].text.starts_with("Run `sleep 25`"));
+    assert!(entries[..at].iter().all(|e| e.role != User));
+}
+
 #[test]
 fn pi_session_log() {
     let entries = parse(SessionFormat::Pi, "pi.jsonl");
