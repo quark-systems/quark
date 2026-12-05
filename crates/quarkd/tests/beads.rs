@@ -538,7 +538,9 @@ async fn an_accepted_learning_becomes_a_beads_memory_or_user_memory() {
     h.projector.refresh_all().await.unwrap();
     h.projector.refresh_all().await.unwrap();
     let uri = format!("/v1/projects/{pid}/memory/proposals");
-    let (_, list) = call(&h.app, "GET", &format!("{uri}?state=proposed"), None).await;
+    // A worker's learning waits in triage for the coordinator to vet it;
+    // the user can accept it from there.
+    let (_, list) = call(&h.app, "GET", &format!("{uri}?state=triage"), None).await;
     assert_eq!(list.as_array().map(Vec::len), Some(2), "{list}");
     let (a, b) = (
         list[0]["id"].as_str().unwrap(),
