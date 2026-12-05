@@ -25,9 +25,20 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A coordinator on Codex is compacted again. Quark typed `/compact` with what the summary must
+  keep, and Codex, whose `/compact` takes no instructions, sent the line to the model as an
+  ordinary message: the model answered with a summary, nothing was compacted, and the context kept
+  growing (one coordinator went from 101k to 212k tokens over two weeks, with a wrap up and a
+  "compaction" each time it was full). Codex now gets a bare `/compact`, like Kiro. Quark also
+  checks every compaction in the coordinator's session log, for all harnesses: a command that did
+  not compact is typed once more, then given up with a warning in quarkd's log, and the wrap up
+  and the command no longer go in while a wake or a message from the user is on its way. See
+  [Compaction](docs/engine/coordinator.md#compaction).
+
 - Terminals use xterm.js 6.1.0-beta.340 with addon-webgl 0.20.0-beta.333, which keeps a wiped glyph
   atlas from being reused after a GPU reset (the fix #339 worked around) and frees a closed
   terminal's WebGL context, so opening and closing many terminals no longer blanks a live one.
+
 - Workers are told never to search the home folder or the whole disk. A Kiro worker's `find ~`
   made macOS ask for Desktop, Documents, Downloads, Photos and Full Disk Access in QuarkBar's
   name, since workers run under the terminal helper QuarkBar's quarkd started.

@@ -431,6 +431,13 @@ async fn hook(
         None => r.logged_usage(&project).await,
     };
     let id = ProjectId::new(project.clone());
+    // What this turn's end means for the coordinator's compaction is
+    // settled before the wake queue hears of it, so the queue holds its
+    // next wake while a wrap up or `/compact` is typed.
+    let step = match &r.wrap_up {
+        Some(w) => compaction::next_step(&w.compactor, &r.store, &project, context).await,
+        None => compaction::Step::Nothing,
+    };
     match r
         .coordinator
         .turn_ended(&id, usage, source.as_deref())
@@ -452,13 +459,13 @@ async fn hook(
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     crate::outbox::deliver_next(store, chat, pid).await;
                 });
-                compaction::after_turn(
+                compaction::take_step(
                     w.compactor.clone(),
                     r.store.clone(),
                     w.events.clone(),
                     w.chat.clone(),
                     project,
-                    context,
+                    step,
                 );
             }
             // Claude Code and agy read a `Stop` hook's output as its
@@ -468,11 +475,22 @@ async fn hook(
             }
             Json(json!({ "turn": turn })).into_response()
         }
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => {
+            // The turn end was not recorded: its step is decided again at
+            // the next one.
+            if let Some(w) = r
+                .wrap_up
+                .as_ref()
+                .filter(|_| step != compaction::Step::Nothing)
+            {
+                w.compactor.deferred(&project);
+            }
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -1210,7 +1228,7 @@ mod tests {
     use axum::http::Request;
     use quark_coordinator::{Config, NoBrain, NoHands};
     use quark_core::{EventLog, Seq};
-    use quark_systems::CreateProject;
+    use quark_systems::{CompactionPhase, CreateProject};
     use tower::ServiceExt;
 
     use super::*;
@@ -1885,6 +1903,146 @@ mod tests {
         let (_, b) = send(&app, post(&url, &body)).await;
         assert!(b.get("turn").is_some(), "{b}");
         assert_eq!(typed.0.lock().unwrap().len(), 1);
+    }
+
+    /// The hook end to end, on rollout lines recorded from Codex 0.171
+    /// (`quark-transcript`'s fixtures): a turn that ends over the threshold
+    /// gets the wrap up, the wrap up's turn end gets a bare `/compact`, and
+    /// the rollout's `compacted` line ends it.
+    #[tokio::test]
+    async fn a_full_codex_coordinator_is_wrapped_up_then_compacted_with_a_bare_command() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(dir.path()).unwrap();
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let day = home.join(".codex/sessions/2026/12/05");
+        std::fs::create_dir_all(&day).unwrap();
+        let rollout = day.join("rollout-2026-12-05T09-07-49-01a2.jsonl");
+        let recorded = |name: &str| -> Vec<String> {
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../quark-transcript/tests/fixtures")
+                .join(name);
+            std::fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(|l| l.replace("/work/ws", &ws.display().to_string()))
+                .collect()
+        };
+        let append = |lines: &[String]| {
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&rollout)
+                .unwrap();
+            for l in lines {
+                writeln!(f, "{l}").unwrap();
+            }
+        };
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let p = store
+            .create_project(CreateProject {
+                name: "codex".into(),
+                goal: None,
+                workspace_path: Some(ws.display().to_string()),
+                repos: vec![],
+                agent_config: Some(quark_systems::AgentConfig {
+                    harness: "codex".into(),
+                    model: Some("gpt-6.2-sol".into()),
+                    effort: None,
+                    pool: None,
+                }),
+                dispatch_preset: None,
+                delivery: None,
+            })
+            .unwrap();
+        let roots = SessionRoots {
+            codex: vec![home.join(".codex")],
+            ..SessionRoots::default()
+        };
+        let log = quark_eventlog::SqliteEventLog::open(home.join("events.db")).unwrap();
+        let coordinator = Arc::new(
+            Coordinator::open(
+                Arc::new(log.clone()),
+                quark_core::HostId::from("h"),
+                Config::default(),
+                Arc::new(NoBrain),
+                Arc::new(YesHands),
+            )
+            .await
+            .unwrap(),
+        );
+        let tokens = Tokens::new(&home);
+        let typed = Arc::new(Typed::default());
+        // 10% of the window Quark takes Codex to have: 27,200 tokens.
+        let at = quark_systems::CompactionSettings {
+            auto: true,
+            at_percent: 10,
+        };
+        let compactor = Arc::new(Compactor::new(at, roots.clone()).with_watch(
+            std::time::Duration::from_secs(60),
+            std::time::Duration::from_millis(10),
+        ));
+        let app = router_wrapping_up(
+            coordinator,
+            tokens.clone(),
+            store,
+            roots,
+            WrapUp {
+                chat: typed.clone(),
+                events: log.clone(),
+                compactor: compactor.clone(),
+            },
+        );
+        let url = format!(
+            "/{}/{}/hooks/turn_end",
+            p.id,
+            tokens.get_or_create(&p.id).unwrap()
+        );
+        // Codex's notify, which carries no token counts.
+        let body =
+            json!({"type": "agent-turn-complete", "last-assistant-message": "ready"}).to_string();
+        let typed_is = |n: usize| {
+            let typed = typed.clone();
+            async move {
+                for _ in 0..250 {
+                    if typed.0.lock().unwrap().len() >= n {
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                panic!("{n} messages were never typed");
+            }
+        };
+
+        // A turn ends at 28,420 tokens.
+        let as_prompt = recorded("codex-compact-as-prompt.jsonl");
+        append(&as_prompt[..9]);
+        let (status, _) = send(&app, post(&url, &body)).await;
+        assert_eq!(status, StatusCode::OK);
+        typed_is(1).await;
+        assert!(typed.0.lock().unwrap()[0]
+            .starts_with("Engine note: Your context holds about 28k tokens"));
+        assert!(compactor.holds_wakes(&p.id) || compactor.phase(&p.id) != CompactionPhase::Idle);
+
+        // The wrap up's turn ends: `/compact`, with no instructions.
+        let compacted = recorded("codex-compacted.jsonl");
+        append(&compacted[12..]);
+        send(&app, post(&url, &body)).await;
+        typed_is(2).await;
+        assert_eq!(typed.0.lock().unwrap()[1], "/compact");
+        assert_eq!(compactor.phase(&p.id), CompactionPhase::Compacting);
+
+        // Codex records the compaction, and sends no notify for it.
+        append(&compacted[5..12]);
+        for _ in 0..250 {
+            if compactor.phase(&p.id) == CompactionPhase::Idle {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(compactor.phase(&p.id), CompactionPhase::Idle);
+        assert_eq!(typed.0.lock().unwrap().len(), 2);
     }
 
     #[test]

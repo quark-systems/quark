@@ -1665,9 +1665,11 @@ pub async fn restart_coordinator(
 ///
 /// Served as `POST /v1/coordinators/{id}:compact`, with no body. Types the
 /// harness's `/compact` into the coordinator's session, with what the
-/// summary must keep, and answers at once: the compaction shows in the
-/// conversation when the session log records it. No wrap up comes first;
-/// ask for one before when the conversation holds something unsaved.
+/// summary must keep where the harness takes instructions (Codex and Kiro
+/// do not), and answers at once: the compaction shows in the conversation
+/// when the session log records it, and the command is typed once more if
+/// it does not. No wrap up comes first; ask for one before when the
+/// conversation holds something unsaved.
 #[utoipa::path(
     post,
     path = "/v1/coordinators/{id}:compact",

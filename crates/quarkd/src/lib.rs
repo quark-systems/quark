@@ -399,10 +399,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // The native engine's coordinator wakes and acts.
     let (coordinator_routes, coordinator_task, native_turns) = if native_engine {
         let wiring = native_coordinator::Wiring {
-            brain: Arc::new(coordinator_hands::InputBrain::new(
-                store.clone(),
-                chat_input.clone(),
-            )),
+            brain: Arc::new(
+                coordinator_hands::InputBrain::new(store.clone(), chat_input.clone())
+                    .with_compactor(compactor.clone()),
+            ),
             hands: Arc::new(
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
                     .with_channels(triggers.clone()),
