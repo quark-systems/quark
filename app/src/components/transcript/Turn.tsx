@@ -162,12 +162,13 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
   );
 }
 
-/** The decision, worker or PR a message is about, live from the store. */
+/** The decision, worker, PR or artifact a message is about, live from the store. */
 function AboutCard({ about }: { about: AboutLine }) {
   const tasks = useStore((s) => s.tasks);
   const pullRequests = useStore((s) => s.pullRequests);
   const decisions = useStore((s) => s.decisions);
-  const r = resolveRef(about, { tasks, pullRequests, decisions });
+  const artifacts = useStore((s) => s.artifacts);
+  const r = resolveRef(about, { tasks, pullRequests, decisions, artifacts });
   return <ObjectRef kind={r.kind} tag={r.tag} status={r.status} href={r.href} title={<BeadText text={r.title} project={r.project} />} />;
 }
 

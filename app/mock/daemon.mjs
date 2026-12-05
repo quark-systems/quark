@@ -75,6 +75,8 @@ const artifacts = new Map(); // artifact id -> { content_type, body }
 const prComments = []; // what the app sent, for tests: { pull_request_id, body, path, line, side }
 const memoryProposals = new Map(); // proposal id -> MemoryProposal
 const memoryEntries = new Map(); // project id -> MemoryEntry[] (the Project repo's memory/)
+const library = new Map(); // artifact id -> Artifact (the Project repo's library/)
+const libraryVersions = new Map(); // artifact id -> [{ ...ArtifactVersion, body }], oldest first
 // What `gh api user/repos` would list for the logged-in account, most recently pushed first.
 const FORGE_REPOS = [
   ["quark-systems/quark", true, "Agent workspace: daemon, engine and desktop app"],
@@ -1338,6 +1340,17 @@ function seed() {
     { key: "e2e-serially-on-ci", value: "Run the app's e2e suite serially on CI; the demo daemon is shared between tests.", source: "worker", accepted_at: minutesAgo(400), accepted_by: "matt",
       evidence: { task_id: null, task_title: "Flaky e2e on CI", pull_request_url: "https://github.com/quark-systems/quark/pull/94", files: ["app/playwright.config.ts"] } },
   ]);
+  // The library: a coordinator's plan (two versions), a worker's data and a page, one pinned.
+  publishArtifact(quark.id, { name: "plan.md", title: "Slice 3 rollout plan", summary: "How sessions move to the native engine, in three steps.", created_by: "coordinator",
+    body: "# Slice 3 rollout plan\n\n1. Shadow for a week.\n2. Flip behind the decision.\n", at: minutesAgo(300) });
+  const plan = publishArtifact(quark.id, { name: "plan.md", slug: "slice-3-rollout-plan", note: "Added the rollback step", created_by: "coordinator",
+    body: "# Slice 3 rollout plan\n\n1. Shadow for a week.\n2. Flip behind the decision.\n3. Roll back with `QUARK_SLICE3=old`.\n", at: minutesAgo(40) });
+  library.get(plan.artifact.id).pinned = true;
+  const worker = [...tasks.values()].find((t) => t.project_id === quark.id);
+  publishArtifact(quark.id, { name: "latency.csv", title: "Shadow latency by route", created_by: worker ? `task:${worker.id}` : "user", task_id: worker?.id ?? null,
+    body: "route,p50_ms,p95_ms\n/v1/tasks,12,40\n/v1/projects,8,22\n/v1/events,3,9\n", at: minutesAgo(90) });
+  publishArtifact(quark.id, { name: "board.html", title: "Release board", kind: "page", summary: "Status of the 0.4 release.", created_by: "coordinator",
+    body: "<!doctype html><h1>Release board</h1><p>Three of five slices are on the native engine.</p>", at: minutesAgo(120) });
 }
 
 // ---------------------------------------------------------------- background activity
@@ -1369,6 +1382,36 @@ function shuffleStates() {
     recordDispatch(t, "coordinator");
     output(t, `\x1b[1;35m${t.harness}\x1b[0m starting \x1b[1m${t.title}\x1b[0m\r\n`);
   }
+}
+
+
+// ---------------------------------------------------------------- library (artifacts)
+
+const LIBRARY_EXT = { md: "doc", markdown: "doc", txt: "doc", html: "page", htm: "page", mmd: "diagram", svg: "image", png: "image", jpg: "image", csv: "data", tsv: "data", json: "data" };
+const MIME = { md: "text/markdown", txt: "text/plain", html: "text/html", svg: "image/svg+xml", png: "image/png", csv: "text/csv", tsv: "text/tab-separated-values", json: "application/json", mmd: "text/plain" };
+const extOf = (name) => (name.split(".").pop() ?? "").toLowerCase();
+const slugOf = (t) => t.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 64) || "artifact";
+
+/** Publishes a version as quarkd does: a new artifact, or the next version of `slug`; emits artifact.published. */
+function publishArtifact(pid, { name, title, kind, summary, slug, note, created_by = "user", task_id = null, body, at = now() }) {
+  slug = slug || slugOf(title || name.replace(/\.[^.]+$/, ""));
+  let a = [...library.values()].find((x) => x.project_id === pid && x.slug === slug);
+  const ext = extOf(name), mime = MIME[ext] ?? "application/octet-stream";
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (!a) {
+    a = { id: `art_${slug.replace(/-/g, "").slice(0, 12)}${library.size}`, project_id: pid, slug, title: title || slug, kind: kind || LIBRARY_EXT[ext] || "file",
+      summary: summary ?? null, created_by, task_id, current_version: 0, file_name: name, mime, bytes: 0, pinned: false, archived_at: null, created_at: at, updated_at: at };
+    library.set(a.id, a);
+    libraryVersions.set(a.id, []);
+  }
+  const list = libraryVersions.get(a.id);
+  const n = list.length + 1;
+  const v = { artifact_id: a.id, n, path: `library/${slug}/${name}`, bytes: buf.length, sha256: `sha${n}`, mime, note: note ?? null, created_by, commit: `c${a.id.slice(-4)}${n}`, lfs: false, created_at: at, body: buf };
+  list.push(v);
+  Object.assign(a, { current_version: n, file_name: name, mime, bytes: buf.length, updated_at: at, ...(title ? { title } : {}), ...(summary ? { summary } : {}) });
+  const { body: _b, ...version } = v;
+  emit("artifact.published", { artifact: { ...a }, version }, pid);
+  return { artifact: { ...a }, version };
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1935,6 +1978,57 @@ const server = http.createServer(async (req, res) => {
     if (task && d.question.startsWith("My terminal shows a prompt")) output(task, `\r\n[chose ${answer}]\r\n$ `);
     if (task && task.state === "needs_decision") setState(task, "running", `Answered: ${answer.slice(0, 60)}`);
     return send(res, 200, d);
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts$/))) {
+    const pid = decodeURIComponent(r[1]);
+    if (!projects.has(pid)) return notFound(res);
+    if (req.method === "GET") {
+      const archived = url.searchParams.get("archived") === "true", q = url.searchParams.get("q")?.toLowerCase();
+      return send(res, 200, [...library.values()].filter((a) => a.project_id === pid && !!a.archived_at === archived && (!q || a.title.toLowerCase().includes(q)))
+        .sort((x, y) => Number(y.pinned) - Number(x.pinned) || y.updated_at.localeCompare(x.updated_at)));
+    }
+    if (req.method === "POST") {
+      const name = url.searchParams.get("name");
+      if (!name) return invalid(res, "name is required");
+      const chunks = []; for await (const c of req) chunks.push(c);
+      const q = (k) => url.searchParams.get(k) || undefined;
+      return send(res, 201, publishArtifact(pid, { name, title: q("title"), kind: q("kind"), summary: q("summary"), slug: q("slug"), note: q("note"), body: Buffer.concat(chunks) }));
+    }
+  }
+  const artifactOf = (pid, key) => library.get(key) ?? [...library.values()].find((a) => a.project_id === pid && a.slug === key);
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)$/))) {
+    const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
+    if (!a) return notFound(res);
+    if (req.method === "GET") return send(res, 200, a);
+    if (req.method === "PATCH") {
+      const b = await readJson(req);
+      if (b.title) a.title = b.title;
+      if (b.summary !== undefined) a.summary = b.summary;
+      if (typeof b.pinned === "boolean") a.pinned = b.pinned;
+      if (typeof b.archived === "boolean") a.archived_at = b.archived ? now() : null;
+      a.updated_at = now();
+      emit("artifact.updated", { artifact: { ...a }, version: null }, a.project_id);
+      return send(res, 200, a);
+    }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/versions$/))) {
+    const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
+    if (!a) return notFound(res);
+    if (req.method === "GET") return send(res, 200, [...libraryVersions.get(a.id)].reverse().map(({ body: _b, ...v }) => v));
+    if (req.method === "POST") {
+      const base = Number(url.searchParams.get("base") || a.current_version);
+      if (base !== a.current_version) return send(res, 409, { error: { code: "stale_version", message: `version ${a.current_version} is newer than ${base}` } });
+      const chunks = []; for await (const c of req) chunks.push(c);
+      return send(res, 201, publishArtifact(a.project_id, { name: url.searchParams.get("name") || a.file_name, slug: a.slug, note: url.searchParams.get("note") || undefined, body: Buffer.concat(chunks) }));
+    }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/versions\/(\d+)\/content$/)) && req.method === "GET") {
+    const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
+    const v = a && libraryVersions.get(a.id).find((x) => x.n === Number(r[3]));
+    if (!v) return notFound(res);
+    const plain = v.mime === "text/html" || v.mime === "image/svg+xml";
+    res.writeHead(200, { "content-type": plain ? "text/plain; charset=utf-8" : v.mime, "content-security-policy": "default-src 'none'; sandbox", ...cors });
+    return res.end(v.body);
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/memory$/)) && req.method === "GET") {
     const pid = decodeURIComponent(r[1]);

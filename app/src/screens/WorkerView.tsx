@@ -21,6 +21,7 @@ import { ScreenPromptCard } from "../components/ScreenPromptCard";
 import { Transcript } from "../components/transcript";
 import { WhyThisAgent } from "../components/WhyThisAgent";
 import { WorkerBrief } from "../components/WorkerBrief";
+import { WorkerArtifacts } from "../components/artifacts/ArtifactView";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { useLabels } from "../persona";
 import { MOD } from "../shell/Dock";
@@ -73,7 +74,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
     {t === "transcript" && <div className="tab-body"><TranscriptPanel taskId={id} /></div>}
     {t === "changes" && <div className="tab-body"><ChangesPanel taskId={id} stateKey={task.state + task.updated_at + ":" + activity} /></div>}
     {t === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
-    {t === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
+    {t === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
     {t === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
   </>;
 
@@ -138,7 +139,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         <PaneTabs tab={tab} setTab={setTab} tabs={["transcript", ...views]} />
         {tab === "transcript" ? transcript : <>
           {tab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
-          {tab === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
+          {tab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
           {tab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
         </>}
       </div>
@@ -157,7 +158,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         <PaneResizer width={paneWidth} onWidth={setPaneWidth} />
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
         {paneTab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
-        {paneTab === "brief" && <div className="tab-body"><WorkerBrief taskId={id} /></div>}
+        {paneTab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
         {paneTab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
       </aside>
     </div>

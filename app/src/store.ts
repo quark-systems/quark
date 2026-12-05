@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
   OutboxMessage, ReviewUpdated, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, wsUrl,
 } from "./api";
 
@@ -18,6 +18,8 @@ export interface AppState {
   rules: Record<string, StandingRule>;
   /** Memory proposals across Projects by id, in every state. */
   memoryProposals: Record<string, MemoryProposal>;
+  /** Library artifacts across Projects by id; archived ones only once something changed them. */
+  artifacts: Record<string, Artifact>;
   /** Coordinator transcripts by coordinator id (= Project id). Absent until loaded. */
   chat: Record<string, TranscriptItem[]>;
   /** Messages sent to each coordinator, by coordinator id then message id, as the daemon last reported them. Absent until loaded. */
@@ -64,7 +66,7 @@ export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
   connected: false, lastSeq: 0, error: null, health: null,
-  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
+  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
   collections: [], collectionsAvailable: null, preferences: { group_by_collection: true },
@@ -77,7 +79,7 @@ function withoutProject(s: AppState, id: unknown): AppState {
   const keep = <T extends { project_id?: string | null }>(r: Record<string, T>) =>
     Object.fromEntries(Object.entries(r).filter(([, v]) => v.project_id !== id));
   const { [id]: _gone, ...projects } = s.projects;
-  return { ...s, projects, tasks: keep(s.tasks), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests) };
+  return { ...s, projects, tasks: keep(s.tasks), decisions: keep(s.decisions), pullRequests: keep(s.pullRequests), artifacts: keep(s.artifacts) };
 }
 
 function upsertById<T extends { id: string | number }>(list: T[] | undefined, item: T): T[] {
@@ -127,6 +129,12 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
     case "memory.withdrawn":
       if (typeof p?.id !== "string") return s;
       return { ...s, memoryProposals: { ...s.memoryProposals, [p.id]: p as MemoryProposal } };
+    case "artifact.published":
+    case "artifact.updated": {
+      const a = (p as ArtifactChanged | undefined)?.artifact;
+      if (typeof a?.id !== "string") return s;
+      return { ...s, artifacts: { ...s.artifacts, [a.id]: a } };
+    }
     case "coordinator.message": {
       // Transcript entries are identified by the seq of the event that carried them.
       const cid = p.coordinator_id ?? e.project_id;
@@ -281,26 +289,50 @@ export async function refreshSnapshots() {
     api.collections().catch(() => null),
     api.preferences().catch(() => null),
   ]);
-  const [lists, proposed] = await Promise.all([
+  const [lists, proposed, libraries] = await Promise.all([
     Promise.all(projects.map((p) => api.tasks(p.id).catch(() => [] as Task[]))),
     Promise.all(projects.map((p) => api.memoryProposals(p.id).catch(() => [] as MemoryProposal[]))),
+    // An older daemon has no library.
+    Promise.all(projects.map((p) => api.artifacts(p.id).catch(() => [] as Artifact[]))),
   ]);
   const tasks: Record<string, Task> = {};
   for (const l of lists) for (const t of l) tasks[t.id] = t;
   const memoryProposals: Record<string, MemoryProposal> = {};
   for (const l of proposed) for (const m of l) memoryProposals[m.id] = m;
+  const artifacts: Record<string, Artifact> = {};
+  for (const l of libraries) for (const a of l) artifacts[a.id] = a;
   set({
     projects: Object.fromEntries(projects.map((p) => [p.id, p])),
     tasks,
     decisions: Object.fromEntries(decisions.map((d) => [d.id, d])),
     rules: Object.fromEntries(rules.map((r) => [r.id, r])),
     memoryProposals,
+    artifacts,
     collections: collections ?? [],
     collectionsAvailable: collections !== null,
     ...(preferences ? { preferences } : {}),
     error: null,
   });
   await loadPullRequests().catch(() => undefined);
+}
+
+/** Records an artifact the daemon returned, ahead of its event. */
+export function putArtifact(a: Artifact) {
+  set({ artifacts: { ...state.artifacts, [a.id]: a } });
+}
+
+/** Loads a Project's archived artifacts too (the Library's Archived switch); events keep them current. */
+export async function loadArchivedArtifacts(pid: string): Promise<"ok" | "unavailable"> {
+  try {
+    const list = await api.artifacts(pid, { archived: true });
+    const artifacts = { ...state.artifacts };
+    for (const a of list) artifacts[a.id] = a;
+    set({ artifacts });
+    return "ok";
+  } catch (e) {
+    if (e instanceof NotAvailable) return "unavailable";
+    throw e;
+  }
 }
 
 /** Loads one task. A cleared one is not added to the lists, but is returned. */

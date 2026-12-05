@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(32);
+  await expect(entries).toHaveCount(37);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -148,7 +148,7 @@ test("routes: project tabs, one Settings page, All projects home, and old links 
   // The project opens on its Agents tab: the coordinator in the middle, the project panel beside it.
   await open(page, "#/p/quark");
   const tabs = page.getByRole("navigation", { name: "Project", exact: true });
-  await expect(tabs.getByRole("link")).toHaveText(["Agents", "Overview", "Work", "Issues", "Pull requests", /^Decisions/, /^Memory/, "Metrics"]);
+  await expect(tabs.getByRole("link")).toHaveText(["Agents", "Overview", "Work", "Issues", "Pull requests", /^Decisions/, /^Memory/, "Library", "Metrics"]);
   await expect(tabs.getByRole("link", { name: "Agents" })).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("coordinator-chat")).toBeVisible();
   const panel = page.getByTestId("project-panel");

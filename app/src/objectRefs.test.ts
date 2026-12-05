@@ -35,4 +35,12 @@ describe("resolveRef", () => {
     expect(resolveRef({ title: "Gone?", link: "#/p/quark/decisions/dec_9" }, s)).toEqual({ kind: "decision", title: "Gone?", href: "#/p/quark/decisions/dec_9", project: "quark" });
     expect(resolveRef({ title: "Metrics", link: "#/p/quark/metrics" }, s)).toMatchObject({ kind: "page" });
   });
+  it("shows an artifact by its kind and version, opened beside the coordinator", () => {
+    const artifacts = { art_1: { id: "art_1", project_id: "quark", slug: "plan", title: "Migration plan", kind: "doc" as const, created_by: "coordinator",
+      current_version: 3, file_name: "plan.md", mime: "text/markdown", bytes: 10, pinned: false, archived_at: "2026-12-05T00:00:00Z", created_at: "", updated_at: "" } };
+    expect(resolveRef({ title: "x", link: "#/p/quark/a/plan" }, { ...s, artifacts })).toEqual({
+      kind: "artifact", project: "quark", tag: "Document · v3", title: "Migration plan", status: { label: "Archived", tone: "idle" }, href: "#/p/quark/a/plan",
+    });
+    expect(resolveRef({ title: "Gone", link: "#/p/quark/library/old" }, { ...s, artifacts })).toMatchObject({ kind: "artifact", title: "Gone", tag: undefined });
+  });
 });

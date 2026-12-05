@@ -1,7 +1,7 @@
 // The Agents tab: the coordinator in the middle, always, and the project panel on the right. The
 // panel's tabs are Work (this project's workers by state), Needs you, PRs and Activity, then one tab
-// per worker you opened. A worker opens as a tab beside the coordinator; expanded, it takes the
-// whole width. Layout after Cursor's projects view.
+// per worker and library artifact you opened. A worker or an artifact opens as a tab beside the
+// coordinator; an expanded worker takes the whole width. Layout after Cursor's projects view.
 import React, { KeyboardEvent, PointerEvent as ReactPointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Task } from "../api";
 import { go, href } from "../nav";
@@ -12,28 +12,42 @@ import { CoordinatorMark, CountBadge, cx, StatusDot, taskTone } from "../ui";
 import { BeadText } from "../ui/BeadText";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { ActivityPanel, NeedsYouPanel, OpenPrsPanel, useNeedsYou, useOpenPrs } from "../shell/SinceYouLooked";
-import { afterClose, closeWorker, openWorker, PanelTab, setExpanded, setPanelTab, usePanel } from "../shell/projectPanel";
+import { afterClose, closeArtifact, closeWorker, openArtifact, openWorker, PanelTab, setExpanded, setPanelTab, usePanel } from "../shell/projectPanel";
+import { ArtifactView } from "../components/artifacts/ArtifactView";
+import { KindMark } from "../ui";
+import { artifactBySlug } from "../artifacts";
 import { CoordinatorChat } from "./ProjectBoard";
 import { WorkerView } from "./WorkerView";
 
 const TAB_LABEL: Record<PanelTab, string> = { work: "Work", needs: "Needs you", prs: "PRs", activity: "Activity" };
 
-/** `worker`: the worker open in the panel (from the URL), if any. */
-export function Agents({ pid, worker }: { pid: string; worker?: string }) {
+/** `worker` or `artifact`: what is open in the panel (from the URL), if anything. */
+export function Agents({ pid, worker, artifact }: { pid: string; worker?: string; artifact?: string }) {
   const panel = usePanel(pid);
   const tasks = useStore((s) => s.tasks);
   const l = useLabels(pid);
-  const [width, setWidth] = usePanelWidth(worker ? "worker" : "panel");
+  const [width, setWidth] = usePanelWidth(worker || artifact ? "worker" : "panel");
+  const shownArtifact = useStore((s) => (artifact ? artifactBySlug(s.artifacts, pid, artifact) : undefined));
 
   useEffect(() => { if (worker) openWorker(pid, worker); }, [pid, worker]);
+  useEffect(() => { if (artifact) openArtifact(pid, artifact); }, [pid, artifact]);
+  const item = !!(worker || artifact);
+  const openArtifacts = artifact && !panel.artifacts.includes(artifact) ? [...panel.artifacts, artifact] : panel.artifacts;
 
   const open = worker && !panel.workers.includes(worker) ? [...panel.workers, worker] : panel.workers;
   const expanded = !!worker && panel.expanded;
   const task = worker ? tasks[worker] : undefined;
-  const about = useMemo(() => worker ? { key: worker, title: task?.title ?? `this ${l.role("worker")}`, link: href({ name: "task", id: worker }) } : null,
-    [worker, task?.title, l]);
+  const about = useMemo(() => worker ? { key: worker, title: task?.title ?? `this ${l.role("worker")}`, link: href({ name: "task", id: worker }) }
+    : artifact ? { key: `artifact:${artifact}`, title: shownArtifact?.title ?? artifact, link: href({ name: "artifact", project: pid, slug: artifact }) }
+    : null,
+  [worker, task?.title, l, artifact, shownArtifact?.title, pid]);
 
-  const showTab = (t: PanelTab) => { setPanelTab(pid, t); if (worker) go({ name: "project", id: pid }); };
+  const showTab = (t: PanelTab) => { setPanelTab(pid, t); if (item) go({ name: "project", id: pid }); };
+  const closeArt = (slug: string) => {
+    const next = slug === artifact ? afterClose(openArtifacts, slug) : undefined;
+    closeArtifact(pid, slug);
+    if (next !== undefined) go(next ? { name: "artifact", project: pid, slug: next } : { name: "project", id: pid });
+  };
   const close = (id: string) => {
     const next = id === worker ? afterClose(open, id) : undefined;
     closeWorker(pid, id);
@@ -41,7 +55,7 @@ export function Agents({ pid, worker }: { pid: string; worker?: string }) {
   };
 
   return (
-    <div className={cx("agents", worker && "has-worker", expanded && "expanded")} data-testid="agents"
+    <div className={cx("agents", item && "has-worker", expanded && "expanded")} data-testid="agents"
       style={width ? { ["--project-panel-width" as string]: `${width}px` } : undefined}>
       {expanded ? (
         <button className="agents-coord-rail" onClick={() => setExpanded(pid, false)} data-testid="show-coordinator"
@@ -55,15 +69,17 @@ export function Agents({ pid, worker }: { pid: string; worker?: string }) {
         {!expanded && <PanelResizer width={width} onWidth={setWidth} />}
         <div className="panel-tabs" role="tablist" aria-label="Project panel">
           {(Object.keys(TAB_LABEL) as PanelTab[]).map((t) => (
-            <button key={t} role="tab" aria-selected={!worker && panel.tab === t} className={cx("panel-tab", !worker && panel.tab === t && "on")}
+            <button key={t} role="tab" aria-selected={!item && panel.tab === t} className={cx("panel-tab", !item && panel.tab === t && "on")}
               onClick={() => showTab(t)} data-testid={`panel-tab-${t}`}>
               {TAB_LABEL[t]}<TabCount pid={pid} tab={t} />
             </button>
           ))}
           {open.map((id) => <WorkerTab key={id} id={id} pid={pid} on={id === worker} onClose={() => close(id)} />)}
+          {openArtifacts.map((slug) => <ArtifactTab key={slug} slug={slug} pid={pid} on={slug === artifact} onClose={() => closeArt(slug)} />)}
         </div>
         <div className="panel-body">
           {worker ? <WorkerView key={worker} id={worker} fit={{ expanded, onExpand: (e) => setExpanded(pid, e) }} />
+            : artifact ? <ArtifactView key={artifact} pid={pid} slug={artifact} />
             : panel.tab === "work" ? <WorkList pid={pid} />
             : panel.tab === "needs" ? <NeedsYouPanel project={pid} />
             : panel.tab === "prs" ? <OpenPrsPanel project={pid} />
@@ -97,6 +113,21 @@ function WorkerTab({ id, pid, on, onClose }: { id: string; pid: string; on: bool
         <span className="ellipsis"><BeadText text={title} project={pid} /></span>
       </a>
       <button className="worker-tab-close" onClick={onClose} aria-label={`Close ${title}`} title="Close this tab" data-testid="panel-worker-close">×</button>
+    </span>
+  );
+}
+
+/** An open artifact's tab: its type, its title, and a close button. */
+function ArtifactTab({ slug, pid, on, onClose }: { slug: string; pid: string; on: boolean; onClose: () => void }) {
+  const a = useStore((s) => artifactBySlug(s.artifacts, pid, slug));
+  const title = a?.title ?? slug;
+  return (
+    <span className={cx("panel-tab worker-tab", on && "on")} data-testid="panel-artifact-tab">
+      <a href={href({ name: "artifact", project: pid, slug })} role="tab" aria-selected={on} title={title}>
+        {a && <KindMark kind={a.kind} size={16} />}
+        <span className="ellipsis">{title}</span>
+      </a>
+      <button className="worker-tab-close" onClick={onClose} aria-label={`Close ${title}`} title="Close this tab" data-testid="panel-artifact-close">×</button>
     </span>
   );
 }

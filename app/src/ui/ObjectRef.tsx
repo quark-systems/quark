@@ -1,4 +1,4 @@
-// A card for one of Quark's own objects (a decision, a worker, a pull request) that a message is
+// A card for one of Quark's own objects (a decision, a worker, a pull request, an artifact) that a message is
 // about: what kind it is, its handle, its title and state, and a click through to it. Never the
 // object's id or link as text.
 import React from "react";
@@ -12,6 +12,7 @@ const GLYPH: Record<RefKind, string> = {
   decision: "M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4M8 11.5h.01",
   worker: "M4 5h8v7H4zM8 2v3M6 8h.01M10 8h.01M6.5 10.5h3",
   "pull-request": "M4.5 2.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM4.5 5.5v5M4.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5V6a2 2 0 0 0-2-2H7.5M9 2.5L7.5 4 9 5.5",
+  artifact: "M4 2h5.5L12 4.5V14H4zM9.5 2v2.5H12M6 8h4M6 10.5h4",
   page: "M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1",
 };
 
@@ -20,6 +21,7 @@ const MARK: Record<RefKind, string> = {
   decision: "bg-violet/15 text-violet",
   worker: "bg-blue/15 text-blue",
   "pull-request": "bg-green/15 text-green",
+  artifact: "bg-yellow/15 text-yellow",
   page: "bg-surface-3 text-dim",
 };
 

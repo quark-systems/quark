@@ -90,14 +90,14 @@ export function ProjectBoard({ id }: { id: string }) {
 }
 
 /** The Agents tab, the project's home: its coordinator in the middle and the project panel beside it. */
-export function Conversation({ id, worker }: { id: string; worker?: string }) {
+export function Conversation({ id, worker, artifact }: { id: string; worker?: string; artifact?: string }) {
   const project = useStore((s) => s.projects[id]);
   const connected = useStore((s) => s.connected);
   if (!project) return <Missing connected={connected} />;
   return (
     <>
       {project.status && project.status !== "ready" && <ProvisionBar project={project} />}
-      <Agents pid={id} worker={worker} />
+      <Agents pid={id} worker={worker} artifact={artifact} />
     </>
   );
 }
@@ -192,7 +192,7 @@ const EMPTY: TranscriptItem[] = [];
 function AboutChip({ about, on, onToggle }: { about: ChatAbout; on: boolean; onToggle: () => void }) {
   return (
     <button type="button" className={"composer-tool about-chip" + (on ? " on" : "")} aria-pressed={on} onClick={onToggle} data-testid="coordinator-about"
-      title={on ? "Messages say they are about this worker. Click to send without it." : "Click to say your message is about this worker"}>
+      title={on ? `Messages say they are about ${about.title}. Click to send without it.` : `Click to say your message is about ${about.title}`}>
       <span className="composer-tool-label ellipsis">{on ? "About " : "Not about "}<BeadText text={about.title} project={null} /></span>{on && <span aria-hidden="true"> ×</span>}
     </button>
   );
@@ -215,7 +215,7 @@ function ChatStatus({ live, stopped }: { live: LiveStatus; stopped: boolean }) {
   );
 }
 
-/** What the coordinator's box is about: the worker open beside it, with the link the coordinator follows. */
+/** What the coordinator's box is about: the worker or artifact open beside it, with the link the coordinator follows. */
 export type ChatAbout = { key: string; title: string; link: string };
 
 /** `welcome`: show the welcome while the conversation is empty (the Agents tab; not the Issues side chat).
@@ -352,7 +352,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
           )}
           <Composer value={text} onChange={setText} onSend={() => void send()} sending={false} attachments={attach}
             above={screenPrompts.length ? screenPrompts.map(({ d, p }) => <ScreenPromptCard key={d.id} d={d} p={p} who={coordinator} />) : null}
-            label={`Message the ${coordinator}`} placeholder={aboutOn ? `Ask the ${coordinator} about this ${l.role("worker")}` : `Ask the ${coordinator} to plan, start or check work`}
+            label={`Message the ${coordinator}`} placeholder={aboutOn ? `Ask the ${coordinator} about this ${aboutOn.key.startsWith("artifact:") ? "artifact" : l.role("worker")}` : `Ask the ${coordinator} to plan, start or check work`}
             tools={<>{about && <AboutChip about={about} on={!!aboutOn} onToggle={() => setDropped(aboutOn ? about.key : null)} />}<button type="button" className="composer-tool" aria-label="Commands" title="Catch up, status report, wrap up" data-testid="composer-commands"
               onClick={() => { setText(text.startsWith("/") ? "" : "/"); box.current?.querySelector("textarea")?.focus(); }}>
               <span className="mono">/</span><span className="composer-tool-label">Commands</span></button></>}

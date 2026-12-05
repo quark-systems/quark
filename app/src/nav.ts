@@ -14,6 +14,8 @@ export const ROUTES = {
   pulls: "p/:project/prs/:id?", // the project's Pull requests tab: its PRs, or one of them
   decisions: "p/:project/decisions/:id?", // the project's Decisions tab: its decision log, optionally with one decision selected
   memory: "p/:project/memory/:id?", // the Project's memory, optionally with one proposal or entry selected
+  library: "p/:project/library/:slug?", // the Project's library: its artifacts, or one of them at full width
+  artifact: "p/:project/a/:slug", // one artifact, open in its project's Agents tab beside the coordinator
   dispatch: "p/:project/dispatch", // Settings › Dispatch: the dispatch rules: edit, save, test
   overview: "p/:project/overview", // the Project dashboard's Overview tab: live status and what changed since you last looked
   settings: "p/:project/settings", // Settings › General: every per-Project switch

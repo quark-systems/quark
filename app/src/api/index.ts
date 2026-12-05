@@ -9,6 +9,7 @@ export * from "./projects";
 export * from "./tasks";
 export * from "./decisions";
 export * from "./memory";
+export * from "./artifacts";
 export * from "./harnesses";
 export * from "./accounts";
 export * from "./transcripts";
@@ -32,6 +33,7 @@ import { projectsApi } from "./projects";
 import { tasksApi } from "./tasks";
 import { decisionsApi } from "./decisions";
 import { memoryApi } from "./memory";
+import { artifactsApi } from "./artifacts";
 import { harnessesApi } from "./harnesses";
 import { accountsApi } from "./accounts";
 import { transcriptsApi } from "./transcripts";
@@ -56,6 +58,7 @@ export const api = {
   ...tasksApi,
   ...decisionsApi,
   ...memoryApi,
+  ...artifactsApi,
   ...harnessesApi,
   ...accountsApi,
   ...transcriptsApi,

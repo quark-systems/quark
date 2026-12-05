@@ -8,6 +8,7 @@ import { NewProject } from "./screens/NewProject";
 import { ImportProjects } from "./screens/ImportProjects";
 import { Conversation, ProjectBoard } from "./screens/ProjectBoard";
 import { Memory } from "./screens/Memory";
+import { Library } from "./screens/Library";
 import { Issues } from "./screens/Issues";
 import { Decisions } from "./screens/Decisions";
 import { Dispatch } from "./screens/Dispatch";
@@ -40,6 +41,8 @@ export const SCREENS: Screens = {
   pulls: (r) => framed(r, r.project, r.id ? <PullRequestView key={r.id} id={r.id} project={r.project} /> : <PullRequests key={r.project} project={r.project} />),
   decisions: (r) => framed(r, r.project, <Decisions key={r.project} project={r.project} id={r.id} />),
   memory: (r) => framed(r, r.project, <Memory key={r.project} project={r.project} id={r.id} />),
+  library: (r) => framed(r, r.project, <Library key={r.project} project={r.project} slug={r.slug} />),
+  artifact: (r) => framed(r, r.project, <Conversation key={r.project} id={r.project} artifact={r.slug} />),
   dispatch: (r) => framed(r, r.project, <Dispatch key={r.project} project={r.project} />),
   overview: (r) => framed(r, r.project, <Overview key={r.project} project={r.project} />),
   settings: (r) => framed(r, r.project, <Settings key={r.project} project={r.project} />),

@@ -7,7 +7,10 @@ import type { Decision } from "../../api";
 import { href } from "../../nav";
 import { useStore } from "../../store";
 import { DecisionCard } from "../../ui";
-import { actionTitle, AskAction, coordinatorAction, CoordinatorAction } from "./actions";
+import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction } from "./actions";
+import { artifactRef } from "../../objectRefs";
+import { artifactBySlug } from "../../artifacts";
+import { ObjectRef } from "../../ui/ObjectRef";
 import { rise, useTranscript } from "./context";
 import { DiffCard } from "./DiffCard";
 import { Icon } from "./Icon";
@@ -102,6 +105,7 @@ function ActionCard({ id, action }: { id: number; action: CoordinatorAction }) {
       .sort((x, y) => y.opened_at.localeCompare(x.opened_at))[0]?.id
     : undefined);
   if (action.kind === "ask") return <AskCard id={id} action={action} />;
+  if (action.kind === "artifact") return <PublishedCard id={id} action={action} />;
   const decision = action.kind === "decision";
   return (
     <div className={"tx-action tx-action-" + action.kind + rise(id, freshAfter)} data-testid="coordinator-action">
@@ -114,6 +118,20 @@ function ActionCard({ id, action }: { id: number; action: CoordinatorAction }) {
         {decision && action.reason && <div className="tx-action-reason"><BeadText text={action.reason} project={project} /></div>}
         {decision && project && <a className="tx-action-link" href={href({ name: "decisions", project, id: held })}>Open decision</a>}
       </div>
+    </div>
+  );
+}
+
+/** An artifact the coordinator published: its card, opening it beside the coordinator. */
+function PublishedCard({ id, action }: { id: number; action: ArtifactAction }) {
+  const { freshAfter, project } = useTranscript();
+  const a = useStore((s) => (project ? artifactBySlug(s.artifacts, project, action.slug) : undefined));
+  if (!project) return null;
+  const r = artifactRef(project, action.slug, a, action.title);
+  return (
+    <div className={"tx-action tx-action-artifact" + rise(id, freshAfter)} data-testid="coordinator-action">
+      <div className="tx-action-head"><span>{actionTitle(action)}</span></div>
+      <ObjectRef kind="artifact" tag={r.tag} title={r.title} status={r.status} href={r.href} testid="artifact-ref" />
     </div>
   );
 }

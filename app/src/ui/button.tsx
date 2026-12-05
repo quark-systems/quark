@@ -31,3 +31,11 @@ export function Button({ kind = "secondary", className, ...props }: React.Button
 export function ButtonLink({ kind = "secondary", className, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & { kind?: ButtonKind }) {
   return <a {...props} className={buttonClass(kind, className)} />;
 }
+
+/** An icon-only button, 30px square. `label` names it for screen readers and shows as its tooltip. */
+export function IconButton({ label, kind = "quiet", className, children, ...props }: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "aria-label"> & { label: string; kind?: ButtonKind }) {
+  return (
+    <button type="button" aria-label={label} title={props.title ?? label} {...props}
+      className={buttonClass(kind, cx("w-[30px] h-[30px] justify-center px-0", className))}>{children}</button>
+  );
+}

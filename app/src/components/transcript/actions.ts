@@ -1,10 +1,11 @@
 // Coordinator steps that change the Project rather than read it: starting a
-// worker and asking the person a question. The coordinator chat shows these as
+// worker, asking the person a question and publishing to the library. The coordinator chat shows these as
 // cards that stay visible when the rest of the work folds. firstmate's
 // coordinator runs scripts, so its steps are recognized from the command it
 // ran; the native coordinator's questions are its `ask_user` tool calls.
 import type { DecisionOption } from "../../api";
 import type { Step } from "./turns";
+import { parsePublished } from "../../artifacts";
 
 /** A question the native coordinator filed with `ask_user`, as it asked it. */
 export interface AskAction {
@@ -18,7 +19,11 @@ export interface AskAction {
   number?: number;
 }
 
+/** An artifact the coordinator published with `publish_artifact`. */
+export interface ArtifactAction { kind: "artifact"; slug: string; title: string; version: number }
+
 export type CoordinatorAction =
+  | ArtifactAction
   | { kind: "spawn"; task: string; role: "worker" | "scout" | "second mate"; relaunch: boolean }
   | { kind: "decision"; task: string; reason?: string }
   | AskAction;
@@ -31,6 +36,7 @@ const REASON = /--reason(?:=|\s+)(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+))/;
 export function coordinatorAction(step: Step): CoordinatorAction | null {
   if (step.status === "error" || !step.call) return null;
   if (isAskUser(step.call.tool_name)) return askAction(step);
+  if (isTool(step.call.tool_name, "publish_artifact")) return artifactAction(step);
   const tool = step.call.tool;
   if (tool && tool.kind !== "shell") return null;
   const command = tool?.command ?? commandFromInput(step.call.text);
@@ -54,6 +60,15 @@ export function coordinatorAction(step: Step): CoordinatorAction | null {
 /** `ask_user` on the coordinator's MCP server (`mcp__quark-coordinator__ask_user` in Claude Code). */
 function isAskUser(name: string | null | undefined): boolean {
   return !!name && (name === "ask_user" || /^mcp__quark-coordinator__ask_user$/.test(name));
+}
+
+function isTool(name: string | null | undefined, tool: string): boolean {
+  return !!name && (name === tool || name === `mcp__quark-coordinator__${tool}`);
+}
+
+function artifactAction(step: Step): ArtifactAction | null {
+  const p = parsePublished(step.result?.text);
+  return p ? { kind: "artifact", slug: p.slug, title: p.title, version: p.version } : null;
 }
 
 function askAction(step: Step): AskAction | null {
@@ -98,5 +113,6 @@ function commandFromInput(text: string): string | null {
 /** "Started worker", "Relaunched scout", "Asked you to decide": the card's heading, before the task name. */
 export function actionTitle(a: CoordinatorAction): string {
   if (a.kind === "decision" || a.kind === "ask") return "Asked you to decide";
+  if (a.kind === "artifact") return a.version > 1 ? `Published version ${a.version}` : "Added to the library";
   return `${a.relaunch ? "Relaunched" : "Started"} ${a.role}`;
 }

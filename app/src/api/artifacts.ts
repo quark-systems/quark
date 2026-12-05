@@ -1,0 +1,59 @@
+import { daemonUrl, enc, req } from "./client";
+
+// The Project's library (artifacts): documents, pages, diagrams, images, data and files the
+// coordinator, a worker or you published. Every change is a new version, kept in the Project repo.
+export type LibraryKind = "doc" | "page" | "diagram" | "image" | "data" | "file";
+export const LIBRARY_KINDS: LibraryKind[] = ["doc", "page", "diagram", "image", "data", "file"];
+
+export interface Artifact {
+  id: string; project_id: string; slug: string; title: string; kind: LibraryKind;
+  summary?: string | null;
+  /** `coordinator`, `user`, or `task:<task id>` for a worker. */
+  created_by: string;
+  task_id?: string | null;
+  current_version: number;
+  /** The current version's file name, MIME type and size. */
+  file_name: string; mime: string; bytes: number;
+  pinned: boolean;
+  archived_at?: string | null;
+  created_at: string; updated_at: string;
+}
+export interface ArtifactVersion {
+  artifact_id: string; n: number; path: string; bytes: number; sha256: string; mime: string;
+  note?: string | null; created_by: string; commit?: string | null; lfs: boolean; created_at: string;
+}
+/** Payload of `artifact.published` and `artifact.updated`. */
+export interface ArtifactChanged { artifact: Artifact; version?: ArtifactVersion | null }
+export interface UpdateArtifact { title?: string; summary?: string; pinned?: boolean; archived?: boolean }
+export interface ArtifactQuery { kind?: LibraryKind; by?: string; task?: string; q?: string; archived?: boolean }
+
+const base = (pid: string) => `/v1/projects/${enc(pid)}/artifacts`;
+const query = (q: Record<string, string | number | boolean | undefined | null>) => {
+  const s = Object.entries(q).filter(([, v]) => v !== undefined && v !== null && v !== "" && v !== false)
+    .map(([k, v]) => `${k}=${enc(String(v))}`).join("&");
+  return s ? `?${s}` : "";
+};
+
+/** Where a version's bytes are served. Pages and SVG come back as plain text. */
+export function artifactContentUrl(pid: string, artifact: string, n: number): string {
+  return `${daemonUrl()}${base(pid)}/${enc(artifact)}/versions/${n}/content`;
+}
+
+export const artifactsApi = {
+  artifacts: (pid: string, q: ArtifactQuery = {}) => req<Artifact[]>("GET", base(pid) + query({ ...q })),
+  artifact: (pid: string, id: string) => req<Artifact>("GET", `${base(pid)}/${enc(id)}`),
+  artifactVersions: (pid: string, id: string) => req<ArtifactVersion[]>("GET", `${base(pid)}/${enc(id)}/versions`),
+  /** Adds a file, made by you; `slug` of an existing artifact adds a version to it. */
+  addArtifact: (pid: string, file: Blob, q: { name: string; title?: string; kind?: LibraryKind; summary?: string; slug?: string; note?: string }) =>
+    req<ArtifactChanged>("POST", base(pid) + query(q), file),
+  /** A version made by you on `base`; refused with 409 `stale_version` when `base` is no longer current. */
+  addArtifactVersion: (pid: string, id: string, file: Blob, q: { name?: string; base?: number; note?: string }) =>
+    req<ArtifactChanged>("POST", `${base(pid)}/${enc(id)}/versions` + query(q), file),
+  updateArtifact: (pid: string, id: string, body: UpdateArtifact) => req<Artifact>("PATCH", `${base(pid)}/${enc(id)}`, body),
+  /** A version's bytes. */
+  artifactContent: async (pid: string, id: string, n: number): Promise<Blob> => {
+    const r = await fetch(artifactContentUrl(pid, id, n));
+    if (!r.ok) throw new Error(`reading version ${n} failed (${r.status})`);
+    return r.blob();
+  },
+};

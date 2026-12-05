@@ -14,7 +14,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: sidebar, nav, tree.
 - **Agents**: a project's home tab: its coordinator in the middle, always, and the project panel on the right. A worker opens here too, as a tab in the project panel.
   _Avoid_: conversation (as the tab's name), chat tab.
-- **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (what changed since you looked, updates, recent decisions), then one tab per worker you opened. An open worker can expand to the full width.
+- **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (what changed since you looked, updates, recent decisions), then one tab per worker or artifact you opened. An open worker can expand to the full width.
   _Avoid_: sidebar, side panel, inspector.
 - **Work pane**: a worker's views beside its terminal when it is expanded to the full width: Transcript, Changes, PR, Brief, Why this agent. In the project panel the same views, and Terminal, are tabs over the worker.
   _Avoid_: inspector, drawer, details panel.
@@ -83,6 +83,12 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: policy, standing approval, auto-approve, yolo.
 - **Memory**: what the project learned and every agent reads.
   _Avoid_: learnings, notes, knowledge base.
+- **Library**: a project's tab of artifacts, as a grid of cards, pinned first.
+  _Avoid_: files, documents (as the tab's name), assets, canvas.
+- **Artifact**: a document, page, diagram, image, data or other file that the coordinator, a worker or you put in the library for people to read. It opens beside the coordinator; Expand shows it at full width. Its types: Document, Page (an interactive HTML page, shown sandboxed), Diagram, Image, Data, File.
+  _Avoid_: canvas, attachment, asset, report (as the general word).
+- **Version**: one saved state of an artifact, numbered from v1. Publishing again adds a version; Restore copies an older one as the newest.
+  _Avoid_: revision, draft, snapshot.
 - **Catch up**: ask the coordinator what happened since your last message, then go through open decisions one at a time. A button on Since you looked, or `/catchup`.
   _Avoid_: recap, digest (as the button), ahoy (outside the nautical persona).
 - **Status report**: ask the coordinator for what needs you, what landed, what is underway and what is next. A button on Overview, or `/status`.

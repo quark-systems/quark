@@ -2,7 +2,7 @@
 // contract and a live example. The same entries render the catalogue page (`#/catalogue`).
 import React, { useState } from "react";
 import type { Decision } from "../api";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -29,6 +29,12 @@ const SAMPLE: Decision = {
   answer: null, answered_by: null, answered_at: null, answered_via: null, answer_why: null,
   outcome: null, acted_at: null, rule_id: null, made_rule_id: null,
 };
+
+function SegmentedExample() {
+  const [v, setV] = useState<"grid" | "list">("grid");
+  return <SegmentedControl label="View" value={v} onChange={setV}
+    segments={[{ value: "grid", label: "Grid", icon: <Icon name="grid" />, iconOnly: true }, { value: "list", label: "List", icon: <Icon name="list" />, iconOnly: true }]} />;
+}
 
 function MenuExample() {
   const [size, setSize] = useState("comfortable");
@@ -104,13 +110,46 @@ export const CATALOGUE: CatalogueEntry[] = [
   },
   {
     name: "ObjectRef",
-    when: "Show a decision, worker or pull request that a message is about, such as a message to the coordinator sent from the dock. Never show the object's id or link as text.",
-    contract: "kind: decision | worker | pull-request | page; tag is its short handle (D-14, #95); title (text or BeadText); status is its state word and tone; href opens it in its project. objectRefs.ts resolves an About line to these from the store.",
+    when: "Show a decision, worker, pull request or artifact that a message is about, such as a message to the coordinator sent from the dock. Never show the object's id or link as text.",
+    contract: "kind: decision | worker | pull-request | artifact | page; tag is its short handle (D-14, #95); title (text or BeadText); status is its state word and tone; href opens it in its project. objectRefs.ts resolves an About line to these from the store.",
     example: () => <div className="cat-inline" style={{ flexDirection: "column", alignItems: "stretch", maxWidth: 480 }}>
       <ObjectRef kind="decision" tag="D-14" title="Switch slice 2 (dispatch) to the native engine?" status={{ label: "Needs you", tone: "needs-you" }} href="#/catalogue" />
       <ObjectRef kind="worker" title="Fix the Safari export button" status={{ label: "Busy", tone: "busy" }} href="#/catalogue" />
       <ObjectRef kind="pull-request" tag="#95" title="Switch dispatch to the native engine" status={{ label: "Merged", tone: "idle" }} href="#/catalogue" />
     </div>,
+  },
+  {
+    name: "ArtifactCard",
+    when: "Show one artifact in a Project's library grid, or anywhere a list of artifacts needs more than a row. In a message, use ObjectRef with kind artifact instead.",
+    contract: "kind (doc | page | diagram | image | data | file), title, summary, maker in words, version number, updated in words; pinned and archived mark it; href opens it and onOpen replaces a plain click (opening it beside the coordinator).",
+    example: () => <div className="artifact-grid" style={{ maxWidth: 640 }}>
+      <ArtifactCard kind="doc" title="Migration plan" summary="How we move the event log to the new store, in three steps." maker="Write the migration plan" version={3} updated="4m ago" pinned href="#/catalogue" />
+      <ArtifactCard kind="page" title="Release board" summary="Interactive status of the 0.4 release." maker="Coordinator" version={1} updated="2h ago" href="#/catalogue" />
+    </div>,
+  },
+  {
+    name: "KindMark",
+    when: "Mark an artifact's kind next to its title: in a tab, a version list or a header.",
+    contract: "kind: doc | page | diagram | image | data | file; size in px (default 28). Decorative: always pair it with the kind or title in words.",
+    example: () => <div className="cat-inline">{(["doc", "page", "diagram", "image", "data", "file"] as const).map((t) => <KindMark key={t} kind={t} />)}</div>,
+  },
+  {
+    name: "Icon",
+    when: "Draw one of the app's 16px outline icons. Add a glyph to Icon.tsx instead of hand-drawing SVG in a screen.",
+    contract: "name (one of ICON_NAMES); size in px (default 16); label names it for screen readers, else it is decorative. Drawn in the current text color.",
+    example: () => <div className="cat-inline" style={{ flexWrap: "wrap", gap: 10 }}>{ICON_NAMES.map((n) => <span key={n} title={n}><Icon name={n} /></span>)}</div>,
+  },
+  {
+    name: "IconButton",
+    when: "A square button with only an icon, in a toolbar or header where space is short. Its label shows as a tooltip and names it for screen readers.",
+    contract: "label (required); kind as Button (default quiet); children is the Icon; any button attribute.",
+    example: () => <div className="cat-inline"><IconButton label="Pin"><Icon name="pin" /></IconButton><IconButton label="Download"><Icon name="download" /></IconButton><IconButton label="Expand"><Icon name="expand" /></IconButton></div>,
+  },
+  {
+    name: "SegmentedControl",
+    when: "Pick one of two to four views of the same thing, such as Grid or List. For a setting that is on or off, use Toggle.",
+    contract: "value, onChange, segments ({ value, label, icon?, iconOnly? }), label names the group. Arrow keys move between segments.",
+    example: () => <SegmentedExample />,
   },
   {
     name: "StatusDot",

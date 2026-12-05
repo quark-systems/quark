@@ -1,23 +1,25 @@
 // The Agents tab's project panel, per project: which fixed tab was last open (Work, Needs you,
-// PRs, Activity), which workers are open as tabs beside them, and whether an open worker is
-// expanded to the full width. Remembered in this browser only; a worker in the URL is always open.
+// PRs, Activity), which workers and library artifacts are open as tabs beside them, and whether an
+// open worker is expanded to the full width. Remembered in this browser only; a worker in the URL is always open.
 import { useSyncExternalStore } from "react";
 
 export type PanelTab = "work" | "needs" | "prs" | "activity";
 export const PANEL_TABS: PanelTab[] = ["work", "needs", "prs", "activity"];
 
-export type PanelState = { tab: PanelTab; workers: string[]; expanded: boolean };
+export type PanelState = { tab: PanelTab; workers: string[]; expanded: boolean; artifacts: string[] };
 
 const KEY = "quark.projectPanel";
 const MAX_OPEN = 8;
-const EMPTY: PanelState = { tab: "work", workers: [], expanded: false };
+const EMPTY: PanelState = { tab: "work", workers: [], expanded: false, artifacts: [] };
 
 type All = Record<string, PanelState>;
 
 function read(): All {
   try {
     const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
-    return v && typeof v === "object" ? v : {};
+    if (!v || typeof v !== "object") return {};
+    // States remembered before a field existed get its default, so every reader sees whole states.
+    return Object.fromEntries(Object.entries(v as All).map(([pid, s]) => [pid, { ...EMPTY, ...s, artifacts: Array.isArray(s?.artifacts) ? s.artifacts : [] }]));
   } catch { return {}; }
 }
 
@@ -33,7 +35,10 @@ function write(pid: string, next: PanelState) {
 export function panelState(pid: string): PanelState {
   const s = all[pid];
   if (!s) return EMPTY;
-  return { tab: PANEL_TABS.includes(s.tab) ? s.tab : "work", workers: Array.isArray(s.workers) ? s.workers : [], expanded: !!s.expanded };
+  return {
+    tab: PANEL_TABS.includes(s.tab) ? s.tab : "work", workers: Array.isArray(s.workers) ? s.workers : [], expanded: !!s.expanded,
+    artifacts: Array.isArray(s.artifacts) ? s.artifacts : [],
+  };
 }
 
 export function usePanel(pid: string): PanelState {
@@ -63,6 +68,18 @@ export function openWorker(pid: string, id: string) {
 export function closeWorker(pid: string, id: string) {
   const s = panelState(pid);
   write(pid, { ...s, workers: s.workers.filter((w) => w !== id) });
+}
+
+/** Open a library artifact (by slug) as a tab, after the same rules as a worker. */
+export function openArtifact(pid: string, slug: string) {
+  const s = panelState(pid);
+  const artifacts = withWorker(s.artifacts, slug);
+  if (artifacts !== s.artifacts) write(pid, { ...s, artifacts });
+}
+
+export function closeArtifact(pid: string, slug: string) {
+  const s = panelState(pid);
+  write(pid, { ...s, artifacts: s.artifacts.filter((a) => a !== slug) });
 }
 
 export function setPanelTab(pid: string, tab: PanelTab) {

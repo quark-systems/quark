@@ -58,4 +58,17 @@ describe("coordinatorAction", () => {
     expect(coordinatorAction(ask(input, "refused", "error"))).toBeNull();
     expect(coordinatorAction(ask({ key: "k" }))).toBeNull();
   });
+  it("reads publish_artifact results as library cards", () => {
+    const pub = (result: string, status: StepStatus = "ok"): Step => ({
+      key: 4, status,
+      call: { id: 4, role: "tool_call", text: "{}", tool_name: "mcp__quark-coordinator__publish_artifact", is_error: false, truncated: false, tool: { kind: "other", title: "publish_artifact" } },
+      result: { id: 5, role: "tool_result", text: result, is_error: false, truncated: false },
+    });
+    const a = coordinatorAction(pub('Published doc "Release plan" as release-plan version 2 (art_01abc, library/release-plan/plan.md).'));
+    expect(a).toEqual({ kind: "artifact", slug: "release-plan", title: "Release plan", version: 2 });
+    expect(actionTitle(a!)).toBe("Published version 2");
+    expect(actionTitle({ kind: "artifact", slug: "x", title: "x", version: 1 })).toBe("Added to the library");
+    expect(coordinatorAction(pub("invalid artifact: no path"))).toBeNull();
+    expect(coordinatorAction(pub('Published doc "x" as x version 1 (art_1, library/x/x.md).', "error"))).toBeNull();
+  });
 });
