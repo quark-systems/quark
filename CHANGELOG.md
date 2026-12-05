@@ -25,6 +25,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Terminals use xterm.js 6.1.0-beta.340 with addon-webgl 0.20.0-beta.333, which keeps a wiped glyph
+  atlas from being reused after a GPU reset (the fix #339 worked around) and frees a closed
+  terminal's WebGL context, so opening and closing many terminals no longer blanks a live one.
 - Workers are told never to search the home folder or the whole disk. A Kiro worker's `find ~`
   made macOS ask for Desktop, Documents, Downloads, Photos and Full Disk Access in QuarkBar's
   name, since workers run under the terminal helper QuarkBar's quarkd started.
