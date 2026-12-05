@@ -167,7 +167,7 @@ pub async fn put(
     Json(input): Json<PutDispatchRules>,
 ) -> Result<Json<DispatchRules>, ApiError> {
     // Memory entries are committed through the same checkout.
-    let _one = super::memory::COMMITTING.lock().await;
+    let _one = crate::project_repo::COMMITTING.lock().await;
     let project = db(&state, move |s| s.get_project(&id)).await?;
     let (Some(bare), Some(root)) = (project.project_repo_path, project.workspace_path) else {
         return Err(no_project_repo());
@@ -344,7 +344,7 @@ pub async fn reset(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<DispatchRules>, ApiError> {
-    let _one = super::memory::COMMITTING.lock().await;
+    let _one = crate::project_repo::COMMITTING.lock().await;
     let project = db(&state, move |s| s.get_project(&id)).await?;
     let (Some(bare), Some(root)) = (project.project_repo_path, project.workspace_path) else {
         return Err(no_project_repo());

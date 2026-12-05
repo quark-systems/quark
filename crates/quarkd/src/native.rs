@@ -65,7 +65,11 @@ pub struct NativeSupervision {
 
 impl NativeSupervision {
     /// Start everything, recover, and begin supervising.
-    pub async fn start(config: &Config, log: Arc<dyn EventLog>) -> anyhow::Result<Self> {
+    pub async fn start(
+        config: &Config,
+        log: Arc<dyn EventLog>,
+        store: Arc<crate::store::Store>,
+    ) -> anyhow::Result<Self> {
         let host = crate::host();
         let socket = config.run_dir().join("ptyd.sock");
         let (ptyd, args) = ptyd_command();
@@ -115,7 +119,8 @@ impl NativeSupervision {
             .with_memory(Arc::new(crate::beads::WorkerMemory::new(
                 std::env::var_os("QUARK_BD").map(Into::into),
                 config.home.clone(),
-            ))),
+            )))
+            .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts { store })),
         );
         let orphans = supervisor.recover().await?;
         tracing::info!(socket = %socket.display(), orphans, "native supervisor running");

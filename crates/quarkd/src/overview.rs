@@ -225,7 +225,9 @@ impl TaskFold {
             WorkerMessage::Report { note, .. } => note,
             WorkerMessage::Ask { question, .. } => question,
             WorkerMessage::Done { summary, .. } => summary,
-            WorkerMessage::Learned { .. } | WorkerMessage::Signal { .. } => return,
+            WorkerMessage::Learned { .. }
+            | WorkerMessage::Artifact { .. }
+            | WorkerMessage::Signal { .. } => return,
         };
         if !note.is_empty() {
             self.note = clip(note);

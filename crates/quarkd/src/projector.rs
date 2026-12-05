@@ -219,6 +219,7 @@ impl Projector {
 
         self.tail_statuses(ws).await;
         self.propose_learnings(ws).await;
+        crate::artifacts::publish_pending_lines(&self.store, &ws.project_id).await;
 
         let started = Instant::now();
         // Taken before the read, so the store can tell this read from one

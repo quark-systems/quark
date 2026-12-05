@@ -29,6 +29,18 @@ pub enum WorkerMessage {
     Ask { key: String, question: String },
     /// Something worth keeping in Project memory.
     Learned { fact: String },
+    /// Publish a file from the worker's worktree to the Project's library:
+    /// the status-file form of the MCP `artifact` tool
+    /// (`artifact [path=docs/plan.md]: Migration plan`).
+    Artifact {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
     /// The deliverable is ready: a pull request, a branch or a report.
     Done {
         summary: String,

@@ -9,6 +9,7 @@ use quark_core::event::kinds;
 use quark_core::worker::{Transport, WorkerEnvelope, WorkerMessage, WorkerProtocol};
 use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Result, TaskId};
 
+use crate::artifacts::{ArtifactRequest, ArtifactSink};
 use crate::memory::ProjectMemory;
 
 /// Who is talking: a task and the generation of the worker on it.
@@ -100,6 +101,7 @@ pub struct Recorder {
     tasks: Arc<dyn TaskDirectory>,
     host: HostId,
     memory: Option<Arc<dyn ProjectMemory>>,
+    artifacts: Option<Arc<dyn ArtifactSink>>,
 }
 
 impl Recorder {
@@ -109,7 +111,32 @@ impl Recorder {
             tasks,
             host,
             memory: None,
+            artifacts: None,
         }
+    }
+
+    /// Where the MCP `artifact` tool publishes.
+    pub fn with_artifacts(mut self, artifacts: Arc<dyn ArtifactSink>) -> Self {
+        self.artifacts = Some(artifacts);
+        self
+    }
+
+    /// Publishes a file from `who`'s worktree to the Project's library and
+    /// says what it became. Only the task's current worker may.
+    pub async fn artifact(&self, who: &WorkerIdentity, req: ArtifactRequest) -> Result<String> {
+        let Some(sink) = &self.artifacts else {
+            return Err(CoreError::Unsupported(
+                "this Quark has no library to publish to".into(),
+            ));
+        };
+        let binding = self.binding_of(&who.task, &who.generation).await?;
+        if binding.generation != who.generation {
+            return Err(CoreError::Refused(format!(
+                "worker generation {} on task {} was replaced; stop working on it",
+                who.generation, who.task
+            )));
+        }
+        sink.publish(&binding.project, &who.task, req).await
     }
 
     /// Where the MCP `recall` tool reads the Project's memories.
@@ -248,6 +275,7 @@ fn validate(message: &WorkerMessage) -> Result<()> {
             empty("question", question)
         }
         WorkerMessage::Learned { fact } => empty("fact", fact),
+        WorkerMessage::Artifact { path, .. } => empty("path", path),
         WorkerMessage::Done { summary, .. } => empty("summary", summary),
         WorkerMessage::Signal { signal } => empty("signal", signal),
     }

@@ -786,7 +786,9 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
                         prs => format!("{task}done: {summary} ({})", prs.join(", ")),
                     },
                 )),
-                WorkerMessage::Learned { .. } | WorkerMessage::Signal { .. } => None,
+                WorkerMessage::Learned { .. }
+                | WorkerMessage::Artifact { .. }
+                | WorkerMessage::Signal { .. } => None,
             }
         }
         "supervisor.stale" => Some((Occasion::Stale, format!("{task}no activity for a while"))),

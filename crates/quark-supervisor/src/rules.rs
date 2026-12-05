@@ -60,7 +60,9 @@ pub fn message_transitions(
                 pull_request: Some(pr),
             }));
         }
-        WorkerMessage::Learned { .. } | WorkerMessage::Signal { .. } => {}
+        WorkerMessage::Learned { .. }
+        | WorkerMessage::Artifact { .. }
+        | WorkerMessage::Signal { .. } => {}
     }
     events
 }

@@ -295,6 +295,7 @@ pub struct Supervisor {
     conversations: Option<Arc<dyn Conversations>>,
     secrets: Option<Arc<dyn crate::Secrets>>,
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
+    artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<Key, Watch>>,
@@ -343,6 +344,7 @@ impl Supervisor {
             conversations: None,
             secrets: None,
             memory: None,
+            artifacts: None,
             hosts: None,
             locks: Mutex::default(),
             watches: Mutex::default(),
@@ -378,16 +380,31 @@ impl Supervisor {
     /// Where workers read the Project's memory: an index in each new
     /// worker's brief, and the MCP `recall` tool.
     pub fn with_memory(mut self, memory: Arc<dyn quark_worker::ProjectMemory>) -> Self {
-        self.recorder = Arc::new(
-            Recorder::new(
-                self.log.clone(),
-                Arc::new(self.fleet.clone()),
-                self.config.host.clone(),
-            )
-            .with_memory(memory.clone()),
-        );
         self.memory = Some(memory);
+        self.rebuild_recorder();
         self
+    }
+
+    /// Where workers' MCP `artifact` tool publishes.
+    pub fn with_artifacts(mut self, artifacts: Arc<dyn quark_worker::ArtifactSink>) -> Self {
+        self.artifacts = Some(artifacts);
+        self.rebuild_recorder();
+        self
+    }
+
+    fn rebuild_recorder(&mut self) {
+        let mut recorder = Recorder::new(
+            self.log.clone(),
+            Arc::new(self.fleet.clone()),
+            self.config.host.clone(),
+        );
+        if let Some(m) = &self.memory {
+            recorder = recorder.with_memory(m.clone());
+        }
+        if let Some(a) = &self.artifacts {
+            recorder = recorder.with_artifacts(a.clone());
+        }
+        self.recorder = Arc::new(recorder);
     }
 
     /// The memory section of a new worker's brief, if the Project has any.

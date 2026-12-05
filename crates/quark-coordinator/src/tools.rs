@@ -181,6 +181,39 @@ pub enum ToolCall {
     },
     /// Mark an inbound message handled.
     AckMessage { channel: String, id: String },
+    /// Publish a file, or text, to the Project's library.
+    PublishArtifact {
+        /// A file in the coordinator's workspace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        /// Or the content itself, with `name` as its file name.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+    /// The Project's library, or the artifacts matching `q` or `kind`.
+    Artifacts {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+    },
+    /// One artifact's text, at its current version or `version`.
+    ReadArtifact {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
+    },
 }
 
 impl ToolCall {
@@ -207,6 +240,9 @@ impl ToolCall {
             ToolCall::WithdrawMemory { .. } => "withdraw_memory",
             ToolCall::VetMemory { .. } => "vet_memory",
             ToolCall::AckMessage { .. } => "ack_message",
+            ToolCall::PublishArtifact { .. } => "publish_artifact",
+            ToolCall::Artifacts { .. } => "artifacts",
+            ToolCall::ReadArtifact { .. } => "read_artifact",
         }
     }
 
@@ -220,6 +256,8 @@ impl ToolCall {
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
                 | ToolCall::MemoryProposals { .. }
+                | ToolCall::Artifacts { .. }
+                | ToolCall::ReadArtifact { .. }
         )
     }
 
@@ -415,6 +453,37 @@ impl ToolCall {
             ToolCall::AckMessage { channel, id } => {
                 blank("channel", channel)?;
                 blank("id", id)
+            }
+            ToolCall::PublishArtifact {
+                path,
+                content,
+                name,
+                title,
+                ..
+            } => {
+                blank("title", title)?;
+                match (path, content) {
+                    (Some(p), None) => blank("path", p),
+                    (None, Some(c)) => {
+                        blank("content", c)?;
+                        match name {
+                            Some(n) => blank("name", n),
+                            None => Err("`content` needs `name`, the file name such as plan.md or report.html".into()),
+                        }
+                    }
+                    _ => Err(
+                        "give `path` (a file in your workspace) or `content` with `name`, not both"
+                            .into(),
+                    ),
+                }
+            }
+            ToolCall::Artifacts { .. } => Ok(()),
+            ToolCall::ReadArtifact { id, version } => {
+                blank("id", id)?;
+                match version {
+                    Some(v) if *v < 1 => Err("`version` starts at 1".into()),
+                    _ => Ok(()),
+                }
             }
         }
     }
@@ -680,6 +749,45 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "publish_artifact",
+            description: "Publish to the Project's library, where the user opens it beside your conversation: a plan, a report, a comparison of options, a review of a change, a dashboard page, a diagram. Use it when the output is easier to look at than to read in chat, and say in your reply what you published. Give a file in your workspace as `path`, or the text itself as `content` with `name`. Publishing again with the same `slug` (or title) adds a version instead of a new artifact. A page is one self-contained HTML file with no network access. Never put secrets in one.",
+            input_schema: object(
+                json!({
+                    "path": text("A file in your workspace, relative to it."),
+                    "content": text("The content itself, when there is no file."),
+                    "name": text("With `content`: its file name, such as plan.md, compare.html, flow.mmd or rows.csv; the extension picks the kind."),
+                    "title": text("A few words naming it."),
+                    "summary": text("What it is, in one line."),
+                    "kind": {"type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"], "description": "Defaults from the extension."},
+                    "slug": text("The artifact to add a version to, as `artifacts` lists it."),
+                    "note": text("For a new version: what changed, in one line.")
+                }),
+                &["title"],
+            ),
+        },
+        ToolSpec {
+            name: "artifacts",
+            description: "The Project's library: each artifact's slug, title, kind, version, who made it and when. Read it before publishing, so an update goes to the same slug.",
+            input_schema: object(
+                json!({
+                    "q": text("Words in the title, slug or summary."),
+                    "kind": {"type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"]}
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "read_artifact",
+            description: "One artifact's content as text, at its current version or an earlier one, with its versions' notes. Binary files (images, archives) show only their details. You can also read library/<slug>/ in your Project repo checkout.",
+            input_schema: object(
+                json!({
+                    "id": text("The artifact's slug or id."),
+                    "version": {"type": "integer", "description": "A version number; the current one when absent."}
+                }),
+                &["id"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -760,6 +868,9 @@ mod tests {
                 json!({"id": "mpr_1", "verdict": "file", "issue": "quark-e1c", "reason": "r"})
             }
             "ack_message" => json!({"channel": "inbox", "id": "1"}),
+            "publish_artifact" => json!({"content": "# Plan", "name": "plan.md", "title": "Plan"}),
+            "artifacts" => json!({"q": "plan"}),
+            "read_artifact" => json!({"id": "plan", "version": 2}),
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),

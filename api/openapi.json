@@ -2948,6 +2948,555 @@
         }
       }
     },
+    "/v1/projects/{id}/artifacts": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "A Project's artifacts: pinned first, then the most recently changed.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only this kind.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/LibraryKind"
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "description": "`coordinator`, `user`, `worker` (any task) or `task:<id>`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "query",
+            "description": "Only artifacts this task's worker made.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words in the title, slug or summary.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "`true` lists archived artifacts instead.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Artifact"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Add a file to the library, made by you. The body is the file. Giving\nthe slug of an artifact that exists adds a version to it.",
+        "operationId": "add",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "The file's name, e.g. `plan.md`; its extension picks the kind when\n`kind` is absent.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "title",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/LibraryKind"
+            }
+          },
+          {
+            "name": "summary",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "slug",
+            "in": "query",
+            "description": "Add a version to the artifact with this slug instead of a new one.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "note",
+            "in": "query",
+            "description": "What changed, in a line.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_project_repo`, or `uncommitted_changes` in the Project repo checkout",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 25 MB"
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/artifacts/{artifact}": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "One artifact, by id or slug.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Artifact"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Rename, summarize, pin or archive an artifact. A new title or summary\nis committed to its `artifact.yaml`; pins and archiving stay in Quark.",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateArtifact"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Artifact"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/artifacts/{artifact}/versions": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "An artifact's versions, newest first, with who made each and why.",
+        "operationId": "versions",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArtifactVersion"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Add a version made by you (an edit or a re-upload). The body is the\nfile.",
+        "operationId": "add_version",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "The file's name; the current one's when absent.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "base",
+            "in": "query",
+            "description": "The version the change was made on. When it is no longer the\ncurrent one the version is refused with `409 stale_version`.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "note",
+            "in": "query",
+            "description": "What changed, in a line.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactChanged"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`stale_version`: `base` is not the current version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 25 MB"
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/artifacts/{artifact}/versions/{n}/content": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "One version's content, as its MIME type. A page (HTML) is served as\nplain text here, so it never runs on the API's origin; the app shows it\nin a sandboxed frame.",
+        "operationId": "content",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "n",
+            "in": "path",
+            "description": "Version number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bytes",
+            "content": {
+              "application/octet-stream": {}
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/attachments": {
       "post": {
         "tags": [
@@ -8356,6 +8905,117 @@
           }
         }
       },
+      "Artifact": {
+        "type": "object",
+        "description": "An artifact in a Project's library, at its current version.",
+        "required": [
+          "id",
+          "project_id",
+          "slug",
+          "title",
+          "kind",
+          "created_by",
+          "current_version",
+          "file_name",
+          "mime",
+          "bytes",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "archived_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The current version's size in bytes."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string",
+            "description": "`coordinator`, `task:<task id>` or `user`."
+          },
+          "current_version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The current version's number (the first is 1)."
+          },
+          "file_name": {
+            "type": "string",
+            "description": "The current version's file name, e.g. `plan.md`."
+          },
+          "id": {
+            "type": "string",
+            "description": "`art_…`, kept in the artifact's `artifact.yaml`."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LibraryKind"
+          },
+          "mime": {
+            "type": "string",
+            "description": "The current version's MIME type."
+          },
+          "pinned": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "slug": {
+            "type": "string",
+            "description": "Its folder under the Project repo's `library/`; publishing to the\nsame slug makes a new version."
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One line on what it is."
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task whose worker made it, when a worker did."
+          },
+          "title": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "ArtifactChanged": {
+        "type": "object",
+        "description": "Payload of `artifact.published` (a new artifact) and `artifact.updated`\n(a new version, or a rename, pin or archive).",
+        "required": [
+          "artifact"
+        ],
+        "properties": {
+          "artifact": {
+            "$ref": "#/components/schemas/Artifact"
+          },
+          "version": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ArtifactVersion",
+                "description": "The version that was added, when one was."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "ArtifactKind": {
         "type": "string",
         "description": "What a gate artifact is.",
@@ -8366,6 +9026,70 @@
           "log",
           "report"
         ]
+      },
+      "ArtifactVersion": {
+        "type": "object",
+        "description": "One version of an artifact: one commit to the Project repo.",
+        "required": [
+          "artifact_id",
+          "n",
+          "path",
+          "bytes",
+          "sha256",
+          "mime",
+          "created_by",
+          "created_at"
+        ],
+        "properties": {
+          "artifact_id": {
+            "type": "string"
+          },
+          "bytes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project repo commit holding it."
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "created_by": {
+            "type": "string",
+            "description": "`coordinator`, `task:<task id>` or `user`."
+          },
+          "lfs": {
+            "type": "boolean",
+            "description": "Kept through Git LFS."
+          },
+          "mime": {
+            "type": "string"
+          },
+          "n": {
+            "type": "integer",
+            "format": "int64",
+            "description": "1 for the first."
+          },
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What changed, in a line."
+          },
+          "path": {
+            "type": "string",
+            "description": "Path in the Project repo, e.g. `library/migration-plan/plan.md`."
+          },
+          "sha256": {
+            "type": "string",
+            "description": "SHA-256 of the content, hex."
+          }
+        }
       },
       "Attachment": {
         "type": "object",
@@ -10912,7 +11636,9 @@
           "beads.changed",
           "issue_draft.updated",
           "notice.posted",
-          "coordinator.outbox"
+          "coordinator.outbox",
+          "artifact.published",
+          "artifact.updated"
         ]
       },
       "Evidence": {
@@ -12746,6 +13472,18 @@
             "minimum": 0
           }
         }
+      },
+      "LibraryKind": {
+        "type": "string",
+        "description": "What an artifact holds, which picks its viewer.",
+        "enum": [
+          "doc",
+          "page",
+          "diagram",
+          "image",
+          "data",
+          "file"
+        ]
       },
       "LiveStatus": {
         "type": "object",
@@ -16834,6 +17572,37 @@
           }
         }
       },
+      "UpdateArtifact": {
+        "type": "object",
+        "description": "Rename, pin, archive or summarize an artifact. Absent fields stay.",
+        "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "`true` archives it, `false` brings it back."
+          },
+          "pinned": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateAwayPolicy": {
         "type": "object",
         "description": "Replace a Project's away policy: the digest interval and every cell that\nshould differ from the default (`overridden` is ignored).",
@@ -17477,6 +18246,9 @@
     },
     {
       "name": "memory"
+    },
+    {
+      "name": "artifacts"
     },
     {
       "name": "pull-requests"

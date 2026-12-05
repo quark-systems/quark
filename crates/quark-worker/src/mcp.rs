@@ -33,7 +33,10 @@ every one in `done`'s `pull_requests`, the bottom one first. Work you leave undo
 cleanup) is not a `learned` fact: list it under `Follow-ups:` in your `done` \
 summary and the coordinator files it as an issue. `recall` reads what the Project has learned (its memory); \
 it is separate from any Beads database the repo keeps, which you use as the \
-repo's own instructions say. If a call says this worker was replaced, stop.";
+repo's own instructions say. `artifact` publishes a file to the Project's library when the \
+output is easier to look at than to read (a plan, a review, a comparison, a report, a page, a \
+screenshot); publish again with the same slug to update it. If a call says this worker was \
+replaced, stop.";
 
 /// Serves the worker tools over JSON-RPC.
 #[derive(Clone)]
@@ -85,6 +88,9 @@ impl McpServer {
         if name == "recall" {
             return self.recall(who, &args).await;
         }
+        if name == "artifact" {
+            return self.artifact(who, &args).await;
+        }
         let message = match tool_message(name, &args) {
             Ok(m) => m,
             Err(ToolError::Unknown) => {
@@ -126,6 +132,42 @@ impl McpServer {
             Err(CoreError::Backend(msg)) => Err((
                 codes::INTERNAL_ERROR,
                 format!("could not read the Project's memory, try again: {msg}"),
+            )),
+            Err(e) => Ok(tool_result(true, &e.to_string())),
+        }
+    }
+}
+
+impl McpServer {
+    /// Publishes a file to the Project's library. Nothing is recorded as a
+    /// worker message: the library emits its own event.
+    async fn artifact(&self, who: &WorkerIdentity, args: &Value) -> Result<Value, (i64, String)> {
+        let arg = |field: &str| {
+            args.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let Some(path) = arg("path") else {
+            return Ok(tool_result(
+                true,
+                "`path` is required: the file to publish, relative to your working directory",
+            ));
+        };
+        let req = crate::artifacts::ArtifactRequest {
+            path,
+            title: arg("title"),
+            kind: arg("kind"),
+            slug: arg("slug"),
+            note: arg("note"),
+            summary: arg("summary"),
+        };
+        match self.recorder.artifact(who, req).await {
+            Ok(text) => Ok(tool_result(false, &text)),
+            Err(CoreError::Backend(msg)) => Err((
+                codes::INTERNAL_ERROR,
+                format!("not published, try again: {msg}"),
             )),
             Err(e) => Ok(tool_result(true, &e.to_string())),
         }
@@ -246,6 +288,22 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "artifact",
+            "description": "Publish a file to the Project's library, where the user opens it beside the conversation: a plan, a review of a change, a comparison, a report, a dashboard page, a diagram, a screenshot or a recording. Use it when the output is easier to look at than to read in chat. To update one, publish again with the same `slug` (or title): it becomes a new version. Never put secrets in one.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "The file, relative to your working directory. It is copied now; later edits need another call." },
+                    "title": { "type": "string", "description": "A few words naming it; defaults to its first heading or file name" },
+                    "summary": { "type": "string", "description": "What it is, in one line" },
+                    "kind": { "type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"], "description": "Defaults from the extension: .md doc, .html page (self-contained, no network), .svg/.mmd diagram, images, .csv data" },
+                    "slug": { "type": "string", "description": "The artifact to add a version to, as an earlier answer named it" },
+                    "note": { "type": "string", "description": "For a new version: what changed, in one line" }
+                },
+                "required": ["path"]
+            }
+        },
+        {
             "name": "recall",
             "description": "Read the Project's memory: what earlier work in this Quark Project learned. With `key`, one memory's full text; with `query`, the memories that mention it; with neither, the list of keys. Read only. The repo's own Beads database, if it has one, is separate.",
             "inputSchema": {
@@ -348,7 +406,10 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["report", "ask", "learned", "recall", "done"]);
+        assert_eq!(
+            names,
+            ["report", "ask", "learned", "artifact", "recall", "done"]
+        );
     }
 
     #[tokio::test]
@@ -459,6 +520,85 @@ mod tests {
             assert_eq!(project.as_str(), "p");
             Ok(self.0.clone())
         }
+    }
+
+    struct Library(std::sync::Mutex<Vec<(String, String, crate::ArtifactRequest)>>);
+
+    #[async_trait::async_trait]
+    impl crate::ArtifactSink for Library {
+        async fn publish(
+            &self,
+            project: &quark_core::ProjectId,
+            task: &quark_core::TaskId,
+            req: crate::ArtifactRequest,
+        ) -> quark_core::Result<String> {
+            if req.path == "missing.md" {
+                return Err(quark_core::CoreError::Invalid(
+                    "missing.md: not found".into(),
+                ));
+            }
+            self.0.lock().unwrap().push((
+                project.as_str().to_string(),
+                task.as_str().to_string(),
+                req,
+            ));
+            Ok("Published doc \"Plan\" as plan version 1.".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_publishes_through_the_library_without_recording() {
+        let (_, log, tasks) = setup();
+        let library = Arc::new(Library(Default::default()));
+        let rec = Arc::new(
+            crate::Recorder::new(
+                Arc::new(log.clone()),
+                Arc::new(tasks),
+                quark_core::HostId::from("h"),
+            )
+            .with_artifacts(library.clone()),
+        );
+        let mcp = McpServer::new(rec);
+        let call = |who: &'static str, args: Value| {
+            let mcp = mcp.clone();
+            async move {
+                mcp.handle(
+                    &WorkerIdentity::new("t1", who),
+                    req(
+                        "tools/call",
+                        json!({ "name": "artifact", "arguments": args }),
+                    ),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let r = call(
+            "g2",
+            json!({ "path": "docs/plan.md", "title": "Plan", "note": " " }),
+        )
+        .await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert!(r["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("plan version 1"));
+        let got = library.0.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!((got[0].0.as_str(), got[0].1.as_str()), ("p", "t1"));
+        assert_eq!(got[0].2.title.as_deref(), Some("Plan"));
+        assert_eq!(got[0].2.note, None);
+        // No path, a refused file, and a replaced worker are tool errors.
+        for (who, args) in [
+            ("g2", json!({})),
+            ("g2", json!({ "path": "missing.md" })),
+            ("g1", json!({ "path": "docs/plan.md" })),
+        ] {
+            let r = call(who, args).await;
+            assert_eq!(r["result"]["isError"], true, "{r}");
+        }
+        assert_eq!(library.0.lock().unwrap().len(), 1);
+        assert!(log.events().is_empty());
     }
 
     #[tokio::test]

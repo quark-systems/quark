@@ -209,7 +209,11 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          `learned: <fact>` or `done: <PR url or summary>`. If you opened more than one \
          pull request, such as a stack, name every URL in the `done` line, the bottom one \
          first. Work you leave undone \
-         is not a `learned` fact: list it under `Follow-ups:` in the `done` summary.\n",
+         is not a `learned` fact: list it under `Follow-ups:` in the `done` summary. \
+         When your result is easier to look at than to read (a plan, a report, a comparison, \
+         a page, a screenshot), publish the file to the Project's library with \
+         `artifact [path=<file in this worktree>]: <title>`; the same title again adds a \
+         version. Never put secrets in one.\n",
         status.display()
     ));
     out

@@ -1,6 +1,7 @@
 //! The worker protocol: how a worker talks to the engine.
 //!
 //! A worker says one of four things (`report`, `ask`, `learned`, `done`),
+//! publishes files to the Project's library (`artifact`, [`artifacts`]),
 //! plus harness signals (`busy`, `turn_end`). Three transports carry them,
 //! and every one ends in [`Recorder::receive`], which appends a
 //! `worker.message` event to the [`quark_core::EventLog`] before answering:
@@ -22,6 +23,7 @@
 //! The crate records messages only. Turning them into task transitions,
 //! decisions and wakes belongs to the supervisor and coordinator slices.
 
+pub mod artifacts;
 pub mod file;
 pub mod hook;
 pub mod http;
@@ -29,6 +31,7 @@ pub mod mcp;
 pub mod memory;
 pub mod recorder;
 
+pub use artifacts::{ArtifactRequest, ArtifactSink};
 pub use file::{parse_status_line, StatusFile};
 pub use hook::hook_message;
 pub use http::router;

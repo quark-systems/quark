@@ -837,6 +837,29 @@ pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
         // `learned`, not `note`: the projector turns lines of this kind
         // into memory proposals.
         WorkerMessage::Learned { fact } => (crate::memory::LEARNED_VERB.into(), None, fact.clone()),
+        // `artifact [path=...]`: the projector publishes lines of this kind
+        // (`crate::artifacts::publish_pending_lines`), reading the tags.
+        WorkerMessage::Artifact {
+            path,
+            title,
+            slug,
+            kind,
+        } => {
+            let mut head = format!("{} [path={path}]", crate::store::ARTIFACT_VERB);
+            if let Some(s) = slug {
+                head.push_str(&format!(" [slug={s}]"));
+            }
+            if let Some(k) = kind {
+                head.push_str(&format!(" [kind={k}]"));
+            }
+            let note = title.clone().unwrap_or_default();
+            return Some(StatusEntry {
+                kind: crate::store::ARTIFACT_VERB.into(),
+                decision_key: None,
+                raw: format!("{head}: {note}"),
+                note,
+            });
+        }
         m @ WorkerMessage::Done { summary, .. } => (
             "done".into(),
             None,

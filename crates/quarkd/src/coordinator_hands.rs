@@ -448,6 +448,108 @@ fn proposal_lines(list: &[quark_systems::MemoryProposal], all: bool) -> String {
     out
 }
 
+/// Most artifacts `artifacts` lists.
+const MAX_ARTIFACT_LINES: usize = 60;
+/// Most bytes of an artifact `read_artifact` shows.
+const MAX_ARTIFACT_TEXT: usize = 64 * 1024;
+
+/// Who made an artifact or version, as the coordinator reads it.
+fn maker(by: &str) -> String {
+    match by.strip_prefix("task:") {
+        Some(t) => format!("task {t}'s worker"),
+        None if by == "coordinator" => "you".into(),
+        None if by == "user" => "the user".into(),
+        None => by.to_string(),
+    }
+}
+
+/// One line per artifact: slug, kind, version, title, maker, when.
+fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
+    if list.is_empty() {
+        return "The library has no artifacts.".into();
+    }
+    let mut out = String::new();
+    for a in list.iter().take(MAX_ARTIFACT_LINES) {
+        let date = a.updated_at.get(..10).unwrap_or(&a.updated_at);
+        out.push_str(&format!(
+            "- {} [{} v{}{}] \"{}\" by {}, {date}",
+            a.slug,
+            a.kind.as_str(),
+            a.current_version,
+            if a.pinned { ", pinned" } else { "" },
+            a.title,
+            maker(&a.created_by)
+        ));
+        if let Some(s) = &a.summary {
+            out.push_str(&format!(": {s}"));
+        }
+        out.push('\n');
+    }
+    if list.len() > MAX_ARTIFACT_LINES {
+        out.push_str(&format!(
+            "- …and {} more.\n",
+            list.len() - MAX_ARTIFACT_LINES
+        ));
+    }
+    out
+}
+
+/// An artifact's details, its versions, and the text of version `v`.
+fn artifact_text(
+    a: &quark_systems::Artifact,
+    versions: &[quark_systems::ArtifactVersion],
+    v: &quark_systems::ArtifactVersion,
+    body: &[u8],
+) -> String {
+    let mut out = format!(
+        "{} \"{}\" ({}, {}), version {} of {}, file library/{}/{}.\nVersions:\n",
+        a.slug,
+        a.title,
+        a.kind.as_str(),
+        a.id,
+        v.n,
+        a.current_version,
+        a.slug,
+        a.file_name
+    );
+    for x in versions {
+        out.push_str(&format!(
+            "- v{} by {}, {}{}\n",
+            x.n,
+            maker(&x.created_by),
+            x.created_at.get(..10).unwrap_or(&x.created_at),
+            x.note
+                .as_deref()
+                .map(|n| format!(": {n}"))
+                .unwrap_or_default()
+        ));
+    }
+    match std::str::from_utf8(body) {
+        Ok(text) if body.len() <= MAX_ARTIFACT_TEXT => {
+            out.push_str(&format!("\n--- {} ---\n{text}", v.path));
+        }
+        Ok(text) => {
+            let mut cut = MAX_ARTIFACT_TEXT;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&format!(
+                "\n--- {} (first {} of {} bytes) ---\n{}",
+                v.path,
+                cut,
+                body.len(),
+                &text[..cut]
+            ));
+        }
+        Err(_) => out.push_str(&format!(
+            "\nIt is a binary file ({}, {} bytes); it has no text to show.",
+            v.mime,
+            body.len()
+        )),
+    }
+    out
+}
+
 /// A coordinator's proposal to revise or forget the memory `key`.
 fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Result<NewProposal> {
     let key = key.trim();
@@ -878,6 +980,94 @@ impl Hands for EngineHands {
                 channels.ack(project, channel, id, ANSWERED_BY).await?;
                 Ok(format!("Acknowledged {channel} message {id}."))
             }
+            ToolCall::PublishArtifact {
+                path,
+                content,
+                name,
+                title,
+                kind,
+                slug,
+                summary,
+                note,
+            } => {
+                let kind = match kind.as_deref() {
+                    Some(k) => Some(quark_systems::LibraryKind::parse(k).ok_or_else(|| {
+                        CoreError::Invalid(format!(
+                            "kind is doc, page, diagram, image, data or file, not {k:?}"
+                        ))
+                    })?),
+                    None => None,
+                };
+                let (file_name, body) = match (path, content) {
+                    (Some(p), _) => {
+                        let (root, p) = (ws.root.clone(), p.clone());
+                        tokio::task::spawn_blocking(move || {
+                            crate::artifacts::read_inside(&root, &p)
+                        })
+                        .await
+                        .map_err(|e| CoreError::Backend(e.to_string()))??
+                    }
+                    (None, Some(c)) => (name.clone().unwrap_or_default(), c.clone().into_bytes()),
+                    (None, None) => {
+                        return Err(CoreError::Invalid("give `path` or `content`".into()))
+                    }
+                };
+                let changed = crate::artifacts::publish(
+                    &self.store,
+                    &ws.project_id,
+                    crate::artifacts::NewVersion {
+                        slug: slug.clone(),
+                        title: Some(title.clone()),
+                        kind,
+                        summary: summary.clone(),
+                        note: note.clone(),
+                        created_by: "coordinator".into(),
+                        file_name,
+                        body,
+                        ..Default::default()
+                    },
+                )
+                .await?;
+                Ok(crate::artifacts::published_line(&changed))
+            }
+            ToolCall::Artifacts { q, kind } => {
+                let filter = crate::store::ArtifactFilter {
+                    kind: kind.as_deref().and_then(quark_systems::LibraryKind::parse),
+                    q: q.clone(),
+                    ..Default::default()
+                };
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let list = blocking(move || store.list_artifacts(&pid, &filter)).await?;
+                Ok(artifact_lines(&list))
+            }
+            ToolCall::ReadArtifact { id, version } => {
+                let (store, pid, id, version) = (
+                    self.store.clone(),
+                    ws.project_id.clone(),
+                    id.trim().to_string(),
+                    *version,
+                );
+                let (project, artifact, versions) =
+                    blocking_refused(format!("there is no artifact {id}"), move || {
+                        let a = store.get_artifact(&pid, &id)?;
+                        let v = store.artifact_versions(&a.id)?;
+                        Ok((store.get_project(&pid)?, a, v))
+                    })
+                    .await?;
+                let n = version.unwrap_or(artifact.current_version);
+                let v = versions.iter().find(|v| v.n == n).cloned().ok_or_else(|| {
+                    CoreError::NotFound(format!("{} has no version {n}", artifact.slug))
+                })?;
+                let read = {
+                    let v = v.clone();
+                    tokio::task::spawn_blocking(move || {
+                        crate::artifacts::read_version(&project, &v)
+                    })
+                    .await
+                    .map_err(|e| CoreError::Backend(e.to_string()))??
+                };
+                Ok(artifact_text(&artifact, &versions, &v, &read))
+            }
             // The coordinator answers it from the Project's prompt.
             ToolCall::LoadSkill { .. } => Err(CoreError::Invalid(
                 "load_skill is answered by the coordinator".into(),
@@ -1259,6 +1449,98 @@ mod tests {
                 .state,
             MemoryProposalState::Withdrawn
         );
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_publishes_lists_and_reads_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (store, pid) = crate::artifacts::tests::project_with_repo(dir.path());
+        let p = ProjectId::new(pid.clone());
+        let hands = EngineHands::new(store.clone(), Arc::new(StubEngine::new()));
+        let publish = |content: &str, note: Option<&str>| ToolCall::PublishArtifact {
+            path: None,
+            content: Some(content.into()),
+            name: Some("options.md".into()),
+            title: "Storage options".into(),
+            kind: None,
+            slug: None,
+            summary: Some("A versus B".into()),
+            note: note.map(str::to_string),
+        };
+        let said = hands.run(&p, &publish("# A or B\n", None)).await.unwrap();
+        assert!(said.contains("storage-options version 1"), "{said}");
+        let said = hands
+            .run(&p, &publish("# A or B\n\nPick A.\n", Some("Recommend A")))
+            .await
+            .unwrap();
+        assert!(said.contains("version 2"), "{said}");
+        // A file in the workspace, and one outside it.
+        let ws = std::path::PathBuf::from(store.get_project(&pid).unwrap().workspace_path.unwrap());
+        std::fs::write(ws.join("flow.mmd"), "graph TD; A-->B").unwrap();
+        let from_file = ToolCall::PublishArtifact {
+            path: Some("flow.mmd".into()),
+            content: None,
+            name: None,
+            title: "Flow".into(),
+            kind: None,
+            slug: None,
+            summary: None,
+            note: None,
+        };
+        assert!(hands.run(&p, &from_file).await.unwrap().contains("diagram"));
+        let outside = ToolCall::PublishArtifact {
+            path: Some("../../etc/passwd".into()),
+            content: None,
+            name: None,
+            title: "Flow".into(),
+            kind: None,
+            slug: None,
+            summary: None,
+            note: None,
+        };
+        assert!(hands.run(&p, &outside).await.is_err());
+
+        let list = hands
+            .run(
+                &p,
+                &ToolCall::Artifacts {
+                    q: None,
+                    kind: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            list.contains("- storage-options [doc v2] \"Storage options\" by you"),
+            "{list}"
+        );
+        assert!(list.contains("flow [diagram v1]"), "{list}");
+        let read = hands
+            .run(
+                &p,
+                &ToolCall::ReadArtifact {
+                    id: "storage-options".into(),
+                    version: Some(1),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(read.contains("version 1 of 2"), "{read}");
+        assert!(
+            read.contains("- v2 by you, ") && read.contains(": Recommend A"),
+            "{read}"
+        );
+        assert!(read.ends_with("# A or B\n"), "{read}");
+        assert!(hands
+            .run(
+                &p,
+                &ToolCall::ReadArtifact {
+                    id: "nope".into(),
+                    version: None
+                }
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]

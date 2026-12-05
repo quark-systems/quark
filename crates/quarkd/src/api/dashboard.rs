@@ -117,7 +117,7 @@ async fn set_holdout(project: &Project, input: &UpdateProjectSettings) -> Result
         return Err(no_project_repo());
     };
     // Memory entries and dispatch rules are committed through the same checkout.
-    let _one = super::memory::COMMITTING.lock().await;
+    let _one = crate::project_repo::COMMITTING.lock().await;
     let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
     let (changes, revision) = (input.holdout.clone(), input.revision.clone());
     let invalid = |e: String| ApiError::new(StatusCode::BAD_REQUEST, "settings_invalid", e);

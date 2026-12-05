@@ -95,10 +95,18 @@ pub enum EventType {
     /// delivered; payload is an [`OutboxMessage`](crate::OutboxMessage).
     #[serde(rename = "coordinator.outbox")]
     CoordinatorOutbox,
+    /// A new artifact joined a Project's library; payload is an
+    /// [`ArtifactChanged`](crate::ArtifactChanged) with its first version.
+    #[serde(rename = "artifact.published")]
+    ArtifactPublished,
+    /// An artifact got a new version, or was renamed, pinned or archived;
+    /// payload is an [`ArtifactChanged`](crate::ArtifactChanged).
+    #[serde(rename = "artifact.updated")]
+    ArtifactUpdated,
 }
 
 impl EventType {
-    pub const ALL: [EventType; 29] = [
+    pub const ALL: [EventType; 31] = [
         EventType::ProjectUpdated,
         EventType::ProjectDeleted,
         EventType::TaskCreated,
@@ -128,6 +136,8 @@ impl EventType {
         EventType::IssueDraftUpdated,
         EventType::NoticePosted,
         EventType::CoordinatorOutbox,
+        EventType::ArtifactPublished,
+        EventType::ArtifactUpdated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -161,6 +171,8 @@ impl EventType {
             EventType::IssueDraftUpdated => "issue_draft.updated",
             EventType::NoticePosted => "notice.posted",
             EventType::CoordinatorOutbox => "coordinator.outbox",
+            EventType::ArtifactPublished => "artifact.published",
+            EventType::ArtifactUpdated => "artifact.updated",
         }
     }
 

@@ -1,0 +1,423 @@
+//! The library (artifacts slice A1): files the user adds and the lines a
+//! worker writes land in the Project repo's `library/` as versions, and
+//! the API lists and serves them.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use quark_systems::{EventType, TaskKind, TaskState};
+use quarkd::api::{self, AppState};
+use quarkd::chat::RecordingInput;
+use quarkd::engine::{EngineTask, FleetSnapshot, StatusEntry, StubEngine};
+use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::projector::Projector;
+use quarkd::provision::Layout;
+use quarkd::store::Store;
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+struct Harness {
+    home: tempfile::TempDir,
+    app: Router,
+    store: Arc<Store>,
+    engine: Arc<StubEngine>,
+    projector: Projector,
+}
+
+fn harness() -> Harness {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let engine = Arc::new(StubEngine::new());
+    let chat = Arc::new(RecordingInput::new());
+    let home = tempfile::tempdir().unwrap();
+    let harnesses = Arc::new(HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        HostEnv::default(),
+    ));
+    let app = api::router(AppState {
+        store: store.clone(),
+        engine: engine.clone(),
+        harnesses: harnesses.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        // User-level memory goes where the daemon is told, never `~/.quark`.
+        layout: Layout::new(home.path()).with_user_memory(Some(home.path().join("shared"))),
+        chat,
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+    });
+    Harness {
+        home,
+        app,
+        projector: Projector::new(store.clone(), engine.clone())
+            .with_session_roots(Default::default()),
+        store,
+        engine,
+    }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+fn git(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .trim_end()
+        .to_string()
+}
+
+async fn ready_project(h: &Harness) -> String {
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({
+            "name": "Quark",
+            "repos": [{"url": "https://github.com/quark-systems/quark.git"}],
+            "agent_config": {"harness": "claude-code"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        let (_, p) = call(&h.app, "GET", &format!("/v1/projects/{id}"), None).await;
+        if p["status"] == "ready" {
+            return id;
+        }
+        assert_ne!(p["status"], "failed", "{p}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Project {id} still provisioning");
+}
+
+fn task(state: TaskState) -> FleetSnapshot {
+    FleetSnapshot {
+        tasks: vec![EngineTask {
+            id: "fix-42".into(),
+            title: "Fix #42".into(),
+            kind: Some(TaskKind::Ship),
+            state,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: Some("https://github.com/quark-systems/quark/pull/42".into()),
+            pull_request_urls: Vec::new(),
+            worktree: None,
+            worktree_at: None,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            terminal: None,
+        }],
+    }
+}
+
+fn line(raw: &str) -> StatusEntry {
+    let (head, note) = raw.split_once(':').unwrap();
+    StatusEntry {
+        kind: head.split('[').next().unwrap().trim().into(),
+        decision_key: None,
+        note: note.trim().into(),
+        raw: raw.into(),
+    }
+}
+
+/// A raw request: the body as bytes, the answer's headers and bytes.
+async fn raw(
+    app: &Router,
+    method: &str,
+    uri: &str,
+    body: &[u8],
+) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(body.to_vec()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let (status, headers) = (res.status(), res.headers().clone());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    (status, headers, bytes)
+}
+
+fn json_of(bytes: &[u8]) -> Value {
+    serde_json::from_slice(bytes).unwrap()
+}
+
+fn artifact_events(store: &Store) -> Vec<EventType> {
+    store
+        .events_after(0, 1000)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.event_type.as_str().starts_with("artifact."))
+        .map(|e| e.event_type)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_user_adds_versions_and_reads_them_back() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let bare = h.home.path().join("projects").join(format!("{pid}.git"));
+    let base = format!("/v1/projects/{pid}/artifacts");
+
+    let (status, _, body) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}?name=plan.md&summary=How%20we%20migrate"),
+        b"# Migration plan\n\nStep one.\n",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    let made = json_of(&body);
+    let a = &made["artifact"];
+    assert_eq!(a["slug"], "plan");
+    assert_eq!(a["title"], "Migration plan");
+    assert_eq!(a["kind"], "doc");
+    assert_eq!(a["created_by"], "user");
+    assert_eq!(a["current_version"], 1);
+    assert_eq!(a["summary"], "How we migrate");
+    let id = a["id"].as_str().unwrap().to_string();
+    assert!(id.starts_with("art_"));
+    assert_eq!(
+        git(&bare, &["show", "main:library/plan/plan.md"]),
+        "# Migration plan\n\nStep one."
+    );
+    let meta = git(&bare, &["show", "main:library/plan/artifact.yaml"]);
+    assert!(meta.contains(&format!("id: \"{id}\"")), "{meta}");
+
+    // A new version on the current one; a stale base is refused.
+    let (status, _, body) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}/plan/versions?base=1&note=Added%20rollback"),
+        b"# Migration plan\n\nStep one.\n\nRollback.\n",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(json_of(&body)["version"]["n"], 2);
+    let (status, _, body) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}/plan/versions?base=1"),
+        b"x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(json_of(&body)["error"]["code"], "stale_version");
+
+    let (status, versions) = call(&h.app, "GET", &format!("{base}/{id}/versions"), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = versions.as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["n"], 2);
+    assert_eq!(versions[0]["note"], "Added rollback");
+    assert_eq!(versions[0]["created_by"], "user");
+
+    let (status, headers, body) = raw(
+        &h.app,
+        "GET",
+        &format!("{base}/plan/versions/1/content"),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, b"# Migration plan\n\nStep one.\n");
+    assert_eq!(headers["content-type"], "text/markdown; charset=utf-8");
+    let (status, _, _) = raw(
+        &h.app,
+        "GET",
+        &format!("{base}/plan/versions/9/content"),
+        b"",
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A page is never served as HTML from the API's origin.
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}?name=dash.html&title=Dashboard"),
+        b"<script>alert(1)</script>",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, headers, _) = raw(
+        &h.app,
+        "GET",
+        &format!("{base}/dashboard/versions/1/content"),
+        b"",
+    )
+    .await;
+    assert_eq!(headers["content-type"], "text/plain; charset=utf-8");
+    assert!(headers["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+
+    // Rename and pin; the list puts the pinned one first.
+    let (status, renamed) = call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/plan"),
+        Some(json!({"title": "Migration plan v2", "pinned": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    assert_eq!(renamed["title"], "Migration plan v2");
+    assert_eq!(renamed["pinned"], true);
+    assert!(git(&bare, &["show", "main:library/plan/artifact.yaml"]).contains("Migration plan v2"));
+    let (_, list) = call(&h.app, "GET", &base, None).await;
+    let slugs: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a["slug"].clone())
+        .collect();
+    assert_eq!(slugs, [json!("plan"), json!("dashboard")]);
+    let (_, list) = call(&h.app, "GET", &format!("{base}?kind=page"), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, list) = call(&h.app, "GET", &format!("{base}?q=migration"), None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+
+    // Archive: off the list, on the archived one.
+    call(
+        &h.app,
+        "PATCH",
+        &format!("{base}/dashboard"),
+        Some(json!({"archived": true})),
+    )
+    .await;
+    let (_, list) = call(&h.app, "GET", &base, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let (_, list) = call(&h.app, "GET", &format!("{base}?archived=true"), None).await;
+    assert_eq!(list[0]["slug"], "dashboard");
+
+    assert_eq!(
+        artifact_events(&h.store),
+        [
+            EventType::ArtifactPublished,
+            EventType::ArtifactUpdated,
+            EventType::ArtifactPublished,
+            EventType::ArtifactUpdated,
+            EventType::ArtifactUpdated,
+            EventType::ArtifactUpdated,
+        ]
+    );
+
+    // Bad input.
+    let (status, _, _) = raw(&h.app, "POST", &format!("{base}?name=x.md"), b"").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}?name=x.md&slug=Bad%20Slug"),
+        b"x",
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(&h.app, "GET", "/v1/projects/prj_nope/artifacts", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_workers_status_line_publishes_from_its_worktree() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let tree = h.home.path().join("tree");
+    std::fs::create_dir_all(tree.join("docs")).unwrap();
+    std::fs::write(tree.join("docs/review.md"), "# Review\n\nLooks good.\n").unwrap();
+    std::fs::write(h.home.path().join("outside.md"), "secret").unwrap();
+
+    let mut snapshot = task(TaskState::Running);
+    snapshot.tasks[0].worktree = Some(tree.clone());
+    h.engine.set_snapshot(snapshot);
+    for raw in [
+        "artifact [path=docs/review.md]: Review of the change",
+        "artifact [path=../outside.md]: Not mine",
+        "artifact: no path",
+    ] {
+        h.engine.push_status("fix-42", line(raw));
+    }
+    h.projector.refresh_all().await.unwrap();
+    h.projector.refresh_all().await.unwrap();
+    let (_, list) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/artifacts"),
+        None,
+    )
+    .await;
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1, "{list:?}");
+    assert_eq!(list[0]["title"], "Review of the change");
+    assert_eq!(list[0]["slug"], "review-of-the-change");
+    assert!(list[0]["created_by"]
+        .as_str()
+        .unwrap()
+        .starts_with("task:tsk_"));
+    assert_eq!(
+        list[0]["task_id"],
+        list[0]["created_by"].as_str().unwrap()[5..]
+    );
+    let (_, list) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/artifacts?by=worker"),
+        None,
+    )
+    .await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    // Each line is handled once.
+    assert_eq!(artifact_events(&h.store), [EventType::ArtifactPublished]);
+}

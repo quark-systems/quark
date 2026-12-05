@@ -37,7 +37,9 @@ use crate::recorder::{Recorder, WorkerIdentity};
 /// stack, in order), `needs-decision` or `ask` to
 /// [`WorkerMessage::Ask`] (key `default` when none is stated, before the
 /// colon or at the head of the note), `learned` to
-/// [`WorkerMessage::Learned`], and any other verb to
+/// [`WorkerMessage::Learned`], `artifact [path=<file>]` to
+/// [`WorkerMessage::Artifact`] (also `[slug=...]`, `[kind=...]`; the note is
+/// its title), and any other verb to
 /// [`WorkerMessage::Report`] with the verb as the state; a `blocked` report
 /// keeps its stated key, because firstmate opens a decision for it. The verb
 /// ends at the first space or `[`. A line starting with `{` is a JSON worker
@@ -95,12 +97,33 @@ pub fn parse_status_line(line: &str) -> Result<Option<WorkerMessage>> {
             question: note,
         },
         "learned" => WorkerMessage::Learned { fact: note },
+        "artifact" => match tag(head, "path") {
+            Some(path) => WorkerMessage::Artifact {
+                path,
+                title: Some(note).filter(|n| !n.is_empty()),
+                slug: tag(head, "slug"),
+                kind: tag(head, "kind"),
+            },
+            None => {
+                return Err(CoreError::Invalid(format!(
+                    "an artifact line names its file: `artifact [path=docs/plan.md]: Title`, not {line}"
+                )))
+            }
+        },
         _ => WorkerMessage::Report {
             key: if verb == "blocked" { key } else { None },
             state: verb,
             note,
         },
     }))
+}
+
+/// The value of `[name=value]` stated before the colon.
+fn tag(head: &str, name: &str) -> Option<String> {
+    let open = format!("[{name}=");
+    let start = head.find(&open)? + open.len();
+    let len = head[start..].find(']')?;
+    Some(head[start..start + len].trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// The `[key=<slug>]` stated before the colon.
@@ -332,6 +355,29 @@ mod tests {
 
     fn parse(line: &str) -> WorkerMessage {
         parse_status_line(line).unwrap().unwrap()
+    }
+
+    #[test]
+    fn parses_artifact_lines() {
+        assert_eq!(
+            parse("artifact [path=docs/plan.md] [slug=plan]: Migration plan"),
+            WorkerMessage::Artifact {
+                path: "docs/plan.md".into(),
+                title: Some("Migration plan".into()),
+                slug: Some("plan".into()),
+                kind: None,
+            }
+        );
+        assert_eq!(
+            parse("artifact [path=shot.png] [kind=image]:"),
+            WorkerMessage::Artifact {
+                path: "shot.png".into(),
+                title: None,
+                slug: None,
+                kind: Some("image".into()),
+            }
+        );
+        assert!(parse_status_line("artifact: no file named").is_err());
     }
 
     #[test]

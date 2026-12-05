@@ -18,6 +18,7 @@ use super::MODULES;
         (name = "tasks"),
         (name = "decisions"),
         (name = "memory"),
+        (name = "artifacts"),
         (name = "pull-requests"),
         (name = "harnesses"),
         (name = "personas"),

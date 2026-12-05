@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 use crate::now_rfc3339;
 
 mod accounts;
+mod artifacts;
 mod beads;
 mod collections;
 mod coordinator;
@@ -41,6 +42,7 @@ pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX};
+pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
 pub use coordinator::{coordinator_decision_id, coordinator_decision_key};
 pub use credentials::CredentialRow;
 pub use failover::is_daemon_decision;

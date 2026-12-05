@@ -284,7 +284,7 @@ async fn commit_yaml(
         return Ok(());
     };
     // Memory entries, dispatch rules and settings commit through the same checkout.
-    let _one = super::memory::COMMITTING.lock().await;
+    let _one = crate::project_repo::COMMITTING.lock().await;
     let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
     tokio::task::spawn_blocking(move || {
         project_repo::commit_file(

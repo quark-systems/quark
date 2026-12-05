@@ -495,7 +495,7 @@ async fn settle(
                 message.clone(),
             );
             // Memory entries and rule edits are committed through the same checkout.
-            let _one = super::memory::COMMITTING.lock().await;
+            let _one = crate::project_repo::COMMITTING.lock().await;
             commit = tokio::task::spawn_blocking(move || {
                 project_repo::commit_file(
                     &bare,

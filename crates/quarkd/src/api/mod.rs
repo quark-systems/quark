@@ -1,6 +1,7 @@
 //! The `/v1` HTTP API and event stream.
 
 mod accounts;
+mod artifacts;
 mod attachments;
 pub(crate) mod automation;
 mod beads;
@@ -184,6 +185,10 @@ const MODULES: &[Module] = &[
     Module {
         router: clear::router,
         openapi: <clear::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: artifacts::router,
+        openapi: <artifacts::Api as OpenApi>::openapi,
     },
     Module {
         router: attachments::router,

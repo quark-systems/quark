@@ -485,7 +485,7 @@ async fn write_dispatch(
     yaml: &str,
     created_now: bool,
 ) -> Result<ImportOutcome, String> {
-    let _one = super::memory::COMMITTING.lock().await;
+    let _one = crate::project_repo::COMMITTING.lock().await;
     let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
     let yaml = yaml.to_string();
     let user = crate::classifier::user_default_at(&state.layout.user_config())?;

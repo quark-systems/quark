@@ -136,8 +136,9 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
             None
         }
     };
-    let (git, tmux, gh, treehouse, bd, dolt) = tokio::join!(
+    let (git, git_lfs, tmux, gh, treehouse, bd, dolt) = tokio::join!(
         version_of(env, "git", &["--version"]),
+        version_of(env, "git-lfs", &["version"]),
         version_of(env, "tmux", &["-V"]),
         version_of(env, "gh", &["--version"]),
         treehouse_probe,
@@ -169,6 +170,15 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         git.as_ref(),
         None,
         Some(brew_fix("git")),
+    ));
+    checks.push(tool(
+        "git-lfs",
+        "Git LFS",
+        false,
+        "Keeps images, binaries and large files in each project's library, every version.",
+        git_lfs.as_ref(),
+        Some("Without it the library keeps those files in git as they are."),
+        Some(brew_fix("git-lfs")),
     ));
     let tmux_old = tmux
         .as_ref()

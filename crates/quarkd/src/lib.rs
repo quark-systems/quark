@@ -7,6 +7,7 @@
 pub mod account_change;
 pub mod accounts;
 pub mod api;
+pub mod artifacts;
 pub mod backup;
 pub mod beads;
 pub mod chat;
@@ -145,6 +146,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             .migrate_host_globals(&store::default_account_id("claude-code"), &projects)
             .await;
     }
+    // The library index comes back from each Project repo's `library/`.
+    tokio::spawn(artifacts::reindex_all(store.clone()));
     let sessions = Sessions::detect(config.tmux.as_deref(), config.run_dir(), store.clone());
     let native_engine = engine == EngineKind::Native;
     // The engine opens its windows on the shared server, so it must be up
@@ -160,7 +163,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // The native engine is the native supervisor: it must run.
     let native = if native_engine {
         Some(
-            native::NativeSupervision::start(&config, Arc::new(events.clone()))
+            native::NativeSupervision::start(&config, Arc::new(events.clone()), store.clone())
                 .await
                 .context("starting the native engine's supervisor")?,
         )
