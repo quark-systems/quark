@@ -177,12 +177,16 @@ struct Live {
     bare: bool,
     /// Nothing is started before this: the last compaction was given up.
     not_before: Option<OffsetDateTime>,
-    /// The context the first turn after the last compaction ended on. A
+    /// The context the conversation held after the last compaction. A
     /// compaction that left it at the threshold or more is not repeated
     /// until the context has grown by a quarter.
     floor: Option<u64>,
-    /// The next turn's context is `floor`.
-    floor_due: bool,
+    /// How many turn ends' contexts `floor` is still taken from: the lower
+    /// of the first two after the compaction. Claude Code's `Stop` hook
+    /// runs before its log holds the turn's last reply, so the context
+    /// read at a turn end is the turn before's, and the first one after a
+    /// compaction is from before it.
+    floor_due: u8,
 }
 
 impl Live {
@@ -201,7 +205,20 @@ impl Live {
         self.attempt = None;
         self.pending = None;
         self.floor = None;
-        self.floor_due = true;
+        self.floor_due = 2;
+    }
+
+    /// A turn ended with `context` tokens: take [`Self::floor`] from it
+    /// while it is due.
+    fn measure_floor(&mut self, project: &str, context: Option<u64>) {
+        let (true, Some(tokens)) = (self.floor_due > 0, context) else {
+            return;
+        };
+        self.floor_due -= 1;
+        if self.floor.is_none_or(|f| tokens < f) {
+            self.floor = Some(tokens);
+            tracing::info!(%project, tokens, "the coordinator's context after its compaction");
+        }
     }
 
     /// The compaction under way is given up: nothing starts again for
@@ -230,7 +247,7 @@ impl Default for Live {
             bare: false,
             not_before: None,
             floor: None,
-            floor_due: false,
+            floor_due: 0,
         }
     }
 }
@@ -372,10 +389,7 @@ impl Compactor {
                 if shrank || logged.is_some() {
                     // Compacted, and nothing more until it fills again.
                     l.finished(project, logged.flatten());
-                    if let Some(tokens) = context {
-                        tracing::info!(%project, tokens, "the coordinator's context after its compaction");
-                    }
-                    (l.floor, l.floor_due) = (context, context.is_none());
+                    l.measure_floor(project, context);
                     return Step::Nothing;
                 }
                 // A turn ran after the command and the log holds no
@@ -409,12 +423,7 @@ impl Compactor {
             }
             CompactionPhase::Idle => {}
         }
-        if l.floor_due {
-            if let Some(tokens) = context {
-                tracing::info!(%project, tokens, "the coordinator's context after its compaction");
-                (l.floor, l.floor_due) = (Some(tokens), false);
-            }
-        }
+        l.measure_floor(project, context);
         if l.not_before.is_some_and(|t| now < t) {
             return Step::Nothing;
         }
@@ -1468,6 +1477,34 @@ mod tests {
         assert_eq!(
             c.turn_ended_at("p", Some(138), ON, None, t0),
             Step::WrapUp { tokens: 138 }
+        );
+    }
+
+    /// Claude Code's turn-end hook reads the turn before's context, so the
+    /// first reading after a compaction is from before it.
+    #[test]
+    fn a_context_read_from_before_the_compaction_does_not_put_the_next_one_off() {
+        let c = Compactor::default();
+        let t0 = OffsetDateTime::now_utc();
+        let a = compacting(&c, t0);
+        assert_eq!(
+            c.watched(
+                "p",
+                a.number,
+                Some(Seen::Compacted { before: Some(125) }),
+                t0
+            ),
+            Watch::Done
+        );
+        // The wrap up's turn, read late: over the threshold, and nothing
+        // starts on it.
+        assert_eq!(c.turn_ended_at("p", Some(125), ON, None, t0), Step::Nothing);
+        // What the compaction left.
+        assert_eq!(c.turn_ended_at("p", Some(40), ON, None, t0), Step::Nothing);
+        assert_eq!(c.turn_ended_at("p", Some(99), ON, None, t0), Step::Nothing);
+        assert_eq!(
+            c.turn_ended_at("p", Some(101), ON, None, t0),
+            Step::WrapUp { tokens: 101 }
         );
     }
 
