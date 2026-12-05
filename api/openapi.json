@@ -715,6 +715,26 @@
         }
       }
     },
+    "/v1/artifacts/sandbox": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Where the library's pages load (the page sandbox's origin).",
+        "operationId": "sandbox",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactSandbox"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/collections": {
       "get": {
         "tags": [
@@ -9026,6 +9046,19 @@
           "log",
           "report"
         ]
+      },
+      "ArtifactSandbox": {
+        "type": "object",
+        "description": "Where the library's pages load: a loopback origin apart from the API's.",
+        "properties": {
+          "origin": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`http://127.0.0.1:<port>`; null when the sandbox is not running, and\npages show as static documents. A page's version `n` is at\n`<origin>/<project id>/<artifact id>/<n>`."
+          }
+        }
       },
       "ArtifactVersion": {
         "type": "object",

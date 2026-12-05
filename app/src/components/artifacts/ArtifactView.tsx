@@ -2,13 +2,14 @@
 // content shown by kind, and its versions. It opens beside the coordinator as a project panel tab,
 // or at full width from the Library (Expand).
 import React, { useEffect, useMemo, useState } from "react";
-import { api, artifactContentUrl, type Artifact, type ArtifactVersion } from "../../api";
+import { api, artifactContentUrl, pageUrl, type Artifact, type ArtifactVersion } from "../../api";
 import { href } from "../../nav";
 import { putArtifact, useStore } from "../../store";
 import { ago, errText } from "../../util";
-import { artifactBySlug, makerOf, sortRows, taskArtifacts, toTable } from "../../artifacts";
+import { artifactBySlug, makerOf, sortRows, splitMermaid, taskArtifacts, toTable } from "../../artifacts";
 import { useLabels } from "../../persona";
 import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
+import { MermaidDiagram } from "./Mermaid";
 import { BeadMarkdown, Button, ButtonLink, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
 
 /** The library entry for `slug`, fetching it once when the store does not have it (an archived one). */
@@ -147,11 +148,44 @@ function ArtifactBody({ artifact: a, n, file, mime, bytes }: { artifact: Artifac
   }
   if (text.error) return <div className="empty">{text.error}</div>;
   if (text.value === null) return <div className="empty">Loading…</div>;
-  if (a.kind === "page" && /\.html?$/i.test(file)) {
-    // No scripts, no same origin: the page shows as a static document. Live pages come with their own origin.
-    return <iframe className="artifact-frame" title={a.title} srcDoc={text.value} sandbox="" referrerPolicy="no-referrer" data-testid="artifact-frame" />;
-  }
+  if (/\.html?$/i.test(file)) return <Page artifact={a} n={n} html={text.value} />;
+  if (/\.(mmd|mermaid)$/i.test(file)) return <MermaidDiagram source={text.value} title={a.title} />;
   return <TextBody file={file} text={text.value} project={pid} />;
+}
+
+let sandbox: Promise<string | null> | null = null;
+/** The page sandbox's origin, asked once; null on a daemon without one. */
+function useSandboxOrigin(): string | null | undefined {
+  const [origin, setOrigin] = useState<string | null | undefined>(undefined);
+  useEffect(() => {
+    sandbox ??= api.artifactSandbox().then((r) => r.origin, () => null);
+    let live = true;
+    sandbox.then((o) => { if (live) setOrigin(o); });
+    return () => { live = false; };
+  }, []);
+  return origin;
+}
+
+/** An HTML page: live from the sandbox's own origin, its scripts running with no network, no
+ *  forms, no popups and no access to the app. Without a sandbox it shows as a static document. */
+function Page({ artifact: a, n, html }: { artifact: Artifact; n: number; html: string }) {
+  const origin = useSandboxOrigin();
+  if (origin === undefined) return <div className="empty">Loading…</div>;
+  return origin
+    ? <iframe className="artifact-frame" title={a.title} src={pageUrl(origin, a.project_id, a.id, n)} sandbox="allow-scripts" referrerPolicy="no-referrer" data-testid="artifact-frame" data-live="true" />
+    : <iframe className="artifact-frame" title={a.title} srcDoc={html} sandbox="" referrerPolicy="no-referrer" data-testid="artifact-frame" data-live="false" />;
+}
+
+/** A document: markdown, with its mermaid blocks drawn as diagrams. */
+function Prose({ text, project }: { text: string; project: string }) {
+  const parts = useMemo(() => splitMermaid(text), [text]);
+  if (parts.length === 1 && parts[0].kind === "md") return <BeadMarkdown className="md artifact-prose" text={text} project={project} data-testid="artifact-prose" />;
+  return (
+    <div className="md artifact-prose" data-testid="artifact-prose">
+      {parts.map((p, i) => p.kind === "md" ? <BeadMarkdown key={i} text={p.text} project={project} />
+        : <MermaidDiagram key={i} source={p.text} title={`Diagram ${i + 1}`} />)}
+    </div>
+  );
 }
 
 function TextBody({ file, text, project }: { file: string; text: string; project: string }) {
@@ -161,7 +195,7 @@ function TextBody({ file, text, project }: { file: string; text: string; project
     if (ext !== "json") return text;
     try { return JSON.stringify(JSON.parse(text), null, 2); } catch { return text; }
   }, [ext, text]);
-  if (ext === "md" || ext === "markdown") return <BeadMarkdown className="md artifact-prose" text={text} project={project} data-testid="artifact-prose" />;
+  if (ext === "md" || ext === "markdown") return <Prose text={text} project={project} />;
   if (table && table.columns.length) return <DataTable table={table} />;
   return <pre className="artifact-code" data-testid="artifact-code">{pretty}</pre>;
 }

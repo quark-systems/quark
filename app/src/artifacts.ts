@@ -180,3 +180,17 @@ export function unifiedDiff(before: string, after: string, oldPath: string, newP
   }
   return out.join("\n") + "\n";
 }
+
+/** Markdown cut at its ```mermaid fences, so the diagrams draw between the prose. */
+export function splitMermaid(md: string): { kind: "md" | "mermaid"; text: string }[] {
+  const out: { kind: "md" | "mermaid"; text: string }[] = [];
+  const fence = /^(`{3,}|~{3,})[ \t]*mermaid[ \t]*\r?\n([\s\S]*?)^\1[ \t]*$/gm;
+  let at = 0;
+  for (let m; (m = fence.exec(md)); ) {
+    if (m.index > at) out.push({ kind: "md", text: md.slice(at, m.index) });
+    out.push({ kind: "mermaid", text: m[2] });
+    at = m.index + m[0].length;
+  }
+  if (at < md.length) out.push({ kind: "md", text: md.slice(at) });
+  return out.filter((p) => p.kind === "mermaid" || p.text.trim());
+}

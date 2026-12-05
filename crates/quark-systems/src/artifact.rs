@@ -152,3 +152,12 @@ mod tests {
         assert_eq!(LibraryKind::parse("canvas"), None);
     }
 }
+
+/// Where the library's pages load: a loopback origin apart from the API's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ArtifactSandbox {
+    /// `http://127.0.0.1:<port>`; null when the sandbox is not running, and
+    /// pages show as static documents. A page's version `n` is at
+    /// `<origin>/<project id>/<artifact id>/<n>`.
+    pub origin: Option<String>,
+}

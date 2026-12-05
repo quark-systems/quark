@@ -21,6 +21,7 @@ const argVal = (name, def) => {
   return i >= 0 && args[i + 1] ? args[i + 1] : def;
 };
 const PORT = Number(argVal("--port", process.env.PORT ?? 7380));
+const SANDBOX_PORT = PORT + 1;
 const QUIET = args.includes("--quiet");
 const here = path.dirname(fileURLToPath(import.meta.url));
 const DIFFS = fs.readdirSync(path.join(here, "fixtures")).filter((f) => f.endsWith(".diff")).sort()
@@ -1350,7 +1351,11 @@ function seed() {
   publishArtifact(quark.id, { name: "latency.csv", title: "Shadow latency by route", created_by: worker ? `task:${worker.id}` : "user", task_id: worker?.id ?? null,
     body: "route,p50_ms,p95_ms\n/v1/tasks,12,40\n/v1/projects,8,22\n/v1/events,3,9\n", at: minutesAgo(90) });
   publishArtifact(quark.id, { name: "board.html", title: "Release board", kind: "page", summary: "Status of the 0.4 release.", created_by: "coordinator",
-    body: "<!doctype html><h1>Release board</h1><p>Three of five slices are on the native engine.</p>", at: minutesAgo(120) });
+    body: `<!doctype html><h1>Release board</h1><p>Three of five slices are on the native engine.</p><p id="net">checking</p>
+<script>document.getElementById("net").textContent = "script ran";
+fetch("http://127.0.0.1:${PORT}/v1/health").then(() => { document.getElementById("net").textContent = "reached the network"; },
+  () => { document.getElementById("net").textContent = "no network"; });</script>`, at: minutesAgo(120) });
+  publishArtifact(quark.id, { name: "flow.mmd", title: "Dispatch flow", created_by: "coordinator", body: "graph LR\n  Issue --> Coordinator --> Worker --> PR\n", at: minutesAgo(150) });
 }
 
 // ---------------------------------------------------------------- background activity
@@ -1979,6 +1984,7 @@ const server = http.createServer(async (req, res) => {
     if (task && task.state === "needs_decision") setState(task, "running", `Answered: ${answer.slice(0, 60)}`);
     return send(res, 200, d);
   }
+  if (p === "/v1/artifacts/sandbox" && req.method === "GET") return send(res, 200, { origin: `http://127.0.0.1:${SANDBOX_PORT}` });
   if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts$/))) {
     const pid = decodeURIComponent(r[1]);
     if (!projects.has(pid)) return notFound(res);
@@ -2760,3 +2766,14 @@ if (!QUIET) {
   setInterval(shuffleStates, 5000);
 }
 server.listen(PORT, "127.0.0.1", () => console.log(`mock quarkd on http://127.0.0.1:${PORT}${QUIET ? " (quiet)" : ""}`));
+
+// The library's page sandbox, as quarkd runs it: its own origin, pages only, scripts with no network.
+const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; sandbox allow-scripts";
+http.createServer((req, res) => {
+  const m = /^\/([^/]+)\/([^/]+)\/(\d+)$/.exec(new URL(req.url, "http://x").pathname);
+  const a = m && [...library.values()].find((x) => x.project_id === decodeURIComponent(m[1]) && (x.id === decodeURIComponent(m[2]) || x.slug === decodeURIComponent(m[2])));
+  const v = a && libraryVersions.get(a.id).find((x) => x.n === Number(m[3]));
+  if (!v || v.mime !== "text/html") { res.writeHead(404); return res.end("not a page in this library"); }
+  res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": PAGE_CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
+  res.end(v.body);
+}).listen(SANDBOX_PORT, "127.0.0.1");

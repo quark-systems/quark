@@ -80,3 +80,19 @@ test("library: compare versions, and edit with a refusal when someone published 
   await expect(view.getByTestId("artifact-editor")).toHaveCount(0);
   await expect(view.getByTestId("artifact-prose")).toContainText("My edit.");
 });
+
+test("library: a page runs live in the sandbox with no network, and a Mermaid diagram draws", async ({ page }) => {
+  await open(page, "#/p/quark/a/release-board");
+  const frame = page.getByTestId("artifact-frame");
+  await expect(frame).toHaveAttribute("data-live", "true");
+  await expect(frame).toHaveAttribute("sandbox", "allow-scripts");
+  await expect(frame).toHaveAttribute("src", /^http:\/\/127\.0\.0\.1:7393\/quark\//);
+  // Its script runs, and its request to the daemon is refused.
+  await expect(page.frameLocator('[data-testid="artifact-frame"]').locator("#net")).toHaveText("no network");
+
+  await open(page, "#/p/quark/a/dispatch-flow");
+  const diagram = page.getByTestId("artifact-diagram");
+  await expect(diagram).toBeVisible();
+  await expect(diagram).toHaveAttribute("src", /^blob:/);
+  expect(await diagram.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(50);
+});

@@ -9,7 +9,8 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use quark_systems::{
-    Artifact, ArtifactChanged, ArtifactVersion, ErrorBody, LibraryKind, UpdateArtifact,
+    Artifact, ArtifactChanged, ArtifactSandbox, ArtifactVersion, ErrorBody, LibraryKind,
+    UpdateArtifact,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -359,15 +360,29 @@ fn content_response(a: &Artifact, v: &ArtifactVersion, bytes: Vec<u8>) -> Respon
     res.into_response()
 }
 
+/// Where the library's pages load (the page sandbox's origin).
+#[utoipa::path(
+    get,
+    path = "/v1/artifacts/sandbox",
+    tag = "artifacts",
+    responses((status = 200, body = ArtifactSandbox))
+)]
+pub async fn sandbox() -> Json<ArtifactSandbox> {
+    Json(ArtifactSandbox {
+        origin: crate::sandbox::origin().map(str::to_string),
+    })
+}
+
 /// This module's endpoints, merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(list, add, get, update, versions, add_version, content),
+    paths(list, add, get, update, versions, add_version, content, sandbox),
     components(schemas(
         Artifact,
         ArtifactVersion,
         ArtifactChanged,
+        ArtifactSandbox,
         LibraryKind,
         UpdateArtifact
     ))
@@ -379,6 +394,7 @@ pub(super) fn router() -> axum::Router<AppState> {
     use axum::routing::get as get_route;
     let limit = DefaultBodyLimit::max(artifacts::MAX_BYTES);
     axum::Router::new()
+        .route("/v1/artifacts/sandbox", get_route(sandbox))
         .route(
             "/v1/projects/{id}/artifacts",
             get_route(list).post(add).layer(limit),

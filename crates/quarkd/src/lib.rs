@@ -56,6 +56,7 @@ pub mod project_sources;
 pub mod projector;
 pub mod provision;
 pub mod recovery;
+pub mod sandbox;
 pub mod secrets;
 pub mod sessions;
 pub mod settings;
@@ -148,6 +149,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     // The library index comes back from each Project repo's `library/`.
     tokio::spawn(artifacts::reindex_all(store.clone()));
+    // Library pages load from their own loopback origin.
+    sandbox::start(store.clone()).await;
     let sessions = Sessions::detect(config.tmux.as_deref(), config.run_dir(), store.clone());
     let native_engine = engine == EngineKind::Native;
     // The engine opens its windows on the shared server, so it must be up

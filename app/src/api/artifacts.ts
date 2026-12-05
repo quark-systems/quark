@@ -39,7 +39,16 @@ export function artifactContentUrl(pid: string, artifact: string, n: number): st
   return `${daemonUrl()}${base(pid)}/${enc(artifact)}/versions/${n}/content`;
 }
 
+/** Where the library's pages load; `origin` is null when the sandbox is off. */
+export interface ArtifactSandbox { origin: string | null }
+
+/** Where version `n` of a page shows, on the sandbox's origin. */
+export function pageUrl(origin: string, pid: string, artifactId: string, n: number): string {
+  return `${origin}/${enc(pid)}/${enc(artifactId)}/${n}`;
+}
+
 export const artifactsApi = {
+  artifactSandbox: () => req<ArtifactSandbox>("GET", "/v1/artifacts/sandbox"),
   artifacts: (pid: string, q: ArtifactQuery = {}) => req<Artifact[]>("GET", base(pid) + query({ ...q })),
   artifact: (pid: string, id: string) => req<Artifact>("GET", `${base(pid)}/${enc(id)}`),
   artifactVersions: (pid: string, id: string) => req<ArtifactVersion[]>("GET", `${base(pid)}/${enc(id)}/versions`),

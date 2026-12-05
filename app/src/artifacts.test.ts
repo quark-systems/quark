@@ -77,3 +77,16 @@ describe("unifiedDiff", () => {
     expect(parseUnifiedDiff(unifiedDiff("", "one\ntwo\n", "a", "a"))[0].adds).toBe(2);
   });
 });
+
+describe("splitMermaid", () => {
+  it("cuts markdown at mermaid fences only", async () => {
+    const { splitMermaid } = await import("./artifacts");
+    const md = "# Plan\n\n```mermaid\ngraph TD; A-->B\n```\n\nThen:\n\n```js\nx()\n```\n";
+    expect(splitMermaid(md)).toEqual([
+      { kind: "md", text: "# Plan\n\n" },
+      { kind: "mermaid", text: "graph TD; A-->B\n" },
+      { kind: "md", text: "\n\nThen:\n\n```js\nx()\n```\n" },
+    ]);
+    expect(splitMermaid("no diagrams")).toEqual([{ kind: "md", text: "no diagrams" }]);
+  });
+});
