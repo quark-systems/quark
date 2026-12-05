@@ -1624,6 +1624,11 @@ const server = http.createServer(async (req, res) => {
         if (b[k] != null && typeof b[k] !== "string") return invalid(res, `${k} must be a string`);
         if (b[k] != null) proj[k] = b[k].trim() ? b[k] : null;
       }
+      // Merge targets (quark#373): replaced whole; validated loosely, as the app sends them.
+      if (b.merge_targets !== undefined) {
+        if (!b.merge_targets || typeof b.merge_targets !== "object") return invalid(res, "merge_targets must be an object");
+        proj.merge_targets = b.merge_targets;
+      }
       proj.updated_at = now();
       emit("project.updated", { ...proj }, proj.id);
       return send(res, 200, proj);

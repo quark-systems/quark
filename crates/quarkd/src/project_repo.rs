@@ -460,6 +460,7 @@ mod tests {
             delivery: Some(DeliveryPolicy::Direct),
             project_repo_path: None,
             standing_approval: false,
+            merge_targets: Default::default(),
             archived_at: None,
             hidden: false,
             icon: None,

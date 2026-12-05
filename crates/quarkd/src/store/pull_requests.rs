@@ -62,24 +62,76 @@ pub struct AbandonedTask {
     pub urls: Vec<String>,
 }
 
-/// The SQL of [`LANDED`], as a literal so [`TASK_LANDED`] can reuse it.
-macro_rules! landed_sql {
-    () => {
-        "(pr.state = 'merged' AND (pr.default_branch IS NULL
-    OR pr.base_ref IS NULL OR pr.base_ref = pr.default_branch
-    OR EXISTS (SELECT 1 FROM pull_requests parent
-        WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
-          AND parent.head_ref = pr.base_ref AND parent.state = 'merged'
-          AND parent.base_ref = parent.default_branch
-          AND parent.merged_at >= pr.merged_at)))"
+/// SQL, for the pull request row aliased `$a`: its base branch is a merge
+/// target of its Project and repo. The repository's default branch always
+/// is; others are the Project's configured merge targets (see
+/// [`quark_systems::MergeTargets`], mirrored in the `merge_targets`
+/// table). Expects `$a.base_ref` and `$a.default_branch` not NULL.
+macro_rules! is_target {
+    ($a:literal) => {
+        concat!(
+            "(",
+            $a,
+            ".base_ref = ",
+            $a,
+            ".default_branch OR EXISTS (SELECT 1 FROM merge_targets mt
+                WHERE mt.project_id = ",
+            $a,
+            ".project_id AND mt.repo IN (",
+            $a,
+            ".repo, '') AND mt.branch = ",
+            $a,
+            ".base_ref AND mt.allowed = 1))"
+        )
     };
 }
 
-/// SQL: the pull request `pr` merged and its change reached the default
-/// branch. A merge into another branch lands only when that branch's own
-/// pull request merged into the default branch at or after it; merged
-/// before, it never carries the change. A row whose default branch was
-/// never read counts as landed.
+/// SQL: the branch a pull request stacked on `$below` lands on once
+/// `$below` merges: `$below`'s base when that is a merge target, otherwise
+/// `$a`'s default branch.
+macro_rules! landing_branch {
+    ($a:literal, $below:literal) => {
+        concat!(
+            "(CASE WHEN ",
+            $below,
+            ".base_ref IS NOT NULL AND ",
+            $below,
+            ".default_branch IS NOT NULL AND ",
+            is_target!($below),
+            " THEN ",
+            $below,
+            ".base_ref ELSE ",
+            $a,
+            ".default_branch END)"
+        )
+    };
+}
+
+/// The SQL of [`LANDED`], as a literal so [`TASK_LANDED`] can reuse it.
+macro_rules! landed_sql {
+    () => {
+        concat!(
+            "(pr.state = 'merged' AND (pr.default_branch IS NULL
+    OR pr.base_ref IS NULL OR ",
+            is_target!("pr"),
+            "
+    OR EXISTS (SELECT 1 FROM pull_requests parent
+        WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
+          AND parent.head_ref = pr.base_ref AND parent.state = 'merged'
+          AND parent.base_ref IS NOT NULL AND parent.default_branch IS NOT NULL
+          AND ",
+            is_target!("parent"),
+            "
+          AND parent.merged_at >= pr.merged_at)))"
+        )
+    };
+}
+
+/// SQL: the pull request `pr` merged and its change reached a merge target
+/// (the default branch, or another branch its Project allows). A merge
+/// into another branch lands only when that branch's own pull request
+/// merged into a target at or after it; merged before, it never carries
+/// the change. A row whose default branch was never read counts as landed.
 pub(super) const LANDED: &str = landed_sql!();
 
 /// SQL: every pull request the task `tasks` reported landed or was closed
@@ -104,24 +156,35 @@ pub(super) const TASK_LANDED: &str = concat!(
 /// SQL, with `below` a pull request whose head is `pr`'s base: `pr` is
 /// stacked off the default branch, `below` was closed without merging, and
 /// no pull request of that branch merged or is still open.
-const BELOW_CLOSED: &str = "pr.default_branch IS NOT NULL AND pr.base_ref IS NOT NULL
-    AND pr.base_ref <> pr.default_branch AND below.state = 'closed'
+const BELOW_CLOSED: &str = concat!(
+    "pr.default_branch IS NOT NULL AND pr.base_ref IS NOT NULL
+    AND NOT ",
+    is_target!("pr"),
+    " AND below.state = 'closed'
     AND NOT EXISTS (SELECT 1 FROM pull_requests other
         WHERE other.project_id = pr.project_id AND other.repo = pr.repo
           AND other.head_ref = pr.base_ref AND other.id <> pr.id
-          AND other.state IN ('open', 'draft', 'merged'))";
+          AND other.state IN ('open', 'draft', 'merged'))"
+);
 
 /// SQL: the pull request `pr` merged into another branch and its change
 /// will not reach the default branch: no pull request of that branch is
 /// still open to carry it there.
-const STRANDED: &str = "(pr.state = 'merged' AND pr.default_branch IS NOT NULL
-    AND pr.base_ref IS NOT NULL AND pr.base_ref <> pr.default_branch
+const STRANDED: &str = concat!(
+    "(pr.state = 'merged' AND pr.default_branch IS NOT NULL
+    AND pr.base_ref IS NOT NULL AND NOT ",
+    is_target!("pr"),
+    "
     AND NOT EXISTS (SELECT 1 FROM pull_requests parent
         WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
           AND parent.head_ref = pr.base_ref
           AND (parent.state IN ('open', 'draft')
-               OR (parent.state = 'merged' AND parent.base_ref = parent.default_branch
-                   AND parent.merged_at >= pr.merged_at))))";
+               OR (parent.state = 'merged' AND parent.base_ref IS NOT NULL
+                   AND parent.default_branch IS NOT NULL AND ",
+    is_target!("parent"),
+    "
+                   AND parent.merged_at >= pr.merged_at))))"
+);
 
 /// A merged pull request whose change missed the default branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -592,17 +655,27 @@ impl Store {
     /// the cancel said stop, so only someone choosing to merge lands it.
     pub fn standing_approval_ready(&self) -> Result<Vec<PrOwner>> {
         let ids: Vec<String> = self.read(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare(concat!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
-                 WHERE p.standing_approval = 1 AND pr.state = 'open'
+                 WHERE COALESCE(
+                       (SELECT sa.standing_approval FROM merge_targets sa
+                        WHERE sa.project_id = pr.project_id AND sa.repo = pr.repo
+                          AND sa.branch = pr.base_ref),
+                       (SELECT sa.standing_approval FROM merge_targets sa
+                        WHERE sa.project_id = pr.project_id AND sa.repo = ''
+                          AND sa.branch = pr.base_ref),
+                       p.standing_approval) = 1
+                   AND pr.state = 'open'
                    AND pr.mergeable = 'mergeable' AND pr.checks_state = 'passing'
                    AND pr.review_decision IN ('approved', 'none')
                    AND pr.task_id IS NOT NULL AND pr.sync_error IS NULL
-                   AND (pr.default_branch IS NULL OR pr.base_ref = pr.default_branch)
+                   AND (pr.default_branch IS NULL OR pr.base_ref IS NULL OR ",
+                is_target!("pr"),
+                ")
                    AND NOT EXISTS (SELECT 1 FROM tasks t
                        WHERE t.id = pr.task_id AND t.state = 'cancelled')
-                 ORDER BY pr.created_at, pr.id",
-            )?;
+                 ORDER BY pr.created_at, pr.id"
+            ))?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
@@ -698,16 +771,25 @@ impl Store {
     /// they are, their change would never reach the default branch.
     pub fn needing_retarget(&self) -> Result<Vec<Retarget>> {
         let rows: Vec<(String, String, String)> = self.read(|c| {
-            let mut stmt = c.prepare(
-                "SELECT pr.id, pr.base_ref, pr.default_branch FROM pull_requests pr
+            let mut stmt = c.prepare(concat!(
+                "SELECT pr.id, pr.base_ref, COALESCE((SELECT ",
+                landing_branch!("pr", "parent"),
+                " FROM pull_requests parent
+                       WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
+                         AND parent.head_ref = pr.base_ref AND parent.state = 'merged'
+                       ORDER BY parent.merged_at DESC LIMIT 1), pr.default_branch)
+                 FROM pull_requests pr
                  WHERE pr.state IN ('open', 'draft') AND pr.task_id IS NOT NULL
-                   AND pr.default_branch IS NOT NULL AND pr.base_ref <> pr.default_branch
+                   AND pr.default_branch IS NOT NULL AND pr.base_ref IS NOT NULL
+                   AND NOT ",
+                is_target!("pr"),
+                "
                    AND EXISTS (SELECT 1 FROM pull_requests parent
                        WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
                          AND parent.head_ref = pr.base_ref
                          AND parent.state = 'merged')
-                 ORDER BY pr.created_at, pr.id",
-            )?;
+                 ORDER BY pr.created_at, pr.id"
+            ))?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
@@ -726,12 +808,13 @@ impl Store {
     pub fn base_closed(&self) -> Result<Vec<BaseClosed>> {
         let rows: Vec<(String, String, String, String)> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT pr.id, pr.base_ref, below.url, pr.default_branch FROM pull_requests pr
+                "SELECT pr.id, pr.base_ref, below.url, {onto} FROM pull_requests pr
                  JOIN pull_requests below
                    ON below.project_id = pr.project_id AND below.repo = pr.repo
                   AND below.head_ref = pr.base_ref AND below.id <> pr.id
                  WHERE pr.state IN ('open', 'draft') AND {BELOW_CLOSED}
-                 ORDER BY pr.created_at, pr.id, below.created_at"
+                 ORDER BY pr.created_at, pr.id, below.created_at",
+                onto = landing_branch!("pr", "below"),
             ))?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
@@ -756,12 +839,13 @@ impl Store {
         self.read(|c| {
             Ok(c.query_row(
                 &format!(
-                    "SELECT below.url, pr.base_ref, pr.default_branch FROM pull_requests pr
+                    "SELECT below.url, pr.base_ref, {onto} FROM pull_requests pr
                      JOIN pull_requests below
                        ON below.project_id = pr.project_id AND below.repo = pr.repo
                       AND below.head_ref = pr.base_ref AND below.id <> pr.id
                      WHERE pr.id = ?1 AND {BELOW_CLOSED}
-                     ORDER BY below.created_at LIMIT 1"
+                     ORDER BY below.created_at LIMIT 1",
+                    onto = landing_branch!("pr", "below"),
                 ),
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -771,23 +855,77 @@ impl Store {
     }
 
     /// The branch the pull request merges into and the repository's default
-    /// branch, when merged now its change would miss the default branch:
-    /// they differ, and no open pull request of that branch would carry it
-    /// on.
+    /// branch, when merged now its change would miss every merge target:
+    /// its base is none, and no open pull request of that branch would
+    /// carry it on.
     pub fn off_default(&self, id: &str) -> Result<Option<(String, String)>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT pr.base_ref, pr.default_branch FROM pull_requests pr
+                concat!(
+                    "SELECT pr.base_ref, pr.default_branch FROM pull_requests pr
                  WHERE pr.id = ?1 AND pr.base_ref IS NOT NULL
-                   AND pr.default_branch IS NOT NULL AND pr.base_ref <> pr.default_branch
+                   AND pr.default_branch IS NOT NULL AND NOT ",
+                    is_target!("pr"),
+                    "
                    AND NOT EXISTS (SELECT 1 FROM pull_requests parent
                        WHERE parent.project_id = pr.project_id AND parent.repo = pr.repo
                          AND parent.head_ref = pr.base_ref
-                         AND parent.state IN ('open', 'draft'))",
+                         AND parent.state IN ('open', 'draft'))"
+                ),
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+        })
+    }
+
+    /// Open pull requests of the Project whose base is a merge target only
+    /// by its configuration (not its repository's default branch): the URL,
+    /// repo and base of each.
+    pub fn open_on_configured_targets(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, String, String)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT pr.url, pr.repo, pr.base_ref FROM pull_requests pr
+                 WHERE pr.project_id = ?1 AND pr.state IN ('open', 'draft')
+                   AND pr.base_ref IS NOT NULL
+                   AND (pr.default_branch IS NULL OR pr.base_ref <> pr.default_branch)
+                   AND EXISTS (SELECT 1 FROM merge_targets mt
+                       WHERE mt.project_id = pr.project_id AND mt.repo IN (pr.repo, '')
+                         AND mt.branch = pr.base_ref AND mt.allowed = 1)
+                 ORDER BY pr.created_at, pr.id",
+            )?;
+            let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// The branches pull request `id` may merge into: its repository's
+    /// default branch first, then the Project's other merge targets for its
+    /// repo, sorted.
+    pub fn merge_targets_of(&self, id: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let (default, mut rest): (Option<String>, Vec<String>) = {
+                let default = c.query_row(
+                    "SELECT default_branch FROM pull_requests WHERE id = ?1",
+                    [id],
+                    |r| r.get::<_, Option<String>>(0),
+                )?;
+                let mut stmt = c.prepare(
+                    "SELECT DISTINCT mt.branch FROM pull_requests pr JOIN merge_targets mt
+                       ON mt.project_id = pr.project_id AND mt.repo IN (pr.repo, '')
+                     WHERE pr.id = ?1 AND mt.allowed = 1
+                     ORDER BY mt.branch",
+                )?;
+                let rows = stmt.query_map([id], |r| r.get(0))?;
+                (default, rows.collect::<std::result::Result<_, _>>()?)
+            };
+            if let Some(d) = &default {
+                rest.retain(|b| b != d);
+            }
+            Ok(default.into_iter().chain(rest).collect())
         })
     }
 
@@ -798,14 +936,21 @@ impl Store {
     pub fn stacked_on(&self, id: &str) -> Result<Option<(String, String, String)>> {
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT parent.url, pr.base_ref, COALESCE(pr.default_branch, parent.base_ref, 'the default branch')
+                concat!(
+                    "SELECT parent.url, pr.base_ref,
+                        COALESCE(",
+                    landing_branch!("pr", "parent"),
+                    ", parent.base_ref, 'the default branch')
                  FROM pull_requests pr JOIN pull_requests parent
                    ON parent.project_id = pr.project_id AND parent.repo = pr.repo
                   AND parent.head_ref = pr.base_ref AND parent.id <> pr.id
                  WHERE pr.id = ?1 AND pr.base_ref IS NOT NULL
-                   AND (pr.default_branch IS NULL OR pr.base_ref <> pr.default_branch)
+                   AND (pr.default_branch IS NULL OR NOT ",
+                    is_target!("pr"),
+                    ")
                    AND parent.state IN ('open', 'draft')
-                 ORDER BY parent.created_at, parent.id LIMIT 1",
+                 ORDER BY parent.created_at, parent.id LIMIT 1"
+                ),
                 [id],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
@@ -1771,6 +1916,220 @@ mod tests {
         // Retargeted and merged: every pull request landed, so it is done.
         store
             .apply_forge_pr(&top, &merged("feat-b", "main"))
+            .unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
+    }
+
+    fn integration_targets(standing: &[(&str, bool)]) -> quark_systems::MergeTargets {
+        let mut repos = std::collections::BTreeMap::new();
+        repos.insert(
+            "quark-systems/quark".to_string(),
+            quark_systems::RepoMergeTargets {
+                allowed: vec!["integration/x".into()],
+                default: None,
+                standing_approval: standing
+                    .iter()
+                    .map(|(b, on)| (b.to_string(), *on))
+                    .collect(),
+            },
+        );
+        quark_systems::MergeTargets {
+            repos,
+            ..Default::default()
+        }
+    }
+
+    fn set_targets(store: &Store, project_id: &str, targets: quark_systems::MergeTargets) {
+        store
+            .update_project(
+                project_id,
+                quark_systems::UpdateProject {
+                    merge_targets: Some(targets),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn a_configured_merge_target_lands_like_the_default_branch() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let on = |base: &str| ForgePr {
+            base_ref: Some(base.into()),
+            default_branch: Some("main".into()),
+            ..forge_pr(CheckStatus::Success)
+        };
+        store.apply_forge_pr(&id, &on("integration/x")).unwrap();
+        // Unconfigured, it targets no merge target.
+        assert_eq!(
+            store.off_default(&id).unwrap(),
+            Some(("integration/x".into(), "main".into()))
+        );
+        assert_eq!(store.merge_targets_of(&id).unwrap(), vec!["main"]);
+
+        set_targets(&store, &project_id, integration_targets(&[]));
+        assert!(store.off_default(&id).unwrap().is_none());
+        assert_eq!(
+            store.merge_targets_of(&id).unwrap(),
+            vec!["main", "integration/x"]
+        );
+        assert_eq!(
+            store.get_project(&project_id).unwrap().merge_targets,
+            integration_targets(&[])
+        );
+        // An open pull request into it is reported before the target goes.
+        assert_eq!(
+            store.open_on_configured_targets(&project_id).unwrap(),
+            vec![(
+                URL.to_string(),
+                "quark-systems/quark".to_string(),
+                "integration/x".to_string()
+            )]
+        );
+
+        // Merged into it, the change landed: the task is done and nothing
+        // is stranded.
+        store
+            .apply_forge_pr(
+                &id,
+                &ForgePr {
+                    state: PullRequestState::Merged,
+                    merged_at: Some("2026-10-03T00:00:00Z".into()),
+                    closed_at: Some("2026-10-03T00:00:00Z".into()),
+                    ..on("integration/x")
+                },
+            )
+            .unwrap();
+        assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
+        assert!(store.stranded_untold().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_project_wide_default_target_is_allowed_in_every_repo() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store
+            .apply_forge_pr(
+                &id,
+                &ForgePr {
+                    base_ref: Some("release/1.x".into()),
+                    default_branch: Some("main".into()),
+                    ..forge_pr(CheckStatus::Success)
+                },
+            )
+            .unwrap();
+        assert!(store.off_default(&id).unwrap().is_some());
+        set_targets(
+            &store,
+            &project_id,
+            quark_systems::MergeTargets {
+                default: Some("release/1.x".into()),
+                ..Default::default()
+            },
+        );
+        assert!(store.off_default(&id).unwrap().is_none());
+    }
+
+    #[test]
+    fn standing_approval_is_per_target_branch() {
+        let (store, project_id) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let on = |base: &str| ForgePr {
+            base_ref: Some(base.into()),
+            default_branch: Some("main".into()),
+            ..forge_pr(CheckStatus::Success)
+        };
+        // Auto-merge on the integration branch only; main still asks.
+        set_targets(
+            &store,
+            &project_id,
+            integration_targets(&[("integration/x", true)]),
+        );
+        store.apply_forge_pr(&id, &on("integration/x")).unwrap();
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
+        store.apply_forge_pr(&id, &on("main")).unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+
+        // The reverse: the Project's standing approval on, the integration
+        // branch held for a person.
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        set_targets(
+            &store,
+            &project_id,
+            integration_targets(&[("integration/x", false)]),
+        );
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
+        store.apply_forge_pr(&id, &on("integration/x")).unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+
+        // A branch that is no target never merges by standing approval.
+        set_targets(&store, &project_id, Default::default());
+        store.apply_forge_pr(&id, &on("elsewhere")).unwrap();
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_stack_on_an_integration_branch_moves_onto_that_branch() {
+        const BOTTOM: &str = "https://github.com/quark-systems/quark/pull/20";
+        const TOP: &str = "https://github.com/quark-systems/quark/pull/21";
+        let (store, project_id) = store_with_pr();
+        set_targets(&store, &project_id, integration_targets(&[]));
+        let mut snap = in_review_snapshot();
+        snap.tasks[0].pull_request_url = Some(TOP.into());
+        snap.tasks[0].pull_request_urls = vec![BOTTOM.into(), TOP.into()];
+        store.apply_snapshot(&project_id, &snap).unwrap();
+        let targets = store.ensure_pull_requests().unwrap();
+        let id = |url: &str| targets.iter().find(|t| t.url == url).unwrap().id.clone();
+        let (first, bottom, top) = (id(URL), id(BOTTOM), id(TOP));
+        let at = |head: &str, base: &str| ForgePr {
+            head_ref: Some(head.into()),
+            base_ref: Some(base.into()),
+            default_branch: Some("main".into()),
+            ..forge_pr(CheckStatus::Success)
+        };
+        store
+            .apply_forge_pr(
+                &first,
+                &ForgePr {
+                    state: PullRequestState::Closed,
+                    ..at("old", "main")
+                },
+            )
+            .unwrap();
+        store
+            .apply_forge_pr(&bottom, &at("feat-a", "integration/x"))
+            .unwrap();
+        store.apply_forge_pr(&top, &at("feat-b", "feat-a")).unwrap();
+        let (below, _, onto) = store.stacked_on(&top).unwrap().unwrap();
+        assert_eq!((below.as_str(), onto.as_str()), (BOTTOM, "integration/x"));
+        assert!(store.stacked_on(&bottom).unwrap().is_none());
+        assert!(store.off_default(&bottom).unwrap().is_none());
+
+        let merged = |head: &str, base: &str| ForgePr {
+            state: PullRequestState::Merged,
+            merged_at: Some("2026-10-03T00:00:00Z".into()),
+            closed_at: Some("2026-10-03T00:00:00Z".into()),
+            ..at(head, base)
+        };
+        store
+            .apply_forge_pr(&bottom, &merged("feat-a", "integration/x"))
+            .unwrap();
+        let retarget = store.needing_retarget().unwrap();
+        assert_eq!(retarget.len(), 1);
+        assert_eq!(retarget[0].owner.pull_request.url, TOP);
+        assert_eq!(retarget[0].default_branch, "integration/x");
+
+        store
+            .apply_forge_pr(&top, &merged("feat-b", "integration/x"))
             .unwrap();
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }

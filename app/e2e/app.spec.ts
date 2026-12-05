@@ -1963,3 +1963,24 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await expect(origin).toContainText("Quark's recommended tiers");
   await expect(detail.getByLabel("Candidate 1 effort")).toHaveValue("high");
 });
+
+test("settings: a repo's merge targets, the branch new work starts from and auto-merge per branch", async ({ page }) => {
+  await open(page, "#/p/website");
+  await page.getByTestId("nav-settings").click();
+  const section = page.getByTestId("settings-merge-targets");
+  const repo = section.getByTestId("merge-targets-repo");
+  await expect(repo).toContainText("quark-systems/website");
+  await repo.getByTestId("merge-targets-branches").fill("integration/agentic-work");
+  await repo.getByRole("combobox", { name: /Branch new tasks/ }).click();
+  await page.getByRole("option", { name: "integration/agentic-work" }).click();
+  await repo.getByRole("combobox", { name: /Merging green PRs into integration/ }).click();
+  await page.getByRole("option", { name: "Merge green PRs automatically" }).click();
+  if (process.env.SHOTS) await section.screenshot({ path: `${process.env.SHOTS}/merge-targets.png` });
+  await section.getByTestId("merge-targets-save").click();
+  await expect(section.getByTestId("merge-targets-save")).toHaveCount(0);
+  const p = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/website")).json());
+  expect(p.merge_targets).toEqual({ repos: { "quark-systems/website": {
+    allowed: ["integration/agentic-work"], default: "integration/agentic-work",
+    standing_approval: { "integration/agentic-work": true },
+  } } });
+});

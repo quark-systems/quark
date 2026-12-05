@@ -148,6 +148,10 @@ pub struct Merged {
     /// merge, or the worker merged its own pull request).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// The branch it merged into; absent in records from before it was
+    /// kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 /// Payload of a [`kinds::STANDING_APPROVAL`] event: whether green pull
@@ -392,6 +396,7 @@ impl GuardedMerge {
             head: change.head.clone(),
             method: req.method,
             outside: false,
+            base: Some(pull.base.clone()),
         };
         let event = NewEvent::typed(
             self.host.clone(),
@@ -432,6 +437,7 @@ impl GuardedMerge {
             head: pull.sha,
             method: MergeMethod::default(),
             outside: true,
+            base: Some(pull.base.clone()),
         };
         let mut event = NewEvent::typed(
             self.host.clone(),

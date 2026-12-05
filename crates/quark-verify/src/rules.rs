@@ -273,16 +273,20 @@ pub struct MergeFacts {
     pub ran: BTreeSet<String>,
     /// The change's head has checks and every one finished green.
     pub settled: bool,
+    /// The branch the change merges into, which the messages name: the
+    /// repository's default branch or another merge target.
+    pub branch: String,
 }
 
 pub fn merge_decision(f: &MergeFacts) -> Decision {
+    let b = f.branch.as_str();
     match f.freshness {
         Freshness::Fresh => {}
         Freshness::Stale => {
             return Decision::deny(
                 Reason::StaleHead,
                 format!(
-                    "stale head {}: rebase onto main, verify the rebased head, then merge",
+                    "stale head {}: rebase onto {b}, verify the rebased head, then merge",
                     short(&f.head)
                 ),
             )
@@ -291,7 +295,7 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
             return Decision::deny(
                 Reason::HeadUnreadable,
                 format!(
-                    "could not read whether {} contains main's tip",
+                    "could not read whether {} contains {b}'s tip",
                     short(&f.head)
                 ),
             )
@@ -309,12 +313,14 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
         }
     }
     match f.main {
-        MainStatus::Clear => Decision::allow(Reason::MainClear, "main is green"),
+        MainStatus::Clear => Decision::allow(Reason::MainClear, format!("{b} is green")),
         MainStatus::Overridden => Decision::allow(
             Reason::Overridden,
-            "main is red, but a person overrode the guardrail",
+            format!("{b} is red, but a person overrode the guardrail"),
         ),
-        MainStatus::Unknown => Decision::deny(Reason::MainUnknown, "could not read main's health"),
+        MainStatus::Unknown => {
+            Decision::deny(Reason::MainUnknown, format!("could not read {b}'s health"))
+        }
         MainStatus::Red => {
             let missing: Vec<&str> = f
                 .failing
@@ -331,26 +337,28 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
             if f.failing.is_empty() {
                 Decision::deny(
                     Reason::MainRed,
-                    "main is red; only a change that turns it green may merge, and this one has no green run of: the failing checks",
+                    format!("{b} is red; only a change that turns it green may merge, and this one has no green run of: the failing checks"),
                 )
             } else if !missing.is_empty() {
                 Decision::deny(
                     Reason::MainRed,
                     format!(
-                        "main is red; only a change that turns it green may merge, and this one has no green run of: {}",
+                        "{b} is red; only a change that turns it green may merge, and this one has no green run of: {}",
                         missing.join(", ")
                     ),
                 )
             } else if off_pulls.is_empty() {
                 Decision::allow(
                     Reason::FixesMain,
-                    "main is red and this change passes every failing check, so it may merge",
+                    format!(
+                        "{b} is red and this change passes every failing check, so it may merge"
+                    ),
                 )
             } else if f.settled {
                 Decision::allow(
                     Reason::RedOffPulls,
                     format!(
-                        "main is red only on checks that never run on pull requests ({}), and this change passed all of its own checks, so it may merge",
+                        "{b} is red only on checks that never run on pull requests ({}), and this change passed all of its own checks, so it may merge",
                         off_pulls.join(", ")
                     ),
                 )
@@ -358,7 +366,7 @@ pub fn merge_decision(f: &MergeFacts) -> Decision {
                 Decision::deny(
                     Reason::MainRed,
                     format!(
-                        "main is red on checks that never run on pull requests ({}); this change may merge once all of its own checks pass",
+                        "{b} is red on checks that never run on pull requests ({}); this change may merge once all of its own checks pass",
                         off_pulls.join(", ")
                     ),
                 )
@@ -488,6 +496,7 @@ mod tests {
             green: BTreeSet::new(),
             ran: BTreeSet::new(),
             settled: false,
+            branch: "main".into(),
         }
     }
 

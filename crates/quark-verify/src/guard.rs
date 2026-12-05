@@ -177,6 +177,12 @@ impl NativeGuard {
             .ok_or_else(|| CoreError::NotFound(format!("merge target for project {project}")))
     }
 
+    /// The repo and branch `project`'s last merge went to, which its
+    /// episode is about.
+    pub fn current_target(&self, project: &ProjectId) -> Option<Target> {
+        self.target(project).ok()
+    }
+
     /// The open episode for `project`, if any.
     pub fn episode(&self, project: &ProjectId) -> Option<Episode> {
         let t = self.target(project).ok()?;
@@ -387,6 +393,7 @@ impl NativeGuard {
             green,
             ran,
             settled,
+            branch: t.branch.clone(),
         };
         let mut d = merge_decision(&facts);
         if let (Reason::HeadUnreadable, Err(why)) = (d.reason, behind) {

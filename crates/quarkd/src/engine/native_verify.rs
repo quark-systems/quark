@@ -334,11 +334,17 @@ impl NativeVerify {
             return Ok(None);
         };
         let short: String = ep.commit.chars().take(12).collect();
+        // Name a target other than main, so the question is never read as
+        // about main.
+        let branch = match guard.current_target(project) {
+            Some(t) if t.branch != "main" => format!("{} of {}", t.branch, t.repo),
+            _ => "Main".to_string(),
+        };
         Ok(Some((
             decision,
             format!(
-                "Main is red at {short} (failing: {}). Merges wait until it is green. \
-                 Merge anyway until then?",
+                "{branch} is red at {short} (failing: {}). Merges into it wait until it is \
+                 green. Merge anyway until then?",
                 ep.checks.join(", ")
             ),
         )))

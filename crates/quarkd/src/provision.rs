@@ -173,6 +173,23 @@ pub fn name_from_url(url: &str) -> Option<String> {
     repo_name(name).then(|| name.to_string())
 }
 
+/// The forge path (`owner/repo`, or `group/sub/repo` on GitLab) of a clone
+/// URL: `https://host/owner/repo.git`, `ssh://git@host/owner/repo.git` or
+/// `git@host:owner/repo.git`. `None` for a local path.
+pub fn forge_path(url: &str) -> Option<String> {
+    let url = url.trim().trim_end_matches('/');
+    let rest = if let Some((_, after)) = url.split_once("://") {
+        after.split_once('/')?.1
+    } else if !url.starts_with('/') && !url.starts_with('.') {
+        url.split_once(':')?.1
+    } else {
+        return None;
+    };
+    let path = rest.strip_suffix(".git").unwrap_or(rest).trim_matches('/');
+    (path.split('/').count() >= 2 && path.split('/').all(|p| !p.is_empty()))
+        .then(|| path.to_string())
+}
+
 fn repo_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 100
@@ -413,6 +430,26 @@ fn with_hint(detail: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn forge_paths_of_clone_urls() {
+        use super::forge_path;
+        assert_eq!(
+            forge_path("https://github.com/o/r.git").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(forge_path("https://github.com/o/r").as_deref(), Some("o/r"));
+        assert_eq!(forge_path("git@github.com:o/r.git").as_deref(), Some("o/r"));
+        assert_eq!(
+            forge_path("ssh://git@github.com/o/r.git").as_deref(),
+            Some("o/r")
+        );
+        assert_eq!(
+            forge_path("https://gitlab.com/g/s/r.git").as_deref(),
+            Some("g/s/r")
+        );
+        assert_eq!(forge_path("/srv/local.git"), None);
+        assert_eq!(forge_path("https://github.com/r"), None);
+    }
 
     #[test]
     fn ssh_failures_point_at_setup() {

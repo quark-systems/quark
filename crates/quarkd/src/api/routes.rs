@@ -223,7 +223,7 @@ pub async fn get_project(
         (status = 200, body = Project),
         (status = 400, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, description = "Standing approval needs the Project's workspace", body = ErrorBody),
+        (status = 409, description = "Standing approval needs the Project's workspace (`workspace_missing`), or an open pull request targets a branch the new merge targets take away (`targets_in_use`)", body = ErrorBody),
         (status = 502, description = "The engine refused or failed the call", body = ErrorBody)
     )
 )]
@@ -236,6 +236,27 @@ pub async fn update_project(
         let pid = id.clone();
         let project = db(&state, move |s| s.get_project(&pid)).await?;
         set_standing_approval(&state, &project, on).await?;
+    }
+    if let Some(targets) = &input.merge_targets {
+        targets.validate().map_err(ApiError::invalid)?;
+        let pid = id.clone();
+        let open = db(&state, move |s| s.open_on_configured_targets(&pid)).await?;
+        let orphaned: Vec<String> = open
+            .into_iter()
+            .filter(|(_, repo, base)| !targets.allowed_for(repo).contains(base))
+            .map(|(url, _, base)| format!("{url} (into {base})"))
+            .collect();
+        if !orphaned.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "targets_in_use",
+                format!(
+                    "open pull requests still target a branch this takes away: {}. \
+                     Change their base or close them first.",
+                    orphaned.join(", ")
+                ),
+            ));
+        }
     }
     Ok(Json(
         db(&state, move |s| s.update_project(&id, input)).await?,

@@ -179,11 +179,16 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
             .get("pull_request")
             .and_then(|v| v.as_str())
             .unwrap_or("its pull request");
-        return Some(item(
-            Need::Merged,
-            format!("{task_prefix}merged: {pr}. Start any work that was waiting on it."),
-            by_event(),
-        ));
+        // Name the branch, so a merge into an integration branch is never
+        // read as one into the default branch.
+        let text = match e.payload.get("base").and_then(|v| v.as_str()) {
+            Some(base) => format!(
+                "{task_prefix}merged into {base}: {pr}. Start any work that was waiting on \
+                 it landing on {base}."
+            ),
+            None => format!("{task_prefix}merged: {pr}. Start any work that was waiting on it."),
+        };
+        return Some(item(Need::Merged, text, by_event()));
     }
     // `quark_verify::kinds::STRANDED`: a merge that never reached the
     // default branch. Nothing waiting on it can start yet.
@@ -455,6 +460,28 @@ mod tests {
         assert_eq!(
             m.summary,
             "t1: merged: https://x/pr/1. Start any work that was waiting on it."
+        );
+    }
+
+    #[test]
+    fn a_merge_names_the_branch_it_landed_on() {
+        let m = judgment(
+            &ev(
+                10,
+                Some("t1"),
+                "verify.merged",
+                json!({"pull_request": "https://x/pr/1", "repo": "o/r", "head": "abc",
+                       "method": "squash", "base": "integration/x"}),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(m.need, Need::Merged);
+        assert!(
+            m.summary
+                .starts_with("t1: merged into integration/x: https://x/pr/1."),
+            "{}",
+            m.summary
         );
     }
 

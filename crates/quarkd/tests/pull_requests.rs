@@ -1606,3 +1606,107 @@ async fn a_pull_request_on_a_closed_base_is_flagged_for_the_coordinator() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(message.contains("closed without merging"), "{message}");
 }
+
+/// A pull request into a branch its Project made a merge target merges
+/// there through the engine (quark#373); into any other branch it is
+/// refused with the targets named, and a target an open pull request uses
+/// cannot be taken away.
+#[tokio::test]
+async fn a_pull_request_into_a_configured_merge_target_merges_there() {
+    let h = harness().await;
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.base_ref = Some("integration/agentic-work".into());
+    h.forge.set(URL, pr);
+    h.forge.set_default_branch(URL, "main");
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let merge = format!("/v1/pull-requests/{id}:merge");
+
+    let (status, body) = call(&h.app, "POST", &merge, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "off_default_branch");
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("targets integration/agentic-work, not main"),
+        "{body}"
+    );
+
+    let project = format!("/v1/projects/{}", h.project_id);
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &project,
+        Some(
+            json!({"merge_targets": {"repos": {"quark-systems/quark": {"allowed": ["bad name"]}}}}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let targets = json!({"merge_targets": {"repos": {"quark-systems/quark": {
+        "allowed": ["integration/agentic-work"],
+        "standing_approval": {"integration/agentic-work": true}
+    }}}});
+    let (status, body) = call(&h.app, "PATCH", &project, Some(targets.clone())).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["merge_targets"]["repos"]["quark-systems/quark"]["allowed"][0],
+        "integration/agentic-work"
+    );
+
+    // Taking the target away while the pull request is open is refused.
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        &project,
+        Some(json!({"merge_targets": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "targets_in_use");
+    assert!(body["error"]["message"].as_str().unwrap().contains(URL));
+
+    let (status, body) = call(&h.app, "POST", &merge, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(h
+        .engine
+        .writes()
+        .iter()
+        .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
+}
+
+/// Another branch the Project allows is named when a pull request targets
+/// none of its merge targets.
+#[tokio::test]
+async fn a_pull_request_off_every_target_is_refused_with_the_targets_named() {
+    let h = harness().await;
+    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
+    pr.base_ref = Some("scratch".into());
+    h.forge.set(URL, pr);
+    h.forge.set_default_branch(URL, "main");
+    h.center.refresh().await;
+    let project = format!("/v1/projects/{}", h.project_id);
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &project,
+        Some(json!({"merge_targets": {"default": "integration/x"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/pull-requests/{id}:merge"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("(main, integration/x)"), "{message}");
+}

@@ -13,9 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::engine::{EngineTask, FleetSnapshot, Hold, StatusEntry};
 use quark_systems::{
     AgentConfig, CreateProject, Decision, DecisionBrief, DecisionState, DeliveryPolicy,
-    DispatchPreset, DispatchRecord, DispatchTrigger, Event, EventType, Project, ProjectDeleted,
-    ProjectStatus, RepoSource, Task, TaskEvent, TaskKind, TaskState, TranscriptEntry,
-    TranscriptItem, UpdateProject,
+    DispatchPreset, DispatchRecord, DispatchTrigger, Event, EventType, MergeTargets, Project,
+    ProjectDeleted, ProjectStatus, RepoSource, Task, TaskEvent, TaskKind, TaskState,
+    TranscriptEntry, TranscriptItem, UpdateProject,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use tokio::sync::broadcast;
@@ -361,6 +361,7 @@ impl Store {
                 delivery: input.delivery,
                 project_repo_path: None,
                 standing_approval: false,
+                merge_targets: Default::default(),
                 archived_at: None,
                 hidden: false,
                 icon: None,
@@ -536,6 +537,11 @@ impl Store {
             if let Some(on) = input.hidden {
                 project.hidden = on;
             }
+            if let Some(targets) = input.merge_targets {
+                targets.validate().map_err(StoreError::Invalid)?;
+                project.merge_targets = targets;
+                write_merge_targets(tx, &project.id, &project.merge_targets)?;
+            }
             // An empty string clears the choice back to the app's default.
             if let Some(icon) = input.icon {
                 project.icon = Some(icon).filter(|s| !s.trim().is_empty());
@@ -546,7 +552,7 @@ impl Store {
             project.updated_at = now_rfc3339();
             tx.execute(
                 "UPDATE projects SET name = ?2, goal = ?3, workspace_path = ?4, updated_at = ?5,
-                     standing_approval = ?6, hidden = ?7, icon = ?8, icon_color = ?9
+                     standing_approval = ?6, hidden = ?7, icon = ?8, icon_color = ?9, spec = ?10
                  WHERE id = ?1",
                 params![
                     project.id,
@@ -557,7 +563,8 @@ impl Store {
                     project.standing_approval,
                     project.hidden,
                     project.icon,
-                    project.icon_color
+                    project.icon_color,
+                    spec_json(&project)?
                 ],
             )?;
             append_event(
@@ -2023,6 +2030,12 @@ struct ProjectSpec {
     agent_config: Option<AgentConfig>,
     dispatch_preset: Option<DispatchPreset>,
     delivery: Option<DeliveryPolicy>,
+    #[serde(default, skip_serializing_if = "is_default")]
+    merge_targets: MergeTargets,
+}
+
+fn is_default<T: Default + PartialEq>(v: &T) -> bool {
+    *v == T::default()
 }
 
 fn spec_json(p: &Project) -> Result<String> {
@@ -2031,7 +2044,43 @@ fn spec_json(p: &Project) -> Result<String> {
         agent_config: p.agent_config.clone(),
         dispatch_preset: p.dispatch_preset,
         delivery: p.delivery,
+        merge_targets: p.merge_targets.clone(),
     })?)
+}
+
+/// Mirrors `targets` into the `merge_targets` table, which the PR center's
+/// queries read (see [`pull_requests::is_target_sql`]).
+fn write_merge_targets(tx: &Transaction, project_id: &str, targets: &MergeTargets) -> Result<()> {
+    use std::collections::BTreeMap;
+    tx.execute(
+        "DELETE FROM merge_targets WHERE project_id = ?1",
+        [project_id],
+    )?;
+    // (repo, branch) -> (allowed, standing approval)
+    let mut rows: BTreeMap<(String, String), (bool, Option<bool>)> = BTreeMap::new();
+    let all = String::new();
+    if let Some(b) = &targets.default {
+        rows.entry((all.clone(), b.clone())).or_default().0 = true;
+    }
+    for (b, on) in &targets.standing_approval {
+        rows.entry((all.clone(), b.clone())).or_default().1 = Some(*on);
+    }
+    for (repo, r) in &targets.repos {
+        for b in r.allowed.iter().chain(&r.default) {
+            rows.entry((repo.clone(), b.clone())).or_default().0 = true;
+        }
+        for (b, on) in &r.standing_approval {
+            rows.entry((repo.clone(), b.clone())).or_default().1 = Some(*on);
+        }
+    }
+    for ((repo, branch), (allowed, on)) in rows {
+        tx.execute(
+            "INSERT INTO merge_targets (project_id, repo, branch, allowed, standing_approval)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![project_id, repo, branch, allowed, on],
+        )?;
+    }
+    Ok(())
 }
 
 fn get_project(c: &Connection, id: &str) -> Result<Project> {
@@ -2062,6 +2111,7 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         agent_config: spec.agent_config,
         dispatch_preset: spec.dispatch_preset,
         delivery: spec.delivery,
+        merge_targets: spec.merge_targets,
         project_repo_path: r.get(9)?,
         standing_approval: r.get(10)?,
         archived_at: r.get(11)?,

@@ -2926,7 +2926,7 @@
             }
           },
           "409": {
-            "description": "Standing approval needs the Project's workspace",
+            "description": "Standing approval needs the Project's workspace (`workspace_missing`), or an open pull request targets a branch the new merge targets take away (`targets_in_use`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -13091,6 +13091,39 @@
           }
         }
       },
+      "MergeTargets": {
+        "type": "object",
+        "description": "The branches the engine may merge a Project's pull requests into.\n\nA repository's default branch is always a target. A pull request whose\nbase is another target merges into that base with the full guarded\nmerge (rebase, gates, guardrail) run against it; one whose base is no\ntarget is refused. Unset, every repo merges to its default branch only.",
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch new tasks start from and open pull requests against in\nevery repo that sets no default of its own. It is a target in every\nrepo. Absent: each repo's default branch."
+          },
+          "repos": {
+            "type": "object",
+            "description": "Per repository, by its forge path (`owner/repo`).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/RepoMergeTargets"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "standing_approval": {
+            "type": "object",
+            "description": "Standing approval per target branch in every repo, over the\nProject's own `standing_approval`. A repo's entry wins over this.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "Mergeability": {
         "type": "string",
         "description": "Whether the forge can merge the head into the base without conflicts.",
@@ -13905,6 +13938,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "merge_targets": {
+            "$ref": "#/components/schemas/MergeTargets",
+            "description": "The branches the engine may merge this Project's pull requests into,\nper repo. Empty means each repo's default branch only."
           },
           "name": {
             "type": "string"
@@ -15088,6 +15125,36 @@
               "null"
             ],
             "description": "Account pool to choose from when the task has no usable account of\nthe harness yet; absent uses the Project agent config's pool when the\nharness matches. A task keeps its account across relaunches."
+          }
+        }
+      },
+      "RepoMergeTargets": {
+        "type": "object",
+        "description": "One repository's merge targets.",
+        "properties": {
+          "allowed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Branches besides the default branch that pull requests may merge\ninto."
+          },
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The branch new tasks in this repo start from and open pull requests\nagainst, over the Project's `default`. It is a target."
+          },
+          "standing_approval": {
+            "type": "object",
+            "description": "Standing approval per target branch in this repo, over the\nProject-wide entry and the Project's `standing_approval`.",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
           }
         }
       },
@@ -16866,6 +16933,17 @@
               "null"
             ],
             "description": "The colour that glyph is drawn in; an empty string clears it."
+          },
+          "merge_targets": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MergeTargets",
+                "description": "Replace the Project's merge targets. Refused while an open pull\nrequest targets a branch this takes away."
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "name": {
             "type": [

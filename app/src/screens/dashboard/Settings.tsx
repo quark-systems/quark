@@ -1,4 +1,4 @@
-// Project dashboard, Settings tab: every per-Project switch in one place. Repositories, standing approval,
+// Project dashboard, Settings tab: every per-Project switch in one place. Repositories, standing approval, merge targets,
 // the coordinator's agent and compaction and each source's holdout tests change here; delivery is shown as chosen at creation;
 // issue sync rules are edited here; dispatch rules, pools and memory are summarized with a link to the screen that edits them.
 import React, { useEffect, useState } from "react";
@@ -8,6 +8,7 @@ import { addProject, useStore } from "../../store";
 import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { StandingApproval } from "../../components/StandingApproval";
+import { MergeTargets } from "../../components/MergeTargets";
 import { PersonaPicker } from "../../components/PersonaPicker";
 import { IssueSync } from "./IssueSync";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
@@ -82,6 +83,13 @@ export function Settings({ project: pid }: { project: string }) {
           <Section title="Merging" testId="settings-merging">
             <StandingApproval project={project} />
             <p className="faint">When on, the coordinator merges this Project's pull requests as soon as their checks pass.</p>
+          </Section>
+
+          <Section title="Merge targets" testId="settings-merge-targets">
+            <MergeTargets project={project} />
+            <p className="faint">Pull requests merge into each repository's default branch, and into any branch listed here: rebased,
+              verified and kept green against that branch. A pull request into any other branch is not merged. New work starts
+              from the branch picked for it. List the default branch too to set its auto-merge on its own.</p>
           </Section>
 
           <Section title="Delivery" testId="settings-delivery">

@@ -20,6 +20,8 @@ export interface Project {
   agent_config?: AgentConfig | null; dispatch_preset?: DispatchPreset | null; delivery?: DeliveryPolicy | null;
   /** PR center: merge this Project's green PRs without asking (the engine's yolo posture). */
   standing_approval?: boolean | null;
+  /** Branches besides each repo's default branch that its PRs may merge into (quark#373); absent on older daemons. */
+  merge_targets?: MergeTargets | null;
   /** When it was archived: its agents are stopped and it is hidden until unarchived. */
   archived_at?: string | null;
   /** Hidden from the lists until the app menu reveals it; its agents keep running. */
@@ -28,6 +30,22 @@ export interface Project {
   icon?: string | null;
   /** The colour that glyph is drawn in; absent is the default. */
   icon_color?: string | null;
+}
+
+/** One repo's merge targets, keyed in MergeTargets.repos by its forge path (`owner/repo`). */
+export interface RepoMergeTargets {
+  /** Branches besides the default branch that PRs may merge into. */
+  allowed?: string[];
+  /** The branch new tasks start from and open PRs against. */
+  default?: string | null;
+  /** Auto-merge per target branch, over the Project's standing approval. */
+  standing_approval?: Record<string, boolean>;
+}
+export interface MergeTargets {
+  /** The branch new tasks start from in every repo without its own; a target in every repo. */
+  default?: string | null;
+  standing_approval?: Record<string, boolean>;
+  repos?: Record<string, RepoMergeTargets>;
 }
 
 export interface CreateProject {
@@ -63,6 +81,9 @@ export const projectsApi = {
     req<void>("DELETE", `/v1/projects/${enc(id)}`, { confirm_name: confirmName }),
   setStandingApproval: (projectId: string, on: boolean) =>
     req<Project>("PATCH", `/v1/projects/${enc(projectId)}`, { standing_approval: on }),
+  /** Replaces the project's merge targets. Refused with `targets_in_use` while an open PR targets a branch it takes away. */
+  setMergeTargets: (projectId: string, merge_targets: MergeTargets) =>
+    req<Project>("PATCH", `/v1/projects/${enc(projectId)}`, { merge_targets }),
   setProjectHidden: (projectId: string, hidden: boolean) =>
     req<Project>("PATCH", `/v1/projects/${enc(projectId)}`, { hidden }),
   /** Sets the project's glyph and/or its colour; an empty string clears one to the default. */
