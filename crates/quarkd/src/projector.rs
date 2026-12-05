@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{EventKind, PollWatcher, RecursiveMode, Watcher};
 use quark_systems::{DispatchTrigger, MemoryEvidence};
 use quark_transcript::{ApiError, RateLimit, SessionFormat, SessionRoots};
 use tokio::sync::mpsc;
@@ -61,6 +61,9 @@ pub struct Projector {
     user_config: Option<PathBuf>,
     /// The default dispatch rules, for Projects that list none of their own.
     defaults: Option<crate::dispatch_defaults::Source>,
+    /// How often to read the watched directories for changes, instead of
+    /// waiting for the OS to report them.
+    watch_poll: Option<Duration>,
 }
 
 impl Projector {
@@ -79,6 +82,7 @@ impl Projector {
             dispatch: Mutex::default(),
             user_config: None,
             defaults: None,
+            watch_poll: None,
         }
     }
 
@@ -110,6 +114,18 @@ impl Projector {
     pub fn with_bob_db(mut self, db: PathBuf) -> Self {
         let roots = self.transcripts.roots().clone();
         self.transcripts = Arc::new(TranscriptTap::new(self.store.clone(), roots).with_bob_db(db));
+        self
+    }
+
+    /// Notices task-file changes by reading the watched directories every
+    /// `every`, instead of waiting for the OS to report them. Every file in
+    /// them is read each time, so this suits small directories.
+    ///
+    /// The OS can be late: macOS hands file events over through `fseventsd`,
+    /// and while that daemon is saturated they arrive a minute late or not at
+    /// all. Tests use this so they do not depend on it.
+    pub fn with_polled_watches(mut self, every: Duration) -> Self {
+        self.watch_poll = Some(every);
         self
     }
 
@@ -844,7 +860,7 @@ impl Projector {
     /// changes in a watched workspace, until the task is dropped.
     pub async fn run(self, interval: Duration) {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut watches = Watches::new(self.engine.clone(), tx);
+        let mut watches = Watches::new(self.engine.clone(), tx, self.watch_poll);
         let mut workspaces: HashMap<String, WorkspaceRef> = HashMap::new();
         let mut ticker = tokio::time::interval(interval);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -880,14 +896,22 @@ impl Projector {
 struct Watches {
     engine: Arc<dyn EngineAdapter>,
     tx: mpsc::UnboundedSender<String>,
-    by_project: HashMap<String, (Vec<PathBuf>, RecommendedWatcher)>,
+    /// How often to read the directories, where the OS's file events are not
+    /// used ([`Projector::with_polled_watches`]).
+    poll: Option<Duration>,
+    by_project: HashMap<String, (Vec<PathBuf>, Box<dyn Watcher + Send>)>,
 }
 
 impl Watches {
-    fn new(engine: Arc<dyn EngineAdapter>, tx: mpsc::UnboundedSender<String>) -> Self {
+    fn new(
+        engine: Arc<dyn EngineAdapter>,
+        tx: mpsc::UnboundedSender<String>,
+        poll: Option<Duration>,
+    ) -> Self {
         Self {
             engine,
             tx,
+            poll,
             by_project: HashMap::new(),
         }
     }
@@ -924,23 +948,41 @@ impl Watches {
         self.by_project.retain(|p, _| keep.contains(p));
     }
 
-    fn watch(&self, ws: &WorkspaceRef, dirs: &[PathBuf]) -> notify::Result<RecommendedWatcher> {
+    fn watch(
+        &self,
+        ws: &WorkspaceRef,
+        dirs: &[PathBuf],
+    ) -> notify::Result<Box<dyn Watcher + Send>> {
         let engine = self.engine.clone();
         let tx = self.tx.clone();
         let project_id = ws.project_id.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-                let Ok(event) = res else {
-                    return;
-                };
-                if matches!(event.kind, EventKind::Access(_)) {
-                    return;
-                }
-                if event.paths.iter().any(|p| engine.is_task_change(p)) {
-                    let _ = tx.send(project_id.clone());
-                }
-            })?;
+        let on_event = move |res: notify::Result<notify::Event>| {
+            let Ok(event) = res else {
+                return;
+            };
+            if matches!(event.kind, EventKind::Access(_)) {
+                return;
+            }
+            if event.paths.iter().any(|p| engine.is_task_change(p)) {
+                let _ = tx.send(project_id.clone());
+            }
+        };
+        let mut watcher: Box<dyn Watcher + Send> = match self.poll {
+            // Contents are compared because a file's write time is only
+            // compared to the second.
+            Some(every) => Box::new(PollWatcher::new(
+                on_event,
+                notify::Config::default()
+                    .with_poll_interval(every)
+                    .with_compare_contents(true),
+            )?),
+            None => Box::new(notify::recommended_watcher(on_event)?),
+        };
         for dir in dirs {
+            // The poller reports no error for a directory that is missing.
+            if self.poll.is_some() && !dir.is_dir() {
+                return Err(notify::Error::path_not_found().add_path(dir.clone()));
+            }
             watcher.watch(dir, RecursiveMode::NonRecursive)?;
         }
         Ok(watcher)

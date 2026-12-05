@@ -177,6 +177,8 @@ async fn status_entries_become_task_events() {
 struct Watched {
     inner: Arc<StubEngine>,
     dir: PathBuf,
+    /// Notified each time the projector asks which directories to watch.
+    asked: Arc<tokio::sync::Notify>,
 }
 
 #[async_trait]
@@ -270,6 +272,7 @@ impl EngineAdapter for Watched {
             .await
     }
     fn watch_dirs(&self, _ws: &WorkspaceRef) -> Vec<PathBuf> {
+        self.asked.notify_one();
         vec![self.dir.clone()]
     }
     fn is_task_change(&self, path: &Path) -> bool {
@@ -277,12 +280,9 @@ impl EngineAdapter for Watched {
     }
 }
 
-/// How long a watcher-driven event may take. macOS hands over a file event
-/// only once it has worked through the writes before it, and on a busy disk
-/// that takes a while: right after the Beads tests of a full
-/// `cargo test --workspace`, anything from 0.3 s to 47 s was measured on
-/// macOS 27. The refresh timer these tests rule out is an hour.
-const WATCHER_DEADLINE: Duration = Duration::from_secs(300);
+/// How long a refresh that a file change starts may take before a test
+/// gives up on it. The refresh timer these tests rule out is an hour.
+const WATCHER_DEADLINE: Duration = Duration::from_secs(60);
 
 async fn wait_for(
     rx: &mut tokio::sync::broadcast::Receiver<quark_systems::Event>,
@@ -300,14 +300,23 @@ async fn wait_for(
     .unwrap_or_else(|_| panic!("no {want:?} within {WATCHER_DEADLINE:?}"))
 }
 
-#[tokio::test]
-async fn a_status_write_refreshes_the_board_before_the_timer() {
+/// Runs a projector whose refresh timer is an hour away over a watched
+/// directory, and checks that a status write there refreshes the board and
+/// that an engine bookkeeping write does not. `watching` chooses how the
+/// projector notices file changes.
+///
+/// Call it on a one-thread runtime: the projector attaches its watcher in the
+/// same step as it asks the engine what to watch, so this task next runs with
+/// the watcher attached.
+async fn status_writes_refresh_the_board(watching: impl FnOnce(Projector) -> Projector) {
     let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let stub = Arc::new(StubEngine::new());
+    let asked = Arc::new(tokio::sync::Notify::new());
     let engine = Arc::new(Watched {
         inner: stub.clone(),
         dir: dir.path().to_path_buf(),
+        asked: asked.clone(),
     });
     store
         .create_project(CreateProject {
@@ -320,10 +329,14 @@ async fn a_status_write_refreshes_the_board_before_the_timer() {
     let mut live = store.subscribe();
     // The timer fires once at start, then not again during the test.
     let projector =
-        tokio::spawn(Projector::new(store.clone(), engine).run(Duration::from_secs(3600)));
+        watching(Projector::new(store.clone(), engine).with_session_roots(Default::default()));
+    let projector = tokio::spawn(projector.run(Duration::from_secs(3600)));
 
-    // Let the start-up refresh finish and the watcher attach.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // The projector asks what to watch once its start-up refresh is done, so
+    // from here only a file change can refresh the board.
+    tokio::time::timeout(WATCHER_DEADLINE, asked.notified())
+        .await
+        .expect("the projector never asked what to watch");
     stub.set_snapshot(FleetSnapshot {
         tasks: vec![engine_task("t1", None)],
     });
@@ -349,6 +362,26 @@ async fn a_status_write_refreshes_the_board_before_the_timer() {
     let e = wait_for(&mut live, EventType::TaskStateChanged).await;
     assert_eq!(e.payload["task"]["state"], "done");
     projector.abort();
+}
+
+/// The projector reads the watched directory itself here, so the test does
+/// not wait on the OS's file events: macOS hands them over through
+/// `fseventsd`, and on a Mac where that daemon is saturated they were
+/// measured arriving a minute after the write, or not at all.
+#[tokio::test(flavor = "current_thread")]
+async fn a_status_write_refreshes_the_board_before_the_timer() {
+    status_writes_refresh_the_board(|p| p.with_polled_watches(Duration::from_millis(20))).await;
+}
+
+/// The same through the OS's file events, where the kernel reports them to
+/// the process directly.
+#[tokio::test(flavor = "current_thread")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS file events can arrive minutes late or never; run with --ignored"
+)]
+async fn an_os_file_event_refreshes_the_board_before_the_timer() {
+    status_writes_refresh_the_board(|p| p).await;
 }
 
 fn git(dir: &Path, args: &[&str]) {
