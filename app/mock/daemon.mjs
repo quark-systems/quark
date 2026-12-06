@@ -405,6 +405,8 @@ function metricsOf(proj, days) {
 const compactionSettings = new Map();
 const compactionOf = (pid) => compactionSettings.get(pid) ?? { auto: true, at_percent: 70 };
 const lastCompaction = new Map();
+// When Compact now was pressed, per project, until the harness records the compaction.
+const compactingSince = new Map();
 function coordinatorContextOf(proj) {
   const used = 40_000 + (chats.get(proj.id)?.length ?? 0) * 1_500;
   const compacted = lastCompaction.get(proj.id);
@@ -415,7 +417,7 @@ function coordinatorContextOf(proj) {
     context_tokens: compacted && Date.now() - Date.parse(compacted.at) < 30_000 ? null : used, window_tokens: codex ? 272_000 : 1_000_000,
     measured_at: now(), compaction: compactionOf(proj.id),
     compact_at_tokens: compactionOf(proj.id).auto ? Math.round((codex ? 272_000 : 1_000_000) * compactionOf(proj.id).at_percent / 100) : null,
-    compacting: "idle", last_compaction: compacted ?? null, switch: switches.get(proj.id) ?? null,
+    compacting: compactingSince.has(proj.id) ? "compacting" : "idle", compacting_since: compactingSince.get(proj.id) ?? null, last_compaction: compacted ?? null, switch: switches.get(proj.id) ?? null,
   };
 }
 // Changes of a coordinator's agent (quarkd's switch.rs): each step a moment after the last.
@@ -2501,13 +2503,16 @@ const server = http.createServer(async (req, res) => {
     const cid = decodeURIComponent(r[1]);
     if (!chats.has(cid)) return notFound(res);
     const tokens = coordinatorContextOf(projects.get(cid)).context_tokens ?? 0;
+    compactingSince.set(cid, now());
+    // Long enough to see it running: a real harness takes tens of seconds.
     setTimeout(() => {
+      compactingSince.delete(cid);
       const harness = harnessName(projects.get(cid)?.agent_config?.harness);
       const text = `${harness} compacted the conversation at ${Math.round(tokens / 1000)}k tokens`;
       chat(cid, "compaction", text, { compaction: { harness, trigger: "manual", tokens_before: tokens } });
       chat(cid, "compaction_summary", COMPACTION_SUMMARY);
       lastCompaction.set(cid, { at: now(), text });
-    }, QUIET ? 50 : 800);
+    }, QUIET ? 1_500 : 6_000);
     return send(res, 202, { coordinator_id: cid, confirmed: false, accepted_at: now() });
   }
 

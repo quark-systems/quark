@@ -5,7 +5,8 @@
 import React, { useMemo, useRef, useState } from "react";
 import type { CoordinatorCommand, TranscriptItem } from "../../api";
 import { neutralCommandLabel, TranscriptContext, TranscriptSettings } from "./context";
-import { CompactionCard } from "./CompactionCard";
+import { CompactingRow, CompactionCard, type Compacting } from "./CompactionCard";
+import { compactedSince } from "./compaction";
 import { useScrollAnchor } from "./hooks";
 import { Icon } from "./Icon";
 import { placePending, PendingPrompt } from "./pending";
@@ -37,13 +38,15 @@ export interface TranscriptProps {
   commandLabel?: (c: CoordinatorCommand) => string;
   /** The last entry when the user pressed Stop; see `groupTurns`. */
   stoppedThrough?: number;
+  /** A compaction under way, shown busy at the end of the conversation until its card arrives. */
+  compacting?: Compacting | null;
 }
 
 /**
  * Give it a `key` per source (task or coordinator), so paging and the entries that
  * count as new start over when the source changes.
  */
-export function Transcript({ items, agent, actions = false, project, children, empty, testId, className, commandLabel = neutralCommandLabel, stoppedThrough, pending = NONE }: TranscriptProps) {
+export function Transcript({ items, agent, actions = false, project, children, empty, testId, className, commandLabel = neutralCommandLabel, stoppedThrough, pending = NONE, compacting }: TranscriptProps) {
   const placed = useMemo(() => placePending([...items].sort((a, b) => a.id - b.id), pending), [items, pending]);
   const turns = useMemo(() => {
     const t = groupTurns(placed.items, stoppedThrough);
@@ -52,7 +55,9 @@ export function Transcript({ items, agent, actions = false, project, children, e
     if (last?.prompt && placed.notes.has(last.prompt.id) && !last.parts.length) last.live = false;
     return t;
   }, [placed, stoppedThrough]);
-  const { ref, onScroll, unseen, jump, holdPosition } = useScrollAnchor<HTMLDivElement>(placed.items.length);
+  // The compaction's card arrived before the daemon said it was done: the card says it.
+  const compactingShown = compacting && !turns.some((t) => t.compaction && compactedSince(t.compaction.ts, compacting.since)) ? compacting : null;
+  const { ref, onScroll, unseen, jump, holdPosition } = useScrollAnchor<HTMLDivElement>(placed.items.length + (compactingShown ? 1 : 0));
 
   // The first turn shown is fixed at the first load, so turns arriving later are
   // added below rather than pushing earlier ones out of view.
@@ -93,8 +98,9 @@ export function Transcript({ items, agent, actions = false, project, children, e
             </React.Fragment>
           );
         })}
+        {compactingShown && <CompactingRow compacting={compactingShown} />}
         {children}
-        {!turns.length && !React.Children.toArray(children).length && empty}
+        {!turns.length && !compactingShown && !React.Children.toArray(children).length && empty}
         {unseen && (
           <button className="tx-jump" onClick={jump}>
             <Icon kind="arrow-down" /> New activity
@@ -104,3 +110,4 @@ export function Transcript({ items, agent, actions = false, project, children, e
     </TranscriptContext.Provider>
   );
 }
+

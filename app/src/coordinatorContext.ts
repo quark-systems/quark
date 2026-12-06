@@ -1,6 +1,7 @@
 // What the coordinator's header says about its agent and how full its context is
 // (`GET /v1/coordinators/{id}/context`), as words the header and its popover show.
 import type { AgentConfig, CoordinatorContext, CoordinatorSwitch } from "./api";
+import type { Compacting } from "./components/transcript";
 import { harnessMark } from "./components/WorkerCard/harnessMarks";
 
 /** "46k", "1.2M", "800". */
@@ -48,6 +49,13 @@ export function contextLine(c: CoordinatorContext): string {
     return c.last_compaction ? "Not measured since it was compacted" : "Not measured yet";
   }
   return c.window_tokens ? `${tokens(c.context_tokens)} of ${tokens(c.window_tokens)} tokens` : `${tokens(c.context_tokens)} tokens`;
+}
+
+/** The compaction under way, for the conversation's busy row; null when none is. */
+export function compactingNow(c: CoordinatorContext | null | undefined): Compacting | null {
+  if (!c || c.compacting === "idle") return null;
+  const since = c.compacting_since ? Date.parse(c.compacting_since) : NaN;
+  return { phase: c.compacting, since: Number.isNaN(since) ? undefined : since };
 }
 
 /** What happens next about compaction, in a sentence. */

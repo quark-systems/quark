@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CoordinatorContext, CoordinatorSwitch } from "./api";
-import { agentLine, agentParts, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "./coordinatorContext";
+import { agentLine, agentParts, compactingNow, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "./coordinatorContext";
 
 const ctx = (c: Partial<CoordinatorContext> = {}): CoordinatorContext => ({
   coordinator_id: "p",
@@ -56,5 +56,12 @@ describe("coordinator context", () => {
     const bob = { harness: "bob" };
     expect(switchLine(sw({ state: "starting", from: bob, to: bob }))).toBe("Restarting IBM Bob.");
     expect(switchLine(sw({ state: "done", from: bob, to: bob }))).toBe("Restarted IBM Bob, in the same conversation.");
+  });
+  it("says when a compaction is under way, and since when", () => {
+    expect(compactingNow(ctx())).toBeNull();
+    expect(compactingNow(null)).toBeNull();
+    expect(compactingNow(ctx({ compacting: "compacting", compacting_since: "2026-12-06T20:00:10Z" })))
+      .toEqual({ phase: "compacting", since: Date.parse("2026-12-06T20:00:10Z") });
+    expect(compactingNow(ctx({ compacting: "wrapping_up" }))).toEqual({ phase: "wrapping_up", since: undefined });
   });
 });

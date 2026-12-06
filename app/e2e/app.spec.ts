@@ -230,8 +230,15 @@ test("coordinator header: its agent, a context meter, compaction settings and Co
   await expect(pop.getByTestId("compaction-line")).toHaveText("Compacts when the context is 70% full (190k tokens), after a wrap up.");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/01-context-popover.png` });
   await pop.getByTestId("compact-now").click();
+  // While it runs the conversation is busy and says so, like a live turn.
+  const running = chat.getByTestId("transcript-compacting");
+  await expect(running).toContainText("Compacting the conversation");
+  await expect(chat.getByTestId("coordinator-status")).toContainText("Compacting");
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/02-compacting.png` });
   const card = chat.getByTestId("transcript-compaction");
   await expect(card.getByTestId("compaction-facts")).toContainText(/Codex · asked to compact · at \d+k tokens/);
+  await expect(running).toHaveCount(0);
+  await expect(chat.getByTestId("coordinator-status")).not.toContainText("Compacting");
   await expect(pop.getByTestId("last-compaction")).toContainText("Last compacted");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/02-compacted.png` });
   await page.keyboard.press("Escape");

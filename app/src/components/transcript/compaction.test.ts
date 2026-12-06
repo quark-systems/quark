@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { compactionFacts, summarySections } from "./compaction";
+import { compactedSince, compactionFacts, summarySections } from "./compaction";
 
 describe("summarySections", () => {
   it("splits Kiro's headings into tabs, with short labels", () => {
@@ -35,5 +35,18 @@ describe("compactionFacts", () => {
     expect(compactionFacts({ harness: "Claude Code", tokens_before: 167450, tokens_after: 12000 })).toEqual(["Claude Code", "context 167k → 12k tokens"]);
     expect(compactionFacts({ harness: "Kiro", messages_before: 7335 })).toEqual(["Kiro", "replaced 7,335 earlier messages"]);
     expect(compactionFacts(undefined)).toEqual([]);
+  });
+});
+
+describe("compactedSince", () => {
+  const since = Date.parse("2026-12-06T20:00:10Z");
+  it("is the compaction under way when recorded after it began", () => {
+    expect(compactedSince("2026-12-06T20:00:40Z", since)).toBe(true);
+    expect(compactedSince("2026-12-06T20:00:09Z", since)).toBe(true);
+  });
+  it("is an earlier compaction when recorded before", () => {
+    expect(compactedSince("2026-12-06T19:00:00Z", since)).toBe(false);
+    expect(compactedSince(null, since)).toBe(false);
+    expect(compactedSince("2026-12-06T20:00:40Z", undefined)).toBe(false);
   });
 });

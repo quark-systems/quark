@@ -687,6 +687,9 @@ impl Compactor {
             compaction,
             compact_at_tokens: compact_at,
             compacting: l.phase,
+            compacting_since: (l.phase != CompactionPhase::Idle)
+                .then(|| l.since.format(&Rfc3339).ok())
+                .flatten(),
             last_compaction,
             switch: store.latest_switch(&project.id)?,
         })
@@ -1341,6 +1344,16 @@ mod tests {
         assert_eq!(ctx.context_tokens, Some(745_000));
         assert!(ctx.measured_at.is_some());
         assert_eq!(ctx.compact_at_tokens, Some(700_000));
+        assert_eq!(ctx.compacting_since, None);
+
+        // Compact now: the header says since when, for the app's busy row.
+        c.compact_asked(&project.id);
+        let ctx = c.context(&store, &project).unwrap();
+        assert_eq!(ctx.compacting, CompactionPhase::Compacting);
+        let since = ctx
+            .compacting_since
+            .expect("a compaction under way says since when");
+        assert!(OffsetDateTime::parse(&since, &Rfc3339).is_ok());
     }
 
     #[test]

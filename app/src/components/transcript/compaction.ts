@@ -92,3 +92,11 @@ export function compactionFacts(info: CompactionInfo | null | undefined): string
   if (info.messages_before != null) facts.push(`replaced ${info.messages_before.toLocaleString()} earlier messages`);
   return facts;
 }
+
+/** Whether a compaction recorded at `ts` is the one under way since `since` (epoch ms). */
+export function compactedSince(ts: string | undefined | null, since: number | undefined): boolean {
+  if (!ts || since === undefined) return false;
+  const at = Date.parse(ts);
+  // Harness and daemon clocks are the same machine's, but logs round to the second.
+  return !Number.isNaN(at) && at >= since - 2_000;
+}

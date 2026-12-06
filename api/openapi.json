@@ -10338,6 +10338,13 @@
             "$ref": "#/components/schemas/CompactionPhase",
             "description": "What Quark is doing about compaction right now."
           },
+          "compacting_since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the phase in `compacting` began (RFC 3339), while it is not\nidle: the app times the compaction from it."
+          },
           "compaction": {
             "$ref": "#/components/schemas/CompactionSettings"
           },

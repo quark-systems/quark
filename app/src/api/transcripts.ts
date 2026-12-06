@@ -81,6 +81,8 @@ export interface CoordinatorContext {
   /** The context size it compacts at (`at_percent` of the window); absent when automatic compaction is off. */
   compact_at_tokens?: number | null;
   compacting: CompactionPhase;
+  /** When the phase in `compacting` began, while it is not idle. */
+  compacting_since?: string | null;
   last_compaction?: { at?: string | null; text: string } | null;
   /** Its latest change of agent, under way or finished. */
   switch?: CoordinatorSwitch | null;

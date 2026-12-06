@@ -1,11 +1,12 @@
 // Where the harness compacted the conversation: who did it and at what size, and the summary
 // it carried forward, folded away until asked for and browsable by section.
 import { memo, useMemo, useState } from "react";
-import type { TranscriptItem } from "../../api";
+import type { CompactionPhase, TranscriptItem } from "../../api";
 import { BeadMarkdown } from "../../ui/BeadText";
 import { compactionFacts, summarySections } from "./compaction";
 import { rise, useTranscript } from "./context";
-import { useCopy } from "./hooks";
+import { useCopy, useElapsed } from "./hooks";
+import { duration } from "./turns";
 import { Icon } from "./Icon";
 
 export const CompactionCard = memo(function CompactionCard({ compaction, summary }: { compaction: TranscriptItem; summary?: TranscriptItem }) {
@@ -67,3 +68,37 @@ export const CompactionCard = memo(function CompactionCard({ compaction, summary
     </div>
   );
 });
+
+/** A compaction under way: where it is, and since when (epoch ms). */
+export interface Compacting {
+  phase: Exclude<CompactionPhase, "idle">;
+  since?: number;
+}
+
+/**
+ * The compaction Quark started, while it runs: busy like a live turn, at the end of the
+ * conversation, until the harness records it and the card above takes its place.
+ */
+export function CompactingRow({ compacting }: { compacting: Compacting }) {
+  const { agent } = useTranscript();
+  const elapsed = useElapsed(compacting.since ?? undefined);
+  const wrapping = compacting.phase === "wrapping_up";
+  return (
+    <div className="tx-compact live" role="status" aria-live="polite" data-testid="transcript-compacting">
+      <div className="tx-compact-head">
+        <span className="tx-compact-mark" aria-hidden="true"><span className="spinner" /></span>
+        <div className="tx-compact-body">
+          <div className="tx-compact-title">
+            <span className="shimmer">{wrapping ? "Wrapping up before compacting" : "Compacting the conversation"}</span>
+            {elapsed !== undefined && <span className="tx-compact-elapsed">{duration(elapsed)}</span>}
+          </div>
+          <div className="tx-compact-facts">
+            {wrapping
+              ? `The ${agent} saves what it learned, then its conversation is replaced with a summary.`
+              : `The ${agent}'s conversation is being replaced with a summary. Messages you send wait until it is done.`}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

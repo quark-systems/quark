@@ -163,6 +163,10 @@ pub struct CoordinatorContext {
     pub compact_at_tokens: Option<u64>,
     /// What Quark is doing about compaction right now.
     pub compacting: CompactionPhase,
+    /// When the phase in `compacting` began (RFC 3339), while it is not
+    /// idle: the app times the compaction from it.
+    #[serde(default)]
+    pub compacting_since: Option<String>,
     /// The last time the conversation was compacted, by anyone.
     pub last_compaction: Option<CompactionRecord>,
     /// The latest change of its agent, under way or finished.

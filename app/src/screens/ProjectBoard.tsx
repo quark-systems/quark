@@ -8,9 +8,10 @@ import { Unavailable } from "../components/Unavailable";
 import { Composer } from "../components/Composer";
 import { Button } from "../ui";
 import { WorkerCard } from "../components/WorkerCard";
-import { CommandCard, duration, groupTurns, lastId, liveStatus, LiveStatus, PendingMessage, PendingPrompt, stillPending, stillPendingCommands, Transcript, useNow } from "../components/transcript";
+import { CommandCard, Compacting, duration, groupTurns, lastId, liveStatus, LiveStatus, PendingMessage, PendingPrompt, stillPending, stillPendingCommands, Transcript, useNow } from "../components/transcript";
 import { PersonaPicker } from "../components/PersonaPicker";
 import { ContextMeter, CoordinatorAgent, useCoordinatorContext } from "../components/CoordinatorContext";
+import { compactingNow } from "../coordinatorContext";
 import { useLabels } from "../persona";
 import { useDraft } from "../drafts";
 import { readAttached, useAttachments, withAttachments } from "../attachments";
@@ -199,10 +200,12 @@ function AboutChip({ about, on, onToggle }: { about: ChatAbout; on: boolean; onT
 }
 
 /** The coordinator's state as a pill in its header: working (with how long and on what), listening, idle, stopped, or your turn. */
-function ChatStatus({ live, stopped }: { live: LiveStatus; stopped: boolean }) {
-  const now = useNow(live.activity === "working", 1_000);
+function ChatStatus({ live, stopped, compacting }: { live: LiveStatus; stopped: boolean; compacting: Compacting | null }) {
+  const now = useNow(live.activity === "working" || !!compacting, 1_000);
   const [tone, text, title] =
-    stopped ? ["warn", "Stopped", "You pressed Stop; it reads your next message"]
+    compacting ? ["busy", compacting.since !== undefined ? `Compacting · ${duration(now - compacting.since)}` : "Compacting",
+      compacting.phase === "wrapping_up" ? "Wrapping up, then compacting the conversation" : "Replacing the conversation with a summary"]
+    : stopped ? ["warn", "Stopped", "You pressed Stop; it reads your next message"]
     : live.activity === "working" ? ["busy", live.startedAt !== undefined ? `Working · ${duration(now - live.startedAt)}` : "Working", live.step ? `On: ${live.step}` : undefined]
     : live.activity === "listening" ? ["ok", "Listening", "Waiting for project events; costs nothing"]
     : live.activity === "quiet" ? ["idle", "Idle", "Nothing has been recorded for a while"]
@@ -240,6 +243,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const stoppedThrough = useStoppedThrough(cid);
   const stopper = useStop(cid);
   const context = useCoordinatorContext(cid, items.length);
+  const compacting = compactingNow(context.ctx);
   const screenPrompts = useCoordinatorPrompts(cid);
   // What the coordinator is doing now, for the header's status and the composer's Stop.
   const turns = useMemo(() => groupTurns([...items].sort((a, b) => a.id - b.id), stoppedThrough), [items, stoppedThrough]);
@@ -249,7 +253,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
   const busy = live.activity === "working";
   // Sent messages the daemon holds: queued while the coordinator works, being typed in, or not delivered.
   const outbox = useOutboxPrompts(cid, useStore((s) => s.outbox[cid]), items, pending, coordinator);
-  const queueing = busy || outbox.waiting.some((m) => m.state === "queued");
+  const queueing = busy || !!compacting || outbox.waiting.some((m) => m.state === "queued");
   const placed = useMemo(() => [
     ...pending.map((p) => ({ after: p.after, text: p.text,
       note: p.sending ? "Sending…" : !p.confirmed ? "Typed, not confirmed. Check before sending again."
@@ -326,7 +330,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
           <CoordinatorAgent ctx={context.ctx} />
         </div>
         <ContextMeter cid={cid} ctx={context.ctx} load={context.load} />
-        <ChatStatus live={live} stopped={stopped} />
+        <ChatStatus live={live} stopped={stopped} compacting={compacting} />
         <span className="spacer" />
         <StopButton cid={cid} /><CommandButton cid={cid} command="wrap_up" /><PersonaPicker projectId={cid} />
       </div>
@@ -334,7 +338,7 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
         <Unavailable what="Coordinator chat" endpoint={`GET /v1/coordinators/${cid}/messages`} />
       ) : (
         <>
-          <Transcript key={cid} items={items} pending={placed} agent={coordinator} actions project={cid} className="chat-log" commandLabel={label} stoppedThrough={stoppedThrough}
+          <Transcript key={cid} items={items} pending={placed} agent={coordinator} actions project={cid} className="chat-log" commandLabel={label} stoppedThrough={stoppedThrough} compacting={compacting}
             empty={status === "ok" ? (welcome && project
               ? <Welcome project={project} onSuggest={(t) => { setText(t); box.current?.querySelector("textarea")?.focus(); }} />
               : <div className="empty">Ask the {coordinator} to plan or delegate work.</div>)

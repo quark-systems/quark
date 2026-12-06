@@ -12,6 +12,8 @@ import { Button, buttonClass, UsageMeter } from "../ui";
 
 /** How often the header reads the context while it is shown. */
 const POLL_MS = 15_000;
+/** How often while a compaction runs, so the conversation shows its end soon after. */
+const COMPACTING_POLL_MS = 3_000;
 
 /** Reads the coordinator's context now, every {@link POLL_MS}, and whenever `changed` does. */
 export function useCoordinatorContext(cid: string, changed: unknown) {
@@ -20,11 +22,12 @@ export function useCoordinatorContext(cid: string, changed: unknown) {
   const load = useCallback(() => {
     api.coordinatorContext(cid).then(setCtx).catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
   }, [cid]);
+  const running = !!ctx && ctx.compacting !== "idle";
   useEffect(() => {
     load();
-    const t = setInterval(load, POLL_MS);
+    const t = setInterval(load, running ? COMPACTING_POLL_MS : POLL_MS);
     return () => clearInterval(t);
-  }, [load]);
+  }, [load, running]);
   useEffect(() => { load(); }, [load, changed]);
   return { ctx: unavailable ? null : ctx, load };
 }
@@ -51,7 +54,7 @@ export function ContextMeter({ cid, ctx, load }: { cid: string; ctx: Context | n
     setBusy(true); setNote(null);
     try {
       await api.compactCoordinator(cid);
-      setNote("Compacting. It shows in the conversation when it is done.");
+      setNote("Compacting. Follow it in the conversation.");
       load();
     } catch (e) { setNote(errText(e)); } finally { setBusy(false); }
   };
