@@ -5,7 +5,7 @@ import React, { useMemo, useState } from "react";
 import { href, Route, useRoute } from "../nav";
 import { api } from "../api";
 import { setCollections, useStore } from "../store";
-import { CountBadge, Menu, MenuGroup, Row, TextInput } from "../ui";
+import { CountBadge, Icon, Menu, MenuGroup, Row, TextInput } from "../ui";
 import { ProjectIconMark } from "../ui/projectIcons";
 import { useLabels } from "../persona";
 import { leftListGroups, ProjectGroup, visibleProjects } from "./groups";
@@ -60,6 +60,8 @@ export function LeftList({ mod }: { mod: string }) {
         <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || (route.name === "inbox" && !route.id)} title="All projects"
           trail={openPrs ? <span className="ll-trail" data-testid="ll-open-prs">{openPrs} PR{openPrs === 1 ? "" : "s"}</span> : undefined}
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>} />
+      <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
+          lead={<Icon name="library" />} />
       </div>
       <div className="ll-projects">
         {grouped

@@ -104,3 +104,8 @@
 .artifact-comment-resolution { margin: 0; color: var(--fg-dim); }
 .artifact-comments-empty { margin: 0; font-size: 12px; }
 .artifact-comment-count { margin-left: -4px; font-size: 10px; font-weight: 600; color: var(--accent); }
+.artifact-list { display: flex; flex-direction: column; gap: 2px; }
+.artifact-row-when { font-size: 11px; }
+.library-all { display: flex; flex-direction: column; min-height: 0; height: 100%; }
+.library-all-head { display: flex; align-items: baseline; gap: 10px; padding: 16px 20px 0; }
+.library-all-head h1 { margin: 0; font-size: 18px; }

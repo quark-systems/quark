@@ -342,10 +342,11 @@ export function putArtifactComment(c: ArtifactComment) {
   set({ artifactComments: { ...state.artifactComments, [c.artifact_id]: upsertById(list, c) } });
 }
 
-/** Loads a Project's archived artifacts too (the Library's Archived switch); events keep them current. */
-export async function loadArchivedArtifacts(pid: string): Promise<"ok" | "unavailable"> {
+/** Loads a Project's archived artifacts too (the Library's Archived switch), or every Project's
+ *  without `pid`; events keep them current. */
+export async function loadArchivedArtifacts(pid?: string): Promise<"ok" | "unavailable"> {
   try {
-    const list = await api.artifacts(pid, { archived: true });
+    const list = await (pid ? api.artifacts(pid, { archived: true }) : api.allArtifacts({ archived: true }));
     const artifacts = { ...state.artifacts };
     for (const a of list) artifacts[a.id] = a;
     set({ artifacts });

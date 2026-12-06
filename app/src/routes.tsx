@@ -8,7 +8,7 @@ import { NewProject } from "./screens/NewProject";
 import { ImportProjects } from "./screens/ImportProjects";
 import { Conversation, ProjectBoard } from "./screens/ProjectBoard";
 import { Memory } from "./screens/Memory";
-import { Library } from "./screens/Library";
+import { AllLibraries, Library } from "./screens/Library";
 import { Issues } from "./screens/Issues";
 import { Decisions } from "./screens/Decisions";
 import { Dispatch } from "./screens/Dispatch";
@@ -51,6 +51,7 @@ export const SCREENS: Screens = {
   task: (r) => <WorkerRoute key={r.id} id={r.id}>{(pid) => framed(r, pid, <Conversation key={pid} id={pid} worker={r.id} />)}</WorkerRoute>,
   inbox: (r) => <Inbox id={r.id} />,
   prs: () => <PullRequests />,
+  libraries: () => <AllLibraries />,
   pr: (r) => <PullRequestView key={r.id} id={r.id} />,
   accounts: () => <Accounts />,
   defaults: () => <Dispatch key="defaults" />,

@@ -15,6 +15,10 @@ import { lastSeen, PULSE, saveSeen, summarize } from "./summary";
 import "./settings.css";
 import "./overview.css";
 import { BeadText } from "../../ui/BeadText";
+import { useLabels } from "../../persona";
+import { ArtifactCard } from "../../ui";
+import { libraryList, makerOf } from "../../artifacts";
+import { openArtifact } from "../../shell/projectPanel";
 
 /** How often the tab re-reads while open; the daemon folds new log entries on each read. */
 const REFRESH_MS = 5000;
@@ -80,6 +84,7 @@ export function Overview({ project: pid }: { project: string }) {
             </div>
           )}
           <Cards pid={pid} counts={counts} />
+          <PinnedArtifacts pid={pid} />
           <div className="ov-columns">
           <section className="set-section" data-testid="overview-digest">
             <div className="ov-head">
@@ -226,4 +231,29 @@ function Highlight({ h, pid }: { h: DigestItem; pid: string }) {
 function prLabel(url: string): string {
   const m = /([^/]+\/[^/]+)\/pull\/(\d+)/.exec(url);
   return m ? `${m[1]}#${m[2]}` : "pull request";
+}
+
+/** The library's pinned artifacts, so what the team keeps coming back to is one click away. */
+function PinnedArtifacts({ pid }: { pid: string }) {
+  const all = useStore((s) => s.artifacts);
+  const tasks = useStore((s) => s.tasks);
+  const l = useLabels(pid);
+  const pinned = useMemo(() => libraryList(all, pid).filter((a) => a.pinned), [all, pid]);
+  if (!pinned.length) return null;
+  return (
+    <section className="set-section" data-testid="overview-pinned">
+      <div className="ov-head">
+        <h2>Pinned in the library</h2>
+        <span className="spacer" />
+        <a href={href({ name: "library", project: pid })}>Library</a>
+      </div>
+      <div className="artifact-grid">
+        {pinned.map((a) => (
+          <ArtifactCard key={a.id} kind={a.kind} title={a.title} summary={a.summary ?? undefined} maker={makerOf(a.created_by, tasks, l.Role("coordinator")).label}
+            version={a.current_version} updated={ago(a.updated_at)} pinned href={href({ name: "artifact", project: pid, slug: a.slug })}
+            onOpen={() => { openArtifact(pid, a.slug); go({ name: "artifact", project: pid, slug: a.slug }); }} />
+        ))}
+      </div>
+    </section>
+  );
 }

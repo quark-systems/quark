@@ -125,3 +125,24 @@ test("library: comment on selected words, send it to the coordinator, see it res
   await expect(comment.getByTestId("artifact-comment-resolution")).toHaveText("Coordinator: It is cached; noted in v2");
   await expect(view.getByTestId("artifact-comment-count")).toHaveCount(0);
 });
+
+test("library: every project's artifacts in one place, as a list, and pins on Overview", async ({ page }) => {
+  await open(page, "#/");
+  await page.getByTestId("nav-libraries").click();
+  await expect(page).toHaveURL(/#\/library$/);
+  const lib = page.getByTestId("library");
+  await expect(lib.getByTestId("artifact-card").first()).toBeVisible();
+  // Cards name their project; search narrows them; the list view shows rows.
+  await expect(lib.getByTestId("artifact-card").filter({ hasText: "Slice 3 rollout plan" })).toContainText("Quark MVP · Coordinator");
+  await lib.getByLabel("Search the library").fill("latency");
+  await expect(lib.getByTestId("artifact-card")).toHaveCount(1);
+  await page.getByTestId("library-view-list").click();
+  await expect(lib.getByTestId("artifact-row")).toHaveCount(1);
+  await lib.getByTestId("artifact-row").click();
+  await expect(page).toHaveURL(/#\/p\/quark\/a\/shadow-latency-by-route$/);
+  await page.evaluate(() => localStorage.removeItem("quark.libraryView"));
+
+  // The project's Overview shows what is pinned.
+  await open(page, "#/p/quark/overview");
+  await expect(page.getByTestId("overview-pinned").getByTestId("artifact-card").first()).toContainText("Slice 3 rollout plan");
+});

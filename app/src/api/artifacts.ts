@@ -63,6 +63,8 @@ export function pageUrl(origin: string, pid: string, artifactId: string, n: numb
 }
 
 export const artifactsApi = {
+  /** Every Project's artifacts (the All projects library). */
+  allArtifacts: (q: ArtifactQuery = {}) => req<Artifact[]>("GET", "/v1/artifacts" + query({ ...q })),
   artifactSandbox: () => req<ArtifactSandbox>("GET", "/v1/artifacts/sandbox"),
   artifactComments: (pid: string, id: string) => req<ArtifactComment[]>("GET", `${base(pid)}/${enc(id)}/comments`),
   addArtifactComment: (pid: string, id: string, c: { body: string; version?: number; anchor?: CommentAnchor | null }) =>

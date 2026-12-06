@@ -715,6 +715,76 @@
         }
       }
     },
+    "/v1/artifacts": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Every Project's artifacts (the All projects library): pinned first,\nthen the most recently changed. Same filters as a Project's list.",
+        "operationId": "list_all",
+        "parameters": [
+          {
+            "name": "kind",
+            "in": "query",
+            "description": "Only this kind.",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/LibraryKind"
+            }
+          },
+          {
+            "name": "by",
+            "in": "query",
+            "description": "`coordinator`, `user`, `worker` (any task) or `task:<id>`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "task",
+            "in": "query",
+            "description": "Only artifacts this task's worker made.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "description": "Words in the title, slug or summary.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "`true` lists archived artifacts instead.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Artifact"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/artifacts/sandbox": {
       "get": {
         "tags": [

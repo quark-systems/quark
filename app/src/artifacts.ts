@@ -20,10 +20,11 @@ export function makerOf(createdBy: string, tasks: Record<string, Pick<Task, "tit
 export interface LibraryFilter { kind?: LibraryKind | "all"; by?: MakerKind | "all"; q?: string; archived?: boolean }
 
 /** A Project's artifacts that match `f`, pinned first, then the most recently changed. */
-export function libraryList(all: Record<string, Artifact>, project: string, f: LibraryFilter = {}): Artifact[] {
+/** `project` null: every Project's. */
+export function libraryList(all: Record<string, Artifact>, project: string | null, f: LibraryFilter = {}): Artifact[] {
   const q = f.q?.trim().toLowerCase();
   return Object.values(all)
-    .filter((a) => a.project_id === project && (f.archived || !a.archived_at))
+    .filter((a) => (project === null || a.project_id === project) && (f.archived || !a.archived_at))
     .filter((a) => !f.kind || f.kind === "all" || a.kind === f.kind)
     .filter((a) => !f.by || f.by === "all" || makerKind(a.created_by) === f.by)
     .filter((a) => !q || a.title.toLowerCase().includes(q) || a.slug.includes(q) || (a.summary ?? "").toLowerCase().includes(q))

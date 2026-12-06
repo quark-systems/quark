@@ -24,6 +24,7 @@ export const ROUTES = {
   task: "t/:id", // one worker, open in its project's Agents tab
   inbox: "inbox/:id?", // decisions inbox, optionally with one decision selected
   prs: "prs", // PR center
+  libraries: "library", // the All projects library: every Project's artifacts, searchable
   pr: "pr/:id", // one pull request: checks, reviews, diff
   accounts: "accounts", // harness accounts, pools and quota
   defaults: "dispatch", // Dispatch in the app menu: the app-wide dispatch rules every project follows until it has its own

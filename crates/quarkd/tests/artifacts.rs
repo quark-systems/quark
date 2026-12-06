@@ -502,6 +502,12 @@ async fn the_user_comments_sends_and_resolves() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+    // The All projects library finds it by its words.
+    let (_, all) = call(&h.app, "GET", "/v1/artifacts?q=plan", None).await;
+    assert_eq!(all.as_array().unwrap().len(), 1);
+    assert_eq!(all[0]["project_id"], pid.as_str());
+    let (_, none) = call(&h.app, "GET", "/v1/artifacts?q=nothing-like-it", None).await;
+    assert!(none.as_array().unwrap().is_empty());
     let (_, sandbox) = call(&h.app, "GET", "/v1/artifacts/sandbox", None).await;
     assert!(sandbox.get("origin").is_some(), "{sandbox}");
 }

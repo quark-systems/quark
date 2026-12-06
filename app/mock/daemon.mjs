@@ -1985,6 +1985,11 @@ const server = http.createServer(async (req, res) => {
     if (task && task.state === "needs_decision") setState(task, "running", `Answered: ${answer.slice(0, 60)}`);
     return send(res, 200, d);
   }
+  if (p === "/v1/artifacts" && req.method === "GET") {
+    const archived = url.searchParams.get("archived") === "true", q = url.searchParams.get("q")?.toLowerCase();
+    return send(res, 200, [...library.values()].filter((a) => !!a.archived_at === archived && (!q || a.title.toLowerCase().includes(q)))
+      .sort((x, y) => Number(y.pinned) - Number(x.pinned) || y.updated_at.localeCompare(x.updated_at)));
+  }
   if (p === "/v1/artifacts/sandbox" && req.method === "GET") return send(res, 200, { origin: `http://127.0.0.1:${SANDBOX_PORT}` });
   if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts$/))) {
     const pid = decodeURIComponent(r[1]);

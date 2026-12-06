@@ -80,6 +80,31 @@ pub async fn list(
     ))
 }
 
+/// Every Project's artifacts (the All projects library): pinned first,
+/// then the most recently changed. Same filters as a Project's list.
+#[utoipa::path(
+    get,
+    path = "/v1/artifacts",
+    tag = "artifacts",
+    params(ListQuery),
+    responses((status = 200, body = Vec<Artifact>))
+)]
+pub async fn list_all(
+    State(state): State<AppState>,
+    Query(q): Query<ListQuery>,
+) -> Result<Json<Vec<Artifact>>, ApiError> {
+    let filter = ArtifactFilter {
+        kind: q.kind,
+        by: q.by,
+        task_id: q.task,
+        q: q.q,
+        archived: q.archived,
+    };
+    Ok(Json(
+        db(&state, move |s| s.list_all_artifacts(&filter)).await?,
+    ))
+}
+
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct AddQuery {
@@ -532,6 +557,7 @@ pub async fn sandbox() -> Json<ArtifactSandbox> {
 #[openapi(
     paths(
         list,
+        list_all,
         add,
         get,
         update,
@@ -565,6 +591,7 @@ pub(super) fn router() -> axum::Router<AppState> {
     use axum::routing::get as get_route;
     let limit = DefaultBodyLimit::max(artifacts::MAX_BYTES);
     axum::Router::new()
+        .route("/v1/artifacts", get_route(list_all))
         .route("/v1/artifacts/sandbox", get_route(sandbox))
         .route(
             "/v1/projects/{id}/artifacts",

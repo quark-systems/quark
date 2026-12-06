@@ -183,11 +183,26 @@ fn emit(
 impl Store {
     /// A Project's artifacts, pinned first, then most recently changed.
     pub fn list_artifacts(&self, project_id: &str, f: &ArtifactFilter) -> Result<Vec<Artifact>> {
+        self.query_artifacts(Some(project_id), f)
+    }
+
+    /// Every Project's artifacts that match `f` (the All projects search).
+    pub fn list_all_artifacts(&self, f: &ArtifactFilter) -> Result<Vec<Artifact>> {
+        self.query_artifacts(None, f)
+    }
+
+    fn query_artifacts(
+        &self,
+        project_id: Option<&str>,
+        f: &ArtifactFilter,
+    ) -> Result<Vec<Artifact>> {
         self.read(|c| {
-            let mut sql =
-                format!("{SELECT} WHERE a.project_id = ?1 AND (a.archived_at IS NOT NULL) = ?2");
-            let mut args: Vec<Box<dyn rusqlite::ToSql>> =
-                vec![Box::new(project_id.to_string()), Box::new(f.archived)];
+            let mut sql = format!("{SELECT} WHERE (a.archived_at IS NOT NULL) = ?1");
+            let mut args: Vec<Box<dyn rusqlite::ToSql>> = vec![Box::new(f.archived)];
+            if let Some(p) = project_id {
+                args.push(Box::new(p.to_string()));
+                sql.push_str(&format!(" AND a.project_id = ?{}", args.len()));
+            }
             if let Some(k) = f.kind {
                 args.push(Box::new(k.as_str()));
                 sql.push_str(&format!(" AND a.kind = ?{}", args.len()));
