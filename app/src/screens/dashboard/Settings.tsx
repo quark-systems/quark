@@ -85,11 +85,11 @@ export function Settings({ project: pid }: { project: string }) {
             <p className="faint">When on, the coordinator merges this Project's pull requests as soon as their checks pass.</p>
           </Section>
 
-          <Section title="Merge targets" testId="settings-merge-targets">
+          <Section title="Merging into other branches" testId="settings-merge-targets">
             <MergeTargets project={project} />
-            <p className="faint">Pull requests merge into each repository's default branch, and into any branch listed here: rebased,
-              verified and kept green against that branch. A pull request into any other branch is not merged. New work starts
-              from the branch picked for it. List the default branch too to set its auto-merge on its own.</p>
+            <p className="faint">Off, a repository's pull requests merge only into its default branch. On, a pull request merges
+              into the branch it is based on, such as an integration or release branch: rebased, verified and kept green against
+              that branch, and its task is done once it lands there. Stacked pull requests still merge from the bottom up.</p>
           </Section>
 
           <Section title="Delivery" testId="settings-delivery">

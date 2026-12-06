@@ -1673,7 +1673,7 @@ const server = http.createServer(async (req, res) => {
         if (b[k] != null && typeof b[k] !== "string") return invalid(res, `${k} must be a string`);
         if (b[k] != null) proj[k] = b[k].trim() ? b[k] : null;
       }
-      // Merge targets (quark#373): replaced whole; validated loosely, as the app sends them.
+      // Repos whose PRs merge into any branch (quark#373): replaced whole.
       if (b.merge_targets !== undefined) {
         if (!b.merge_targets || typeof b.merge_targets !== "object") return invalid(res, "merge_targets must be an object");
         proj.merge_targets = b.merge_targets;
@@ -1687,6 +1687,18 @@ const server = http.createServer(async (req, res) => {
       provision(proj);
       return send(res, 202);
     }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/merge-targets$/)) && req.method === "GET") {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    const on = new Set(proj.merge_targets?.any_branch ?? []);
+    return send(res, 200, (proj.repos ?? []).map((repo) => {
+      const name = repo.name ?? repo.url.replace(/\.git$/, "").split(/[/:]/).pop();
+      // A local folder's path would come from its clone's git remote; the demo has none.
+      const path = /^(https?|ssh):\/\/|^[^/.][^:]*:/.test(repo.url)
+        ? repo.url.replace(/\.git$/, "").replace(/^[a-z]+:\/\/[^/]+\//, "").replace(/^[^:]+:/, "") : null;
+      return { name, path, default_branch: "main", any_branch: !!path && on.has(path) };
+    }));
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/automation$/)) && req.method === "GET") {
     const proj = projects.get(decodeURIComponent(r[1]));

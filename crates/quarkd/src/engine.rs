@@ -248,10 +248,6 @@ pub struct NewTask {
     /// Ignored when `agent` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
-    /// The branch the task's worktree starts from; `None` is the repo's
-    /// default branch. Set from the Project's default merge target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub base: Option<String>,
 }
 
 /// Where a task the engine was asked to start stands.

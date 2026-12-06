@@ -63,10 +63,14 @@ pub struct AbandonedTask {
 }
 
 /// SQL, for the pull request row aliased `$a`: its base branch is a merge
-/// target of its Project and repo. The repository's default branch always
-/// is; others are the Project's configured merge targets (see
-/// [`quark_systems::MergeTargets`], mirrored in the `merge_targets`
-/// table). Expects `$a.base_ref` and `$a.default_branch` not NULL.
+/// target. The repository's default branch always is. In a repo whose
+/// Project lets it merge into any branch (see
+/// [`quark_systems::MergeTargets`], mirrored in the `merge_targets` table as
+/// a `*` row), so is every other branch except one a task's pull request is
+/// on: that is a stack, which merges from the bottom up. A pull request no
+/// task owns, such as an integration branch's promotion pull request, does
+/// not make its branch a stack. Expects `$a.base_ref` and
+/// `$a.default_branch` not NULL.
 macro_rules! is_target {
     ($a:literal) => {
         concat!(
@@ -74,14 +78,20 @@ macro_rules! is_target {
             $a,
             ".base_ref = ",
             $a,
-            ".default_branch OR EXISTS (SELECT 1 FROM merge_targets mt
+            ".default_branch OR (EXISTS (SELECT 1 FROM merge_targets mt
                 WHERE mt.project_id = ",
             $a,
-            ".project_id AND mt.repo IN (",
+            ".project_id AND mt.repo = ",
             $a,
-            ".repo, '') AND mt.branch = ",
+            ".repo AND mt.branch = '*' AND mt.allowed = 1)
+              AND NOT EXISTS (SELECT 1 FROM pull_requests sh
+                WHERE sh.project_id = ",
             $a,
-            ".base_ref AND mt.allowed = 1))"
+            ".project_id AND sh.repo = ",
+            $a,
+            ".repo AND sh.head_ref = ",
+            $a,
+            ".base_ref AND sh.task_id IS NOT NULL)))"
         )
     };
 }
@@ -657,15 +667,7 @@ impl Store {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(concat!(
                 "SELECT pr.id FROM pull_requests pr JOIN projects p ON p.id = pr.project_id
-                 WHERE COALESCE(
-                       (SELECT sa.standing_approval FROM merge_targets sa
-                        WHERE sa.project_id = pr.project_id AND sa.repo = pr.repo
-                          AND sa.branch = pr.base_ref),
-                       (SELECT sa.standing_approval FROM merge_targets sa
-                        WHERE sa.project_id = pr.project_id AND sa.repo = ''
-                          AND sa.branch = pr.base_ref),
-                       p.standing_approval) = 1
-                   AND pr.state = 'open'
+                 WHERE p.standing_approval = 1 AND pr.state = 'open'
                    AND pr.mergeable = 'mergeable' AND pr.checks_state = 'passing'
                    AND pr.review_decision IN ('approved', 'none')
                    AND pr.task_id IS NOT NULL AND pr.sync_error IS NULL
@@ -856,8 +858,8 @@ impl Store {
 
     /// The branch the pull request merges into and the repository's default
     /// branch, when merged now its change would miss every merge target:
-    /// its base is none, and no open pull request of that branch would
-    /// carry it on.
+    /// its base is none (see `is_target`), and no open pull request of that
+    /// branch would carry it on.
     pub fn off_default(&self, id: &str) -> Result<Option<(String, String)>> {
         self.read(|c| {
             Ok(c.query_row(
@@ -879,53 +881,25 @@ impl Store {
         })
     }
 
-    /// Open pull requests of the Project whose base is a merge target only
-    /// by its configuration (not its repository's default branch): the URL,
-    /// repo and base of each.
-    pub fn open_on_configured_targets(
+    /// Open pull requests of the Project based on a branch other than their
+    /// repository's default branch that merge there only because their repo
+    /// may merge into any branch: the URL, repo and base of each.
+    pub fn open_on_other_branches(
         &self,
         project_id: &str,
     ) -> Result<Vec<(String, String, String)>> {
         self.read(|c| {
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare(concat!(
                 "SELECT pr.url, pr.repo, pr.base_ref FROM pull_requests pr
                  WHERE pr.project_id = ?1 AND pr.state IN ('open', 'draft')
-                   AND pr.base_ref IS NOT NULL
-                   AND (pr.default_branch IS NULL OR pr.base_ref <> pr.default_branch)
-                   AND EXISTS (SELECT 1 FROM merge_targets mt
-                       WHERE mt.project_id = pr.project_id AND mt.repo IN (pr.repo, '')
-                         AND mt.branch = pr.base_ref AND mt.allowed = 1)
-                 ORDER BY pr.created_at, pr.id",
-            )?;
+                   AND pr.base_ref IS NOT NULL AND pr.default_branch IS NOT NULL
+                   AND pr.base_ref <> pr.default_branch AND ",
+                is_target!("pr"),
+                "
+                 ORDER BY pr.created_at, pr.id"
+            ))?;
             let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
-        })
-    }
-
-    /// The branches pull request `id` may merge into: its repository's
-    /// default branch first, then the Project's other merge targets for its
-    /// repo, sorted.
-    pub fn merge_targets_of(&self, id: &str) -> Result<Vec<String>> {
-        self.read(|c| {
-            let (default, mut rest): (Option<String>, Vec<String>) = {
-                let default = c.query_row(
-                    "SELECT default_branch FROM pull_requests WHERE id = ?1",
-                    [id],
-                    |r| r.get::<_, Option<String>>(0),
-                )?;
-                let mut stmt = c.prepare(
-                    "SELECT DISTINCT mt.branch FROM pull_requests pr JOIN merge_targets mt
-                       ON mt.project_id = pr.project_id AND mt.repo IN (pr.repo, '')
-                     WHERE pr.id = ?1 AND mt.allowed = 1
-                     ORDER BY mt.branch",
-                )?;
-                let rows = stmt.query_map([id], |r| r.get(0))?;
-                (default, rows.collect::<std::result::Result<_, _>>()?)
-            };
-            if let Some(d) = &default {
-                rest.retain(|b| b != d);
-            }
-            Ok(default.into_iter().chain(rest).collect())
         })
     }
 
@@ -1920,26 +1894,11 @@ mod tests {
         assert_eq!(pr_task(&store, &project_id).state, TaskState::Done);
     }
 
-    fn integration_targets(standing: &[(&str, bool)]) -> quark_systems::MergeTargets {
-        let mut repos = std::collections::BTreeMap::new();
-        repos.insert(
-            "quark-systems/quark".to_string(),
-            quark_systems::RepoMergeTargets {
-                allowed: vec!["integration/x".into()],
-                default: None,
-                standing_approval: standing
-                    .iter()
-                    .map(|(b, on)| (b.to_string(), *on))
-                    .collect(),
-            },
-        );
-        quark_systems::MergeTargets {
-            repos,
-            ..Default::default()
+    fn any_branch(store: &Store, project_id: &str, on: bool) {
+        let mut targets = quark_systems::MergeTargets::default();
+        if on {
+            targets.any_branch.insert("quark-systems/quark".into());
         }
-    }
-
-    fn set_targets(store: &Store, project_id: &str, targets: quark_systems::MergeTargets) {
         store
             .update_project(
                 project_id,
@@ -1952,7 +1911,7 @@ mod tests {
     }
 
     #[test]
-    fn a_configured_merge_target_lands_like_the_default_branch() {
+    fn a_repo_that_merges_into_any_branch_lands_there() {
         let (store, project_id) = store_with_pr();
         let id = store.ensure_pull_requests().unwrap()[0].id.clone();
         let on = |base: &str| ForgePr {
@@ -1961,35 +1920,47 @@ mod tests {
             ..forge_pr(CheckStatus::Success)
         };
         store.apply_forge_pr(&id, &on("integration/x")).unwrap();
-        // Unconfigured, it targets no merge target.
+        // Off, only the default branch is a target.
         assert_eq!(
             store.off_default(&id).unwrap(),
             Some(("integration/x".into(), "main".into()))
         );
-        assert_eq!(store.merge_targets_of(&id).unwrap(), vec!["main"]);
+        assert!(store
+            .open_on_other_branches(&project_id)
+            .unwrap()
+            .is_empty());
 
-        set_targets(&store, &project_id, integration_targets(&[]));
+        any_branch(&store, &project_id, true);
         assert!(store.off_default(&id).unwrap().is_none());
+        assert!(store
+            .get_project(&project_id)
+            .unwrap()
+            .merge_targets
+            .any_branch
+            .contains("quark-systems/quark"));
         assert_eq!(
-            store.merge_targets_of(&id).unwrap(),
-            vec!["main", "integration/x"]
-        );
-        assert_eq!(
-            store.get_project(&project_id).unwrap().merge_targets,
-            integration_targets(&[])
-        );
-        // An open pull request into it is reported before the target goes.
-        assert_eq!(
-            store.open_on_configured_targets(&project_id).unwrap(),
+            store.open_on_other_branches(&project_id).unwrap(),
             vec![(
                 URL.to_string(),
                 "quark-systems/quark".to_string(),
                 "integration/x".to_string()
             )]
         );
+        // Standing approval merges it like one into the default branch.
+        assert!(store.standing_approval_ready().unwrap().is_empty());
+        store
+            .update_project(
+                &project_id,
+                quark_systems::UpdateProject {
+                    standing_approval: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
 
-        // Merged into it, the change landed: the task is done and nothing
-        // is stranded.
+        // Merged there, the change landed: the task is done and nothing is
+        // stranded.
         store
             .apply_forge_pr(
                 &id,
@@ -2006,83 +1977,12 @@ mod tests {
     }
 
     #[test]
-    fn a_project_wide_default_target_is_allowed_in_every_repo() {
-        let (store, project_id) = store_with_pr();
-        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
-        store
-            .apply_forge_pr(
-                &id,
-                &ForgePr {
-                    base_ref: Some("release/1.x".into()),
-                    default_branch: Some("main".into()),
-                    ..forge_pr(CheckStatus::Success)
-                },
-            )
-            .unwrap();
-        assert!(store.off_default(&id).unwrap().is_some());
-        set_targets(
-            &store,
-            &project_id,
-            quark_systems::MergeTargets {
-                default: Some("release/1.x".into()),
-                ..Default::default()
-            },
-        );
-        assert!(store.off_default(&id).unwrap().is_none());
-    }
-
-    #[test]
-    fn standing_approval_is_per_target_branch() {
-        let (store, project_id) = store_with_pr();
-        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
-        let on = |base: &str| ForgePr {
-            base_ref: Some(base.into()),
-            default_branch: Some("main".into()),
-            ..forge_pr(CheckStatus::Success)
-        };
-        // Auto-merge on the integration branch only; main still asks.
-        set_targets(
-            &store,
-            &project_id,
-            integration_targets(&[("integration/x", true)]),
-        );
-        store.apply_forge_pr(&id, &on("integration/x")).unwrap();
-        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
-        store.apply_forge_pr(&id, &on("main")).unwrap();
-        assert!(store.standing_approval_ready().unwrap().is_empty());
-
-        // The reverse: the Project's standing approval on, the integration
-        // branch held for a person.
-        store
-            .update_project(
-                &project_id,
-                quark_systems::UpdateProject {
-                    standing_approval: Some(true),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-        set_targets(
-            &store,
-            &project_id,
-            integration_targets(&[("integration/x", false)]),
-        );
-        assert_eq!(store.standing_approval_ready().unwrap().len(), 1);
-        store.apply_forge_pr(&id, &on("integration/x")).unwrap();
-        assert!(store.standing_approval_ready().unwrap().is_empty());
-
-        // A branch that is no target never merges by standing approval.
-        set_targets(&store, &project_id, Default::default());
-        store.apply_forge_pr(&id, &on("elsewhere")).unwrap();
-        assert!(store.standing_approval_ready().unwrap().is_empty());
-    }
-
-    #[test]
-    fn a_stack_on_an_integration_branch_moves_onto_that_branch() {
+    fn a_stack_on_an_integration_branch_still_merges_bottom_up_and_moves_onto_it() {
         const BOTTOM: &str = "https://github.com/quark-systems/quark/pull/20";
         const TOP: &str = "https://github.com/quark-systems/quark/pull/21";
+        const PROMOTION: &str = "https://github.com/quark-systems/quark/pull/30";
         let (store, project_id) = store_with_pr();
-        set_targets(&store, &project_id, integration_targets(&[]));
+        any_branch(&store, &project_id, true);
         let mut snap = in_review_snapshot();
         snap.tasks[0].pull_request_url = Some(TOP.into());
         snap.tasks[0].pull_request_urls = vec![BOTTOM.into(), TOP.into()];
@@ -2105,14 +2005,31 @@ mod tests {
                 },
             )
             .unwrap();
+        // A person's promotion pull request of the integration branch, which
+        // no task owns, does not make that branch a stack.
+        store
+            .write(|tx, events| record_coordinator_pr(tx, events, &project_id, PROMOTION))
+            .unwrap();
+        let promotion: String = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT id FROM pull_requests WHERE url = ?1",
+                    [PROMOTION],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        store
+            .apply_forge_pr(&promotion, &at("integration/x", "main"))
+            .unwrap();
         store
             .apply_forge_pr(&bottom, &at("feat-a", "integration/x"))
             .unwrap();
         store.apply_forge_pr(&top, &at("feat-b", "feat-a")).unwrap();
+        assert!(store.off_default(&bottom).unwrap().is_none());
+        assert!(store.stacked_on(&bottom).unwrap().is_none());
         let (below, _, onto) = store.stacked_on(&top).unwrap().unwrap();
         assert_eq!((below.as_str(), onto.as_str()), (BOTTOM, "integration/x"));
-        assert!(store.stacked_on(&bottom).unwrap().is_none());
-        assert!(store.off_default(&bottom).unwrap().is_none());
 
         let merged = |head: &str, base: &str| ForgePr {
             state: PullRequestState::Merged,

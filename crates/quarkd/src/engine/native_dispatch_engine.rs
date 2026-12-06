@@ -223,7 +223,7 @@ impl NativeDispatch {
                 brief: task.brief.clone(),
                 repo: repo.clone(),
                 branch: format!("quark/{id}"),
-                base: task.base.clone(),
+                base: None,
                 isolation: IsolationMode::Native,
                 policy: Default::default(),
                 env: BTreeMap::new(),

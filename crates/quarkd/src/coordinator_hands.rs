@@ -955,25 +955,12 @@ impl Hands for EngineHands {
                 rule,
                 issue,
             } => {
-                let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                let project = blocking(move || store.get_project(&pid)).await?;
-                let base = default_merge_target(&project, repo.as_deref());
-                let brief = match &base {
-                    Some(b) => format!(
-                        "{}\n\nThis repository's merge target for new work is `{b}`: your \
-                         worktree starts from it. Open your pull request against `{b}`, not the \
-                         default branch (`gh pr create --base {b}`), and rebase onto `{b}`.",
-                        brief.trim_end()
-                    ),
-                    None => brief.clone(),
-                };
                 let task = NewTask {
                     title: title.clone(),
-                    brief,
+                    brief: brief.clone(),
                     repo: repo.clone(),
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
-                    base,
                 };
                 let start = self.engine.start_task(&ws, &task).await.map_err(core)?;
                 let mut out = started(&start);
@@ -1124,28 +1111,6 @@ impl Hands for EngineHands {
             )),
         }
     }
-}
-
-/// The branch a new task in `repo` (by its name in the Project, or the
-/// Project's only repo) starts from and opens its pull request against:
-/// the Project's default merge target for that repo, when one is set.
-fn default_merge_target(project: &quark_systems::Project, repo: Option<&str>) -> Option<String> {
-    let source = match repo {
-        Some(name) => project.repos.iter().find(|r| {
-            r.name
-                .clone()
-                .or_else(|| crate::provision::name_from_url(&r.url))
-                .as_deref()
-                == Some(name)
-        }),
-        None if project.repos.len() == 1 => project.repos.first(),
-        None => None,
-    };
-    let path = source.and_then(|r| crate::provision::forge_path(&r.url));
-    project
-        .merge_targets
-        .default_for(path.as_deref())
-        .map(str::to_string)
 }
 
 #[cfg(test)]

@@ -37,28 +37,16 @@ A merge counts as landed only when its change reaches the repository's default b
 - **Before merge.** The worker is told once to retarget an open pull request whose base branch's pull request already merged. Quark's merge refuses it (`off_default_branch`), and standing approval merges only pull requests based on the default branch.
 - **Unknown default branch.** A row whose default branch was never read counts as landed, as before.
 
-### Merge targets
+### Merging into other branches
 
-A Project can make other branches merge targets, per repository (quark#373): an integration branch, `release/*`, `1.x`. Set them in the Project's Settings under Merge targets, or with `PATCH /v1/projects/{id}` and `merge_targets`:
+Each repository of a Project has a switch, off by default, that lets its pull requests merge into the branch they are based on instead of only its default branch (quark#373): an integration branch, `release/*`, `1.x`. Turn it on in the Project's Settings under Merging into other branches, or with `PATCH /v1/projects/{id}` and `{"merge_targets": {"any_branch": ["owner/repo"]}}`. `GET /v1/projects/{id}/merge-targets` lists the repos by forge path; a local folder's path comes from its workspace clone's `origin`.
 
-```json
-{"merge_targets": {
-  "default": null,
-  "repos": {"acme/app": {
-    "allowed": ["integration/agentic-work"],
-    "default": "integration/agentic-work",
-    "standing_approval": {"integration/agentic-work": true, "main": false}
-  }}
-}}
-```
-
-- **Targets.** The default branch is always one. A pull request whose base is another target merges into that base, through the same guarded merge: rebased onto it, its gates re-run, and the guardrail keeps *that* branch green. Merged there, it has landed: its task is done and its issue closes. One into no target is refused (`off_default_branch`) with the targets named.
-- **New work.** A repo's `default` (or the Project-wide `default`) is the branch new tasks start from; the worker is told to open its pull request against it. A `default` is a target too.
-- **Standing approval per target.** `standing_approval` per branch, in the repo or Project-wide, wins over the Project's own switch, so a Project can auto-merge into an integration branch and still ask for `main`, or the reverse. List the default branch to set it apart.
-- **Stacks.** A pull request stacked on one that merged into a target is told to move onto that target, not the default branch.
-- **Notices.** `verify.merged` carries `base`, and the coordinator's merge notice names the branch, so a merge into an integration branch is never read as one into `main`.
-- **Taking a target away** is refused (`targets_in_use`) while an open pull request targets it; change those pull requests' base or close them first. A target branch that does not exist yet is not created: the worktree for new work fails to start and says so.
-- Mirrored for the PR center's queries in the `merge_targets` table; the Project keeps the configuration.
+- **On.** A pull request merges into its base through the same guarded merge: rebased onto that branch, its gates re-run, and the guardrail keeps *that* branch green. Merged there, it has landed: its task is done and its issue closes. Standing approval merges it like any other.
+- **Off.** One based elsewhere is refused (`off_default_branch`), and the message says the switch allows it.
+- **Stacks.** A branch that a task's pull request is on is still a stack, so the one above waits for it and is then told to move onto the branch the one below merged into. A pull request no task owns, such as an integration branch's promotion pull request to `main`, does not make its branch a stack.
+- **Notices.** `verify.merged` carries `base`, and the coordinator's merge notice names the branch, so a merge into an integration branch is never read as one into `main`. Guard messages and the red-branch decision name the branch too.
+- **Switching off** is refused (`targets_in_use`) while the repo has open pull requests into other branches; change their base or close them first.
+- Mirrored for the PR center's queries as a `*` row in the `merge_targets` table; the Project keeps the setting.
 
 ### Several pull requests per task
 

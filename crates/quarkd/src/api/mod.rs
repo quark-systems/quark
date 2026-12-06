@@ -21,6 +21,7 @@ mod hosts;
 mod lifecycle;
 mod memory;
 mod memory_triage;
+mod merge_targets;
 mod metrics;
 mod openapi;
 mod overview;
@@ -205,6 +206,10 @@ const MODULES: &[Module] = &[
     Module {
         router: preferences::router,
         openapi: <preferences::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: merge_targets::router,
+        openapi: <merge_targets::Api as OpenApi>::openapi,
     },
     Module {
         router: project_repos::router,

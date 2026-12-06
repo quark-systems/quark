@@ -642,25 +642,11 @@ pub fn retarget_message(url: &str, base: &str, default_branch: &str) -> String {
 }
 
 /// Why a pull request whose base is no merge target is not merged.
-/// `targets` are the branches it may merge into, the default branch first.
-pub fn off_target_message(
-    url: &str,
-    base: &str,
-    default_branch: &str,
-    targets: &[String],
-) -> String {
-    if targets.len() <= 1 {
-        return format!(
-            "{url} targets {base}, not {default_branch}: merged now, its change would not reach \
-             {default_branch}. Change its base to {default_branch} first, or make {base} a \
-             merge target of the Project."
-        );
-    }
+pub fn off_target_message(url: &str, base: &str, default_branch: &str) -> String {
     format!(
-        "{url} targets {base}, which is not one of its merge targets ({}): merged now, its \
-         change would reach none of them. Change its base to one of them first, or make {base} \
-         a merge target of the Project.",
-        targets.join(", ")
+        "{url} targets {base}, not {default_branch}: merged now, its change would not reach \
+         {default_branch}. Change its base to {default_branch} first, or let its repo merge \
+         into other branches in the Project's settings."
     )
 }
 
@@ -800,18 +786,10 @@ pub async fn merge(
             .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))??
     };
     if let Some((base, default_branch)) = off {
-        let targets = {
-            let store = store.clone();
-            let id = pr.id.clone();
-            tokio::task::spawn_blocking(move || store.merge_targets_of(&id))
-                .await
-                .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))??
-        };
         return Err(PrError::OffDefault(off_target_message(
             &pr.url,
             &base,
             &default_branch,
-            &targets,
         )));
     }
     match target {

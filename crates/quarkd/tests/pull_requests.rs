@@ -1607,12 +1607,12 @@ async fn a_pull_request_on_a_closed_base_is_flagged_for_the_coordinator() {
     assert!(message.contains("closed without merging"), "{message}");
 }
 
-/// A pull request into a branch its Project made a merge target merges
-/// there through the engine (quark#373); into any other branch it is
-/// refused with the targets named, and a target an open pull request uses
-/// cannot be taken away.
+/// A repo switched to merge into any branch merges a pull request into the
+/// branch it is based on, through the engine (quark#373). Off, the merge is
+/// refused and says how to allow it; a repo with open pull requests into
+/// other branches cannot be switched off.
 #[tokio::test]
-async fn a_pull_request_into_a_configured_merge_target_merges_there() {
+async fn a_repo_that_merges_into_any_branch_merges_there() {
     let h = harness().await;
     let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
     pr.base_ref = Some("integration/agentic-work".into());
@@ -1626,38 +1626,36 @@ async fn a_pull_request_into_a_configured_merge_target_merges_there() {
     let (status, body) = call(&h.app, "POST", &merge, None).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"]["code"], "off_default_branch");
+    let message = body["error"]["message"].as_str().unwrap();
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("targets integration/agentic-work, not main"),
-        "{body}"
+        message.contains("targets integration/agentic-work, not main"),
+        "{message}"
     );
+    assert!(message.contains("merge into other branches"), "{message}");
 
     let project = format!("/v1/projects/{}", h.project_id);
     let (status, body) = call(
         &h.app,
         "PATCH",
         &project,
-        Some(
-            json!({"merge_targets": {"repos": {"quark-systems/quark": {"allowed": ["bad name"]}}}}),
-        ),
+        Some(json!({"merge_targets": {"any_branch": ["not a path"]}})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
 
-    let targets = json!({"merge_targets": {"repos": {"quark-systems/quark": {
-        "allowed": ["integration/agentic-work"],
-        "standing_approval": {"integration/agentic-work": true}
-    }}}});
-    let (status, body) = call(&h.app, "PATCH", &project, Some(targets.clone())).await;
+    let on = json!({"merge_targets": {"any_branch": ["quark-systems/quark"]}});
+    let (status, body) = call(&h.app, "PATCH", &project, Some(on)).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(
-        body["merge_targets"]["repos"]["quark-systems/quark"]["allowed"][0],
-        "integration/agentic-work"
+        body["merge_targets"]["any_branch"][0],
+        "quark-systems/quark"
     );
+    let (_, repos) = call(&h.app, "GET", &format!("{project}/merge-targets"), None).await;
+    assert_eq!(repos[0]["name"], "quark");
+    assert_eq!(repos[0]["path"], "quark-systems/quark");
+    assert_eq!(repos[0]["any_branch"], true);
 
-    // Taking the target away while the pull request is open is refused.
+    // Switching it off while the pull request is open is refused.
     let (status, body) = call(
         &h.app,
         "PATCH",
@@ -1678,35 +1676,56 @@ async fn a_pull_request_into_a_configured_merge_target_merges_there() {
         .any(|w| matches!(w, StubWrite::MergePullRequest { .. })));
 }
 
-/// Another branch the Project allows is named when a pull request targets
-/// none of its merge targets.
+/// A local folder's repo is listed by its clone's forge remote, with its
+/// default branch.
 #[tokio::test]
-async fn a_pull_request_off_every_target_is_refused_with_the_targets_named() {
+async fn a_local_folder_is_listed_by_its_remote() {
     let h = harness().await;
-    let mut pr = forge_pr(PullRequestState::Open, CheckStatus::Success);
-    pr.base_ref = Some("scratch".into());
-    h.forge.set(URL, pr);
-    h.forge.set_default_branch(URL, "main");
-    h.center.refresh().await;
-    let project = format!("/v1/projects/{}", h.project_id);
-    let (status, _) = call(
+    let clone = h._dir.path().join("ws/repos/local");
+    std::fs::create_dir_all(&clone).unwrap();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-q", "-b", "trunk"]);
+    git(&["remote", "add", "origin", "git@github.com:acme/local.git"]);
+    git(&[
+        "symbolic-ref",
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/trunk",
+    ]);
+    let mut repos = h.store.get_project(&h.project_id).unwrap().repos;
+    repos.push(RepoSource {
+        url: "/Users/someone/src/local".into(),
+        name: Some("local".into()),
+    });
+    h.store
+        .set_project_repos(&h.project_id, repos, false)
+        .unwrap();
+    let (status, list) = call(
         &h.app,
-        "PATCH",
-        &project,
-        Some(json!({"merge_targets": {"default": "integration/x"}})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
-    let id = list[0]["id"].as_str().unwrap().to_string();
-    let (status, body) = call(
-        &h.app,
-        "POST",
-        &format!("/v1/pull-requests/{id}:merge"),
+        "GET",
+        &format!("/v1/projects/{}/merge-targets", h.project_id),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let message = body["error"]["message"].as_str().unwrap();
-    assert!(message.contains("(main, integration/x)"), "{message}");
+    assert_eq!(status, StatusCode::OK, "{list}");
+    let local = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "local")
+        .unwrap();
+    assert_eq!(local["path"], "acme/local");
+    assert_eq!(local["default_branch"], "trunk");
+    assert_eq!(local["any_branch"], false);
 }

@@ -1,6 +1,6 @@
 //! Projects, their repo source and agent configuration.
 
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -30,8 +30,8 @@ pub struct Project {
     /// asking. Maps to the engine's merge posture for the Project's repos.
     #[serde(default)]
     pub standing_approval: bool,
-    /// The branches the engine may merge this Project's pull requests into,
-    /// per repo. Empty means each repo's default branch only.
+    /// Repos whose pull requests may merge into branches other than their
+    /// default branch. Empty means every repo's default branch only.
     #[serde(default)]
     pub merge_targets: MergeTargets,
     /// When the Project was archived. An archived Project's coordinator and
@@ -106,8 +106,9 @@ pub struct UpdateProject {
     /// Turn standing approval on or off. Needs the Project's workspace when
     /// the Project has repos.
     pub standing_approval: Option<bool>,
-    /// Replace the Project's merge targets. Refused while an open pull
-    /// request targets a branch this takes away.
+    /// Replace which repos merge into branches other than their default
+    /// branch. Turning one off is refused while an open pull request of it
+    /// is based on such a branch.
     pub merge_targets: Option<MergeTargets>,
     /// Hide the Project from the app's lists, or bring it back.
     pub hidden: Option<bool>,
@@ -118,92 +119,28 @@ pub struct UpdateProject {
     pub icon_color: Option<String>,
 }
 
-/// The branches the engine may merge a Project's pull requests into.
+/// Which of a Project's repos merge pull requests into branches other than
+/// their default branch (quark#373).
 ///
-/// A repository's default branch is always a target. A pull request whose
-/// base is another target merges into that base with the full guarded
-/// merge (rebase, gates, guardrail) run against it; one whose base is no
-/// target is refused. Unset, every repo merges to its default branch only.
+/// Off (the default), a pull request merges only into its repository's
+/// default branch; one based elsewhere is refused. On for a repo, a pull
+/// request merges into whatever branch it is based on, through the same
+/// guarded merge (rebased onto that branch, its gates re-run, the guardrail
+/// keeping that branch green), and counts as landed there. A pull request
+/// based on another pull request's branch is still a stack and merges from
+/// the bottom up.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct MergeTargets {
-    /// The branch new tasks start from and open pull requests against in
-    /// every repo that sets no default of its own. It is a target in every
-    /// repo. Absent: each repo's default branch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-    /// Standing approval per target branch in every repo, over the
-    /// Project's own `standing_approval`. A repo's entry wins over this.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub standing_approval: BTreeMap<String, bool>,
-    /// Per repository, by its forge path (`owner/repo`).
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub repos: BTreeMap<String, RepoMergeTargets>,
-}
-
-/// One repository's merge targets.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct RepoMergeTargets {
-    /// Branches besides the default branch that pull requests may merge
-    /// into.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub allowed: Vec<String>,
-    /// The branch new tasks in this repo start from and open pull requests
-    /// against, over the Project's `default`. It is a target.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub default: Option<String>,
-    /// Standing approval per target branch in this repo, over the
-    /// Project-wide entry and the Project's `standing_approval`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub standing_approval: BTreeMap<String, bool>,
+    /// Repos, by forge path (`owner/repo`), whose pull requests may merge
+    /// into any branch.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub any_branch: BTreeSet<String>,
 }
 
 impl MergeTargets {
-    /// The branch new tasks in `repo` (`owner/repo`) start from, when one
-    /// is set.
-    pub fn default_for(&self, repo: Option<&str>) -> Option<&str> {
-        repo.and_then(|r| self.repos.get(r))
-            .and_then(|r| r.default.as_deref())
-            .or(self.default.as_deref())
-    }
-
-    /// The branches `repo` may merge into besides its default branch,
-    /// sorted and without repeats.
-    pub fn allowed_for(&self, repo: &str) -> Vec<String> {
-        let mut out: Vec<String> = self.default.iter().cloned().collect();
-        if let Some(r) = self.repos.get(repo) {
-            out.extend(r.allowed.iter().cloned());
-            out.extend(r.default.iter().cloned());
-        }
-        out.sort();
-        out.dedup();
-        out
-    }
-
-    /// Checks branch and repo names, returning the first problem.
+    /// Checks repo paths, returning the first problem.
     pub fn validate(&self) -> Result<(), String> {
-        let branch = |b: &str| -> Result<(), String> {
-            let bad = b.is_empty()
-                || b.len() > 255
-                || b.starts_with('-')
-                || b.starts_with('/')
-                || b.ends_with('/')
-                || b.ends_with('.')
-                || b.ends_with(".lock")
-                || b.contains("..")
-                || b.contains("//")
-                || b.contains("@{")
-                || b.chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || "~^:?*[\\".contains(c));
-            if bad {
-                Err(format!("{b:?} is not a branch name"))
-            } else {
-                Ok(())
-            }
-        };
-        for b in self.default.iter().chain(self.standing_approval.keys()) {
-            branch(b)?;
-        }
-        for (repo, r) in &self.repos {
+        for repo in &self.any_branch {
             let parts: Vec<&str> = repo.split('/').collect();
             if parts.len() < 2
                 || parts
@@ -214,17 +151,24 @@ impl MergeTargets {
                     "{repo:?} is not a repository path such as owner/repo"
                 ));
             }
-            for b in r
-                .allowed
-                .iter()
-                .chain(&r.default)
-                .chain(r.standing_approval.keys())
-            {
-                branch(b)?;
-            }
         }
         Ok(())
     }
+}
+
+/// One of a Project's repos as its merge settings show it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RepoMergeTarget {
+    /// The repo's name in the Project.
+    pub name: String,
+    /// Its forge path (`owner/repo`): from its URL, or for a local folder
+    /// from its clone's `origin`. `None` when it has no forge remote, so its
+    /// pull requests are not Quark's to merge.
+    pub path: Option<String>,
+    /// Its default branch, when its clone knows it.
+    pub default_branch: Option<String>,
+    /// Its pull requests may merge into any branch.
+    pub any_branch: bool,
 }
 
 /// Where a Project is in its lifecycle.

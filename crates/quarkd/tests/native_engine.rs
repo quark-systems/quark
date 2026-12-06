@@ -207,7 +207,6 @@ async fn unknown_tasks_and_unserved_operations_are_refused() {
         repo: None,
         agent: None,
         rule: None,
-        base: None,
     };
     assert!(engine.start_task(&ws, &task).await.is_err());
     assert!(engine
@@ -320,7 +319,6 @@ async fn starts_tasks_through_native_dispatch() {
         repo: None,
         agent: None,
         rule: None,
-        base: None,
     };
     let s = engine.start_task(&ws, &fix).await.unwrap();
     assert_eq!(s.task_id, "fix-the-parser");
@@ -372,7 +370,6 @@ async fn starts_tasks_through_native_dispatch() {
             pool: Some("team".into()),
         }),
         rule: None,
-        base: None,
     };
     let s3 = engine.start_task(&ws, &pooled).await.unwrap();
     assert!(

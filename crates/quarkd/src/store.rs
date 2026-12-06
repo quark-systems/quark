@@ -2052,35 +2052,18 @@ fn spec_json(p: &Project) -> Result<String> {
 }
 
 /// Mirrors `targets` into the `merge_targets` table, which the PR center's
-/// queries read (see [`pull_requests::is_target_sql`]).
+/// queries read (see `pull_requests::is_target`): one `*` row per repo
+/// whose pull requests may merge into any branch.
 fn write_merge_targets(tx: &Transaction, project_id: &str, targets: &MergeTargets) -> Result<()> {
-    use std::collections::BTreeMap;
     tx.execute(
         "DELETE FROM merge_targets WHERE project_id = ?1",
         [project_id],
     )?;
-    // (repo, branch) -> (allowed, standing approval)
-    let mut rows: BTreeMap<(String, String), (bool, Option<bool>)> = BTreeMap::new();
-    let all = String::new();
-    if let Some(b) = &targets.default {
-        rows.entry((all.clone(), b.clone())).or_default().0 = true;
-    }
-    for (b, on) in &targets.standing_approval {
-        rows.entry((all.clone(), b.clone())).or_default().1 = Some(*on);
-    }
-    for (repo, r) in &targets.repos {
-        for b in r.allowed.iter().chain(&r.default) {
-            rows.entry((repo.clone(), b.clone())).or_default().0 = true;
-        }
-        for (b, on) in &r.standing_approval {
-            rows.entry((repo.clone(), b.clone())).or_default().1 = Some(*on);
-        }
-    }
-    for ((repo, branch), (allowed, on)) in rows {
+    for repo in &targets.any_branch {
         tx.execute(
             "INSERT INTO merge_targets (project_id, repo, branch, allowed, standing_approval)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![project_id, repo, branch, allowed, on],
+             VALUES (?1, ?2, '*', 1, NULL)",
+            params![project_id, repo],
         )?;
     }
     Ok(())

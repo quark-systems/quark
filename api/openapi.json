@@ -3016,7 +3016,7 @@
             }
           },
           "409": {
-            "description": "Standing approval needs the Project's workspace (`workspace_missing`), or an open pull request targets a branch the new merge targets take away (`targets_in_use`)",
+            "description": "Standing approval needs the Project's workspace (`workspace_missing`), or a repo turned off still has open pull requests into other branches (`targets_in_use`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -5506,6 +5506,49 @@
           },
           "500": {
             "description": "`project_repo_failed`, or `user_memory_failed`: the file could not be written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/merge-targets": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's repos with their forge path, default branch and whether\ntheir pull requests may merge into any branch.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/RepoMergeTarget"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -14250,34 +14293,15 @@
       },
       "MergeTargets": {
         "type": "object",
-        "description": "The branches the engine may merge a Project's pull requests into.\n\nA repository's default branch is always a target. A pull request whose\nbase is another target merges into that base with the full guarded\nmerge (rebase, gates, guardrail) run against it; one whose base is no\ntarget is refused. Unset, every repo merges to its default branch only.",
+        "description": "Which of a Project's repos merge pull requests into branches other than\ntheir default branch (quark#373).\n\nOff (the default), a pull request merges only into its repository's\ndefault branch; one based elsewhere is refused. On for a repo, a pull\nrequest merges into whatever branch it is based on, through the same\nguarded merge (rebased onto that branch, its gates re-run, the guardrail\nkeeping that branch green), and counts as landed there. A pull request\nbased on another pull request's branch is still a stack and merges from\nthe bottom up.",
         "properties": {
-          "default": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "description": "The branch new tasks start from and open pull requests against in\nevery repo that sets no default of its own. It is a target in every\nrepo. Absent: each repo's default branch."
-          },
-          "repos": {
-            "type": "object",
-            "description": "Per repository, by its forge path (`owner/repo`).",
-            "additionalProperties": {
-              "$ref": "#/components/schemas/RepoMergeTargets"
-            },
-            "propertyNames": {
+          "any_branch": {
+            "type": "array",
+            "items": {
               "type": "string"
-            }
-          },
-          "standing_approval": {
-            "type": "object",
-            "description": "Standing approval per target branch in every repo, over the\nProject's own `standing_approval`. A repo's entry wins over this.",
-            "additionalProperties": {
-              "type": "boolean"
             },
-            "propertyNames": {
-              "type": "string"
-            }
+            "description": "Repos, by forge path (`owner/repo`), whose pull requests may merge\ninto any branch.",
+            "uniqueItems": true
           }
         }
       },
@@ -15128,7 +15152,7 @@
           },
           "merge_targets": {
             "$ref": "#/components/schemas/MergeTargets",
-            "description": "The branches the engine may merge this Project's pull requests into,\nper repo. Empty means each repo's default branch only."
+            "description": "Repos whose pull requests may merge into branches other than their\ndefault branch. Empty means every repo's default branch only."
           },
           "name": {
             "type": "string"
@@ -16315,33 +16339,35 @@
           }
         }
       },
-      "RepoMergeTargets": {
+      "RepoMergeTarget": {
         "type": "object",
-        "description": "One repository's merge targets.",
+        "description": "One of a Project's repos as its merge settings show it.",
+        "required": [
+          "name",
+          "any_branch"
+        ],
         "properties": {
-          "allowed": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            },
-            "description": "Branches besides the default branch that pull requests may merge\ninto."
+          "any_branch": {
+            "type": "boolean",
+            "description": "Its pull requests may merge into any branch."
           },
-          "default": {
+          "default_branch": {
             "type": [
               "string",
               "null"
             ],
-            "description": "The branch new tasks in this repo start from and open pull requests\nagainst, over the Project's `default`. It is a target."
+            "description": "Its default branch, when its clone knows it."
           },
-          "standing_approval": {
-            "type": "object",
-            "description": "Standing approval per target branch in this repo, over the\nProject-wide entry and the Project's `standing_approval`.",
-            "additionalProperties": {
-              "type": "boolean"
-            },
-            "propertyNames": {
-              "type": "string"
-            }
+          "name": {
+            "type": "string",
+            "description": "The repo's name in the Project."
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its forge path (`owner/repo`): from its URL, or for a local folder\nfrom its clone's `origin`. `None` when it has no forge remote, so its\npull requests are not Quark's to merge."
           }
         }
       },
@@ -18181,7 +18207,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MergeTargets",
-                "description": "Replace the Project's merge targets. Refused while an open pull\nrequest targets a branch this takes away."
+                "description": "Replace which repos merge into branches other than their default\nbranch. Turning one off is refused while an open pull request of it\nis based on such a branch."
               },
               {
                 "type": "null"
