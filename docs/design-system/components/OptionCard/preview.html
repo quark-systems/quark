@@ -1,0 +1,12 @@
+<!-- @dsCard group="Decisions" height=230 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>OptionCard preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('fieldset',{className:'qs-col',style:{border:'none',margin:0}},h(Q.OptionCard,{name:'o',checked:true,recommended:true,title:'Adopt for Acme Search only',description:'Records the choice, puts ExampleVectorDB on the Trial ring for one product.',why:'reversible within a sprint, and two teams already run it in observation.'}),h(Q.OptionCard,{name:'o',title:'Adopt everywhere',description:'Moves it to the Adopt ring for every product.'}),h(Q.OptionCard,{name:'o',title:'Something else',description:'Write your own answer below.'})));
+</script>
+</body>
+</html>

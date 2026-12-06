@@ -44,3 +44,5 @@ How quarkd's native engine works inside. See the [engine index](engine/README.md
 - [Working on Quark](development/README.md): repository layout, crates, tests, CI and agent skills.
 - [Desktop app](../app/README.md): screens, keys, running and testing the app.
 - [App glossary](../app/GLOSSARY.md): the words the app uses.
+- [Design system](design-system/README.md): the Quark Systems brand book, tokens and reference components, vendored from the design system artifact ([how](design-system/VENDORED.md)).
+- [Brand marks](brand/README.md): the cell marks, lockups and app icons.

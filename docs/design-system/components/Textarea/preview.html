@@ -1,0 +1,15 @@
+<!-- @dsCard group="Forms" height=380 subtitle="Rationale with a cap, comment, read-only" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Textarea preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-col',style:{maxWidth:'520px'}},
+    h(Q.Textarea,{label:'Why you chose this',required:true,helper:'The board reads this first. Name the trade-off, not the feature.',placeholder:'Write why you chose this.',maxLength:280,showCount:true,defaultValue:'Direct calls keep latency under the 120 ms budget that search needs; the gateway adds a hop we measured at 40 ms p95.'}),
+    h(Q.Textarea,{label:'Advice',rows:2,placeholder:'What should the owner consider?',error:'Add a line of advice before you send it.',required:true}),
+    h(Q.Textarea,{label:'Rationale',readOnly:true,rows:2,defaultValue:'Reversible within a sprint and already in observation on two teams with no findings.',helper:'Signed by Priya Nair, Search · Apr 2, 2026'})));
+</script>
+</body>
+</html>

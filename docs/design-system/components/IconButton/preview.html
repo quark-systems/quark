@@ -1,0 +1,15 @@
+<!-- @dsCard group="Actions" height=72 subtitle="Ghost, secondary, danger and disabled" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-row', style: { gap: '4px' } },
+    h(Q.IconButton, { label: 'Pin to Overview', icon: 'pin' }), h(Q.IconButton, { label: 'Download', icon: 'download' }), h(Q.IconButton, { label: 'Compare with v2', icon: 'compare' }),
+    h(Q.IconButton, { label: 'Open full width', icon: 'expand' }), h(Q.IconButton, { label: 'Edit', icon: 'edit', variant: 'secondary' }),
+    h(Q.IconButton, { label: 'Archive', icon: 'archive', variant: 'danger' }), h(Q.IconButton, { label: 'Restore this version', icon: 'restore', disabled: true })));
+</script>
+</body>
+</html>

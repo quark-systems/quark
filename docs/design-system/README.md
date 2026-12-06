@@ -1,0 +1,111 @@
+# Quark Systems
+
+One look for the Quark Systems family: **Quark**, which runs coding agents, and **Gluon**, which governs the architecture they produce. Both are tools people keep open all day beside their agents, so the look is quiet and dark-first. Color appears only where it means something.
+
+The values come from the Quark shell mock, taken exactly as they appear there. Gluon adds its own mark and a small set of governance components (tiers, radar rings, rule states, AI involvement, clocks and accuracy). Everything else is shared.
+
+## Content fundamentals
+
+Write from the reader's side of the screen. People decide, sign, promote and revoke; they do not "submit payloads" or "update config".
+
+- **Questions as titles.** A decision is titled with the question it answers: "Allow Acme Search to call the billing API directly?", not "Billing API access request".
+- **Buttons say what happens.** "Sign and close", "Promote to enforcement", "Wait a week". Never "Submit", "OK" or "Confirm".
+- **Plain numbers with their basis.** "212 compared, 212 agreed, 0 differed." "2.1% false positives over the last quarter." Never a bare percentage.
+- **Name the agent and the rule.** "Drafted by the build agent from rule `radar.datastore`." A reader can always tell what a machine said from what a person decided.
+- **Content is evidence.** Text quoted from pull requests, issues and agent sessions is shown as data in evidence lists, never styled as instructions or as Gluon's own voice.
+- **Invented examples only.** Docs and mocks use Acme, ExampleVectorDB and other made-up names. Nothing from a real organization.
+
+## Visual foundations
+
+- **Ground and surfaces.** `bg` for the main column, `bg-rail` for side panels, `bg-nav` for the left list and chart cards, `bg-field` for inputs and list rows. Surfaces are separated by `line`, never by shadows. The system has no shadows.
+- **Type.** The system sans (`font-sans`: SF Pro on macOS, Segoe UI on Windows) for everything, JetBrains Mono (`font-mono`) for ids, rule names, pack versions, model names and keyboard hints. These are the app's own stacks, so mocks and the app read the same. The logo lockups are outlined art and keep their IBM Plex Sans letterforms. Base size is 13px (`body`). Section labels are 11px uppercase at 0.04em (`label`). One `display` question per view.
+- **Color has jobs.**
+  - `action` (blue): the primary button, focus rings and the Enforcement state. One primary button per view.
+  - `agent` (purple): anything an agent said, drafted or recommends. It is never used for emphasis alone.
+  - `ok`, `busy`, `warn`, `danger`: state only.
+  - `quark`, `gluon`: product identity only.
+- **Fields.** Text inputs and textareas sit on `bg-field` with a `line-input` border, the one line token strong enough (3:1) to mark a control edge; `line` and `line-control` stay for dividers and buttons. Every field shows its label; the placeholder is only an example of the value. Errors carry an icon and a sentence, with the `danger` border as the second signal.
+- **Lists.** Records live in `Table`: a `bg-field` box with a sticky `bg-nav` header, `line-row` hairlines, 44px rows (34px dense) and a `Pagination` under it in one of three modes (pages, cursor, load more). Sort and selection read without color: an arrow and `aria-sort`, a checked box and `aria-selected`. Wide tables scroll sideways inside their box with the first column pinned; the page never scrolls sideways.
+- **Detail.** One record's detail opens in a `Drawer` on the right rail (`bg-rail`, `drawer-width`), inline beside the list or as an overlay over a `bg-scrim` on narrow screens; never a full page. Machine text in it (payloads, rule source) is a `CodeBlock` on `bg-nav`; fields are a `FieldList`. Choices from a fixed set are a `Select` in the same field wrapper as `TextInput`.
+- **Shape.** Radii step from 3px (bars) to 12px (option cards and callouts), with pills for filters and counts. Controls are 30, 34 or 38px tall; clickable rows are at least 44px.
+- **Layout.** A 280px left list, a 64px header with tabs, a main column capped near 760–780px for reading, and a right rail for evidence or detail. Sibling groups use `gap`.
+
+## Gluon's semantic sets
+
+Each set reads without color, because shape or fill level carries it and color is a second signal.
+
+| Set | Values | Carried by |
+|---|---|---|
+| Tier | T0 Cleared, T1 Advice, T2 Board | Fill level: outline, tint, solid ink (`TierChip`) |
+| Radar ring | Adopt, Trial, Assess, Hold | Position glyph from center outward, then green, blue, amber, red (`RingChip`) |
+| Rule state | Guidance, Observation, Enforcement | Pips filled up to the state; only Enforcement is blue (`RuleState`) |
+| AI involvement | AI-drafted, AI-assisted, Human-authored | Solid purple, purple outline, neutral outline (`AiLabel`) |
+
+Purple keeps the meaning it has in Quark: an agent is involved. That is why "Recommended" and AI-drafted share it.
+
+## Logos
+
+Quark Systems makes the tools that run AI software factories. Every mark is a **cell**: a rounded frame with one corner cut open where finished work leaves. Each product keeps the cell and puts its own figure inside.
+
+- **Quark Systems:** one unit inside the cell. Drawn in `ink`.
+- **Quark:** two units at work and a third in the opening. Drawn in `quark`.
+- **Gluon:** a closed inner cell holding one unit, for work kept inside the rules. Drawn in `gluon`.
+
+Use the `-on-dark` or `-on-light` file for the theme. Below 24px (nav tiles, favicons, the menu bar) use the `-small` drawing, which has a thicker frame and fewer, larger figures. Lockups pair the mark with the lowercase wordmark in IBM Plex Sans SemiBold, already outlined. A new product keeps the cut-corner cell and stroke weight and adds one figure made from the same parts. Never close or round the cut corner, and never draw a product's figure in another product's color. The SVG masters also live in the quark repo under `docs/brand/`.
+
+Raster versions (app icons, web and touch icons, avatars and social previews) are in the `Images` assets.
+
+## Harness marks
+
+Quark names the coding agent behind each worker with that vendor's mark (Claude Code, Codex, Kiro CLI, IBM Bob and the others), shown at 14–16px beside the worker's name. The `Harnesses` assets hold every mark in an `-on-dark` and an `-on-light` version. Pick the file by the app's theme, never by `prefers-color-scheme`, because an icon that follows the OS can vanish when the app's theme differs from it. One-color marks use `ink`, and brand-colored marks keep their color. These marks belong to their vendors. Never recolor them, never put them in a product color, and never use one as a Quark Systems mark.
+
+## Iconography
+
+Use the `Icon` component: 16px outline glyphs on a 16 grid, `stroke-width` 1.8, round caps and joins, `currentColor`. It is the same set as the app's `ui/Icon.tsx`; add a glyph to both when a screen needs a new one, never hand-draw SVG in a screen. Icon-only buttons are `IconButton`, which requires a label. No emoji anywhere. Product marks are not icons: they come from the Logos assets below.
+
+## Artifacts and the Library
+
+Agents publish **artifacts** (documents, pages, diagrams, images, data, files) into a Project's **Library**; every publish is a new **version**, and people leave **comments** that go back to the agent. Avoid "attachment", "canvas" or "output" for an artifact.
+
+- `ArtifactCard` in a grid (or rows in a `Table`) on the Library tab, `SegmentedControl` for Grid / List.
+- An open artifact is a closable `Tabs` tab in the project panel, its title after its `KindMark`.
+- A document reads in `Prose`; a page runs in a sandboxed frame with no network.
+- Versions pick from a `Select`; Compare uses the `diff-*` tokens.
+- Comments are a `CommentThread`; anchored text is `mark` with a `mark-line` underline.
+- A message about an artifact carries an `ObjectRef` of kind `artifact` with Open and Compare.
+
+## Token names in the app
+
+The app (`app/src/styles.css`) predates these names and computes most surfaces with `color-mix`. Use this map when moving a value between a mock and the app; new app code should prefer the semantic meaning in the left column.
+
+| Design system | App variable | Notes |
+|---|---|---|
+| `bg` | `--bg`, `--background` | |
+| `bg-nav`, `bg-rail` | `--bg-1`, `--surface-1` | Side panels and cards |
+| `bg-raised` | `--bg-2`, `--surface-2` | Secondary buttons, hover |
+| `bg-selected` | `--selection-strong` / `--bg-3` | Selected rows, tabs, segments |
+| `bg-field` | `--bg-1` | Inputs |
+| `bg-scrim` | `--scrim` | |
+| `line`, `line-row` | `--line`, `--stroke` | |
+| `line-control`, `line-strong` | `--line-2`, `--stroke-strong` | |
+| `ink`, `ink-2` | `--fg`, `--text` | |
+| `ink-3` | `--fg-dim`, `--text-dim` | |
+| `ink-4` | `--fg-faint`, `--text-faint` | |
+| `on-fill` | `--on-tone` | |
+| `action`, `quark` | `--accent` | |
+| `action-tint` | `--accent-soft` | |
+| `link` | `--link` | |
+| `agent` | `--violet`, `--tone-needs-you` | |
+| `ok` / `busy` / `warn` / `danger` | `--green` / `--blue` / `--yellow` / `--red` | Also `--tone-ready`, `--tone-busy`, `--tone-failed` |
+| `idle` | `--tone-idle` | |
+| `diff-*` | `--diff-*` | Same names |
+| `kind-*` | `.artifact-mark-*` tones | |
+| `mark`, `mark-line` | none yet | |
+| `radius-sm` / `radius-md` / `radius-xl` | `--radius-s` (6px) / `--radius-m` / `--radius-l` | The app's small radius is 6px, the system's 4px |
+| `control-sm` / `control-md` | `--control-height` (32px) | IconButton is 30px in both |
+| `font-sans`, `font-mono` | `--sans`, `--mono` | Same stacks |
+
+
+## Using it
+
+Load `tokens.css` (generated from `tokens.json`; never edit it by hand), `components/bundle.css`, React 18 and `components/bundle.js`; components are on `window.QS`. Mocks that do not mount components use the same token names as CSS custom properties (`var(--agent)`, `var(--radius-xl)`).

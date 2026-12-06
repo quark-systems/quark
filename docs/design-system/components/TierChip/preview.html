@@ -1,0 +1,12 @@
+<!-- @dsCard group="Gluon" height=64 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>TierChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row'},h(Q.TierChip,{tier:0}),h(Q.TierChip,{tier:1}),h(Q.TierChip,{tier:2}),h(Q.TierChip,{tier:2,compact:true})));
+</script>
+</body>
+</html>

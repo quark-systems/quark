@@ -1,0 +1,12 @@
+<!-- @dsCard group="Actions" height=72 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Button preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row'},h(Q.Button,{variant:'primary',size:'lg'},'Sign and close'),h(Q.Button,{variant:'secondary'},'Ask for advice'),h(Q.Button,{variant:'ghost'},'Open with evidence'),h(Q.Button,{variant:'danger'},'Demote')));
+</script>
+</body>
+</html>

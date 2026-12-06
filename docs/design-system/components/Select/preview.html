@@ -1,0 +1,18 @@
+<!-- @dsCard group="Forms" height=230 subtitle="Required with placeholder, error, toolbar size, disabled" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Select preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  var reasons = [{ value: 'prod', label: 'Deploys to prod' }, { value: 'api', label: 'Owns a public API' }, { value: 'pin', label: 'Pinned by a person' }, { value: 'fork', label: 'Fork of a tracked repo', disabled: true }];
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-col', style: { maxWidth: '420px' } },
+    h('div', { className: 'qs-row', style: { padding: 0 } },
+      h('div', { style: { flexGrow: 1 } }, h(Q.Select, { label: 'Tracking reason', required: true, placeholder: 'Choose a reason', options: reasons, helper: 'Shown on the Repos surface.' })),
+      h('div', { style: { flexGrow: 1 } }, h(Q.Select, { label: 'Rule state', size: 'sm', hideLabel: true, defaultValue: 'all', options: [{ value: 'all', label: 'Any state' }, 'Guidance', 'Observation', 'Enforcement'] }))),
+    h(Q.Select, { label: 'Connector type', required: true, placeholder: 'Choose a type', options: ['GitHub', 'GitLab', 'Bitbucket'], error: 'Choose the type before you add a token.' }),
+    h(Q.Select, { label: 'Pack channel', defaultValue: 'stable', disabled: true, options: ['stable', 'next'] })));
+</script>
+</body>
+</html>

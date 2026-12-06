@@ -1,0 +1,24 @@
+<!-- @dsCard group="Lists" height=440 subtitle="Pages with and without a total; cursor with progress and a live update; load more with its own label" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Pagination preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, useState = React.useState;
+  function App() {
+    var a = useState({ page: 3, size: 25 }), b = useState({ page: 1, size: 50 }), c = useState({ seq: 48120, loaded: 250, fresh: 12 }), d = useState(150), e = useState(100);
+    function Section(title, child) { return h('div', { className: 'qs-col', style: { padding: 0, gap: 2 } }, h('span', { className: 'qs-label' }, title), child); }
+    return h('div', { className: 'qs-col', style: { gap: 10 } },
+      Section('Registry: pages, 1,240 records', h(Q.Pagination, { mode: 'pages', page: a[0].page, pageSize: a[0].size, total: 1240, onPageChange: function (n) { a[1]({ page: n, size: a[0].size }); }, onPageSizeChange: function (s) { a[1]({ page: 1, size: s }); } })),
+      Section('Audit: pages, total not known', h(Q.Pagination, { mode: 'pages', page: b[0].page, pageSize: b[0].size, hasNext: b[0].page < 4, onPageChange: function (n) { b[1]({ page: n, size: b[0].size }); }, onPageSizeChange: function (s) { b[1]({ page: 1, size: s }); } })),
+      Section('Event log: cursor with no total, and 12 new events at the top', h(Q.Pagination, { mode: 'cursor', label: 'Event pages', itemNoun: 'events', loaded: c[0].loaded, approximate: true, total: 48000, newCount: c[0].fresh, hasPrev: true, hasNext: c[0].seq > 1,
+        onShowNew: function () { c[1]({ seq: c[0].seq + c[0].fresh, loaded: c[0].loaded + c[0].fresh, fresh: 0 }); },
+        onPrev: function () { c[1](Object.assign({}, c[0], { seq: c[0].seq + 50 })); }, onNext: function () { c[1](Object.assign({}, c[0], { seq: c[0].seq - 50, loaded: c[0].loaded + 50 })); } })),
+      Section('Event log: load more, older events, no total', h(Q.Pagination, { mode: 'load-more', loaded: e[0], pageSize: 50, itemNoun: 'events', loadMoreLabel: 'Show older events', onLoadMore: function () { e[1](e[0] + 50); } })),
+      Section('Repos: load more', h(Q.Pagination, { mode: 'load-more', loaded: d[0], total: 12480, pageSize: 50, onLoadMore: function () { d[1](d[0] + 50); } })));
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script>
+</body>
+</html>

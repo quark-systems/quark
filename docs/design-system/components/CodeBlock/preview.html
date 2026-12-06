@@ -1,0 +1,17 @@
+<!-- @dsCard group="Records" height=420 subtitle="Event payload as JSON with copy; rule source with line numbers and a highlighted line" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>CodeBlock preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  var payload = { seq: 48131, type: 'radar.datastore.detected', source: 'build-agent', subject: 'acme-search', detail: { datastore: 'ExampleVectorDB', ring: 'assess', first_seen_in: 'pull/2041', confidence: 0.92 }, at: '2026-11-04T18:12:09Z' };
+  var rule = 'id: radar.datastore\nstate: observation\nwhen:\n  dependency.kind: datastore\n  ring.not_in: [adopt, trial]\nthen:\n  tier: 1\n  advise: architecture-board\n';
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-col', style: { maxWidth: '560px' } },
+    h(Q.CodeBlock, { title: 'payload · json', code: payload, maxHeight: 180 }),
+    h(Q.CodeBlock, { title: 'rule radar.datastore · yaml', code: rule, lineNumbers: true, highlightLines: [5] }),
+    h('p', { style: { margin: 0, color: 'var(--ink-2)' } }, 'Fired by ', h('code', { className: 'qs-code-inline' }, 'ring.not_in'), ' on the Assess ring.')));
+</script>
+</body>
+</html>

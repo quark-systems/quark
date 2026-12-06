@@ -1,0 +1,12 @@
+<!-- @dsCard group="Status" height=56 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>StatusDot preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row',style:{gap:'16px'}},['ok','busy','warn','danger','idle','agent'].map(function(s){return h('span',{key:s,style:{display:'inline-flex',gap:'6px',alignItems:'center'}},h(Q.StatusDot,{status:s}),s)})));
+</script>
+</body>
+</html>

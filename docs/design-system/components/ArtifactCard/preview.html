@@ -1,0 +1,15 @@
+<!-- @dsCard group="Library" height=230 subtitle="Pinned document, page by a worker, archived data" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-artifact-grid', style: { padding: '12px' } },
+    h(Q.ArtifactCard, { kind: 'doc', title: 'Library design', summary: 'How artifacts are stored, versioned and shown, with the decisions so far.', maker: 'Coordinator', version: 4, updated: '12m ago', pinned: true }),
+    h(Q.ArtifactCard, { kind: 'page', title: 'Release checklist dashboard', summary: 'Interactive page; runs sandboxed with no network.', maker: 'Build the release page', version: 2, updated: '1h ago' }),
+    h(Q.ArtifactCard, { kind: 'data', title: 'Token usage by model', maker: 'You', project: 'Acme Search', version: 1, updated: '3d ago', archived: true })));
+</script>
+</body>
+</html>

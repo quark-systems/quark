@@ -1,0 +1,414 @@
+import type { ReactNode, ButtonHTMLAttributes, InputHTMLAttributes, TextareaHTMLAttributes, SelectHTMLAttributes } from 'react';
+
+export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  /** primary: the one action this view is for. danger: Revoke, Demote, Reject. */
+  variant?: 'primary' | 'secondary' | 'ghost' | 'danger';
+  /** lg only for the primary button at the foot of a decision page. */
+  size?: 'md' | 'lg';
+  children: ReactNode;
+}
+
+export interface FilterChipProps { label: string; count?: number; selected?: boolean; onClick?: () => void; }
+
+export interface StatusDotProps {
+  status: 'ok' | 'busy' | 'warn' | 'danger' | 'idle' | 'agent';
+  /** Give a label only when no words beside the dot say the same thing. */
+  label?: string;
+}
+
+export interface BadgeProps { tone?: 'agent' | 'action' | 'neutral'; children: ReactNode; }
+
+export interface ProductMarkProps {
+  /** Which brand mark: the cell with its product figure. quark-systems is the parent brand. */
+  product: 'quark' | 'gluon' | 'quark-systems';
+  /** Default true. false keeps the name for screen readers only. */
+  showName?: boolean;
+  /** Default true: the mark in on-fill on a 22px product-colored tile. false: the bare mark in the product color. */
+  tile?: boolean;
+}
+
+export interface OptionCardProps {
+  name: string; value?: string; checked?: boolean;
+  title: string; description?: string;
+  /** Marks the option an agent or classifier recommends. */
+  recommended?: boolean;
+  /** One line, shown as "Why: ..." in agent purple. */
+  why?: string;
+}
+
+export interface FieldListProps { fields: { label: string; value: ReactNode }[]; }
+
+export interface AgentCalloutProps {
+  /** Uppercase label. Default "Needs your call". */
+  label?: string;
+  /** Mono meta line: record id and age. */
+  meta?: string;
+  title: string;
+  children?: ReactNode;
+  actions?: ReactNode[];
+}
+
+export interface EvidenceItem {
+  status?: StatusDotProps['status'];
+  text: string;
+  /** Where the event came from: source, subject, rule id or pack version. Shown in mono. */
+  source?: string;
+  value?: string;
+}
+export interface EvidenceListProps { items: EvidenceItem[]; label?: string; }
+
+export interface TierChipProps { tier: 0 | 1 | 2; compact?: boolean; }
+
+export interface RingChipProps { ring: 'adopt' | 'trial' | 'assess' | 'hold'; name?: string; }
+
+export interface RuleStateProps { state: 'guidance' | 'observation' | 'enforcement'; }
+
+export interface AiLabelProps { involvement: 'ai-drafted' | 'ai-assisted' | 'human-authored'; }
+
+export interface CountdownProps {
+  /** Window length. Default 72. */
+  totalHours?: number;
+  hoursLeft: number;
+  /** What happens when time runs out. */
+  note?: string;
+}
+
+export interface AccuracyMeterProps {
+  /** 0 to 1. */
+  falsePositiveRate: number;
+  /** The promotion bar, 0 to 1. Default 0.05. */
+  threshold?: number;
+  period?: string;
+  fired?: number; confirmed?: number; suppressed?: number; passed?: number;
+}
+
+export interface FieldProps {
+  /** Visible label. Every Gluon field has one; never rely on the placeholder. */
+  label?: string;
+  /** Keeps the label for screen readers only. For toolbar search and filter boxes with no room for one. */
+  hideLabel?: boolean;
+  /** Helper text under the control, tied to it with aria-describedby. */
+  helper?: string;
+  /** Error message. Shown with an icon under the control, replaces helper, sets aria-invalid. */
+  error?: string;
+  /** Marks the field invalid without a message (use when the message sits elsewhere). */
+  invalid?: boolean;
+  /** Adds the required marker and aria-required. */
+  required?: boolean;
+  /** Cap for the character count. The field does not truncate; over the cap the count and the field turn invalid. */
+  maxLength?: number;
+  /** Shows "n / max" (or "n") in mono under the control. */
+  showCount?: boolean;
+  value?: string;
+  defaultValue?: string;
+  id?: string;
+  className?: string;
+}
+
+export interface TextInputProps extends FieldProps, Omit<InputHTMLAttributes<HTMLInputElement>, 'size' | 'value' | 'defaultValue' | 'maxLength'> {
+  /** sm (30px) in toolbars beside filter chips; md (34px) in forms. */
+  size?: 'sm' | 'md';
+  /** Leading icon. search for search boxes, filter for filter fields. */
+  icon?: 'search' | 'filter';
+  /** Shows a clear button while the field has a value. */
+  clearable?: boolean;
+  onClear?: () => void;
+}
+
+export interface TextareaProps extends FieldProps, Omit<TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | 'defaultValue' | 'maxLength' | 'rows'> {
+  /** Starting height in lines. Default 3. */
+  rows?: number;
+  /** Grows with content up to this many px, then scrolls. Default 240. */
+  maxHeight?: number;
+}
+
+export type SortDir = 'asc' | 'desc';
+export interface SortState { key: string; dir: SortDir; }
+
+export interface TableColumn<Row = any> {
+  /** Field read from the row (and the sort key reported to onSortChange). */
+  key: string;
+  header: string;
+  /** text (default), number (right-aligned, tabular), date, status ({status,label} → StatusDot; {badge:true,tone,label} → Badge), chip (give render: RingChip, TierChip, RuleState), action (right-aligned Buttons; clicks do not open the row). */
+  type?: 'text' | 'number' | 'date' | 'status' | 'chip' | 'action';
+  /** Own renderer; required for chip and action. */
+  render?: (row: Row) => ReactNode;
+  /** Fixed width in px (or any CSS width). Omit for a flexible column that shares the remaining width. */
+  width?: number | string;
+  /** One line with an ellipsis; the full text is the cell's title (tooltip). */
+  truncate?: boolean;
+  /** Let long text wrap instead. */
+  wrap?: boolean;
+  /** Mono type for ids, sequence numbers and rule names. */
+  mono?: boolean;
+  /** ink at 500 weight: the column that names the row. */
+  primary?: boolean;
+  sortable?: boolean;
+  /** Screen-reader name for the sort button when the header is abbreviated. */
+  ariaLabel?: string;
+  headerTitle?: string;
+}
+
+export interface TableProps<Row = any> {
+  columns: TableColumn<Row>[];
+  /** Rows for this page, already sorted and filtered. The table never sorts data itself. */
+  rows: Row[];
+  /** Default row.id. */
+  rowKey?: (row: Row) => string | number;
+  /** Spoken name for a row's checkbox and disclosure. Default: the key. */
+  rowLabel?: (row: Row) => string;
+  /** Caption for screen readers, and the scroll region's name. */
+  label?: string;
+  density?: 'comfortable' | 'dense';
+  /** Current sort; null when unsorted. */
+  sort?: SortState | null;
+  /** Called with the next sort (asc → desc, and back to asc; null only with sortClears). */
+  onSortChange?: (sort: SortState | null) => void;
+  sortClears?: boolean;
+  /** Opens a detail area under the row. Its presence adds the disclosure column. */
+  renderDetail?: (row: Row) => ReactNode;
+  expandedKeys?: (string | number)[];
+  defaultExpandedKeys?: (string | number)[];
+  onExpandedChange?: (keys: (string | number)[]) => void;
+  /** Only one row open at a time. */
+  singleExpand?: boolean;
+  /** Rows the whole row opens on click or Enter instead of toggling detail. With rowHref, plain clicks come here (so a router can handle them) while modified and middle clicks open the href in a new tab. */
+  onRowClick?: (row: Row, event?: Event) => void;
+  /** Makes each row a link. The primary cell holds a real anchor (middle-click, "open in new tab", copy link); a click anywhere else on the row follows it, and ⌘/Ctrl/Shift-click or middle-click open a new tab. */
+  rowHref?: (row: Row) => string;
+  /** Adds the checkbox column, a select-all box and the "n selected" bar. */
+  selectable?: boolean;
+  selectedKeys?: (string | number)[];
+  onSelectionChange?: (keys: (string | number)[]) => void;
+  /** Buttons shown in the selection bar. */
+  selectionActions?: ReactNode;
+  isRowDisabled?: (row: Row) => boolean;
+  /** Pins the first data column while scrolling sideways. */
+  stickyFirstColumn?: boolean;
+  /** Scroll inside the table at this height; the header stays in view. Required for virtualize. */
+  maxHeight?: number;
+  /** Windowed rendering for large sets. Rows must be one height (45 comfortable, 35 dense) and expanded detail a fixed detailHeight. */
+  virtualize?: { rowHeight?: number; overscan?: number; detailHeight?: number } | boolean;
+  /** Width each flexible column is guaranteed before the box scrolls sideways. Default 160. */
+  flexMinWidth?: number;
+  /** Total rows when more exist than are rendered (aria-rowcount). */
+  rowCount?: number;
+  state?: 'ready' | 'loading' | 'empty' | 'no-matches' | 'error';
+  skeletonRows?: number;
+  emptyTitle?: string;
+  emptyMessage?: string;
+  emptyAction?: ReactNode;
+  errorTitle?: string;
+  errorMessage?: string;
+  onRetry?: () => void;
+  retryLabel?: string;
+  id?: string;
+  className?: string;
+}
+
+export interface PaginationProps {
+  /** pages: prev/next with page numbers and a size selector. cursor: earlier/later only. load-more: one button that appends. */
+  mode?: 'pages' | 'cursor' | 'load-more';
+  /** Labels the nav landmark. Default "Pagination" / "More rows". */
+  label?: string;
+  page?: number;
+  pageSize?: number;
+  /** Default [25, 50, 100]. */
+  pageSizes?: number[];
+  /** Omit when unknown: the label then reads "Showing 26–50" with no total and Next stays enabled until hasNext is false. */
+  total?: number;
+  /** Reads "of about N". */
+  approximate?: boolean;
+  /** Override the derived prev/next availability (cursor mode needs these). */
+  hasPrev?: boolean;
+  hasNext?: boolean;
+  loading?: boolean;
+  onPageChange?: (page: number) => void;
+  onPageSizeChange?: (size: number) => void;
+  sizeLabel?: string;
+  /** cursor mode */
+  onPrev?: () => void;
+  onNext?: () => void;
+  prevLabel?: string;
+  nextLabel?: string;
+  /** cursor mode: what the status reads, e.g. "seq 48,120 – 48,169". Takes precedence over loaded. */
+  statusText?: string;
+  pageCount?: number;
+  /** Noun for counts: "events", "records". Default "rows". */
+  itemNoun?: string;
+  /** cursor mode: rows arrived at the top since the person last looked. Shows a "Show n new events" pill; onShowNew jumps to the latest. */
+  newCount?: number;
+  onShowNew?: () => void;
+  newLabel?: (n: number) => string;
+  /** load-more and cursor modes: rows loaded so far. In cursor mode with no total this reads "N events loaded"; with total (or approximate) "N of about M events". */
+  loaded?: number;
+  onLoadMore?: () => void;
+  /** load-more button text; default "Show the next N". A function receives N. */
+  loadMoreLabel?: string | ((n: number) => string);
+}
+
+export interface SelectOption { value: string; label: string; disabled?: boolean; }
+export interface SelectProps extends FieldProps, Omit<SelectHTMLAttributes<HTMLSelectElement>, 'size' | 'value' | 'defaultValue'> {
+  options: (SelectOption | string)[];
+  /** First, empty option. Disabled (unchoosable) when the field is required. */
+  placeholder?: string;
+  /** sm (30px) in toolbars; md (34px) in forms. */
+  size?: 'sm' | 'md';
+}
+
+export interface CodeBlockProps {
+  /** A string, or any value to show as pretty-printed JSON. */
+  code: string | object;
+  /** Shown in the head row in mono, e.g. "payload · json". */
+  title?: string;
+  language?: string;
+  /** Default true. */
+  copy?: boolean;
+  lineNumbers?: boolean;
+  /** 1-based lines to tint with action-tint (needs lineNumbers). */
+  highlightLines?: number[];
+  /** Wrap long lines instead of scrolling sideways. */
+  wrap?: boolean;
+  /** Scroll inside the block past this many px. */
+  maxHeight?: number;
+  label?: string;
+  className?: string;
+}
+
+export interface DrawerProps {
+  /** Default true; false renders nothing. */
+  open?: boolean;
+  /** inline: a right rail inside the page layout (role complementary). overlay: floats over the page with a scrim, modal, Escape and scrim click close it. */
+  mode?: 'inline' | 'overlay';
+  title: string;
+  /** Mono line above the title: an id, a sequence number, a rule name. */
+  eyebrow?: string;
+  children?: ReactNode;
+  /** Buttons at the foot. */
+  footer?: ReactNode;
+  onClose?: () => void;
+  closeLabel?: string;
+  /** Record navigation arrows in the head. */
+  onPrev?: () => void;
+  onNext?: () => void;
+  prevLabel?: string;
+  nextLabel?: string;
+  /** Override the drawer-width token for this one. */
+  width?: number;
+  /** Focus the title on open (default true) and return focus on close (default true). */
+  autoFocus?: boolean;
+  returnFocus?: boolean;
+  id?: string;
+  className?: string;
+}
+
+/** One of the 16px stroke glyphs. Same set as the app's ui/Icon.tsx. */
+export type IconName = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file' | 'pin' | 'download' | 'expand' | 'collapse' | 'compare'
+  | 'comment' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
+  | 'decision' | 'worker' | 'pull-request';
+
+export interface IconProps {
+  name: IconName;
+  /** Pixels, default 16. */
+  size?: number;
+  /** Names the icon for screen readers; without it the icon is decorative (aria-hidden). */
+  label?: string;
+  className?: string;
+}
+
+export interface IconButtonProps {
+  /** Required: becomes aria-label and the tooltip. */
+  label: string;
+  icon?: IconName;
+  /** Default ghost (the app's quiet). */
+  variant?: 'secondary' | 'ghost' | 'danger';
+  disabled?: boolean;
+  onClick?: () => void;
+  /** A custom glyph in place of `icon`. */
+  children?: ReactNode;
+  className?: string;
+}
+
+export interface Segment { value: string; label: string; icon?: IconName; /** Show only the icon; label stays as its name. */ iconOnly?: boolean }
+export interface SegmentedControlProps {
+  /** Names the group, e.g. "View". */
+  label: string;
+  segments: Segment[];
+  value?: string;
+  defaultValue?: string;
+  onChange?: (value: string) => void;
+  className?: string;
+}
+
+export interface Tab { value: string; label: string; icon?: IconName; count?: number; /** Shows a close button; Delete closes it from the keyboard. */ closable?: boolean }
+export interface TabsProps {
+  label: string;
+  tabs: Tab[];
+  value?: string;
+  defaultValue?: string;
+  onChange?: (value: string) => void;
+  onClose?: (value: string) => void;
+  /** pill: the project panel's tabs (Issues, Library, open artifacts, workers). underline: views inside one panel. Default pill. */
+  variant?: 'pill' | 'underline';
+  className?: string;
+}
+
+export type LibraryKind = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file';
+
+export interface KindMarkProps { kind: LibraryKind; /** Square size in px, default 28; the glyph is 57% of it. */ size?: number }
+
+export interface ArtifactCardProps {
+  kind: LibraryKind;
+  title: ReactNode;
+  summary?: ReactNode;
+  /** Who made it, in words: "Coordinator", a worker's task, "You". */
+  maker: string;
+  /** The project's name, when the list spans projects. */
+  project?: string;
+  version: number;
+  /** When it last changed, in words ("4m ago"). */
+  updated: string;
+  pinned?: boolean;
+  archived?: boolean;
+  href?: string;
+  onOpen?: () => void;
+  className?: string;
+}
+
+export interface ObjectRefProps {
+  kind: 'decision' | 'worker' | 'pull-request' | 'artifact';
+  /** Short handle: D-14, #95, or for an artifact "Document · v3". */
+  tag?: string;
+  title: ReactNode;
+  status?: { label: string; tone: 'ok' | 'busy' | 'warn' | 'danger' | 'idle' | 'agent' };
+  /** One line under the title: an artifact's change note. */
+  summary?: ReactNode;
+  href?: string;
+  /** Buttons under the card, e.g. Open and Compare for an artifact. */
+  actions?: ReactNode;
+  className?: string;
+}
+
+export interface ProseProps { children?: ReactNode; className?: string }
+
+export interface Comment {
+  id?: string;
+  author: string;
+  when?: string;
+  /** The text in the artifact the comment is anchored to. */
+  quote?: string;
+  body: ReactNode;
+  /** open (not sent yet), sent (to the coordinator or a worker), resolved. */
+  state?: 'open' | 'sent' | 'resolved';
+  /** The agent's note on resolving it. */
+  resolution?: ReactNode;
+  actions?: ReactNode;
+}
+export interface CommentThreadProps {
+  comments?: Comment[];
+  /** The new-comment form: the quoted selection, a Textarea, and Send buttons. */
+  draft?: { quote?: string; field: ReactNode; actions: ReactNode };
+  emptyText?: string;
+  label?: string;
+  className?: string;
+}

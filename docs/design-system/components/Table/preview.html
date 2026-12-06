@@ -1,0 +1,41 @@
+<!-- @dsCard group="Lists" height=1060 subtitle="Repos list: sorting, expanded row, selection, dense; loading, empty, no matches and error" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Table preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, useState = React.useState;
+  var OWNERS = ['Priya Nair', 'Tom Okafor', 'Lena Fischer', 'Diego Ruiz', 'Mei Chen'], PRODUCTS = ['Search', 'Billing', 'Platform', 'Mobile'];
+  var STATUS = [['ok', 'Tracked'], ['busy', 'Scanning'], ['warn', 'Stale'], ['idle', 'Excluded']];
+  var REASONS = ['Deploys to prod', 'Owns a public API', 'Archived repository, no longer deployed anywhere in prod', 'Pinned by Priya Nair', 'Fork of acme-core', 'Calls the billing API directly'];
+  var rows = []; for (var i = 0; i < 200; i++) { var s = STATUS[(i * 7) % 4]; rows.push({ id: 'r' + i, repo: 'acme-' + ['search', 'billing', 'gateway', 'web', 'ios', 'ledger', 'events', 'auth'][i % 8] + '-' + (i + 1), status: { status: s[0], label: s[1] }, reason: REASONS[(i * 5) % 6], activity: new Date(2026, 9, 30 - (i % 28), 9 + i % 9, (i * 11) % 60), owner: OWNERS[i % 5], product: PRODUCTS[(i * 3) % 4], commits: 2 + (i * 37) % 900, ring: ['adopt', 'trial', 'assess', 'hold'][i % 4], tier: i % 3 }); }
+  var columns = [
+    { key: 'repo', header: 'Repository', primary: true, mono: true, sortable: true, width: 200, truncate: true },
+    { key: 'status', header: 'Status', type: 'status', width: 120, sortable: true },
+    { key: 'reason', header: 'Reason', truncate: true },
+    { key: 'ring', header: 'Ring', type: 'chip', width: 110, render: function (r) { return h(Q.RingChip, { ring: r.ring }); } },
+    { key: 'commits', header: 'Commits', type: 'number', width: 110, sortable: true, headerTitle: 'Commits in the last 90 days' },
+    { key: 'activity', header: 'Last activity', type: 'date', width: 150, sortable: true, render: function (r) { return r.activity.toLocaleDateString('en-US', { month: 'short', day: 'numeric' }) + ' · ' + r.activity.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' }); } },
+    { key: 'owner', header: 'Owner', width: 120, truncate: true },
+    { key: 'actions', header: 'Actions', type: 'action', width: 150, ariaLabel: 'Actions', render: function (r) { return [h(Q.Button, { key: 'p', variant: 'ghost', style: { height: 28, padding: '0 8px' } }, 'Pin'), h(Q.Button, { key: 'x', variant: 'ghost', style: { height: 28, padding: '0 8px' } }, 'Exclude')]; } }
+  ];
+  function detail(r) { return h(Q.FieldList, { fields: [{ label: 'Tier', value: h(Q.TierChip, { tier: r.tier }) }, { label: 'Product', value: r.product }, { label: 'Why tracked', value: r.reason }, { label: 'Rule', value: h('span', { className: 'qs-mono' }, 'radar.repo.' + r.ring) }] }); }
+  function App() {
+    var sortSt = useState({ key: 'activity', dir: 'desc' }), sort = sortSt[0];
+    var sorted = rows.slice().sort(function (a, b) { var k = sort.key, va = k === 'status' ? a.status.label : a[k], vb = k === 'status' ? b.status.label : b[k]; var c = va < vb ? -1 : va > vb ? 1 : 0; return sort.dir === 'asc' ? c : -c; });
+    var common = { columns: columns, rowKey: function (r) { return r.id; }, rowLabel: function (r) { return r.repo; }, label: 'Tracked repositories', sort: sort, onSortChange: sortSt[1], renderDetail: detail, selectable: true, stickyFirstColumn: true, isRowDisabled: function (r) { return r.status.label === 'Excluded'; } };
+    function Section(title, child) { return h('div', { className: 'qs-col', style: { padding: 0, gap: 6 } }, h('span', { className: 'qs-label' }, title), child); }
+    return h('div', { className: 'qs-col', style: { gap: 18 } },
+      Section('200 rows, windowed inside 300px, one row open, one selected', h(Q.Table, Object.assign({}, common, { rows: sorted, maxHeight: 300, virtualize: { detailHeight: 140 }, defaultExpandedKeys: [sorted[1].id], selectedKeys: undefined, selectionActions: h(Q.Button, { variant: 'secondary' }, 'Exclude selected') }))),
+      Section('Dense, rows as links (the name is a real anchor: middle-click opens a tab)', h(Q.Table, { columns: columns.slice(0, 6), rows: sorted.slice(0, 4), density: 'dense', label: 'Dense sample', sort: sort, onSortChange: sortSt[1], rowHref: function (r) { return '#/repos/' + r.id; } })),
+      h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 12 } },
+        Section('Loading', h(Q.Table, { columns: columns.slice(0, 3), rows: [], state: 'loading', skeletonRows: 3, label: 'Loading sample' })),
+        Section('Empty', h(Q.Table, { columns: columns.slice(0, 3), rows: [], state: 'empty', label: 'Empty sample', emptyTitle: 'No repositories tracked yet', emptyMessage: 'Connect a source in Settings and the radar fills in.', emptyAction: h(Q.Button, { variant: 'secondary' }, 'Add a connector') })),
+        Section('No matches', h(Q.Table, { columns: columns.slice(0, 3), rows: [], state: 'no-matches', label: 'No-match sample', emptyAction: h(Q.FilterChip, { label: 'Clear filters' }) })),
+        Section('Error', h(Q.Table, { columns: columns.slice(0, 3), rows: [], state: 'error', label: 'Error sample', errorMessage: 'The radar service did not answer in 10 seconds.', onRetry: function () {} }))));
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script>
+</body>
+</html>

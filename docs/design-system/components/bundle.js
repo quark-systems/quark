@@ -1,0 +1,718 @@
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"}]} */
+(function () {
+  var h = window.React.createElement;
+  var F = window.React.Fragment;
+  function cx() { return Array.prototype.filter.call(arguments, Boolean).join(' '); }
+  function rest(props, omit) { var o = {}; for (var k in props) if (omit.indexOf(k) < 0) o[k] = props[k]; return o; }
+
+  function Button(p) {
+    var variant = p.variant || 'secondary';
+    return h('button', Object.assign({ type: 'button' }, rest(p, ['variant', 'size', 'className', 'children']), {
+      className: cx('qs-btn', 'qs-btn-' + variant, p.size === 'lg' && 'qs-btn-lg', p.className)
+    }), p.children);
+  }
+
+  function FilterChip(p) {
+    return h('button', { type: 'button', className: 'qs-chip', 'aria-pressed': p.selected ? 'true' : 'false', onClick: p.onClick },
+      p.label, p.count != null ? h('span', { className: 'qs-chip-count' }, p.count) : null);
+  }
+
+  function StatusDot(p) {
+    return h('span', { className: 'qs-dot qs-dot-' + (p.status || 'idle'), role: p.label ? 'img' : undefined, 'aria-label': p.label, 'aria-hidden': p.label ? undefined : 'true' });
+  }
+
+  function Badge(p) { return h('span', { className: 'qs-badge qs-badge-' + (p.tone || 'neutral') }, p.children); }
+
+  // Brand cell marks, small-size drawings (the Logos assets' -small files), in currentColor.
+  var MARK_FRAME = 'M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40';
+  var MARK_FIGURES = {
+    'quark-systems': [['circle', { cx: 50, cy: 50, r: 14 }]],
+    quark: [['circle', { cx: 40, cy: 60, r: 11 }], ['circle', { cx: 80, cy: 20, r: 13 }]],
+    gluon: [['path', { d: 'M36 36 H64 V64 H36 Z', fill: 'none', stroke: 'currentColor', strokeWidth: 11, strokeLinejoin: 'round' }]]
+  };
+  var MARK_NAMES = { 'quark-systems': 'Quark Systems', quark: 'Quark', gluon: 'Gluon' };
+  function MarkGlyph(p) {
+    var figs = MARK_FIGURES[p.product] || MARK_FIGURES.gluon;
+    return h('svg', { width: p.size, height: p.size, viewBox: '0 0 100 100', 'aria-hidden': 'true', focusable: 'false' },
+      h('path', { d: MARK_FRAME, fill: 'none', stroke: 'currentColor', strokeWidth: 15, strokeLinejoin: 'round' }),
+      figs.map(function (f, i) { return h(f[0], Object.assign({ key: i, fill: 'currentColor' }, f[1])); }));
+  }
+  function ProductMark(p) {
+    var product = MARK_NAMES[p.product] ? p.product : 'gluon';
+    var name = MARK_NAMES[product];
+    var tile = p.tile !== false;
+    return h('span', { className: cx('qs-mark', 'qs-mark-' + product, !tile && 'qs-mark-bare') },
+      tile ? h('span', { className: 'qs-mark-tile', 'aria-hidden': 'true' }, h(MarkGlyph, { product: product, size: 15 }))
+           : h('span', { className: 'qs-mark-glyph', 'aria-hidden': 'true' }, h(MarkGlyph, { product: product, size: 18 })),
+      p.showName === false ? h('span', { className: 'qs-sr' }, name) : h('span', null, name));
+  }
+
+  function OptionCard(p) {
+    return h('label', { className: 'qs-option' },
+      h('input', { type: 'radio', name: p.name, value: p.value, defaultChecked: p.checked }),
+      h('span', { className: 'qs-option-body' },
+        h('span', { className: 'qs-option-name' }, p.title, p.recommended ? h(Badge, { tone: 'agent' }, 'Recommended') : null),
+        p.description ? h('span', { className: 'qs-option-desc' }, p.description) : null,
+        p.why ? h('span', { className: 'qs-option-why' }, 'Why: ' + p.why) : null));
+  }
+
+  function FieldList(p) {
+    return h('dl', { className: 'qs-fields' }, (p.fields || []).map(function (f, i) {
+      return h(F, { key: i }, h('dt', null, f.label), h('dd', null, f.value));
+    }));
+  }
+
+  function AgentCallout(p) {
+    return h('section', { className: 'qs-callout', 'aria-label': p.label || 'Needs your call' },
+      h('div', { className: 'qs-callout-head' }, h('span', { className: 'qs-label' }, p.label || 'Needs your call'), p.meta ? h('span', { className: 'qs-mono' }, p.meta) : null),
+      h('span', { className: 'qs-callout-title' }, p.title),
+      p.children,
+      p.actions ? h('div', { className: 'qs-callout-actions' }, p.actions) : null);
+  }
+
+  function EvidenceList(p) {
+    return h('ul', { className: 'qs-evidence', style: { listStyle: 'none', margin: 0, padding: 0 }, 'aria-label': p.label || 'Evidence' }, (p.items || []).map(function (it, i) {
+      return h('li', { key: i, className: 'qs-evidence-row' },
+        h(StatusDot, { status: it.status || 'idle' }),
+        h('span', { className: 'qs-evidence-text' }, it.text, it.source ? h('span', { className: 'qs-evidence-src' }, it.source) : null),
+        it.value ? h('span', { className: 'qs-evidence-value' }, it.value) : null);
+    }));
+  }
+
+  var TIER_NAMES = ['Cleared', 'Advice', 'Board'];
+  function TierChip(p) {
+    var t = Math.max(0, Math.min(2, p.tier | 0));
+    return h('span', { className: 'qs-tier qs-tier-' + t },
+      h('span', { className: 'qs-tier-num' }, 'T' + t), p.compact ? null : TIER_NAMES[t]);
+  }
+
+  var RINGS = ['adopt', 'trial', 'assess', 'hold'];
+  function RingChip(p) {
+    var ring = RINGS.indexOf(p.ring) >= 0 ? p.ring : 'assess';
+    var idx = RINGS.indexOf(ring);
+    // Radar position as a glyph: center dot = Adopt, then rings outward to Hold. The active one is colored.
+    var glyph = h('svg', { width: 18, height: 18, viewBox: '0 0 18 18', 'aria-hidden': 'true' },
+      h('circle', { cx: 9, cy: 9, r: 2.2, className: idx === 0 ? 'r-on' : 'r-off', strokeWidth: 1 }),
+      [4.4, 6.2, 8].map(function (r, i) {
+        return h('circle', { key: i, cx: 9, cy: 9, r: r, fill: 'none', className: idx === i + 1 ? 'r-ring' : 'r-off', strokeWidth: idx === i + 1 ? 1.8 : 1 });
+      }));
+    return h('span', { className: 'qs-ring qs-ring-' + ring }, glyph, ring.charAt(0).toUpperCase() + ring.slice(1), p.name ? h('span', { style: { color: 'var(--ink-4)' } }, '· ' + p.name) : null);
+  }
+
+  var STATES = ['guidance', 'observation', 'enforcement'];
+  function RuleState(p) {
+    var s = STATES.indexOf(p.state) >= 0 ? p.state : 'guidance';
+    var n = STATES.indexOf(s) + 1;
+    return h('span', { className: 'qs-rule qs-rule-' + s },
+      h('span', { className: 'qs-pips', 'aria-hidden': 'true' }, [0, 1, 2].map(function (i) { return h('span', { key: i, className: cx('qs-pip', i < n && 'qs-pip-on') }); })),
+      s.charAt(0).toUpperCase() + s.slice(1));
+  }
+
+  var AI = { 'ai-drafted': ['drafted', 'AI-drafted'], 'ai-assisted': ['assisted', 'AI-assisted'], 'human-authored': ['human', 'Human-authored'] };
+  function AiLabel(p) {
+    var a = AI[p.involvement] || AI['human-authored'];
+    return h('span', { className: 'qs-ai qs-ai-' + a[0] }, a[1]);
+  }
+
+  function Countdown(p) {
+    var total = p.totalHours || 72, left = Math.max(0, p.hoursLeft == null ? total : p.hoursLeft);
+    var pct = Math.round(100 * (total - left) / total);
+    var leftText = left >= 24 ? Math.floor(left / 24) + 'd ' + (left % 24) + 'h' : left + 'h';
+    return h('div', { className: cx('qs-clock', left <= total / 6 && 'qs-clock-soon') },
+      h('div', { className: 'qs-clock-top' }, h('span', { className: 'qs-clock-left' }, leftText + ' left'), h('span', { className: 'qs-clock-of' }, 'of ' + (total >= 48 && total % 24 === 0 ? total / 24 + ' days' : total + 'h'))),
+      h('div', { className: 'qs-clock-bar', role: 'progressbar', 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': pct, 'aria-label': 'Time used' }, h('div', { className: 'qs-clock-fill', style: { width: pct + '%' } })),
+      p.note ? h('span', { className: 'qs-clock-note' }, p.note) : null);
+  }
+
+  function AccuracyMeter(p) {
+    var fp = p.falsePositiveRate || 0, th = p.threshold || 0.05, scale = Math.max(th * 2.5, fp * 1.2);
+    var pass = fp <= th;
+    var pctText = function (x) { return (Math.round(x * 1000) / 10) + '%'; };
+    return h('div', { className: cx('qs-acc', pass ? 'qs-acc-pass' : 'qs-acc-fail') },
+      h('div', { className: 'qs-acc-head' },
+        h('span', { className: 'qs-acc-rate' }, pctText(fp)),
+        h('span', { style: { color: 'var(--ink-3)', flexGrow: 1 } }, 'false positives over ' + (p.period || 'the last quarter')),
+        h('span', { className: 'qs-acc-verdict' }, pass ? 'Under the ' + pctText(th) + ' bar' : 'Over the ' + pctText(th) + ' bar')),
+      h('div', { className: 'qs-acc-track', role: 'img', 'aria-label': 'False-positive rate ' + pctText(fp) + ' against a ' + pctText(th) + ' threshold' },
+        h('div', { className: 'qs-acc-fill', style: { width: Math.min(100, 100 * fp / scale) + '%' } }),
+        h('div', { className: 'qs-acc-threshold', style: { left: (100 * th / scale) + '%' } })),
+      h('div', { className: 'qs-acc-counts' },
+        h('span', null, h('b', null, p.fired || 0), ' fired'),
+        h('span', null, h('b', null, p.confirmed || 0), ' confirmed'),
+        h('span', null, h('b', null, p.suppressed || 0), ' suppressed'),
+        h('span', null, h('b', null, p.passed || 0), ' passed')));
+  }
+
+  /* TextInput / Textarea. One wrapper builds the label, control and foot; the control differs. */
+  var ICONS = {
+    search: h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+      h('circle', { cx: 11, cy: 11, r: 6.5 }), h('path', { d: 'M20 20l-4.2-4.2' })),
+    filter: h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+      h('path', { d: 'M4 6h16M7 12h10M10 18h4' })),
+    clear: h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+      h('path', { d: 'M7 7l10 10M17 7L7 17' })),
+    error: h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' },
+      h('circle', { cx: 12, cy: 12, r: 8.5 }), h('path', { d: 'M12 8v5M12 16h.01' }))
+  };
+  var FIELD_KEYS = ['label', 'helper', 'error', 'required', 'maxLength', 'showCount', 'icon', 'clearable', 'onClear', 'size', 'className', 'id', 'value', 'defaultValue', 'onChange', 'invalid', 'maxHeight', 'rows', 'hideLabel'];
+
+  function useFieldValue(p) {
+    var controlled = p.value !== undefined;
+    var st = window.React.useState(p.defaultValue == null ? '' : String(p.defaultValue));
+    var value = controlled ? String(p.value == null ? '' : p.value) : st[0];
+    function set(v, e) { if (!controlled) st[1](v); if (p.onChange) p.onChange(e); }
+    return [value, set];
+  }
+
+  function Field(p, control, value) {
+    var id = p.id || 'qs-field-' + window.React.useId().replace(/:/g, '');
+    var helpId = id + '-help', errId = id + '-err', countId = id + '-count';
+    var over = p.maxLength != null && value.length > p.maxLength;
+    var invalid = !!p.error || !!p.invalid || over;
+    var described = [p.helper && helpId, p.error && errId, p.showCount && countId].filter(Boolean).join(' ') || undefined;
+    var ids = { id: id, invalid: invalid, described: described };
+    var foot = (p.helper || p.error || p.showCount) ? h('div', { className: 'qs-field-foot' },
+      p.error ? h('span', { className: 'qs-field-error', id: errId, role: 'alert' }, ICONS.error, h('span', null, p.error))
+        : (p.helper ? h('span', { className: 'qs-field-help', id: helpId }, p.helper) : null),
+      p.showCount ? h('span', { className: cx('qs-field-count', over && 'qs-field-count-over'), id: countId, 'aria-live': 'polite' },
+        p.maxLength != null ? value.length + ' / ' + p.maxLength : String(value.length)) : null) : null;
+    return h('div', { className: cx('qs-field', p.size === 'sm' && 'qs-field-sm', p.icon && 'qs-field-icon', p.clearable && 'qs-field-clearable', p.className) },
+      p.label ? h('label', { className: cx('qs-field-label', p.hideLabel && 'qs-sr'), htmlFor: id }, p.label,
+        p.required ? h('span', { className: 'qs-field-req', 'aria-hidden': 'true' }, '*') : null) : null,
+      control(ids), foot);
+  }
+
+  function TextInput(p) {
+    var vs = useFieldValue(p), value = vs[0], set = vs[1];
+    var ref = window.React.useRef(null);
+    return Field(p, function (ids) {
+      return h('div', { className: 'qs-field-wrap' },
+        p.icon ? h('span', { className: 'qs-field-lead' }, ICONS[p.icon] || ICONS.search) : null,
+        h('input', Object.assign({ type: 'text' }, rest(p, FIELD_KEYS), {
+          ref: ref, id: ids.id, className: 'qs-input', value: value,
+          required: p.required || undefined, 'aria-invalid': ids.invalid ? 'true' : undefined,
+          'aria-describedby': ids.described, 'aria-required': p.required ? 'true' : undefined,
+          onChange: function (e) { set(e.target.value, e); }
+        })),
+        p.clearable && value && !p.disabled && !p.readOnly ? h('button', {
+          type: 'button', className: 'qs-field-clear', 'aria-label': 'Clear ' + (p.label || 'field'),
+          onClick: function () { set('', null); if (p.onClear) p.onClear(); if (ref.current) ref.current.focus(); }
+        }, ICONS.clear) : null);
+    }, value);
+  }
+
+  function Textarea(p) {
+    var vs = useFieldValue(p), value = vs[0], set = vs[1];
+    var ref = window.React.useRef(null);
+    var maxH = p.maxHeight || 240;
+    var atMax = window.React.useState(false);
+    function grow() {
+      var el = ref.current; if (!el) return;
+      el.style.height = 'auto';
+      var next = Math.min(el.scrollHeight + 2, maxH);
+      el.style.height = next + 'px';
+      atMax[1](el.scrollHeight + 2 > maxH);
+    }
+    window.React.useLayoutEffect(grow, [value, maxH]);
+    return Field(p, function (ids) {
+      return h('textarea', Object.assign({ rows: p.rows || 3 }, rest(p, FIELD_KEYS), {
+        ref: ref, id: ids.id, className: cx('qs-input', 'qs-textarea', atMax[0] && 'qs-textarea-max'), value: value,
+        required: p.required || undefined, 'aria-invalid': ids.invalid ? 'true' : undefined,
+        'aria-describedby': ids.described, 'aria-required': p.required ? 'true' : undefined,
+        onChange: function (e) { set(e.target.value, e); }
+      }));
+    }, value);
+  }
+
+  /* Table. Renders rows as given: sorting, paging and filtering are the consumer's; the table reports sort changes. */
+  var R = window.React;
+  function icon(d, extra) { return h('svg', Object.assign({ viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, extra), h('path', { d: d })); }
+  var TICONS = {
+    chevron: icon('M9 6l6 6-6 6'), up: icon('M12 18V6M7 11l5-5 5 5'), down: icon('M12 6v12M7 13l5 5 5-5'), both: icon('M8 10l4-4 4 4M8 14l4 4 4-4'),
+    prev: icon('M15 6l-6 6 6 6'), next: icon('M9 6l6 6-6 6'), error: h('svg', { viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true' }, h('circle', { cx: 12, cy: 12, r: 8.5 }), h('path', { d: 'M12 8v5M12 16h.01' }))
+  };
+  function useControlled(value, initial, onChange) {
+    var st = R.useState(initial);
+    var v = value !== undefined ? value : st[0];
+    return [v, function (next) { if (value === undefined) st[1](next); if (onChange) onChange(next); }];
+  }
+  function fmtNum(n) { return typeof n === 'number' ? n.toLocaleString() : n; }
+
+  function Cell(col, row, disabled) {
+    var v = row[col.key];
+    if (col.render) return col.render(row);
+    if (col.type === 'number') return fmtNum(v);
+    if (col.type === 'date') return v instanceof Date ? v.toLocaleString() : v;
+    if (col.type === 'status') {
+      if (v && typeof v === 'object') return h('span', { className: 'qs-status-cell' }, v.badge ? h(Badge, { tone: v.tone || 'neutral' }, v.label) : h(StatusDot, { status: v.status || 'idle' }), v.badge ? null : v.label);
+      return v;
+    }
+    return v;
+  }
+
+  function Table(p) {
+    var cols = p.columns || [], rows = p.rows || [];
+    var rowKey = p.rowKey || function (r) { return r.id; };
+    var exp = useControlled(p.expandedKeys, p.defaultExpandedKeys || [], p.onExpandedChange), expanded = exp[0], setExpanded = exp[1];
+    var sel = useControlled(p.selectedKeys, [], p.onSelectionChange), selected = sel[0], setSelected = sel[1];
+    var id = p.id || 'qs-table-' + R.useId().replace(/:/g, '');
+    var expandable = !!p.renderDetail, selectable = !!p.selectable, state = p.state || 'ready';
+    var disabledFn = p.isRowDisabled || function () { return false; };
+    var wrapRef = R.useRef(null);
+    var scrollTop = R.useState(0);
+    var vh = R.useState(p.maxHeight || 0);
+    var virt = p.virtualize && p.maxHeight && state === 'ready';
+    var wrapW = R.useState(0);
+    R.useEffect(function () {
+      var el = wrapRef.current; if (!el || typeof ResizeObserver === 'undefined') return;
+      var ro = new ResizeObserver(function () { wrapW[1](el.clientWidth); }); ro.observe(el); wrapW[1](el.clientWidth);
+      return function () { ro.disconnect(); };
+    }, []);
+    R.useEffect(function () {
+      if (!virt || !wrapRef.current) return;
+      var el = wrapRef.current;
+      function onScroll() { scrollTop[1](el.scrollTop); vh[1](el.clientHeight); }
+      onScroll(); el.addEventListener('scroll', onScroll, { passive: true });
+      return function () { el.removeEventListener('scroll', onScroll); };
+    }, [virt]);
+
+    var selectableKeys = rows.filter(function (r) { return !disabledFn(r); }).map(rowKey);
+    var allSelected = selectableKeys.length > 0 && selectableKeys.every(function (k) { return selected.indexOf(k) >= 0; });
+    var someSelected = !allSelected && selected.length > 0;
+    var allRef = R.useRef(null);
+    R.useEffect(function () { if (allRef.current) allRef.current.indeterminate = someSelected; }, [someSelected]);
+    function toggleAll() { setSelected(allSelected ? [] : selectableKeys.slice()); }
+    function toggleRow(k) { setSelected(selected.indexOf(k) >= 0 ? selected.filter(function (x) { return x !== k; }) : selected.concat([k])); }
+    function toggleExpand(k) { setExpanded(expanded.indexOf(k) >= 0 ? expanded.filter(function (x) { return x !== k; }) : (p.singleExpand ? [k] : expanded.concat([k]))); }
+    function sortFor(col) {
+      if (!col.sortable) return null;
+      var active = p.sort && p.sort.key === col.key;
+      return { active: active, dir: active ? p.sort.dir : null };
+    }
+    function onSort(col) {
+      var s = sortFor(col);
+      var next = { key: col.key, dir: s.active && s.dir === 'asc' ? 'desc' : (s.active && s.dir === 'desc' && p.sortClears ? null : 'asc') };
+      if (p.onSortChange) p.onSortChange(next.dir ? next : null);
+    }
+
+    var leadCols = (expandable ? 1 : 0) + (selectable ? 1 : 0);
+    var nCols = cols.length + leadCols;
+    var pinIndex = p.stickyFirstColumn ? 0 : -1;
+    var linkCol = 0; for (var ci = 0; ci < cols.length; ci++) if (cols[ci].primary) { linkCol = ci; break; }
+
+    // Column widths via colgroup: fixed px, or flexible (auto). table-layout is fixed, so "flex" columns share the rest.
+    var fixedW = (expandable ? 36 : 0) + (selectable ? 40 : 0), flexN = 0;
+    cols.forEach(function (c) { if (typeof c.width === 'number') fixedW += c.width; else if (!c.width) flexN++; });
+    var minW = fixedW + flexN * (p.flexMinWidth || 160);
+    var colgroup = h('colgroup', null,
+      expandable ? h('col', { style: { width: '36px' } }) : null,
+      selectable ? h('col', { style: { width: '40px' } }) : null,
+      cols.map(function (c, i) { return h('col', { key: i, style: c.width ? { width: typeof c.width === 'number' ? c.width + 'px' : c.width } : undefined }); }));
+
+    var head = h('thead', null, h('tr', null,
+      expandable ? h('th', { scope: 'col', className: 'qs-th-expand' }, h('span', { className: 'qs-sr' }, 'Details')) : null,
+      selectable ? h('th', { scope: 'col', className: 'qs-th-select' },
+        h('input', { ref: allRef, type: 'checkbox', checked: allSelected, onChange: toggleAll, 'aria-label': allSelected ? 'Clear selection' : 'Select all ' + selectableKeys.length + ' rows', disabled: state !== 'ready' || selectableKeys.length === 0 })) : null,
+      cols.map(function (c, i) {
+        var s = sortFor(c);
+        var ariaSort = s && s.active ? (s.dir === 'asc' ? 'ascending' : 'descending') : (c.sortable ? 'none' : undefined);
+        var label = c.header;
+        return h('th', { key: c.key, scope: 'col', 'aria-sort': ariaSort, className: cx('qs-th-' + (c.type || 'text'), i === pinIndex && 'qs-td-pin'), title: c.headerTitle },
+          c.sortable ? h('button', { type: 'button', className: 'qs-th-sort', onClick: function () { onSort(c); }, 'aria-label': (c.ariaLabel || label) + (s.active ? ', sorted ' + (s.dir === 'asc' ? 'ascending' : 'descending') : ', not sorted') + '. Activate to sort ' + (s.active && s.dir === 'asc' ? 'descending' : 'ascending') },
+            h('span', { className: 'qs-td-truncate' }, label), s.active ? (s.dir === 'asc' ? TICONS.up : TICONS.down) : h('span', { className: 'qs-sort-idle', style: { display: 'inline-flex' } }, TICONS.both))
+            : label);
+      })));
+
+    function stateRow(body) { return h('tbody', null, h('tr', { className: 'qs-tr-state' }, h('td', { colSpan: nCols }, body))); }
+    var body;
+    if (state === 'loading') {
+      var n = p.skeletonRows || 6;
+      body = h('tbody', { 'aria-busy': 'true' }, Array.apply(null, Array(n)).map(function (_, i) {
+        return h('tr', { key: i, className: 'qs-tr' },
+          expandable ? h('td', { className: 'qs-td-expand' }) : null, selectable ? h('td', { className: 'qs-td-select' }) : null,
+          cols.map(function (c, j) { return h('td', { key: j, className: cx(j === pinIndex && 'qs-td-pin') }, h('span', { className: 'qs-table-skel', style: { width: (c.type === 'number' ? 40 : 55 + ((i * 7 + j * 13) % 35)) + '%', marginLeft: c.type === 'number' ? 'auto' : 0 } })); }));
+      }));
+    } else if (state === 'error') {
+      body = stateRow(h('div', { className: 'qs-table-state qs-table-state-error', role: 'alert' },
+        h('span', { className: 'qs-table-state-title' }, TICONS.error, p.errorTitle || 'Could not load this list'),
+        p.errorMessage ? h('span', null, p.errorMessage) : null,
+        p.onRetry ? h(Button, { variant: 'secondary', onClick: p.onRetry }, p.retryLabel || 'Try again') : null));
+    } else if (state === 'empty' || state === 'no-matches' || (state === 'ready' && rows.length === 0)) {
+      var noMatch = state === 'no-matches';
+      body = stateRow(h('div', { className: 'qs-table-state', role: 'status' },
+        h('span', { className: 'qs-table-state-title' }, p.emptyTitle || (noMatch ? 'Nothing matches' : 'Nothing here yet')),
+        h('span', null, p.emptyMessage || (noMatch ? 'Clear a filter or widen the search.' : '')),
+        p.emptyAction || null));
+    } else {
+      var rowH = p.virtualize && p.virtualize.rowHeight || (p.density === 'dense' ? 35 : 45);
+      var start = 0, end = rows.length, padTop = 0, padBottom = 0;
+      if (virt) {
+        var over = p.virtualize.overscan || 8;
+        // Expanded rows add detailHeight each; keep a running offset so windowing stays exact.
+        var dh = p.virtualize.detailHeight || 0;
+        var offsets = [], y = 0;
+        for (var i = 0; i < rows.length; i++) { offsets.push(y); y += rowH + (expanded.indexOf(rowKey(rows[i])) >= 0 ? dh : 0); }
+        var top = scrollTop[0], bottom = top + (vh[0] || p.maxHeight);
+        start = 0; while (start < rows.length - 1 && offsets[start + 1] < top) start++;
+        end = start; while (end < rows.length && offsets[end] < bottom) end++;
+        start = Math.max(0, start - over); end = Math.min(rows.length, end + over);
+        padTop = offsets[start]; padBottom = y - (end < rows.length ? offsets[end] : y);
+      }
+      var trs = [];
+      if (padTop) trs.push(h('tr', { key: '_top', className: 'qs-table-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: nCols, style: { height: padTop + 'px' } })));
+      for (var r = start; r < end; r++) (function (row, r) {
+        var k = rowKey(row), isSel = selected.indexOf(k) >= 0, isExp = expandable && expanded.indexOf(k) >= 0, dis = disabledFn(row);
+        var detailId = id + '-d-' + String(k).replace(/[^A-Za-z0-9_-]/g, '_');
+        var href = p.rowHref ? p.rowHref(row) : null;
+        var interactive = (expandable || p.onRowClick || href) && !dis;
+        var anchorRef = href ? R.createRef() : null;
+        function activate(e) {
+          if (e && e.target && e.target.closest && e.target.closest('button, a, input, select, textarea, label')) return;
+          if (href && e && (e.metaKey || e.ctrlKey || e.shiftKey)) { window.open(href, '_blank', 'noopener'); return; }
+          if (p.onRowClick) p.onRowClick(row, e);
+          else if (href) { var a = anchorRef.current; if (a) a.click(); else window.location.assign(href); }
+          else if (expandable) toggleExpand(k);
+        }
+        trs.push(h('tr', {
+          key: k, className: cx('qs-tr', isSel && 'qs-tr-selected', isExp && 'qs-tr-expanded', dis && 'qs-tr-disabled'),
+          'aria-selected': selectable ? (isSel ? 'true' : 'false') : undefined, 'aria-disabled': dis ? 'true' : undefined,
+          tabIndex: interactive ? 0 : undefined,
+          onClick: interactive ? activate : undefined,
+          onAuxClick: interactive && href ? function (e) { if (e.button === 1 && !(e.target.closest && e.target.closest('button, a, input, select, textarea, label'))) { e.preventDefault(); window.open(href, '_blank', 'noopener'); } } : undefined,
+          onKeyDown: interactive ? function (e) { if ((e.key === 'Enter' || e.key === ' ') && e.target === e.currentTarget) { e.preventDefault(); activate(e); } } : undefined
+        },
+          expandable ? h('td', { className: 'qs-td-expand' }, h('button', { type: 'button', className: 'qs-table-disclose', 'aria-expanded': isExp ? 'true' : 'false', 'aria-controls': detailId, 'aria-label': (isExp ? 'Hide details of ' : 'Show details of ') + (p.rowLabel ? p.rowLabel(row) : k), disabled: dis, onClick: function (e) { e.stopPropagation(); toggleExpand(k); } }, TICONS.chevron)) : null,
+          selectable ? h('td', { className: 'qs-td-select' }, h('input', { type: 'checkbox', checked: isSel, disabled: dis, 'aria-label': 'Select ' + (p.rowLabel ? p.rowLabel(row) : k), onClick: function (e) { e.stopPropagation(); }, onChange: function () { toggleRow(k); } })) : null,
+          cols.map(function (c, j) {
+            var text = c.truncate && typeof row[c.key] === 'string' ? row[c.key] : undefined;
+            var content = c.type === 'action' ? h('div', { className: 'qs-row', onClick: function (e) { e.stopPropagation(); } }, Cell(c, row, dis)) : Cell(c, row, dis);
+            // The primary cell holds a real anchor so middle-click, "open in new tab" and copy-link work there.
+            if (href && j === linkCol && !dis) content = h('a', { ref: anchorRef, className: 'qs-td-link', href: href, onClick: p.onRowClick ? function (e) { if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.button)) { e.preventDefault(); p.onRowClick(row, e); } } : undefined }, content);
+            return h('td', { key: c.key, className: cx('qs-td-' + (c.type || 'text'), c.mono && 'qs-td-mono', c.primary && 'qs-td-text-primary', c.truncate ? 'qs-td-truncate' : (c.wrap && 'qs-td-wrap'), j === pinIndex && 'qs-td-pin'), title: text }, content);
+          })));
+        if (isExp) trs.push(h('tr', { key: k + '_detail', className: 'qs-tr-detail', id: detailId },
+          h('td', { colSpan: nCols }, h('div', { className: 'qs-tr-detail-box', style: wrapW[0] ? { boxSizing: 'border-box', width: Math.max(160, wrapW[0] - 64) + 'px', position: 'sticky', left: '52px' } : undefined }, p.renderDetail(row)))));
+      })(rows[r], r);
+      if (padBottom) trs.push(h('tr', { key: '_bottom', className: 'qs-table-spacer', 'aria-hidden': 'true' }, h('td', { colSpan: nCols, style: { height: padBottom + 'px' } })));
+      body = h('tbody', null, trs);
+    }
+
+    var bar = selectable && selected.length > 0 ? h('div', { className: 'qs-table-bar', role: 'status' },
+      h('span', null, h('b', null, selected.length), ' selected'),
+      p.selectionActions || null,
+      h(Button, { variant: 'ghost', onClick: function () { setSelected([]); } }, 'Clear')) : null;
+
+    return h('div', { className: cx('qs-table-root', p.className) }, bar,
+      h('div', { ref: wrapRef, className: cx('qs-table-wrap', p.stickyFirstColumn && 'qs-table-pin'), style: p.maxHeight ? { maxHeight: p.maxHeight + 'px' } : undefined, tabIndex: p.maxHeight ? 0 : undefined, role: p.maxHeight ? 'region' : undefined, 'aria-label': p.maxHeight ? p.label : undefined },
+        h('table', { id: id, style: state === 'ready' && rows.length > 0 ? { minWidth: minW + 'px' } : undefined, className: cx('qs-table', p.density === 'dense' && 'qs-table-dense', (expandable || p.onRowClick || p.rowHref) && 'qs-table-clickable'), 'aria-rowcount': p.rowCount || (virt ? rows.length : undefined), 'aria-busy': state === 'loading' ? 'true' : undefined },
+          p.label ? h('caption', null, p.label) : null, colgroup, head, body)));
+  }
+
+  /* Pagination. Three modes: pages, cursor, load-more. The consumer holds the state and does the fetching. */
+  function Pagination(p) {
+    var mode = p.mode || 'pages', sizes = p.pageSizes || [25, 50, 100], size = p.pageSize || sizes[0];
+    var total = p.total, approx = p.approximate, loaded = p.loaded || 0;
+    var page = p.page || 1, pages = total != null ? Math.max(1, Math.ceil(total / size)) : null;
+    var hasPrev = p.hasPrev != null ? p.hasPrev : page > 1;
+    var hasNext = p.hasNext != null ? p.hasNext : (pages != null ? page < pages : true);
+    var from = (page - 1) * size + 1, to = total != null ? Math.min(total, page * size) : page * size;
+    var totalText = total != null ? (approx ? 'about ' + fmtNum(total) : fmtNum(total)) : null;
+    var status;
+    var noun = p.itemNoun || 'rows';
+    if (mode === 'load-more') status = totalText ? h(F, null, 'Showing ', h('b', null, fmtNum(loaded)), ' of ' + totalText) : h(F, null, h('b', null, fmtNum(loaded)), ' ' + noun + ' loaded');
+    else if (mode === 'cursor') status = p.statusText ? p.statusText
+      : p.loaded != null ? (totalText ? h(F, null, h('b', null, fmtNum(p.loaded)), ' of ' + totalText + ' ' + noun) : h(F, null, h('b', null, fmtNum(p.loaded)), ' ' + noun + ' loaded'))
+      : (p.pageCount != null ? h(F, null, h('b', null, fmtNum(p.pageCount)), ' ' + noun + ' on this page') : null);
+    else status = totalText != null ? h(F, null, 'Showing ', h('b', null, fmtNum(from) + '–' + fmtNum(to)), ' of ' + totalText) : h(F, null, 'Showing ', h('b', null, fmtNum(from) + '–' + fmtNum(to)));
+    var announce = mode === 'load-more' ? (totalText ? fmtNum(loaded) + ' of ' + totalText + ' shown' : fmtNum(loaded) + ' loaded')
+      : mode === 'cursor' ? 'Page changed' + (p.statusText ? ': ' + p.statusText : p.loaded != null ? ': ' + fmtNum(p.loaded) + ' ' + noun + ' loaded' : '') + (p.newCount > 0 ? '. ' + fmtNum(p.newCount) + ' new' : '') : 'Page ' + page + (pages ? ' of ' + pages : '') + ', rows ' + from + ' to ' + to + (totalText ? ' of ' + totalText : '');
+
+    var sizeSel = (mode !== 'load-more' && p.onPageSizeChange) ? h('label', { className: 'qs-pager-size' }, p.sizeLabel || 'Rows per page',
+      h('span', { className: 'qs-pager-select-wrap' }, h('select', { className: 'qs-pager-select', value: size, onChange: function (e) { p.onPageSizeChange(Number(e.target.value)); } },
+        sizes.map(function (s) { return h('option', { key: s, value: s }, s); })), h('span', { className: 'qs-pager-select-chev' }, icon('M6 9l6 6 6-6')))) : null;
+
+    function go(n) { if (p.onPageChange) p.onPageChange(n); }
+    var numbers = null;
+    if (mode === 'pages' && pages != null && pages > 1) {
+      var set = [1, pages, page, page - 1, page + 1].filter(function (n) { return n >= 1 && n <= pages; });
+      set = set.filter(function (n, i) { return set.indexOf(n) === i; }).sort(function (a, b) { return a - b; });
+      var items = [];
+      set.forEach(function (n, i) {
+        if (i > 0 && n - set[i - 1] > 1) items.push(h('span', { key: 'gap' + n, className: 'qs-pager-gap', 'aria-hidden': 'true' }, '…'));
+        items.push(h('button', { key: n, type: 'button', className: 'qs-pager-btn', 'aria-current': n === page ? 'page' : undefined, 'aria-label': 'Page ' + n, onClick: n === page ? undefined : function () { go(n); } }, fmtNum(n)));
+      });
+      numbers = items;
+    } else if (mode === 'pages') {
+      numbers = h('span', { className: 'qs-pager-btn', 'aria-current': 'page', 'aria-label': 'Page ' + page }, 'Page ' + fmtNum(page));
+    }
+
+    var live = h('span', { className: 'qs-sr', role: 'status', 'aria-live': 'polite', 'aria-atomic': 'true' }, announce);
+
+    if (mode === 'load-more') {
+      var remaining = total != null ? Math.max(0, total - loaded) : null;
+      var n = remaining != null ? Math.min(size, remaining) : size;
+      return h('nav', { className: 'qs-pager-more', 'aria-label': p.label || 'More rows' },
+        h('span', { className: 'qs-pager-status' }, status),
+        remaining === 0 ? null : h(Button, { variant: 'secondary', onClick: p.onLoadMore, disabled: p.loading }, p.loading ? 'Loading…' : (typeof p.loadMoreLabel === 'function' ? p.loadMoreLabel(n) : p.loadMoreLabel || 'Show the next ' + fmtNum(n))), live);
+    }
+    return h('nav', { className: 'qs-pager', 'aria-label': p.label || 'Pagination' },
+      status ? h('span', { className: 'qs-pager-status' }, status) : h('span', { className: 'qs-pager-status' }),
+      sizeSel,
+      mode === 'cursor' && p.newCount > 0 ? h('button', { type: 'button', className: 'qs-pager-new', onClick: p.onShowNew }, h(StatusDot, { status: 'busy' }), p.newLabel ? p.newLabel(p.newCount) : 'Show ' + fmtNum(p.newCount) + ' new ' + noun) : null,
+      h('span', { className: 'qs-pager-nav' },
+        h('button', { type: 'button', className: 'qs-pager-btn', disabled: !hasPrev || p.loading, onClick: function () { mode === 'cursor' ? (p.onPrev && p.onPrev()) : go(page - 1); }, 'aria-label': mode === 'cursor' ? (p.prevLabel || 'Earlier') : 'Previous page' }, TICONS.prev, mode === 'cursor' ? (p.prevLabel || 'Earlier') : null),
+        numbers,
+        h('button', { type: 'button', className: 'qs-pager-btn', disabled: !hasNext || p.loading, onClick: function () { mode === 'cursor' ? (p.onNext && p.onNext()) : go(page + 1); }, 'aria-label': mode === 'cursor' ? (p.nextLabel || 'Later') : 'Next page' }, mode === 'cursor' ? (p.nextLabel || 'Later') : null, TICONS.next)),
+      live);
+  }
+
+  /* Select: a native select inside the same field wrapper as TextInput. */
+  function Select(p) {
+    var vs = useFieldValue(p), value = vs[0], set = vs[1];
+    return Field(p, function (ids) {
+      return h('div', { className: 'qs-select-wrap' },
+        h('select', Object.assign({}, rest(p, FIELD_KEYS.concat(['options', 'placeholder'])), {
+          id: ids.id, className: 'qs-input qs-select', value: value, 'data-empty': p.placeholder != null && value === '' ? 'true' : undefined,
+          required: p.required || undefined, 'aria-invalid': ids.invalid ? 'true' : undefined,
+          'aria-describedby': ids.described, 'aria-required': p.required ? 'true' : undefined,
+          onChange: function (e) { set(e.target.value, e); }
+        }),
+          p.placeholder != null ? h('option', { value: '', disabled: !!p.required }, p.placeholder) : null,
+          (p.options || []).map(function (o) { return typeof o === 'string' ? h('option', { key: o, value: o }, o) : h('option', { key: o.value, value: o.value, disabled: o.disabled }, o.label); })),
+        h('span', { className: 'qs-select-chev' }, icon('M6 9l6 6 6-6')));
+    }, value);
+  }
+
+  /* CodeBlock: event payloads, rule source, diffs. Plain mono, no highlighting; title and copy on a head row. */
+  var COPY_ICON = icon('M9 9h10v10H9zM5 15V5h10');
+  var CHECK_ICON = icon('M5 12l5 5L19 7');
+  function CodeBlock(p) {
+    var code = p.code == null ? '' : (typeof p.code === 'string' ? p.code : JSON.stringify(p.code, null, 2));
+    var copied = R.useState(false);
+    function copy() {
+      var done = function () { copied[1](true); setTimeout(function () { copied[1](false); }, 1600); };
+      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(code).then(done, done);
+      else { var ta = document.createElement('textarea'); ta.value = code; document.body.appendChild(ta); ta.select(); try { document.execCommand('copy'); } catch (e) {} document.body.removeChild(ta); done(); }
+    }
+    var lines = code.replace(/\n$/, '').split('\n'), hl = p.highlightLines || [];
+    var preStyle = p.maxHeight ? { maxHeight: p.maxHeight + 'px' } : undefined;
+    var body = p.lineNumbers
+      ? h('pre', { tabIndex: 0, style: preStyle }, lines.map(function (ln, i) {
+          var on = hl.indexOf(i + 1) >= 0;
+          return h(F, { key: i }, h('span', { className: cx('qs-code-n', on && 'qs-code-n-hl'), 'aria-hidden': 'true' }, i + 1), h('span', { className: cx('qs-code-ln', on && 'qs-code-ln-hl') }, ln === '' ? ' ' : ln));
+        }))
+      : h('pre', { tabIndex: 0, style: preStyle }, h('code', { className: p.language ? 'language-' + p.language : undefined }, code));
+    var showHead = p.title || p.copy !== false;
+    return h('figure', { className: cx('qs-code', p.wrap && 'qs-code-wrap', p.lineNumbers && 'qs-code-lines', p.className), style: { margin: 0 }, 'aria-label': p.label || p.title || 'Code' },
+      showHead ? h('div', { className: 'qs-code-head' },
+        h('span', { className: 'qs-code-title' }, p.title || p.language || ''),
+        p.copy !== false ? h(Button, { variant: 'ghost', onClick: copy, 'aria-label': copied[0] ? 'Copied' : 'Copy ' + (p.title || 'code') }, copied[0] ? CHECK_ICON : COPY_ICON, copied[0] ? 'Copied' : 'Copy') : null,
+        h('span', { className: 'qs-sr', role: 'status', 'aria-live': 'polite' }, copied[0] ? 'Copied to the clipboard' : '')) : null,
+      body);
+  }
+
+  /* Drawer: the right rail for record and event detail. inline sits in the page grid; overlay floats over it with a scrim. */
+  function Drawer(p) {
+    var ref = R.useRef(null), titleRef = R.useRef(null);
+    var mode = p.mode || 'inline', open = p.open !== false;
+    var id = p.id || 'qs-drawer-' + R.useId().replace(/:/g, '');
+    R.useEffect(function () {
+      if (!open) return;
+      var prev = document.activeElement;
+      if (titleRef.current && p.autoFocus !== false) titleRef.current.focus();
+      function onKey(e) {
+        if (e.key === 'Escape' && p.onClose) { e.stopPropagation(); p.onClose(); return; }
+        if (e.key === 'Tab' && mode === 'overlay' && ref.current) {
+          var f = ref.current.querySelectorAll('a[href], button:not(:disabled), input:not(:disabled), select:not(:disabled), textarea:not(:disabled), [tabindex]:not([tabindex="-1"])');
+          if (!f.length) return;
+          var first = f[0], last = f[f.length - 1];
+          if (e.shiftKey && document.activeElement === first) { e.preventDefault(); last.focus(); }
+          else if (!e.shiftKey && document.activeElement === last) { e.preventDefault(); first.focus(); }
+        }
+      }
+      var el = mode === 'overlay' ? document : ref.current;
+      el.addEventListener('keydown', onKey);
+      var prevOverflow = document.body.style.overflow;
+      if (mode === 'overlay') document.body.style.overflow = 'hidden';
+      return function () { el.removeEventListener('keydown', onKey); if (mode === 'overlay') document.body.style.overflow = prevOverflow; if (p.returnFocus !== false && prev && prev.focus) prev.focus(); };
+    }, [open, mode]);
+    if (!open) return null;
+    var panel = h('aside', Object.assign({ ref: ref, className: cx('qs-drawer', p.className), style: p.width ? { width: p.width + 'px' } : undefined, 'aria-labelledby': id + '-t' },
+      mode === 'overlay' ? { role: 'dialog', 'aria-modal': 'true' } : { role: 'complementary' }),
+      h('div', { className: 'qs-drawer-head' },
+        h('div', { className: 'qs-drawer-titles' },
+          p.eyebrow ? h('span', { className: 'qs-drawer-eyebrow' }, p.eyebrow) : null,
+          h('h2', { ref: titleRef, id: id + '-t', className: 'qs-drawer-title', tabIndex: -1, style: { margin: 0 } }, p.title)),
+        (p.onPrev || p.onNext) ? h('span', { className: 'qs-drawer-nav' },
+          h('button', { type: 'button', className: 'qs-drawer-close', onClick: p.onPrev, disabled: !p.onPrev, 'aria-label': p.prevLabel || 'Previous' }, icon('M15 6l-6 6 6 6')),
+          h('button', { type: 'button', className: 'qs-drawer-close', onClick: p.onNext, disabled: !p.onNext, 'aria-label': p.nextLabel || 'Next' }, icon('M9 6l6 6-6 6'))) : null,
+        p.onClose ? h('button', { type: 'button', className: 'qs-drawer-close', onClick: p.onClose, 'aria-label': p.closeLabel || 'Close' }, ICONS.clear) : null),
+      h('div', { className: 'qs-drawer-body' }, p.children),
+      p.footer ? h('div', { className: 'qs-drawer-foot' }, p.footer) : null);
+    if (mode === 'overlay') return h('div', { className: 'qs-drawer-overlay', onMouseDown: function (e) { if (e.target === e.currentTarget && p.onClose) p.onClose(); } }, panel);
+    return panel;
+  }
+
+  // ---- Artifacts library parts (mirrors quark app/src/ui, quark#377 to #381) ----
+
+  // 16px outline icons on a 16 grid, stroke 1.8, currentColor. Same glyphs as the app's ui/Icon.tsx.
+  var ICON_PATHS = {
+    doc: 'M4.5 1.75h4.75L12 4.5v9.75H4.5zM9.25 1.75V4.5H12M6.5 7.5h3.5M6.5 10h3.5',
+    page: 'M2.25 3h11.5v10H2.25zM2.25 5.75h11.5M4.25 4.4h.01M5.75 4.4h.01M5 8.25l-1.25 1.5L5 11.25M11 8.25l1.25 1.5L11 11.25',
+    diagram: 'M2.5 2.5h4v3h-4zM9.5 10.5h4v3h-4zM4.5 5.5v3.5a1.5 1.5 0 0 0 1.5 1.5h3.5',
+    image: 'M2.25 2.75h11.5v10.5H2.25zM2.25 11l3.5-3.5 3 3 2-2 3 3M10.5 5.75h.01',
+    data: 'M2.25 2.75h11.5v10.5H2.25zM2.25 6.25h11.5M2.25 9.75h11.5M6.25 2.75v10.5',
+    file: 'M4 1.75h5l3 3v9.5H4zM9 1.75v3h3',
+    pin: 'M6 2h4l-.5 4 2.5 2.5H4L6.5 6zM8 8.5v5.5',
+    download: 'M8 2v8.5M4.75 7.25 8 10.5l3.25-3.25M2.75 13.25h10.5',
+    expand: 'M9.5 2.5h4v4M13.5 2.5 9 7M6.5 13.5h-4v-4M2.5 13.5 7 9',
+    collapse: 'M13.5 2.5 9.5 6.5M9.5 3v3.5H13M2.5 13.5l4-4M6.5 13V9.5H3',
+    compare: 'M5 2.5v11M11 2.5v11M2.5 5H5M11 11h2.5M2.5 8H5M11 8h2.5',
+    comment: 'M2.5 3h11v7.5H7L4 13v-2.5H2.5z',
+    restore: 'M2.75 3v3.25H6M3.2 6A5.25 5.25 0 1 1 3 9.5',
+    reveal: 'M1.75 4.25h4.5l1.25 1.5h6.75v7.5H1.75zM1.75 4.25v-1.5h4',
+    link: 'M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1',
+    archive: 'M2 3h12v3H2zM3 6v7.25h10V6M6.5 8.75h3',
+    edit: 'M10.5 2.5l3 3-8 8H2.5v-3zM9 4l3 3',
+    close: 'M4 4l8 8M12 4l-8 8',
+    grid: 'M2.5 2.5h4.5V7H2.5zM9 2.5h4.5V7H9zM2.5 9h4.5v4.5H2.5zM9 9h4.5v4.5H9z',
+    list: 'M5.5 4h8M5.5 8h8M5.5 12h8M2.5 4h.01M2.5 8h.01M2.5 12h.01',
+    plus: 'M8 3v10M3 8h10',
+    search: 'M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zM10.25 10.25 13.5 13.5',
+    library: 'M2.5 2.5h2.5v11H2.5zM6.5 2.5H9v11H6.5zM10.25 3.25l2.4-.65 2.85 10.6-2.4.65z',
+    decision: 'M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4M8 11.5h.01',
+    worker: 'M4 5h8v7H4zM8 2v3M6 8h.01M10 8h.01M6.5 10.5h3',
+    'pull-request': 'M4.5 2.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM4.5 5.5v5M4.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5V6a2 2 0 0 0-2-2H7.5M9 2.5L7.5 4 9 5.5'
+  };
+  var ICON_NAMES = Object.keys(ICON_PATHS);
+  function Icon(p) {
+    var size = p.size || 16;
+    return h('svg', { viewBox: '0 0 16 16', width: size, height: size, className: cx('qs-icon', p.className), role: p.label ? 'img' : undefined,
+      'aria-label': p.label, 'aria-hidden': p.label ? undefined : 'true', focusable: 'false' },
+      h('path', { d: ICON_PATHS[p.name] || ICON_PATHS.file, fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round', strokeLinejoin: 'round', vectorEffect: 'non-scaling-stroke' }));
+  }
+
+  function IconButton(p) {
+    var variant = p.variant || 'ghost';
+    return h('button', Object.assign({ type: 'button' }, rest(p, ['variant', 'label', 'icon', 'className', 'children']), {
+      'aria-label': p.label, title: p.title || p.label, className: cx('qs-btn', 'qs-btn-' + variant, 'qs-icon-btn', p.className)
+    }), p.icon ? h(Icon, { name: p.icon }) : p.children);
+  }
+
+  function SegmentedControl(p) {
+    var st = window.React.useState(p.defaultValue != null ? p.defaultValue : (p.segments[0] && p.segments[0].value));
+    var value = p.value != null ? p.value : st[0];
+    var refs = window.React.useRef([]);
+    function pick(v) { if (p.value == null) st[1](v); if (p.onChange) p.onChange(v); }
+    function onKey(e, i) {
+      var n = p.segments.length, j = e.key === 'ArrowRight' || e.key === 'ArrowDown' ? (i + 1) % n : e.key === 'ArrowLeft' || e.key === 'ArrowUp' ? (i - 1 + n) % n : -1;
+      if (j < 0) return; e.preventDefault(); pick(p.segments[j].value); if (refs.current[j]) refs.current[j].focus();
+    }
+    return h('div', { role: 'radiogroup', 'aria-label': p.label, className: cx('qs-seg', p.className) },
+      p.segments.map(function (s, i) {
+        var on = s.value === value;
+        return h('button', { key: s.value, type: 'button', role: 'radio', 'aria-checked': on ? 'true' : 'false', tabIndex: on ? 0 : -1,
+          ref: function (el) { refs.current[i] = el; }, 'aria-label': s.label, title: s.label, className: 'qs-seg-item',
+          onClick: function () { pick(s.value); }, onKeyDown: function (e) { onKey(e, i); } },
+          s.icon ? h(Icon, { name: s.icon }) : null, s.iconOnly ? null : s.label);
+      }));
+  }
+
+  var KIND_LABEL = { doc: 'Document', page: 'Page', diagram: 'Diagram', image: 'Image', data: 'Data', file: 'File' };
+  function KindMark(p) {
+    var kind = KIND_LABEL[p.kind] ? p.kind : 'file', size = p.size || 28;
+    return h('span', { className: 'qs-kind qs-kind-' + kind, style: { width: size + 'px', height: size + 'px' }, 'aria-hidden': 'true' },
+      h(Icon, { name: kind, size: Math.round(size * 0.57) }));
+  }
+
+  function ArtifactCard(p) {
+    var kind = KIND_LABEL[p.kind] ? p.kind : 'file';
+    return h('a', { href: p.href || '#', className: cx('qs-artifact', p.archived && 'qs-artifact-archived', p.className), 'data-kind': kind, onClick: p.onOpen ? function (e) { e.preventDefault(); p.onOpen(); } : undefined },
+      h('span', { className: 'qs-artifact-head' },
+        h(KindMark, { kind: kind }),
+        h('span', { className: 'qs-artifact-type' }, KIND_LABEL[kind]),
+        h('span', { className: 'qs-artifact-version' }, 'v' + p.version),
+        p.pinned ? h('span', { className: 'qs-artifact-pin' }, h(Icon, { name: 'pin', size: 12, label: 'Pinned' })) : null),
+      h('span', { className: 'qs-artifact-title' }, p.title),
+      p.summary ? h('span', { className: 'qs-artifact-summary' }, p.summary) : null,
+      h('span', { className: 'qs-artifact-foot' },
+        h('span', { className: 'qs-artifact-maker' }, p.project ? h(F, null, h('span', null, p.project), h('span', { 'aria-hidden': 'true' }, ' · ')) : null, p.maker),
+        h('span', null, p.archived ? 'Archived' : p.updated)));
+  }
+
+  var REF_LABEL = { decision: 'Decision', worker: 'Worker', 'pull-request': 'Pull request', artifact: 'Artifact' };
+  var REF_ICON = { decision: 'decision', worker: 'worker', 'pull-request': 'pull-request', artifact: 'doc' };
+  function ObjectRef(p) {
+    var kind = REF_LABEL[p.kind] ? p.kind : 'artifact';
+    return h('div', { className: cx('qs-ref', 'qs-ref-' + kind, p.className) },
+      h('a', { href: p.href || '#', className: 'qs-ref-main' },
+        h('span', { className: 'qs-ref-mark', 'aria-hidden': 'true' }, h(Icon, { name: REF_ICON[kind] })),
+        h('span', { className: 'qs-ref-body' },
+          h('span', { className: 'qs-ref-meta' },
+            h('span', { className: 'qs-ref-kind' }, REF_LABEL[kind]),
+            p.tag ? h('span', { className: 'qs-ref-tag' }, p.tag) : null,
+            p.status ? h('span', { className: 'qs-ref-status' }, h('span', { className: 'qs-dot qs-dot-' + (p.status.tone || 'idle'), 'aria-hidden': 'true' }), p.status.label) : null),
+          h('span', { className: 'qs-ref-title' }, p.title),
+          p.summary ? h('span', { className: 'qs-ref-summary' }, p.summary) : null)),
+      p.actions ? h('span', { className: 'qs-ref-actions' }, p.actions) : null);
+  }
+
+  function Tabs(p) {
+    var st = window.React.useState(p.defaultValue != null ? p.defaultValue : (p.tabs[0] && p.tabs[0].value));
+    var value = p.value != null ? p.value : st[0];
+    var refs = window.React.useRef([]);
+    function pick(v) { if (p.value == null) st[1](v); if (p.onChange) p.onChange(v); }
+    function onKey(e, i) {
+      var n = p.tabs.length, j = e.key === 'ArrowRight' ? (i + 1) % n : e.key === 'ArrowLeft' ? (i - 1 + n) % n : e.key === 'Home' ? 0 : e.key === 'End' ? n - 1 : -1;
+      if (j < 0) { if ((e.key === 'Delete' || e.key === 'Backspace') && p.tabs[i].closable && p.onClose) { e.preventDefault(); p.onClose(p.tabs[i].value); } return; }
+      e.preventDefault(); pick(p.tabs[j].value); if (refs.current[j]) refs.current[j].focus();
+    }
+    return h('div', { role: 'tablist', 'aria-label': p.label, className: cx('qs-tabs', 'qs-tabs-' + (p.variant || 'pill'), p.className) },
+      p.tabs.map(function (t, i) {
+        var on = t.value === value;
+        return h('span', { key: t.value, className: cx('qs-tab', on && 'qs-tab-on', t.closable && 'qs-tab-closable') },
+          h('button', { type: 'button', role: 'tab', 'aria-selected': on ? 'true' : 'false', tabIndex: on ? 0 : -1, ref: function (el) { refs.current[i] = el; },
+            className: 'qs-tab-btn', onClick: function () { pick(t.value); }, onKeyDown: function (e) { onKey(e, i); } },
+            t.icon ? h(Icon, { name: t.icon, size: 14 }) : null,
+            h('span', { className: 'qs-tab-label' }, t.label),
+            t.count != null ? h('span', { className: 'qs-tab-count' }, t.count) : null),
+          t.closable ? h('button', { type: 'button', className: 'qs-tab-close', 'aria-label': 'Close ' + t.label, tabIndex: -1,
+            onClick: function () { if (p.onClose) p.onClose(t.value); } }, h(Icon, { name: 'close', size: 12 })) : null);
+      }));
+  }
+
+  function Prose(p) {
+    return h('div', { className: cx('qs-prose', p.className) }, p.children);
+  }
+
+  var COMMENT_STATE = { open: null, sent: 'Sent', resolved: 'Resolved' };
+  function CommentThread(p) {
+    var comments = p.comments || [];
+    return h('section', { className: cx('qs-comments', p.className), 'aria-label': p.label || 'Comments' },
+      p.draft ? h('div', { className: 'qs-comment-new' },
+        p.draft.quote ? h('blockquote', { className: 'qs-comment-quote' }, p.draft.quote) : null,
+        p.draft.field,
+        h('div', { className: 'qs-comment-actions' }, p.draft.actions)) : null,
+      comments.length ? h('ol', { className: 'qs-comment-list' }, comments.map(function (c, i) {
+        var state = c.state || 'open';
+        return h('li', { key: c.id || i, className: cx('qs-comment', state === 'resolved' && 'qs-comment-resolved') },
+          h('div', { className: 'qs-comment-head' },
+            h('span', { className: 'qs-comment-author' }, c.author),
+            c.when ? h('span', null, c.when) : null,
+            COMMENT_STATE[state] ? h('span', { className: 'qs-comment-state qs-comment-state-' + state }, COMMENT_STATE[state]) : null),
+          c.quote ? h('blockquote', { className: 'qs-comment-quote' }, c.quote) : null,
+          h('p', { className: 'qs-comment-body' }, c.body),
+          c.resolution ? h('p', { className: 'qs-comment-resolution' }, c.resolution) : null,
+          c.actions ? h('div', { className: 'qs-comment-actions' }, c.actions) : null);
+      })) : h('p', { className: 'qs-comments-empty' }, p.emptyText || 'No comments yet. Select text in the artifact to comment on it.'));
+  }
+
+  window.QS = Object.assign(window.QS || {}, {
+    Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
+    OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
+    TierChip: TierChip, RingChip: RingChip, RuleState: RuleState, AiLabel: AiLabel, Countdown: Countdown, AccuracyMeter: AccuracyMeter,
+    TextInput: TextInput, Textarea: Textarea, Table: Table, Pagination: Pagination, Select: Select, CodeBlock: CodeBlock, Drawer: Drawer,
+    Icon: Icon, ICON_NAMES: ICON_NAMES, IconButton: IconButton, SegmentedControl: SegmentedControl, Tabs: Tabs, KindMark: KindMark,
+    ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread
+  });
+})();

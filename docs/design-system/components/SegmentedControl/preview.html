@@ -1,0 +1,14 @@
+<!-- @dsCard group="Navigation" height=72 subtitle="Icon-only and labeled" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-row' },
+    h(Q.SegmentedControl, { label: 'View', segments: [{ value: 'grid', label: 'Grid', icon: 'grid', iconOnly: true }, { value: 'list', label: 'List', icon: 'list', iconOnly: true }] }),
+    h(Q.SegmentedControl, { label: 'Show', defaultValue: 'mine', segments: [{ value: 'all', label: 'All' }, { value: 'mine', label: 'Made by you' }, { value: 'agents', label: 'By agents' }] })));
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+<!-- @dsCard group="Actions" height=64 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>FilterChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row'},h(Q.FilterChip,{label:'Needs you',count:3}),h(Q.FilterChip,{label:'All',count:148,selected:true}),h(Q.FilterChip,{label:'Tier 2',count:2}),h(Q.FilterChip,{label:'Drafted by agents',count:61})));
+</script>
+</body>
+</html>

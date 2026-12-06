@@ -1,0 +1,17 @@
+<!-- @dsCard group="Library" height=430 subtitle="Draft with quote; sent; resolved" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '360px' } }, h(Q.CommentThread, {
+    draft: { quote: 'Large files go through Git LFS', field: h(Q.Textarea, { label: 'Comment', hideLabel: true, placeholder: 'Say what should change' }),
+      actions: h(React.Fragment, null, h(Q.Button, { variant: 'primary' }, 'Send to coordinator'), h(Q.Button, { variant: 'secondary' }, 'Send to its worker')) },
+    comments: [
+      { author: 'You', when: '5m ago', state: 'sent', quote: 'within 120s', body: 'Say why 120s and not 60s.' },
+      { author: 'You', when: '1h ago', state: 'resolved', body: 'Add the API path for listing artifacts.', resolution: 'Coordinator added it in v3.' }] })));
+</script>
+</body>
+</html>

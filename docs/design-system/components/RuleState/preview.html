@@ -1,0 +1,12 @@
+<!-- @dsCard group="Gluon" height=64 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>RuleState preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row',style:{gap:'20px'}},h(Q.RuleState,{state:'guidance'}),h(Q.RuleState,{state:'observation'}),h(Q.RuleState,{state:'enforcement'})));
+</script>
+</body>
+</html>

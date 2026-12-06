@@ -1,0 +1,12 @@
+<!-- @dsCard group="Gluon" height=150 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Countdown preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-col',style:{gap:'20px',maxWidth:'360px'}},h(Q.Countdown,{totalHours:72,hoursLeft:41,note:'Closes approved if nobody objects.'}),h(Q.Countdown,{totalHours:72,hoursLeft:9,note:'2 of 3 advisers have answered.'})));
+</script>
+</body>
+</html>

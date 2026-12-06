@@ -1,0 +1,12 @@
+<!-- @dsCard group="Gluon" height=64 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>RingChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row',style:{gap:'18px'}},h(Q.RingChip,{ring:'adopt'}),h(Q.RingChip,{ring:'trial'}),h(Q.RingChip,{ring:'assess'}),h(Q.RingChip,{ring:'hold',name:'Acme Queue v1'})));
+</script>
+</body>
+</html>

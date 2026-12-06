@@ -1,0 +1,13 @@
+<!-- @dsCard group="Foundations" height=150 subtitle="Every glyph in the set" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-row', style: { gap: '4px' } },
+    Q.ICON_NAMES.map(function (n) { return h('span', { key: n, title: n, style: { display: 'inline-flex', flexDirection: 'column', alignItems: 'center', gap: '6px', width: '64px', color: 'var(--ink-2)' } }, h(Q.Icon, { name: n }), h('span', { className: 'qs-mono', style: { fontSize: '10px' } }, n)); })));
+</script>
+</body>
+</html>

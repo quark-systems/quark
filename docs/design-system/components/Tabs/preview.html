@@ -1,0 +1,19 @@
+<!-- @dsCard group="Navigation" height=150 subtitle="Pill with closable artifact and worker tabs; underline" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function Demo() {
+    var s = React.useState([{ value: 'issues', label: 'Issues', icon: 'list', count: 4 }, { value: 'library', label: 'Library', icon: 'library' },
+      { value: 'a1', label: 'Library design', icon: 'doc', closable: true }, { value: 'w1', label: 'Build the artifacts library', icon: 'worker', closable: true }]);
+    return h('div', { className: 'qs-col' },
+      h(Q.Tabs, { label: 'Project panel', tabs: s[0], defaultValue: 'a1', onClose: function (v) { s[1](s[0].filter(function (t) { return t.value !== v; })); } }),
+      h(Q.Tabs, { label: 'Worker views', variant: 'underline', tabs: [{ value: 't', label: 'Transcript' }, { value: 'term', label: 'Terminal' }, { value: 'd', label: 'Diff', count: 12 }] }));
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Demo));
+</script>
+</body>
+</html>

@@ -1,0 +1,19 @@
+<!-- @dsCard group="Forms" height=380 subtitle="Search, labelled, error, disabled, read-only" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>TextInput preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-col',style:{maxWidth:'420px'}},
+    h('div',{className:'qs-row',style:{padding:0}},
+      h('div',{style:{flexGrow:1}},h(Q.TextInput,{size:'sm',icon:'search',clearable:true,label:'Search decisions',placeholder:'Search decisions',defaultValue:'billing api',hideLabel:true})),
+      h(Q.FilterChip,{label:'Needs you',count:3,selected:true})),
+    h(Q.TextInput,{label:'Connector name',helper:'Shown on the Repos surface and in event sources.',placeholder:'acme-github',required:true}),
+    h(Q.TextInput,{label:'Exclude reason',required:true,defaultValue:'Archived repository, no longer deployed anywhere in prod',maxLength:48,showCount:true,error:'Keep the reason under 48 characters.'}),
+    h(Q.TextInput,{label:'Pack version',defaultValue:'rules-pack 2.4.1',disabled:true}),
+    h(Q.TextInput,{label:'Connector id',defaultValue:'conn_8f21a0',readOnly:true,helper:'Assigned when the connector was created.'})));
+</script>
+</body>
+</html>

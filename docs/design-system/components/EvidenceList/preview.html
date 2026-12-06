@@ -1,0 +1,12 @@
+<!-- @dsCard group="Records" height=170 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>EvidenceList preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-col'},h(Q.EvidenceList,{items:[{status:'ok',text:'Manifest diff adds examplevectordb-client 2.4',source:'github.pull_request acme/search#812',value:'+1 dep'},{status:'warn',text:'Radar: ExampleVectorDB is on Trial',source:'pack acme-arch v14 · radar.yaml',value:'Trial'},{status:'ok',text:'Tenancy boundary checks',source:'rule tenancy.headers.required',value:'4 of 4 pass'}]})));
+</script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+<!-- @dsCard group="Library" height=430 subtitle="A document with a table, code, a comment anchor and tracked changes" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  var html = '<h1>Library design</h1><p>Each publish is one commit in the project\'s <code>library/</code> folder. <mark>Large files go through Git LFS</mark>, never a blob store.</p>'
+    + '<h2>Versions</h2><ul><li>An agent republish within <del>60s</del><ins>120s</ins> with no note replaces its newest version.</li><li>Restore posts the old bytes as a new version.</li></ul>'
+    + '<table><thead><tr><th>Kind</th><th>Shown as</th></tr></thead><tbody><tr><td>Document</td><td>Prose</td></tr><tr><td>Page</td><td>Sandboxed frame</td></tr></tbody></table>'
+    + '<pre><code>GET /v1/projects/{id}/artifacts</code></pre>';
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { padding: '12px 18px' } }, h(Q.Prose, null, h('div', { dangerouslySetInnerHTML: { __html: html } }))));
+</script>
+</body>
+</html>

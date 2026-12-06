@@ -1,0 +1,16 @@
+<!-- @dsCard group="Library" height=300 subtitle="Artifact publish with actions; decision; pull request" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, F = React.Fragment;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-col', style: { maxWidth: '520px' } },
+    h(Q.ObjectRef, { kind: 'artifact', tag: 'Document · v3', title: 'Library design', summary: 'Adds the amend window and the comments section.',
+      actions: h(F, null, h(Q.Button, { variant: 'secondary' }, 'Open'), h(Q.Button, { variant: 'ghost' }, 'Compare with v2')) }),
+    h(Q.ObjectRef, { kind: 'decision', tag: 'D-14', title: 'Store artifacts in git or a blob store?', status: { label: 'Needs you', tone: 'agent' } }),
+    h(Q.ObjectRef, { kind: 'pull-request', tag: '#381', title: 'Search every project\'s library in one place', status: { label: 'Merged', tone: 'ok' } })));
+</script>
+</body>
+</html>

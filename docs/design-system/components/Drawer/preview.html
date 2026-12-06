@@ -1,0 +1,29 @@
+<!-- @dsCard group="Records" height=520 subtitle="Inline event detail beside a list; the button opens the same drawer as an overlay" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Drawer preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, useState = React.useState;
+  var payload = { seq: 48131, type: 'radar.datastore.detected', subject: 'acme-search', detail: { datastore: 'ExampleVectorDB', ring: 'assess' } };
+  function Detail(p) {
+    return h(Q.Drawer, { mode: p.mode, open: true, onClose: p.onClose, eyebrow: 'evt 48,131 · radar.datastore', title: 'New datastore seen in acme-search', onPrev: function () {}, onNext: function () {},
+      footer: [h(Q.Button, { key: 'd', variant: 'primary' }, 'Draft a decision'), h(Q.Button, { key: 'm', variant: 'ghost' }, 'Mark as noise')] },
+      h(Q.FieldList, { fields: [{ label: 'Source', value: 'build agent' }, { label: 'Ring', value: h(Q.RingChip, { ring: 'assess' }) }, { label: 'Rule', value: h(Q.RuleState, { state: 'observation' }) }, { label: 'Seen', value: 'Nov 4 · 12:12 PM' }] }),
+      h(Q.CodeBlock, { title: 'payload · json', code: payload }));
+  }
+  function App() {
+    var ov = useState(false);
+    return h('div', { style: { display: 'flex', height: '500px', border: '1px solid var(--line)', borderRadius: 'var(--radius-lg)', overflow: 'hidden' } },
+      h('div', { style: { flexGrow: 1, padding: 'var(--space-16)', display: 'flex', flexDirection: 'column', gap: 'var(--space-12)', minWidth: 0 } },
+        h('span', { className: 'qs-label' }, 'Event log'),
+        h(Q.EvidenceList, { items: [{ status: 'busy', text: 'New datastore seen in acme-search', source: 'evt 48,131' }, { status: 'ok', text: 'Rule radar.datastore passed on acme-web', source: 'evt 48,130' }] }),
+        h('div', null, h(Q.Button, { variant: 'secondary', onClick: function () { ov[1](true); } }, 'Open as overlay'))),
+      h(Detail, { mode: 'inline', onClose: function () {} }),
+      ov[0] ? h(Detail, { mode: 'overlay', onClose: function () { ov[1](false); } }) : null);
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(App));
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+<!-- @dsCard group="Status" height=56 -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Badge preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div',{className:'qs-row'},h(Q.Badge,{tone:'agent'},'Recommended'),h(Q.Badge,{tone:'action'},'Standing rule'),h(Q.Badge,{tone:'neutral'},'Pack v14')));
+</script>
+</body>
+</html>

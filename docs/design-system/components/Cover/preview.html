@@ -1,0 +1,52 @@
+<!-- @dsCard height=300 -->
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Quark Systems cover</title>
+<style>
+  html, body { margin: 0; background: var(--bg); }
+  .cover { position: relative; width: 960px; height: 300px; overflow: hidden; background: var(--bg); font-family: var(--font-sans); }
+  .cover svg { position: absolute; left: 0; top: 0; }
+  .nav { fill: var(--action); }
+  .head { fill: var(--ink); }
+  .callout { fill: var(--agent); rx: var(--radius-xl); }
+  .tint { fill: var(--agent-soft); rx: var(--radius-xl); }
+  .mark { fill: var(--gluon); rx: var(--radius-xl); }
+  .dot { fill: var(--agent-tint); }
+  .text { position: absolute; left: 32px; bottom: 32px; width: 440px; display: flex; flex-direction: column; gap: 12px; }
+  .name { margin: 0; font-size: 96px; line-height: 0.95; font-weight: 600; letter-spacing: -0.01em; color: var(--ink); }
+  .tag { margin: 0; font-size: 14px; line-height: 1.45; color: var(--ink-4); }
+</style>
+</head>
+<body>
+<div class="cover">
+  <svg width="960" height="300" viewBox="0 0 960 300" aria-hidden="true">
+    <!--
+      blocks: action 112x300 (nav slab), ink 344x40 (header band), agent 232x136 and agent-soft 232x76 (callout and rail), gluon 112x228 (Gluon's panel)
+      arrangement: a miniature of the shell itself, flush modular grid, slab and band bleeding off the top, right and bottom edges
+      pattern: dot grid at space-24 cut from the agent block, because the system is precise and technical (mono ids, a 4px-based grid, no shadows)
+      scales: gaps space-16, radii radius-xl on panels, square on the bleeding slab and band
+    -->
+    <rect class="nav" x="480" y="0" width="112" height="300"></rect>
+    <rect class="head" x="608" y="0" width="352" height="40"></rect>
+    <rect class="callout" x="608" y="56" width="232" height="136"></rect>
+    <rect class="tint" x="608" y="208" width="232" height="76"></rect>
+    <rect class="mark" x="856" y="56" width="120" height="228"></rect>
+    <g id="dots"></g>
+  </svg>
+  <div class="text">
+    <p class="name">Quark<br>Systems</p>
+    <p class="tag">One look for Quark and Gluon. Quiet, dark-first, and color only where it means something.</p>
+  </div>
+</div>
+<script>
+  var g = document.getElementById('dots'), ns = 'http://www.w3.org/2000/svg';
+  for (var x = 632; x <= 816; x += 24) for (var y = 80; y <= 168; y += 24) {
+    var c = document.createElementNS(ns, 'circle');
+    c.setAttribute('cx', x); c.setAttribute('cy', y); c.setAttribute('r', 2); c.setAttribute('class', 'dot');
+    g.appendChild(c);
+  }
+</script>
+</body>
+</html>
