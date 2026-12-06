@@ -6,10 +6,34 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.4.0
 
 ### Added
 
+- Each Project has a **library** of artifacts: plans, reports, diagrams, data, images, files and
+  interactive HTML pages that agents and people publish. Every artifact lives under `library/` in
+  the Project repo, one git commit per version (images, binaries and files over 5 MB through Git
+  LFS), with an index in `quark.db` rebuilt from git at start. Workers publish with the `artifact`
+  tool and the coordinator with `publish_artifact`, `artifacts` and `read_artifact`; `/v1` has the
+  matching routes. In the app:
+  - a **Library** tab on each Project (cards or list, pinned first, filter by kind and maker,
+    search, archive, add a file), and an artifact opens in a panel beside the coordinator or
+    full size, by kind: Markdown prose, data as a sortable table, images, SVG, code;
+  - versions: a picker, compare any two through the diff view, restore an old one, and edit a
+    text artifact (a save on a stale version keeps your text and offers to save over it). An
+    agent's republish within 2 minutes with no note amends its newest version;
+  - HTML pages run live in a sandbox origin that blocks network, forms, popups and framing, and
+    Mermaid diagrams (`.mmd` files and `mermaid` blocks) are drawn;
+  - comments anchored to a quote, sent to the coordinator or to the artifact's worker, who can
+    resolve them;
+  - an all-projects **Library** (`#/library`) that searches every Project, and pinned artifacts on
+    Overview.
+  `git-lfs` joins Setup's external tools.
+- Pull requests can merge into branches other than a repo's default branch. A per-repo switch,
+  **Merging into other branches** in a Project's settings, lets a PR based on an integration or
+  release branch go through the full guarded merge (rebase, gates, guardrail) on that branch and
+  count as landed there; local folders are listed too. See
+  [Merging into other branches](docs/engine/verify.md#merging-into-other-branches).
 - A task can open several pull requests, including a stack where each is based on the one below.
   Workers name every one when they finish, the PR center tracks each and links it to the task, and
   the task (and its issue) is done only once all of them land. Merging goes from the bottom up: a
@@ -22,6 +46,43 @@ page lists every merged pull request.
   1, 2, 4 and 8 minutes between attempts. One that keeps stalling is marked unhealthy and its task
   blocked, which wakes the coordinator. See
   [Stalled workers](docs/engine/supervision.md#stalled-workers).
+- A task can name the issue it works on. Quark claims the issue while the task runs, closes it
+  with "Landed in <PR>" when the work merges, and puts it back to open if the task is cancelled.
+- The coordinator keeps your memory review queue. It sorts what it observes into issues,
+  decisions and memory, can propose revising or forgetting a memory as well as adding one, sees
+  the queue (`memory_proposals`), and can reword, merge, file as an issue or withdraw any open
+  proposal, its own or a worker's, before it reaches you. You still accept every memory. In the
+  Memory screen a proposal that is really work can be **filed as an issue** in the Project's
+  Beads database instead of rejected.
+- A coordinator's compaction shows as a card with the summary the harness carried forward
+  (Claude Code, Codex, Bob and Kiro), and while a compaction Quark started is running the
+  conversation ends in a **Compacting the conversation** row and the header says
+  **Compacting · 12s**; messages you send meanwhile wait until it is done.
+- A Kiro coordinator's context use is tracked from Kiro's own usage percentage, so its header,
+  popover and automatic compaction work like the other harnesses'.
+- Credentials are kept per account and per Project. An account can hold a host token (Claude
+  Code's `claude setup-token`) and a Project a GitHub token, both in the Keychain and managed in
+  the app. See [Credentials](docs/engine/credentials.md).
+- Remote workers (Phase 6 proof of concept): workers can run on registered worker hosts,
+  starting with boxd machines, driven by the local quarkd over a `quark-relay` stream. quarkd
+  installs the relay, passes credentials in a 0600 env file, reads workers' status files on the
+  host, and lets a machine sleep while its workers only wait in review, waking it for a message.
+  Off unless a worker host is configured. See [Remote workers](docs/engine/remote-workers.md).
+- Antigravity CLI workers answer the start-up trust question themselves, and its unnumbered
+  menus become questions you can answer.
+
+### Changed
+
+- Worktree pools live in `~/.quark/worktrees`, and idle slots are swept: a returned slot no
+  longer keeps its build output on disk until the host runs low. Old `~/.treehouse` pools are
+  drained, not moved. See [Worktree pool](docs/engine/worktrees.md#where-quarkd-keeps-pools-and-the-sweep).
+- A project's icon and colour show everywhere it is named (header, All projects, Library,
+  decisions, pull requests, dock, palette), not only in the left list.
+- The Quark Systems design system is vendored in [docs/design-system](docs/design-system/README.md):
+  the brand book, design tokens (`tokens.json`, `tokens.css`, mapped to the app's
+  `styles.css`) and reference components, including the artifacts library's parts.
+- Tables in transcripts size to their content and scroll sideways only when they must, and the
+  coordinator's column grows with the window up to 1400 px.
 
 ### Fixed
 
@@ -45,6 +106,18 @@ page lists every merged pull request.
 
 - Only one QuarkBar runs at a time. With a build from source and an installed Quark on the same
   Mac, opening Quark or clicking a notification started a second one; now the newer build stays.
+- A pull request no longer gets stranded when its task was cancelled or failed: Quark merges it,
+  a merge on GitHub counts, and the task is done once it lands. When the PR below a stacked one
+  is closed without merging, the upper PR is flagged instead of retargeted onto main.
+- Tasks that worked on another task's pull request (a review, a rebase, a fix) finish again
+  when it merges, instead of going back to In review.
+- Kiro workers are nudged after the network errors Kiro reports when a Mac sleeps under them
+  ("Kiro cannot reach the network" and two others).
+- Several steering messages sent to Kiro during one tool call show as separate messages in the
+  transcript instead of one raw envelope.
+- A repo removed from a Project leaves the coordinator's context: its instructions'
+  Repositories list is rewritten, and a firstmate-era clone no longer adds its `AGENTS.md`.
+- The sidebar's "N workers" counts only unfinished workers.
 
 ## 0.3.2
 
