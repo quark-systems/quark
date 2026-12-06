@@ -149,6 +149,8 @@ async fn repos_are_added_and_removed_after_creation() {
     )));
     assert_eq!(sources(&bare), ["app", "notes"]);
     assert_eq!(store.get_project(&project.id).unwrap().repos.len(), 2);
+    let listed = || git(&bare, &["show", "main:instructions.md"]);
+    assert!(listed().contains("- `notes`: /src/notes\n"), "{}", listed());
 
     // The same name again is refused, as is a URL that is not one.
     let (status, e) = call(&app, "POST", &uri, Some(json!({"url": "/elsewhere/notes"}))).await;
@@ -208,6 +210,9 @@ async fn repos_are_added_and_removed_after_creation() {
         .collect();
     assert!(kept.len() == 1 && kept[0].starts_with("notes-"), "{kept:?}");
     assert_eq!(sources(&bare), ["app"]);
+    // The coordinator's instructions no longer list it.
+    assert!(!listed().contains("notes"), "{}", listed());
+    assert!(listed().contains("- `app`: https://github.com/acme/app\n"));
 
     // A repo the Project does not have.
     let (status, _) = call(&app, "DELETE", &format!("{uri}/notes"), None).await;

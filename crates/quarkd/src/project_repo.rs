@@ -19,7 +19,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use quark_systems::{AgentConfig, DeliveryPolicy, DispatchPreset, Project};
+use quark_systems::{AgentConfig, DeliveryPolicy, DispatchPreset, Project, RepoSource};
 
 pub const SCHEMA: &str = "quark.project.v1";
 
@@ -549,14 +549,8 @@ fn instructions_md(p: &Project) -> String {
         Some(g) => m.push_str(&format!("{g}\n")),
         None => m.push_str("Not stated yet.\n"),
     }
-    m.push_str("\n## Repositories\n\n");
-    for r in &p.repos {
-        m.push_str(&format!(
-            "- `{}`: {}\n",
-            r.name.as_deref().unwrap_or_default(),
-            r.url
-        ));
-    }
+    m.push_str(&format!("\n{REPOSITORIES}\n\n"));
+    m.push_str(&repositories(&p.repos));
     m.push_str(
         "\n## Guidance\n\n\
          Project-level guidance for the coordinator and every worker goes here: \
@@ -568,6 +562,44 @@ fn instructions_md(p: &Project) -> String {
          Each becomes a memory proposal for review.\n",
     );
     m
+}
+
+/// The heading of the Repositories section in `instructions.md`.
+const REPOSITORIES: &str = "## Repositories";
+
+/// The Repositories section's list, one line per repo.
+fn repositories(repos: &[RepoSource]) -> String {
+    if repos.is_empty() {
+        return "None yet.\n".to_string();
+    }
+    repos
+        .iter()
+        .map(|r| format!("- `{}`: {}\n", r.name.as_deref().unwrap_or_default(), r.url))
+        .collect()
+}
+
+/// `instructions` with its Repositories section listing `repos`, so the
+/// coordinator's prompt keeps in step when repos are added or removed. The
+/// rest of the file, the person's own edits included, is kept. A file
+/// without the section gains none.
+pub fn with_repositories(instructions: &str, repos: &[RepoSource]) -> String {
+    let lines: Vec<&str> = instructions.split_inclusive('\n').collect();
+    let Some(start) = lines.iter().position(|l| l.trim_end() == REPOSITORIES) else {
+        return instructions.to_string();
+    };
+    let end = lines[start + 1..]
+        .iter()
+        .position(|l| l.starts_with("## ") || l.starts_with("# "))
+        .map_or(lines.len(), |i| start + 1 + i);
+    let mut out: String = lines[..start].concat();
+    out.push_str(REPOSITORIES);
+    out.push_str("\n\n");
+    out.push_str(&repositories(repos));
+    if end < lines.len() {
+        out.push('\n');
+        out.push_str(&lines[end..].concat());
+    }
+    out
 }
 
 /// `owner/repo` for a github.com clone URL.
@@ -587,7 +619,7 @@ pub(crate) fn github_repo(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use quark_systems::{ProjectStatus, RepoSource};
+    use quark_systems::ProjectStatus;
 
     fn project() -> Project {
         Project {
@@ -638,6 +670,39 @@ mod tests {
         assert!(y.contains("  - kind: \"github_issues\"\n    repo: \"quark-systems/quark\"\n"));
         assert!(y.contains("  policy: \"direct\"\n"));
         assert!(y.contains("  harness: \"claude-code\"\n  model: \"claude-sonnet-5\"\n"));
+    }
+
+    #[test]
+    fn the_repositories_section_follows_the_repos() {
+        let mut p = project();
+        let rendered = instructions_md(&p);
+        assert!(
+            rendered.contains("- `local`: /srv/local.git\n"),
+            "{rendered}"
+        );
+        // The person's own edits around the section are kept.
+        let edited = rendered.replace("## Guidance\n\n", "## Guidance\n\nMind the gap.\n\n");
+        p.repos.truncate(1);
+        let after = with_repositories(&edited, &p.repos);
+        assert!(!after.contains("local"), "{after}");
+        assert!(after.contains(
+            "## Repositories\n\n- `quark`: https://github.com/quark-systems/quark.git\n\n## Guidance"
+        ));
+        assert!(after.contains("## Guidance\n\nMind the gap.\n"), "{after}");
+        assert_eq!(with_repositories(&after, &p.repos), after);
+        p.repos.clear();
+        let none = with_repositories(&after, &p.repos);
+        assert!(
+            none.contains("## Repositories\n\nNone yet.\n\n## Guidance"),
+            "{none}"
+        );
+        // A file without the section is left alone; one ending in it is
+        // rewritten to its end.
+        assert_eq!(with_repositories("# Mine\n", &p.repos), "# Mine\n");
+        assert_eq!(
+            with_repositories("# P\n\n## Repositories\n\n- `old`: x\n", &p.repos),
+            "# P\n\n## Repositories\n\nNone yet.\n"
+        );
     }
 
     #[test]

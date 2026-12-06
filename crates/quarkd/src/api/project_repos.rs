@@ -11,8 +11,11 @@
 //! workspace, to `<workspace>/.quark/removed-repos/`, so nothing is
 //! deleted, and the repo leaves `project.yaml` and the Project.
 //!
-//! The running coordinator is told about either change in its inbox; its
-//! prompt lists the new set of repos from its next start.
+//! Either change also rewrites the Repositories section of the Project
+//! repo's `instructions.md`. The coordinator's prompt reads that file and
+//! only the repos `project.yaml` names, so it changes with the repo set and
+//! a running coordinator is started again on it between turns. It is also
+//! told about the change in its inbox.
 
 use std::path::{Path as FsPath, PathBuf};
 
@@ -142,6 +145,7 @@ pub async fn add(
     }
     let pid = project.id.clone();
     let project = db(&state, move |s| s.set_project_repos(&pid, repos, false)).await?;
+    list_repos(&project).await;
     tell_coordinator(
         &state,
         &project.id,
@@ -239,6 +243,7 @@ pub async fn remove(
     }
     let pid = project.id.clone();
     let project = db(&state, move |s| s.set_project_repos(&pid, repos, false)).await?;
+    list_repos(&project).await;
     tell_coordinator(
         &state,
         &project.id,
@@ -312,6 +317,57 @@ async fn commit_yaml(
         _ => Err(e),
     })
 }
+
+/// Keep the Repositories section of the Project repo's `instructions.md`
+/// in step with the Project's repos, so the coordinator's prompt stops
+/// listing a removed repo (and lists an added one). Best effort: the repo
+/// change itself has already been made, so a failure is only logged.
+async fn list_repos(project: &Project) {
+    let (Some(bare), Some(root)) = (&project.project_repo_path, &project.workspace_path) else {
+        return;
+    };
+    let _one = crate::project_repo::COMMITTING.lock().await;
+    let (bare, checkout) = (PathBuf::from(bare), PathBuf::from(root).join("project"));
+    let repos = project.repos.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        project_repo::commit_file::<ListError>(
+            &bare,
+            &checkout,
+            INSTRUCTIONS,
+            |current| match current {
+                Some((_, text)) => Ok(project_repo::with_repositories(text, &repos)),
+                None => Err(ListError::Absent),
+            },
+            "List the Project's repos",
+        )
+    })
+    .await;
+    match result {
+        Ok(Ok(_)) | Ok(Err(ListError::Absent)) => {}
+        Ok(Err(ListError::Repo(e))) => {
+            tracing::warn!(project = %project.id, error = %e, "could not update the repos listed in {INSTRUCTIONS}")
+        }
+        Err(e) => {
+            tracing::warn!(project = %project.id, error = %e, "could not update the repos listed in {INSTRUCTIONS}")
+        }
+    }
+}
+
+/// Why [`list_repos`] left `instructions.md` alone.
+enum ListError {
+    Repo(project_repo::RepoError),
+    /// The Project repo has no `instructions.md`: nothing to keep in step.
+    Absent,
+}
+
+impl From<project_repo::RepoError> for ListError {
+    fn from(e: project_repo::RepoError) -> Self {
+        ListError::Repo(e)
+    }
+}
+
+/// The Project repo's guidance file, which lists the Project's repos.
+const INSTRUCTIONS: &str = "instructions.md";
 
 /// Each checkout of `clone` (itself and its linked worktrees) with work on
 /// no remote, described for the person.

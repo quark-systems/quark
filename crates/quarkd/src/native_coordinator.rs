@@ -254,19 +254,22 @@ pub(crate) fn build_prompt(
 }
 
 /// A Project's prompt sources in its workspace: the Project repo checkout
-/// (`project/`), then each code repo (under `repos/`, or `projects/` in a
-/// workspace firstmate made), the Project's memory and the user's.
+/// (`project/`), then each code repo under `repos/`, the Project's memory
+/// and the user's.
+///
+/// Only repos the Project still has are read: when `project.yaml` lists its
+/// sources, a checkout it does not name (a removed repo, or a firstmate
+/// clone left in `projects/`) gives no instructions or skills.
 fn sources(workspace: &Path, persona: quark_core::PersonaPack, user_memory: PathBuf) -> Sources {
     let project_repo = workspace.join("project");
     let mut repos = vec![("project".to_string(), project_repo.clone())];
-    for dir in ["projects", crate::engine::native_project::REPOS_DIR] {
-        let Ok(rd) = std::fs::read_dir(workspace.join(dir)) else {
-            continue;
-        };
+    let names = source_names(&project_repo.join(crate::settings::FILE));
+    if let Ok(rd) = std::fs::read_dir(workspace.join(crate::engine::native_project::REPOS_DIR)) {
         let mut code: Vec<(String, PathBuf)> = rd
             .filter_map(|e| e.ok())
             .filter(|e| e.path().join(".git").exists())
             .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .filter(|(name, _)| names.as_ref().is_none_or(|n| n.contains(name)))
             .collect();
         code.sort();
         repos.extend(code);
@@ -277,6 +280,22 @@ fn sources(workspace: &Path, persona: quark_core::PersonaPack, user_memory: Path
         memory: vec![project_repo.join("memory"), user_memory],
         skills: Vec::new(),
     }
+}
+
+/// The names of the sources `project.yaml` lists under `workspace.sources`;
+/// `None` when it cannot be read or has no such list, so every checkout
+/// counts.
+fn source_names(project_yaml: &Path) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(project_yaml).ok()?;
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).ok()?;
+    let sources = doc.get("workspace")?.get("sources")?.as_sequence()?;
+    Some(
+        sources
+            .iter()
+            .filter_map(|s| s.get("name").and_then(serde_yaml_ng::Value::as_str))
+            .map(str::to_string)
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -293,8 +312,8 @@ mod tests {
         std::fs::create_dir_all(ws.join("project/memory")).unwrap();
         std::fs::write(ws.join("project/instructions.md"), "Ship small PRs.\n").unwrap();
         std::fs::write(ws.join("project/memory/0001.md"), "Rebase first.\n").unwrap();
-        std::fs::create_dir_all(ws.join("projects/quark/.git")).unwrap();
-        std::fs::write(ws.join("projects/quark/AGENTS.md"), "Run cargo test.\n").unwrap();
+        std::fs::create_dir_all(ws.join("repos/quark/.git")).unwrap();
+        std::fs::write(ws.join("repos/quark/AGENTS.md"), "Run cargo test.\n").unwrap();
         let store = Arc::new(Store::open_in_memory().unwrap());
         let project = store
             .create_project(CreateProject {
@@ -344,6 +363,50 @@ mod tests {
         ] {
             assert!(prompt.contains(want), "{want} missing from the prompt");
         }
+    }
+
+    #[test]
+    fn a_removed_repo_leaves_the_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path();
+        std::fs::create_dir_all(ws.join("project")).unwrap();
+        for (dir, name, text) in [
+            ("repos", "app", "App rules.\n"),
+            ("repos", "gone", "Gone rules.\n"),
+            // A firstmate clone is read only through its `repos/` link.
+            ("projects", "old", "Old rules.\n"),
+        ] {
+            let repo = ws.join(dir).join(name);
+            std::fs::create_dir_all(repo.join(".git")).unwrap();
+            std::fs::write(repo.join("AGENTS.md"), text).unwrap();
+        }
+        let prompt = |ws: &Path| {
+            let s = sources(ws, Default::default(), ws.join("no-memory"));
+            LayeredPrompt::build(&s).render()
+        };
+        // Without a list of sources, every checkout in `repos/` counts.
+        let all = prompt(ws);
+        assert!(all.contains("App rules.") && all.contains("Gone rules."));
+        assert!(!all.contains("Old rules."));
+        // project.yaml no longer names `gone`: its instructions are dropped.
+        std::fs::write(
+            ws.join("project/project.yaml"),
+            "workspace:\n  sources:\n  - name: app\n    url: /src/app\n",
+        )
+        .unwrap();
+        let now = prompt(ws);
+        assert!(now.contains("App rules."), "{now}");
+        assert!(
+            !now.contains("Gone rules.") && !now.contains("gone/"),
+            "{now}"
+        );
+        // With no sources left, no code repo's instructions remain.
+        std::fs::write(
+            ws.join("project/project.yaml"),
+            "workspace:\n  sources: []\n",
+        )
+        .unwrap();
+        assert!(!prompt(ws).contains("App rules."));
     }
 
     #[test]
