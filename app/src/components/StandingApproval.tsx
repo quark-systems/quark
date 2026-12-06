@@ -3,6 +3,7 @@ import React, { useState } from "react";
 import { api, NotAvailable, Project } from "../api";
 import { addProject } from "../store";
 import { errText } from "../util";
+import { ProjectLabel } from "../ui";
 
 export function StandingApproval({ project, compact = false }: { project: Project; compact?: boolean }) {
   const [busy, setBusy] = useState(false);
@@ -25,7 +26,7 @@ export function StandingApproval({ project, compact = false }: { project: Projec
       <input type="checkbox" checked={on} disabled={busy} onChange={() => void toggle()}
         aria-label={`Standing approval for ${project.name}`} />
       <span className="switch" aria-hidden />
-      <span className="ellipsis">{compact ? project.name : "Merge green PRs automatically"}</span>
+      {compact ? <ProjectLabel project={project.id} size="sm" /> : <span className="ellipsis">Merge green PRs automatically</span>}
       {err && <span className="bad small-text" role="alert">{err}</span>}
     </label>
   );

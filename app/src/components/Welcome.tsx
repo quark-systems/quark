@@ -6,7 +6,7 @@ import { api, type Issue, type Project, type SetupReport } from "../api";
 import { go, href } from "../nav";
 import { useLabels } from "../persona";
 import { addProject, setIssueSeed, loadBeads, useStore } from "../store";
-import { Button, ButtonLink, CoordinatorMark, Kbd, cx } from "../ui";
+import { Button, ButtonLink, CoordinatorMark, Kbd, ProjectLabel, cx } from "../ui";
 import { MOD } from "../shell/Dock";
 import { Icon } from "./transcript/Icon";
 import { errText } from "../util";
@@ -112,7 +112,7 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
       <header className="flex items-center gap-3">
         <CoordinatorMark size={32} />
         <div className="flex min-w-0 flex-col">
-          <h2 className="m-0 text-[18px] font-semibold text-fg">Welcome to {project.name}</h2>
+          <h2 className="m-0 flex min-w-0 items-center gap-2 text-[18px] font-semibold text-fg">Welcome to <ProjectLabel project={project.id} size="lg" /></h2>
           {goal && <div className="text-s text-dim">{goal}</div>}
         </div>
       </header>

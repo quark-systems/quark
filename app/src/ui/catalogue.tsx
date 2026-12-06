@@ -2,7 +2,8 @@
 // contract and a live example. The same entries render the catalogue page (`#/catalogue`).
 import React, { useState } from "react";
 import type { Decision } from "../api";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
+import { useStore } from "../store";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -29,6 +30,23 @@ const SAMPLE: Decision = {
   answer: null, answered_by: null, answered_at: null, answered_via: null, answer_why: null,
   outcome: null, acted_at: null, rule_id: null, made_rule_id: null,
 };
+
+// The first loaded project, so the label examples show a real icon, colour and name.
+function useSampleProject(): string {
+  return useStore((s) => Object.keys(s.projects)[0]) ?? "catalogue";
+}
+
+function ProjectLabelExample() {
+  const id = useSampleProject();
+  return <div className="cat-inline">
+    <ProjectLabel project={id} size="lg" /><ProjectLabel project={id} /><ProjectLabel project={id} size="sm" /><ProjectLabel project={id} size="sm" link />
+  </div>;
+}
+
+function ProjectMarkExample() {
+  const id = useSampleProject();
+  return <div className="cat-inline"><ProjectMark project={id} size="lg" /><ProjectMark project={id} /><ProjectMark project={id} size="sm" /></div>;
+}
 
 function SegmentedExample() {
   const [v, setV] = useState<"grid" | "list">("grid");
@@ -117,6 +135,18 @@ export const CATALOGUE: CatalogueEntry[] = [
       <ObjectRef kind="worker" title="Fix the Safari export button" status={{ label: "Busy", tone: "busy" }} href="#/catalogue" />
       <ObjectRef kind="pull-request" tag="#95" title="Switch dispatch to the native engine" status={{ label: "Merged", tone: "idle" }} href="#/catalogue" />
     </div>,
+  },
+  {
+    name: "ProjectLabel",
+    when: "Name a project anywhere: the project header, cards, rows, kickers, crumbs and meta lines. Never write a project's name as bare text or draw its colour another way; select options, search keys and aria labels use projectName().",
+    contract: "project is the id; the label reads the project from the store, so a new icon, colour or name shows everywhere at once. size sm (meta lines), md (rows, cards) or lg (the project header); link opens the project; fallback names it before it loads; nameClassName styles the name.",
+    example: () => <ProjectLabelExample />,
+  },
+  {
+    name: "ProjectMark",
+    when: "A project's icon on its own, where its name is beside it in another slot (the left list's row lead).",
+    contract: "project is the id; size sm, md or lg as for ProjectLabel. Reads the icon and colour from the store.",
+    example: () => <ProjectMarkExample />,
   },
   {
     name: "ArtifactCard",

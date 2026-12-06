@@ -20,6 +20,7 @@ import { errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
+import { ProjectLabel } from "../ui";
 
 type Tab = "rules" | "test";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
@@ -231,7 +232,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
     <>
       <div className="header">
         <h1>Dispatch</h1>
-        {project && <a className="crumb" href={href({ name: "project", id: project.id })}>{project.name}</a>}
+        {project && <ProjectLabel project={project.id} link size="sm" className="crumb" />}
         <span className="spacer" />
         {draft && saved && (
           <select className="dx-copy" value="" aria-label="Copy rules from" data-testid="dispatch-copy" disabled={busy}

@@ -6,6 +6,7 @@ import type { LibraryKind } from "../api/artifacts";
 import { cx } from "./cx";
 import { Icon } from "./Icon";
 import "../components/artifacts/artifacts.css";
+import { ProjectLabel } from "./ProjectLabel";
 
 export const KIND_LABEL: Record<LibraryKind, string> = {
   doc: "Document", page: "Page", diagram: "Diagram", image: "Image", data: "Data", file: "File",
@@ -20,12 +21,14 @@ export function KindMark({ kind, size = 28 }: { kind: LibraryKind; size?: number
   );
 }
 
-export function ArtifactCard({ kind, title, summary, maker, version, updated, pinned, archived, href, onOpen, testid = "artifact-card" }: {
+export function ArtifactCard({ kind, title, summary, maker, project, version, updated, pinned, archived, href, onOpen, testid = "artifact-card" }: {
   kind: LibraryKind;
   title: React.ReactNode;
   summary?: React.ReactNode;
   /** Who made it, in words: the coordinator, a worker's task, or you. */
   maker: string;
+  /** The project it belongs to, when the list spans projects: shown as its label before the maker. */
+  project?: string;
   /** The current version number. */
   version: number;
   /** When it last changed, in words ("4m ago"). */
@@ -49,7 +52,10 @@ export function ArtifactCard({ kind, title, summary, maker, version, updated, pi
       <span className="artifact-card-title">{title}</span>
       {summary && <span className="artifact-card-summary">{summary}</span>}
       <span className="artifact-card-foot">
-        <span className="ellipsis">{maker}</span>
+        <span className="flex min-w-0 items-center gap-1.5">
+          {project && <><ProjectLabel project={project} size="sm" testid="artifact-card-project" className="shrink-0 max-w-[60%]" /><span aria-hidden="true">·</span></>}
+          <span className="ellipsis">{maker}</span>
+        </span>
         <span>{archived ? "Archived" : updated}</span>
       </span>
     </a>

@@ -9,6 +9,7 @@ import { ago, errText } from "../util";
 import { checksMeta, countByState, filterPrs, PR_STATES, prStateMeta, prTitle, reviewMeta } from "../prs";
 import { Unavailable } from "../components/Unavailable";
 import { StandingApproval } from "../components/StandingApproval";
+import { ProjectLabel } from "../ui";
 
 export function PullRequests({ project: scope }: { project?: string } = {}) {
   const prsMap = useStore((s) => s.pullRequests);
@@ -81,7 +82,7 @@ export function PullRequests({ project: scope }: { project?: string } = {}) {
             {err && <div className="form-error">{err}</div>}
             {rows.map((pr, i) => (
               <PrRow key={pr.id} pr={pr} selected={i === idx} to={open(pr.id)}
-                projectName={scope ? null : projects[pr.project_id]?.name ?? pr.project_id} onHover={() => setSel(i)} />
+                project={scope ? null : pr.project_id} onHover={() => setSel(i)} />
             ))}
             {!rows.length && (
               <div className="empty">
@@ -104,8 +105,8 @@ export function PullRequests({ project: scope }: { project?: string } = {}) {
   );
 }
 
-function PrRow({ pr, selected, to, projectName, onHover }: {
-  pr: PullRequest; selected: boolean; to: Route; projectName: string | null; onHover: () => void;
+function PrRow({ pr, selected, to, project, onHover }: {
+  pr: PullRequest; selected: boolean; to: Route; project: string | null; onHover: () => void;
 }) {
   const ch = checksMeta[pr.checks_state];
   const rv = reviewMeta[pr.review_decision];
@@ -118,7 +119,7 @@ function PrRow({ pr, selected, to, projectName, onHover }: {
         <div className="pr-title ellipsis">{prTitle(pr)}</div>
         <div className="meta">
           <span className="mono">{pr.repo}#{pr.number}</span>
-          {projectName && <><span>·</span><span>{projectName}</span></>}
+          {project && <><span>·</span><ProjectLabel project={project} size="sm" /></>}
           {pr.head_ref && <><span>·</span><span className="mono ellipsis">{pr.head_ref} → {pr.base_ref ?? "?"}</span></>}
         </div>
       </div>

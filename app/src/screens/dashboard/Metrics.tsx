@@ -11,6 +11,7 @@ import { Unavailable } from "../../components/Unavailable";
 import { ProjectHostSlice } from "../../components/hosts/ProjectHostSlice";
 import "./overview.css";
 import "./metrics.css";
+import { ProjectLabel } from "../../ui";
 
 const WINDOWS = [7, 30, 90] as const;
 
@@ -36,7 +37,7 @@ export function Metrics({ project: pid }: { project: string }) {
     <>
       <div className="header">
         <h1>Metrics</h1>
-        <a className="crumb" href={href({ name: "project", id: pid })}>{project.name}</a>
+        <ProjectLabel project={pid} link size="sm" className="crumb" />
         <span className="spacer" />
         <div className="met-window" role="group" aria-label="Window">
           {WINDOWS.map((d) => (

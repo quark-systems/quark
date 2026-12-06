@@ -4,8 +4,7 @@ import React, { useMemo } from "react";
 import { href, Route } from "../nav";
 import { useStore } from "../store";
 import { useLabels } from "../persona";
-import { CountBadge } from "../ui";
-import { swatchFor } from "./groups";
+import { CountBadge, ProjectLabel } from "../ui";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
 
 export type ProjectTab = "conversation" | "overview" | "work" | "issues" | "pulls" | "decisions" | "memory" | "library" | "metrics" | "settings";
@@ -45,8 +44,7 @@ export function ProjectHeader({ project: pid, current }: { project: string; curr
   return (
     <header className="project-header" data-testid="project-header">
       <div className="ph-name">
-        <span className="ll-swatch" style={{ background: swatchFor(pid) }} />
-        <span className="ph-title">{project.name}</span>
+        <ProjectLabel project={pid} size="lg" nameClassName="ph-title" testid="project-title" />
         {project.status && project.status !== "ready" && (
           <span className={"pill " + (project.status === "failed" ? "red" : "yellow")} data-testid="project-status">{project.status}</span>
         )}

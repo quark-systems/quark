@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { collectionSections, dropped, moved, UNGROUPED } from "./collections";
 
-const g = (id: string) => ({ project: { id, name: id, created_at: "", updated_at: "" }, swatch: "", waiting: 0, coordSub: "", workers: [] }) as any;
+const g = (id: string) => ({ project: { id, name: id, created_at: "", updated_at: "" }, waiting: 0, coordSub: "", workers: [] }) as any;
 const c = (id: string, name: string, projects: string[]) =>
   ({ id, name, position: 0, collapsed: false, projects, created_at: "", updated_at: "" });
 

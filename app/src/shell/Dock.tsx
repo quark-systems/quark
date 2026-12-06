@@ -8,7 +8,7 @@ import { useLabels } from "../persona";
 import { errText } from "../util";
 import { fromSlash } from "../commands";
 import { runCommand } from "../components/CoordinatorCommand";
-import { AttachButton, AttachmentList, Button, CoordinatorMark, Kbd } from "../ui";
+import { AttachButton, AttachmentList, Button, CoordinatorMark, Kbd, ProjectLabel } from "../ui";
 import { useAttachments, withAttachments } from "../attachments";
 import { useShowHidden } from "./reveal";
 import { BeadText } from "../ui/BeadText";
@@ -97,7 +97,7 @@ export const Dock = forwardRef<HTMLInputElement, { mod?: string }>(function Dock
       <div className={"dock-box" + (attach.dragging ? " dropping" : "")} {...attach.dropProps}>
         <CoordinatorMark size={24} />
         {ctx.about ? <span className="dock-about" data-testid="dock-about" title={ctx.about}>about <BeadText text={ctx.about} project={ctx.projectId} /></span>
-          : scope ? <span className="dock-about" title={scope}>about {scope}</span>
+          : scope ? <span className="dock-about" title={scope}>about <ProjectLabel project={projectId!} size="sm" /></span>
           : !ctx.pinned && sorted.length > 1 && projectId ? (
             <select className="dock-project" aria-label="Project" value={projectId} onChange={(e) => setPicked(e.target.value)}>
               {sorted.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
@@ -112,7 +112,7 @@ export const Dock = forwardRef<HTMLInputElement, { mod?: string }>(function Dock
       </div>
       {(sent || err) && (
         <div className={"dock-note" + (err ? " bad" : "")} role="status" data-testid="dock-note">
-          {err ?? <>Sent to the {coordinator} of {projects[sent!]?.name}. <a href={href({ name: "project", id: sent! })}>See the conversation</a></>}
+          {err ?? <>Sent to the {coordinator} of <ProjectLabel project={sent!} size="sm" />. <a href={href({ name: "project", id: sent! })}>See the conversation</a></>}
         </div>
       )}
     </div>

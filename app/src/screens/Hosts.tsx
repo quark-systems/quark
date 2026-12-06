@@ -8,6 +8,7 @@ import { Unavailable } from "../components/Unavailable";
 import { Spark } from "../components/hosts/Spark";
 import { bytes, HEALTH, pct, RUNTIME, share, SLOT, tail } from "../components/hosts/format";
 import "../components/hosts/hosts.css";
+import { ProjectLabel } from "../ui";
 
 const WINDOWS = [1, 6, 24, 48] as const;
 /** Hosts are sampled once a minute. */
@@ -96,7 +97,7 @@ function Host({ h }: { h: HostView }) {
           <thead><tr><th>Project</th><th>CPU</th><th>Memory</th><th>Worktree disk</th></tr></thead>
           <tbody>{h.projects.flatMap((p) => [
             <tr key={p.project_id} data-testid="host-project">
-              <td><a href={href({ name: "overview", project: p.project_id })}>{p.project_name ?? p.project_id}</a></td>
+              <td><a href={href({ name: "overview", project: p.project_id })}><ProjectLabel project={p.project_id} fallback={p.project_name} size="sm" /></a></td>
               <td>{pct(p.cpu)}</td><td>{bytes(p.memory_bytes)}</td><td>{bytes(p.disk_bytes)}</td>
             </tr>,
             ...p.parts.map((t) => (

@@ -133,7 +133,10 @@ test("library: every project's artifacts in one place, as a list, and pins on Ov
   const lib = page.getByTestId("library");
   await expect(lib.getByTestId("artifact-card").first()).toBeVisible();
   // Cards name their project; search narrows them; the list view shows rows.
-  await expect(lib.getByTestId("artifact-card").filter({ hasText: "Slice 3 rollout plan" })).toContainText("Quark MVP · Coordinator");
+  const slice3 = lib.getByTestId("artifact-card").filter({ hasText: "Slice 3 rollout plan" });
+  await expect(slice3.getByTestId("artifact-card-project")).toContainText("Quark MVP");
+  await expect(slice3.getByTestId("artifact-card-project").locator("svg.project-icon")).toBeVisible();
+  await expect(slice3).toContainText("Coordinator");
   await lib.getByLabel("Search the library").fill("latency");
   await expect(lib.getByTestId("artifact-card")).toHaveCount(1);
   await page.getByTestId("library-view-list").click();

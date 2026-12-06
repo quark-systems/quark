@@ -25,7 +25,6 @@
 .ll-projects .ui-row { min-height: 36px; gap: 8px; padding-top: 3px; padding-bottom: 3px; }
 .ll-projects .ui-row .ui-row-sub { line-height: 1.25; }
 .ll-projects .ui-row.indent { padding-left: 28px; }
-.ll-swatch { width: 10px; height: 10px; border-radius: 3px; flex: none; }
 .ll-needs-you { width: 7px; height: 7px; border-radius: 50%; background: var(--tone-needs-you); flex: none; }
 .ll-empty { padding: 12px 10px; color: var(--fg-faint); }
 

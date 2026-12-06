@@ -9,7 +9,7 @@ import { useStore } from "../store";
 import { step } from "../inbox";
 import { decidedByAgent, decisionLabel, logList, LogFilter, rowSummary, rowTone } from "../decisions";
 import { ago } from "../util";
-import { DecisionCard, DecisionEvidence } from "../ui";
+import { DecisionCard, DecisionEvidence, ProjectLabel } from "../ui";
 import { BeadText } from "../ui/BeadText";
 
 const FILTERS: { id: LogFilter; label: string }[] = [
@@ -93,7 +93,7 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
                 <span className="dl-num">{decisionLabel(d)}</span>
                 <span className="dl-text">
                   <span className="dl-q"><BeadText text={d.question} project={d.project_id} /></span>
-                  {!pid && <span className="dl-project">{projects[d.project_id]?.name ?? d.project_id}</span>}
+                  {!pid && <span className="dl-project"><ProjectLabel project={d.project_id} size="sm" /></span>}
                   <span className={"dl-sub " + rowTone(d)}><BeadText text={rowSummary(d, tasks, rules, byId)} project={d.project_id} /></span>
                 </span>
                 <span className="dl-when">

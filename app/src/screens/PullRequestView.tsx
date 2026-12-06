@@ -18,6 +18,7 @@ import { Unavailable } from "../components/Unavailable";
 import { useAutoGrow } from "../components/Composer";
 import { closedBelow, evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks, stackedOn } from "../prs";
 import { useDraft } from "../drafts";
+import { ProjectLabel } from "../ui";
 
 /** One PR; given a project it sits in that project's Pull requests tab and leads back to it. */
 export function PullRequestView({ id, project: scope }: { id: string; project?: string }) {
@@ -79,7 +80,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
         <span className="mono">{pr.head_ref ?? "?"} → {pr.base_ref ?? "?"}</span>
         <StackedNote pr={pr} />
         {pr.author && <> · by {pr.author}</>}
-        {project && <> · <a href={href({ name: "project", id: project.id })}>{project.name}</a></>}
+        {project && <> · <ProjectLabel project={project.id} link size="sm" /></>}
         {pr.task_id && <> · <a href={href({ name: "task", id: pr.task_id })}>worker</a></>}
         {pr.updated_at && <span className="faint"> · updated {ago(pr.updated_at)}</span>}
       </div>

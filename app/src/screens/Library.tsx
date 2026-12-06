@@ -7,7 +7,7 @@ import { api, LIBRARY_KINDS, type Artifact, type LibraryKind } from "../api";
 import { go, href } from "../nav";
 import { loadArchivedArtifacts, putArtifact, useStore } from "../store";
 import { ago, errText } from "../util";
-import { ArtifactCard, Button, cx, Icon, KIND_LABEL, KindMark, Row, SegmentedControl, Select, TextInput, Toggle } from "../ui";
+import { ArtifactCard, Button, cx, Icon, KIND_LABEL, KindMark, ProjectLabel, Row, SegmentedControl, Select, TextInput, Toggle } from "../ui";
 import { ArtifactView } from "../components/artifacts/ArtifactView";
 import { Unavailable } from "../components/Unavailable";
 import { openArtifact } from "../shell/projectPanel";
@@ -66,10 +66,7 @@ function LibraryGrid({ pid }: { pid: string | null }) {
   if (status === "unavailable") return <Unavailable what="The library" endpoint={pid ? `/v1/projects/${pid}/artifacts` : "/v1/artifacts"} />;
 
   const open = (a: Artifact) => { openArtifact(a.project_id, a.slug); go({ name: "artifact", project: a.project_id, slug: a.slug }); };
-  const makerLabel = (a: Artifact) => {
-    const m = makerOf(a.created_by, tasks, l.Role("coordinator")).label;
-    return pid ? m : `${projects[a.project_id]?.name ?? a.project_id} · ${m}`;
-  };
+  const makerLabel = (a: Artifact) => makerOf(a.created_by, tasks, l.Role("coordinator")).label;
   const add = (f: File | undefined) => {
     if (!f || !pid) return;
     setAdding(`Adding ${f.name}…`);
@@ -78,12 +75,12 @@ function LibraryGrid({ pid }: { pid: string | null }) {
       .then((r) => { putArtifact(r.artifact); setAdding(null); }, (e) => setAdding(errText(e)));
   };
   const card = (a: Artifact) => view === "grid" ? (
-    <ArtifactCard key={a.id} kind={a.kind} title={a.title} summary={a.summary ?? undefined} maker={makerLabel(a)}
+    <ArtifactCard key={a.id} kind={a.kind} title={a.title} summary={a.summary ?? undefined} maker={makerLabel(a)} project={pid ? undefined : a.project_id}
       version={a.current_version} updated={ago(a.updated_at)} pinned={a.pinned} archived={!!a.archived_at}
       href={href({ name: "artifact", project: a.project_id, slug: a.slug })} onOpen={() => open(a)} />
   ) : (
     <Row key={a.id} href={href({ name: "artifact", project: a.project_id, slug: a.slug })} lead={<KindMark kind={a.kind} size={20} />} testid="artifact-row"
-      title={a.title} sub={`${KIND_LABEL[a.kind]} · v${a.current_version} · ${makerLabel(a)}${a.archived_at ? " · Archived" : ""}`}
+      title={a.title} sub={<>{!pid && <><ProjectLabel project={a.project_id} size="sm" /> · </>}{`${KIND_LABEL[a.kind]} · v${a.current_version} · ${makerLabel(a)}${a.archived_at ? " · Archived" : ""}`}</>}
       trail={<span className="faint artifact-row-when">{ago(a.updated_at)}</span>} onClick={() => openArtifact(a.project_id, a.slug)} />
   );
   const items = (list: Artifact[]) => <div className={view === "grid" ? "artifact-grid" : "artifact-list"}>{list.map(card)}</div>;

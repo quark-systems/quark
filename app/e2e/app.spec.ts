@@ -1476,6 +1476,18 @@ test("settings: pick the project's icon and its colour, see them in the left lis
   await expect(mark).toHaveAttribute("stroke", "var(--violet)");
   await expect(mark.locator("circle")).toHaveCount(1); // the rocket's window
 
+  // The same label names the project everywhere: its header (on every tab) and its All projects card.
+  const titleMark = page.getByTestId("project-title").locator("svg.project-icon");
+  await expect(titleMark).toHaveAttribute("stroke", "var(--violet)");
+  await expect(titleMark.locator("circle")).toHaveCount(1);
+  await page.getByTestId("nav-overview").click();
+  await expect(page.getByTestId("project-title")).toContainText("Quark MVP");
+  await expect(titleMark).toHaveAttribute("stroke", "var(--violet)");
+  await page.evaluate(() => { location.hash = "#/"; });
+  const card = page.getByTestId("project-card").filter({ hasText: "Quark MVP" });
+  await expect(card.getByTestId("project-label").locator("svg.project-icon")).toHaveAttribute("stroke", "var(--violet)");
+  await page.evaluate(() => { location.hash = "#/p/quark/settings"; });
+
   // A search that finds nothing says so; clearing it brings every glyph back.
   await picker.getByLabel("Search icons").fill("zeppelin");
   await expect(picker).toContainText("No icon matches “zeppelin”.");

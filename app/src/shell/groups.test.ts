@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hiddenIds, leftListGroups, swatchFor, unlistedIds, visibleProjects } from "./groups";
+import { hiddenIds, leftListGroups, unlistedIds, visibleProjects } from "./groups";
 
 const p = (id: string, name: string) => ({ id, name, created_at: "", updated_at: "" });
 const t = (id: string, project_id: string, state: any, updated_at = "2026-10-08T00:00:00Z", state_note?: string) =>
@@ -40,9 +40,6 @@ describe("leftListGroups", () => {
   it("leaves archived projects out", () => {
     const g = leftListGroups({ a: p("a", "A"), b: { ...p("b", "B"), archived_at: "2026-10-18T00:00:00Z" } }, { t1: t("t1", "b", "running") }, {});
     expect(g.map((x) => x.project.id)).toEqual(["a"]);
-  });
-  it("gives each project a stable color", () => {
-    expect(swatchFor("quark")).toBe(swatchFor("quark"));
   });
 });
 

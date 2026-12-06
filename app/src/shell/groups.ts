@@ -7,20 +7,11 @@ import { taskTone, Tone } from "../ui/tone";
 export interface WorkerRowData { id: string; title: string; sub: string; tone: Tone; needsYou: boolean }
 export interface ProjectGroup {
   project: Project;
-  swatch: string;
   /** Open decisions in this project: the coordinator row's needs-you count. */
   waiting: number;
   /** The coordinator row's second line. */
   coordSub: string;
   workers: WorkerRowData[];
-}
-
-// Project colors, one per project, stable across reloads (hash of the id).
-const SWATCHES = ["var(--accent)", "var(--yellow)", "var(--green)", "var(--cyan)", "var(--violet)", "var(--red)"];
-export function swatchFor(id: string): string {
-  let h = 0;
-  for (const c of id) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return SWATCHES[h % SWATCHES.length];
 }
 
 const plural = (n: number, one: string, many = one + "s") => `${n} ${n === 1 ? one : many}`;
@@ -76,7 +67,6 @@ export function leftListGroups(projects: Record<string, Project>, tasks: Record<
     const parts = [waiting ? plural(waiting, "decision") : null, working ? plural(working, "worker") : null].filter(Boolean);
     return {
       project: p,
-      swatch: swatchFor(p.id),
       waiting,
       coordSub: p.status && p.status !== "ready" ? (p.status === "failed" ? "Setup failed" : "Setting up") : parts.length ? parts.join(" · ") : "Nothing waiting",
       workers: ws.map((t) => {

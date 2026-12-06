@@ -76,7 +76,7 @@ export function colorNamed(name?: string | null): string {
 export function ProjectIconMark({ icon, color, size = 20 }: { icon?: string | null; color?: string | null; size?: number }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke={colorNamed(color)} strokeWidth="1.7"
-      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="project-icon">
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" className="project-icon shrink-0">
       {iconNamed(icon).path}
     </svg>
   );

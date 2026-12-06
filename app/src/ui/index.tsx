@@ -8,6 +8,8 @@ export { taskTone, TONE_LABEL } from "./tone";
 export { DecisionCard, DecisionEvidence } from "./DecisionCard";
 export { BeadMarkdown, BeadText } from "./BeadText";
 export { ObjectRef } from "./ObjectRef";
+export { ProjectLabel, ProjectMark, projectName } from "./ProjectLabel";
+export type { ProjectLabelSize } from "./ProjectLabel";
 export { ArtifactCard, KindMark, KIND_LABEL } from "./ArtifactCard";
 export { Icon, ICON_NAMES } from "./Icon";
 export type { IconName } from "./Icon";

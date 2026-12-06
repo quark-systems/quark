@@ -5,10 +5,10 @@ import React, { useMemo, useState } from "react";
 import { href } from "../nav";
 import { useStore } from "../store";
 import { ago, isActive } from "../util";
-import { CountBadge, SectionLabel, StatusDot } from "../ui";
+import { CountBadge, ProjectLabel, SectionLabel, StatusDot } from "../ui";
 import { useAttention } from "../shell/NextAttention";
 import { AttentionKind } from "../shell/attention";
-import { archivedIds, unlistedIds, swatchFor } from "../shell/groups";
+import { archivedIds, unlistedIds } from "../shell/groups";
 import { useShowHidden } from "../shell/reveal";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
 import { BeadText } from "../ui/BeadText";
@@ -31,7 +31,6 @@ export function Projects() {
   const archived = useMemo(() => archivedIds(projects), [projects]);
   const showHidden = useShowHidden();
   const unlisted = useMemo(() => unlistedIds(projects, showHidden), [projects, showHidden]);
-  const pname = (id: string) => projects[id]?.name ?? id;
 
   const counts = useMemo(() => {
     const c: Record<Filter, number> = { all: queue.length, decision: 0, pr: 0, worker: 0 };
@@ -81,7 +80,7 @@ export function Projects() {
                         <StatusDot tone={KIND[i.kind].tone} />
                         <span className={"home-kind " + KIND[i.kind].tone}>{KIND[i.kind].label}</span>
                         <span className="home-title"><BeadText text={i.title} project={i.projectId} /></span>
-                        <span className="home-meta">{pname(i.projectId)} · {ago(i.since)}</span>
+                        <span className="home-meta"><ProjectLabel project={i.projectId} size="sm" /> · {ago(i.since)}</span>
                       </a>
                     ))}
                   </div>
@@ -98,7 +97,7 @@ export function Projects() {
                         <span className="home-num mono">#{p.number}</span>
                         <span className="home-title">{p.title ?? `${p.repo}#${p.number}`}</span>
                         <span className={"home-checks " + p.checks_state}>{p.state === "draft" ? "draft" : p.checks_state === "failing" ? "checks failing" : p.checks_state === "passing" ? "green" : p.checks_state === "pending" ? "checks running" : "no checks"}</span>
-                        <span className="home-meta">{pname(p.project_id)}</span>
+                        <span className="home-meta"><ProjectLabel project={p.project_id} size="sm" /></span>
                       </a>
                     ))}
                   </div>
@@ -120,7 +119,7 @@ export function Projects() {
               <section className="home-cards" aria-label="Projects">
                 {rows.map(({ p, active, waiting }) => (
                   <a className={"project-card" + (p.archived_at ? " archived" : "")} key={p.id} href={href({ name: "project", id: p.id })} data-testid="project-card">
-                    <div className="pc-name"><span className="ll-swatch" style={{ background: swatchFor(p.id) }} />{p.name}<span className="spacer" /><CountBadge n={waiting} tone="needs-you" /></div>
+                    <div className="pc-name"><ProjectLabel project={p.id} /><span className="spacer" /><CountBadge n={waiting} tone="needs-you" /></div>
                     {p.goal && <div className="pc-goal">{p.goal}</div>}
                     <div className="meta">
                       <span>{active} {active === 1 ? "worker" : "workers"}</span>

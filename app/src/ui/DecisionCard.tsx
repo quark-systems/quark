@@ -15,6 +15,7 @@ import {
 } from "../decisions";
 import { Button, ButtonLink } from "./button";
 import { useDraft, writeDraft } from "../drafts";
+import { ProjectLabel } from "./ProjectLabel";
 
 export type DecisionCardSize = "inline" | "full" | "phone";
 
@@ -150,7 +151,7 @@ function PhoneCard({ d, send, ...status }: { d: Decision; send: Send } & Status)
   const first = d.brief?.context?.split(/(?<=\.)\s/)[0];
   return (
     <article className="dc dc-phone" data-testid="decision-card">
-      <span className="dc-kicker">{project?.name ?? d.project_id} · {askedBy(d, tasks)} · decision</span>
+      <span className="dc-kicker"><ProjectLabel project={d.project_id} size="sm" /> · {askedBy(d, tasks)} · decision</span>
       <span className="dc-q"><BeadText text={d.question} project={pid} short={short} /></span>
       {first && <span className="dc-context"><BeadText text={first} project={pid} short={short} /></span>}
       {d.state === "open" ? (
