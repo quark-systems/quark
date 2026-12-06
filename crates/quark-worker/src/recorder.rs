@@ -139,6 +139,30 @@ impl Recorder {
         sink.publish(&binding.project, &who.task, req).await
     }
 
+    /// Resolves a comment on an artifact for the worker, if it is still
+    /// the task's current generation.
+    pub async fn resolve_comment(
+        &self,
+        who: &WorkerIdentity,
+        id: &str,
+        note: Option<String>,
+    ) -> Result<String> {
+        let Some(sink) = &self.artifacts else {
+            return Err(CoreError::Unsupported(
+                "this Quark has no library to comment on".into(),
+            ));
+        };
+        let binding = self.binding_of(&who.task, &who.generation).await?;
+        if binding.generation != who.generation {
+            return Err(CoreError::Refused(format!(
+                "worker generation {} on task {} was replaced; stop working on it",
+                who.generation, who.task
+            )));
+        }
+        sink.resolve_comment(&binding.project, &who.task, id, note)
+            .await
+    }
+
     /// Where the MCP `recall` tool reads the Project's memories.
     pub fn with_memory(mut self, memory: Arc<dyn ProjectMemory>) -> Self {
         self.memory = Some(memory);

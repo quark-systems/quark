@@ -421,3 +421,87 @@ async fn a_workers_status_line_publishes_from_its_worktree() {
     // Each line is handled once.
     assert_eq!(artifact_events(&h.store), [EventType::ArtifactPublished]);
 }
+
+#[tokio::test]
+async fn the_user_comments_sends_and_resolves() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let base = format!("/v1/projects/{pid}/artifacts");
+    let (status, _, _) = raw(
+        &h.app,
+        "POST",
+        &format!("{base}?name=plan.md&title=Plan"),
+        b"# Plan\n\nThree steps.\n",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let comments = format!("{base}/plan/comments");
+    let (status, c) = call(
+        &h.app,
+        "POST",
+        &comments,
+        Some(json!({"body": "Make it two", "anchor": {"quote": "Three steps.", "prefix": "\n\n"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{c}");
+    assert_eq!(
+        (c["version"].as_i64(), c["state"].as_str()),
+        (Some(1), Some("open"))
+    );
+    let id = c["id"].as_str().unwrap().to_string();
+
+    let (status, sent) = call(
+        &h.app,
+        "POST",
+        &format!("{comments}/{id}:send"),
+        Some(json!({"to": "coordinator"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sent}");
+    assert_eq!(sent["state"], "sent");
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{comments}/{id}:send"),
+        Some(json!({"to": "someone"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, done) = call(
+        &h.app,
+        "POST",
+        &format!("{comments}/{id}:resolve"),
+        Some(json!({"note": "Fine as is"})),
+    )
+    .await;
+    assert_eq!(
+        (done["state"].as_str(), done["resolved_by"].as_str()),
+        (Some("resolved"), Some("user"))
+    );
+    let (_, again) = call(&h.app, "POST", &format!("{comments}/{id}:reopen"), None).await;
+    assert_eq!(again["state"], "sent");
+
+    let (_, list) = call(&h.app, "GET", &comments, None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    // Empty bodies, unknown versions and unknown comments are refused.
+    let (status, _) = call(&h.app, "POST", &comments, Some(json!({"body": " "}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &comments,
+        Some(json!({"body": "x", "version": 9})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("{comments}/cmt_nope:resolve"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, sandbox) = call(&h.app, "GET", "/v1/artifacts/sandbox", None).await;
+    assert!(sandbox.get("origin").is_some(), "{sandbox}");
+}

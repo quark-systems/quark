@@ -39,6 +39,21 @@ export function artifactContentUrl(pid: string, artifact: string, n: number): st
   return `${daemonUrl()}${base(pid)}/${enc(artifact)}/versions/${n}/content`;
 }
 
+/** Where a comment points: the words quoted, with a little text either side. */
+export interface CommentAnchor { quote: string; prefix?: string | null; suffix?: string | null }
+export type CommentState = "open" | "sent" | "resolved";
+export interface ArtifactComment {
+  id: string; project_id: string; artifact_id: string; version: number; anchor?: CommentAnchor | null;
+  body: string;
+  /** `user`, `coordinator` or `task:<id>`. */
+  author: string;
+  state: CommentState;
+  /** `coordinator` or `task:<id>`. */
+  sent_to?: string | null; sent_at?: string | null;
+  resolved_by?: string | null; resolve_note?: string | null; resolved_at?: string | null;
+  created_at: string;
+}
+
 /** Where the library's pages load; `origin` is null when the sandbox is off. */
 export interface ArtifactSandbox { origin: string | null }
 
@@ -49,6 +64,16 @@ export function pageUrl(origin: string, pid: string, artifactId: string, n: numb
 
 export const artifactsApi = {
   artifactSandbox: () => req<ArtifactSandbox>("GET", "/v1/artifacts/sandbox"),
+  artifactComments: (pid: string, id: string) => req<ArtifactComment[]>("GET", `${base(pid)}/${enc(id)}/comments`),
+  addArtifactComment: (pid: string, id: string, c: { body: string; version?: number; anchor?: CommentAnchor | null }) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments`, c),
+  /** Records that the comment went to `to` (`coordinator` or `task:<id>`); the message itself goes by chat or steer. */
+  markCommentSent: (pid: string, id: string, cid: string, to: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:send`, { to }),
+  resolveComment: (pid: string, id: string, cid: string, note?: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:resolve`, note ? { note } : {}),
+  reopenComment: (pid: string, id: string, cid: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:reopen`, {}),
   artifacts: (pid: string, q: ArtifactQuery = {}) => req<Artifact[]>("GET", base(pid) + query({ ...q })),
   artifact: (pid: string, id: string) => req<Artifact>("GET", `${base(pid)}/${enc(id)}`),
   artifactVersions: (pid: string, id: string) => req<ArtifactVersion[]>("GET", `${base(pid)}/${enc(id)}/versions`),

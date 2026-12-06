@@ -500,6 +500,7 @@ fn artifact_text(
     versions: &[quark_systems::ArtifactVersion],
     v: &quark_systems::ArtifactVersion,
     body: &[u8],
+    comments: &[quark_systems::ArtifactComment],
 ) -> String {
     let mut out = format!(
         "{} \"{}\" ({}, {}), version {} of {}, file library/{}/{}.\nVersions:\n",
@@ -524,6 +525,7 @@ fn artifact_text(
                 .unwrap_or_default()
         ));
     }
+    out.push_str(&comment_lines(comments));
     match std::str::from_utf8(body) {
         Ok(text) if body.len() <= MAX_ARTIFACT_TEXT => {
             out.push_str(&format!("\n--- {} ---\n{text}", v.path));
@@ -546,6 +548,33 @@ fn artifact_text(
             v.mime,
             body.len()
         )),
+    }
+    out
+}
+
+/// An artifact's unresolved comments, for whoever revises it.
+pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> String {
+    let open: Vec<_> = comments
+        .iter()
+        .filter(|c| c.state != quark_systems::CommentState::Resolved)
+        .collect();
+    if open.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("Open comments (resolve_comment each once addressed):\n");
+    for c in open {
+        let on = c
+            .anchor
+            .as_ref()
+            .map(|a| format!(" on \"{}\"", a.quote.replace('\n', " ")))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "- {} by {}, v{}{on}: {}\n",
+            c.id,
+            maker(&c.author),
+            c.version,
+            c.body.replace('\n', " ")
+        ));
     }
     out
 }
@@ -1047,11 +1076,12 @@ impl Hands for EngineHands {
                     id.trim().to_string(),
                     *version,
                 );
-                let (project, artifact, versions) =
+                let (project, artifact, versions, comments) =
                     blocking_refused(format!("there is no artifact {id}"), move || {
                         let a = store.get_artifact(&pid, &id)?;
                         let v = store.artifact_versions(&a.id)?;
-                        Ok((store.get_project(&pid)?, a, v))
+                        let c = store.artifact_comments(&a.id)?;
+                        Ok((store.get_project(&pid)?, a, v, c))
                     })
                     .await?;
                 let n = version.unwrap_or(artifact.current_version);
@@ -1066,7 +1096,27 @@ impl Hands for EngineHands {
                     .await
                     .map_err(|e| CoreError::Backend(e.to_string()))??
                 };
-                Ok(artifact_text(&artifact, &versions, &v, &read))
+                Ok(artifact_text(&artifact, &versions, &v, &read, &comments))
+            }
+            ToolCall::ResolveComment { id, note } => {
+                let (store, pid, id) = (
+                    self.store.clone(),
+                    ws.project_id.clone(),
+                    id.trim().to_string(),
+                );
+                let note = note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_string);
+                let c = blocking_refused(format!("there is no comment {id}"), move || {
+                    store.resolve_comment(&pid, &id, "coordinator", note.as_deref(), true)
+                })
+                .await?;
+                Ok(format!(
+                    "Resolved comment {}; the user sees your note on it.",
+                    c.id
+                ))
             }
             // The coordinator answers it from the Project's prompt.
             ToolCall::LoadSkill { .. } => Err(CoreError::Invalid(
@@ -1537,6 +1587,58 @@ mod tests {
                 &ToolCall::ReadArtifact {
                     id: "nope".into(),
                     version: None
+                }
+            )
+            .await
+            .is_err());
+
+        // The user's comment shows in read_artifact until the coordinator resolves it.
+        let art = store.get_artifact(&pid, "storage-options").unwrap();
+        let anchor = quark_systems::CommentAnchor {
+            quote: "Pick A.".into(),
+            prefix: None,
+            suffix: None,
+        };
+        let c = store
+            .add_artifact_comment(&pid, &art.id, 2, Some(&anchor), "Say why A", "user")
+            .unwrap();
+        let current = ToolCall::ReadArtifact {
+            id: "storage-options".into(),
+            version: None,
+        };
+        let read = hands.run(&p, &current).await.unwrap();
+        assert!(
+            read.contains(&format!(
+                "- {} by the user, v2 on \"Pick A.\": Say why A",
+                c.id
+            )),
+            "{read}"
+        );
+        let said = hands
+            .run(
+                &p,
+                &ToolCall::ResolveComment {
+                    id: c.id.clone(),
+                    note: Some("Added the reason in v3".into()),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(said.contains("Resolved comment"), "{said}");
+        let done = &store.artifact_comments(&art.id).unwrap()[0];
+        assert_eq!(done.state, quark_systems::CommentState::Resolved);
+        assert_eq!(done.resolved_by.as_deref(), Some("coordinator"));
+        assert!(!hands
+            .run(&p, &current)
+            .await
+            .unwrap()
+            .contains("Open comments"));
+        assert!(hands
+            .run(
+                &p,
+                &ToolCall::ResolveComment {
+                    id: "cmt_nope".into(),
+                    note: None
                 }
             )
             .await

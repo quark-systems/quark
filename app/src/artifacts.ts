@@ -1,6 +1,6 @@
 // The library's pure helpers: who made an artifact, filtering and ordering, the line an agent's
 // publish answers with, and reading data artifacts (CSV or a JSON array) into a table.
-import type { Artifact, LibraryKind, Task } from "./api";
+import type { Artifact, ArtifactComment, CommentAnchor, LibraryKind, Task } from "./api";
 
 export { KIND_LABEL } from "./ui/ArtifactCard";
 
@@ -193,4 +193,38 @@ export function splitMermaid(md: string): { kind: "md" | "mermaid"; text: string
   }
   if (at < md.length) out.push({ kind: "md", text: md.slice(at) });
   return out.filter((p) => p.kind === "mermaid" || p.text.trim());
+}
+
+/** What a comment says to the agent it is sent to: an About line the transcript shows as the
+ *  artifact's card, the comment with its version and quote, and how to close it. */
+export function commentMessage(a: Pick<Artifact, "title" | "project_id" | "slug">, c: Pick<ArtifactComment, "id" | "version" | "body" | "anchor">, link: string): string {
+  const on = c.anchor?.quote ? `, on "${c.anchor.quote.replace(/\s+/g, " ").trim()}"` : "";
+  return [
+    `About "${a.title}" (${link}):`,
+    `Comment ${c.id} on version ${c.version}${on}:`,
+    c.body.trim(),
+    "",
+    `Publish a new version if it needs a change, then resolve_comment ${c.id} with a note saying what you did.`,
+  ].join("\n");
+}
+
+const AROUND = 32;
+
+/** A comment anchor for `quote` found in `text`: the quote with a little text either side, or the
+ *  quote alone when it is not in the text. Null for an empty selection. */
+export function anchorFor(text: string, quote: string): CommentAnchor | null {
+  const q = quote.replace(/\s+/g, " ").trim().slice(0, 500);
+  if (!q) return null;
+  const flat = text.replace(/\s+/g, " ");
+  const at = flat.indexOf(q);
+  if (at < 0) return { quote: q };
+  const prefix = flat.slice(Math.max(0, at - AROUND), at);
+  const suffix = flat.slice(at + q.length, at + q.length + AROUND);
+  return { quote: q, ...(prefix ? { prefix } : {}), ...(suffix ? { suffix } : {}) };
+}
+
+/** Comments with the ones still waiting first, then the newest. */
+export function orderComments(list: ArtifactComment[]): ArtifactComment[] {
+  const rank = (c: ArtifactComment) => (c.state === "resolved" ? 1 : 0);
+  return [...list].sort((x, y) => rank(x) - rank(y) || y.created_at.localeCompare(x.created_at));
 }

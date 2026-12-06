@@ -1,8 +1,8 @@
 // One artifact from the Project's library: its header (kind, title, version, who made it), its
 // content shown by kind, and its versions. It opens beside the coordinator as a project panel tab,
 // or at full width from the Library (Expand).
-import React, { useEffect, useMemo, useState } from "react";
-import { api, artifactContentUrl, pageUrl, type Artifact, type ArtifactVersion } from "../../api";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { api, artifactContentUrl, pageUrl, type Artifact, type ArtifactVersion, type CommentAnchor } from "../../api";
 import { href } from "../../nav";
 import { putArtifact, useStore } from "../../store";
 import { ago, errText } from "../../util";
@@ -10,6 +10,7 @@ import { artifactBySlug, makerOf, sortRows, splitMermaid, taskArtifacts, toTable
 import { useLabels } from "../../persona";
 import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
 import { MermaidDiagram } from "./Mermaid";
+import { ArtifactComments, selectionAnchor } from "./ArtifactComments";
 import { BeadMarkdown, Button, ButtonLink, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
 
 /** The library entry for `slug`, fetching it once when the store does not have it (an archived one). */
@@ -36,6 +37,10 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [mode, setMode] = useState<"view" | "compare" | "edit">("view");
+  const [showComments, setShowComments] = useState(full);
+  const [quote, setQuote] = useState<CommentAnchor | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const waiting = useStore((s) => (a ? (s.artifactComments[a.id] ?? []).filter((c) => c.state !== "resolved").length : 0));
   const current = a?.current_version;
   // A new version shows itself; an older one stays picked until you pick again.
   useEffect(() => { setPicked(null); }, [current]);
@@ -88,6 +93,11 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
           {canCompare && <IconButton label="Compare with an earlier version" aria-pressed={mode === "compare"} kind={mode === "compare" ? "secondary" : "quiet"}
             onClick={() => setMode(mode === "compare" ? "view" : "compare")} data-testid="artifact-compare-toggle"><Icon name="compare" /></IconButton>}
           {text && !old && mode !== "edit" && <IconButton label="Edit" onClick={() => setMode("edit")} data-testid="artifact-edit"><Icon name="edit" /></IconButton>}
+          <IconButton label={showComments ? "Hide comments" : "Comments (select words first to quote them)"} aria-pressed={showComments} kind={showComments ? "secondary" : "quiet"}
+            onMouseDown={(e) => e.preventDefault()} data-testid="artifact-comments-toggle"
+            onClick={() => { const q = selectionAnchor(bodyRef.current); if (q) { setQuote(q); setShowComments(true); } else setShowComments(!showComments); }}>
+            <Icon name="comment" />{waiting > 0 && <span className="artifact-comment-count" data-testid="artifact-comment-count">{waiting}</span>}
+          </IconButton>
           <IconButton label={a.pinned ? "Unpin" : "Pin"} aria-pressed={a.pinned} disabled={busy}
             onClick={() => act(() => api.updateArtifact(pid, a.id, { pinned: !a.pinned }))} data-testid="artifact-pin"><Icon name="pin" /></IconButton>
           <a className="artifact-view-icon" href={artifactContentUrl(pid, a.id, n)} download={file} aria-label="Download" title="Download"><Icon name="download" /></a>
@@ -104,10 +114,13 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
       )}
       {error && <div className="artifact-view-error" role="alert">{error}</div>}
       {a.summary && !old && <p className="artifact-view-summary">{a.summary}</p>}
-      <div className="artifact-view-body">
+      <div className={"artifact-view-main" + (showComments ? " with-comments" : "")}>
+      <div className="artifact-view-body" ref={bodyRef}>
         {mode === "edit" ? <ArtifactEditor key={a.id} artifact={a} onDone={() => setMode("view")} />
           : mode === "compare" && canCompare && versions ? <ArtifactCompare artifact={a} versions={versions} n={n} />
           : <ArtifactBody artifact={a} n={n} file={file} mime={shown?.mime ?? a.mime} bytes={shown?.bytes ?? a.bytes} />}
+      </div>
+      {showComments && <ArtifactComments artifact={a} version={n} bodyRef={bodyRef} quote={quote} onQuoteUsed={() => setQuote(null)} />}
       </div>
       <footer className="artifact-view-foot">
         <span className="mono ellipsis" title={shown?.path}>{shown?.path ?? `library/${a.slug}/${a.file_name}`}</span>

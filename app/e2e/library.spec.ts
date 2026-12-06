@@ -96,3 +96,32 @@ test("library: a page runs live in the sandbox with no network, and a Mermaid di
   await expect(diagram).toHaveAttribute("src", /^blob:/);
   expect(await diagram.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(50);
 });
+
+test("library: comment on selected words, send it to the coordinator, see it resolved", async ({ page, request }) => {
+  await open(page, "#/p/quark/a/shadow-latency-by-route");
+  const view = page.getByTestId("artifact-view");
+  await expect(view.getByTestId("artifact-table")).toBeVisible();
+  // Select a cell's words, then open comments: they become the quote.
+  await view.getByRole("cell", { name: "/v1/events" }).selectText();
+  await view.getByTestId("artifact-comments-toggle").click();
+  const panel = view.getByTestId("artifact-comments");
+  await expect(panel.getByTestId("artifact-comment-anchor")).toHaveText("/v1/events");
+  await panel.getByRole("textbox", { name: "Comment" }).fill("Why is this one so fast?");
+  await panel.getByTestId("artifact-comment-send").click();
+  const comment = panel.getByTestId("artifact-comment");
+  await expect(comment).toHaveAttribute("data-state", "sent");
+  await expect(comment).toContainText("Sent to Coordinator");
+  await expect(view.getByTestId("artifact-comment-count")).toHaveText("1");
+
+  // The coordinator got it as a message about the artifact, with the comment id to resolve.
+  const chat = await (await request.get("http://127.0.0.1:7392/v1/coordinators/quark/messages?limit=1000")).json();
+  const sent = chat.map((m: { text: string }) => m.text).find((t: string) => t.includes("Why is this one so fast?"));
+  expect(sent).toMatch(/^About "Shadow latency by route" \(#\/p\/quark\/a\/shadow-latency-by-route\):\nComment cmt_\w+ on version 1, on "\/v1\/events":/);
+  const id = /Comment (cmt_\w+)/.exec(sent)![1];
+
+  // The coordinator resolves it with a note, and the comment shows it.
+  await request.post(`http://127.0.0.1:7392/v1/projects/quark/artifacts/shadow-latency-by-route/comments/${id}:resolve`, { data: { note: "It is cached; noted in v2", by: "coordinator" } });
+  await expect(comment).toHaveAttribute("data-state", "resolved");
+  await expect(comment.getByTestId("artifact-comment-resolution")).toHaveText("Coordinator: It is cached; noted in v2");
+  await expect(view.getByTestId("artifact-comment-count")).toHaveCount(0);
+});

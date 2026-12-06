@@ -77,7 +77,8 @@ const prComments = []; // what the app sent, for tests: { pull_request_id, body,
 const memoryProposals = new Map(); // proposal id -> MemoryProposal
 const memoryEntries = new Map(); // project id -> MemoryEntry[] (the Project repo's memory/)
 const library = new Map(); // artifact id -> Artifact (the Project repo's library/)
-const libraryVersions = new Map(); // artifact id -> [{ ...ArtifactVersion, body }], oldest first
+const libraryVersions = new Map();
+const libraryComments = new Map(); // artifact id -> ArtifactComment[] // artifact id -> [{ ...ArtifactVersion, body }], oldest first
 // What `gh api user/repos` would list for the logged-in account, most recently pushed first.
 const FORGE_REPOS = [
   ["quark-systems/quark", true, "Agent workspace: daemon, engine and desktop app"],
@@ -2027,6 +2028,32 @@ const server = http.createServer(async (req, res) => {
       const chunks = []; for await (const c of req) chunks.push(c);
       return send(res, 201, publishArtifact(a.project_id, { name: url.searchParams.get("name") || a.file_name, slug: a.slug, note: url.searchParams.get("note") || undefined, body: Buffer.concat(chunks) }));
     }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/comments$/))) {
+    const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
+    if (!a) return notFound(res);
+    const list = libraryComments.get(a.id) ?? [];
+    if (req.method === "GET") return send(res, 200, list);
+    if (req.method === "POST") {
+      const b = await readJson(req);
+      if (!b?.body?.trim()) return invalid(res, "body is empty");
+      const c = { id: `cmt_${Date.now().toString(36)}${list.length}`, project_id: a.project_id, artifact_id: a.id, version: b.version ?? a.current_version,
+        anchor: b.anchor ?? null, body: b.body.trim(), author: "user", state: "open", sent_to: null, sent_at: null, resolved_by: null, resolve_note: null, resolved_at: null, created_at: now() };
+      libraryComments.set(a.id, [...list, c]);
+      emit("artifact.commented", { ...c }, a.project_id);
+      return send(res, 201, c);
+    }
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/comments\/([^/:]+):(send|resolve|reopen)$/)) && req.method === "POST") {
+    const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
+    const c = a && (libraryComments.get(a.id) ?? []).find((x) => x.id === decodeURIComponent(r[3]));
+    if (!c) return notFound(res);
+    const b = (await readJson(req)) ?? {};
+    if (r[4] === "send") Object.assign(c, { sent_to: b.to, sent_at: now(), state: c.state === "resolved" ? "resolved" : "sent" });
+    if (r[4] === "resolve") Object.assign(c, { state: "resolved", resolved_by: b.by ?? "user", resolve_note: b.note ?? null, resolved_at: now() });
+    if (r[4] === "reopen") Object.assign(c, { state: c.sent_to ? "sent" : "open", resolved_by: null, resolve_note: null, resolved_at: null });
+    emit("artifact.comment_updated", { ...c }, a.project_id);
+    return send(res, 200, c);
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/versions\/(\d+)\/content$/)) && req.method === "GET") {
     const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));

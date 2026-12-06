@@ -35,4 +35,18 @@ pub trait ArtifactSink: Send + Sync {
         task: &TaskId,
         req: ArtifactRequest,
     ) -> Result<String>;
+
+    /// Mark comment `id` on one of the Project's artifacts addressed by
+    /// `task`'s worker, saying what was done.
+    async fn resolve_comment(
+        &self,
+        _project: &ProjectId,
+        _task: &TaskId,
+        _id: &str,
+        _note: Option<String>,
+    ) -> Result<String> {
+        Err(quark_core::CoreError::Unsupported(
+            "this Quark has no library comments".into(),
+        ))
+    }
 }

@@ -214,6 +214,12 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         version: Option<i64>,
     },
+    /// Mark a comment on an artifact addressed, saying what was done.
+    ResolveComment {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
 }
 
 impl ToolCall {
@@ -243,6 +249,7 @@ impl ToolCall {
             ToolCall::PublishArtifact { .. } => "publish_artifact",
             ToolCall::Artifacts { .. } => "artifacts",
             ToolCall::ReadArtifact { .. } => "read_artifact",
+            ToolCall::ResolveComment { .. } => "resolve_comment",
         }
     }
 
@@ -485,6 +492,7 @@ impl ToolCall {
                     _ => Ok(()),
                 }
             }
+            ToolCall::ResolveComment { id, .. } => blank("id", id),
         }
     }
 }
@@ -788,6 +796,17 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "resolve_comment",
+            description: "Mark a comment on an artifact addressed, after you published the version that addresses it (or decided it needs no change). Say in `note` what you did; the user sees it on the comment. read_artifact lists an artifact's open comments with their ids.",
+            input_schema: object(
+                json!({
+                    "id": text("The comment id (cmt_…)."),
+                    "note": text("What you did about it, in one line.")
+                }),
+                &["id"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -871,6 +890,7 @@ mod tests {
             "publish_artifact" => json!({"content": "# Plan", "name": "plan.md", "title": "Plan"}),
             "artifacts" => json!({"q": "plan"}),
             "read_artifact" => json!({"id": "plan", "version": 2}),
+            "resolve_comment" => json!({"id": "cmt_1", "note": "Cut to two steps in v3"}),
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),

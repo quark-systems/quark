@@ -973,6 +973,39 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
         .await?;
         Ok(published_line(&changed))
     }
+
+    async fn resolve_comment(
+        &self,
+        project: &quark_core::ProjectId,
+        task: &quark_core::TaskId,
+        id: &str,
+        note: Option<String>,
+    ) -> quark_core::Result<String> {
+        let (store, pid, engine_id, id) = (
+            self.store.clone(),
+            project.as_str().to_string(),
+            task.as_str().to_string(),
+            id.to_string(),
+        );
+        let c = tokio::task::spawn_blocking(move || {
+            let task_id = store
+                .task_id_for_engine(&pid, &engine_id)?
+                .ok_or(StoreError::NotFound)?;
+            store.resolve_comment(&pid, &id, &by_task(&task_id), note.as_deref(), true)
+        })
+        .await
+        .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
+        .map_err(|e| match e {
+            StoreError::NotFound => {
+                quark_core::CoreError::NotFound(format!("there is no comment {task} can resolve"))
+            }
+            e => quark_core::CoreError::Backend(e.to_string()),
+        })?;
+        Ok(format!(
+            "Resolved comment {}; the user sees your note on it.",
+            c.id
+        ))
+    }
 }
 
 /// Publishes the `artifact [path=...]: <title>` status lines of a Project's

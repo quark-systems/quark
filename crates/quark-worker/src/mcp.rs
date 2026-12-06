@@ -91,6 +91,9 @@ impl McpServer {
         if name == "artifact" {
             return self.artifact(who, &args).await;
         }
+        if name == "resolve_comment" {
+            return self.resolve_comment(who, &args).await;
+        }
         let message = match tool_message(name, &args) {
             Ok(m) => m,
             Err(ToolError::Unknown) => {
@@ -168,6 +171,35 @@ impl McpServer {
             Err(CoreError::Backend(msg)) => Err((
                 codes::INTERNAL_ERROR,
                 format!("not published, try again: {msg}"),
+            )),
+            Err(e) => Ok(tool_result(true, &e.to_string())),
+        }
+    }
+
+    /// Marks a comment the user sent about an artifact addressed.
+    async fn resolve_comment(
+        &self,
+        who: &WorkerIdentity,
+        args: &Value,
+    ) -> Result<Value, (i64, String)> {
+        let arg = |field: &str| {
+            args.get(field)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let Some(id) = arg("id") else {
+            return Ok(tool_result(
+                true,
+                "`id` is required: the comment id (cmt_…) from the message",
+            ));
+        };
+        match self.recorder.resolve_comment(who, &id, arg("note")).await {
+            Ok(text) => Ok(tool_result(false, &text)),
+            Err(CoreError::Backend(msg)) => Err((
+                codes::INTERNAL_ERROR,
+                format!("not resolved, try again: {msg}"),
             )),
             Err(e) => Ok(tool_result(true, &e.to_string())),
         }
@@ -304,6 +336,18 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "resolve_comment",
+            "description": "Mark a comment the user sent you about an artifact addressed, after you published the version that addresses it (or decided it needs no change). Say in `note` what you did; the user sees it on the comment.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The comment id (cmt_…) from the user's message" },
+                    "note": { "type": "string", "description": "What you did about it, in one line" }
+                },
+                "required": ["id"]
+            }
+        },
+        {
             "name": "recall",
             "description": "Read the Project's memory: what earlier work in this Quark Project learned. With `key`, one memory's full text; with `query`, the memories that mention it; with neither, the list of keys. Read only. The repo's own Beads database, if it has one, is separate.",
             "inputSchema": {
@@ -408,7 +452,15 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["report", "ask", "learned", "artifact", "recall", "done"]
+            [
+                "report",
+                "ask",
+                "learned",
+                "artifact",
+                "resolve_comment",
+                "recall",
+                "done"
+            ]
         );
     }
 

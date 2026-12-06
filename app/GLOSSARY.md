@@ -89,6 +89,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: canvas, attachment, asset, report (as the general word).
 - **Version**: one saved state of an artifact, numbered from v1. Publishing again adds a version; Restore copies an older one as the newest.
   _Avoid_: revision, draft, snapshot.
+- **Comment**: what you write on a version of an artifact, on words you selected or on the whole thing. Send it to the coordinator or to the worker that made the artifact; the agent resolves it with a note on what it did.
+  _Avoid_: annotation, note (for the comment itself), feedback.
 - **Catch up**: ask the coordinator what happened since your last message, then go through open decisions one at a time. A button on Since you looked, or `/catchup`.
   _Avoid_: recap, digest (as the button), ahoy (outside the nautical persona).
 - **Status report**: ask the coordinator for what needs you, what landed, what is underway and what is next. A button on Overview, or `/status`.

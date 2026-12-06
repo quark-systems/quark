@@ -103,10 +103,18 @@ pub enum EventType {
     /// payload is an [`ArtifactChanged`](crate::ArtifactChanged).
     #[serde(rename = "artifact.updated")]
     ArtifactUpdated,
+    /// Someone commented on an artifact; payload is an
+    /// [`ArtifactComment`](crate::ArtifactComment).
+    #[serde(rename = "artifact.commented")]
+    ArtifactCommented,
+    /// A comment was sent to an agent or resolved; payload is the
+    /// [`ArtifactComment`](crate::ArtifactComment).
+    #[serde(rename = "artifact.comment_updated")]
+    ArtifactCommentUpdated,
 }
 
 impl EventType {
-    pub const ALL: [EventType; 31] = [
+    pub const ALL: [EventType; 33] = [
         EventType::ProjectUpdated,
         EventType::ProjectDeleted,
         EventType::TaskCreated,
@@ -138,6 +146,8 @@ impl EventType {
         EventType::CoordinatorOutbox,
         EventType::ArtifactPublished,
         EventType::ArtifactUpdated,
+        EventType::ArtifactCommented,
+        EventType::ArtifactCommentUpdated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -173,6 +183,8 @@ impl EventType {
             EventType::CoordinatorOutbox => "coordinator.outbox",
             EventType::ArtifactPublished => "artifact.published",
             EventType::ArtifactUpdated => "artifact.updated",
+            EventType::ArtifactCommented => "artifact.commented",
+            EventType::ArtifactCommentUpdated => "artifact.comment_updated",
         }
     }
 

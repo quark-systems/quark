@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
   OutboxMessage, ReviewUpdated, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, wsUrl,
 } from "./api";
 
@@ -20,6 +20,8 @@ export interface AppState {
   memoryProposals: Record<string, MemoryProposal>;
   /** Library artifacts across Projects by id; archived ones only once something changed them. */
   artifacts: Record<string, Artifact>;
+  /** Comments by artifact id, oldest first. Absent until loaded. */
+  artifactComments: Record<string, ArtifactComment[]>;
   /** Coordinator transcripts by coordinator id (= Project id). Absent until loaded. */
   chat: Record<string, TranscriptItem[]>;
   /** Messages sent to each coordinator, by coordinator id then message id, as the daemon last reported them. Absent until loaded. */
@@ -66,7 +68,7 @@ export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
   connected: false, lastSeq: 0, error: null, health: null,
-  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
+  projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
   collections: [], collectionsAvailable: null, preferences: { group_by_collection: true },
@@ -134,6 +136,12 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
       const a = (p as ArtifactChanged | undefined)?.artifact;
       if (typeof a?.id !== "string") return s;
       return { ...s, artifacts: { ...s.artifacts, [a.id]: a } };
+    }
+    case "artifact.commented":
+    case "artifact.comment_updated": {
+      const c = p as ArtifactComment | undefined;
+      if (typeof c?.id !== "string" || !(c.artifact_id in s.artifactComments)) return s; // loaded on demand
+      return { ...s, artifactComments: { ...s.artifactComments, [c.artifact_id]: upsertById(s.artifactComments[c.artifact_id], c) } };
     }
     case "coordinator.message": {
       // Transcript entries are identified by the seq of the event that carried them.
@@ -319,6 +327,19 @@ export async function refreshSnapshots() {
 /** Records an artifact the daemon returned, ahead of its event. */
 export function putArtifact(a: Artifact) {
   set({ artifacts: { ...state.artifacts, [a.id]: a } });
+}
+
+/** Loads an artifact's comments; `artifact.comment*` events keep them current. */
+export async function loadArtifactComments(pid: string, artifactId: string): Promise<void> {
+  const list = await api.artifactComments(pid, artifactId);
+  set({ artifactComments: { ...state.artifactComments, [artifactId]: list } });
+}
+
+/** Puts one comment the daemon returned into the store, as its event would. */
+export function putArtifactComment(c: ArtifactComment) {
+  const list = state.artifactComments[c.artifact_id];
+  if (!list) return;
+  set({ artifactComments: { ...state.artifactComments, [c.artifact_id]: upsertById(list, c) } });
 }
 
 /** Loads a Project's archived artifacts too (the Library's Archived switch); events keep them current. */

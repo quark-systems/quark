@@ -161,3 +161,93 @@ pub struct ArtifactSandbox {
     /// `<origin>/<project id>/<artifact id>/<n>`.
     pub origin: Option<String>,
 }
+
+/// Where a comment points in a version's text: the words quoted, with a
+/// little text either side so the spot is found again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CommentAnchor {
+    pub quote: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suffix: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentState {
+    /// Written, not sent to an agent yet.
+    Open,
+    /// Sent to the coordinator or a worker, which has not resolved it.
+    Sent,
+    /// Addressed: an agent or a person resolved it.
+    Resolved,
+}
+
+impl CommentState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CommentState::Open => "open",
+            CommentState::Sent => "sent",
+            CommentState::Resolved => "resolved",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "open" => Some(CommentState::Open),
+            "sent" => Some(CommentState::Sent),
+            "resolved" => Some(CommentState::Resolved),
+            _ => None,
+        }
+    }
+}
+
+/// A comment on one version of an artifact.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ArtifactComment {
+    pub id: String,
+    pub project_id: String,
+    pub artifact_id: String,
+    /// The version it was written on.
+    pub version: i64,
+    pub anchor: Option<CommentAnchor>,
+    pub body: String,
+    /// `user`, `coordinator` or `task:<id>`.
+    pub author: String,
+    pub state: CommentState,
+    /// `coordinator` or `task:<id>`, once sent.
+    pub sent_to: Option<String>,
+    pub sent_at: Option<String>,
+    /// `user`, `coordinator` or `task:<id>`, once resolved.
+    pub resolved_by: Option<String>,
+    /// What the resolver said it did.
+    pub resolve_note: Option<String>,
+    pub resolved_at: Option<String>,
+    pub created_at: String,
+}
+
+/// `POST /v1/projects/{id}/artifacts/{artifact}/comments`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct NewArtifactComment {
+    /// The version it is on; defaults to the current one.
+    #[serde(default)]
+    pub version: Option<i64>,
+    #[serde(default)]
+    pub anchor: Option<CommentAnchor>,
+    pub body: String,
+}
+
+/// `POST …/comments/{comment}:send`: records who it went to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SendArtifactComment {
+    /// `coordinator` or `task:<id>`.
+    pub to: String,
+}
+
+/// `POST …/comments/{comment}:resolve`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ResolveArtifactComment {
+    #[serde(default)]
+    pub note: Option<String>,
+}

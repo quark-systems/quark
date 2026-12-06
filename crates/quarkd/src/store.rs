@@ -23,6 +23,7 @@ use tokio::sync::broadcast;
 use crate::now_rfc3339;
 
 mod accounts;
+mod artifact_comments;
 mod artifacts;
 mod beads;
 mod collections;

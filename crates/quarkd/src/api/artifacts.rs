@@ -9,8 +9,9 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use quark_systems::{
-    Artifact, ArtifactChanged, ArtifactSandbox, ArtifactVersion, ErrorBody, LibraryKind,
-    UpdateArtifact,
+    Artifact, ArtifactChanged, ArtifactComment, ArtifactSandbox, ArtifactVersion, CommentAnchor,
+    CommentState, ErrorBody, LibraryKind, NewArtifactComment, ResolveArtifactComment,
+    SendArtifactComment, UpdateArtifact,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -360,6 +361,158 @@ fn content_response(a: &Artifact, v: &ArtifactVersion, bytes: Vec<u8>) -> Respon
     res.into_response()
 }
 
+/// An artifact's comments, oldest first.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/artifacts/{artifact}/comments",
+    tag = "artifacts",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("artifact" = String, Path, description = "Artifact id or slug")
+    ),
+    responses((status = 200, body = Vec<ArtifactComment>), (status = 404, body = ErrorBody))
+)]
+pub async fn comments(
+    State(state): State<AppState>,
+    Path((id, art)): Path<(String, String)>,
+) -> Result<Json<Vec<ArtifactComment>>, ApiError> {
+    let list = db(&state, move |s| {
+        let a = s.get_artifact(&id, &art)?;
+        s.artifact_comments(&a.id)
+    })
+    .await?;
+    Ok(Json(list))
+}
+
+/// Comment on a version of an artifact, as you.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/artifacts/{artifact}/comments",
+    tag = "artifacts",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("artifact" = String, Path, description = "Artifact id or slug")
+    ),
+    request_body = NewArtifactComment,
+    responses(
+        (status = 201, body = ArtifactComment),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn add_comment(
+    State(state): State<AppState>,
+    Path((id, art)): Path<(String, String)>,
+    Json(input): Json<NewArtifactComment>,
+) -> Result<(StatusCode, Json<ArtifactComment>), ApiError> {
+    let body = input.body.trim().to_string();
+    if body.is_empty() {
+        return Err(ApiError::invalid("body is empty"));
+    }
+    if body.len() > MAX_COMMENT {
+        return Err(ApiError::invalid(format!(
+            "a comment is at most {MAX_COMMENT} bytes"
+        )));
+    }
+    let anchor = input
+        .anchor
+        .filter(|a| !a.quote.trim().is_empty())
+        .map(|a| CommentAnchor {
+            quote: clip(&a.quote, MAX_QUOTE),
+            prefix: a.prefix.map(|p| clip(&p, MAX_QUOTE)),
+            suffix: a.suffix.map(|p| clip(&p, MAX_QUOTE)),
+        });
+    let c = db(&state, move |s| {
+        let a = s.get_artifact(&id, &art)?;
+        let version = input.version.unwrap_or(a.current_version);
+        s.artifact_version(&a.id, version)?;
+        s.add_artifact_comment(&id, &a.id, version, anchor.as_ref(), &body, "user")
+    })
+    .await?;
+    Ok((StatusCode::CREATED, Json(c)))
+}
+
+const MAX_COMMENT: usize = 8_000;
+const MAX_QUOTE: usize = 500;
+
+fn clip(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => s[..i].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// Record that a comment was sent to an agent (`POST …/comments/{comment}:send`),
+/// or resolve it (`:resolve`, `:reopen`).
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/artifacts/{artifact}/comments/{comment}",
+    tag = "artifacts",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("artifact" = String, Path, description = "Artifact id or slug"),
+        ("comment" = String, Path, description = "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, or `:reopen`")
+    ),
+    request_body(content = SendArtifactComment, description = "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, none for :reopen", content_type = "application/json"),
+    responses(
+        (status = 200, body = ArtifactComment),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn comment_action(
+    State(state): State<AppState>,
+    Path((id, _art, target)): Path<(String, String, String)>,
+    body: Bytes,
+) -> Result<Json<ArtifactComment>, ApiError> {
+    let Some((cid, action)) = target.rsplit_once(':') else {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "use POST …/comments/{comment}:send, :resolve or :reopen",
+        ));
+    };
+    let cid = cid.to_string();
+    let parse = |what: &str| -> Result<serde_json::Value, ApiError> {
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return Ok(serde_json::json!({}));
+        }
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::invalid(format!("invalid {what} body: {e}")))
+    };
+    let c = match action {
+        "send" => {
+            let input: SendArtifactComment = serde_json::from_value(parse("send")?)
+                .map_err(|e| ApiError::invalid(format!("invalid send body: {e}")))?;
+            let to = input.to.trim().to_string();
+            if to != "coordinator" && !to.strip_prefix("task:").is_some_and(|t| !t.is_empty()) {
+                return Err(ApiError::invalid("to is `coordinator` or `task:<id>`"));
+            }
+            db(&state, move |s| s.mark_comment_sent(&id, &cid, &to)).await?
+        }
+        "resolve" => {
+            let input: ResolveArtifactComment = serde_json::from_value(parse("resolve")?)
+                .map_err(|e| ApiError::invalid(format!("invalid resolve body: {e}")))?;
+            let note = input
+                .note
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+            db(&state, move |s| {
+                s.resolve_comment(&id, &cid, "user", note.as_deref(), true)
+            })
+            .await?
+        }
+        "reopen" => {
+            db(&state, move |s| {
+                s.resolve_comment(&id, &cid, "user", None, false)
+            })
+            .await?
+        }
+        _ => return Err(ApiError::not_found()),
+    };
+    Ok(Json(c))
+}
+
 /// Where the library's pages load (the page sandbox's origin).
 #[utoipa::path(
     get,
@@ -377,12 +530,30 @@ pub async fn sandbox() -> Json<ArtifactSandbox> {
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(list, add, get, update, versions, add_version, content, sandbox),
+    paths(
+        list,
+        add,
+        get,
+        update,
+        versions,
+        add_version,
+        content,
+        sandbox,
+        comments,
+        add_comment,
+        comment_action
+    ),
     components(schemas(
         Artifact,
         ArtifactVersion,
         ArtifactChanged,
         ArtifactSandbox,
+        ArtifactComment,
+        CommentAnchor,
+        CommentState,
+        NewArtifactComment,
+        SendArtifactComment,
+        ResolveArtifactComment,
         LibraryKind,
         UpdateArtifact
     ))
@@ -410,5 +581,13 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/artifacts/{artifact}/versions/{n}/content",
             get_route(content),
+        )
+        .route(
+            "/v1/projects/{id}/artifacts/{artifact}/comments",
+            get_route(comments).post(add_comment),
+        )
+        .route(
+            "/v1/projects/{id}/artifacts/{artifact}/comments/{comment}",
+            axum::routing::post(comment_action),
         )
 }

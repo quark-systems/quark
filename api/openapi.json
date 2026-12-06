@@ -3297,6 +3297,202 @@
         }
       }
     },
+    "/v1/projects/{id}/artifacts/{artifact}/comments": {
+      "get": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "An artifact's comments, oldest first.",
+        "operationId": "comments",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArtifactComment"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Comment on a version of an artifact, as you.",
+        "operationId": "add_comment",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewArtifactComment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactComment"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/artifacts/{artifact}/comments/{comment}": {
+      "post": {
+        "tags": [
+          "artifacts"
+        ],
+        "summary": "Record that a comment was sent to an agent (`POST …/comments/{comment}:send`),\nor resolve it (`:resolve`, `:reopen`).",
+        "operationId": "comment_action",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "artifact",
+            "in": "path",
+            "description": "Artifact id or slug",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "comment",
+            "in": "path",
+            "description": "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, or `:reopen`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, none for :reopen",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendArtifactComment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ArtifactComment"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/artifacts/{artifact}/versions": {
       "get": {
         "tags": [
@@ -9036,6 +9232,92 @@
           }
         }
       },
+      "ArtifactComment": {
+        "type": "object",
+        "description": "A comment on one version of an artifact.",
+        "required": [
+          "id",
+          "project_id",
+          "artifact_id",
+          "version",
+          "body",
+          "author",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CommentAnchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "artifact_id": {
+            "type": "string"
+          },
+          "author": {
+            "type": "string",
+            "description": "`user`, `coordinator` or `task:<id>`."
+          },
+          "body": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "resolve_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the resolver said it did."
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resolved_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`user`, `coordinator` or `task:<id>`, once resolved."
+          },
+          "sent_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sent_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`coordinator` or `task:<id>`, once sent."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CommentState"
+          },
+          "version": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The version it was written on."
+          }
+        }
+      },
       "ArtifactKind": {
         "type": "string",
         "description": "What a gate artifact is.",
@@ -9702,6 +9984,38 @@
             "type": "string"
           }
         }
+      },
+      "CommentAnchor": {
+        "type": "object",
+        "description": "Where a comment points in a version's text: the words quoted, with a\nlittle text either side so the spot is found again.",
+        "required": [
+          "quote"
+        ],
+        "properties": {
+          "prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "quote": {
+            "type": "string"
+          },
+          "suffix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CommentState": {
+        "type": "string",
+        "enum": [
+          "open",
+          "sent",
+          "resolved"
+        ]
       },
       "CommentUpdated": {
         "type": "object",
@@ -11671,7 +11985,9 @@
           "notice.posted",
           "coordinator.outbox",
           "artifact.published",
-          "artifact.updated"
+          "artifact.updated",
+          "artifact.commented",
+          "artifact.comment_updated"
         ]
       },
       "Evidence": {
@@ -13945,6 +14261,36 @@
           }
         }
       },
+      "NewArtifactComment": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}/artifacts/{artifact}/comments`.",
+        "required": [
+          "body"
+        ],
+        "properties": {
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CommentAnchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "body": {
+            "type": "string"
+          },
+          "version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The version it is on; defaults to the current one."
+          }
+        }
+      },
       "NewInboxNote": {
         "type": "object",
         "description": "A note for the coordinator.",
@@ -15949,6 +16295,18 @@
           }
         }
       },
+      "ResolveArtifactComment": {
+        "type": "object",
+        "description": "`POST …/comments/{comment}:resolve`.",
+        "properties": {
+          "note": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "Review": {
         "type": "object",
         "description": "One submitted review.",
@@ -16040,6 +16398,19 @@
           "answer",
           "merge_approval"
         ]
+      },
+      "SendArtifactComment": {
+        "type": "object",
+        "description": "`POST …/comments/{comment}:send`: records who it went to.",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "`coordinator` or `task:<id>`."
+          }
+        }
       },
       "SendTaskMessage": {
         "type": "object",

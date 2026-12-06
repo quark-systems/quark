@@ -90,3 +90,20 @@ describe("splitMermaid", () => {
     expect(splitMermaid("no diagrams")).toEqual([{ kind: "md", text: "no diagrams" }]);
   });
 });
+
+describe("comments", () => {
+  it("says what was commented, where, and how to close it", async () => {
+    const { commentMessage, anchorFor, orderComments } = await import("./artifacts");
+    const msg = commentMessage({ title: "Plan", project_id: "p", slug: "plan" },
+      { id: "cmt_1", version: 2, body: " Make it two \n", anchor: { quote: "three\nsteps" } }, "#/p/p/a/plan");
+    expect(msg.split("\n")).toEqual([
+      'About "Plan" (#/p/p/a/plan):', 'Comment cmt_1 on version 2, on "three steps":', "Make it two", "",
+      "Publish a new version if it needs a change, then resolve_comment cmt_1 with a note saying what you did.",
+    ]);
+    expect(anchorFor("We roll out in   three steps, then wait.", "three steps")).toEqual({ quote: "three steps", prefix: "We roll out in ", suffix: ", then wait." });
+    expect(anchorFor("abc", "zzz")).toEqual({ quote: "zzz" });
+    expect(anchorFor("abc", "  ")).toBeNull();
+    const c = (id: string, state: "open" | "sent" | "resolved", at: string) => ({ id, state, created_at: at } as never);
+    expect(orderComments([c("a", "resolved", "3"), c("b", "open", "1"), c("c", "sent", "2")]).map((x: { id: string }) => x.id)).toEqual(["c", "b", "a"]);
+  });
+});
