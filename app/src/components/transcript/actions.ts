@@ -35,8 +35,10 @@ const REASON = /--reason(?:=|\s+)(?:"((?:[^"\\]|\\.)*)"|'([^']*)'|(\S+))/;
 /** What a coordinator step did to the Project, or null for an ordinary step or one that failed. */
 export function coordinatorAction(step: Step): CoordinatorAction | null {
   if (step.status === "error" || !step.call) return null;
-  if (isAskUser(step.call.tool_name)) return askAction(step);
-  if (isTool(step.call.tool_name, "publish_artifact")) return artifactAction(step);
+  const kiro = kiroMcpCall(step.call.tool_name, step.call.text);
+  const name = kiro?.name ?? step.call.tool_name;
+  if (isAskUser(name)) return askAction(step, kiro?.input);
+  if (isTool(name, "publish_artifact")) return artifactAction(step);
   const tool = step.call.tool;
   if (tool && tool.kind !== "shell") return null;
   const command = tool?.command ?? commandFromInput(step.call.text);
@@ -71,15 +73,33 @@ function artifactAction(step: Step): ArtifactAction | null {
   return p ? { kind: "artifact", slug: p.slug, title: p.title, version: p.version } : null;
 }
 
-function askAction(step: Step): AskAction | null {
-  let input: Record<string, unknown>;
+/**
+ * An MCP call Kiro recorded as its generic `tool_call` tool, `{"tool_id": "tool::<server>::<tool>",
+ * "arguments": {...}}`: its `mcp__<server>__<tool>` name and arguments. quarkd unwraps these
+ * itself now; this reads the entries it stored before it did.
+ */
+function kiroMcpCall(name: string | null | undefined, text: string): { name: string; input: Record<string, unknown> } | null {
+  if (name !== "tool_call") return null;
+  const v = parseObject(text);
+  const id = typeof v?.tool_id === "string" ? v.tool_id.replace(/^tool::/, "") : "";
+  const [server, tool] = id.split("::");
+  const input = v?.arguments;
+  if (!server || !tool || !input || typeof input !== "object") return null;
+  return { name: `mcp__${server}__${tool}`, input: input as Record<string, unknown> };
+}
+
+function parseObject(text: string): Record<string, unknown> | null {
   try {
-    const v: unknown = JSON.parse(step.call!.text);
-    if (!v || typeof v !== "object") return null;
-    input = v as Record<string, unknown>;
+    const v: unknown = JSON.parse(text);
+    return v && typeof v === "object" && !Array.isArray(v) ? (v as Record<string, unknown>) : null;
   } catch {
     return null;
   }
+}
+
+function askAction(step: Step, given?: Record<string, unknown>): AskAction | null {
+  const input = given ?? parseObject(step.call!.text);
+  if (!input) return null;
   const text = (k: string) => (typeof input[k] === "string" && (input[k] as string).trim() ? (input[k] as string).trim() : undefined);
   const question = text("question");
   if (!question) return null;

@@ -58,6 +58,24 @@ describe("coordinatorAction", () => {
     expect(coordinatorAction(ask(input, "refused", "error"))).toBeNull();
     expect(coordinatorAction(ask({ key: "k" }))).toBeNull();
   });
+
+  it("reads ask_user calls a Kiro coordinator recorded as its generic tool_call", () => {
+    const input = { key: "route", question: "Which route?", options: ["L1", "L2"], recommended: "L1" };
+    const kiro = (tool_id: string): Step => ({
+      key: 4, status: "ok",
+      call: { id: 4, role: "tool_call", text: JSON.stringify({ arguments: input, tool_id }), tool_name: "tool_call", is_error: false, truncated: false, tool: { kind: "other", title: "tool_call" } },
+      result: { id: 5, role: "tool_result", text: "Asked the user (decision 126). Their answer wakes you.", is_error: false, truncated: false },
+    });
+    for (const id of ["tool::quark-coordinator::ask_user", "quark-coordinator::ask_user"]) {
+      expect(coordinatorAction(kiro(id))).toEqual({
+        kind: "ask", key: "route", question: "Which route?", context: undefined,
+        options: [{ label: "L1" }, { label: "L2" }],
+        recommended: "L1", number: 126,
+      });
+    }
+    expect(coordinatorAction(kiro("tool::quark-coordinator::fleet"))).toBeNull();
+    expect(coordinatorAction(kiro("ask_user"))).toBeNull();
+  });
   it("reads publish_artifact results as library cards", () => {
     const pub = (result: string, status: StepStatus = "ok"): Step => ({
       key: 4, status,

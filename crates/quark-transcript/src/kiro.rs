@@ -66,15 +66,17 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
                 .into_iter()
                 .collect()
         }
-        Some("tool_call") => vec![tool_call(
-            p.get("input")
+        Some("tool_call") => {
+            let input = p
+                .get("input")
                 .or_else(|| p.get("arguments"))
-                .or_else(|| p.get("args")),
-            str_at(p, "toolName").or_else(|| str_at(p, "name")),
-            id(),
-            ts,
-            None,
-        )],
+                .or_else(|| p.get("args"));
+            let name = str_at(p, "toolName").or_else(|| str_at(p, "name"));
+            match input.and_then(mcp_call) {
+                Some((name, args)) => vec![tool_call(Some(args), Some(&name), id(), ts, None)],
+                None => vec![tool_call(input, name, id(), ts, None)],
+            }
+        }
         Some("tool_result") => vec![tool_entry(
             TranscriptRole::ToolResult,
             &content,
@@ -86,6 +88,20 @@ pub(crate) fn parse(v: &Value) -> Vec<TranscriptEntry> {
         )],
         _ => Vec::new(),
     }
+}
+
+/// An MCP tool call, which Kiro records as the generic `tool_call` tool with
+/// `{"tool_id": "tool::<server>::<tool>", "arguments": {...}}` (older builds
+/// leave out the `tool::`). Returns it under Claude Code's
+/// `mcp__<server>__<tool>` name with its own arguments, so the app knows the
+/// coordinator's `ask_user` and `publish_artifact` calls whatever the harness.
+fn mcp_call(args: &Value) -> Option<(String, &Value)> {
+    let id = str_at(args, "tool_id")?;
+    let (server, tool) = id.strip_prefix("tool::").unwrap_or(id).split_once("::")?;
+    if server.is_empty() || tool.is_empty() {
+        return None;
+    }
+    Some((format!("mcp__{server}__{tool}"), args.get("arguments")?))
 }
 
 /// Text of `content`: a string, or blocks of `{"kind": "text", "data"}` or
@@ -268,6 +284,37 @@ mod tests {
         assert_eq!(e[0].text, "Kiro compacted the conversation");
         assert!(e[1].text.starts_with("## Overview"));
         assert_eq!(e[2].text, "Ahoy captain.");
+    }
+
+    #[test]
+    fn reads_mcp_tool_calls_under_their_own_names() {
+        let call = |id: &str| {
+            json!({"id": "c", "payload": {"type": "tool_call", "toolCallId": "toolu_1",
+                "toolName": "tool_call", "status": "pending", "title": "Tool Call",
+                "args": {"tool_id": id, "arguments": {"question": "Ship it?", "options": ["Yes", "No"]}}}})
+        };
+        for id in [
+            "tool::quark-coordinator::ask_user",
+            "quark-coordinator::ask_user",
+        ] {
+            let e = parse(&call(id));
+            assert_eq!(e.len(), 1);
+            assert_eq!(
+                e[0].tool_name.as_deref(),
+                Some("mcp__quark-coordinator__ask_user")
+            );
+            assert_eq!(e[0].tool_call_id.as_deref(), Some("toolu_1"));
+            let input: Value = serde_json::from_str(&e[0].text).unwrap();
+            assert_eq!(input["question"], "Ship it?");
+            assert_eq!(
+                e[0].tool.as_ref().unwrap().title,
+                "quark-coordinator: ask_user"
+            );
+        }
+        // A tool_call without a tool id stays as Kiro named it.
+        let e = parse(&json!({"id": "c", "payload": {"type": "tool_call",
+            "toolName": "tool_call", "args": {"x": 1}}}));
+        assert_eq!(e[0].tool_name.as_deref(), Some("tool_call"));
     }
 
     #[test]
