@@ -6,6 +6,15 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## 0.4.1
+
+### Fixed
+
+- A Kiro coordinator's decisions show as cards in its conversation again, and its published
+  artifacts as library cards. Kiro records every MCP call as a generic `tool_call`, which hid
+  `ask_user` and `publish_artifact`; the Kiro transcript now unwraps them to the real tool, and
+  the app reads decisions already stored in the old shape, so earlier ones show as cards too.
+
 ## 0.4.0
 
 ### Added
