@@ -1198,6 +1198,54 @@ async fn a_merge_made_outside_the_engine_is_handed_to_it_once() {
     assert_eq!(told(&h), 1);
 }
 
+#[tokio::test]
+async fn a_merge_is_handed_to_every_task_that_reported_the_pull_request() {
+    let h = harness().await;
+    let task = |id: &str| EngineTask {
+        id: id.into(),
+        title: id.into(),
+        kind: Some(TaskKind::Ship),
+        state: TaskState::InReview,
+        state_note: None,
+        state_source: None,
+        harness: Some("kiro".into()),
+        pull_request_url: Some(URL.into()),
+        pull_request_urls: Vec::new(),
+        terminal: None,
+        worktree: None,
+        worktree_at: None,
+        host: None,
+        unhealthy: None,
+        unanswered_since: None,
+    };
+    h.forge
+        .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
+    h.center.refresh().await;
+    // A review and a rebase of the same pull request report it too.
+    h.store
+        .apply_snapshot(
+            &h.project_id,
+            &FleetSnapshot {
+                tasks: vec![task("ship-pr-center"), task("review-pr"), task("rebase-pr")],
+            },
+        )
+        .unwrap();
+    h.center.refresh().await;
+
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    h.center.refresh().await;
+    h.center.refresh().await;
+
+    // Every one is done on the board, and the engine hears of the merge
+    // once for each, so it stops each worker.
+    for id in ["ship-pr-center", "review-pr", "rebase-pr"] {
+        assert_eq!(task_state(&h, id), TaskState::Done, "{id}");
+        assert_eq!(merges_told(&h, id), 1, "{id}");
+    }
+}
+
 /// A coordinator transcript entry, as the transcript tap records it.
 fn coordinator_entry(
     role: quark_systems::TranscriptRole,

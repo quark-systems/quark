@@ -587,19 +587,59 @@ impl Store {
         })
     }
 
-    /// Merged pull requests that a task owns, for telling the engine of
-    /// merges made outside it.
+    /// Merged pull requests with each task they finish, for telling the
+    /// engine of merges made outside it: one entry for the task that owns
+    /// the pull request and one for every other task that reported it (a
+    /// review, a rebase, a retarget). The store marks all of those done
+    /// when it lands, so the engine must hear of it for each, or their
+    /// workers are never stopped.
     pub fn merged_with_task(&self) -> Result<Vec<PrOwner>> {
-        let ids: Vec<String> = self.read(|c| {
+        let pairs: Vec<(String, String)> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT pr.id FROM pull_requests pr
+                "SELECT id, task FROM (
+                     SELECT pr.id AS id, pr.task_id AS task, pr.created_at AS at, 0 AS n
+                     FROM pull_requests pr
                      WHERE pr.task_id IS NOT NULL AND {LANDED}
-                     ORDER BY pr.created_at, pr.id"
+                     UNION
+                     SELECT pr.id, tp.task_id, pr.created_at, 1
+                     FROM pull_requests pr
+                     JOIN task_pull_requests tp ON tp.url = pr.url
+                     JOIN tasks t ON t.id = tp.task_id AND t.project_id = pr.project_id
+                     WHERE {LANDED}
+                       AND (pr.task_id IS NULL OR tp.task_id <> pr.task_id)
+                 )
+                 ORDER BY at, id, n, task"
             ))?;
-            let rows = stmt.query_map([], |r| r.get(0))?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<std::result::Result<_, _>>()?)
         })?;
-        ids.iter().map(|id| self.pull_request_owner(id)).collect()
+        pairs
+            .iter()
+            .map(|(pr, task)| self.pull_request_for_task(pr, task))
+            .collect()
+    }
+
+    /// A pull request with where `task` lives in the engine.
+    fn pull_request_for_task(&self, id: &str, task: &str) -> Result<PrOwner> {
+        self.read(|c| {
+            let pull_request = get_pr(c, id)?;
+            let task = c
+                .query_row(
+                    "SELECT t.project_id, t.engine_id, p.workspace_path
+                     FROM tasks t JOIN projects p ON p.id = t.project_id
+                     WHERE t.id = ?1",
+                    [task],
+                    |r| {
+                        Ok(TaskTarget {
+                            project_id: r.get(0)?,
+                            engine_id: r.get(1)?,
+                            workspace_path: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(PrOwner { pull_request, task })
+        })
     }
 
     /// Tasks in review whose every pull request was closed without merging:

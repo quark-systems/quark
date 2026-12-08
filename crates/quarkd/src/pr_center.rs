@@ -71,8 +71,9 @@ pub struct PrCenter {
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
     flagged: Mutex<HashSet<(String, String, &'static str)>>,
-    /// Merged pull requests the engine has been told of.
-    told: Mutex<HashSet<String>>,
+    /// `(pull request id, task engine id)` merges the engine has been told
+    /// of.
+    told: Mutex<HashSet<(String, String)>>,
 }
 
 impl PrCenter {
@@ -131,9 +132,10 @@ impl PrCenter {
     }
 
     /// Tells the engine of each merged pull request it has not heard of
-    /// from here. The engine ignores merges it made or already knows, so
-    /// this only matters for merges made outside it; a failed call is
-    /// retried next pass.
+    /// from here, once for every task the merge finishes: its owner and any
+    /// task that worked on it (a review, a rebase). The engine ignores
+    /// merges it made or already knows, so this only matters for merges
+    /// made outside it; a failed call is retried next pass.
     async fn merged_outside(&self) {
         let store = self.store.clone();
         let merged = match tokio::task::spawn_blocking(move || store.merged_with_task()).await {
@@ -149,15 +151,16 @@ impl PrCenter {
         };
         for owner in merged {
             let pr = &owner.pull_request;
-            if self.told.lock().unwrap().contains(&pr.id) {
-                continue;
-            }
             let Ok((ws, task)) = owner_target(&owner) else {
                 continue;
             };
+            let key = (pr.id.clone(), task.clone());
+            if self.told.lock().unwrap().contains(&key) {
+                continue;
+            }
             match self.engine.pull_request_merged(&ws, &task, &pr.url).await {
                 Ok(()) => {
-                    self.told.lock().unwrap().insert(pr.id.clone());
+                    self.told.lock().unwrap().insert(key);
                 }
                 Err(e) => {
                     tracing::warn!(pr = %pr.url, error = %e, "engine not told of a merge")

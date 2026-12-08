@@ -1,6 +1,6 @@
 //! The supervisor: spawn, steer, control, watch and recover workers.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{Hash as _, Hasher as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -1335,15 +1335,19 @@ impl Supervisor {
                 }
             }
         }
+        // Killing also frees an ended session: the backend keeps one (its
+        // terminal and exit code) until it is killed.
         let code = match self.session_info(&g.session).await {
-            Some(info) if info.alive => {
+            Some(info) => {
                 match self.sessions.kill(&g.session).await {
                     Ok(()) | Err(CoreError::NotFound(_)) => {}
-                    Err(e) => return Err(e),
+                    Err(e) if info.alive => return Err(e),
+                    Err(e) => {
+                        tracing::warn!(session = %g.session.0, error = %e, "freeing an ended session failed")
+                    }
                 }
-                None
+                info.exit_code.filter(|_| !info.alive)
             }
-            Some(info) => info.exit_code,
             None => None,
         };
         self.record(
@@ -1589,6 +1593,8 @@ impl Supervisor {
         self.poll_status_files().await;
         t.transitions = self.handle_messages().await?;
 
+        self.free_ended(&sessions).await;
+
         for w in self.fleet.all() {
             let key = (w.project.clone(), w.task.clone());
             // A task someone is changing right now is looked at next time.
@@ -1600,6 +1606,32 @@ impl Supervisor {
             }
         }
         Ok(t)
+    }
+
+    /// Kill every ended worker session that no running generation still
+    /// has to read its exit from. The backend keeps an ended session, with
+    /// its terminal, until it is killed, so one left behind holds a
+    /// pseudo-terminal open for as long as the backend runs.
+    async fn free_ended(&self, sessions: &HashMap<SessionId, SessionInfo>) {
+        let pending: HashSet<SessionId> = self
+            .fleet
+            .all()
+            .into_iter()
+            .filter_map(|w| w.current)
+            .filter(|g| g.exited.is_none() && g.backend == self.sessions.name())
+            .map(|g| g.session)
+            .collect();
+        for s in sessions.values() {
+            if s.alive || s.task.is_none() || pending.contains(&s.id) {
+                continue;
+            }
+            match self.sessions.kill(&s.id).await {
+                Ok(()) | Err(CoreError::NotFound(_)) => {}
+                Err(e) => {
+                    tracing::warn!(session = %s.id.0, error = %e, "freeing an ended session failed")
+                }
+            }
+        }
     }
 
     /// Run [`Supervisor::tick`] every `every` until the task is aborted.

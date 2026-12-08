@@ -410,7 +410,8 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
 #[tokio::test]
 async fn landed_task_gives_its_worktree_back() {
     let env = Env::new();
-    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
     let (p, t) = ids("t1");
     let w = sup.spawn(env.request("t1")).await.unwrap();
     let path = w.worktree.unwrap().path;
@@ -423,6 +424,9 @@ async fn landed_task_gives_its_worktree_back() {
     // The pull request merged.
     sup.complete(&p, &t).await.unwrap();
     assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    // The worker is stopped and its session freed, even though it exited
+    // by itself when asked to.
+    assert!(pty.list().await.unwrap().is_empty());
     assert_eq!(sup.teardown(&p, &t).await.unwrap(), ReturnOutcome::Returned);
     assert!(!path.exists());
     assert!(sup.task(&p, &t).unwrap().1.is_released());
@@ -431,6 +435,54 @@ async fn landed_task_gives_its_worktree_back() {
         sup.relaunch(&p, &t, Relaunch::default()).await,
         Err(CoreError::Refused(_))
     ));
+}
+
+#[tokio::test]
+async fn ended_sessions_no_worker_waits_on_are_freed() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    // A worker session that ended long ago and was never killed, as an
+    // older daemon left them: the backend still holds its terminal.
+    let old = pty
+        .create(&SessionSpec {
+            task: Some(TaskId::from("gone")),
+            name: "gone".into(),
+            cwd: env.dir.path().into(),
+            argv: vec!["true".into()],
+            env: Default::default(),
+            size: Default::default(),
+            host: None,
+        })
+        .await
+        .unwrap();
+    // And a coordinator's, which no task owns: left alone.
+    let coordinator = pty
+        .create(&SessionSpec {
+            task: None,
+            name: "coordinator".into(),
+            cwd: env.dir.path().into(),
+            argv: vec!["true".into()],
+            env: Default::default(),
+            size: Default::default(),
+            host: None,
+        })
+        .await
+        .unwrap();
+    eventually("both to end", async || {
+        pty.list().await.unwrap().iter().all(|s| !s.alive)
+    })
+    .await;
+    sup.tick().await.unwrap();
+    let left: Vec<_> = pty
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|s| s.id)
+        .collect();
+    assert!(!left.contains(&old.id), "the ended worker session is freed");
+    assert!(left.contains(&coordinator.id));
 }
 
 #[tokio::test]
