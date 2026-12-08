@@ -68,8 +68,6 @@
 .artifact-table th, .artifact-table td { border: 1px solid var(--line); padding: 3px 8px; text-align: left; white-space: nowrap; }
 .artifact-table th { background: var(--bg-2); position: sticky; top: 0; }
 .tx-action-artifact { flex-direction: column; align-items: stretch; gap: 6px; }
-.artifact-view-icon { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: var(--radius-s, 4px); color: var(--fg-dim); }
-.artifact-view-icon:hover { color: var(--fg); background: var(--bg-2); }
 .artifact-view-meta a { color: inherit; }
 .artifact-table-bar { display: flex; align-items: center; gap: 10px; padding: 0 0 8px; font-size: 12px; }
 .artifact-table-filter { font: 12px var(--sans); padding: 3px 8px; border: 1px solid var(--line-2); border-radius: var(--radius-s, 4px); background: var(--bg-1); color: var(--fg); }

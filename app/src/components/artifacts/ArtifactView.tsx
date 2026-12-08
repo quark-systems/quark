@@ -11,7 +11,7 @@ import { useLabels } from "../../persona";
 import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
 import { MermaidDiagram } from "./Mermaid";
 import { ArtifactComments, selectionAnchor } from "./ArtifactComments";
-import { BeadMarkdown, Button, ButtonLink, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
+import { BeadMarkdown, Button, ButtonLink, buttonClass, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
 
 /** The library entry for `slug`, fetching it once when the store does not have it (an archived one). */
 export function useArtifact(pid: string, slug: string): { artifact: Artifact | undefined; missing: boolean } {
@@ -100,7 +100,7 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
           </IconButton>
           <IconButton label={a.pinned ? "Unpin" : "Pin"} aria-pressed={a.pinned} disabled={busy}
             onClick={() => act(() => api.updateArtifact(pid, a.id, { pinned: !a.pinned }))} data-testid="artifact-pin"><Icon name="pin" /></IconButton>
-          <a className="artifact-view-icon" href={artifactContentUrl(pid, a.id, n)} download={file} aria-label="Download" title="Download"><Icon name="download" /></a>
+          <a className={buttonClass("quiet", undefined, true)} href={artifactContentUrl(pid, a.id, n)} download={file} aria-label="Download" title="Download"><Icon name="download" /></a>
           {full
             ? <ButtonLink kind="quiet" href={href({ name: "artifact", project: pid, slug: a.slug })} data-testid="artifact-collapse"><Icon name="collapse" />Beside the {l.role("coordinator")}</ButtonLink>
             : <ButtonLink kind="quiet" href={href({ name: "library", project: pid, slug: a.slug })} data-testid="artifact-expand"><Icon name="expand" />Expand</ButtonLink>}

@@ -13,10 +13,13 @@ const KIND: Record<ButtonKind, string> = {
 };
 
 /** The classes for a button of `kind`, for elements that are not a Button (a link, a Radix trigger). */
-export function buttonClass(kind: ButtonKind = "secondary", extra?: string) {
+export function buttonClass(kind: ButtonKind = "secondary", extra?: string, iconOnly = false) {
   return cx(
     "ui-btn", kind,
-    "inline-flex h-control shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-m px-3 font-sans text-control no-underline transition-colors",
+    "inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-m font-sans text-control no-underline transition-colors [&_svg]:shrink-0",
+    // Padding and size are chosen here, not by an extra class, because two Tailwind padding classes on one element
+    // resolve by stylesheet order: an icon-only button once kept px-3 and squeezed its 16px icon to a 4px sliver.
+    iconOnly ? "size-[30px] justify-center p-0" : "h-control px-3",
     "focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent disabled:cursor-default",
     KIND[kind], extra,
   );
@@ -36,6 +39,6 @@ export function ButtonLink({ kind = "secondary", className, ...props }: React.An
 export function IconButton({ label, kind = "quiet", className, children, ...props }: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "aria-label"> & { label: string; kind?: ButtonKind }) {
   return (
     <button type="button" aria-label={label} title={props.title ?? label} {...props}
-      className={buttonClass(kind, cx("w-[30px] h-[30px] justify-center px-0", className))}>{children}</button>
+      className={buttonClass(kind, className, true)}>{children}</button>
   );
 }
