@@ -95,6 +95,9 @@ pub struct Config {
     /// The home directory whose default agent config a worker uses when its
     /// account names none ([`quark_harness::prepare_folder`]).
     pub agent_home: Option<PathBuf>,
+    /// The per-harness default models and efforts
+    /// ([`quark_harness::defaults`]), read at each launch; `None` uses none.
+    pub harness_defaults: Option<PathBuf>,
 }
 
 impl Config {
@@ -115,6 +118,7 @@ impl Config {
             max_recoveries: 2,
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
+            harness_defaults: None,
         }
     }
 }
@@ -666,6 +670,7 @@ impl Supervisor {
             .resolve(&harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {harness}")))?
             .clone();
+        let (model, effort) = self.fill_defaults(&manifest, model, effort);
         let worktree = w
             .worktree
             .clone()
@@ -1374,6 +1379,29 @@ impl Supervisor {
         self.session_info(id).await.is_some_and(|s| s.alive)
     }
 
+    /// Fill a launch's unnamed model and effort from the per-harness
+    /// defaults. An unreadable file is logged and ignored.
+    fn fill_defaults(
+        &self,
+        manifest: &HarnessManifest,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> (Option<String>, Option<String>) {
+        if model.is_some() && effort.is_some() {
+            return (model, effort);
+        }
+        let Some(file) = &self.config.harness_defaults else {
+            return (model, effort);
+        };
+        match quark_harness::defaults::read(file) {
+            Ok(defs) => quark_harness::defaults::fill(&defs, manifest, model, effort),
+            Err(e) => {
+                tracing::warn!(error = %e, "harness defaults unreadable; launching without them");
+                (model, effort)
+            }
+        }
+    }
+
     /// Replace the task's worker with a new generation in the same
     /// worktree, optionally on another harness, model or effort.
     pub async fn relaunch(
@@ -1401,6 +1429,7 @@ impl Supervisor {
             .manifests
             .resolve(&harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {harness}")))?;
+        let (model, effort) = self.fill_defaults(manifest, model, effort);
         launch::check_agent(manifest, model.as_deref(), effort.as_deref())?;
         if let Some(g) = w.current.filter(|g| g.exited.is_none()) {
             self.stop(project, task, &g).await?;

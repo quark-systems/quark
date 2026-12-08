@@ -13,6 +13,7 @@
 
 pub mod account;
 pub mod catalog;
+pub mod defaults;
 pub mod host;
 pub mod launch;
 pub mod prepare;

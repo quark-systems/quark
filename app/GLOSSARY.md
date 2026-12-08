@@ -74,6 +74,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.
+- **Harness defaults** (Dispatch, app-wide): the model and effort each harness's workers start with when no rule candidate, coordinator pick or relaunch names one. Without one the worker's header says **harness default** until the harness reports its model.
 
 ## Asking and answering
 

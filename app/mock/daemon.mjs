@@ -93,6 +93,7 @@ const FORGE_REPOS = [
   ssh_url: `git@github.com:${full_name}.git`, clone_url: `https://github.com/${full_name}.git`,
 }));
 const accounts = new Map(); // account id -> Account, in the daemon's order (default first per harness)
+let harnessDefaults = []; // GET/PUT /v1/harness-defaults
 const dispatches = new Map(); // task id -> DispatchRecord[], oldest first; kept after the task ends
 const memoryCommits = new Map(); // commit id -> MemoryCommit
 const userMemory = []; // UserMemoryEntry[] (user-level memory, shared by every Project)
@@ -1884,6 +1885,23 @@ const server = http.createServer(async (req, res) => {
     const current = rulesOf(proj);
     if (current.source !== "defaults") dispatchRules.set(proj.id, { ...dispatchRules.get(proj.id), source: "defaults", revision: hex40(), commit: hex40() });
     return send(res, 200, rulesOf(proj));
+  }
+  // GET/PUT /v1/harness-defaults: the model and effort each harness's workers start with when nothing names one.
+  if (url.pathname === "/v1/harness-defaults") {
+    if (req.method === "GET") return send(res, 200, { defaults: harnessDefaults });
+    if (req.method === "PUT") {
+      const b = await readJson(req);
+      const next = [];
+      for (const d of b?.defaults ?? []) {
+        const h = HARNESSES.find((x) => x.id === d.harness);
+        if (!h) return send(res, 400, { error: { code: "harness_defaults_invalid", message: `harness ${d.harness} is not one Quark knows` } });
+        const model = d.model?.trim() || undefined, effort = d.effort?.trim() || undefined;
+        if (effort && !h.efforts.includes(effort)) return send(res, 400, { error: { code: "harness_defaults_invalid", message: `${h.name} has no effort ${effort}` } });
+        if (model || effort) next.push({ harness: d.harness, ...(model ? { model } : {}), ...(effort ? { effort } : {}) });
+      }
+      harnessDefaults = next.sort((x, y) => x.harness.localeCompare(y.harness));
+      return send(res, 200, { defaults: harnessDefaults });
+    }
   }
   if (url.pathname === "/v1/dispatch/defaults") {
     if (req.method === "GET") return send(res, 200, defaultsBody());

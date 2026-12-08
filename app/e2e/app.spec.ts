@@ -312,6 +312,10 @@ test("worker cards show the harness, its mark and how much the worker changed", 
   const codex = page.getByTestId("task-card").filter({ hasText: "Terminal sessions" }).getByRole("img", { name: "Codex" });
   await expect(codex).toBeVisible();
   await expect(codex).not.toHaveClass(/harness-mono/);
+  // A worker started with no model says so in its header rather than naming one.
+  await page.getByTestId("task-card").filter({ hasText: "Decision records" }).click();
+  await expect(page.getByTestId("task-model")).toHaveText(" · harness default");
+  await page.goBack();
   // Queued work has no working copy, so no counts.
   await expect(page.getByTestId("task-card").filter({ hasText: "Harness registry trait" }).getByTestId("card-diff")).toHaveCount(0);
 });
@@ -320,6 +324,7 @@ test("worker view: terminal, steering, transcript, changes, cancel and relaunch"
   await open(page, "#/p/quark/work");
   await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();
   await expect(page).toHaveURL(/#\/t\//);
+  await expect(page.getByTestId("task-model")).toHaveText(" · claude-sonnet-5-5");
 
   // Terminal: the snapshot is drawn. It is view only until taken over; then typed keys echo back through the daemon.
   const term = page.getByTestId("terminal");
@@ -1981,6 +1986,23 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await reset.click();
   await expect(origin).toContainText("Quark's recommended tiers");
   await expect(detail.getByLabel("Candidate 1 effort")).toHaveValue("high");
+});
+
+test("dispatch: harness defaults name the model a harness starts with", async ({ page }) => {
+  await open(page, "#/dispatch");
+  await page.getByTestId("dispatch-harness-defaults-tab").click();
+  const form = page.getByTestId("harness-defaults");
+  await expect(form).toContainText("Claude Code");
+  const save = page.getByTestId("harness-defaults-save");
+  await expect(save).toBeDisabled();
+  await form.getByLabel("Claude Code default model").fill("opus");
+  await form.getByLabel("Claude Code default effort").selectOption("high");
+  await save.click();
+  await expect(save).toBeDisabled();
+  const d = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/harness-defaults")).json());
+  expect(d.defaults).toEqual([{ harness: "claude-code", model: "opus", effort: "high" }]);
+  // The rules' own Save is the rules tab's.
+  await expect(page.getByTestId("dispatch-save")).toHaveCount(0);
 });
 
 test("settings: a repo merges PRs into any branch with one switch", async ({ page }) => {

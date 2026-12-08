@@ -21,8 +21,9 @@ import { Unavailable } from "../components/Unavailable";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
 import { ProjectLabel } from "../ui";
+import { HarnessDefaults } from "./HarnessDefaults";
 
-type Tab = "rules" | "test";
+type Tab = "rules" | "test" | "harnesses";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
 const CHECKS: Record<string, string> = {
   harness_installed: "Harness installed", model_accepted: "Model accepted", account_health: "Account health", quota_headroom: "Quota headroom",
@@ -193,7 +194,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       const t = e.target as HTMLElement | null;
       if (t?.closest("[cmdk-root]")) return;
       if (e.metaKey || e.ctrlKey) {
-        if (e.key === "Enter") { e.preventDefault(); if (tab === "test") void runTest(); else void save(); }
+        if (e.key === "Enter") { e.preventDefault(); if (tab === "test") void runTest(); else if (tab === "rules") void save(); }
         return;
       }
       if (t?.closest("input, textarea, select, [contenteditable]")) {
@@ -202,6 +203,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       }
       if (e.key === "r") { e.preventDefault(); show("rules"); return; }
       if (e.key === "t" && pid) { e.preventDefault(); show("test"); return; }
+      if (e.key === "h" && isDefaults) { e.preventDefault(); show("harnesses"); return; }
       if (tab !== "rules" || !draft) return;
       const to = (i: number) => { e.preventDefault(); setSel(Math.max(0, Math.min(count, i))); };
       switch (e.key) {
@@ -234,7 +236,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
         <h1>Dispatch</h1>
         {project && <ProjectLabel project={project.id} link size="sm" className="crumb" />}
         <span className="spacer" />
-        {draft && saved && (
+        {draft && saved && tab !== "harnesses" && (
           <select className="dx-copy" value="" aria-label="Copy rules from" data-testid="dispatch-copy" disabled={busy}
             onChange={(e) => void copyFrom(e.target.value)}>
             <option value="">Copy from…</option>
@@ -242,22 +244,32 @@ export function Dispatch({ project: pid }: { project?: string }) {
             {others.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>
         )}
+        {tab !== "harnesses" && <>
         {commit && !dirty && <span className="faint small-text" data-testid="dispatch-commit">Saved as commit <span className="mono">{commit.slice(0, 10)}</span></span>}
         {dirty && <span className="pill yellow" data-testid="dispatch-dirty">unsaved changes</span>}
         {dirty && <button className="link" type="button" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</button>}
+        </>}
         {pid && <div className="seg" role="tablist" aria-label="Dispatch">
           <button role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => show("rules")}>
             Rules{draft && <> <span className="n">{count}</span></>}
           </button>
           <button role="tab" aria-selected={tab === "test"} className={tab === "test" ? "on" : ""} onClick={() => show("test")}>Test</button>
         </div>}
-        <button className="btn on" type="button" disabled={!dirty || busy || blocked} onClick={() => void save()} data-testid="dispatch-save"
+        {isDefaults && <div className="seg" role="tablist" aria-label="Dispatch">
+          <button role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => show("rules")}>
+            Rules{draft && <> <span className="n">{count}</span></>}
+          </button>
+          <button role="tab" aria-selected={tab === "harnesses"} className={tab === "harnesses" ? "on" : ""} onClick={() => show("harnesses")}
+            data-testid="dispatch-harness-defaults-tab">Harness defaults</button>
+        </div>}
+        {tab !== "harnesses" && <button className="btn on" type="button" disabled={!dirty || busy || blocked} onClick={() => void save()} data-testid="dispatch-save"
           title={blocked ? "Fix what is marked before saving" : isDefaults ? "Save the rules every project follows until it has its own" : "Commit dispatch.yaml to the Project repo"}>
           {busy ? "Saving…" : "Save"}
-        </button>
+        </button>}
       </div>
       <div className="screen inbox">
-        {unavailable ? <div className="dx-wide"><Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} /></div>
+        {tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
+          : unavailable ? <div className="dx-wide"><Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} /></div>
           : !draft ? (
             <div className="dx-wide empty">
               {loadErr ? <><div className="bad">{loadErr}</div><button className="btn" type="button" onClick={() => void load()}>Try again</button></>

@@ -582,6 +582,53 @@ async fn relaunch_on_another_harness_drops_the_old_model_and_effort() {
 }
 
 #[tokio::test]
+async fn harness_defaults_fill_what_a_launch_leaves_unnamed() {
+    let env = Env::new();
+    let mut config = env.config();
+    let file = env.dir.path().join("harness-defaults.toml");
+    std::fs::write(&file, "[esc]\nmodel = \"m1\"\neffort = \"high\"\n").unwrap();
+    config.harness_defaults = Some(file);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.model = Some("sonnet".into());
+    let first = sup.spawn(req).await.unwrap().current.unwrap();
+    // The fake harness has no default: its named model stays.
+    assert_eq!(first.model.as_deref(), Some("sonnet"));
+
+    let moved = sup
+        .relaunch(
+            &p,
+            &t,
+            Relaunch {
+                harness: Some("esc".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.model.as_deref(), Some("m1"));
+    assert_eq!(moved.effort.as_deref(), Some("high"));
+
+    let named = sup
+        .relaunch(
+            &p,
+            &t,
+            Relaunch {
+                model: Some("m2".into()),
+                effort: Some("low".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(named.model.as_deref(), Some("m2"));
+    assert_eq!(named.effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
 async fn a_refused_relaunch_leaves_the_worker_running() {
     let env = Env::new();
     let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;

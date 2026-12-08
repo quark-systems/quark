@@ -2,7 +2,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    DispatchDefaults, DispatchRules, DispatchRulesSource, DispatchTest, ErrorBody,
+    DispatchDefaults, DispatchRules, DispatchRulesSource, DispatchTest, ErrorBody, HarnessDefaults,
     PutDispatchDefaults, PutDispatchRules, TestDispatch,
 };
 use std::path::PathBuf;
@@ -501,12 +501,91 @@ pub async fn delete_defaults(
     defaults_body(&state, d).await.map(Json)
 }
 
+/// The per-harness default models and efforts.
+///
+/// A worker whose launch names no model or effort (no dispatch rule
+/// profile, coordinator pick or relaunch agent named one) starts on these.
+/// A harness not listed starts on its own default. Kept in
+/// `~/.quark/harness-defaults.toml`.
+#[utoipa::path(
+    get,
+    path = "/v1/harness-defaults",
+    tag = "dispatch",
+    responses(
+        (status = 200, body = HarnessDefaults),
+        (status = 409, description = "`~/.quark/harness-defaults.toml` does not parse (`harness_defaults_invalid`)", body = ErrorBody)
+    )
+)]
+pub async fn get_harness_defaults(
+    State(state): State<AppState>,
+) -> Result<Json<HarnessDefaults>, ApiError> {
+    let file = quark_harness::defaults::path(&state.layout.home);
+    let defaults = tokio::task::spawn_blocking(move || quark_harness::defaults::read(&file))
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, "harness_defaults_invalid", e))?;
+    Ok(Json(HarnessDefaults { defaults }))
+}
+
+/// Save the per-harness default models and efforts.
+///
+/// Replaces the whole list. Each harness must be one Quark knows, and an
+/// effort one that harness takes. A harness given neither a model nor an
+/// effort is dropped. Takes effect at the next worker launch.
+#[utoipa::path(
+    put,
+    path = "/v1/harness-defaults",
+    tag = "dispatch",
+    request_body = HarnessDefaults,
+    responses(
+        (status = 200, body = HarnessDefaults),
+        (status = 400, description = "An unknown harness or an effort it does not take (`harness_defaults_invalid`)", body = ErrorBody)
+    )
+)]
+pub async fn put_harness_defaults(
+    State(state): State<AppState>,
+    Json(input): Json<HarnessDefaults>,
+) -> Result<Json<HarnessDefaults>, ApiError> {
+    let invalid = |m: String| ApiError::new(StatusCode::BAD_REQUEST, "harness_defaults_invalid", m);
+    let known = state.harnesses.list(false).await;
+    for d in &input.defaults {
+        let Some(h) = known.iter().find(|h| h.id == d.harness) else {
+            return Err(invalid(format!(
+                "harness {} is not one Quark knows",
+                d.harness
+            )));
+        };
+        if let Some(e) = d.effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+            if !h.efforts.iter().any(|x| x.as_str() == e) {
+                return Err(invalid(format!("{} has no effort {e}", h.name)));
+            }
+        }
+    }
+    let file = quark_harness::defaults::path(&state.layout.home);
+    let defaults =
+        tokio::task::spawn_blocking(move || quark_harness::defaults::save(&file, &input.defaults))
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .map_err(invalid)?;
+    Ok(Json(HarnessDefaults { defaults }))
+}
+
 /// This module's endpoints, plus schemas the generator does not reach from
 /// them (event payloads), merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(get, put, test, reset, get_defaults, put_defaults, delete_defaults),
+    paths(
+        get,
+        put,
+        test,
+        reset,
+        get_defaults,
+        put_defaults,
+        delete_defaults,
+        get_harness_defaults,
+        put_harness_defaults
+    ),
     components(schemas(
         quark_systems::DispatchRecord,
         quark_systems::DispatchTrigger,
@@ -526,5 +605,9 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/dispatch/defaults",
             get(get_defaults).put(put_defaults).delete(delete_defaults),
+        )
+        .route(
+            "/v1/harness-defaults",
+            get(get_harness_defaults).put(put_harness_defaults),
         )
 }

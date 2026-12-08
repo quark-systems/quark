@@ -783,7 +783,17 @@ impl Store {
                         if !changed {
                             continue;
                         }
+                        // Another harness's worker: the model the last one
+                        // started with or reported is not this one's.
+                        let new_harness = old.harness != et.harness;
+                        if new_harness {
+                            tx.execute(
+                                "UPDATE tasks SET model = NULL, model_seen = NULL WHERE id = ?1",
+                                params![old.id],
+                            )?;
+                        }
                         let task = Task {
+                            model: if new_harness { None } else { old.model.clone() },
                             title: et.title.clone(),
                             kind: et.kind,
                             state,
@@ -837,7 +847,9 @@ impl Store {
 
     /// Records the model a task's worker was started with (`None` for the
     /// harness default), the branch its working copy has out and the worker
-    /// host it runs on, emitting `task.state_changed` when any changed.
+    /// host it runs on, emitting `task.state_changed` when any changed. A
+    /// new start model forgets the model the last worker's log reported,
+    /// which belonged to the worker it replaced.
     pub fn set_task_agent(
         &self,
         project_id: &str,
@@ -849,7 +861,8 @@ impl Store {
         self.update_task_agent(
             project_id,
             engine_id,
-            "UPDATE tasks SET model = ?3, branch = ?4, host = ?5
+            "UPDATE tasks SET model_seen = CASE WHEN model IS NOT ?3 THEN NULL ELSE model_seen END,
+                 model = ?3, branch = ?4, host = ?5
              WHERE project_id = ?1 AND engine_id = ?2
                AND (model IS NOT ?3 OR branch IS NOT ?4 OR host IS NOT ?5)",
             params![project_id, engine_id, model, branch, host],
@@ -2482,6 +2495,47 @@ mod tests {
         let t = &store.list_tasks(&p.id).unwrap()[0];
         assert_eq!(t.host.as_deref(), Some("nyc-1"));
         assert_eq!(serde_json::to_value(t).unwrap()["host"], "nyc-1");
+    }
+
+    #[test]
+    fn a_relaunch_forgets_the_replaced_workers_model() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let snap = |harness: &str| FleetSnapshot {
+            tasks: vec![EngineTask {
+                harness: Some(harness.into()),
+                ..engine_task("a", TaskState::Running)
+            }],
+        };
+        let model = |store: &Store| store.list_tasks(&p.id).unwrap()[0].model.clone();
+        store.apply_snapshot(&p.id, &snap("kiro")).unwrap();
+        store
+            .set_task_agent(&p.id, "a", Some("claude-opus-5.5"), None, None)
+            .unwrap();
+        store
+            .set_task_model_seen(&p.id, "a", "claude-opus-5.5")
+            .unwrap();
+        assert_eq!(model(&store).as_deref(), Some("claude-opus-5.5"));
+        // Same harness, another model: the log's model was the old worker's.
+        store
+            .set_task_model_seen(&p.id, "a", "claude-opus-5.5-x")
+            .unwrap();
+        store
+            .set_task_agent(&p.id, "a", Some("claude-sonnet-5.5"), None, None)
+            .unwrap();
+        assert_eq!(model(&store).as_deref(), Some("claude-sonnet-5.5"));
+        // Another harness on its own default: no model until its log says.
+        store
+            .set_task_model_seen(&p.id, "a", "claude-sonnet-5.5")
+            .unwrap();
+        store.apply_snapshot(&p.id, &snap("antigravity")).unwrap();
+        assert_eq!(model(&store), None);
+        store.set_task_agent(&p.id, "a", None, None, None).unwrap();
+        assert_eq!(model(&store), None);
+        store
+            .set_task_model_seen(&p.id, "a", "gemini-4-neon-high")
+            .unwrap();
+        assert_eq!(model(&store).as_deref(), Some("gemini-4-neon-high"));
     }
 
     #[test]

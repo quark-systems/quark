@@ -2200,6 +2200,76 @@
         }
       }
     },
+    "/v1/harness-defaults": {
+      "get": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "The per-harness default models and efforts.",
+        "description": "A worker whose launch names no model or effort (no dispatch rule\nprofile, coordinator pick or relaunch agent named one) starts on these.\nA harness not listed starts on its own default. Kept in\n`~/.quark/harness-defaults.toml`.",
+        "operationId": "get_harness_defaults",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessDefaults"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`~/.quark/harness-defaults.toml` does not parse (`harness_defaults_invalid`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Save the per-harness default models and efforts.",
+        "description": "Replaces the whole list. Each harness must be one Quark knows, and an\neffort one that harness takes. A harness given neither a model nor an\neffort is dropped. Takes effect at the next worker launch.",
+        "operationId": "put_harness_defaults",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/HarnessDefaults"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessDefaults"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "An unknown harness or an effort it does not take (`harness_defaults_invalid`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/harnesses": {
       "get": {
         "tags": [
@@ -12688,6 +12758,47 @@
           },
           "state": {
             "$ref": "#/components/schemas/AuthState"
+          }
+        }
+      },
+      "HarnessDefault": {
+        "type": "object",
+        "description": "The model and effort a harness's workers start with when nothing names\none: not the dispatch rule's profile, the coordinator's pick or a\nrelaunch. Kept in `~/.quark/harness-defaults.toml`. A harness listed\nwith neither starts on its own default, as one not listed does.",
+        "required": [
+          "harness"
+        ],
+        "properties": {
+          "effort": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "harness": {
+            "type": "string",
+            "description": "A Quark harness id, such as `antigravity`."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HarnessDefaults": {
+        "type": "object",
+        "description": "Body of `GET` and `PUT /v1/harness-defaults`.",
+        "required": [
+          "defaults"
+        ],
+        "properties": {
+          "defaults": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HarnessDefault"
+            },
+            "description": "One per harness that has a default, by harness id."
           }
         }
       },

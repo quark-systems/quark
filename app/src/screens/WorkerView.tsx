@@ -191,7 +191,7 @@ function WorkerHead({ task, children }: { task: Task; children?: ReactNode }) {
       </div>
       <span className="pill" style={{ color: st.color }} data-testid="task-state">{st.label}</span>
       {task.harness && (
-        <span className="harness-chip" data-testid="task-harness"><HarnessLogo harness={task.harness} size={14} />{harnessMark(task.harness).name}{task.model && <span className="faint"> · {task.model}</span>}</span>
+        <span className="harness-chip" data-testid="task-harness"><HarnessLogo harness={task.harness} size={14} />{harnessMark(task.harness).name}<span className="faint" data-testid="task-model" title={task.model ? `Model: ${task.model}` : "No model was named, so the harness started on its own default. Its model shows here once the harness reports it."}> · {task.model ?? "harness default"}</span></span>
       )}
       {task.pull_request_url && <a className="pill green" {...externalLink(task.pull_request_url)} data-testid="worker-pr-link">pull request</a>}
       {children}

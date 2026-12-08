@@ -1087,6 +1087,7 @@ dependencies = [
  "async-trait",
  "quark-core",
  "quark-systems",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",

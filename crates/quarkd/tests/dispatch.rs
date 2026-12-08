@@ -1125,3 +1125,32 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
     assert_eq!(d["shipped"], true);
     assert!(!dir.path().join("dispatch.yaml").exists());
 }
+
+#[tokio::test]
+async fn harness_defaults_save_and_refuse_what_a_harness_cannot_take() {
+    let dir = tempfile::tempdir().unwrap();
+    let Served { app, .. } = served(dir.path());
+    let (status, d) = call(&app, "GET", "/v1/harness-defaults", None).await;
+    assert_eq!(status, 200, "{d}");
+    assert_eq!(d, json!({"defaults": []}));
+
+    let put = |body: Value| call(&app, "PUT", "/v1/harness-defaults", Some(body));
+    let (status, e) = put(json!({"defaults": [{"harness": "nope", "model": "x"}]})).await;
+    assert_eq!(status, 400, "{e}");
+    let (status, e) =
+        put(json!({"defaults": [{"harness": "antigravity", "effort": "turbo"}]})).await;
+    assert_eq!(status, 400, "{e}");
+
+    let (status, d) = put(json!({"defaults": [
+        {"harness": "antigravity", "model": "gemini-4-neon", "effort": "high"},
+        {"harness": "codex", "model": " "}
+    ]}))
+    .await;
+    assert_eq!(status, 200, "{d}");
+    let want = json!({"defaults": [
+        {"harness": "antigravity", "model": "gemini-4-neon", "effort": "high"}
+    ]});
+    assert_eq!(d, want);
+    let (_, d) = call(&app, "GET", "/v1/harness-defaults", None).await;
+    assert_eq!(d, want);
+}

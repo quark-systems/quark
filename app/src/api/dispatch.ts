@@ -46,6 +46,10 @@ export interface DispatchTest {
   candidates: DispatchTestCandidate[];
 }
 
+/** What a harness's workers start with when no rule, coordinator pick or relaunch names a model or effort. */
+export interface HarnessDefault { harness: string; model?: string | null; effort?: string | null }
+export interface HarnessDefaults { defaults: HarnessDefault[] }
+
 // The rule editor (quark#25): `dispatch.yaml` on the Project repo's `main`, without its classifier block.
 export type DispatchSelect = "ordered" | "quota-balanced";
 export interface DispatchFloor { scope: string; min_percent: number; provider?: string | null }
@@ -105,6 +109,10 @@ export const dispatchApi = {
     req<DispatchDefaults>("PUT", "/v1/dispatch/defaults", { revision: revision ?? null, ...draft }),
   /** Forgets the saved defaults, so Quark's shipped tiers apply again. */
   forgetDispatchDefaults: () => req<DispatchDefaults>("DELETE", "/v1/dispatch/defaults"),
+  /** The model and effort each harness's workers start with when nothing names one. */
+  harnessDefaults: () => req<HarnessDefaults>("GET", "/v1/harness-defaults"),
+  /** Replaces the whole list. 400 `harness_defaults_invalid` for an unknown harness or an effort it does not take. */
+  saveHarnessDefaults: (defaults: HarnessDefault[]) => req<HarnessDefaults>("PUT", "/v1/harness-defaults", { defaults }),
   /** Every dispatch of the task, oldest first: its first spawn, then each relaunch. */
   dispatch: (id: string) => req<DispatchRecord[]>("GET", `/v1/tasks/${enc(id)}/dispatch`),
 };

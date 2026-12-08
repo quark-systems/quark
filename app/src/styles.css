@@ -742,3 +742,8 @@ details.why-record > summary.why-head { cursor: pointer; }
 .setup-cmd code { font-family: var(--mono); user-select: all; }
 .setup-out { margin: 4px 0 0; max-height: 160px; overflow: auto; font: 11px var(--mono); white-space: pre-wrap; color: var(--fg-dim); }
 .setup-out.bad { color: var(--red); }
+
+/* Harness defaults tab on Dispatch. */
+.hd-grid { display: flex; flex-direction: column; gap: 8px; }
+.hd-row { display: grid; grid-template-columns: 220px minmax(180px, 1fr) 160px; align-items: center; gap: 8px; }
+.hd-name { display: inline-flex; align-items: center; gap: 6px; }

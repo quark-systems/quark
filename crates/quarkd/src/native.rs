@@ -103,6 +103,7 @@ impl NativeSupervision {
         sup_config.worker_urls = Some(WorkerUrls {
             base: format!("http://{}{WORKER_PREFIX}", config.listen),
         });
+        sup_config.harness_defaults = Some(quark_harness::defaults::path(&config.home));
         let supervisor = Arc::new(
             Supervisor::open(
                 log,

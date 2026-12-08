@@ -389,3 +389,24 @@ pub enum DispatchCheckKind {
     /// and each account's own reading.
     QuotaHeadroom,
 }
+
+/// The model and effort a harness's workers start with when nothing names
+/// one: not the dispatch rule's profile, the coordinator's pick or a
+/// relaunch. Kept in `~/.quark/harness-defaults.toml`. A harness listed
+/// with neither starts on its own default, as one not listed does.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessDefault {
+    /// A Quark harness id, such as `antigravity`.
+    pub harness: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+/// Body of `GET` and `PUT /v1/harness-defaults`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessDefaults {
+    /// One per harness that has a default, by harness id.
+    pub defaults: Vec<HarnessDefault>,
+}
