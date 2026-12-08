@@ -41,7 +41,8 @@
 .library-full { height: 100%; min-height: 0; display: flex; }
 
 .artifact-view { display: flex; flex-direction: column; min-height: 0; height: 100%; width: 100%; }
-.artifact-view.full { max-width: 1100px; margin: 0 auto; }
+/* Expanded: the view takes the whole width, so pages, tables and diffs get room; documents keep a readable measure, centered. */
+.artifact-view.full .artifact-prose { width: 100%; margin: 0 auto; box-sizing: border-box; }
 .artifact-view-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .artifact-view-title { min-width: 0; flex: 1; }
 .artifact-view-title h2 { margin: 0; font-size: 14px; font-weight: 600; }
