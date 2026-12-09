@@ -1,7 +1,6 @@
 // The Agents tab's project panel views: Needs you, PRs, and Activity (what changed since you last
 // looked, then the project's whole run as a timeline). They only read: the Overview tab marks things read.
 import { useEffect, useMemo, useState } from "react";
-import { CoordinatorInbox } from "../components/CoordinatorInbox";
 import { api, OverviewDigest } from "../api";
 import { href } from "../nav";
 import { useStore } from "../store";
@@ -84,7 +83,6 @@ export function ActivityPanel({ project: pid }: { project: string }) {
         </SectionLabel>
         {digest && <p className="since-summary" data-testid="since-summary">{summarize(digest)} <a href={href({ name: "overview", project: pid })}>Overview</a></p>}
       </section>
-      <CoordinatorInbox project={pid} />
       <ActivityFeed project={pid} />
     </div>
   );

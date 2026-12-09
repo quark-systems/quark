@@ -1388,16 +1388,8 @@ test("metrics: the dashboard's Metrics tab shows how the work went and changes i
   await expect(page.getByTestId("metrics-day")).toHaveCount(30);
 });
 
-test("automation: leave a note, add and remove a rule, change what reaches you while away", async ({ page }) => {
+test("automation: add and remove a rule, change what reaches you while away", async ({ page }) => {
   await open(page, "#/p/quark");
-  // A note goes to the coordinator's inbox, on the Agents tab's Activity panel.
-  await page.getByTestId("panel-tab-activity").click();
-  const inbox = page.getByTestId("automation-inbox");
-  await inbox.getByLabel("Note for the coordinator").fill("Look at the flaky test");
-  await inbox.getByRole("button", { name: "Leave note" }).click();
-  await expect(page.getByTestId("automation-note-sent")).toBeVisible();
-  await expect(page.getByTestId("automation-inbox-item").last()).toContainText("Look at the flaky test");
-
   // Trigger rules and the away policy are in Settings › Notifications and automation; the old link still opens it.
   await open(page, "#/p/quark/automation");
   await expect(page.getByTestId("settings-nav-notifications")).toHaveAttribute("aria-current", "page");
