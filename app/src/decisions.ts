@@ -22,7 +22,7 @@ export function blockLabels(d: Decision, tasks: Record<string, Task>, names: Bea
     const pr = b.match(/\/pull\/(\d+)/);
     if (pr) return `PR #${pr[1]}`;
     if (tasks[b]) return beadPlain(tasks[b].title, names);
-    return names[b] ? beadLabel(b, names) : b;
+    return Object.hasOwn(names, b) ? beadLabel(b, names) : b;
   });
 }
 

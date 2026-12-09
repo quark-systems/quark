@@ -11,6 +11,7 @@ import { checkFirstRun } from "./firstRun";
 import { api } from "./api";
 import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateStatus } from "./appUpdate";
 import { UpdateBannerView } from "./screens/Updates";
+import { ScreenBoundary } from "./shell/ScreenBoundary";
 
 
 export function App() {
@@ -51,7 +52,7 @@ export function App() {
       <LeftList mod={MOD} />
       <main className="main">
         <UpdateBar />
-        <RouteView />
+        <ScreenBoundary resetKey={JSON.stringify(route)}><RouteView /></ScreenBoundary>
         {hasDock && <Dock ref={dock} mod={MOD} />}
       </main>
       <StatusBar />

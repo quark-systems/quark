@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { annotateBeadsHtml, beadLabel, beadPlain, beadSegments, shortIdsIn } from "./beadRefs";
+import { annotateBeadsHtml, beadLabel, beadPlain, beadSegments, shortIdsIn, type BeadName } from "./beadRefs";
 import { blockLabels } from "./decisions";
 import { renderMarkdown } from "./markdown";
 import type { Decision } from "./api";
@@ -52,5 +52,21 @@ describe("issue names in labels", () => {
   it("names issues a decision blocks", () => {
     const d = { brief: { blocks: ["gluon-e1c", "https://github.com/o/r/pull/9", "other"] } } as Decision;
     expect(blockLabels(d, {}, names)).toEqual(["gluon-e1c: Detect secrets integration", "PR #9", "other"]);
+  });
+});
+
+describe("words that are not issue ids", () => {
+  // Object.prototype's own names must not be taken for issues: "constructor" in a coordinator's
+  // reply once blanked the whole window.
+  it("leaves Object.prototype names alone", () => {
+    const text = "Pass it to the constructor, then gluon-e1c.";
+    expect(beadSegments(text, names).filter((s) => typeof s !== "string").map((s) => (s as { id: string }).id)).toEqual(["gluon-e1c"]);
+    expect(() => annotateBeadsHtml("<p>the constructor and valueOf</p>", names)).not.toThrow();
+    expect(shortIdsIn(["constructor"], names)).toEqual({});
+    expect(beadLabel("constructor", names)).toBe("constructor");
+  });
+  it("tolerates an issue with no title", () => {
+    const untitled = { "gluon-x1": { id: "gluon-x1" } as unknown as BeadName };
+    expect(beadSegments("see gluon-x1", untitled)).toEqual(["see ", { id: "gluon-x1", shown: "gluon-x1", title: "", withTitle: false }]);
   });
 });

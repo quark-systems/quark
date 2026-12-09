@@ -405,7 +405,7 @@ export function DecisionEvidence({ d }: { d: Decision }) {
           <div key={b} className="dc-evidence-row">
             {/^https?:/.test(b) ? <a href={b} target="_blank" rel="noreferrer">{blockLabels({ ...d, brief: { blocks: [b] } }, tasks)[0]}</a>
               : tasks[b] ? <a href={href({ name: "task", id: b })}><BeadText text={tasks[b].title} project={d.project_id} /></a>
-              : names[b] ? <a href={href({ name: "issues", project: d.project_id, id: b })}>{beadLabel(b, names)}</a> : <span>{b}</span>}
+              : Object.hasOwn(names, b) ? <a href={href({ name: "issues", project: d.project_id, id: b })}>{beadLabel(b, names)}</a> : <span>{b}</span>}
           </div>
         ))}
       </>}

@@ -28,6 +28,9 @@ const WORD = /(?<![\w.-])([a-z0-9]+(?:-[a-z0-9]+)*(?:\.\d+)*)(?![\w-])/g;
 
 const norm = (s: string) => s.toLowerCase().replace(/\s+/g, " ").trim();
 
+// Own keys only: a word such as `constructor` must not find Object.prototype's members.
+const own = <T>(m: Record<string, T>, k: string): T | undefined => (Object.hasOwn(m, k) ? m[k] : undefined);
+
 /** The id's last part, as an asker shortens it: `e1c` for `gluon-e1c`. */
 function shortOf(id: string): string | null {
   const i = id.lastIndexOf("-");
@@ -45,7 +48,7 @@ export function shortIdsIn(texts: (string | null | undefined)[], names: BeadName
     if (!t) continue;
     for (const m of t.matchAll(WORD)) {
       const id = m[1];
-      const s = names[id] && shortOf(id);
+      const s = own(names, id) && shortOf(id);
       if (!s) continue;
       if (out[s] && out[s] !== id) clash.add(s);
       else out[s] = id;
@@ -63,11 +66,11 @@ export function beadSegments(text: string, names: BeadNames, short: ShortIds = {
   let at = 0;
   for (const m of text.matchAll(WORD)) {
     const word = m[1];
-    const id = names[word] ? word : short[word];
-    const n = id ? names[id] : undefined;
-    if (!n) continue;
+    const id = own(names, word) ? word : own(short, word);
+    const n = id ? own(names, id) : undefined;
+    if (!id || !n) continue;
     if (m.index! > at) out.push(text.slice(at, m.index));
-    const title = n.title.trim();
+    const title = (n.title ?? "").trim();
     out.push({ id, shown: word, title, withTitle: !!title && !said.includes(norm(title)) });
     at = m.index! + word.length;
   }
@@ -82,7 +85,7 @@ export function namesBeads(text: string | null | undefined, names: BeadNames, sh
 
 /** "gluon-e1c: Detect secrets integration" for a known issue, else the id. */
 export function beadLabel(id: string, names: BeadNames): string {
-  const t = names[id]?.title?.trim();
+  const t = own(names, id)?.title?.trim();
   return t ? `${id}: ${t}` : id;
 }
 
