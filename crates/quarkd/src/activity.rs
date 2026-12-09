@@ -505,6 +505,7 @@ impl Fold {
                     "clear" => "Cleared finished workers".to_string(),
                     "withdraw_decision" => "Withdrew a question".to_string(),
                     "resolve_comment" => "Resolved a comment".to_string(),
+                    "side_chat_status" => "Reported back to a side chat".to_string(),
                     _ => return vec![],
                 };
                 vec![(

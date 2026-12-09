@@ -33,6 +33,7 @@ pub mod pull_requests;
 mod repositories;
 mod routes;
 mod setup;
+mod side_chats;
 mod status;
 mod task_issues;
 mod terminals;
@@ -85,6 +86,8 @@ pub struct AppState {
     /// The native coordinator's wakes and turns; `None` when that engine
     /// is off.
     pub coordinator: Option<Arc<quark_coordinator::Coordinator>>,
+    /// Side chats with the coordinators; `None` serves 503 on their routes.
+    pub side_chats: Option<Arc<crate::side_chats::SideChats>>,
 }
 
 /// One API module: its routes and its part of the OpenAPI document.
@@ -223,6 +226,10 @@ const MODULES: &[Module] = &[
     Module {
         router: credentials::router,
         openapi: <credentials::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: side_chats::router,
+        openapi: <side_chats::Api as OpenApi>::openapi,
     },
 ];
 

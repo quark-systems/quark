@@ -125,6 +125,7 @@ async fn rig() -> Rig {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     })
     .nest(
         coordinator_http::PREFIX,

@@ -58,6 +58,7 @@ async fn activity_lists_a_project_run_newest_first() {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     });
     // t1 is a task the daemon knows, so the Overview names and links it.
     store

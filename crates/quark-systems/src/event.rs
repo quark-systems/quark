@@ -111,10 +111,15 @@ pub enum EventType {
     /// [`ArtifactComment`](crate::ArtifactComment).
     #[serde(rename = "artifact.comment_updated")]
     ArtifactCommentUpdated,
+    /// A side chat started, answered, changed or handed back a brief;
+    /// payload is the [`SideChat`](crate::SideChat). Clients showing it
+    /// read it again.
+    #[serde(rename = "side_chat.updated")]
+    SideChatUpdated,
 }
 
 impl EventType {
-    pub const ALL: [EventType; 33] = [
+    pub const ALL: [EventType; 34] = [
         EventType::ProjectUpdated,
         EventType::ProjectDeleted,
         EventType::TaskCreated,
@@ -148,6 +153,7 @@ impl EventType {
         EventType::ArtifactUpdated,
         EventType::ArtifactCommented,
         EventType::ArtifactCommentUpdated,
+        EventType::SideChatUpdated,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -185,6 +191,7 @@ impl EventType {
             EventType::ArtifactUpdated => "artifact.updated",
             EventType::ArtifactCommented => "artifact.commented",
             EventType::ArtifactCommentUpdated => "artifact.comment_updated",
+            EventType::SideChatUpdated => "side_chat.updated",
         }
     }
 

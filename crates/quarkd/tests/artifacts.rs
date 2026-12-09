@@ -57,6 +57,7 @@ fn harness() -> Harness {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     });
     Harness {
         home,

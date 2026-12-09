@@ -97,6 +97,7 @@ fn fixture() -> Fixture {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     });
     Fixture {
         _home: home,

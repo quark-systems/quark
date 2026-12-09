@@ -76,6 +76,7 @@ fn app(store: Arc<Store>, engine: Arc<StubEngine>, home: &Path) -> axum::Router 
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     })
 }
 

@@ -4,6 +4,7 @@ import React, { useMemo } from "react";
 import { annotateBeadsHtml, BeadSegment, beadSegments, ShortIds } from "../beadRefs";
 import { useBeadNames } from "../beadNames";
 import { renderMarkdown, renderMarkdownInline } from "../markdown";
+import { markCites } from "../sideChat";
 import { href } from "../nav";
 
 function Chip({ s, project, link }: { s: Exclude<BeadSegment, string>; project?: string | null; link: boolean }) {
@@ -34,12 +35,14 @@ export function BeadText({ text, project, short, link = false }: {
  * Markdown (`inline` for one line) with each issue it names shown with its title, as a link to it
  * unless `link` is false (inside a link or button).
  */
-export function BeadMarkdown({ text, project, short, inline = false, link = true, as: Tag = inline ? "span" : "div", className, ...rest }: {
+export function BeadMarkdown({ text, project, short, inline = false, link = true, cites = 0, as: Tag = inline ? "span" : "div", className, ...rest }: {
   text: string; project: string | null | undefined; short?: ShortIds; inline?: boolean; link?: boolean;
+  /** How many sources the text cites as `[1]`..`[n]`; each such mark is drawn as a Cite. */
+  cites?: number;
   as?: "div" | "span" | "h2" | "p"; className?: string;
 } & Omit<React.HTMLAttributes<HTMLElement>, "dangerouslySetInnerHTML" | "className">) {
   const names = useBeadNames(project);
-  const html = useMemo(() => annotateBeadsHtml(inline ? renderMarkdownInline(text) : renderMarkdown(text), names, { project, short, link }),
-    [text, names, project, short, inline, link]);
+  const html = useMemo(() => markCites(annotateBeadsHtml(inline ? renderMarkdownInline(text) : renderMarkdown(text), names, { project, short, link }), cites),
+    [text, names, project, short, inline, link, cites]);
   return <Tag className={className} {...rest} dangerouslySetInnerHTML={{ __html: html }} />;
 }

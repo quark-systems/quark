@@ -54,6 +54,7 @@ fn harness() -> Harness {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
         sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
         layout: Layout::new(dir.path().join("home")),
     });
@@ -541,6 +542,7 @@ async fn without_a_session_client_messages_are_refused() {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
         sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
         layout: Layout::new(std::env::temp_dir().join("quark-test-home")),
     });

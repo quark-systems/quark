@@ -220,6 +220,10 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// Ask a side chat that sent you a brief one question about it.
+    ReadSideChat { id: String, question: String },
+    /// Report what you did about a side chat's brief, on its trail.
+    SideChatStatus { id: String, text: String },
 }
 
 impl ToolCall {
@@ -250,6 +254,8 @@ impl ToolCall {
             ToolCall::Artifacts { .. } => "artifacts",
             ToolCall::ReadArtifact { .. } => "read_artifact",
             ToolCall::ResolveComment { .. } => "resolve_comment",
+            ToolCall::ReadSideChat { .. } => "read_side_chat",
+            ToolCall::SideChatStatus { .. } => "side_chat_status",
         }
     }
 
@@ -265,6 +271,7 @@ impl ToolCall {
                 | ToolCall::MemoryProposals { .. }
                 | ToolCall::Artifacts { .. }
                 | ToolCall::ReadArtifact { .. }
+                | ToolCall::ReadSideChat { .. }
         )
     }
 
@@ -493,6 +500,14 @@ impl ToolCall {
                 }
             }
             ToolCall::ResolveComment { id, .. } => blank("id", id),
+            ToolCall::ReadSideChat { id, question } => {
+                blank("id", id)?;
+                blank("question", question)
+            }
+            ToolCall::SideChatStatus { id, text } => {
+                blank("id", id)?;
+                blank("text", text)
+            }
         }
     }
 }
@@ -807,6 +822,28 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "read_side_chat",
+            description: "Ask a side chat one question about the brief it sent you. A side chat is the user's separate conversation about something; you see it only through its briefs (\"Brief from side chat sc_…\"), never its transcript. When a brief leaves out a detail you need, ask for that detail here instead of asking the user again. The question and its answer show in the side chat.",
+            input_schema: object(
+                json!({
+                    "id": text("The side chat id (sc_…) from its brief."),
+                    "question": text("One question.")
+                }),
+                &["id", "question"],
+            ),
+        },
+        ToolSpec {
+            name: "side_chat_status",
+            description: "Tell a side chat what you did about its brief, in one line in the past tense (\"Started a worker on the export fix\", \"Opened PR #412\", \"Not doing this: already covered by D-14\"). It shows on the brief's trail in that side chat, so the user sees the brief was acted on. Report each step that changes the brief's outcome; when it is done, say so.",
+            input_schema: object(
+                json!({
+                    "id": text("The side chat id (sc_…) from its brief."),
+                    "text": text("What you did, one line.")
+                }),
+                &["id", "text"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -891,6 +928,8 @@ mod tests {
             "artifacts" => json!({"q": "plan"}),
             "read_artifact" => json!({"id": "plan", "version": 2}),
             "resolve_comment" => json!({"id": "cmt_1", "note": "Cut to two steps in v3"}),
+            "read_side_chat" => json!({"id": "sc_1", "question": "Which repo?"}),
+            "side_chat_status" => json!({"id": "sc_1", "text": "Started a worker"}),
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),

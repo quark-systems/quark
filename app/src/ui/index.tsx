@@ -43,6 +43,20 @@ export type { SectionNavItem } from "./SectionNav";
 export { SearchBox } from "./SearchBox";
 export type { SearchSuggestion } from "./SearchBox";
 export { Highlight, SettingGroup, SettingRow } from "./SettingRow";
+export { StatePill, StateShape, STATE_WORD } from "./StatePill";
+export type { PillState } from "./StatePill";
+export { StepRow, Trail } from "./StepRow";
+export type { TrailItem } from "./StepRow";
+export { Cite, CitedAnswer } from "./CitedAnswer";
+export type { CiteSource } from "./CitedAnswer";
+export { SuggestionCard } from "./SuggestionCard";
+export { BriefCard, BRIEF_INTENTS } from "./BriefCard";
+export type { BriefIntentValue } from "./BriefCard";
+export { QueuedNote } from "./QueuedNote";
+export type { QueuedState } from "./QueuedNote";
+export { ChatRow } from "./ChatRow";
+export type { ChatAnchorKind } from "./ChatRow";
+export { DiscussButton } from "./DiscussButton";
 
 /** A small round dot for one of the glossary's state words. Busy pulses with a halo. */
 export function StatusDot({ tone, label }: { tone: Tone; label?: string }) {

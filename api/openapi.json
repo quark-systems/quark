@@ -6218,6 +6218,115 @@
         }
       }
     },
+    "/v1/projects/{id}/side-chats": {
+      "get": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "A Project's side chats, most recently active first.",
+        "operationId": "list",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "archived",
+            "in": "query",
+            "description": "`true` lists archived side chats instead.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SideChat"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "Start a side chat, about an object or about nothing in particular. With\n`text`, it starts answering at once; the answer arrives as\n`side_chat.updated`.",
+        "operationId": "create",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewSideChat"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChat"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/tasks": {
       "get": {
         "tags": [
@@ -7538,6 +7647,300 @@
           },
           "400": {
             "description": "No such check, or no fix quarkd can run"
+          }
+        }
+      }
+    },
+    "/v1/side-chats/{id}": {
+      "get": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "A side chat with its messages and briefs, oldest first.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChatDetail"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "Rename or archive a side chat.",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateSideChat"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChat"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/side-chats/{id}/briefs": {
+      "post": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "Have the side chat draft a brief for the coordinator from the\nconversation: an update with only what changed when one was sent\nalready. The person edits it, then sends it with `:send`.",
+        "operationId": "draft",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChatBrief"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The side chat could not draft it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/side-chats/{id}/briefs/{brief}": {
+      "post": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "Send a drafted brief as edited (`POST …/briefs/{brief}:send`), or\nwithdraw a draft or a brief still queued (`:withdraw`).",
+        "operationId": "brief_action",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "brief",
+            "in": "path",
+            "description": "`<brief id>:send` with a SendBrief body, or `:withdraw`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "SendBrief for :send, none for :withdraw",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SendBrief"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChatBrief"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/side-chats/{id}/messages": {
+      "post": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "Ask the side chat something. It answers in the background: 202 with the\nchat busy, then `side_chat.updated` with the answer. 409 while it is\nstill answering.",
+        "operationId": "ask",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SideChatAsk"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SideChat"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Still answering",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -10278,6 +10681,27 @@
           }
         }
       },
+      "BriefIntent": {
+        "type": "string",
+        "description": "What a brief asks the coordinator side for.",
+        "enum": [
+          "do",
+          "context",
+          "remember",
+          "decide"
+        ]
+      },
+      "BriefState": {
+        "type": "string",
+        "description": "Where a brief is.",
+        "enum": [
+          "draft",
+          "queued",
+          "delivered",
+          "failed",
+          "withdrawn"
+        ]
+      },
       "ChangeRule": {
         "type": "object",
         "description": "New words for a standing rule.",
@@ -12541,7 +12965,8 @@
           "artifact.published",
           "artifact.updated",
           "artifact.commented",
-          "artifact.comment_updated"
+          "artifact.comment_updated",
+          "side_chat.updated"
         ]
       },
       "Evidence": {
@@ -14879,6 +15304,42 @@
           }
         }
       },
+      "NewSideChat": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}/side-chats`.",
+        "properties": {
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SideChatAnchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The model to answer with, in place of the harness's smaller default."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The first question; the chat starts answering it at once."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "Notice": {
         "type": "object",
         "description": "Something the automation engine told the user: one occasion right\naway, or a digest of what waited. Carried by `notice.posted` events.",
@@ -16990,6 +17451,40 @@
           }
         }
       },
+      "SendBrief": {
+        "type": "object",
+        "description": "`POST /v1/side-chats/{id}/briefs/{brief}:send`: the brief as the person\nedited it.",
+        "required": [
+          "intent",
+          "ask"
+        ],
+        "properties": {
+          "ask": {
+            "type": "string"
+          },
+          "because": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "intent": {
+            "$ref": "#/components/schemas/BriefIntent"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionOption"
+            }
+          },
+          "still_open": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "SendTaskMessage": {
         "type": "object",
         "description": "A steering message for a task's worker.",
@@ -17109,6 +17604,381 @@
           "warn",
           "error"
         ]
+      },
+      "SideChat": {
+        "type": "object",
+        "description": "One side chat.",
+        "required": [
+          "id",
+          "project_id",
+          "title",
+          "state",
+          "archived",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "anchor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SideChatAnchor"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "archived": {
+            "type": "boolean"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the last answer failed."
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The harness and model that answer, once the first answer ran."
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_line": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The last thing said, one line, for lists."
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SideChatState"
+          },
+          "title": {
+            "type": "string",
+            "description": "From the first question until renamed."
+          },
+          "updated_at": {
+            "type": "string"
+          }
+        }
+      },
+      "SideChatAnchor": {
+        "type": "object",
+        "description": "What a side chat is about.",
+        "required": [
+          "kind",
+          "id"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The object's id: a decision's id, an issue id, a task id, a pull\nrequest's id, an artifact's id or slug."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`decision`, `issue`, `worker`, `pull-request` or `artifact`."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its title when the chat started, for lists."
+          }
+        }
+      },
+      "SideChatAsk": {
+        "type": "object",
+        "description": "`POST /v1/side-chats/{id}/messages`.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
+          }
+        }
+      },
+      "SideChatBrief": {
+        "type": "object",
+        "description": "A side chat's hand-off: a short brief and a reference, never the\ntranscript.",
+        "required": [
+          "id",
+          "chat_id",
+          "project_id",
+          "intent",
+          "ask",
+          "state",
+          "update",
+          "created_at"
+        ],
+        "properties": {
+          "ask": {
+            "type": "string",
+            "description": "One line."
+          },
+          "because": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The facts behind it."
+          },
+          "chat_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "decision_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`decide`: the decision it opened."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "intent": {
+            "$ref": "#/components/schemas/BriefIntent"
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DecisionOption"
+            },
+            "description": "`decide`: the options to put to the person."
+          },
+          "outbox_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`do`: the coordinator message it went as."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "sent_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideChatSource"
+            }
+          },
+          "state": {
+            "$ref": "#/components/schemas/BriefState"
+          },
+          "still_open": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "update": {
+            "type": "boolean",
+            "description": "Whether it carries only what changed since the last brief sent."
+          }
+        }
+      },
+      "SideChatDetail": {
+        "type": "object",
+        "description": "`GET /v1/side-chats/{id}`: a side chat with its messages and briefs,\noldest first.",
+        "required": [
+          "chat",
+          "messages",
+          "briefs"
+        ],
+        "properties": {
+          "briefs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideChatBrief"
+            }
+          },
+          "chat": {
+            "$ref": "#/components/schemas/SideChat"
+          },
+          "messages": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideChatMessage"
+            }
+          }
+        }
+      },
+      "SideChatMessage": {
+        "type": "object",
+        "description": "One message of a side chat.",
+        "required": [
+          "id",
+          "chat_id",
+          "role",
+          "text",
+          "created_at"
+        ],
+        "properties": {
+          "brief_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The brief a status step belongs to."
+          },
+          "chat_id": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "follow_ups": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Questions the person can tap to ask next."
+          },
+          "id": {
+            "type": "string"
+          },
+          "role": {
+            "$ref": "#/components/schemas/SideChatRole"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideChatSource"
+            }
+          },
+          "suggestions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SideChatSuggestion"
+            }
+          },
+          "text": {
+            "type": "string",
+            "description": "Markdown; `[n]` cites the n-th source."
+          }
+        }
+      },
+      "SideChatRole": {
+        "type": "string",
+        "description": "Who said a side chat message.",
+        "enum": [
+          "user",
+          "assistant",
+          "coordinator",
+          "status"
+        ]
+      },
+      "SideChatSource": {
+        "type": "object",
+        "description": "A source an answer cites: `[n]` in the text is the n-th source.",
+        "required": [
+          "kind",
+          "title"
+        ],
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The object's id, a file path, or a URL."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`decision`, `issue`, `worker`, `pull-request`, `artifact`, `memory`,\n`file` or `web`."
+          },
+          "meta": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One fact about it (\"41 decisions\")."
+          },
+          "title": {
+            "type": "string"
+          }
+        }
+      },
+      "SideChatState": {
+        "type": "string",
+        "description": "Whether a side chat is answering.",
+        "enum": [
+          "idle",
+          "busy",
+          "failed"
+        ]
+      },
+      "SideChatSuggestion": {
+        "type": "object",
+        "description": "An action a side chat proposes. Nothing happens until the person\npresses it in the app.",
+        "required": [
+          "action",
+          "text"
+        ],
+        "properties": {
+          "action": {
+            "type": "string",
+            "description": "`answer_decision`, `file_issue`, `remember` or `send_to_coordinator`."
+          },
+          "decision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`answer_decision`: the decision's number and the option's label."
+          },
+          "option": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "text": {
+            "type": "string",
+            "description": "The action in one sentence."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`file_issue`: the issue's title."
+          }
+        }
       },
       "SourceVerification": {
         "type": "object",
@@ -18759,6 +19629,24 @@
               "null"
             ],
             "description": "Turn standing approval on or off."
+          }
+        }
+      },
+      "UpdateSideChat": {
+        "type": "object",
+        "description": "`PATCH /v1/side-chats/{id}`.",
+        "properties": {
+          "archived": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       },

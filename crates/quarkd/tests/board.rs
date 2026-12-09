@@ -109,6 +109,7 @@ fn setup(workspace: &Path) -> Setup {
             compaction: Default::default(),
             beads: Default::default(),
             coordinator: None,
+            side_chats: None,
         }),
         _home: home,
         projector: Projector::new(store.clone(), engine.clone())

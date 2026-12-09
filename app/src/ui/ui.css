@@ -160,3 +160,23 @@ a.bead-ref:hover { background: color-mix(in srgb, currentColor 16%, transparent)
 @keyframes activity-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone-busy) 55%, transparent); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
 @keyframes activity-sheen { from { background-position: -50% 0; } to { background-position: 150% 0; } }
 @media (prefers-reduced-motion: reduce) { .activity-dot.is-running, .activity-moment.is-running { animation: none; } }
+
+/* Side chats: state shapes, cite marks, the trail rail and the unread diamond (ui/StatePill, ui/StepRow,
+   ui/CitedAnswer, ui/ChatRow). Shapes carry state with color as a second signal, never the only one. */
+.ui-sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+.ui-shape { display: inline-block; flex: none; width: 10px; height: 10px; box-sizing: border-box; border-radius: 50%; }
+.ui-shape-busy { background: var(--blue); }
+.ui-shape-needs { background: var(--violet); border-radius: 2px; transform: rotate(45deg) scale(0.85); }
+.ui-shape-done { border: 2px solid var(--green); }
+.ui-shape-queued { border: 2px dashed var(--text-dim); }
+.ui-shape-failed { background: var(--red); border-radius: 2px; }
+.ui-shape-idle { background: var(--text-faint); }
+@media (prefers-reduced-motion: no-preference) { .ui-shape-busy { animation: ui-shape-pulse 1.6s ease-in-out infinite; } }
+@keyframes ui-shape-pulse { 50% { box-shadow: 0 0 0 4px color-mix(in srgb, var(--blue) 30%, transparent); } }
+.ui-step > .ui-step-shape { position: absolute; left: -19.5px; top: 10px; }
+.ui-cite { display: inline-flex; align-items: center; justify-content: center; min-width: 16px; height: 16px; padding: 0 3px; margin: 0 1px; border-radius: 4px; background: var(--selection-strong); color: var(--text); font-size: 10px; font-weight: 600; line-height: 1; text-decoration: none; vertical-align: 1px; }
+a.ui-cite:hover { color: var(--link); }
+.ui-answer-body { line-height: 1.55; }
+.ui-answer-body p { margin: 0 0 6px; }
+.ui-answer-body > :last-child { margin-bottom: 0; }
+.ui-unread { width: 8px; height: 8px; border-radius: 2px; background: var(--violet); transform: rotate(45deg); }

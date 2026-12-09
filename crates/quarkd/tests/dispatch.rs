@@ -214,6 +214,7 @@ fn served(dir: &Path) -> Served {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     });
 
     let project = store

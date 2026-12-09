@@ -61,6 +61,7 @@ async fn overview_reports_live_status_and_what_changed_since() {
         compaction: Default::default(),
         beads: Default::default(),
         coordinator: None,
+        side_chats: None,
     });
     // t1 is a task the daemon knows, so the Overview names and links it.
     store

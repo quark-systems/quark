@@ -62,6 +62,7 @@ pub mod secrets;
 pub mod sessions;
 pub mod settings;
 pub mod setup;
+pub mod side_chats;
 pub mod spend;
 pub mod status;
 pub mod store;
@@ -400,6 +401,25 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         );
         tokio::spawn(switches.run(switch::INTERVAL))
     });
+    let beads = Arc::new(
+        beads::Beads::new(
+            std::env::var_os("QUARK_BD").map(Into::into),
+            format!("http://{}", config.listen),
+        )
+        .with_auto_setup(),
+    );
+    // Side chats with the coordinators, each its own harness session.
+    let side_chats = Arc::new(
+        side_chats::SideChats::new(
+            store.clone(),
+            layout.home.clone(),
+            Arc::new(side_chats::CliAsker),
+        )
+        .with_harnesses(harnesses.clone(), accounts.clone())
+        .with_beads(beads.clone())
+        .with_inbox(triggers.clone()),
+    );
+    side_chats.recover();
     let compactor = Arc::new(compaction::Compactor::from_env(
         quark_transcript::SessionRoots::from_env(),
     ));
@@ -412,7 +432,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             ),
             hands: Arc::new(
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
-                    .with_channels(triggers.clone()),
+                    .with_channels(triggers.clone())
+                    .with_side_chats(side_chats.clone()),
             ),
             base_url: format!("http://{}", config.listen),
         };
@@ -469,13 +490,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         Some(tokio::spawn(check.run(every)))
     });
 
-    let beads = Arc::new(
-        beads::Beads::new(
-            std::env::var_os("QUARK_BD").map(Into::into),
-            format!("http://{}", config.listen),
-        )
-        .with_auto_setup(),
-    );
     beads.watch_all(store.clone(), layout.home.clone());
     tokio::spawn({
         let (beads, store, home) = (beads.clone(), store.clone(), layout.home.clone());
@@ -513,6 +527,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         compaction: compactor,
         beads,
         coordinator: native_turns,
+        side_chats: Some(side_chats),
     };
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
