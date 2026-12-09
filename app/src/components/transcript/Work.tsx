@@ -24,13 +24,17 @@ type WorkPart = Extract<TurnPart, { kind: "work" }>;
 /** `activity` is set on the turn's last part while the agent is still on it. */
 export function Work({ part, activity }: { part: WorkPart; activity: Activity | null }) {
   const [open, setOpen] = useState(false);
+  // A worker's steps sit on a rail of dots, sub-agents on a lane of their own (the coordinator
+  // chat keeps its action cards instead).
+  const { actions } = useTranscript();
+  const work = "tx-work" + (actions ? "" : " tx-rail");
   const failed = part.steps.filter((s) => s.status === "error").length;
   if (activity) {
     // While the agent works, earlier steps fold behind one line and the latest stays in view.
     const earlier = part.steps.slice(0, -1);
     const latest = part.steps[part.steps.length - 1];
     return (
-      <div className="tx-work">
+      <div className={work}>
         {earlier.length > 0 && (
           open ? earlier.map((s) => <StepRow key={s.key} step={s} />) : (
             <>
@@ -44,7 +48,7 @@ export function Work({ part, activity }: { part: WorkPart; activity: Activity | 
     );
   }
   return (
-    <div className="tx-work">
+    <div className={work}>
       <button className={"tx-fold done" + (failed ? " failed" : "")} aria-expanded={open} onClick={() => setOpen(!open)}>
         <Icon kind={failed ? "warning" : "check"} />
         {summarize(part.steps)}
@@ -79,11 +83,17 @@ function StepRow({ step, live }: { step: Step; live?: Activity }) {
   const detail = step.thinking?.text ?? [tool?.command ?? (tool ? null : step.call?.text), step.result?.text].filter(Boolean).join("\n\n");
   // Only a step the agent is on spins; a call whose result never came is just left open.
   const running = step.status === "running" && live === "working";
+  const at = stepTime(step);
+  const state = running ? "running" : step.status === "error" ? "failed" : "done";
   return (
-    <div className={"tx-step" + (step.status === "error" ? " error" : "") + rise(step.key, freshAfter)}>
+    <div className={"tx-step" + (step.status === "error" ? " error" : "") + (kind === "agent" ? " tx-lane" : "") + rise(step.key, freshAfter)} data-state={state}>
       <button className="tx-step-row" aria-expanded={open} onClick={() => setOpen(!open)} disabled={!detail}>
+        {at && <time className="tx-step-time" dateTime={at.iso}>{at.label}</time>}
+        <span className="tx-rail-dot" aria-hidden="true" />
         <Icon kind={kind} />
         <span className={"tx-step-title" + (running ? " shimmer" : "")}>{stepTitle(step)}</span>
+        {step.status === "error" && <span className="tx-step-badge failed">Failed</span>}
+        {running && <span className="tx-step-badge running">Running</span>}
         {tool?.additions !== undefined && <span className="adds">+{tool.additions}</span>}
         {tool?.deletions !== undefined && tool.deletions > 0 && <span className="dels">−{tool.deletions}</span>}
         <span className="tx-step-status">{running ? <span className="spinner" aria-label="running" />
@@ -94,6 +104,14 @@ function StepRow({ step, live }: { step: Step; live?: Activity }) {
       {open && detail && <pre className="tx-detail">{detail}{step.result?.truncated ? "\n…" : ""}</pre>}
     </div>
   );
+}
+
+/** When the step started, as the harness recorded it. */
+function stepTime(s: Step): { iso: string; label: string } | null {
+  const ts = s.call?.ts ?? s.thinking?.ts ?? s.result?.ts;
+  if (!ts) return null;
+  const d = new Date(ts);
+  return Number.isNaN(d.getTime()) ? null : { iso: ts, label: d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }) };
 }
 
 /** A worker the coordinator started, or a question it put to the person, linking to where it is answered. */

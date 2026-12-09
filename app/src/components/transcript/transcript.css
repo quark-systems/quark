@@ -177,3 +177,22 @@ a.tx-wake-worker:hover { text-decoration: underline; }
 /* A message about a decision, worker or PR: the object's card on top, then what was asked. */
 .tx-bubble.tx-about { display: flex; flex-direction: column; gap: 8px; padding: 8px; min-width: min(320px, 100%); }
 .tx-about-body { padding: 0 5px 2px; }
+
+/* A worker's steps on a rail (Work with no coordinator actions): time, a dot per step on one line,
+   sub-agents on a lane of their own, Failed and Running said in words. */
+.tx-step-time, .tx-rail-dot, .tx-step-badge { display: none; }
+.tx-rail { position: relative; }
+.tx-rail::before { content: ""; position: absolute; left: 71px; top: 6px; bottom: 6px; width: 1px; background: var(--stroke-strong); }
+.tx-rail .tx-fold { margin-left: 82px; }
+.tx-rail .tx-step-time { display: inline-block; flex: none; width: 58px; white-space: nowrap; text-align: right; font: 11px var(--sans); font-variant-numeric: tabular-nums; color: var(--fg-faint); }
+.tx-rail .tx-step:not(:has(.tx-step-time)) .tx-step-row { padding-left: 71px; }
+.tx-rail .tx-rail-dot { display: inline-block; position: relative; z-index: 1; flex: none; width: 9px; height: 9px; margin: 0 2px 0 2px; border-radius: 50%; box-sizing: border-box; border: 2px solid var(--fg-faint); background: var(--bg); }
+.tx-rail .tx-step[data-state="running"] .tx-rail-dot { border-color: var(--tone-busy); background: var(--tone-busy); animation: activity-pulse 1.6s ease-out infinite; }
+.tx-rail .tx-step[data-state="failed"] .tx-rail-dot { border-color: var(--tone-failed); background: var(--tone-failed); }
+.tx-rail .tx-step.tx-lane .tx-rail-dot { border-color: var(--violet); margin-left: 14px; }
+.tx-rail .tx-step.tx-lane .tx-rail-dot::before { content: ""; position: absolute; right: 7px; top: 2px; width: 12px; height: 1px; background: color-mix(in srgb, var(--violet) 45%, transparent); }
+.tx-rail .tx-step > :not(.tx-step-row) { margin-left: 82px; }
+.tx-rail .tx-step-badge { display: inline-block; flex: none; padding: 0 6px; border-radius: 999px; border: 1px solid; font: 11px var(--sans); line-height: 16px; }
+.tx-rail .tx-step-badge.failed { color: var(--diff-del-fg); border-color: color-mix(in srgb, var(--red) 40%, transparent); }
+.tx-rail .tx-step-badge.running { color: var(--blue); border-color: color-mix(in srgb, var(--blue) 40%, transparent); }
+@media (prefers-reduced-motion: reduce) { .tx-rail .tx-step[data-state="running"] .tx-rail-dot { animation: none; } }
