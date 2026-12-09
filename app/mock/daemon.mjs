@@ -2175,6 +2175,20 @@ const server = http.createServer(async (req, res) => {
     if (!projects.has(pid)) return notFound(res);
     return send(res, 200, [...memoryProposals.values()].filter((x) => x.project_id === pid && (!st || x.state === st)));
   }
+  // Mock only, not a quarkd route: a worker proposing a memory (quarkd's propose_memory tool), so a
+  // test can find one still open whatever earlier tests decided.
+  if ((r = m(/^\/mock\/projects\/([^/]+)\/memory\/proposals$/)) && req.method === "POST") {
+    const pid = decodeURIComponent(r[1]);
+    if (!projects.has(pid)) return notFound(res);
+    const b = (await readJson(req)) ?? {};
+    const mp = {
+      id: `mp-${memoryProposals.size + 1}-${Date.now()}`, project_id: pid, text: String(b.text ?? ""), source: "worker", state: "proposed",
+      proposed_at: now(), decided_at: null, decided_by: null, entry: null, evidence: { task_id: null, task_title: null, pull_request_url: null, files: [] },
+    };
+    memoryProposals.set(mp.id, mp);
+    emit("memory.proposed", { ...mp }, pid);
+    return send(res, 201, mp);
+  }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/proposals\/([^/:]+):(accept|reject)$/)) && req.method === "POST") {
     const mp = memoryProposals.get(decodeURIComponent(r[2]));
     if (!mp || mp.project_id !== decodeURIComponent(r[1])) return notFound(res);

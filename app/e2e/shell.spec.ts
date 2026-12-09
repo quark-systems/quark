@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(39);
+  await expect(entries).toHaveCount(41);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -240,6 +240,9 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
 });
 
 test("activity: the project's whole run as one timeline, with what waits on you answered in place", async ({ page }) => {
+  // Earlier tests decide the seeded memories, so a worker proposes a fresh one.
+  const note = "Run cargo fmt before every push; CI rejects unformatted Rust.";
+  await page.request.post("http://127.0.0.1:7392/mock/projects/quark/memory/proposals", { data: { text: note } });
   await open(page, "#/p/quark");
   await expect(page.getByTestId("connection")).toContainText("connected");
   await page.getByTestId("panel-tab-activity").click();
@@ -251,11 +254,11 @@ test("activity: the project's whole run as one timeline, with what waits on you 
   // Open decisions and memories are pinned until answered, and a memory is kept from its moment.
   const pinned = feed.getByTestId("activity-pinned");
   await expect(pinned).toContainText("Needs you");
-  await expect(pinned).toContainText("Regenerate api/openapi.json");
-  const memory = feed.getByTestId("activity-memory").filter({ hasText: "Regenerate api/openapi.json" });
+  await expect(pinned).toContainText(note);
+  const memory = feed.getByTestId("activity-memory").filter({ hasText: note });
   await memory.getByRole("button", { name: "Keep it" }).click();
   await expect(memory).toHaveCount(0);
-  await expect(pinned).not.toContainText("Regenerate api/openapi.json");
+  await expect(pinned.filter({ hasText: note })).toHaveCount(0);
   // Filters narrow the rail.
   await feed.getByTestId("activity-filter-talk").click();
   await expect(moments.filter({ hasText: "Started OpenAPI check in CI" })).toHaveCount(0);
