@@ -344,6 +344,80 @@ public struct HostWorktrees: Codable, Equatable, Sendable {
     public var error: String?
 }
 
+// MARK: Activity
+
+/// `GET /v1/activity`: the newest moments across every Project, newest first
+/// (crates/quark-systems/src/activity.rs). The desktop app's Activity tab reads
+/// the same entries per Project.
+public struct ActivityPage: Codable, Equatable, Sendable {
+    public var entries: [ActivityEntry]
+    /// The event seq the page was read at.
+    public var head: Int64
+    public var more: Bool
+}
+
+public struct ActivityEntry: Codable, Equatable, Identifiable, Sendable {
+    public var seq: Int64
+    /// RFC 3339.
+    public var at: String
+    public var projectId: String
+    public var kind: ActivityKind
+    public var actor: ActivityActor
+    public var text: String
+    public var detail: String?
+    public var status: ActivityStatus
+    public var refs: [ActivityRef]?
+
+    public var id: Int64 { seq }
+    public var atDate: Date? { RFC3339.parse(at) }
+    public func ref(_ kind: ActivityRefKind) -> ActivityRef? { refs?.first { $0.kind == kind } }
+}
+
+public enum ActivityKind: String, Codable, Sendable, UnknownDecodable {
+    case message, reply, thinking, orchestration
+    case taskStarted = "task_started", taskReport = "task_report", taskDone = "task_done"
+    case taskFailed = "task_failed", taskBlocked = "task_blocked", taskCancelled = "task_cancelled"
+    case decisionOpened = "decision_opened", decisionAnswered = "decision_answered"
+    case prOpened = "pr_opened", prUpdated = "pr_updated", prMerged = "pr_merged", prClosed = "pr_closed"
+    case checksFailed = "checks_failed", checksPassed = "checks_passed"
+    case memoryProposed = "memory_proposed", memoryDecided = "memory_decided"
+    case issueCreated = "issue_created", issueClosed = "issue_closed"
+    case artifactPublished = "artifact_published", artifactUpdated = "artifact_updated"
+    case notice
+    case unknown
+}
+
+public struct ActivityActor: Codable, Equatable, Sendable {
+    public var kind: ActorKind
+    public var name: String?
+    public var taskId: String?
+}
+
+public enum ActorKind: String, Codable, Sendable, UnknownDecodable {
+    case person, coordinator, worker, quark
+    case unknown
+}
+
+public enum ActivityStatus: String, Codable, Sendable, UnknownDecodable {
+    case info, running, ok, failed
+    case needsYou = "needs_you"
+    case unknown
+}
+
+public struct ActivityRef: Codable, Equatable, Sendable {
+    public var kind: ActivityRefKind
+    public var id: String
+    public var label: String
+    public var url: String?
+}
+
+public enum ActivityRefKind: String, Codable, Sendable, UnknownDecodable {
+    case task
+    case pullRequest = "pull_request"
+    case decision, memory, issue, artifact
+    case unknown
+}
+
 // MARK: Events
 
 /// One frame of `GET /v1/events` (WebSocket). Only `notice.posted` payloads

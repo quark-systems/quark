@@ -51,6 +51,32 @@ extension ToneCounts {
     }
 }
 
+extension ActivityStatus {
+    /// The activity dot: busy blue while running, purple when it needs you.
+    public var nsColor: NSColor {
+        switch self {
+        case .running: return .systemBlue
+        case .needsYou: return .systemPurple
+        case .ok: return .systemGreen
+        case .failed: return .systemRed
+        case .info, .unknown: return .tertiaryLabelColor
+        }
+    }
+}
+
+extension ActivityActor {
+    /// Who did it, in the app's words: a worker's title, the person's name,
+    /// "Coordinator" or "Quark".
+    public var label: String {
+        switch kind {
+        case .person: return name ?? "You"
+        case .coordinator: return "Coordinator"
+        case .worker: return name ?? "Worker"
+        case .quark, .unknown: return name ?? "Quark"
+        }
+    }
+}
+
 extension AttentionKind {
     public var label: String {
         switch self {

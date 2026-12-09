@@ -25,6 +25,9 @@ final class Store: ObservableObject {
     @Published private(set) var groupByCollection = false
     @Published private(set) var accounts: [Account] = []
     @Published private(set) var hosts: HostsView?
+    /// The newest moments across shown Projects, newest first; empty when this
+    /// quarkd has no activity timeline.
+    @Published private(set) var activity: [ActivityEntry] = []
     @Published private(set) var harnessNames: [String: String] = [:]
     @Published private(set) var refreshingQuota = false
     @Published private(set) var now = Date()
@@ -45,9 +48,12 @@ final class Store: ObservableObject {
     private var poll: Task<Void, Never>?
     private var events: Task<Void, Never>?
     private var pending: Task<Void, Never>?
+    private var pendingActivity: Task<Void, Never>?
 
     /// Event types after which the status, accounts or hosts are read again.
     private static let reloadOn = ["task.", "decision.", "pr.", "check.", "project.", "account.", "host.", "collection.", "preferences."]
+    /// Event types after which only the activity is read again.
+    private static let activityOn = ["coordinator.", "memory.", "beads.", "artifact."]
 
     init(client: QuarkClient = QuarkClient()) {
         self.client = client
@@ -71,7 +77,11 @@ final class Store: ObservableObject {
             for await event in quarkEvents(client) {
                 guard let self else { return }
                 if let notice = event.notice, !self.hiddenProjects.contains(notice.projectId) { self.onNotice?(notice) }
-                if Self.reloadOn.contains(where: event.type.hasPrefix) { self.loadSoon() }
+                if Self.reloadOn.contains(where: event.type.hasPrefix) {
+                    self.loadSoon()
+                } else if Self.activityOn.contains(where: event.type.hasPrefix) {
+                    self.loadActivitySoon()
+                }
             }
         }
     }
@@ -93,6 +103,7 @@ final class Store: ObservableObject {
         async let harnesses = client.harnesses()
         async let collections = client.collections()
         async let preferences = client.preferences()
+        async let activity = client.activity()
         if let s = try? await status {
             hiddenProjects = s.hiddenIds
             self.status = s.withoutHidden()
@@ -104,6 +115,7 @@ final class Store: ObservableObject {
         if grouped != groupByCollection { groupByCollection = grouped }
         if let a = try? await accounts { self.accounts = a.filter(\.isEnabled) }
         if let h = try? await hosts { self.hosts = h }
+        setActivity(try? await activity)
         if let hs = try? await harnesses, !hs.isEmpty {
             harnessNames = Dictionary(hs.map { ($0.id, $0.name) }, uniquingKeysWith: { a, _ in a })
         }
@@ -129,6 +141,24 @@ final class Store: ObservableObject {
             guard !Task.isCancelled else { return }
             await self?.load()
         }
+    }
+
+    /// Reads the activity again shortly; a coordinator streaming its reply sends
+    /// many events, so these fold over a longer wait than `loadSoon`.
+    func loadActivitySoon() {
+        pendingActivity?.cancel()
+        pendingActivity = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.setActivity(try? await self.client.activity())
+        }
+    }
+
+    /// Keeps moments from shown Projects, without the coordinator's thinking.
+    private func setActivity(_ page: ActivityPage?) {
+        guard let page else { return }
+        let shown = page.entries.filter { !hiddenProjects.contains($0.projectId) && $0.kind != .thinking }
+        if shown != activity { activity = shown }
     }
 
     /// Asks quarkd to read every account's quota now.

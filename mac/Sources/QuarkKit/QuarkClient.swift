@@ -31,6 +31,11 @@ public struct QuarkClient: Sendable {
         try await get("/v1/status")
     }
 
+    /// The newest moments across every Project (`GET /v1/activity`).
+    public func activity(limit: Int = 40) async throws -> ActivityPage {
+        try await get("/v1/activity", query: [URLQueryItem(name: "limit", value: String(limit))])
+    }
+
     /// The collections the Projects list groups by.
     public func collections() async throws -> [ProjectCollection] {
         try await get("/v1/collections")

@@ -29,6 +29,22 @@ final class QuarkKitTests: XCTestCase {
         XCTAssertEqual(accounts.map(\.isEnabled), [true, false, true])
     }
 
+    func testDecodesActivity() throws {
+        let page = try JSONDecoder.quark.decode(ActivityPage.self, from: fixture("activity"))
+        XCTAssertEqual(page.head, 44)
+        XCTAssertTrue(page.more)
+        XCTAssertEqual(page.entries.map(\.kind), [.decisionOpened, .prOpened, .taskStarted, .unknown])
+        XCTAssertEqual(page.entries.map(\.status), [.needsYou, .ok, .running, .unknown])
+        XCTAssertNotNil(page.entries[0].atDate, "fractional seconds parse")
+        XCTAssertEqual(page.entries[3].actor.kind, .unknown)
+        XCTAssertNil(page.entries[2].refs)
+        // Each moment opens where it is about.
+        XCTAssertEqual(DeskLink(page.entries[0]).path, "inbox/dec_1")
+        XCTAssertEqual(DeskLink(page.entries[1]).path, "pr/pr_9")
+        XCTAssertEqual(DeskLink(page.entries[2]).path, "t/tsk_2")
+        XCTAssertEqual(DeskLink(page.entries[3]).path, "p/prj_2")
+    }
+
     func testHealthContract() throws {
         func health(_ json: String) throws -> Health {
             try JSONDecoder.quark.decode(Health.self, from: Data(json.utf8))

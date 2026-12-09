@@ -1,11 +1,12 @@
 # QuarkBar
 
-Quark in the macOS menubar: what needs you, every project and its agents,
+Quark in the macOS menubar: what needs you, a live feed of what just happened,
+every project and its agents,
 hosts and quota, with notifications. It also runs quarkd for you.
 
 QuarkBar is a **client of quarkd only**. Everything it shows and does goes
 through quarkd's HTTP API (`api/openapi.json`): `/v1/status`, `/v1/accounts`,
-`/v1/hosts`, `/v1/harnesses` and the `/v1/events` stream. When it needs
+`/v1/hosts`, `/v1/harnesses`, `/v1/activity` and the `/v1/events` stream. When it needs
 something quarkd doesn't answer yet, add it to quarkd, not here.
 
 ## What it does
@@ -14,6 +15,9 @@ something quarkd doesn't answer yet, add it to quarkd, not here.
   quarkd isn't answering.
 - **Menu:**
   - **Needs you:** open decisions, red PRs and stuck workers, oldest first.
+  - **Activity:** the newest moments across projects (messages, workers
+    starting and finishing, PRs, decisions, memories, issues), the same
+    timeline as the desktop app's Activity tab. Each opens where it is about.
   - **Projects:** each one with its workers by state.
   - **Hosts** and **Quota**.
   - **quarkd:** start, stop, restart and the log.

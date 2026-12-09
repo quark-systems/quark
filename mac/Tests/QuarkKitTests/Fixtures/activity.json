@@ -1,0 +1,16 @@
+{
+  "entries": [
+    {"seq": 42, "at": "2026-12-09T18:02:11.123Z", "project_id": "prj_1", "kind": "decision_opened",
+     "actor": {"kind": "coordinator"}, "text": "Which store should drafts use?", "status": "needs_you",
+     "refs": [{"kind": "decision", "id": "dec_1", "label": "D-4"}]},
+    {"seq": 41, "at": "2026-12-09T18:01:00Z", "project_id": "prj_1", "kind": "pr_opened",
+     "actor": {"kind": "worker", "name": "Add drafts", "task_id": "tsk_1"}, "text": "Opened #12 Add drafts", "status": "ok",
+     "refs": [{"kind": "pull_request", "id": "pr_9", "label": "#12 Add drafts", "url": "https://github.com/o/r/pull/12"}, {"kind": "task", "id": "tsk_1", "label": "Add drafts"}]},
+    {"seq": 40, "at": "2026-12-09T18:00:00Z", "project_id": "prj_2", "kind": "task_started",
+     "actor": {"kind": "worker", "name": "Fix login", "task_id": "tsk_2"}, "text": "Started Fix login", "status": "running"},
+    {"seq": 39, "at": "2026-12-09T17:59:00Z", "project_id": "prj_2", "kind": "time_travel",
+     "actor": {"kind": "robot"}, "text": "From a newer quarkd", "status": "sparkly"}
+  ],
+  "head": 44,
+  "more": true
+}

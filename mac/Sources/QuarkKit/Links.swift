@@ -49,6 +49,20 @@ public enum DeskLink {
         }
     }
 
+    /// Where an activity moment is about: its decision, pull request or worker,
+    /// else its Project.
+    public init(_ entry: ActivityEntry) {
+        if let d = entry.ref(.decision) {
+            self = .decision(d.id)
+        } else if let pr = entry.ref(.pullRequest), !pr.id.hasPrefix("http") {
+            self = .pullRequest(pr.id)
+        } else if let t = entry.actor.taskId ?? entry.ref(.task)?.id {
+            self = .worker(t)
+        } else {
+            self = .project(entry.projectId)
+        }
+    }
+
     /// Where a notice is about: its worker, else its Project.
     public init(_ notice: Notice) {
         self = notice.taskId.map(DeskLink.worker) ?? .project(notice.projectId)

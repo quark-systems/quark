@@ -17,6 +17,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Most attention items listed before "and N more".
     private let attentionShown = 8
+    /// Activity moments listed in the menu.
+    private let activityShown = 6
 
     init(store: Store, daemon: Daemon) {
         self.store = store
@@ -87,6 +89,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
         if store.isConnected, let status = store.status {
             addAttention(status)
+            addActivity()
             addProjects(status)
             addHosts()
             addQuota()
@@ -108,6 +111,22 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         let more = status.attention.count - attentionShown
         if more > 0 {
             menu.addItem(action(NSAttributedString(string: "and \(more) more…")) { Opener.open(.home) })
+        }
+    }
+
+    /// The live feed: the newest moments across Projects, as the desktop app's
+    /// Activity tab shows them. Each opens where it is about.
+    private func addActivity() {
+        guard !store.activity.isEmpty else { return }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Activity"))
+        for e in store.activity.prefix(activityShown) {
+            let detail = [
+                store.projectName(e.projectId),
+                e.actor.label,
+                e.atDate.map { ago($0, now: store.now) },
+            ].compactMap { $0 }.joined(separator: " · ")
+            menu.addItem(action(twoLine(e.text, detail, dot: e.status.nsColor)) { Opener.open(DeskLink(e)) })
         }
     }
 
