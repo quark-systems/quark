@@ -1,0 +1,15 @@
+<!-- @dsCard group="Activity" height=64 subtitle="Plain and linked" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ActivityChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-row', style: { gap: '6px' } },
+    h(Q.ActivityChip, { href: '#' }, '#396 QuarkBar: live Activity feed'),
+    h(Q.ActivityChip, { href: '#' }, 'Add drafts'),
+    h(Q.ActivityChip, null, 'crates/quarkd/src/activity.rs')));
+</script>
+</body>
+</html>

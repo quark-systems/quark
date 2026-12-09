@@ -74,6 +74,15 @@ Agents publish **artifacts** (documents, pages, diagrams, images, data, files) i
 - Comments are a `CommentThread`; anchored text is `mark` with a `mark-line` underline.
 - A message about an artifact carries an `ObjectRef` of kind `artifact` with Open and Compare.
 
+## Activity
+
+A project's **Activity** tab is its whole run as one timeline: people's messages, the coordinator's replies and orchestration, workers, PRs, decisions, memories, issues and artifacts.
+
+- Use an `ActivityLog` with the rail from `railFor`. Workers get their own lanes that fork and merge, and `ActivityChip`s name what each moment is about.
+- Decisions and memories that wait on a person show their card in place and are pinned above the log until answered. They are the same objects the coordinator transcript shows.
+- Filters are a `SegmentedControl`: All, Talk, Workers, Changes, Needs you.
+- QuarkBar's Activity menu and the iOS Activity rail read the same entries.
+
 ## Token names in the app
 
 The app (`app/src/styles.css`) predates these names and computes most surfaces with `color-mix`. Use this map when moving a value between a mock and the app; new app code should prefer the semantic meaning in the left column.

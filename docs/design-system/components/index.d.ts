@@ -412,3 +412,52 @@ export interface CommentThreadProps {
   label?: string;
   className?: string;
 }
+
+export type ActivityDot = 'running' | 'needs-you' | 'ok' | 'failed' | 'person' | 'info';
+/** One row's part of the rail (from `railFor`). Lane 0 is the main lane. */
+export interface ActivityRailRow {
+  lane: number;
+  segs: { lane: number; from: 'top' | 'dot'; to: 'bottom' | 'dot' }[];
+  /** A worker lane forking off the main lane at this row, or merging back. */
+  link?: { lane: number; kind: 'fork' | 'merge' } | null;
+}
+export interface ActivityItem {
+  key: string;
+  /** RFC 3339; shown as a local time. */
+  at: string;
+  dot: ActivityDot;
+  /** Who: a mark and a name. */
+  who: ReactNode;
+  /** A short word for the kind of moment: edit, decision, PR. */
+  kind?: string;
+  /** A word beside the kind; never carried by colour alone. */
+  badge?: { label: string; tone: 'failed' | 'busy' | 'needs-you' | 'ready' };
+  text: ReactNode;
+  /** Longer text, folded behind More. */
+  detail?: ReactNode;
+  /** ActivityChips: files, workers, PRs, issues. */
+  chips?: ReactNode;
+  /** A card answered in place: an inline decision or a memory to keep. */
+  card?: ReactNode;
+  /** A group label above this moment, such as a day. */
+  group?: string;
+  rail?: ActivityRailRow;
+}
+export interface ActivityLogProps {
+  /** Oldest first. */
+  items: ActivityItem[];
+  /** Lanes the rail uses (`railFor(...).lanes`). */
+  lanes?: number;
+  empty?: ReactNode;
+  /** Above the oldest moment, e.g. a Show earlier button. */
+  before?: ReactNode;
+  label?: string;
+  /** Scroll to new moments unless the reader scrolled up. Default true. */
+  follow?: boolean;
+  /** Max height in px for a standalone log. */
+  height?: number;
+  className?: string;
+}
+export interface ActivityChipProps { href?: string; title?: string; children?: ReactNode; className?: string }
+/** Lays out the rail for rows oldest first: `worker` marks a worker's own row, `starts` the main-lane row that started one, `ends` its last row. Up to 3 worker lanes; more share the last. */
+export declare function railFor(rows: { worker?: string | null; starts?: string | null; ends?: boolean }[]): { rows: ActivityRailRow[]; lanes: number };

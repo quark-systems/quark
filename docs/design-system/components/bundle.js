@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -707,12 +707,103 @@
       })) : h('p', { className: 'qs-comments-empty' }, p.emptyText || 'No comments yet. Select text in the artifact to comment on it.'));
   }
 
+
+  // Activity log: moments in time order on a rail of dots. Lane 0 is the coordinator and the
+  // people; each worker gets a lane that forks where it started and merges where it finished.
+  // Mirrors the app's ui/ActivityLog.tsx and ui/activityRail.ts.
+  var WORKER_LANES = 3;
+  function railFor(rows) {
+    var n = rows.length, last = {}, active = [], lanes = 1;
+    rows.forEach(function (r, i) { if (r.worker) last[r.worker] = i; if (r.starts && last[r.starts] == null) last[r.starts] = i; });
+    function laneOf(w) { for (var k = 0; k < active.length; k++) if (active[k][0] === w) return active[k][1]; return null; }
+    function take() { for (var l = 1; l <= WORKER_LANES; l++) { if (!active.some(function (a) { return a[1] === l; })) return l; } return WORKER_LANES; }
+    var out = rows.map(function (r, i) {
+      var segs = [{ lane: 0, from: i > 0 ? 'top' : 'dot', to: i < n - 1 ? 'bottom' : 'dot' }], lane = 0, link = null;
+      var ending = r.worker && r.ends ? r.worker : null;
+      active.forEach(function (a) { if (a[0] !== r.worker) segs.push({ lane: a[1], from: 'top', to: 'bottom' }); });
+      if (r.starts && laneOf(r.starts) == null) {
+        var l = take(); active.push([r.starts, l]); link = { lane: l, kind: 'fork' };
+        if ((last[r.starts] != null ? last[r.starts] : i) > i) segs.push({ lane: l, from: 'dot', to: 'bottom' });
+      } else if (r.worker) {
+        var had = laneOf(r.worker); lane = had != null ? had : take();
+        if (had == null) active.push([r.worker, lane]);
+        var done = ending === r.worker;
+        segs.push({ lane: lane, from: 'top', to: done ? 'dot' : 'bottom' });
+        if (done) link = { lane: lane, kind: 'merge' };
+      }
+      if (ending) active = active.filter(function (a) { return a[0] !== ending; });
+      segs.forEach(function (sg) { lanes = Math.max(lanes, sg.lane + 1); });
+      if (link) lanes = Math.max(lanes, link.lane + 1);
+      return { lane: lane, segs: segs, link: link };
+    });
+    return { rows: out, lanes: lanes };
+  }
+
+  var ACT_LANE = 10, ACT_DOT = 9, ACT_TOP = 9;
+  function actTime(at) {
+    var d = new Date(at);
+    return isNaN(d.getTime()) ? '' : d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  }
+  function ActivityRail(p) {
+    var row = p.row, mid = ACT_TOP + ACT_DOT / 2;
+    function x(l) { return 6 + l * ACT_LANE; }
+    return h('div', { className: 'qs-act-rail', style: { width: (12 + (p.lanes - 1) * ACT_LANE + 8) + 'px' }, 'aria-hidden': 'true' },
+      row.segs.map(function (sg, i) {
+        var st = { left: x(sg.lane) + 'px', top: (sg.from === 'top' ? 0 : mid) + 'px' };
+        if (sg.to === 'bottom') st.bottom = 0; else st.height = (sg.from === 'top' ? mid : 0) + 'px';
+        return h('span', { key: i, className: cx('qs-act-line', sg.lane > 0 && 'qs-act-line-worker'), style: st });
+      }),
+      row.link ? h('span', { className: 'qs-act-link', style: { left: x(0) + 'px', top: mid + 'px', width: (x(row.link.lane) - x(0)) + 'px' } }) : null,
+      h('span', { className: 'qs-act-dot qs-act-dot-' + p.dot, style: { left: (x(row.lane) - (ACT_DOT - 1) / 2) + 'px', top: ACT_TOP + 'px' } }));
+  }
+  function ActivityMoment(p) {
+    var it = p.item, st = window.React.useState(false), open = st[0];
+    var row = it.rail || { lane: 0, segs: [{ lane: 0, from: 'top', to: 'bottom' }] };
+    return h('li', { className: cx('qs-act-moment', it.dot === 'running' && 'qs-act-running'), 'data-dot': it.dot },
+      h('time', { className: 'qs-act-time', dateTime: it.at, title: it.at }, actTime(it.at)),
+      h(ActivityRail, { row: row, lanes: p.lanes, dot: it.dot }),
+      h('div', { className: 'qs-act-body' },
+        h('div', { className: 'qs-act-head' }, it.who,
+          it.kind ? h('span', { className: 'qs-act-kind' }, it.kind) : null,
+          it.badge ? h('span', { className: 'qs-act-badge qs-act-badge-' + it.badge.tone }, it.badge.label) : null),
+        h('div', { className: 'qs-act-text' }, it.text),
+        it.detail ? (open
+          ? h('div', { className: 'qs-act-detail' }, it.detail, ' ', h('button', { type: 'button', className: 'qs-act-more', onClick: function () { st[1](false); } }, 'Less'))
+          : h('button', { type: 'button', className: 'qs-act-more', 'aria-expanded': 'false', onClick: function () { st[1](true); } }, 'More')) : null,
+        it.chips ? h('div', { className: 'qs-act-chips' }, it.chips) : null,
+        it.card ? h('div', { className: 'qs-act-card' }, it.card) : null));
+  }
+  function ActivityLog(p) {
+    var items = p.items || [], R = window.React, box = R.useRef(null), atEnd = R.useRef(true);
+    var lastKey = items.length ? items[items.length - 1].key : null, follow = p.follow !== false;
+    R.useLayoutEffect(function () { var el = box.current; if (el && follow && atEnd.current) el.scrollTop = el.scrollHeight; }, [lastKey, follow]);
+    R.useEffect(function () {
+      var el = box.current; if (!el) return undefined;
+      function onScroll() { atEnd.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40; }
+      el.addEventListener('scroll', onScroll, { passive: true });
+      return function () { el.removeEventListener('scroll', onScroll); };
+    }, []);
+    return h('div', { ref: box, className: cx('qs-act-log', p.className), tabIndex: 0, 'aria-label': p.label || 'Activity', style: p.height ? { maxHeight: p.height + 'px' } : undefined },
+      p.before,
+      items.length === 0 ? h('p', { className: 'qs-act-empty' }, p.empty || 'Nothing happened yet.') :
+        h('ol', { className: 'qs-act-list' }, items.map(function (it) {
+          return h(F, { key: it.key },
+            it.group ? h('li', { className: 'qs-act-group qs-label', 'aria-hidden': 'true' }, it.group) : null,
+            h(ActivityMoment, { item: it, lanes: p.lanes || 1 }));
+        })));
+  }
+  function ActivityChip(p) {
+    var cls = cx('qs-act-chip', p.href && 'qs-act-chip-link', p.className);
+    return p.href ? h('a', { className: cls, href: p.href, title: p.title }, p.children) : h('span', { className: cls, title: p.title }, p.children);
+  }
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
     TierChip: TierChip, RingChip: RingChip, RuleState: RuleState, AiLabel: AiLabel, Countdown: Countdown, AccuracyMeter: AccuracyMeter,
     TextInput: TextInput, Textarea: Textarea, Table: Table, Pagination: Pagination, Select: Select, CodeBlock: CodeBlock, Drawer: Drawer,
     Icon: Icon, ICON_NAMES: ICON_NAMES, IconButton: IconButton, SegmentedControl: SegmentedControl, Tabs: Tabs, KindMark: KindMark,
-    ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread
+    ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread,
+    ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor
   });
 })();

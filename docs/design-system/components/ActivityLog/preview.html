@@ -1,0 +1,33 @@
+<!-- @dsCard group="Activity" height=620 subtitle="People, coordinator and two worker lanes; a decision answered in place" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ActivityLog preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, F = React.Fragment;
+  function at(min) { return new Date(Date.now() - min * 60000).toISOString(); }
+  function who(name, status) { return h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', color: 'var(--ink-2)', fontWeight: 600 } }, status ? h(Q.StatusDot, { status: status }) : null, name); }
+  var rows = [
+    { key: '1', at: at(48), dot: 'person', who: who('Matt'), kind: 'message', text: 'Split Phase 1 into tasks and start the event stream and terminal work.', group: 'Today' },
+    { key: '2', at: at(47), dot: 'info', who: who('Coordinator', 'agent'), kind: 'reply', text: 'Two independent workstreams, so I started both.', detail: 'Decision records need your call first, so that work waits on a decision.' },
+    { key: '3', at: at(46), dot: 'ok', who: who('Coordinator', 'agent'), kind: 'worker', text: 'Started Event stream', starts: 'es' },
+    { key: '4', at: at(45), dot: 'ok', who: who('Coordinator', 'agent'), kind: 'worker', text: 'Started Terminals', starts: 'tm' },
+    { key: '5', at: at(30), dot: 'info', who: who('Event stream', 'busy'), kind: 'report', text: 'WebSocket route and replay cursor are in; writing tests.', worker: 'es' },
+    { key: '6', at: at(22), dot: 'ok', who: who('Event stream', 'busy'), kind: 'PR', text: 'Opened #41 Stream events over /v1/events', worker: 'es',
+      chips: h(Q.ActivityChip, { href: '#' }, '#41 Stream events over /v1/events') },
+    { key: '7', at: at(18), dot: 'failed', who: who('Terminals', 'danger'), kind: 'checks', badge: { label: 'Failed', tone: 'failed' }, text: 'Checks failed on #42', worker: 'tm',
+      chips: h(Q.ActivityChip, { href: '#' }, '#42 PTY supervisor') },
+    { key: '8', at: at(12), dot: 'needs-you', who: who('Coordinator', 'agent'), kind: 'decision', badge: { label: 'Needs you', tone: 'needs-you' }, text: 'Keep decision records in docs/adr or in the wiki?',
+      card: h(Q.AgentCallout, { meta: 'D-4 · 12m', title: 'Keep decision records in docs/adr or in the wiki?',
+        actions: [h(Q.Button, { key: 'a', variant: 'primary' }, 'docs/adr (recommended)'), h(Q.Button, { key: 'b' }, 'Wiki'), h(Q.Button, { key: 'c', variant: 'ghost' }, 'Something else')] }) },
+    { key: '9', at: at(6), dot: 'ok', who: who('Event stream', 'ok'), kind: 'done', badge: { label: 'Ready', tone: 'ready' }, text: 'Ready for review', worker: 'es', ends: true },
+    { key: '10', at: at(1), dot: 'running', who: who('Terminals', 'busy'), kind: 'report', badge: { label: 'Running', tone: 'busy' }, text: 'Fixing the reaper so tmux panes exit cleanly.', worker: 'tm' }
+  ];
+  var rail = Q.railFor(rows);
+  var items = rows.map(function (r, i) { return Object.assign({}, r, { rail: rail.rows[i] }); });
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '560px', border: '1px solid var(--line)', borderRadius: 'var(--radius-md)', background: 'var(--bg)' } },
+    h(Q.ActivityLog, { items: items, lanes: rail.lanes, height: 600, follow: false })));
+</script>
+</body>
+</html>
