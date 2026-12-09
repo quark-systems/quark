@@ -6,6 +6,7 @@ import { api, artifactContentUrl, pageUrl, type Artifact, type ArtifactVersion, 
 import { href } from "../../nav";
 import { putArtifact, useStore } from "../../store";
 import { ago, errText } from "../../util";
+import { downloadLink } from "../../downloads";
 import { artifactBySlug, makerOf, sortRows, splitMermaid, taskArtifacts, toTable } from "../../artifacts";
 import { useLabels } from "../../persona";
 import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
@@ -102,7 +103,7 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
           </IconButton>
           <IconButton label={a.pinned ? "Unpin" : "Pin"} aria-pressed={a.pinned} disabled={busy}
             onClick={() => act(() => api.updateArtifact(pid, a.id, { pinned: !a.pinned }))} data-testid="artifact-pin"><Icon name="pin" /></IconButton>
-          <a className={buttonClass("quiet", undefined, true)} href={artifactContentUrl(pid, a.id, n)} download={file} aria-label="Download" title="Download"><Icon name="download" /></a>
+          <a className={buttonClass("quiet", undefined, true)} {...downloadLink(artifactContentUrl(pid, a.id, n), file, (e) => setError(errText(e)))} aria-label="Download" title="Download" data-testid="artifact-download"><Icon name="download" /></a>
           {full
             ? <ButtonLink kind="quiet" href={href({ name: "artifact", project: pid, slug: a.slug })} data-testid="artifact-collapse"><Icon name="collapse" />Beside the {l.role("coordinator")}</ButtonLink>
             : <ButtonLink kind="quiet" href={href({ name: "library", project: pid, slug: a.slug })} data-testid="artifact-expand"><Icon name="expand" />Expand</ButtonLink>}
@@ -157,7 +158,7 @@ function ArtifactBody({ artifact: a, n, file, mime, bytes }: { artifact: Artifac
   if (!textual) {
     return (
       <div className="empty" data-testid="artifact-file">
-        {file} · {formatBytes(bytes)}. <a href={url} download={file}>Download</a> to open it.
+        {file} · {formatBytes(bytes)}. <a {...downloadLink(url, file)}>Download</a> to open it.
       </div>
     );
   }

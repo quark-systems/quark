@@ -97,6 +97,34 @@ test("library: a page runs live in the sandbox with no network, and a Mermaid di
   expect(await diagram.evaluate((img: HTMLImageElement) => img.naturalWidth)).toBeGreaterThan(50);
 });
 
+test("library: Download saves a page's file instead of opening its source (issue 407)", async ({ page }) => {
+  // The desktop shell's save dialog, stood in for: it must get the page's bytes and name.
+  await page.addInitScript(() => {
+    (window as any).__quarkSaved = [];
+    (window as any).__quarkSaveFile = async (name: string, bytes: Uint8Array) => {
+      (window as any).__quarkSaved.push({ name, text: new TextDecoder().decode(bytes) });
+    };
+  });
+  await open(page, "#/p/quark/a/release-board");
+  await expect(page.getByTestId("artifact-frame")).toHaveAttribute("data-live", "true");
+  const before = page.url();
+  await page.getByTestId("artifact-download").click();
+  await expect.poll(() => page.evaluate(() => (window as any).__quarkSaved.length)).toBe(1);
+  const saved = await page.evaluate(() => (window as any).__quarkSaved[0]);
+  expect(saved.name).toBe("board.html");
+  expect(saved.text).toMatch(/^<!doctype html><h1>Release board<\/h1>/);
+  expect(page.url()).toBe(before);
+});
+
+test("library: in a plain browser, Download saves the file too", async ({ page }) => {
+  await open(page, "#/p/quark/a/release-board");
+  await expect(page.getByTestId("artifact-frame")).toHaveAttribute("data-live", "true");
+  const [download] = await Promise.all([page.waitForEvent("download"), page.getByTestId("artifact-download").click()]);
+  expect(download.suggestedFilename()).toBe("board.html");
+  const body = await (await download.createReadStream()).toArray();
+  expect(Buffer.concat(body).toString()).toContain("<h1>Release board</h1>");
+});
+
 test("library: comment on selected words, send it to the coordinator, see it resolved", async ({ page, request }) => {
   await open(page, "#/p/quark/a/shadow-latency-by-route");
   const view = page.getByTestId("artifact-view");

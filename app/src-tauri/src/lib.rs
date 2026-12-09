@@ -1,5 +1,6 @@
 // The webview talks to quarkd directly over HTTP and WebSocket, so the Rust side only
-// opens the window and the system folder dialog (for local paths on New project). Two environment variables help automation and development:
+// opens the window, the system folder dialog (for local paths on New project) and the save
+// dialog for downloads (`save_download`). Two environment variables help automation and development:
 // - QUARK_DAEMON points the app at a daemon other than http://127.0.0.1:7380.
 // - QUARK_QUERY is appended to the page URL as-is (e.g. "renderer=webgl").
 // - QUARK_GLASS=0 keeps the macOS window opaque.
@@ -19,6 +20,73 @@
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod release;
+
+/// Saves a file the page fetched (artifact and evidence downloads, issue 407). WKWebView
+/// ignores `<a download>` and would show the bytes as text, so the page sends them here as
+/// the raw request body with the suggested name in `x-quark-file-name` (percent-encoded), and
+/// this asks where to save them with the system save dialog. The page names no path: only
+/// the person's choice in the dialog decides where bytes land. False when cancelled.
+#[tauri::command]
+async fn save_download(app: AppHandle, request: tauri::ipc::Request<'_>) -> Result<bool, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("expected the file's bytes".into());
+    };
+    let name = request
+        .headers()
+        .get("x-quark-file-name")
+        .and_then(|v| v.to_str().ok())
+        .map(file_name)
+        .unwrap_or_else(|| "download".into());
+    // Blocking is fine here: async commands run off the main thread.
+    let Some(path) = app
+        .dialog()
+        .file()
+        .set_file_name(&name)
+        .blocking_save_file()
+    else {
+        return Ok(false);
+    };
+    let path = path.into_path().map_err(|e| e.to_string())?;
+    std::fs::write(&path, bytes).map_err(|e| format!("Could not save {}: {e}", path.display()))?;
+    Ok(true)
+}
+
+/// The suggested file name from its percent-encoded form: decoded, with anything that would
+/// name a folder replaced, and never empty.
+fn file_name(encoded: &str) -> String {
+    let raw = encoded.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        let hex = |b: u8| (b as char).to_digit(16);
+        if raw[i] == b'%' && i + 2 < raw.len() {
+            if let (Some(h), Some(l)) = (hex(raw[i + 1]), hex(raw[i + 2])) {
+                out.push((h * 16 + l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    let name: String = String::from_utf8_lossy(&out)
+        .chars()
+        .map(|c| {
+            if matches!(c, '/' | '\\' | ':') || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." {
+        "download".into()
+    } else {
+        name.to_string()
+    }
+}
 
 /// Query flags describing the window to the page.
 fn shell_flags() -> Vec<String> {
@@ -152,6 +220,7 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
+        .invoke_handler(tauri::generate_handler![save_download])
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
             release::start_quarkbar(app.handle());
@@ -218,7 +287,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode, link_hash, page_path};
+    use super::{encode, file_name, link_hash, page_path};
 
     #[cfg(unix)]
     #[test]
@@ -261,6 +330,18 @@ mod tests {
         );
         assert_eq!(link_hash("quark://open/t/x';alert(1)//"), None);
         assert_eq!(link_hash("https://example.com"), None);
+    }
+
+    #[test]
+    fn decodes_download_names() {
+        assert_eq!(file_name("plan.html"), "plan.html");
+        assert_eq!(file_name("rollout%20plan%20%C3%A9.md"), "rollout plan é.md");
+        assert_eq!(file_name("..%2F..%2Fetc%2Fpasswd"), ".._.._etc_passwd");
+        assert_eq!(file_name("a%5Cb%3Ac"), "a_b_c");
+        assert_eq!(file_name("100%"), "100%");
+        assert_eq!(file_name("%zz"), "%zz");
+        assert_eq!(file_name(""), "download");
+        assert_eq!(file_name(".."), "download");
     }
 
     #[test]

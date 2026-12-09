@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { api, Evidence, EvidenceArtifact, EvidenceCase, EvidenceGate } from "../api";
 import { ago } from "../util";
+import { downloadLink } from "../downloads";
 import { caseCounts, evidenceOutcome, formatBytes, formatMs, GATE_LABEL, sortCases, traceViewerUrl } from "../prs";
 
 const GATES = ["checks", "journeys", "holdout"];
@@ -142,7 +143,7 @@ function ArtifactRow({ prId, a }: { prId: string; a: EvidenceArtifact }) {
       <span className="spacer" />
       {a.kind === "trace" && <a className="btn small" href={traceViewerUrl(url)} target="_blank" rel="noreferrer">Open trace</a>}
       {(a.kind === "log" || a.kind === "report") && <a className="btn small" href={url} target="_blank" rel="noreferrer">Open</a>}
-      <a className="btn small" href={url} download={name}>Download</a>
+      <a className="btn small" {...downloadLink(url, name)}>Download</a>
     </div>
   );
 }
