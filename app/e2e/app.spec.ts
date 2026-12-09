@@ -1,6 +1,11 @@
 import { expect, test } from "@playwright/test";
 
 const open = (page: import("@playwright/test").Page, hash: string) => page.goto("/?daemon=http://127.0.0.1:7392" + hash);
+/** Picks `option` in a dropdown (a Radix Select): opens it, then clicks the option by its words. */
+const choose = async (page: import("@playwright/test").Page, trigger: import("@playwright/test").Locator, option: string) => {
+  await trigger.click();
+  await page.getByRole("option", { name: option, exact: true }).click();
+};
 // The open task's terminal text, read from the emulator's buffer: the WebGL renderer draws no DOM rows.
 const terminalText = (page: import("@playwright/test").Page) => () =>
   page.evaluate(() => (window as any).__quark.terminalText(decodeURIComponent(location.hash.split("/")[2] ?? "")) ?? "");
@@ -253,12 +258,15 @@ test("coordinator header: its agent, a context meter, compaction settings and Co
   if (process.env.SHOTS) await card.screenshot({ path: `${process.env.SHOTS}/03-compaction-card.png` });
 
   await page.getByTestId("nav-settings").click();
-  const section = page.getByTestId("settings-compaction");
-  await expect(section).toContainText("Compact automatically");
+  await page.getByTestId("settings-nav-coordinator").click();
+  await expect(page).toHaveURL(/#\/p\/website\/settings\/coordinator$/);
+  const section = page.getByTestId("setting-compaction");
+  await expect(section.getByRole("switch", { name: "Compact the coordinator automatically" })).toBeChecked();
   await section.getByTestId("settings-compaction-at").fill("50");
   await section.getByTestId("settings-compaction-save").click();
   await expect(section.getByTestId("settings-compaction-save")).toHaveCount(0);
-  await section.getByTestId("settings-compaction-auto").click();
+  await expect(section.getByTestId("setting-changed")).toBeVisible();
+  await section.getByRole("switch", { name: "Compact the coordinator automatically" }).click();
   await expect(section).toContainText("Off: the harness compacts on its own");
   if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/03-settings.png` });
   await page.getByTestId("nav-conversation").click();
@@ -275,8 +283,8 @@ test("settings: change the coordinator's agent, by handoff to another harness", 
       body: JSON.stringify({ name: "Switch test", repos: [{ url: "git@github.com:quark-systems/quark.git" }], agent_config: { harness: "codex", model: "gpt-5-codex" } }) });
     return (await r.json()).id as string;
   });
-  await open(page, `#/p/${pid}/settings`);
-  const section = page.getByTestId("settings-agent");
+  await open(page, `#/p/${pid}/settings/coordinator`);
+  const section = page.getByTestId("setting-agent");
   await expect(section).toContainText("codex");
   await section.getByTestId("change-agent").click();
   const form = section.getByTestId("change-agent-form");
@@ -1078,8 +1086,8 @@ test("memory: review proposals from the keyboard, browse entries with their comm
 test("dispatch: edit rules, test them, save them as a commit and test again", async ({ page }) => {
   await open(page, "#/p/quark");
   await page.getByTestId("nav-settings").click();
-  await page.getByTestId("nav-dispatch").click();
-  await expect(page).toHaveURL(/#\/p\/quark\/dispatch$/);
+  await page.getByTestId("settings-nav-dispatch").click();
+  await expect(page).toHaveURL(/#\/p\/quark\/settings\/dispatch$/);
 
   // The rules on the Project repo: one rule with two ordered candidates, then the default.
   const rows = page.getByTestId("dispatch-row");
@@ -1093,7 +1101,7 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(page.getByTestId("dispatch-classifier")).toContainText("No classifier is configured");
   await expect(detail.getByLabel("Rule name")).toHaveValue("trivial-edit");
   await expect(detail.getByLabel("Candidate 1 model")).toHaveValue("claude-sonnet-5");
-  await expect(detail.getByLabel("Candidate 2 harness")).toHaveValue("pi");
+  await expect(detail.getByLabel("Candidate 2 harness")).toHaveText("Pi (not installed)");
   await expect(save).toBeDisabled();
 
   // t opens the test pane: a description, the rule it matches, and each candidate's pass or fail reason.
@@ -1109,7 +1117,7 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(result.getByTestId("dispatch-test-chosen")).toHaveText("claude-code:claude-sonnet-5 (low effort)");
   await expect(tested).toHaveCount(2);
   await expect(tested.first().getByTestId("dispatch-test-reason")).toHaveText("eligible");
-  await expect(tested.first()).toContainText("would be chosen");
+  await expect(tested.first()).toContainText("Would be chosen");
   await expect(tested.first().getByTestId("dispatch-test-check")).toHaveText(
     [/Harness installed Claude Code 2\.1\.0/, /Model accepted model claude-sonnet-5, low effort/, /Account health Default: logged in/, /Quota headroom .*62% remaining/]);
   await expect(tested.nth(1).getByTestId("dispatch-test-reason")).toHaveText(/^Pi is not installed/);
@@ -1123,9 +1131,9 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(detail.getByTestId("dispatch-issue")).toHaveText("Pi needs a provider/model id.");
   await expect(page.getByTestId("dispatch-dirty")).toBeVisible();
   await expect(save).toBeDisabled();
-  await detail.getByLabel("Candidate 2 harness").selectOption("codex");
+  await choose(page, detail.getByLabel("Candidate 2 harness"), "Codex");
   await detail.getByLabel("Candidate 2 model").fill("gpt-5.5");
-  await detail.getByLabel("Candidate 2 effort").selectOption("low");
+  await choose(page, detail.getByLabel("Candidate 2 effort"), "low");
   await expect(detail.getByTestId("dispatch-issue")).toHaveCount(0);
   await expect(save).toBeEnabled();
 
@@ -1135,17 +1143,17 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(1)).toHaveAttribute("aria-current", "true");
   await expect(detail.getByLabel("Rule name")).toBeFocused();
-  await expect(rows.nth(1)).toContainText("fix");
+  await expect(rows.nth(1)).toContainText("Fix");
   await expect(detail).toContainText("Say when the rule applies.");
   await expect(save).toBeDisabled();
   await detail.getByLabel("Rule name").fill("big-feature");
   await detail.getByLabel("When").fill("A feature that spans several crates.");
-  await expect(detail.getByLabel("Candidate 1 harness")).toHaveValue("claude-code");
-  await detail.getByLabel("Candidate 1 effort").selectOption("max");
-  await expect(rows.nth(1)).not.toContainText("fix");
+  await expect(detail.getByLabel("Candidate 1 harness")).toHaveText("Claude Code");
+  await choose(page, detail.getByLabel("Candidate 1 effort"), "max");
+  await expect(rows.nth(1)).not.toContainText("Fix");
   // A candidate's quota floor is shown and edited with it.
   await detail.getByLabel("Add candidate 1 quota floor").click();
-  await expect(detail.getByLabel("Candidate 1 floor scope")).toHaveValue("all_models");
+  await expect(detail.getByLabel("Candidate 1 floor scope")).toHaveText("all models");
   await detail.getByLabel("Candidate 1 floor percent").fill("20");
   await expect(detail.getByLabel("Candidate 1 floor percent")).toHaveValue("20");
 
@@ -1157,12 +1165,12 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await page.keyboard.press("j");
   await page.keyboard.press("j");
   await expect(rows.nth(2)).toHaveAttribute("aria-current", "true");
-  await expect(detail.getByLabel("Default select")).toHaveValue("ordered");
-  await detail.getByLabel("Default select").selectOption("quota-balanced");
+  await expect(detail.getByTestId("dispatch-default-select-ordered")).toHaveAttribute("data-state", "on");
+  await detail.getByTestId("dispatch-default-select-quota-balanced").click();
   await detail.getByTestId("dispatch-add-candidate").click();
-  await detail.getByLabel("Candidate 2 harness").selectOption("codex");
+  await choose(page, detail.getByLabel("Candidate 2 harness"), "Codex");
   await detail.getByLabel("Move candidate 2 up").click();
-  await expect(detail.getByLabel("Candidate 1 harness")).toHaveValue("codex");
+  await expect(detail.getByLabel("Candidate 1 harness")).toHaveText("Codex");
 
   // The edited rules can be tested before they are saved; nothing reaches the Project repo.
   await detail.getByLabel("Candidate 1 harness").press("Escape");
@@ -1170,7 +1178,7 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(page.getByTestId("dispatch-test-scope")).toContainText("Tests the rules as edited here.");
   await describe.press("Control+Enter");
   await expect(result.getByTestId("dispatch-test-summary")).toContainText("These rules are not saved");
-  await expect(result).toContainText("as edited, not saved");
+  await expect(result).toContainText("As edited, not saved");
   await expect(tested).toHaveCount(5);
   await expect(tested.first()).toContainText("claude-code (max effort)");
   await expect(tested.first()).toContainText("big-feature");
@@ -1206,7 +1214,7 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(result.getByTestId("dispatch-test-rule")).toContainText("big-feature");
   await expect(result.getByTestId("dispatch-test-chosen")).toHaveText("claude-code (max effort)");
   await expect(tested).toHaveCount(1);
-  await expect(result).not.toContainText("as edited, not saved");
+  await expect(result).not.toContainText("As edited, not saved");
 
   // x asks once more, then deletes the rule; Revert brings back what is saved.
   await describe.press("Escape");
@@ -1238,39 +1246,90 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(page.getByTestId("dispatch-error")).toHaveCount(0);
 });
 
-test("settings: every Project switch in one place, holdout and standing approval change there", async ({ page }) => {
+test("settings: grouped, searchable, filterable; a suggestion jumps to its setting; holdout and merge-when-green change there", async ({ page }) => {
   await open(page, "#/p/quark");
   await page.getByTestId("nav-settings").click();
   await expect(page).toHaveURL(/#\/p\/quark\/settings$/);
 
-  await expect(page.getByTestId("settings-delivery-mode")).toHaveText("Gated");
-  await expect(page.getByTestId("settings-dispatch-summary")).toContainText(/\d+ rules? and \d+ default candidates?/);
-  await expect(page.getByTestId("settings-memory-summary")).toContainText(/to review/);
+  // Seven groups down the left, General open first.
+  const nav = page.getByTestId("settings-nav");
+  await expect(nav.getByRole("link")).toHaveText(["General", "Repositories", "Coordinator", "Dispatch", "Verification and merging",
+    "Notifications and automation", "Hide, archive or delete"]);
+  await expect(page.getByTestId("settings-nav-general")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("setting-name")).toBeVisible();
+  await expect(page.getByTestId("setting-holdout")).toHaveCount(0);
 
-  // One gate row per source; the quark source has a check and one holdout category.
-  const quark = page.getByTestId("settings-source").filter({ hasText: "cargo test --workspace" });
-  await expect(page.getByTestId("settings-source")).toHaveCount(2);
-  await expect(quark.getByTestId("settings-holdout-state")).toHaveText("Runs 1 category: daemon-api");
+  // Search suggests sections, then settings; Enter jumps to the first and outlines it.
+  const search = page.getByTestId("settings-search-input");
+  await search.fill("merg");
+  const suggestions = page.getByTestId("settings-search-suggestion");
+  await expect(suggestions.first()).toContainText("Verification and merging");
+  await expect(suggestions.nth(1)).toContainText("Merge pull requests when checks pass");
+  // While typing, the page shows every match across groups.
+  await expect(page.getByTestId("settings-group-merging")).toBeVisible();
+  await expect(page.getByTestId("settings-group-general")).toHaveCount(0);
+  await search.press("ArrowDown");
+  await search.press("Enter");
+  await expect(page).toHaveURL(/#\/p\/quark\/settings\/merging\/merge-when-green$/);
+  await expect(search).toHaveValue("");
+  await expect(page.getByTestId("setting-merge-when-green")).toHaveAttribute("data-focused", "true");
+  await expect(page.getByTestId("settings-delivery-mode")).toHaveText("Gated");
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/settings-jump.png` });
+
+  // Words people use find a setting by another name.
+  await search.fill("automerge");
+  await expect(page.getByTestId("setting-merge-when-green")).toBeVisible();
+  await search.press("Escape");
+  await search.press("Escape");
+  await expect(search).toHaveValue("");
+
+  // Filters: what commits to the project repo, and what needs a look.
+  await page.getByTestId("settings-filter-commits").click();
+  await expect(page.getByTestId("settings-filter-commits")).toHaveAttribute("aria-pressed", "true");
+  await expect(page.locator("[data-testid=settings-page] [data-testid^=setting-][id]")).toHaveCount(2);
+  await expect(page.getByTestId("setting-dispatch-rules").getByTestId("settings-dispatch-summary")).toContainText(/\d+ rules? and \d+ default candidates?/);
+  await page.getByTestId("settings-filter-attention").click();
+  await expect(page.getByTestId("setting-holdout").getByTestId("setting-attention")).toContainText("firstmate");
+  await page.getByTestId("settings-filter-all").click();
 
   // Holdout off is written to the daemon, and back on again.
-  await quark.getByTestId("settings-holdout").click();
+  await page.getByTestId("settings-nav-merging").click();
+  const gates = page.getByTestId("settings-source");
+  await expect(gates).toHaveCount(2);
+  const quark = page.getByTestId("settings-holdout-source").filter({ has: page.getByText("quark", { exact: true }) });
+  await expect(quark.getByTestId("settings-holdout-state")).toHaveText("Runs 1 category: daemon-api");
+  await quark.getByRole("switch").click();
   await expect(quark.getByTestId("settings-holdout-state")).toHaveText("Off (1 category not run)");
   let s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
   expect(s.verification.sources.find((v: { source: string }) => v.source === "quark").holdout.enabled).toBe(false);
-  await quark.getByTestId("settings-holdout").click();
+  await expect(page.getByTestId("setting-holdout").getByTestId("setting-changed")).toBeVisible();
+  await quark.getByRole("switch").click();
   await expect(quark.getByTestId("settings-holdout-state")).toHaveText("Runs 1 category: daemon-api");
 
-  // Standing approval flips and sticks on the daemon.
-  const standing = page.getByTestId("settings-merging").getByTestId("standing-approval");
-  const before = (await standing.getAttribute("class"))?.includes("on") ?? false;
-  await standing.click();
-  await expect(standing).toHaveClass(before ? /^standing$/ : /standing on/);
+  // Merge when green flips and sticks on the daemon.
+  const toggle = page.getByTestId("merge-when-green-toggle");
+  const before = (await toggle.getAttribute("aria-checked")) === "true";
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", String(!before));
   s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
   expect(s.standing_approval).toBe(!before);
 
-  // The dispatch and memory summaries lead to the screens that edit them.
+  // Gates are kept by the coordinator: a change is asked of it, in its inbox.
+  await page.getByTestId("gates-ask").fill("Run the journeys on every PR");
+  await page.getByTestId("gates-ask-send").click();
+  await expect(page.getByTestId("gates-ask-sent")).toBeVisible();
+  const a = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/automation")).json());
+  expect(a.inbox.map((m: { body: string }) => m.body)).toContain("Verification gates: Run the journeys on every PR");
+
+  // A search result for a whole editor opens its group.
+  await search.fill("dispatch rules");
   await page.getByTestId("settings-open-dispatch").click();
-  await expect(page).toHaveURL(/#\/p\/quark\/dispatch$/);
+  await expect(page).toHaveURL(/#\/p\/quark\/settings\/dispatch$/);
+  await expect(page.getByTestId("dispatch-editor")).toBeVisible();
+  // "/" goes to the search box.
+  await page.getByRole("heading", { name: "Settings", exact: true }).click();
+  await page.keyboard.press("/");
+  await expect(search).toBeFocused();
 });
 
 test("settings: repositories and local folders are added and removed after creation", async ({ page }) => {
@@ -1279,7 +1338,7 @@ test("settings: repositories and local folders are added and removed after creat
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Repos later", repos: [{ url: "https://github.com/quark-systems/website.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
-  await open(page, `#/p/${p.id}/settings`);
+  await open(page, `#/p/${p.id}/settings/repositories`);
   const repos = page.getByTestId("project-repos");
   const chosen = repos.getByRole("list", { name: "Chosen repositories" }).locator("li");
   await expect(chosen).toHaveCount(1);
@@ -1331,23 +1390,24 @@ test("metrics: the dashboard's Metrics tab shows how the work went and changes i
 
 test("automation: leave a note, add and remove a rule, change what reaches you while away", async ({ page }) => {
   await open(page, "#/p/quark");
-  await page.getByTestId("nav-settings").click();
-  await page.getByTestId("nav-automation").click();
-  await expect(page).toHaveURL(/#\/p\/quark\/automation$/);
-
-  // A note goes to the coordinator's inbox.
+  // A note goes to the coordinator's inbox, on the Agents tab's Activity panel.
+  await page.getByTestId("panel-tab-activity").click();
   const inbox = page.getByTestId("automation-inbox");
   await inbox.getByLabel("Note for the coordinator").fill("Look at the flaky test");
   await inbox.getByRole("button", { name: "Leave note" }).click();
   await expect(page.getByTestId("automation-note-sent")).toBeVisible();
   await expect(page.getByTestId("automation-inbox-item").last()).toContainText("Look at the flaky test");
 
+  // Trigger rules and the away policy are in Settings › Notifications and automation; the old link still opens it.
+  await open(page, "#/p/quark/automation");
+  await expect(page.getByTestId("settings-nav-notifications")).toHaveAttribute("aria-current", "page");
+
   // A rule: an invalid interval is refused with the daemon's reason, a valid one is listed.
   const rules = page.getByTestId("automation-rules");
   await page.getByTestId("automation-add-rule").click();
   const form = page.getByTestId("automation-rule-form");
   await form.getByLabel("Rule id").fill("nightly");
-  await form.getByLabel("Condition").selectOption("every");
+  await choose(page, form.getByLabel("Condition"), "Every interval");
   await form.getByLabel("Interval seconds").fill("0");
   await form.getByLabel("Wake note").fill("Check the nightly build.");
   await form.getByRole("button", { name: "Save rule" }).click();
@@ -1355,7 +1415,7 @@ test("automation: leave a note, add and remove a rule, change what reaches you w
   await form.getByLabel("Interval seconds").fill("86400");
   await form.getByRole("button", { name: "Save rule" }).click();
   const nightly = page.getByTestId("automation-rule").filter({ hasText: "nightly" });
-  await expect(nightly).toContainText("every day → wake the coordinator");
+  await expect(nightly).toContainText("every day, then wake the coordinator");
   await expect(nightly.getByTestId("automation-rule-fires")).toHaveText("0 fires");
   await nightly.getByRole("button", { name: "Delete" }).click();
   await expect(rules.getByTestId("automation-rule").filter({ hasText: "nightly" })).toHaveCount(0);
@@ -1364,13 +1424,14 @@ test("automation: leave a note, add and remove a rule, change what reaches you w
   const away = page.getByTestId("automation-away");
   await expect(page.getByTestId("automation-posture")).toHaveText("Present");
   const decision = page.getByTestId("automation-route-decision");
-  await decision.getByLabel("Decision away: wake the coordinator").uncheck();
-  await decision.getByLabel("Decision away: you hear").selectOption("silent");
+  await expect(page.getByTestId("automation-posture-pick-away")).toHaveAttribute("data-state", "on");
+  await decision.getByLabel("Decision away: wake the coordinator").click();
+  await choose(page, decision.getByLabel("Decision away: you hear"), "Don't tell me");
   await away.getByRole("button", { name: "Save policy" }).click();
   await expect(page.getByTestId("automation-away-error")).toContainText("would reach no one");
-  await decision.getByLabel("Decision away: wake the coordinator").check();
-  await decision.getByLabel("Decision away: you hear").selectOption("hold");
-  await page.getByTestId("automation-route-done").getByLabel("Done away: you hear").selectOption("notify");
+  await decision.getByLabel("Decision away: wake the coordinator").click();
+  await choose(page, decision.getByLabel("Decision away: you hear"), "Hold for my return");
+  await choose(page, page.getByTestId("automation-route-done").getByLabel("Done away: you hear"), "Tell me now");
   await away.getByRole("button", { name: "Save policy" }).click();
   await expect(page.getByTestId("automation-away-error")).toHaveCount(0);
   const a = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/automation")).json());
@@ -1427,9 +1488,9 @@ test("switching a project's persona relabels its board, chat and workers", async
   await open(page, "#/p/quark");
   const chat = page.getByTestId("coordinator-chat");
   await expect(chat.getByLabel("Message the coordinator")).toBeVisible();
-  await expect(page.getByTestId("persona-picker")).toHaveValue("");
+  await expect(page.getByTestId("persona-picker")).toHaveText(/^Default/);
 
-  await page.getByTestId("persona-picker").selectOption("kitchen-brigade");
+  await choose(page, page.getByTestId("persona-picker"), "Kitchen brigade");
   await expect(chat.getByLabel("Message the expo")).toBeVisible();
   // The left list names the project on its one row; who that row opens is in the row's hover text.
   const row = page.getByRole("navigation", { name: "Projects" }).getByRole("region", { name: "Quark MVP" }).getByTestId("ll-coordinator");
@@ -1443,7 +1504,7 @@ test("switching a project's persona relabels its board, chat and workers", async
 
   // Following the default again brings the neutral names back.
   await open(page, "#/p/quark");
-  await page.getByTestId("persona-picker").selectOption("");
+  await choose(page, page.getByTestId("persona-picker"), "Default (Plain)");
   await expect(chat.getByLabel("Message the coordinator")).toBeVisible();
   await page.getByTestId("nav-work").click();
   await expect(page.getByTestId("col-needs_decision")).toContainText("Needs decision");
@@ -1451,20 +1512,21 @@ test("switching a project's persona relabels its board, chat and workers", async
 
 test("settings: pick the project's persona", async ({ page }) => {
   await open(page, "#/p/quark/settings");
-  const picker = page.getByTestId("settings-persona").getByTestId("persona-picker");
-  await expect(picker).toHaveValue("");
-  await picker.selectOption("nautical");
+  const picker = page.getByTestId("setting-persona").getByTestId("persona-picker");
+  await expect(picker).toHaveText(/^Default/);
+  await choose(page, picker, "Nautical");
+  await expect(page.getByTestId("setting-persona").getByTestId("setting-changed")).toBeVisible();
   const p = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/persona")).json());
   expect(p.project_override).toBe("nautical");
   await open(page, "#/p/quark");
   await expect(page.getByTestId("coordinator-chat").getByLabel("Message the first mate")).toBeVisible();
-  await page.getByTestId("persona-picker").selectOption("");
+  await choose(page, page.getByTestId("persona-picker"), "Default (Plain)");
   await expect(page.getByTestId("coordinator-chat").getByLabel("Message the coordinator")).toBeVisible();
 });
 
 test("settings: pick the project's icon and its colour, see them in the left list, and reset them", async ({ page }) => {
   await open(page, "#/p/quark/settings");
-  const picker = page.getByTestId("settings-icon").getByTestId("project-icon");
+  const picker = page.getByTestId("setting-icon").getByTestId("project-icon");
   const mark = page.getByRole("navigation", { name: "Projects" }).getByRole("region", { name: "Quark MVP" }).getByTestId("ll-coordinator").locator("svg.project-icon");
   const saved = () => page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark")).json());
 
@@ -1708,8 +1770,8 @@ test("issue sync: a new project has its own Beads with no sync, until a rule tur
 
   // Settings: one rule per repository, each with its own direction and label.
   await page.getByTestId("beads-sync-settings").click();
-  await expect(page).toHaveURL(new RegExp(`#/p/${proj.id}/settings$`));
-  const sync = page.getByTestId("settings-issue-sync");
+  await expect(page).toHaveURL(new RegExp(`#/p/${proj.id}/settings/repositories/issue-sync$`));
+  const sync = page.getByTestId("setting-issue-sync");
   await expect(sync).toContainText("It is not synced with any issue tracker");
   await sync.getByRole("button", { name: "Sync with acme/web" }).click();
   await sync.getByRole("button", { name: "Sync with acme/api" }).click();
@@ -1732,7 +1794,7 @@ test("issue sync: a new project has its own Beads with no sync, until a rule tur
   await expect(page.getByTestId("beads-strip")).toContainText("last sync");
 
   // Turning a rule off keeps it but stops it running; removing them all turns sync off.
-  await open(page, `#/p/${proj.id}/settings`);
+  await open(page, `#/p/${proj.id}/settings/repositories`);
   await rules.nth(0).getByLabel("On", { exact: true }).uncheck();
   await sync.getByTestId("sync-save").click();
   await expect(sync.getByTestId("sync-save")).toHaveCount(0);
@@ -1766,11 +1828,11 @@ test("worker view: the project panel's edge drags wider, is remembered, and rese
 
 test("project lifecycle: archive hides a project, Archived brings it back, delete needs its name", async ({ page, request }) => {
   const proj = await (await request.post("http://127.0.0.1:7392/v1/projects", { data: { name: "Old experiment" } })).json();
-  await open(page, `#/p/${proj.id}/settings`);
+  await open(page, `#/p/${proj.id}/settings/lifecycle`);
   const list = page.getByRole("navigation", { name: "Projects" });
   await expect(list.getByRole("region", { name: "Old experiment" })).toBeVisible();
 
-  const life = page.getByTestId("settings-lifecycle");
+  const life = page.getByTestId("setting-archive");
   await life.getByTestId("archive-project").click();
   await expect(page.getByTestId("project-archived")).toBeVisible();
   await expect(list.getByRole("region", { name: "Old experiment" })).toHaveCount(0);
@@ -1785,7 +1847,7 @@ test("project lifecycle: archive hides a project, Archived brings it back, delet
   await expect(list.getByRole("region", { name: "Old experiment" })).toBeVisible();
 
   // Delete is offered only once the name is typed exactly.
-  await open(page, `#/p/${proj.id}/settings`);
+  await open(page, `#/p/${proj.id}/settings/lifecycle`);
   await life.getByTestId("delete-project").click();
   const confirm = life.getByTestId("delete-confirm");
   await expect(confirm).toBeDisabled();
@@ -1949,7 +2011,7 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await expect(origin).toContainText("Quark's recommended tiers");
   await expect(page.getByRole("tab", { name: "Test" })).toHaveCount(0);
   await expect(detail.getByLabel("Candidate 1 model")).toHaveValue("haiku");
-  await detail.getByLabel("Candidate 1 effort").selectOption("low");
+  await choose(page, detail.getByLabel("Candidate 1 effort"), "low");
   await save.click();
   await expect(origin).toContainText("Your app-wide rules.");
   await expect(reset).toHaveText("Restore recommended tiers");
@@ -1958,10 +2020,10 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await page.goBack();
   await expect(page).toHaveURL(/#\/p\/website\/dispatch$/);
   await page.reload();
-  await expect(detail.getByLabel("Candidate 1 effort")).toHaveValue("low");
+  await expect(detail.getByLabel("Candidate 1 effort")).toHaveText("low");
 
   // Rules copied from another project become this project's own once saved.
-  await page.getByTestId("dispatch-copy").selectOption({ label: "Quark MVP" });
+  await choose(page, page.getByTestId("dispatch-copy"), "Quark MVP");
   await expect(page.getByTestId("dispatch-copied")).toContainText("Copied from Quark MVP. Save to keep them.");
   const quark = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/dispatch")).json());
   await expect(rows).toHaveCount(quark.rules.length + 1);
@@ -1985,12 +2047,12 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await reset.click();
   await reset.click();
   await expect(origin).toContainText("Quark's recommended tiers");
-  await expect(detail.getByLabel("Candidate 1 effort")).toHaveValue("high");
+  await expect(detail.getByLabel("Candidate 1 effort")).toHaveText("high");
 });
 
 test("dispatch: harness defaults name the model a harness starts with", async ({ page }) => {
   await open(page, "#/dispatch");
-  await page.getByTestId("dispatch-harness-defaults-tab").click();
+  await page.getByTestId("dispatch-tab-harnesses").click();
   const form = page.getByTestId("harness-defaults");
   await expect(form).toContainText("Claude Code");
   const save = page.getByTestId("harness-defaults-save");
@@ -2008,10 +2070,11 @@ test("dispatch: harness defaults name the model a harness starts with", async ({
 test("settings: a repo merges PRs into any branch with one switch", async ({ page }) => {
   await open(page, "#/p/website");
   await page.getByTestId("nav-settings").click();
-  const section = page.getByTestId("settings-merge-targets");
+  await page.getByTestId("settings-nav-merging").click();
+  const section = page.getByTestId("setting-merge-targets");
   const repo = section.getByTestId("merge-targets-repo");
   await expect(repo).toContainText("website merges PRs into main only");
-  await repo.click();
+  await repo.getByRole("switch").click();
   await expect(repo).toContainText("website merges PRs into any branch");
   if (process.env.SHOTS) await section.screenshot({ path: `${process.env.SHOTS}/merge-targets.png` });
   const p = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/website")).json());

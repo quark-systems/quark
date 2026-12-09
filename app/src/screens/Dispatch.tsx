@@ -20,7 +20,10 @@ import { errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
-import { ProjectLabel } from "../ui";
+import {
+  Badge, Button, Field, FieldError, FieldHint, Form, FormActions, FormError, Icon, IconButton, Kbd, SegmentedControl, Select, TextArea, TextInput,
+} from "../ui";
+import { cx } from "../ui/cx";
 import { HarnessDefaults } from "./HarnessDefaults";
 
 type Tab = "rules" | "test" | "harnesses";
@@ -32,7 +35,7 @@ const CHECKS: Record<string, string> = {
 /** What the editor loaded: a Project's rules, or the default rules. */
 type Saved = (DispatchRules & { shipped?: undefined; projects?: undefined }) | (DispatchDefaults & { project_id?: undefined; source?: undefined; commit?: undefined; classifier?: undefined });
 
-/** `project` absent edits the default rules. */
+/** `project` absent edits the default rules (a page of its own); a Project's rules sit in its Settings. */
 export function Dispatch({ project: pid }: { project?: string }) {
   const project = useStore((s) => (pid ? s.projects[pid] : undefined));
   const projects = useStore((s) => s.projects);
@@ -197,7 +200,9 @@ export function Dispatch({ project: pid }: { project?: string }) {
         if (e.key === "Enter") { e.preventDefault(); if (tab === "test") void runTest(); else if (tab === "rules") void save(); }
         return;
       }
-      if (t?.closest("input, textarea, select, [contenteditable]")) {
+      // An open dropdown keeps its own keys.
+      if (t?.closest("[role=listbox]")) return;
+      if (t?.closest("input, textarea, select, [contenteditable], [role=combobox]")) {
         if (e.key === "Escape") { e.preventDefault(); t.blur(); }
         return;
       }
@@ -230,189 +235,196 @@ export function Dispatch({ project: pid }: { project?: string }) {
   const rule = draft && at < count ? draft.rules[at] : undefined;
   const mine = (where: number | "default") => issues.filter((p) => p.at === where);
   const blocked = issues.length > 0 || refused;
-  return (
-    <>
-      <div className="header">
-        <h1>Dispatch</h1>
-        {project && <ProjectLabel project={project.id} link size="sm" className="crumb" />}
-        <span className="spacer" />
-        {draft && saved && tab !== "harnesses" && (
-          <select className="dx-copy" value="" aria-label="Copy rules from" data-testid="dispatch-copy" disabled={busy}
-            onChange={(e) => void copyFrom(e.target.value)}>
-            <option value="">Copy from…</option>
+  const tabs = pid
+    ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }]
+    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }];
+
+  const toolbar = (
+    <div className="flex flex-wrap items-center gap-2.5" data-testid="dispatch-toolbar">
+      <SegmentedControl label="Dispatch" value={tab} onChange={show} segments={tabs} testid="dispatch-tab" />
+      <span className="flex-1" />
+      {tab !== "harnesses" && <>
+        {commit && !dirty && <span className="font-sans text-s text-dim" data-testid="dispatch-commit">Saved as commit <span className="font-mono">{commit.slice(0, 10)}</span></span>}
+        {dirty && <Badge tone="accent" testid="dispatch-dirty">Unsaved changes</Badge>}
+        {dirty && <Button kind="quiet" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</Button>}
+        {draft && saved && (
+          <Select value="" aria-label="Copy rules from" testid="dispatch-copy" disabled={busy} className="w-44" onValueChange={(v) => void copyFrom(v)}>
+            <option value="" disabled>Copy from…</option>
             {!isDefaults && <option value={DEFAULTS}>Dispatch (app-wide)</option>}
             {others.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-          </select>
+          </Select>
         )}
-        {tab !== "harnesses" && <>
-        {commit && !dirty && <span className="faint small-text" data-testid="dispatch-commit">Saved as commit <span className="mono">{commit.slice(0, 10)}</span></span>}
-        {dirty && <span className="pill yellow" data-testid="dispatch-dirty">unsaved changes</span>}
-        {dirty && <button className="link" type="button" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</button>}
-        </>}
-        {pid && <div className="seg" role="tablist" aria-label="Dispatch">
-          <button role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => show("rules")}>
-            Rules{draft && <> <span className="n">{count}</span></>}
-          </button>
-          <button role="tab" aria-selected={tab === "test"} className={tab === "test" ? "on" : ""} onClick={() => show("test")}>Test</button>
-        </div>}
-        {isDefaults && <div className="seg" role="tablist" aria-label="Dispatch">
-          <button role="tab" aria-selected={tab === "rules"} className={tab === "rules" ? "on" : ""} onClick={() => show("rules")}>
-            Rules{draft && <> <span className="n">{count}</span></>}
-          </button>
-          <button role="tab" aria-selected={tab === "harnesses"} className={tab === "harnesses" ? "on" : ""} onClick={() => show("harnesses")}
-            data-testid="dispatch-harness-defaults-tab">Harness defaults</button>
-        </div>}
-        {tab !== "harnesses" && <button className="btn on" type="button" disabled={!dirty || busy || blocked} onClick={() => void save()} data-testid="dispatch-save"
+        <Button kind="primary" disabled={!dirty || busy || blocked} onClick={() => void save()} data-testid="dispatch-save"
           title={blocked ? "Fix what is marked before saving" : isDefaults ? "Save the rules every project follows until it has its own" : "Commit dispatch.yaml to the Project repo"}>
-          {busy ? "Saving…" : "Save"}
-        </button>}
+          {busy ? "Saving…" : isDefaults ? "Save" : "Save and commit"}
+        </Button>
+      </>}
+    </div>
+  );
+
+  const body = tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
+    : unavailable ? <Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} />
+    : !draft ? (
+      <div className="flex flex-col items-start gap-2 py-6 font-sans text-control text-dim">
+        {loadErr ? <><FormError>{loadErr}</FormError><Button onClick={() => void load()}>Try again</Button></>
+          : connected ? "Loading…" : "Waiting for the daemon…"}
       </div>
-      <div className="screen inbox">
-        {tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
-          : unavailable ? <div className="dx-wide"><Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} /></div>
-          : !draft ? (
-            <div className="dx-wide empty">
-              {loadErr ? <><div className="bad">{loadErr}</div><button className="btn" type="button" onClick={() => void load()}>Try again</button></>
-                : connected ? "Loading…" : "Waiting for the daemon…"}
-            </div>
-          ) : tab === "rules" ? (
-            <>
-              <div className="inbox-list" data-testid="dispatch-list">
-                <Origin saved={saved!} copied={dirty ? copied : null} armed={resetArmed} busy={busy} onReset={() => void resetRules()} />
-                {draft.rules.map((r, i) => (
-                  <button key={i} type="button" className={"decision-row dx-row" + (i === at ? " on" : "")} onClick={() => setSel(i)}
-                    data-testid="dispatch-row" aria-current={i === at ? "true" : undefined}>
-                    <div className="q"><span className="faint mono">{i + 1}</span> {r.name?.trim() || <span className="faint">unnamed rule</span>}</div>
-                    <div className="meta">
-                      <span className="ellipsis">{r.when.trim() || "no condition yet"}</span>
-                      <span className="spacer" />
-                      {mine(i).length > 0 && <span className="pill red">fix</span>}
-                      <span>{r.candidates.length} candidate{r.candidates.length === 1 ? "" : "s"}</span>
-                    </div>
-                  </button>
-                ))}
-                <button type="button" className={"decision-row dx-row" + (at === count ? " on" : "")} onClick={() => setSel(count)}
-                  data-testid="dispatch-row" aria-current={at === count ? "true" : undefined}>
-                  <div className="q">Default</div>
-                  <div className="meta">
-                    <span className="ellipsis">Every task no rule matches</span>
-                    <span className="spacer" />
-                    {mine("default").length > 0 && <span className="pill red">fix</span>}
-                    <span>{draft.default.length} candidate{draft.default.length === 1 ? "" : "s"}</span>
-                  </div>
-                </button>
-                <button type="button" className="btn add dx-add" onClick={addRule} data-testid="dispatch-add-rule">Add rule</button>
-                <div className="dx-note faint small-text" data-testid="dispatch-classifier">
-                  {noClassifier ? "No classifier is configured, so the coordinator picks the rule for each task."
-                    : <>Classifier <span className="mono">{String(provider ?? "configured")}</span> matches each task to a rule.</>}
-                  {" "}Rules are tried in order.
+    ) : tab === "rules" ? (
+      <div className="grid gap-4 min-[860px]:grid-cols-[minmax(220px,280px)_1fr]">
+        <div className="flex min-w-0 flex-col gap-2" data-testid="dispatch-list">
+          <Origin saved={saved!} copied={dirty ? copied : null} armed={resetArmed} busy={busy} onReset={() => void resetRules()} />
+          <div className="flex flex-col overflow-hidden rounded-m border border-line">
+            {draft.rules.map((r, i) => (
+              <RuleRow key={i} on={i === at} onClick={() => setSel(i)} n={i + 1}
+                title={r.name?.trim() || <span className="text-dim">unnamed rule</span>} sub={r.when.trim() || "no condition yet"}
+                fix={mine(i).length > 0} candidates={r.candidates.length} />
+            ))}
+            <RuleRow on={at === count} onClick={() => setSel(count)} title="Default" sub="Every task no rule matches"
+              fix={mine("default").length > 0} candidates={draft.default.length} />
+          </div>
+          <div><Button onClick={addRule} data-testid="dispatch-add-rule"><Icon name="plus" /> Add rule</Button></div>
+          <FieldHint>
+            <span data-testid="dispatch-classifier">
+              {noClassifier ? "No classifier is configured, so the coordinator picks the rule for each task."
+                : <>Classifier <span className="mono">{String(provider ?? "configured")}</span> matches each task to a rule.</>}
+              {" "}Rules are tried in order.
+            </span>
+          </FieldHint>
+        </div>
+        <div className="flex min-w-0 flex-col gap-3">
+          <div ref={detail} data-testid="dispatch-detail" className="flex flex-col gap-4 rounded-m border border-line bg-surface-2 p-4">
+            {rule ? (
+              <>
+                <Field label="Name">
+                  <TextInput value={rule.name ?? ""} aria-label="Rule name" placeholder="trivial-edit" mono
+                    onChange={(e) => setRule(at, { ...rule, name: e.target.value })} />
+                </Field>
+                <Field label="When" hint="The kind of task this rule is for, in plain words.">
+                  <TextArea rows={3} value={rule.when} aria-label="When" placeholder="Small edits to one file: a typo, a rename, a config value."
+                    onChange={(e) => setRule(at, { ...rule, when: e.target.value })} />
+                </Field>
+                <Candidates label="Candidates" list={rule.candidates} workers={workers} accounts={accounts} checks={checks}
+                  onChange={(candidates) => setRule(at, { ...rule, candidates })} />
+                <PickBy label="How a candidate is picked" value={rule.select ?? null} unset={`As the default (${selectWords(draft.default_select)})`}
+                  onChange={(select) => setRule(at, { ...rule, select })} testid="dispatch-select" />
+                {kept(rule).length > 0 && <FieldHint>Also set in dispatch.yaml and kept as written: {kept(rule).join(", ")}.</FieldHint>}
+                {mine(at).map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
+                <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
+                  <Button kind="quiet" disabled={at === 0} onClick={() => moveRule(at, -1)}><Icon name="arrow-up" /> Move up</Button>
+                  <Button kind="quiet" disabled={at === count - 1} onClick={() => moveRule(at, 1)}><Icon name="arrow-down" /> Move down</Button>
+                  <span className="flex-1" />
+                  <Button kind={armed ? "danger" : "quiet"} data-testid="dispatch-delete"
+                    onClick={() => (armed ? removeRule(at) : setArmed(true))}>
+                    {armed ? "Delete? Press x again" : "Delete rule"}
+                  </Button>
                 </div>
-              </div>
-              <div className="inbox-detail">
-                <div className="form dx-form" ref={detail} data-testid="dispatch-detail">
-                  {rule ? (
-                    <>
-                      <label className="field">
-                        <span>Name</span>
-                        <input value={rule.name ?? ""} aria-label="Rule name" placeholder="trivial-edit"
-                          onChange={(e) => setRule(at, { ...rule, name: e.target.value })} />
-                      </label>
-                      <label className="field">
-                        <span>When</span>
-                        <textarea rows={3} value={rule.when} aria-label="When" placeholder="The kind of task this rule is for, in plain words."
-                          onChange={(e) => setRule(at, { ...rule, when: e.target.value })} />
-                      </label>
-                      <Candidates label="Candidates" list={rule.candidates} workers={workers} accounts={accounts} checks={checks}
-                        onChange={(candidates) => setRule(at, { ...rule, candidates })} />
-                      <label className="field">
-                        <span>Select</span>
-                        <select value={rule.select ?? ""} aria-label="Select"
-                          onChange={(e) => setRule(at, { ...rule, select: (e.target.value || null) as DispatchSelect | null })}>
-                          <option value="">As the default says ({selectWords(draft.default_select)})</option>
-                          <option value="ordered">Ordered: the first candidate that can run</option>
-                          <option value="quota-balanced">Quota-balanced: the candidate with the most quota to spend</option>
-                        </select>
-                      </label>
-                      {kept(rule).length > 0 && <div className="hint-line">Also set in dispatch.yaml and kept as written: {kept(rule).join(", ")}.</div>}
-                      {mine(at).map((p) => <div className="field-error" key={p.message}>{p.message}</div>)}
-                      <div className="d-actions">
-                        <button className="btn" type="button" disabled={at === 0} onClick={() => moveRule(at, -1)}>Move up</button>
-                        <button className="btn" type="button" disabled={at === count - 1} onClick={() => moveRule(at, 1)}>Move down</button>
-                        <span className="spacer" />
-                        <button className={"btn" + (armed ? " danger" : "")} type="button" data-testid="dispatch-delete"
-                          onClick={() => (armed ? removeRule(at) : setArmed(true))}>
-                          {armed ? "Delete? Press x again" : "Delete rule"}
-                        </button>
-                      </div>
-                    </>
-                  ) : (
-                    <>
-                      <div className="hint-line">A task no rule matches gets one of these.</div>
-                      <Candidates label="Default candidates" list={draft.default} workers={workers} accounts={accounts} checks={checks}
-                        onChange={(list) => edit((d) => ({ ...d, default: list }))} />
-                      <label className="field">
-                        <span>Default select</span>
-                        <select value={draft.default_select ?? ""} aria-label="Default select"
-                          onChange={(e) => edit((d) => ({ ...d, default_select: (e.target.value || null) as DispatchSelect | null }))}>
-                          <option value="">Not set (the engine's own: ordered)</option>
-                          <option value="ordered">Ordered: the first candidate that can run</option>
-                          <option value="quota-balanced">Quota-balanced: the candidate with the most quota to spend</option>
-                        </select>
-                        <div className="hint-line">How a list of candidates is resolved where a rule does not say.</div>
-                      </label>
-                      {mine("default").map((p) => <div className="field-error" key={p.message}>{p.message}</div>)}
-                    </>
-                  )}
-                  {err && (
-                    <div className="form-error" role="alert" data-testid="dispatch-error">
-                      {err}{stale && <> <button className="btn small" type="button" onClick={() => void load()}>Load the rules on main</button></>}
-                    </div>
-                  )}
-                </div>
-                <div className="inbox-keys faint">
-                  <span className="kbd">j</span><span className="kbd">k</span> move · <span className="kbd">e</span> edit · <span className="kbd">n</span> new rule ·{" "}
-                  <span className="kbd">J</span><span className="kbd">K</span> reorder · <span className="kbd">x</span><span className="kbd">x</span> delete ·{" "}
-                  <span className="kbd">⌘/Ctrl ↵</span> save · <span className="kbd">r</span><span className="kbd">t</span> rules/test
-                </div>
-              </div>
-            </>
-          ) : (
-            <>
-              <div className="inbox-list">
-                <form className="form dx-form" onSubmit={(e) => { e.preventDefault(); void runTest(); }} data-testid="dispatch-test-form">
-                  <label className="field">
-                    <span>Task description</span>
-                    <textarea ref={describe} rows={8} value={description} aria-label="Task description" onChange={(e) => setDescription(e.target.value)}
-                      placeholder="The task as it would be briefed to a worker." />
-                  </label>
-                  <div className="hint-line" data-testid="dispatch-test-scope">
-                    {dirty ? "Tests the rules as edited here. Nothing is saved or dispatched." : "Tests the saved rules. Nothing is dispatched."}
-                  </div>
-                  {dirty && issues.length > 0 && <div className="field-error">Fix what is marked in the rules before testing them.</div>}
-                  <div className="form-actions">
-                    <button className="btn on" type="submit" disabled={testing || !description.trim() || (dirty && issues.length > 0)}>
-                      {testing ? "Testing…" : "Run test"}
-                    </button>
-                  </div>
-                </form>
-              </div>
-              <div className="inbox-detail">
-                {testErr ? <div className="empty bad" data-testid="dispatch-test-error">{testErr}</div>
-                  : test ? <TestResult t={test.result} draft={test.draft} rules={draft} />
-                  : <div className="empty">Describe a task to see the rule it matches and whether each candidate could run it now.</div>}
-                <div className="inbox-keys faint">
-                  <span className="kbd">⌘/Ctrl ↵</span> run the test · <span className="kbd">Esc</span> leave the box · <span className="kbd">r</span><span className="kbd">t</span> rules/test
-                </div>
-              </div>
-            </>
-          )}
+              </>
+            ) : (
+              <>
+                <FieldHint>A task no rule matches gets one of these.</FieldHint>
+                <Candidates label="Default candidates" list={draft.default} workers={workers} accounts={accounts} checks={checks}
+                  onChange={(list) => edit((d) => ({ ...d, default: list }))} />
+                <PickBy label="Default select" value={draft.default_select ?? null} unset="Not set (ordered)"
+                  hint="How a list of candidates is resolved where a rule does not say."
+                  onChange={(default_select) => edit((d) => ({ ...d, default_select }))} testid="dispatch-default-select" />
+                {mine("default").map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
+              </>
+            )}
+            {err && (
+              <FormError testid="dispatch-error">
+                {err}{stale && <> <Button kind="quiet" onClick={() => void load()}>Load the rules on main</Button></>}
+              </FormError>
+            )}
+          </div>
+          <Keys>
+            <Kbd keys="j" /><Kbd keys="k" /> move · <Kbd keys="e" /> edit · <Kbd keys="n" /> new rule · <Kbd keys="J" /><Kbd keys="K" /> reorder ·{" "}
+            <Kbd keys="x" /><Kbd keys="x" /> delete · <Kbd keys="⌘/Ctrl ↵" /> save · <Kbd keys="r" /><Kbd keys="t" /> rules/test
+          </Keys>
+        </div>
       </div>
-    </>
+    ) : (
+      <div className="grid gap-4 min-[860px]:grid-cols-[minmax(260px,1fr)_minmax(0,1.4fr)]">
+        <Form onSubmit={(e) => { e.preventDefault(); void runTest(); }} data-testid="dispatch-test-form">
+          <Field label="Task description">
+            <TextArea ref={describe} rows={8} value={description} aria-label="Task description" onChange={(e) => setDescription(e.target.value)}
+              placeholder="The task as it would be briefed to a worker." />
+          </Field>
+          <FieldHint>
+            <span data-testid="dispatch-test-scope">{dirty ? "Tests the rules as edited here. Nothing is saved or dispatched." : "Tests the saved rules. Nothing is dispatched."}</span>
+          </FieldHint>
+          {dirty && issues.length > 0 && <FieldError>Fix what is marked in the rules before testing them.</FieldError>}
+          <FormActions>
+            <Button kind="primary" type="submit" disabled={testing || !description.trim() || (dirty && issues.length > 0)}>
+              {testing ? "Testing…" : "Run test"}
+            </Button>
+          </FormActions>
+          <Keys><Kbd keys="⌘/Ctrl ↵" /> run the test · <Kbd keys="Esc" /> leave the box · <Kbd keys="r" /><Kbd keys="t" /> rules/test</Keys>
+        </Form>
+        <div className="min-w-0">
+          {testErr ? <FormError testid="dispatch-test-error">{testErr}</FormError>
+            : test ? <TestResult t={test.result} draft={test.draft} rules={draft} />
+            : <p className="m-0 font-sans text-control text-dim">Describe a task to see the rule it matches and whether each candidate could run it now.</p>}
+        </div>
+      </div>
+    );
+
+  if (pid) return <div className="flex flex-col gap-4" data-testid="dispatch-editor">{toolbar}{body}</div>;
+  return (
+    <div className="screen min-h-0 flex-1 overflow-y-auto">
+      <div className="mx-auto flex max-w-[1100px] flex-col gap-4 px-6 pt-5 pb-16" data-testid="dispatch-editor">
+        <div className="flex flex-col gap-1">
+          <h1 className="m-0 font-sans text-[20px] font-semibold text-fg">Dispatch</h1>
+          <p className="m-0 font-sans text-s text-dim">The rules every project follows until it has its own, and each harness's default model and effort.</p>
+        </div>
+        {toolbar}
+        {body}
+      </div>
+    </div>
   );
 }
 
 /** The Copy from… value for the default rules. */
 const DEFAULTS = "\u0000defaults";
+
+function Keys({ children }: { children: React.ReactNode }) {
+  return <div className="flex flex-wrap items-center gap-1 font-sans text-xs text-dim">{children}</div>;
+}
+
+function RuleRow({ on, onClick, n, title, sub, fix, candidates }: {
+  on: boolean; onClick: () => void; n?: number; title: React.ReactNode; sub: string; fix: boolean; candidates: number;
+}) {
+  return (
+    <button type="button" onClick={onClick} data-testid="dispatch-row" aria-current={on ? "true" : undefined}
+      className={cx(
+        "flex cursor-pointer flex-col gap-0.5 border-0 border-b border-line bg-transparent px-3 py-2 text-left font-sans last:border-b-0",
+        "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
+        on ? "bg-selection-strong" : "hover:bg-selection",
+      )}>
+      <span className="flex items-center gap-2 text-control text-fg">
+        {n !== undefined && <span className="font-mono text-xs text-dim">{n}</span>}
+        <span className="min-w-0 flex-1 truncate">{title}</span>
+        {fix && <Badge tone="accent">Fix</Badge>}
+      </span>
+      <span className="flex items-center gap-2 text-s text-dim">
+        <span className="min-w-0 flex-1 truncate">{sub}</span>
+        <span className="shrink-0 font-mono text-xs tabular-nums">{candidates} candidate{candidates === 1 ? "" : "s"}</span>
+      </span>
+    </button>
+  );
+}
+
+/** How a list of candidates is resolved: the first that can run, or the one with the most quota. */
+function PickBy({ label, value, unset, hint, onChange, testid }: {
+  label: string; value: DispatchSelect | null; unset: string; hint?: string; onChange: (v: DispatchSelect | null) => void; testid?: string;
+}) {
+  return (
+    <Field group label={label} hint={[hint, value === "quota-balanced" ? "The candidate with the most quota to spend." : value === "ordered" ? "The first candidate that can run." : undefined]}>
+      <SegmentedControl label={label} value={value ?? "unset"} testid={testid}
+        onChange={(v) => onChange(v === "unset" ? null : v as DispatchSelect)}
+        segments={[{ value: "unset", label: unset }, { value: "ordered", label: "Ordered" }, { value: "quota-balanced", label: "Quota-balanced" }]} />
+    </Field>
+  );
+}
 
 /** Where the rules come from, and the way back to the defaults. */
 function Origin({ saved, copied, armed, busy, onReset }: {
@@ -423,21 +435,21 @@ function Origin({ saved, copied, armed, busy, onReset }: {
   const resettable = isDefaults ? !saved.shipped : !follows;
   const n = saved.projects?.length ?? 0;
   return (
-    <div className="dx-note dx-origin small-text" data-testid="dispatch-origin">
-      {copied && <div className="pill yellow" data-testid="dispatch-copied">Copied from {copied}. Save to keep them.</div>}
+    <div className="flex flex-col items-start gap-2 font-sans text-s text-dim" data-testid="dispatch-origin">
+      {copied && <Badge tone="accent" testid="dispatch-copied">Copied from {copied}. Save to keep them.</Badge>}
       <div>
         {isDefaults
           ? <>{saved.shipped ? "Quark's recommended tiers, with candidates from the harnesses on this computer. Save to make them your own. " : "Your app-wide rules. "}
               Every project follows them until you save rules for it. {n === 1 ? "1 project follows them." : `${n} projects follow them.`}</>
           : follows
-            ? <>This project follows the app-wide rules in <a href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a>. Saving changes here gives it rules of its own.</>
-            : <>This project has its own rules. Reset to defaults to follow the app-wide rules in <a href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a> again.</>}
+            ? <>This project follows the app-wide rules in <a className="text-link" href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a>. Saving changes here gives it rules of its own.</>
+            : <>This project has its own rules. Reset to defaults to follow the app-wide rules in <a className="text-link" href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a> again.</>}
       </div>
       {resettable && (
-        <button type="button" className={"btn" + (armed ? " danger" : "")} disabled={busy} onClick={onReset} data-testid="dispatch-reset"
+        <Button kind={armed ? "danger" : "secondary"} disabled={busy} onClick={onReset} data-testid="dispatch-reset"
           title={isDefaults ? "Forget your app-wide rules and use Quark's recommended tiers" : "Drop this project's own rules; the change is committed and kept in its history"}>
           {armed ? "Press again to confirm" : isDefaults ? "Restore recommended tiers" : "Reset to defaults"}
-        </button>
+        </Button>
       )}
     </div>
   );
@@ -454,7 +466,7 @@ function floorWords(f: DispatchFloor) {
   return `${f.provider ? f.provider + " " : ""}${f.scope} below ${f.min_percent}%`;
 }
 
-const FLOOR_SCOPES = ["all_models", "all_products"];
+const FLOOR_SCOPES: [string, string][] = [["all_models", "all models"], ["all_products", "all products"]];
 
 /** A candidate's quota floor: below `min_percent` left at `scope`, dispatch skips the candidate. */
 function QuotaFloor({ label, floor, onChange }: {
@@ -462,23 +474,24 @@ function QuotaFloor({ label, floor, onChange }: {
 }) {
   if (!floor) {
     return (
-      <div className="dx-issue dx-floor">
-        <button type="button" className="btn" aria-label={`Add ${label.toLowerCase()} quota floor`}
-          onClick={() => onChange({ scope: "all_models", min_percent: 15 })}>Add quota floor</button>
+      <div>
+        <Button kind="quiet" aria-label={`Add ${label.toLowerCase()} quota floor`}
+          onClick={() => onChange({ scope: "all_models", min_percent: 15 })}><Icon name="plus" /> Quota floor</Button>
       </div>
     );
   }
+  const scopes = FLOOR_SCOPES.some(([v]) => v === floor.scope) ? FLOOR_SCOPES : [...FLOOR_SCOPES, [floor.scope, floor.scope] as [string, string]];
   return (
-    <div className="dx-issue dx-floor small-text" data-testid="dispatch-floor">
-      <span className="faint">Skip when quota left at</span>
-      <select value={floor.scope} aria-label={`${label} floor scope`} onChange={(e) => onChange({ ...floor, scope: e.target.value })}>
-        {[...new Set([...FLOOR_SCOPES, floor.scope])].map((x) => <option key={x} value={x}>{x}</option>)}
-      </select>
-      <span className="faint">is below</span>
-      <input type="number" min={0} max={100} step={1} value={floor.min_percent} aria-label={`${label} floor percent`}
+    <div className="flex flex-wrap items-center gap-2 font-sans text-control text-fg" data-testid="dispatch-floor">
+      <span>Skip it when quota left for</span>
+      <Select value={floor.scope} aria-label={`${label} floor scope`} className="w-36" onValueChange={(scope) => onChange({ ...floor, scope })}>
+        {scopes.map(([v, words]) => <option key={v} value={v}>{words}</option>)}
+      </Select>
+      <span>is below</span>
+      <TextInput mono inputMode="numeric" className="w-16" value={floor.min_percent} aria-label={`${label} floor percent`}
         onChange={(e) => onChange({ ...floor, min_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)) })} />
-      <span className="faint">%</span>
-      <button type="button" className="btn" aria-label={`Remove ${label.toLowerCase()} quota floor`} onClick={() => onChange(null)}>×</button>
+      <span>%</span>
+      <IconButton label={`Remove ${label.toLowerCase()} quota floor`} onClick={() => onChange(null)}><Icon name="close" /></IconButton>
     </div>
   );
 }
@@ -490,51 +503,58 @@ function Candidates({ label, list, workers, accounts, checks, onChange }: {
 }) {
   const set = (i: number, p: DispatchProfile) => onChange(list.map((x, j) => (j === i ? p : x)));
   return (
-    <fieldset className="field" data-testid="dispatch-candidates">
-      <span>{label}</span>
+    <Field group label={label} testid="dispatch-candidates" hint="Tried in order; the first that can run gets the task, unless the rule picks by quota.">
       {list.map((c, i) => {
         const h = workers.find((x) => x.id === c.harness);
         const pools = poolsFor(accounts, c.harness);
         const check = checks[profileKey(c)];
         const n = `Candidate ${i + 1}`;
         return (
-          <div className="dx-cand" key={i} data-testid="dispatch-candidate">
-            <div className="dx-cand-row">
-              <span className="faint mono dx-n">{i + 1}</span>
-              <select value={c.harness} aria-label={`${n} harness`}
+          <div className="flex flex-col gap-2.5 rounded-m border border-line bg-surface-1 p-3" key={i} data-testid="dispatch-candidate">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="w-4 font-mono text-xs text-dim">{i + 1}</span>
+              <Select value={c.harness} aria-label={`${n} harness`} className="w-40"
                 // Another harness takes other models and efforts, and has its own pools.
-                onChange={(e) => set(i, { harness: e.target.value })}>
+                onValueChange={(v) => set(i, { harness: v })}>
                 {!h && <option value={c.harness}>{c.harness || "Pick a harness"}</option>}
                 {workers.map((x) => <option key={x.id} value={x.id}>{x.name}{x.install.installed ? "" : " (not installed)"}</option>)}
-              </select>
-              {h?.models.selection === "automatic" ? <span className="faint small-text dx-auto">picks its own model</span> : (
-                <input value={c.model ?? ""} aria-label={`${n} model`} onChange={(e) => set(i, { ...c, model: e.target.value })}
+              </Select>
+              {h?.models.selection === "automatic" ? <span className="font-sans text-s text-dim">picks its own model</span> : (
+                <TextInput mono className="min-w-0 flex-[1_1_160px]" value={c.model ?? ""} aria-label={`${n} model`} onChange={(e) => set(i, { ...c, model: e.target.value })}
                   placeholder={h?.models.selection === "provider_qualified" ? "provider/model" : "Model (optional)"} />
               )}
-              <select value={c.effort ?? ""} aria-label={`${n} effort`} onChange={(e) => set(i, { ...c, effort: e.target.value || null })}>
+              <Select value={c.effort ?? ""} aria-label={`${n} effort`} className="w-36" onValueChange={(v) => set(i, { ...c, effort: v || null })}>
                 <option value="">Default effort</option>
                 {[...new Set([...(h?.efforts ?? []), ...(c.effort ? [c.effort] : [])])].map((x) => <option key={x} value={x}>{x}</option>)}
-              </select>
-              <select value={c.pool ?? ""} aria-label={`${n} account pool`} onChange={(e) => set(i, { ...c, pool: e.target.value || null })}>
+              </Select>
+              <Select value={c.pool ?? ""} aria-label={`${n} account pool`} className="w-40" onValueChange={(v) => set(i, { ...c, pool: v || null })}>
                 <option value="">Default account</option>
                 {[...new Set([...pools, ...(c.pool ? [c.pool] : [])])].map((p) => <option key={p} value={p}>Pool: {p}</option>)}
-              </select>
-              <button type="button" className="btn" aria-label={`Move ${n.toLowerCase()} up`} disabled={i === 0} onClick={() => onChange(move(list, i, -1))}>↑</button>
-              <button type="button" className="btn" aria-label={`Move ${n.toLowerCase()} down`} disabled={i === list.length - 1} onClick={() => onChange(move(list, i, 1))}>↓</button>
-              <button type="button" className="btn" aria-label={`Remove ${n.toLowerCase()}`} onClick={() => onChange(list.filter((_, j) => j !== i))}>×</button>
+              </Select>
+              <span className="ml-auto flex items-center">
+                <IconButton label={`Move ${n.toLowerCase()} up`} disabled={i === 0} onClick={() => onChange(move(list, i, -1))}><Icon name="arrow-up" /></IconButton>
+                <IconButton label={`Move ${n.toLowerCase()} down`} disabled={i === list.length - 1} onClick={() => onChange(move(list, i, 1))}><Icon name="arrow-down" /></IconButton>
+                <IconButton label={`Remove ${n.toLowerCase()}`} onClick={() => onChange(list.filter((_, j) => j !== i))}><Icon name="close" /></IconButton>
+              </span>
             </div>
             <QuotaFloor label={n} floor={c.floor ?? null} onChange={(floor) => set(i, { ...c, floor })} />
-            {check?.errors.map((x) => <div className="field-error dx-issue" key={x.field + x.code} data-testid="dispatch-issue">{x.message}</div>)}
-            {check?.warnings.map((x) => <div className="hint-line dx-issue" key={x.field + x.code}>{x.message}</div>)}
-            {h && !h.install.installed && <div className="hint-line dx-issue">{h.name} is not installed: <span className="mono">{h.install.install_hint}</span></div>}
+            {check?.errors.map((x) => <div key={x.field + x.code} data-testid="dispatch-issue"><FieldError>{x.message}</FieldError></div>)}
+            {check?.warnings.map((x) => <FieldHint key={x.field + x.code}>{x.message}</FieldHint>)}
+            {h && !h.install.installed && <FieldHint>{h.name} is not installed: <span className="mono">{h.install.install_hint}</span></FieldHint>}
           </div>
         );
       })}
-      <button type="button" className="btn add" data-testid="dispatch-add-candidate"
-        onClick={() => onChange([...list, { harness: (workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "" }])}>Add candidate</button>
-    </fieldset>
+      <div>
+        <Button data-testid="dispatch-add-candidate"
+          onClick={() => onChange([...list, { harness: (workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "" }])}><Icon name="plus" /> Add candidate</Button>
+      </div>
+    </Field>
   );
 }
+
+const Mark = ({ ok }: { ok: boolean }) => (
+  <span className={ok ? "text-green" : "text-red"} aria-label={ok ? "passed" : "failed"} role="img">{ok ? "✓" : "✗"}</span>
+);
 
 /** What the rules would do with the description: the matched rule, then every candidate with its checks. */
 function TestResult({ t, draft, rules }: { t: DispatchTest; draft: boolean; rules: DispatchRulesDraft }) {
@@ -542,54 +562,59 @@ function TestResult({ t, draft, rules }: { t: DispatchTest; draft: boolean; rule
   const nameOf = (id: string) => (id === "default" ? "default" : rules.rules[Number(id.replace(/^rule_/, "")) - 1]?.name?.trim() || id);
   const passing = t.candidates.filter((c) => c.passed).length;
   return (
-    <div className="why dx-result" data-testid="dispatch-test-result">
-      <p className="why-summary" data-testid="dispatch-test-summary">{t.summary}</p>
-      <dl className="why-facts">
-        <dt>Rules</dt>
-        <dd>{draft ? <span className="pill yellow">as edited, not saved</span> : <span className="pill">saved</span>}</dd>
-        <dt>Matched rule</dt>
-        <dd data-testid="dispatch-test-rule">
-          {t.rule ? <><span className="pill accent">{nameOf(t.rule.id)}</span>{t.rule.when && <span className="faint"> {t.rule.when}</span>}</>
-            : <span className="faint">none: the coordinator would pick</span>}
+    <div className="flex flex-col gap-3 font-sans text-control" data-testid="dispatch-test-result">
+      <p className="m-0 text-fg" data-testid="dispatch-test-summary">{t.summary}</p>
+      <dl className="m-0 grid grid-cols-[max-content_1fr] items-center gap-x-4 gap-y-1.5">
+        <dt className="text-dim">Rules</dt>
+        <dd className="m-0">{draft ? <Badge tone="accent">As edited, not saved</Badge> : <Badge>Saved</Badge>}</dd>
+        <dt className="text-dim">Matched rule</dt>
+        <dd className="m-0 flex flex-wrap items-center gap-2" data-testid="dispatch-test-rule">
+          {t.rule ? <><Badge tone="accent">{nameOf(t.rule.id)}</Badge>{t.rule.when && <span className="text-dim">{t.rule.when}</span>}</>
+            : <span className="text-dim">none: the coordinator would pick</span>}
         </dd>
-        <dt>Decided by</dt>
-        <dd><span className="pill accent">{DECIDER[t.decided_by] ?? t.decided_by}</span></dd>
-        {t.chosen && <><dt>Would select</dt><dd className="mono" data-testid="dispatch-test-chosen">{profileLabel(t.chosen)}</dd></>}
-        <dt>Classifier</dt>
-        <dd>
-          {t.classifier.provider === "none" ? <span className="faint">none</span> : (
+        <dt className="text-dim">Decided by</dt>
+        <dd className="m-0"><Badge tone="accent">{DECIDER[t.decided_by] ?? t.decided_by}</Badge></dd>
+        {t.chosen && <><dt className="text-dim">Would select</dt><dd className="m-0 font-mono" data-testid="dispatch-test-chosen">{profileLabel(t.chosen)}</dd></>}
+        <dt className="text-dim">Classifier</dt>
+        <dd className="m-0">
+          {t.classifier.provider === "none" ? <span className="text-dim">none</span> : (
             <>
-              <span className="mono">{t.classifier.provider}</span>
-              {t.classifier.model && <span className="mono"> · {t.classifier.model}</span>}
+              <span className="font-mono">{t.classifier.provider}</span>
+              {t.classifier.model && <span className="font-mono"> · {t.classifier.model}</span>}
               {t.classifier.confidence != null && <> · {Math.round(t.classifier.confidence * 100)}% confidence</>}
             </>
           )}
         </dd>
       </dl>
-      <div className="gate" data-testid="dispatch-test-candidates">
-        <div className="gate-head"><b>Candidates</b><span className="faint">{passing} of {t.candidates.length} could start a worker now</span></div>
+      <div className="flex flex-col overflow-hidden rounded-m border border-line" data-testid="dispatch-test-candidates">
+        <div className="flex items-baseline gap-2 border-b border-line bg-surface-2 px-3 py-2">
+          <span className="font-semibold text-fg">Candidates</span>
+          <span className="text-s text-dim">{passing} of {t.candidates.length} could start a worker now</span>
+        </div>
         {t.candidates.map((c, i) => {
           const chosen = !!t.chosen && c.harness === t.chosen.harness && (c.model ?? null) === (t.chosen.model ?? null);
           return (
-            <div key={i} className="why-cand" data-testid="dispatch-test-candidate">
-              <span className={c.passed ? "green" : "red"} aria-label={c.passed ? "passed" : "failed"}>{c.passed ? "✓" : "✗"}</span>
-              <span className="mono">{profileLabel(c)}</span>
-              {c.pool && <span className="pill">pool {c.pool}</span>}
-              <span className="pill">{c.rule_name ?? nameOf(c.rule.id)}</span>
-              {chosen && <span className="pill accent">would be chosen</span>}
-              <span className={c.passed ? "" : "red"} data-testid="dispatch-test-reason">{c.reason}</span>
-              <ul className="dx-checks">
+            <div key={i} className="flex flex-col gap-1.5 border-b border-line px-3 py-2 last:border-b-0" data-testid="dispatch-test-candidate">
+              <div className="flex flex-wrap items-center gap-2">
+                <Mark ok={c.passed} />
+                <span className="font-mono">{profileLabel(c)}</span>
+                {c.pool && <Badge>pool {c.pool}</Badge>}
+                <Badge>{c.rule_name ?? nameOf(c.rule.id)}</Badge>
+                {chosen && <Badge tone="accent">Would be chosen</Badge>}
+                <span className={c.passed ? "text-fg" : "text-red"} data-testid="dispatch-test-reason">{c.reason}</span>
+              </div>
+              <ul className="m-0 flex list-none flex-col gap-0.5 pl-5 text-s">
                 {c.checks.map((k) => (
                   <li key={k.check} data-testid="dispatch-test-check">
-                    <span className={k.passed ? "green" : "red"} aria-label={k.passed ? "passed" : "failed"}>{k.passed ? "✓" : "✗"}</span>{" "}
-                    <span className="faint">{CHECKS[k.check] ?? k.check}</span> <span className="small-text">{k.detail}</span>
+                    <Mark ok={k.passed} />{" "}
+                    <span className="text-dim">{CHECKS[k.check] ?? k.check}</span> <span>{k.detail}</span>
                   </li>
                 ))}
               </ul>
             </div>
           );
         })}
-        {!t.candidates.length && <div className="empty">The rules list no candidates.</div>}
+        {!t.candidates.length && <p className="m-0 px-3 py-3 text-dim">The rules list no candidates.</p>}
       </div>
     </div>
   );

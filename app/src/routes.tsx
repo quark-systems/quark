@@ -1,6 +1,6 @@
 // What each route renders: one line per screen, keyed by its name in `ROUTES`
 // (nav.ts). TypeScript requires an entry for every route. Project screens sit under the
-// project header (its tabs); Dispatch and Automation are sections of Settings.
+// project header (its tabs); the old Dispatch and Automation links open those Settings groups.
 import React from "react";
 import { go, useRoute, type Route } from "./nav";
 import { Projects } from "./screens/Projects";
@@ -18,9 +18,8 @@ import { PullRequests } from "./screens/PullRequests";
 import { PullRequestView } from "./screens/PullRequestView";
 import { Accounts } from "./screens/Accounts";
 import { Hosts } from "./screens/Hosts";
-import { Settings } from "./screens/dashboard/Settings";
+import { SettingsPage } from "./screens/settings/SettingsPage";
 import { Metrics } from "./screens/dashboard/Metrics";
-import { Automation } from "./screens/dashboard/Automation";
 import { Overview } from "./screens/dashboard/Overview";
 import { Catalogue } from "./screens/Catalogue";
 import { Setup } from "./screens/Setup";
@@ -43,11 +42,11 @@ export const SCREENS: Screens = {
   memory: (r) => framed(r, r.project, <Memory key={r.project} project={r.project} id={r.id} />),
   library: (r) => framed(r, r.project, <Library key={r.project} project={r.project} slug={r.slug} />),
   artifact: (r) => framed(r, r.project, <Conversation key={r.project} id={r.project} artifact={r.slug} />),
-  dispatch: (r) => framed(r, r.project, <Dispatch key={r.project} project={r.project} />),
+  dispatch: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="dispatch" />),
   overview: (r) => framed(r, r.project, <Overview key={r.project} project={r.project} />),
-  settings: (r) => framed(r, r.project, <Settings key={r.project} project={r.project} />),
+  settings: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group={r.group} setting={r.setting} />),
   metrics: (r) => framed(r, r.project, <Metrics key={r.project} project={r.project} />),
-  automation: (r) => framed(r, r.project, <Automation key={r.project} project={r.project} />),
+  automation: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="notifications" />),
   task: (r) => <WorkerRoute key={r.id} id={r.id}>{(pid) => framed(r, pid, <Conversation key={pid} id={pid} worker={r.id} />)}</WorkerRoute>,
   inbox: (r) => <Inbox id={r.id} />,
   prs: () => <PullRequests />,

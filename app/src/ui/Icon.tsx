@@ -26,6 +26,14 @@ const PATHS = {
   plus: "M8 3v10M3 8h10",
   search: "M7 2.5a4.5 4.5 0 1 1 0 9 4.5 4.5 0 0 1 0-9zM10.25 10.25 13.5 13.5",
   library: "M2.5 2.5h2.5v11H2.5zM6.5 2.5H9v11H6.5zM10.25 3.25l2.4-.65 2.85 10.6-2.4.65z",
+  "id-card": "M2.5 3.5h11v9h-11zM5 6.5h3M5 9.5h6",
+  repository: "M4 2.5h8.5v11H4a1.5 1.5 0 0 1-1.5-1.5V4A1.5 1.5 0 0 1 4 2.5zM2.5 11.5A1.5 1.5 0 0 1 4 10h8.5M6 5.5h4",
+  compass: "M13.5 8a5.5 5.5 0 1 1-11 0a5.5 5.5 0 1 1 11 0zM10.25 5.75 9 9 5.75 10.25 7 7z",
+  fork: "M2.5 8h4l3-3.5h4M6.5 8l3 3.5h4M11.5 2.5l2 2-2 2M11.5 9.5l2 2-2 2",
+  "shield-check": "M8 2l5 2v4c0 3-2.2 5-5 6c-2.8-1-5-3-5-6V4zM5.75 8l1.5 1.5 3-3",
+  bell: "M4 11V7.5a4 4 0 0 1 8 0V11l1 1.5H3zM6.5 13.5a1.5 1.5 0 0 0 3 0",
+  "arrow-up": "M8 13V3M4 7l4-4 4 4",
+  "arrow-down": "M8 3v10M4 9l4 4 4-4",
 } as const;
 
 export type IconName = keyof typeof PATHS;

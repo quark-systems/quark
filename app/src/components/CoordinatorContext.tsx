@@ -90,14 +90,14 @@ export function ContextMeter({ cid, ctx, load }: { cid: string; ctx: Context | n
               <span>{agentParts(ctx, ", ")}{ctx.agent_config?.pool ? `, pool ${ctx.agent_config.pool}` : ""}</span>
               {ctx.switch && (switching(ctx.switch) || ctx.switch.state === "failed") &&
                 <span className="text-dim" data-testid="context-switch">{switchLine(ctx.switch)}</span>}
-              <a className="text-accent" href={href({ name: "settings", project: cid })}>Change agent</a>
+              <a className="text-accent" href={href({ name: "settings", project: cid, group: "coordinator", setting: "agent" })}>Change agent</a>
             </div>
             <div className="flex items-center gap-2">
               <Button disabled={busy || ctx.compacting !== "idle"} onClick={() => void compact()} data-testid="compact-now"
                 title="Compact without a wrap up first. Wrap up before if the conversation holds something unsaved.">
                 {busy ? "Asking…" : "Compact now"}
               </Button>
-              <a className={buttonClass("quiet")} href={href({ name: "settings", project: cid })}>Compaction settings</a>
+              <a className={buttonClass("quiet")} href={href({ name: "settings", project: cid, group: "coordinator", setting: "compaction" })}>Compaction settings</a>
             </div>
             {note && <span className="text-dim" role="status">{note}</span>}
           </Popover.Content>

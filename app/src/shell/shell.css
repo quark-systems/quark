@@ -83,21 +83,6 @@
 .ph-tab.on { background: var(--selection-strong); color: var(--fg); }
 .ph-settings { border: 1px solid var(--line-2); background: var(--surface-2); font-size: 12px; }
 .ph-settings.on { border-color: var(--accent); color: var(--fg); }
-/* Settings: one page, its sections listed down the left. */
-.settings-page { flex: 1; min-height: 0; display: flex; }
-.settings-sections { flex: none; width: 200px; display: flex; flex-direction: column; gap: 2px; padding: 16px 10px; border-right: 1px solid var(--line); background: var(--surface-1); overflow-y: auto; }
-.settings-back { padding: 0 10px 12px; font-size: 12px; color: var(--fg-dim); text-decoration: none; }
-.settings-back:hover { color: var(--fg); }
-.settings-title { padding: 0 10px 8px; font: 600 15px var(--sans); }
-.settings-section { display: block; padding: 8px 10px; border-radius: var(--radius-m); text-decoration: none; color: var(--fg-dim); }
-.settings-section:hover { background: var(--selection-subtle); color: var(--fg); }
-.settings-section.on { background: var(--selection-strong); color: var(--fg); }
-.settings-body { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
-@media (max-width: 720px) {
-  .settings-page { flex-direction: column; }
-  .settings-sections { width: auto; flex-direction: row; flex-wrap: wrap; border-right: none; border-bottom: 1px solid var(--line); padding: 6px 10px; }
-  .settings-back, .settings-title { display: none; }
-}
 
 /* The Agents tab: the coordinator in the middle, the project panel on the right (after Cursor's projects view). */
 .agents { --panel-default: 400px; flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(360px, 1fr) min(var(--project-panel-width, var(--panel-default)), calc(100% - 360px)); }

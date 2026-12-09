@@ -59,8 +59,11 @@ type ControlProps = { invalid?: boolean; mono?: boolean };
 
 /** The box every text control and select trigger shares. */
 export function controlClass({ invalid, mono }: ControlProps = {}, extra?: string) {
+  // Full width unless the caller sets a width; two width classes would fight by stylesheet order.
+  const sized = !!extra && /(^|\s)w-/.test(extra);
   return cx(
-    "box-border h-control w-full min-w-0 rounded-m border border-line-2 bg-surface-1 px-3 text-fg outline-none",
+    sized ? "" : "w-full",
+    "box-border h-control min-w-0 rounded-m border border-line-2 bg-surface-1 px-3 text-fg outline-none",
     "transition-[border-color,box-shadow] placeholder:text-faint enabled:hover:border-fg/20",
     "focus:border-accent focus:ring-3 focus:ring-accent-soft disabled:cursor-default disabled:opacity-55",
     "data-[state=open]:border-accent data-[state=open]:ring-3 data-[state=open]:ring-accent-soft",
@@ -71,15 +74,17 @@ export function controlClass({ invalid, mono }: ControlProps = {}, extra?: strin
 }
 
 /** A one-line text box. `mono` for paths, URLs and ids; `invalid` marks it red. */
-export function TextInput({ invalid, mono, className, ...props }: React.InputHTMLAttributes<HTMLInputElement> & ControlProps) {
-  return <input {...props} aria-invalid={invalid || undefined} className={controlClass({ invalid, mono }, className)} />;
-}
+export const TextInput = React.forwardRef<HTMLInputElement, React.InputHTMLAttributes<HTMLInputElement> & ControlProps>(
+  function TextInput({ invalid, mono, className, ...props }, ref) {
+    return <input ref={ref} {...props} aria-invalid={invalid || undefined} className={controlClass({ invalid, mono }, className)} />;
+  });
 
 /** A multi-line text box that grows by dragging its bottom edge only. */
-export function TextArea({ invalid, mono, className, ...props }: React.TextareaHTMLAttributes<HTMLTextAreaElement> & ControlProps) {
-  return <textarea {...props} aria-invalid={invalid || undefined}
-    className={controlClass({ invalid, mono }, cx("h-auto min-h-16 resize-y py-2 leading-normal", className))} />;
-}
+export const TextArea = React.forwardRef<HTMLTextAreaElement, React.TextareaHTMLAttributes<HTMLTextAreaElement> & ControlProps>(
+  function TextArea({ invalid, mono, className, ...props }, ref) {
+    return <textarea ref={ref} {...props} aria-invalid={invalid || undefined}
+      className={controlClass({ invalid, mono }, cx("h-auto min-h-16 resize-y py-2 leading-normal", className))} />;
+  });
 
 /** Radix reserves "" for "no value", so an option with value "" travels under this one. */
 const EMPTY = "\u0000empty";
@@ -99,15 +104,15 @@ function choicesOf(children: React.ReactNode): Choice[] {
 }
 
 /** A dropdown drawn like the text box beside it. Children are plain `<option>` elements. */
-export function Select({ value, onValueChange, children, disabled, invalid, className, ...aria }: {
+export function Select({ value, onValueChange, children, disabled, invalid, className, testid, ...aria }: {
   value: string; onValueChange: (v: string) => void; children: React.ReactNode; disabled?: boolean; invalid?: boolean;
-  className?: string; "aria-label"?: string;
+  className?: string; "aria-label"?: string; testid?: string;
 }) {
   const choices = choicesOf(children);
   const enc = (v: string) => (v === "" ? EMPTY : v);
   return (
     <RSelect.Root value={enc(value)} onValueChange={(v) => onValueChange(v === EMPTY ? "" : v)} disabled={disabled}>
-      <RSelect.Trigger {...aria} aria-invalid={invalid || undefined}
+      <RSelect.Trigger {...aria} aria-invalid={invalid || undefined} data-testid={testid}
         className={controlClass({ invalid }, cx("flex cursor-pointer items-center justify-between gap-2 text-left", className))}>
         <span className="min-w-0 truncate"><RSelect.Value /></span>
         <RSelect.Icon className="shrink-0 text-dim"><Chevron /></RSelect.Icon>
@@ -199,6 +204,6 @@ export function Toggle({ checked, onCheckedChange, disabled, label, testid }: {
 }
 
 /** A form-level message after submitting, e.g. the daemon refused the request. */
-export function FormError({ children }: { children: React.ReactNode }) {
-  return <div role="alert" className="rounded-m border border-red/40 bg-red/8 px-3 py-2 font-sans text-s text-danger-fg">{children}</div>;
+export function FormError({ children, testid }: { children: React.ReactNode; testid?: string }) {
+  return <div role="alert" data-testid={testid} className="rounded-m border border-red/40 bg-red/8 px-3 py-2 font-sans text-s text-danger-fg">{children}</div>;
 }

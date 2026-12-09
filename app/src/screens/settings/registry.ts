@@ -1,0 +1,134 @@
+// What a project's Settings holds: seven groups in the order a project is set up (who it is, what it
+// works on, who runs it, who gets each task, how work ships, how it reaches you, how it ends), and
+// every setting in them with the words search matches. The page renders each setting by its id;
+// this file is only the index, so the left list, search, suggestions and filters share one source.
+import type { IconName } from "../../ui";
+
+export type GroupId = "general" | "repositories" | "coordinator" | "dispatch" | "merging" | "notifications" | "lifecycle";
+
+export interface SettingsGroup {
+  id: GroupId;
+  label: string;
+  /** The question the group answers, shown beside its heading. */
+  question: string;
+  icon: IconName;
+  /** Other words for the group as a whole. */
+  keywords: string;
+}
+
+export interface SettingDef {
+  id: string;
+  group: GroupId;
+  /** Says what it does. */
+  title: string;
+  /** One line under the title. */
+  help: string;
+  /** Other words people search with: synonyms, old names, what it touches. */
+  keywords: string;
+  /** Changing it commits a file in the project repo, so it shows the "Commits to project repo" tag. */
+  commits?: boolean;
+  /** A whole editor rather than a row: in its group it fills the width; in search results it is a row
+   *  with a button that opens the group. */
+  wide?: boolean;
+}
+
+export const GROUPS: SettingsGroup[] = [
+  { id: "general", label: "General", question: "What is it called and how does it show?", icon: "id-card", keywords: "identity name look appearance" },
+  { id: "repositories", label: "Repositories", question: "What does it work on?", icon: "repository", keywords: "repo repos git code sources issues" },
+  { id: "coordinator", label: "Coordinator", question: "Who runs it?", icon: "compass", keywords: "agent model harness context captain" },
+  { id: "dispatch", label: "Dispatch", question: "Which agent gets each task?", icon: "fork", keywords: "workers routing assign rules" },
+  { id: "merging", label: "Verification and merging", question: "How does work ship?", icon: "shield-check", keywords: "merge merging ship gates checks pull request pr ci verify" },
+  { id: "notifications", label: "Notifications and automation", question: "When does it reach you, and what runs on its own?", icon: "bell", keywords: "notifications notify alerts away quiet triggers automation" },
+  { id: "lifecycle", label: "Hide, archive or delete", question: "How does it end?", icon: "archive", keywords: "lifecycle archive delete hide remove" },
+];
+
+export const SETTINGS: SettingDef[] = [
+  { id: "name", group: "general", title: "Name", help: "Only what you read changes; the workspace, issues and pull requests stay where they are.", keywords: "rename title" },
+  { id: "icon", group: "general", title: "Icon and colour", help: "How the left list and headers show this project.", keywords: "glyph color colour appearance symbol" },
+  { id: "persona", group: "general", title: "Persona", help: "Role names and labels the project reads with. It changes words, not what agents do.", keywords: "captain names labels voice nautical" },
+  { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
+
+  { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
+  { id: "issue-sync", group: "repositories", title: "Issue sync", help: "Which GitHub repositories trade issues with the project's Beads database, and which way.", keywords: "github issues beads tracker sync" },
+  { id: "github-token", group: "repositories", title: "GitHub token for worker hosts", help: "Workers on worker hosts clone, push and open pull requests with it. Kept in the Keychain, used by no other project.", keywords: "pat credential secret keychain auth push token" },
+
+  { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },
+  { id: "compaction", group: "coordinator", title: "Compact the conversation automatically", help: "Quark asks the coordinator to wrap up and save what it learned, then replaces its conversation with a summary.", keywords: "compaction context window summary tokens threshold percent" },
+
+  { id: "dispatch-rules", group: "dispatch", title: "Dispatch rules", help: "Tried in order; the first that matches a task picks its candidates.", keywords: "routing worker model assign tier candidates default test reset copy app-wide classifier quota floor", commits: true, wide: true },
+
+  { id: "delivery", group: "merging", title: "Delivery", help: "Chosen when the project was created.", keywords: "gated direct pull request pr" },
+  { id: "gates", group: "merging", title: "Verification gates", help: "What each source must pass before its pull request merges. The coordinator keeps them; ask it for a change.", keywords: "checks journeys tests ci verify project.yaml" },
+  { id: "holdout", group: "merging", title: "Holdout tests", help: "Hidden tests under holdout/<source> that run before a pull request can merge.", keywords: "hidden tests verify holdout", commits: true },
+  { id: "merge-when-green", group: "merging", title: "Merge pull requests when checks pass", help: "The coordinator merges this project's pull requests as soon as they are green.", keywords: "auto merge automerge merging standing approval green" },
+  { id: "merge-targets", group: "merging", title: "Merge into the base branch", help: "Per repository: pull requests based on an integration or release branch merge there, not only into the default branch.", keywords: "merging branches release integration targets stacked" },
+
+  { id: "away", group: "notifications", title: "What reaches you while away or quiet", help: "For each kind of event: wake the coordinator, tell you now, add it to the digest, or hold it for your return.", keywords: "notifications notify alerts afk quiet away posture policy digest interval" },
+  { id: "trigger-rules", group: "notifications", title: "Trigger rules", help: "When an event, a time or a command check fires: wake the coordinator, leave it a note, steer a worker or run a command.", keywords: "cron schedule automation webhook when then rules" },
+
+  { id: "hide", group: "lifecycle", title: "Hide from lists", help: "Leaves it out of the left list, All projects, decisions, the PR center and the palette. It keeps running.", keywords: "visibility hidden" },
+  { id: "archive", group: "lifecycle", title: "Archive or delete", help: "Archive stops its coordinator and workers and keeps everything. Delete removes what Quark keeps for it.", keywords: "stop pause remove destroy delete archive" },
+];
+
+export const groupOf = (id: GroupId) => GROUPS.find((g) => g.id === id)!;
+export const settingById = (id: string) => SETTINGS.find((s) => s.id === id);
+export const isGroup = (id: string | undefined): id is GroupId => !!id && GROUPS.some((g) => g.id === id);
+
+/** What the page knows about one setting's value, for the filters. */
+export interface SettingState {
+  /** Differs from what a new project starts with. */
+  changed?: boolean;
+  /** Something about it needs a look; the sentence says what. */
+  attention?: string | null;
+}
+
+export type Filter = "all" | "changed" | "attention" | "commits";
+
+export const FILTERS: { id: Filter; label: string }[] = [
+  { id: "all", label: "All" },
+  { id: "changed", label: "Changed" },
+  { id: "attention", label: "Needs attention" },
+  { id: "commits", label: "Commits to project repo" },
+];
+
+const norm = (s: string) => s.trim().toLowerCase();
+
+/** Whether a setting's title, help or keywords hold `query`. An empty query matches everything. */
+export function matches(def: SettingDef, query: string): boolean {
+  const q = norm(query);
+  return !q || `${def.title} ${def.help} ${def.keywords}`.toLowerCase().includes(q);
+}
+
+export function passes(def: SettingDef, state: SettingState | undefined, filter: Filter): boolean {
+  switch (filter) {
+    case "all": return true;
+    case "changed": return !!state?.changed;
+    case "attention": return !!state?.attention;
+    case "commits": return !!def.commits;
+  }
+}
+
+/** The settings shown for a query and a filter, in group order. */
+export function visible(query: string, filter: Filter, states: Record<string, SettingState>): SettingDef[] {
+  return SETTINGS.filter((d) => matches(d, query) && passes(d, states[d.id], filter));
+}
+
+export type Suggestion = { kind: "group"; group: SettingsGroup } | { kind: "setting"; setting: SettingDef };
+
+/** What the search box offers for `query`: groups whose name or words hold it, then settings, titles
+ *  first. With no query, the settings people look for most, plus any that need attention. */
+export function suggest(query: string, states: Record<string, SettingState>, limit = 6): Suggestion[] {
+  const q = norm(query);
+  if (!q) {
+    const attention = SETTINGS.filter((d) => states[d.id]?.attention);
+    const common = ["merge-when-green", "agent", "away", "dispatch-rules"].map((id) => settingById(id)!);
+    return [...new Set([...attention, ...common])].slice(0, limit).map((setting) => ({ kind: "setting", setting }));
+  }
+  const groups = GROUPS.filter((g) => `${g.label} ${g.keywords}`.toLowerCase().includes(q));
+  const inTitle = (d: SettingDef) => d.title.toLowerCase().includes(q);
+  const settings = SETTINGS.filter((d) => matches(d, q)).sort((a, b) => Number(inTitle(b)) - Number(inTitle(a)));
+  return [
+    ...groups.map((group): Suggestion => ({ kind: "group", group })),
+    ...settings.map((setting): Suggestion => ({ kind: "setting", setting })),
+  ].slice(0, limit);
+}

@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -216,6 +216,60 @@ export const CATALOGUE: CatalogueEntry[] = [
     example: () => <SegmentedExample />,
   },
   {
+    name: "Badge",
+    when: "Stick one or two words to a title: Changed, Commits to project repo, Unsaved changes. Not a button and not a count (use CountBadge).",
+    contract: "children is the words; tone neutral (default), accent for news or a change, agent for something an agent did.",
+    example: () => <div className="cat-inline"><Badge>Commits to project repo</Badge><Badge tone="accent">Changed</Badge><Badge tone="agent">Proposed</Badge></div>,
+  },
+  {
+    name: "FilterChip",
+    when: "Narrow a list to one slice of it, with how many are in each: All, Changed, Needs attention. One is selected at a time.",
+    contract: "label; count (tabular, optional); selected (aria-pressed); onClick. Put the chips in a role=group with an aria-label.",
+    example: () => <FilterChipExample />,
+  },
+  {
+    name: "SearchBox",
+    when: "Search a page and jump to what it finds, as on Settings. For running commands use the palette.",
+    contract: "value, onChange; label names it; suggestions ({ id, kind?, label, detail? }) show while it has focus, filtered by the caller; onPick(id). Arrow keys move, Enter picks the highlighted (first by default), Escape closes then clears.",
+    example: () => <SearchBoxExample />,
+  },
+  {
+    name: "SectionNav",
+    when: "List a page's sections down its left side, each a link with an icon, as Settings does with its groups.",
+    contract: "label names the nav; items ({ id, label, icon, href, count?, marked?, markLabel? }); current is the selected id or null; onPick runs on click before the link is followed.",
+    example: () => <SectionNavExample />,
+  },
+  {
+    name: "SettingGroup",
+    when: "Head one group of settings: an icon, a name and the question the group answers, with its rows in one box.",
+    contract: "title, question?, icon?; children are SettingRows, divided by lines; id is the anchor a link scrolls to.",
+    example: () => (
+      <div style={{ width: 520 }}>
+        <SettingGroup title="Verification and merging" question="How does work ship?" icon="shield-check">
+          <SettingRow title="Merge pull requests when checks pass" help="The coordinator merges this project's pull requests as soon as they are green." control={<ToggleSample bare />} />
+          <SettingRow title="Holdout tests" help="Hidden tests that run before a pull request can merge." tags={<Badge>Commits to project repo</Badge>} />
+        </SettingGroup>
+      </div>
+    ),
+  },
+  {
+    name: "SettingRow",
+    when: "One setting: what it does, one line of help, its control on the right and anything wider under it.",
+    contract: "title, help?, control?, children? (a list or form under the title), tags? (Badges, a problem), query marks the search match in the title, focused scrolls to it and outlines it (after a jump).",
+    example: () => (
+      <div style={{ width: 520 }} className="rounded-m border border-line bg-surface-1">
+        <SettingRow title="Compact the conversation automatically" query="compact" focused={false} help="Quark asks the coordinator to wrap up first."
+          tags={<Badge tone="accent">Changed</Badge>} control={<ToggleSample bare />} />
+      </div>
+    ),
+  },
+  {
+    name: "Highlight",
+    when: "Mark where a search matched inside a title or suggestion.",
+    contract: "text; query (case ignored, the first match is marked).",
+    example: () => <span><Highlight text="Merge pull requests when checks pass" query="checks" /></span>,
+  },
+  {
     name: "StatusDot",
     when: "Mark the state of a worker, project or item with one of the glossary's state words.",
     contract: "tone: busy | needs-you | ready | failed | parked | idle; label overrides the spoken name. Color is never the only cue: pair it with words in the row.",
@@ -424,7 +478,40 @@ export const CATALOGUE: CatalogueEntry[] = [
   },
 ];
 
-function ToggleSample() {
+function ToggleSample({ bare }: { bare?: boolean }) {
   const [on, setOn] = useState(true);
+  if (bare) return <Toggle checked={on} onCheckedChange={setOn} label="Switch this setting" />;
   return <span className="cat-inline"><Toggle checked={on} onCheckedChange={setOn} label="Use this account" />{on ? "Enabled" : "Disabled"}</span>;
+}
+
+function FilterChipExample() {
+  const [f, setF] = useState("all");
+  const chips: [string, string, number][] = [["all", "All", 22], ["changed", "Changed", 5], ["attention", "Needs attention", 1]];
+  return <div className="cat-inline" role="group" aria-label="Show">{chips.map(([id, label, n]) => <FilterChip key={id} label={label} count={n} selected={f === id} onClick={() => setF(id)} />)}</div>;
+}
+
+function SearchBoxExample() {
+  const [q, setQ] = useState("");
+  const all = [
+    { id: "merging", kind: "Section", label: "Verification and merging", detail: "How does work ship?" },
+    { id: "merge-when-green", kind: "Setting", label: "Merge pull requests when checks pass", detail: "Verification and merging" },
+    { id: "away", kind: "Setting", label: "What reaches you while away or quiet", detail: "Notifications and automation" },
+  ];
+  const shown = all.filter((x) => x.label.toLowerCase().includes(q.trim().toLowerCase()))
+    .map((x) => ({ ...x, label: <Highlight text={x.label} query={q} /> }));
+  return <div style={{ width: 420 }}><SearchBox value={q} onChange={setQ} label="Search settings" placeholder="Search settings" suggestions={shown} suggestionsLabel="Jump to" onPick={() => setQ("")} /></div>;
+}
+
+function SectionNavExample() {
+  const [at, setAt] = useState("general");
+  return (
+    <div style={{ width: 240 }}>
+      <SectionNav label="Example sections" current={at} onPick={setAt} items={[
+        { id: "general", label: "General", icon: "id-card", href: "#/catalogue" },
+        { id: "repositories", label: "Repositories", icon: "repository", href: "#/catalogue" },
+        { id: "merging", label: "Verification and merging", icon: "shield-check", href: "#/catalogue", marked: true, markLabel: "Has changed settings" },
+        { id: "notifications", label: "Notifications and automation", icon: "bell", href: "#/catalogue", count: 2 },
+      ]} />
+    </div>
+  );
 }

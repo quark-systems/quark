@@ -4,6 +4,7 @@ import React, { useEffect, useState } from "react";
 import { api, ApiError, NotAvailable, Project, RepoMergeTarget } from "../api";
 import { addProject, useStore } from "../store";
 import { errText } from "../util";
+import { FormError, Toggle } from "../ui";
 
 export function MergeTargets({ project }: { project: Project }) {
   const connected = useStore((s) => s.connected);
@@ -29,25 +30,24 @@ export function MergeTargets({ project }: { project: Project }) {
     } finally { setBusy(null); }
   };
 
-  if (!repos) return err ? <div className="set-error" role="alert">{err}</div> : null;
-  if (!repos.length) return <p className="faint">This project has no repositories.</p>;
+  if (!repos) return err ? <FormError>{err}</FormError> : null;
+  if (!repos.length) return <p className="m-0 font-sans text-s text-dim">This project has no repositories.</p>;
   return (
-    <div className="set-stack" data-testid="merge-targets">
+    <div className="flex flex-col gap-2" data-testid="merge-targets">
       {repos.map((r) => {
         const main = r.default_branch ?? "the default branch";
         return (
-          <label key={r.name} className={"standing" + (r.any_branch ? " on" : "")} data-testid="merge-targets-repo"
+          <div key={r.name} className="flex items-center gap-2.5 font-sans text-control" data-testid="merge-targets-repo"
+            data-on={r.any_branch || undefined}
             title={r.path ? undefined : "No GitHub or GitLab remote, so Quark does not merge its pull requests"}>
-            <input type="checkbox" checked={r.any_branch} disabled={!r.path || busy !== null} onChange={() => void toggle(r)}
-              aria-label={`Merge pull requests for ${r.name} into branches other than ${main}`} />
-            <span className="switch" aria-hidden />
-            <span><span className="mono">{r.name}</span>{" "}
-              <span className="faint">{r.path ? `merges PRs into ${r.any_branch ? "any branch" : main + " only"}` : "has no remote to merge on"}</span>
-            </span>
-          </label>
+            <Toggle checked={r.any_branch} disabled={!r.path || busy !== null} onCheckedChange={() => void toggle(r)}
+              label={`Merge pull requests for ${r.name} into branches other than ${main}`} />
+            <span className="font-mono text-fg">{r.name}</span>{" "}
+            <span className="text-dim">{r.path ? `merges PRs into ${r.any_branch ? "any branch" : main + " only"}` : "has no remote to merge on"}</span>
+          </div>
         );
       })}
-      {err && <div className="set-error" role="alert">{err}</div>}
+      {err && <FormError>{err}</FormError>}
     </div>
   );
 }

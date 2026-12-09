@@ -23,11 +23,10 @@ export function HideProject({ project }: { project: Project }) {
   };
 
   return (
-    <div className="set-row" data-testid="hide-project">
+    <div className="flex items-center gap-2.5" data-testid="hide-project">
+      {err && <span className="font-sans text-s text-red" role="alert">{err}</span>}
       <Toggle checked={on} disabled={busy} onCheckedChange={(next) => void toggle(next)}
         label={`Hide ${project.name}`} testid="hide-project-toggle" />
-      <span>Hide this project</span>
-      {err && <span className="bad small-text" role="alert">{err}</span>}
     </div>
   );
 }

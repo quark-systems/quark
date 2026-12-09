@@ -35,6 +35,14 @@ export { Button, ButtonLink, IconButton, buttonClass } from "./button";
 export { controlClass } from "./form";
 export { cx } from "./cx";
 export type { ButtonKind } from "./button";
+export { FilterChip } from "./FilterChip";
+export { Badge } from "./Badge";
+export type { BadgeTone } from "./Badge";
+export { SectionNav } from "./SectionNav";
+export type { SectionNavItem } from "./SectionNav";
+export { SearchBox } from "./SearchBox";
+export type { SearchSuggestion } from "./SearchBox";
+export { Highlight, SettingGroup, SettingRow } from "./SettingRow";
 
 /** A small round dot for one of the glossary's state words. Busy pulses with a halo. */
 export function StatusDot({ tone, label }: { tone: Tone; label?: string }) {

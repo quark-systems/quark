@@ -5,7 +5,7 @@ import { taskTone } from "./tone";
 
 describe("component catalogue", () => {
   it("has exactly one entry per shared component", () => {
-    const components = Object.entries(ui).filter(([n, v]) => typeof v === "function" && /^[A-Z]/.test(n)).map(([n]) => n).sort();
+    const components = Object.entries(ui).filter(([n, v]) => (typeof v === "function" || (typeof v === "object" && v !== null && "$$typeof" in v)) && /^[A-Z]/.test(n)).map(([n]) => n).sort();
     expect(CATALOGUE.map((e) => e.name).sort()).toEqual(components);
   });
   it("says when to use each part and what it takes", () => {

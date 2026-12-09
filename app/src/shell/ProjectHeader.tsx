@@ -9,7 +9,7 @@ import { UnarchiveButton } from "../components/ProjectLifecycle";
 
 export type ProjectTab = "conversation" | "overview" | "work" | "issues" | "pulls" | "decisions" | "memory" | "library" | "metrics" | "settings";
 
-/** The tab a project route belongs to; Dispatch and Automation are sections of Settings. */
+/** The tab a project route belongs to; the older Dispatch and Automation links open Settings. */
 export function tabOf(route: Route): ProjectTab | null {
   switch (route.name) {
     case "project": case "task": case "artifact": return "conversation";
@@ -68,38 +68,12 @@ export function ProjectHeader({ project: pid, current }: { project: string; curr
   );
 }
 
-const SECTIONS = [
-  { name: "settings", label: "General" },
-  { name: "dispatch", label: "Dispatch" },
-  { name: "automation", label: "Automation" },
-] as const;
-
-/** Settings is one page; General, Dispatch and Automation are its sections. */
-export function SettingsSections({ project, current }: { project: string; current: (typeof SECTIONS)[number]["name"] }) {
-  return (
-    <nav className="settings-sections" aria-label="Settings">
-      <a className="settings-back" href={href({ name: "project", id: project })}><span aria-hidden="true">‹ </span>Back to Agents</a>
-      <span className="settings-title">Settings</span>
-      {SECTIONS.map((s) => (
-        <a key={s.name} href={href({ name: s.name, project })} className={"settings-section" + (s.name === current ? " on" : "")}
-          aria-current={s.name === current ? "page" : undefined} data-testid={`nav-${s.name === "settings" ? "general" : s.name}`}>{s.label}</a>
-      ))}
-    </nav>
-  );
-}
-
-/** A project screen under its header; Settings is a page with its sections listed on the left. */
+/** A project screen under its header. */
 export function ProjectFrame({ route, project, children }: { route: Route; project: string; children: React.ReactNode }) {
-  const tab = tabOf(route)!;
   return (
     <>
-      <ProjectHeader project={project} current={tab} />
-      {tab === "settings" ? (
-        <div className="settings-page">
-          <SettingsSections project={project} current={route.name as "settings" | "dispatch" | "automation"} />
-          <div className="settings-body">{children}</div>
-        </div>
-      ) : children}
+      <ProjectHeader project={project} current={tabOf(route)!} />
+      {children}
     </>
   );
 }

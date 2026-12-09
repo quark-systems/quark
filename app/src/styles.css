@@ -428,17 +428,15 @@ a.side-item { text-decoration: none; }
 .coord-head > .coord-title { flex: 0 1 auto; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px; margin-right: 4px; }
 .coord-name { font-weight: 600; font-size: 14px; line-height: 18px; }
 .coord-title .coord-agent { font-family: var(--mono); font-size: 11px; line-height: 15px; }
-.coord-head .ui-btn, .coord-head .persona-picker select { height: var(--coord-control); }
+.coord-head .ui-btn, .coord-head .persona-picker > button { height: var(--coord-control); }
 .coord-head .command-run { height: var(--coord-control); }
 .coord-head .coord-meter { padding: 0 8px; font-size: 12px; }
-.coord-head .persona-picker { display: inline-flex; align-items: center; height: var(--coord-control); }
 .coord-status { display: inline-flex; align-items: center; gap: 6px; height: var(--coord-control); padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; background: var(--bg-2); color: var(--fg-dim); }
 .coord-status-dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .coord-status.busy { background: color-mix(in srgb, var(--blue) 14%, transparent); color: var(--blue); }
 .coord-status.busy .spinner { border-color: color-mix(in srgb, var(--blue) 35%, transparent); border-top-color: var(--blue); }
 .coord-status.ok { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
 .coord-status.warn { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); }
-.coord-head .persona-picker .faint { display: none; }
 @container (max-width: 620px) { .coord-head .coord-meter, .coord-title .coord-agent { display: none; } }
 @container (max-width: 520px) { .coord-head .persona-picker { display: none; } }
 .panel-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); }
@@ -704,25 +702,10 @@ details.why-record > summary.why-head { cursor: pointer; }
 .brief-full > summary { cursor: pointer; font-size: 12px; margin-bottom: 6px; }
 .brief-launch { margin: 0; padding: 8px 10px; background: var(--bg-inset); border: 1px solid var(--line); border-radius: 6px; font: 11.5px/1.45 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 
-/* Dispatch rule editor (J9) */
+/* Harness defaults on the app-wide Dispatch page */
 .dx-wide { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; gap: 10px; }
-.dx-row { width: 100%; text-align: left; background: none; cursor: pointer; font: inherit; color: inherit; }
-.dx-add { margin: 6px 4px; }
-.dx-note { margin-top: auto; padding: 8px 10px; }
-.dx-note.dx-origin { margin: 0 0 6px; display: flex; flex-direction: column; align-items: flex-start; gap: 6px; border-bottom: 1px solid var(--line); }
-.dx-copy { max-width: 180px; }
 .form.dx-form { max-width: 900px; margin: 0; padding: 18px 22px; gap: 14px; }
-.inbox-list .form.dx-form { padding: 10px; }
-.dx-form .d-actions { margin-top: 0; }
-.dx-cand { display: flex; flex-direction: column; gap: 2px; }
 .dx-cand-row { display: grid; grid-template-columns: 14px minmax(110px, 1.1fr) minmax(110px, 1.3fr) minmax(96px, .8fr) minmax(110px, .9fr) auto auto auto; gap: 6px; align-items: center; }
-.dx-cand-row input { font-family: var(--mono); font-size: 12px; }
-.dx-issue { padding: 0 0 0 20px; }
-.dx-floor { display: flex; align-items: center; gap: 6px; }
-.dx-floor input { width: 64px; font-family: var(--mono); font-size: 12px; }
-.dx-result { max-width: 900px; }
-.dx-checks { flex-basis: 100%; list-style: none; margin: 2px 0 0; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 1px; font-size: 12px; overflow-wrap: anywhere; }
-.dx-row .meta > span { white-space: nowrap; }
 
 /* The coordinator header's agent line and context meter (components/CoordinatorContext.tsx). */
 .coord-agent { color: var(--fg-faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }

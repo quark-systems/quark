@@ -110,7 +110,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
             </Command.Group>
             <Command.Group heading="Dispatch">
               {listed.map((p) => (
-                <Command.Item key={p.id} value={`dispatch rules agents ${p.name} ${p.id}`} onSelect={() => pick(() => go({ name: "dispatch", project: p.id }))}>
+                <Command.Item key={p.id} value={`dispatch rules agents ${p.name} ${p.id}`} onSelect={() => pick(() => go({ name: "settings", project: p.id, group: "dispatch" }))}>
                   <span className="ellipsis">Dispatch: {p.name}</span>
                 </Command.Item>
               ))}

@@ -71,7 +71,7 @@ function RecordView({ r, latest, projectId }: { r: DispatchRecord; latest: boole
         <dt>Rule</dt>
         <dd>
           {r.rule ? <><span className="mono">{r.rule.id}</span>{r.rule.when && <span className="faint"> · {r.rule.when}</span>}</> : <span className="faint">none matched</span>}
-          {projectId && <> · <a href={href({ name: "dispatch", project: projectId })} data-testid="why-edit-rule">{r.rule ? "Edit this rule" : "Edit the rules"}</a></>}
+          {projectId && <> · <a href={href({ name: "settings", project: projectId, group: "dispatch" })} data-testid="why-edit-rule">{r.rule ? "Edit this rule" : "Edit the rules"}</a></>}
         </dd>
         <dt>Classifier</dt>
         <dd data-testid="why-classifier">

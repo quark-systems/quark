@@ -195,7 +195,7 @@ function BeadsStrip({ b, onNew }: { b: BeadsStatus; onNew: () => void }) {
       </span>
       {activeRules(b).length > 0
         ? <button type="button" className="btn" onClick={() => void sync()} disabled={busy}>{busy ? "Syncing…" : "Sync now"}</button>
-        : <a className="btn" href={href({ name: "settings", project: b.project_id })} data-testid="beads-sync-settings">Sync settings</a>}
+        : <a className="btn" href={href({ name: "settings", project: b.project_id, group: "repositories", setting: "issue-sync" })} data-testid="beads-sync-settings">Sync settings</a>}
       <button type="button" className="btn primary" onClick={onNew} title="New issue (n)">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
         New issue

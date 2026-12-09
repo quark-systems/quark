@@ -16,11 +16,11 @@ export const ROUTES = {
   memory: "p/:project/memory/:id?", // the Project's memory, optionally with one proposal or entry selected
   library: "p/:project/library/:slug?", // the Project's library: its artifacts, or one of them at full width
   artifact: "p/:project/a/:slug", // one artifact, open in its project's Agents tab beside the coordinator
-  dispatch: "p/:project/dispatch", // Settings › Dispatch: the dispatch rules: edit, save, test
+  dispatch: "p/:project/dispatch", // an older link to Settings › Dispatch
   overview: "p/:project/overview", // the Project dashboard's Overview tab: live status and what changed since you last looked
-  settings: "p/:project/settings", // Settings › General: every per-Project switch
+  settings: "p/:project/settings/:group?/:setting?", // Settings: one group of settings (General first), optionally with one setting outlined
   metrics: "p/:project/metrics", // the Project dashboard's Metrics tab: how the work has gone
-  automation: "p/:project/automation", // Settings › Automation: the inbox, trigger rules and away policy
+  automation: "p/:project/automation", // an older link to Settings › Notifications and automation
   task: "t/:id", // one worker, open in its project's Agents tab
   inbox: "inbox/:id?", // decisions inbox, optionally with one decision selected
   prs: "prs", // PR center

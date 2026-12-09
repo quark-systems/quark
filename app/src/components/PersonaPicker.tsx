@@ -2,7 +2,7 @@
 import { useEffect, useState } from "react";
 import { api, NotAvailable, PersonaList } from "../api";
 import { errText } from "../util";
-import "./PersonaPicker.css";
+import { Select } from "../ui";
 import { personaChanged, useProjectPersona } from "../persona";
 
 const DEFAULT = "";
@@ -29,14 +29,13 @@ export function PersonaPicker({ projectId }: { projectId: string }) {
   };
 
   return (
-    <label className="persona-picker small-text" title={current.fallback ?? "Role names and labels this Project uses"}>
-      <span className="faint">Persona</span>{" "}
-      <select value={current.project_override ?? DEFAULT} disabled={busy} data-testid="persona-picker"
-        onChange={(e) => void pick(e.target.value)} aria-label="Persona">
+    <span className="persona-picker flex items-center gap-2" title={current.fallback ?? "Role names and labels this Project uses"}>
+      {err && <span className="font-sans text-s text-red" role="alert">{err}</span>}
+      <Select value={current.project_override ?? DEFAULT} disabled={busy} testid="persona-picker" aria-label="Persona"
+        className="min-w-48" onValueChange={(v) => void pick(v)}>
         <option value={DEFAULT}>Default ({defaultName})</option>
         {list.packs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
-      </select>
-      {err && <span className="bad"> {err}</span>}
-    </label>
+      </Select>
+    </span>
   );
 }
