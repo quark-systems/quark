@@ -1114,6 +1114,21 @@ impl SideChats {
         blocking(move || s.add_side_chat_brief(&cid, intent, &ask, &body, update)).await
     }
 
+    /// A draft written as given, from a suggestion.
+    pub async fn write_brief(
+        &self,
+        id: &str,
+        intent: BriefIntent,
+        ask: &str,
+    ) -> Res<SideChatBrief> {
+        let (s, cid, ask) = (self.store.clone(), id.to_string(), ask.to_string());
+        blocking(move || {
+            let update = s.last_sent_side_chat_brief(&cid)?.is_some();
+            s.add_side_chat_brief(&cid, intent, &ask, &BriefBody::default(), update)
+        })
+        .await
+    }
+
     /// Sends a drafted brief as the person edited it.
     pub async fn send_brief(
         &self,

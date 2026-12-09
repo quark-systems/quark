@@ -7753,7 +7753,7 @@
         "tags": [
           "side-chats"
         ],
-        "summary": "Have the side chat draft a brief for the coordinator from the\nconversation: an update with only what changed when one was sent\nalready. The person edits it, then sends it with `:send`.",
+        "summary": "Have the side chat draft a brief for the coordinator from the\nconversation: an update with only what changed when one was sent\nalready. With `ask`, the draft is written as given instead (from a\nsuggestion). The person edits it, then sends it with `:send`.",
         "operationId": "draft",
         "parameters": [
           {
@@ -7766,6 +7766,17 @@
             }
           }
         ],
+        "requestBody": {
+          "description": "Optional",
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewBrief"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "201": {
             "content": {
@@ -15289,6 +15300,28 @@
             ],
             "format": "int64",
             "description": "The version it is on; defaults to the current one."
+          }
+        }
+      },
+      "NewBrief": {
+        "type": "object",
+        "description": "`POST /v1/side-chats/{id}/briefs`: with `ask`, a draft written as given\n(from a suggestion) instead of one the side chat drafts.",
+        "properties": {
+          "ask": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "intent": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BriefIntent"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         }
       },

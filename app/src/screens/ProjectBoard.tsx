@@ -24,6 +24,9 @@ import { dockMessage } from "../shell/Dock";
 import { BeadText } from "../ui/BeadText";
 import { Agents } from "./Agents";
 import type { Decision } from "../api";
+import { sideCommand } from "../sideChat";
+import { startChat } from "../components/sidechat/ChatsPanel";
+import type { SideChatAnchor } from "../api";
 
 const ALWAYS_SHOWN = new Set(["queued", "running", "needs_decision", "in_review", "done"]);
 
@@ -91,14 +94,14 @@ export function ProjectBoard({ id }: { id: string }) {
 }
 
 /** The Agents tab, the project's home: its coordinator in the middle and the project panel beside it. */
-export function Conversation({ id, worker, artifact }: { id: string; worker?: string; artifact?: string }) {
+export function Conversation({ id, worker, artifact, sideChat }: { id: string; worker?: string; artifact?: string; sideChat?: string }) {
   const project = useStore((s) => s.projects[id]);
   const connected = useStore((s) => s.connected);
   if (!project) return <Missing connected={connected} />;
   return (
     <>
       {project.status && project.status !== "ready" && <ProvisionBar project={project} />}
-      <Agents pid={id} worker={worker} artifact={artifact} />
+      <Agents pid={id} worker={worker} artifact={artifact} sideChat={sideChat} />
     </>
   );
 }
@@ -292,6 +295,17 @@ export function CoordinatorChat({ cid, welcome = false, about = null }: { cid: s
     const typedText = text.trim();
     const files = attach.items;
     if ((!typedText && !files.length) || attach.uploading) return;
+    // `/side <question>` discusses on the side: a side chat about what is open, never this conversation.
+    const side = files.length ? null : sideCommand(typedText);
+    if (side !== null) {
+      setErr(null);
+      setText("");
+      const anchor: SideChatAnchor | undefined = aboutOn
+        ? aboutOn.key.startsWith("artifact:") ? { kind: "artifact", id: aboutOn.key.slice(9), title: aboutOn.title } : { kind: "worker", id: aboutOn.key, title: aboutOn.title }
+        : undefined;
+      try { await startChat(cid, anchor, side); } catch (e) { setErr(errText(e)); setText(typedText); }
+      return;
+    }
     // A slash command is a request, not a message: it shows as its command card.
     const command = files.length ? null : fromSlash(typedText);
     if (command) return ask(command);

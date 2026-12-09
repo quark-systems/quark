@@ -8,6 +8,7 @@ import { ActivityEntry, ActivityKind, ActivityRef, api, Decision, MemoryProposal
 import { href } from "../nav";
 import { upsertMemoryProposal, useStore } from "../store";
 import { errText, savedUser } from "../util";
+import { Discuss } from "../components/sidechat/ChatsPanel";
 import {
   ActivityChip, ActivityDot, ActivityLog, ActivityLogItem, BeadMarkdown, BeadText, Button, CoordinatorMark, DecisionCard,
   railFor, SegmentedControl,
@@ -207,7 +208,7 @@ export function useActivityItems(pid: string, entries: ActivityEntry[], filter: 
             {r.kind === "issue" ? <BeadText text={r.id} project={pid} /> : r.label}
           </ActivityChip>
         ));
-      const card = decision && decision.state === "open" ? <DecisionCard d={decision} size="inline" />
+      const card = decision && decision.state === "open" ? <DecisionCard d={decision} size="inline" discuss={<Discuss pid={decision.project_id} anchor={{ kind: "decision", id: decision.id, title: decision.question }} />} />
         : memory && ["proposed", "triage"].includes(memory.state) ? <MemoryCard m={memory} />
         : undefined;
       return {

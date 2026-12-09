@@ -29,6 +29,7 @@ import { cx, StatusDot, taskTone, TONE_LABEL } from "../ui";
 import { useDraft } from "../drafts";
 import { useAttachments, withAttachments } from "../attachments";
 import { BeadText } from "../ui/BeadText";
+import { Discuss } from "../components/sidechat/ChatsPanel";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
@@ -194,6 +195,7 @@ function WorkerHead({ task, children }: { task: Task; children?: ReactNode }) {
         <span className="harness-chip" data-testid="task-harness"><HarnessLogo harness={task.harness} size={14} />{harnessMark(task.harness).name}<span className="faint" data-testid="task-model" title={task.model ? `Model: ${task.model}` : "No model was named, so the harness started on its own default. Its model shows here once the harness reports it."}> · {task.model ?? "harness default"}</span></span>
       )}
       {task.pull_request_url && <a className="pill green" {...externalLink(task.pull_request_url)} data-testid="worker-pr-link">pull request</a>}
+      <Discuss pid={task.project_id} anchor={{ kind: "worker", id: task.id, title: task.title }} />
       {children}
     </div>
   );

@@ -763,6 +763,33 @@ function chat(projectId, role, text, extra) {
   chats.get(projectId).push({ ...entry, id: e.seq });
 }
 
+// Side chats (quarkd's side_chats): each answers on its own; briefs go to the coordinator's outbox.
+const sideChats = new Map(); // id -> { chat, messages, briefs }
+function sideChanged(c) {
+  c.chat.updated_at = now();
+  emit("side_chat.updated", { ...c.chat }, c.chat.project_id);
+}
+function sideMessage(c, role, text, extra = {}) {
+  c.messages.push({ id: nextId("scm"), chat_id: c.chat.id, role, text, sources: [], follow_ups: [], suggestions: [], brief_id: null, created_at: now(), ...extra });
+  if (role !== "status") c.chat.last_line = text.split("\n")[0].slice(0, 140);
+  sideChanged(c);
+}
+function sideStatus(c, text, briefId) { sideMessage(c, "status", text, { brief_id: briefId }); }
+function sideAsk(c, text) {
+  sideMessage(c, "user", text);
+  Object.assign(c.chat, { state: "busy", error: null });
+  sideChanged(c);
+  setTimeout(() => {
+    Object.assign(c.chat, { state: "idle", harness: "claude-code", model: "sonnet" });
+    const anchor = c.chat.anchor;
+    sideMessage(c, "assistant", `From what the coordinator knows, the cause is in the last run [1]${anchor ? ` of this ${anchor.kind}` : ""}; memory says to keep Safari support [2].`, {
+      sources: [{ kind: anchor?.kind ?? "worker", id: anchor?.id ?? null, title: anchor?.title ?? "Last run" }, { kind: "memory", id: null, title: "Keep Safari support" }],
+      follow_ups: ["Since when?", "Who else is affected?"],
+      suggestions: [{ action: "send_to_coordinator", text: "Ask the coordinator to fix it with a worker." }],
+    });
+  }, 700);
+}
+
 // Messages sent to each coordinator (quarkd's outbox), and the coordinators mid-step.
 const outboxes = new Map();
 const coordWorking = new Map();
@@ -2340,6 +2367,100 @@ const server = http.createServer(async (req, res) => {
       beadsChanged(pid, "forget");
       return send(res, 204);
     }
+  }
+  // Side chats: a second conversation about one thing; it answers on its own and hands back briefs.
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/side-chats$/))) {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    if (req.method === "GET") {
+      const archived = url.searchParams.get("archived") === "true";
+      return send(res, 200, [...sideChats.values()].filter((c) => c.chat.project_id === proj.id && c.chat.archived === archived)
+        .map((c) => c.chat).sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
+    }
+    if (req.method === "POST") {
+      const b = (await readJson(req)) ?? {};
+      const text = b.text?.trim();
+      const at = now();
+      const title = (b.title?.trim() || text?.split("\n")[0] || b.anchor?.title || "New side chat").slice(0, 60);
+      const c = { chat: { id: nextId("sc"), project_id: proj.id, title, anchor: b.anchor ?? null, state: "idle", harness: null, model: null, error: null, last_line: null, archived: false, created_at: at, updated_at: at }, messages: [], briefs: [] };
+      sideChats.set(c.chat.id, c);
+      if (text) sideAsk(c, text); else sideChanged(c);
+      return send(res, 201, c.chat);
+    }
+  }
+  if ((r = m(/^\/v1\/side-chats\/([^/]+)$/))) {
+    const c = sideChats.get(decodeURIComponent(r[1]));
+    if (!c) return notFound(res);
+    if (req.method === "GET") {
+      for (const b of c.briefs) {
+        const msg = b.outbox_id ? outboxes.get(c.chat.project_id)?.get(b.outbox_id) : null;
+        if (b.state === "queued" && msg?.state === "sent") { b.state = "delivered"; sideStatus(c, "Delivered to the coordinator", b.id); }
+      }
+      return send(res, 200, c);
+    }
+    if (req.method === "PATCH") {
+      const b = (await readJson(req)) ?? {};
+      if (b.title?.trim()) c.chat.title = b.title.trim();
+      if (typeof b.archived === "boolean") c.chat.archived = b.archived;
+      sideChanged(c);
+      return send(res, 200, c.chat);
+    }
+  }
+  if ((r = m(/^\/v1\/side-chats\/([^/]+)\/(messages|briefs)$/)) && req.method === "POST") {
+    const c = sideChats.get(decodeURIComponent(r[1]));
+    if (!c) return notFound(res);
+    const b = (await readJson(req)) ?? {};
+    if (r[2] === "messages") {
+      if (!b.text?.trim()) return invalid(res, "the message is empty");
+      if (c.chat.state === "busy") return send(res, 409, { error: { code: "busy", message: "the side chat is still answering; wait for it" } });
+      sideAsk(c, b.text.trim());
+      return send(res, 202, c.chat);
+    }
+    if (!c.messages.some((x) => x.role === "user") && !b.ask) return invalid(res, "ask the side chat something first; there is nothing to brief yet");
+    const update = c.briefs.some((x) => x.sent_at);
+    const firstAsk = c.messages.find((x) => x.role === "user")?.text ?? c.chat.title;
+    const brief = { id: nextId("scb"), chat_id: c.chat.id, project_id: c.chat.project_id, intent: b.intent ?? "do",
+      ask: b.ask ?? `Look into: ${firstAsk.split("\n")[0]}`, because: b.ask ? [] : ["The side chat found the cause in the worker's last run [1]"],
+      still_open: [], options: [], sources: b.ask ? [] : [{ kind: "worker", id: null, title: "Last run" }], state: "draft", update,
+      outbox_id: null, decision_id: null, error: null, sent_at: null, created_at: now() };
+    c.briefs.push(brief);
+    sideChanged(c);
+    return send(res, 201, brief);
+  }
+  if ((r = m(/^\/v1\/side-chats\/([^/]+)\/briefs\/([^/:]+):(send|withdraw)$/)) && req.method === "POST") {
+    const c = sideChats.get(decodeURIComponent(r[1]));
+    const brief = c?.briefs.find((x) => x.id === decodeURIComponent(r[2]));
+    if (!c || !brief) return notFound(res);
+    if (r[3] === "withdraw") {
+      if (brief.outbox_id) { const msg = outboxes.get(c.chat.project_id)?.get(brief.outbox_id); if (msg && msg.state === "queued") setOutbox(msg, "cancelled"); }
+      brief.state = "withdrawn";
+      sideStatus(c, "Withdrawn", brief.id);
+      return send(res, 200, brief);
+    }
+    const b = (await readJson(req)) ?? {};
+    if (!b.ask?.trim()) return invalid(res, "the brief's ask is empty");
+    if (b.intent === "decide" && (b.options ?? []).length < 2) return invalid(res, "a decision needs at least two options");
+    Object.assign(brief, { intent: b.intent, ask: b.ask.trim(), because: b.because ?? [], still_open: b.still_open ?? [], options: b.options ?? [], sent_at: now() });
+    const word = { do: "Do this", context: "For context", remember: "Remember", decide: "Needs a decision" }[brief.intent];
+    const text = [`${brief.update ? "Update" : "Brief"} from side chat ${c.chat.id} "${c.chat.title}" [${word}]`, `Ask: ${brief.ask}`,
+      ...(brief.because.length ? ["Because:", ...brief.because.map((x) => `- ${x}`)] : []),
+      ...(brief.still_open.length ? ["Still open:", ...brief.still_open.map((x) => `- ${x}`)] : []),
+      `(Ask it for more with read_side_chat id ${c.chat.id}; report what you do about it with side_chat_status.)`].join("\n");
+    if (brief.intent === "do" || brief.intent === "context") {
+      const msg = outboxMessage(c.chat.project_id, text, "queued");
+      brief.outbox_id = msg.id;
+      brief.state = "queued";
+      sideStatus(c, "Queued for the coordinator's next turn", brief.id);
+      setTimeout(() => {
+        if (msg.state !== "queued") return;
+        deliverMessage(msg);
+        setTimeout(() => sideStatus(c, "Started a worker on it", brief.id), 400);
+      }, 1500);
+    } else {
+      brief.state = "delivered";
+      sideStatus(c, brief.intent === "remember" ? "Proposed for Project memory; you review it in Memory" : "Asked you as a decision", brief.id);
+    }
+    return send(res, 200, brief);
   }
   if ((r = m(/^\/v1\/issue-drafts\/([^/:]+)$/)) && req.method === "PUT") {
     const d = issueDrafts.get(decodeURIComponent(r[1]));

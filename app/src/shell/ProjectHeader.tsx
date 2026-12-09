@@ -12,7 +12,7 @@ export type ProjectTab = "conversation" | "overview" | "work" | "issues" | "pull
 /** The tab a project route belongs to; the older Dispatch and Automation links open Settings. */
 export function tabOf(route: Route): ProjectTab | null {
   switch (route.name) {
-    case "project": case "task": case "artifact": return "conversation";
+    case "project": case "task": case "artifact": case "sidechat": return "conversation";
     case "overview": case "work": case "issues": case "pulls": case "decisions": case "memory": case "library": case "metrics": return route.name;
     case "settings": case "dispatch": case "automation": return "settings";
     default: return null;

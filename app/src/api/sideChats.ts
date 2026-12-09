@@ -44,7 +44,8 @@ export const sideChatsApi = {
   sideChat: (id: string) => req<SideChatDetail>("GET", `/v1/side-chats/${enc(id)}`),
   updateSideChat: (id: string, u: { title?: string; archived?: boolean }) => req<SideChat>("PATCH", `/v1/side-chats/${enc(id)}`, u),
   askSideChat: (id: string, text: string) => req<SideChat>("POST", `/v1/side-chats/${enc(id)}/messages`, { text }, true),
-  draftBrief: (id: string) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs`),
+  /** The side chat drafts a brief; with `ask`, the draft is written as given (from a suggestion). */
+  draftBrief: (id: string, b?: { intent?: BriefIntent; ask?: string }) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs`, b),
   sendBrief: (id: string, bid: string, b: SendBrief) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs/${enc(bid)}:send`, b),
   withdrawBrief: (id: string, bid: string) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs/${enc(bid)}:withdraw`),
 };

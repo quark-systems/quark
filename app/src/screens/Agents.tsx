@@ -12,26 +12,33 @@ import { CoordinatorMark, CountBadge, cx, StatusDot, taskTone } from "../ui";
 import { BeadText } from "../ui/BeadText";
 import { HarnessLogo, harnessMark } from "../components/WorkerCard";
 import { ActivityPanel, NeedsYouPanel, OpenPrsPanel, useNeedsYou, useOpenPrs } from "../shell/SinceYouLooked";
-import { afterClose, closeArtifact, closeWorker, openArtifact, openWorker, PanelTab, setExpanded, setPanelTab, usePanel } from "../shell/projectPanel";
+import { afterClose, closeArtifact, closeSideChat, closeWorker, openArtifact, openSideChat, openWorker, PanelTab, setExpanded, setPanelTab, usePanel } from "../shell/projectPanel";
+import { SideChatView } from "../components/sidechat/SideChatView";
+import { ChatsPanel, useSideChats } from "../components/sidechat/ChatsPanel";
+import { Icon, StateShape } from "../ui";
+import { isUnread } from "../sideChat";
+import type { SideChatAnchor } from "../api";
 import { ArtifactView } from "../components/artifacts/ArtifactView";
 import { KindMark } from "../ui";
 import { artifactBySlug } from "../artifacts";
 import { CoordinatorChat } from "./ProjectBoard";
 import { WorkerView } from "./WorkerView";
 
-const TAB_LABEL: Record<PanelTab, string> = { work: "Work", needs: "Needs you", prs: "PRs", activity: "Activity" };
+const TAB_LABEL: Record<PanelTab, string> = { work: "Work", needs: "Needs you", prs: "PRs", activity: "Activity", chats: "Chats" };
 
-/** `worker` or `artifact`: what is open in the panel (from the URL), if anything. */
-export function Agents({ pid, worker, artifact }: { pid: string; worker?: string; artifact?: string }) {
+/** `worker`, `artifact` or `sideChat`: what is open in the panel (from the URL), if anything. */
+export function Agents({ pid, worker, artifact, sideChat }: { pid: string; worker?: string; artifact?: string; sideChat?: string }) {
   const panel = usePanel(pid);
   const tasks = useStore((s) => s.tasks);
   const l = useLabels(pid);
-  const [width, setWidth] = usePanelWidth(worker || artifact ? "worker" : "panel");
+  const [width, setWidth] = usePanelWidth(worker || artifact || sideChat ? "worker" : "panel");
   const shownArtifact = useStore((s) => (artifact ? artifactBySlug(s.artifacts, pid, artifact) : undefined));
 
   useEffect(() => { if (worker) openWorker(pid, worker); }, [pid, worker]);
   useEffect(() => { if (artifact) openArtifact(pid, artifact); }, [pid, artifact]);
-  const item = !!(worker || artifact);
+  useEffect(() => { if (sideChat) openSideChat(pid, sideChat); }, [pid, sideChat]);
+  const item = !!(worker || artifact || sideChat);
+  const openChats = sideChat && !panel.sideChats.includes(sideChat) ? [...panel.sideChats, sideChat] : panel.sideChats;
   const openArtifacts = artifact && !panel.artifacts.includes(artifact) ? [...panel.artifacts, artifact] : panel.artifacts;
 
   const open = worker && !panel.workers.includes(worker) ? [...panel.workers, worker] : panel.workers;
@@ -48,6 +55,16 @@ export function Agents({ pid, worker, artifact }: { pid: string; worker?: string
     closeArtifact(pid, slug);
     if (next !== undefined) go(next ? { name: "artifact", project: pid, slug: next } : { name: "project", id: pid });
   };
+  const closeChat = (id: string) => {
+    const next = id === sideChat ? afterClose(openChats, id) : undefined;
+    closeSideChat(pid, id);
+    if (next !== undefined) go(next ? { name: "sidechat", project: pid, chat: next } : { name: "project", id: pid });
+  };
+  // What the open tabs are about, so the Chats tab can list chats about them first.
+  const openAnchors: Array<Pick<SideChatAnchor, "kind" | "id">> = [
+    ...open.map((id) => ({ kind: "worker" as const, id })),
+    ...openArtifacts.map((id) => ({ kind: "artifact" as const, id })),
+  ];
   const close = (id: string) => {
     const next = id === worker ? afterClose(open, id) : undefined;
     closeWorker(pid, id);
@@ -76,10 +93,13 @@ export function Agents({ pid, worker, artifact }: { pid: string; worker?: string
           ))}
           {open.map((id) => <WorkerTab key={id} id={id} pid={pid} on={id === worker} onClose={() => close(id)} />)}
           {openArtifacts.map((slug) => <ArtifactTab key={slug} slug={slug} pid={pid} on={slug === artifact} onClose={() => closeArt(slug)} />)}
+          {openChats.map((id) => <SideChatTab key={id} id={id} pid={pid} on={id === sideChat} onClose={() => closeChat(id)} />)}
         </div>
         <div className="panel-body">
           {worker ? <WorkerView key={worker} id={worker} fit={{ expanded, onExpand: (e) => setExpanded(pid, e) }} />
             : artifact ? <ArtifactView key={artifact} pid={pid} slug={artifact} />
+            : sideChat ? <SideChatView key={sideChat} pid={pid} id={sideChat} />
+            : panel.tab === "chats" ? <ChatsPanel pid={pid} openAnchors={openAnchors} />
             : panel.tab === "work" ? <WorkList pid={pid} />
             : panel.tab === "needs" ? <NeedsYouPanel project={pid} />
             : panel.tab === "prs" ? <OpenPrsPanel project={pid} />
@@ -93,6 +113,11 @@ export function Agents({ pid, worker, artifact }: { pid: string; worker?: string
 function TabCount({ pid, tab }: { pid: string; tab: PanelTab }) {
   const needs = useNeedsYou(pid).length;
   const prs = useOpenPrs(pid).length;
+  const chats = useSideChats(pid);
+  if (tab === "chats") {
+    const unread = chats.filter((c) => !c.archived && isUnread(c)).length;
+    return <CountBadge n={unread} tone="needs-you" label={`${unread} unread`} />;
+  }
   if (tab === "needs") return <CountBadge n={needs} tone="needs-you" label={`${needs} need you`} />;
   if (tab === "prs") return <CountBadge n={prs} label={`${prs} open`} />;
   return null;
@@ -128,6 +153,21 @@ function ArtifactTab({ slug, pid, on, onClose }: { slug: string; pid: string; on
         <span className="ellipsis">{title}</span>
       </a>
       <button className="worker-tab-close" onClick={onClose} aria-label={`Close ${title}`} title="Close this tab" data-testid="panel-artifact-close">×</button>
+    </span>
+  );
+}
+
+/** An open side chat's tab: its mark, its title, and a close button. */
+function SideChatTab({ id, pid, on, onClose }: { id: string; pid: string; on: boolean; onClose: () => void }) {
+  const c = useStore((s) => s.sideChats[id]);
+  const title = c?.title ?? "Side chat";
+  return (
+    <span className={cx("panel-tab worker-tab", on && "on")} data-testid="panel-side-chat-tab">
+      <a href={href({ name: "sidechat", project: pid, chat: id })} role="tab" aria-selected={on} title={`Side chat: ${title}`}>
+        {c?.state === "busy" ? <StateShape state="busy" /> : <Icon name="side-chat" size={14} className="text-violet" />}
+        <span className="ellipsis">{title}</span>
+      </a>
+      <button className="worker-tab-close" onClick={onClose} aria-label={`Close ${title}`} title="Close this tab" data-testid="panel-side-chat-close">×</button>
     </span>
   );
 }

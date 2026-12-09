@@ -92,6 +92,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: revision, draft, snapshot.
 - **Comment**: what you write on a version of an artifact, on words you selected or on the whole thing. Send it to the coordinator or to the worker that made the artifact; the agent resolves it with a note on what it did.
   _Avoid_: annotation, note (for the comment itself), feedback.
+- **Side chat**: a separate conversation with the coordinator about one thing (a decision, issue, worker, pull request or artifact) or nothing in particular. It never enters or interrupts the coordinator's own conversation. It reads and suggests; anything it wants done is a suggestion you press. Start one with **Discuss** on the object, `/side` in the coordinator's box, or New side chat in the **Chats** panel tab. Its tab opens beside the coordinator.
+  _Avoid_: thread, fork, DM, sidebar, branch.
+- **Brief**: what a side chat hands the coordinator: an Ask, the facts behind it (Because), what is still open, and its sources, never the transcript. You edit it before it goes. **Do this** waits for the coordinator's next turn; **For context** goes to its inbox; **Remember** proposes a memory; **Needs a decision** opens a decision. **Send update** sends only what changed. What the coordinator does about it shows on the brief's **trail**.
+  _Avoid_: summary, handoff (that is a coordinator's), digest.
 - **Catch up**: ask the coordinator what happened since your last message, then go through open decisions one at a time. A button on Since you looked, or `/catchup`.
   _Avoid_: recap, digest (as the button), ahoy (outside the nautical persona).
 - **Status report**: ask the coordinator for what needs you, what landed, what is underway and what is next. A button on Overview, or `/status`.

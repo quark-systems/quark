@@ -12,6 +12,7 @@ import { ArtifactCompare, ArtifactEditor } from "./ArtifactTools";
 import { MermaidDiagram } from "./Mermaid";
 import { ArtifactComments, selectionAnchor } from "./ArtifactComments";
 import { BeadMarkdown, Button, ButtonLink, buttonClass, Icon, IconButton, KIND_LABEL, KindMark, Row, SectionLabel, Select } from "../../ui";
+import { Discuss } from "../sidechat/ChatsPanel";
 
 /** The library entry for `slug`, fetching it once when the store does not have it (an archived one). */
 export function useArtifact(pid: string, slug: string): { artifact: Artifact | undefined; missing: boolean } {
@@ -85,6 +86,7 @@ export function ArtifactView({ pid, slug, full = false }: { pid: string; slug: s
           </div>
         </div>
         <div className="artifact-view-actions">
+          <Discuss pid={pid} anchor={{ kind: "artifact", id: a.slug, title: a.title }} alt={a.id} />
           {versions && versions.length > 1 ? (
             <Select aria-label="Version" value={String(n)} onValueChange={(v) => setPicked(Number(v))}>
               {versions.map((v) => <option key={v.n} value={String(v.n)}>{`v${v.n}${v.n === a.current_version ? " (current)" : ""}`}</option>)}

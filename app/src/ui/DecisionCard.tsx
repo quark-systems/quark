@@ -60,8 +60,10 @@ function DecisionProgress({ d }: { d: Decision }) {
   );
 }
 
-export function DecisionCard({ d, size, onAnswered, answerBox }: {
+export function DecisionCard({ d, size, onAnswered, answerBox, discuss }: {
   d: Decision; size: DecisionCardSize;
+  /** A Discuss button for the decision, shown on full and inline cards (the screen passes it: side chats live outside ui/). */
+  discuss?: React.ReactNode;
   /** Called with the answered decision; the card has already recorded it in the store. */
   onAnswered?: (d: Decision) => void;
   /** Focused by keyboard shortcuts to start answering. */
@@ -89,8 +91,8 @@ export function DecisionCard({ d, size, onAnswered, answerBox }: {
   };
   const status = { busy, err, unavailable };
   if (size === "phone") return <PhoneCard d={d} send={send} {...status} />;
-  if (size === "inline") return <InlineCard d={d} send={send} {...status} />;
-  return <FullCard d={d} send={send} answerBox={answerBox} {...status} />;
+  if (size === "inline") return <InlineCard d={d} send={send} discuss={discuss} {...status} />;
+  return <FullCard d={d} send={send} answerBox={answerBox} discuss={discuss} {...status} />;
 }
 
 type Send = (answer: string, extra?: { why?: string; make_rule?: string }) => Promise<void>;
@@ -114,14 +116,14 @@ function Problem({ err, unavailable }: Status) {
   return err ? <span className="bad small-text" role="alert">{err}</span> : null;
 }
 
-function InlineCard({ d, send, ...status }: { d: Decision; send: Send } & Status) {
+function InlineCard({ d, send, discuss, ...status }: { d: Decision; send: Send; discuss?: React.ReactNode } & Status) {
   const project = useStore((s) => s.projects[d.project_id]);
   const { short } = useDecisionBeads(d);
   const pid = d.project_id;
   const open = d.state === "open";
   return (
     <article className="dc dc-inline" data-testid="decision-card" aria-label={`Decision ${decisionLabel(d)}`}>
-      <DecisionMeta d={d} />
+      {discuss ? <div className="flex items-center gap-2"><DecisionMeta d={d} /><span className="ml-auto">{discuss}</span></div> : <DecisionMeta d={d} />}
       <div className="dc-q"><BeadText text={d.question} project={pid} short={short} link /></div>
       {d.brief?.context && <p className="dc-context clamp"><BeadText text={d.brief.context} project={pid} short={short} link /></p>}
       {open ? (
@@ -181,15 +183,16 @@ function AnswerLine({ d }: { d: Decision }) {
   );
 }
 
-function FullCard({ d, send, answerBox, ...status }: {
-  d: Decision; send: Send; answerBox?: React.RefObject<HTMLTextAreaElement>;
+function FullCard({ d, send, answerBox, discuss, ...status }: {
+  d: Decision; send: Send; answerBox?: React.RefObject<HTMLTextAreaElement>; discuss?: React.ReactNode;
 } & Status) {
   const { short } = useDecisionBeads(d);
   return (
     <article className="dc dc-full" data-testid="decision-detail" aria-label={`Decision ${decisionLabel(d)}`}>
       {d.state === "acted" ? null : <DecisionProgress d={d} />}
       <div className="dc-head">
-        {d.state === "open" ? <DecisionMeta d={d} /> : <LogTags d={d} />}
+        {discuss ? <div className="flex items-center gap-2">{d.state === "open" ? <DecisionMeta d={d} /> : <LogTags d={d} />}<span className="ml-auto">{discuss}</span></div>
+          : d.state === "open" ? <DecisionMeta d={d} /> : <LogTags d={d} />}
         <BeadMarkdown as="h2" inline className="dc-q md" text={d.question} project={d.project_id} short={short} />
         {d.brief?.context && <BeadMarkdown className="dc-context md" data-testid="decision-context" text={d.brief.context} project={d.project_id} short={short} />}
       </div>

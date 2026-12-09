@@ -20,7 +20,7 @@ export function App() {
   const queue = useAttention();
   const dock = useRef<HTMLInputElement>(null);
   // The Agents tab (the project route, or a worker open in it) has the coordinator's own box; every other screen has the dock.
-  const hasDock = route.name !== "project" && route.name !== "task";
+  const hasDock = route.name !== "project" && route.name !== "task" && route.name !== "sidechat";
   const health = useStore((s) => s.health);
   useEffect(() => { if (health) void checkFirstRun(); }, [health]);
   const latest = useRef({ queue });

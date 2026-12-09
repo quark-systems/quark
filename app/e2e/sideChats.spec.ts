@@ -1,0 +1,31 @@
+import { expect, test } from "@playwright/test";
+
+const open = (page: import("@playwright/test").Page, hash: string) => page.goto("/?daemon=http://127.0.0.1:7392" + hash);
+
+test("side chat: discuss a decision, get a cited answer, send a brief and see the status trail", async ({ page }) => {
+  await open(page, "#/p/website/decisions");
+  await page.getByTestId("decision-detail").getByTestId("discuss").click();
+
+  // The side chat opens as a panel tab, anchored to the decision.
+  const view = page.getByTestId("side-chat-view");
+  await expect(view).toBeVisible();
+  await expect(view.getByTestId("side-chat-anchor")).toContainText("Launch the new design behind a flag");
+
+  await view.getByLabel("Message the side chat").fill("Why does this block the PR?");
+  await view.getByLabel("Message the side chat").press("Enter");
+  await expect(view.getByTestId("side-chat-user")).toContainText("Why does this block the PR?");
+  const answer = view.getByTestId("side-chat-answer").last();
+  await expect(answer).toContainText("Keep Safari support");
+
+  // Send to coordinator drafts an editable brief; sending queues it and the main reports back.
+  await view.getByTestId("send-to-coordinator").click();
+  await expect(view.getByTestId("brief-ask")).toBeVisible();
+  await view.getByTestId("brief-ask").fill("Fix the Safari regression with a worker.");
+  await view.getByTestId("brief-send").click();
+  const brief = view.getByTestId("side-chat-brief").last();
+  await expect(brief).toContainText("Fix the Safari regression with a worker.");
+  await expect(view).toContainText("Started a worker on it", { timeout: 10_000 });
+  // The main transcript shows the brief as a card, not raw text.
+  await expect(page.getByRole("region", { name: "Brief from a side chat" }).first()).toContainText("Fix the Safari regression with a worker.");
+  await page.screenshot({ path: "test-results/side-chat.png" });
+});

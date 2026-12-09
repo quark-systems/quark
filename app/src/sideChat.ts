@@ -104,3 +104,28 @@ export function isUnread(c: Pick<SideChat, "id" | "updated_at" | "state" | "last
   const seen = readMarks()[c.id];
   return !seen || seen < c.updated_at;
 }
+
+/** A brief as the coordinator received it (`brief_message` in quarkd), read back from its message. */
+export interface BriefLine {
+  chatId: string; title: string; update: boolean; intent: "do" | "context" | "remember" | "decide";
+  ask: string; because: string[]; stillOpen: string[];
+}
+
+const INTENT_OF: Record<string, BriefLine["intent"]> = { "Do this": "do", "For context": "context", Remember: "remember", "Needs a decision": "decide" };
+
+/** The brief a coordinator message carries, or null when it is not one. */
+export function parseBriefMessage(text: string): BriefLine | null {
+  const [head, ...rest] = text.split("\n");
+  const m = /^(Brief|Update) from side chat (sc[_-][\w-]+) "(.*)"(?: about .*)? \[(Do this|For context|Remember|Needs a decision)\]$/.exec(head ?? "");
+  if (!m) return null;
+  const out: BriefLine = { chatId: m[2], title: m[3], update: m[1] === "Update", intent: INTENT_OF[m[4]], ask: "", because: [], stillOpen: [] };
+  let list: string[] | null = null;
+  for (const line of rest) {
+    if (line.startsWith("Ask: ")) { out.ask = line.slice(5); list = null; }
+    else if (line === "Because:") list = out.because;
+    else if (line === "Still open:") list = out.stillOpen;
+    else if (line === "Sources:" || line.startsWith("(Ask it for more")) list = null;
+    else if (list && line.startsWith("- ")) list.push(line.slice(2));
+  }
+  return out.ask ? out : null;
+}

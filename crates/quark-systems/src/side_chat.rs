@@ -345,3 +345,13 @@ pub struct SendBrief {
     #[serde(default)]
     pub options: Vec<DecisionOption>,
 }
+
+/// `POST /v1/side-chats/{id}/briefs`: with `ask`, a draft written as given
+/// (from a suggestion) instead of one the side chat drafts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewBrief {
+    #[serde(default)]
+    pub intent: Option<BriefIntent>,
+    #[serde(default)]
+    pub ask: Option<String>,
+}

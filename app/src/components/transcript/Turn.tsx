@@ -17,6 +17,8 @@ import { Work } from "./Work";
 import { BeadMarkdown, BeadText } from "../../ui/BeadText";
 import { ObjectRef } from "../../ui/ObjectRef";
 import { aboutLine, parseAbout, resolveRef, type AboutLine } from "../../objectRefs";
+import { parseBriefMessage } from "../../sideChat";
+import { BriefCard } from "../../ui";
 
 export const TurnView = memo(function TurnView({ turn }: { turn: Turn }) {
   const { freshAfter, pendingNotes } = useTranscript();
@@ -118,6 +120,9 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
 }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const { project } = useTranscript();
+  // A side chat's brief shows as its card, not its text.
+  const brief = draft === null ? parseBriefMessage(item.text) : null;
   // A message sent about a decision, worker or PR shows that object as a card, not its link.
   const parsed = parseAbout(item.text);
   const body = parsed ? parsed.body : item.text;
@@ -131,7 +136,7 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
     if (ok) setDraft(null);
   };
   return (
-    <div className={"tx-user msg" + (pending ? " pending" : "") + (tone === "error" ? " failed" : "") + (pending || fresh ? " tx-rise" : "")}>
+    <div className={"tx-user msg" + (brief ? " tx-brief" : "") + (pending ? " pending" : "") + (tone === "error" ? " failed" : "") + (pending || fresh ? " tx-rise" : "")}>
       {draft !== null ? (
         <div className="tx-edit" data-testid="queued-edit">
           <textarea aria-label="Edit queued message" value={draft} autoFocus rows={Math.min(8, draft.split("\n").length + 1)}
@@ -145,6 +150,10 @@ export function UserMessage({ item, pending, note, tone, onEdit, actions, fresh 
             <Button kind="primary" disabled={saving || !draft.trim()} onClick={() => void save()}>{saving ? "Saving…" : "Save"}</Button>
           </div>
         </div>
+      ) : brief ? (
+        <BriefCard intent={brief.intent} ask={brief.ask} because={brief.because} open={brief.stillOpen.join("; ") || undefined}
+          from={project ? <a href={href({ name: "sidechat", project, chat: brief.chatId })}>{brief.update ? "Update from" : "From"} side chat: {brief.title}</a> : `Side chat: ${brief.title}`}
+          state={pending ? { state: "queued", label: "Queued" } : { state: "done", label: "Delivered" }} testid="transcript-brief" className="w-full min-w-0" />
       ) : parsed ? (
         <div className="tx-bubble tx-about" data-testid="about-message">
           <AboutCard about={parsed.about} />

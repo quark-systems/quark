@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -475,6 +475,91 @@ export const CATALOGUE: CatalogueEntry[] = [
     when: "Beside a full decision card: the asker's evidence, what waits on the answer, and earlier calls like it.",
     contract: "d is the decision; links open in a new window, workers and decisions in the app.",
     example: () => <div style={{ maxWidth: 340 }}><DecisionEvidence d={SAMPLE} /></div>,
+  },
+  {
+    name: "StatePill",
+    when: "Say the state of anything that waits, runs or finishes (a side chat, a brief, a queued message) in one vocabulary that reads without color.",
+    contract: "state: busy (dot, pulses) | needs (diamond) | done (ring) | queued (dashed ring) | failed (square) | idle (flat dot); label says it more exactly in the same state (Delivered, Held 12:40). Text keeps the normal color; border and shape carry the tone.",
+    example: () => <div className="cat-inline" style={{ flexWrap: "wrap" }}>
+      {(["busy", "needs", "done", "queued", "failed", "idle"] as const).map((s) => <StatePill key={s} state={s} />)}
+      <StatePill state="done" label="Delivered" />
+    </div>,
+  },
+  {
+    name: "StateShape",
+    when: "The StatePill's shape alone, in a row too tight for the word (a tab, a step). Say the state in words nearby.",
+    contract: "state as for StatePill; decorative (aria-hidden).",
+    example: () => <div className="cat-inline">{(["busy", "needs", "done", "queued", "failed", "idle"] as const).map((s) => <StateShape key={s} state={s} />)}</div>,
+  },
+  {
+    name: "StepRow",
+    when: "One step on a rail: what happened, in the past tense, with its state's shape and when. Stack them in a Trail.",
+    contract: "state (StatePill vocabulary); title; detail; when. Renders an li: put it in a Trail or an ol.",
+    example: () => <ol style={{ listStyle: "none", margin: 0, paddingLeft: 20 }}><StepRow state="done" title="Delivered to the coordinator" when="2m" /></ol>,
+  },
+  {
+    name: "Trail",
+    when: "What happened to something after it left you, step by step: a brief's trail from the coordinator, a worker's plan steps, a queued steer.",
+    contract: "label (small caps heading); steps: { state, title, detail?, when? }[]. Renders nothing without steps.",
+    example: () => <Trail label="From the coordinator" steps={[
+      { state: "done", title: "Delivered to the coordinator", when: "4m" },
+      { state: "done", title: "Started a worker on the export fix", when: "3m" },
+      { state: "busy", title: "Worker is fixing it", when: "now" },
+    ]} />,
+  },
+  {
+    name: "Cite",
+    when: "A numbered mark in an answer pointing at one of its sources. In agent markdown, BeadMarkdown's cites draws [n] as these.",
+    contract: "n; href opens the source when it is one of Quark's objects or a web page.",
+    example: () => <p style={{ margin: 0 }}>Safari drops the click<Cite n={1} /> since the 6.1 update<Cite n={2} href="#/catalogue" />.</p>,
+  },
+  {
+    name: "CitedAnswer",
+    when: "A side chat's reply, or any agent answer that should show what it read: numbered sources, cite marks in the text, follow-up questions to tap.",
+    contract: "author, when; sources: { title, meta?, href? }[] numbered from 1; children is the body (BeadMarkdown with cites={sources.length}); followUps are questions, not actions; after holds SuggestionCards.",
+    example: () => <CitedAnswer author="Side chat" when="2m" sources={[{ title: "Fix the Safari export button", meta: "worker" }, { title: "D-14", meta: "decision" }]}
+      followUps={["Since when?", "Who else is affected?"]}
+      after={<SuggestionCard actions={<Button kind="primary">Send to coordinator</Button>}>Ask the coordinator to retry the export worker on Safari 18.</SuggestionCard>}>
+      <BeadMarkdown project="catalogue" text="The worker stalled on the Safari test [1]; D-14 already says to keep Safari support [2]." cites={2} />
+    </CitedAnswer>,
+  },
+  {
+    name: "SuggestionCard",
+    when: "Something an agent proposes doing, with the buttons that do it. A side chat never acts on its own; every change it wants is one of these.",
+    contract: "label (Suggested); children says the action in one sentence; actions are buttons named for what they do, at most one primary.",
+    example: () => <SuggestionCard actions={<><Button kind="primary">Answer decision</Button><Button kind="quiet">Not now</Button></>}>Answer D-14 with "Switch now".</SuggestionCard>,
+  },
+  {
+    name: "BriefCard",
+    when: "A side chat's hand-off to the coordinator: draft (editable, in the side chat) or sent (read-only, in the side chat and the coordinator's conversation). Never the transcript.",
+    contract: "draft with onIntent and editable ask/because/open fields; intent do | context | remember | decide; sent: ask, because (string[]), open, from, state ({ state, label }), children (its Trail), actions.",
+    example: () => <div className="cat-inline" style={{ flexDirection: "column", alignItems: "stretch", maxWidth: 520 }}>
+      <BriefCard intent="do" ask="Fix the Safari export button" because={["Safari 18 drops the click", "The worker stalled on its test"]} open="Whether Firefox is affected"
+        from="Side chat: Why does export fail?" state={{ state: "done", label: "Delivered" }}>
+        <Trail label="From the coordinator" steps={[{ state: "done", title: "Started a worker on it", when: "1m" }]} />
+      </BriefCard>
+    </div>,
+  },
+  {
+    name: "QueuedNote",
+    when: "A message waiting for its recipient: a brief or message for a busy coordinator, a steer waiting for a worker's next tool boundary.",
+    contract: "state queued | sending | delivered | failed; note says what it waits for; onSendNow, onEdit, onCancel show while queued (Retry when failed).",
+    example: () => <QueuedNote note="Waits for the coordinator to finish its turn" onSendNow={() => undefined} onEdit={() => undefined} onCancel={() => undefined}>Fix the Safari export button</QueuedNote>,
+  },
+  {
+    name: "ChatRow",
+    when: "One side chat in a list (the Chats panel tab, search results).",
+    contract: "anchor kind (decision, issue, pull-request, worker, artifact; none for standalone) picks the mark; title; last line; when; unread (a labelled diamond); selected; href.",
+    example: () => <div style={{ maxWidth: 420 }}>
+      <ChatRow anchor="decision" title="Should we switch slice 2 now?" last="It agreed on all 212 dispatches." when="3m" unread href="#/catalogue" />
+      <ChatRow title="How do pools pick accounts?" last="By pool, then quota left." when="1h" href="#/catalogue" />
+    </div>,
+  },
+  {
+    name: "DiscussButton",
+    when: "On a decision, issue, pull request, worker or artifact: start a side chat about it, or open the latest one. It replaces every \"Ask the coordinator\" box outside the Agents tab.",
+    contract: "count of side chats about it (shown as a chip); label (Discuss); onClick. The Discuss wrapper in components/sidechat counts and opens them.",
+    example: () => <div className="cat-inline"><DiscussButton /><DiscussButton count={2} /></div>,
   },
 ];
 

@@ -19,6 +19,7 @@ import { IssueDraftDrawer } from "./IssueDraftDrawer";
 import "./issues.css";
 import { BeadText } from "../ui/BeadText";
 import { rememberBeadNames } from "../beadNames";
+import { Discuss } from "../components/sidechat/ChatsPanel";
 
 export function Issues({ project: pid, id }: { project: string; id?: string }) {
   const project = useStore((s) => s.projects[pid]);
@@ -268,7 +269,7 @@ function IssueView({ pid, i, asking, onAsk }: { pid: string; i: IssueDetail; ask
           {gh && <span>GitHub <a href={i.external_ref!} target="_blank" rel="noreferrer">{gh}</a></span>}
           {i.labels.map((l) => <span key={l} className="pill">{l}</span>)}
         </div>
-        <h2>{i.title}</h2>
+        <div className="flex items-start gap-2"><h2 className="min-w-0 flex-1">{i.title}</h2><Discuss pid={pid} anchor={{ kind: "issue", id: i.id, title: i.title }} /></div>
         {i.description && <div className="issue-desc"><BeadText text={i.description} project={pid} link /></div>}
       </div>
       {i.blocked_by_issues.length > 0 && (

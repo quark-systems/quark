@@ -42,6 +42,7 @@ export const SCREENS: Screens = {
   memory: (r) => framed(r, r.project, <Memory key={r.project} project={r.project} id={r.id} />),
   library: (r) => framed(r, r.project, <Library key={r.project} project={r.project} slug={r.slug} />),
   artifact: (r) => framed(r, r.project, <Conversation key={r.project} id={r.project} artifact={r.slug} />),
+  sidechat: (r) => framed(r, r.project, <Conversation key={r.project} id={r.project} sideChat={r.chat} />),
   dispatch: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="dispatch" />),
   overview: (r) => framed(r, r.project, <Overview key={r.project} project={r.project} />),
   settings: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group={r.group} setting={r.setting} />),

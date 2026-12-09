@@ -16,6 +16,7 @@ export const ROUTES = {
   memory: "p/:project/memory/:id?", // the Project's memory, optionally with one proposal or entry selected
   library: "p/:project/library/:slug?", // the Project's library: its artifacts, or one of them at full width
   artifact: "p/:project/a/:slug", // one artifact, open in its project's Agents tab beside the coordinator
+  sidechat: "p/:project/s/:chat", // one side chat, open in its project's Agents tab beside the coordinator
   dispatch: "p/:project/dispatch", // an older link to Settings › Dispatch
   overview: "p/:project/overview", // the Project dashboard's Overview tab: live status and what changed since you last looked
   settings: "p/:project/settings/:group?/:setting?", // Settings: one group of settings (General first), optionally with one setting outlined

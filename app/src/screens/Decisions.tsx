@@ -11,6 +11,7 @@ import { decidedByAgent, decisionLabel, logList, LogFilter, rowSummary, rowTone 
 import { ago } from "../util";
 import { DecisionCard, DecisionEvidence, ProjectLabel } from "../ui";
 import { BeadText } from "../ui/BeadText";
+import { Discuss } from "../components/sidechat/ChatsPanel";
 
 const FILTERS: { id: LogFilter; label: string }[] = [
   { id: "open", label: "Open" },
@@ -116,7 +117,8 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
         </section>
         {current ? (
           <div className="dl-detail">
-            <DecisionCard key={current.id} d={current} size="full" answerBox={answerBox} onAnswered={(a) => select(a.id)} />
+            <DecisionCard key={current.id} d={current} size="full" answerBox={answerBox} onAnswered={(a) => select(a.id)}
+              discuss={<Discuss pid={current.project_id} anchor={{ kind: "decision", id: current.id, title: current.question }} />} />
             <DecisionEvidence d={current} />
           </div>
         ) : <div className="dl-detail empty">Select a decision.</div>}

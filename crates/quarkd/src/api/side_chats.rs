@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    BriefIntent, BriefState, ErrorBody, NewSideChat, SendBrief, SideChat, SideChatAnchor,
+    BriefIntent, BriefState, ErrorBody, NewBrief, NewSideChat, SendBrief, SideChat, SideChatAnchor,
     SideChatAsk, SideChatBrief, SideChatDetail, SideChatMessage, SideChatRole, SideChatSource,
     SideChatState, SideChatSuggestion, UpdateSideChat,
 };
@@ -177,12 +177,14 @@ pub async fn ask(
 
 /// Have the side chat draft a brief for the coordinator from the
 /// conversation: an update with only what changed when one was sent
-/// already. The person edits it, then sends it with `:send`.
+/// already. With `ask`, the draft is written as given instead (from a
+/// suggestion). The person edits it, then sends it with `:send`.
 #[utoipa::path(
     post,
     path = "/v1/side-chats/{id}/briefs",
     tag = "side-chats",
     params(("id" = String, Path, description = "Side chat id")),
+    request_body(content = NewBrief, description = "Optional", content_type = "application/json"),
     responses(
         (status = 201, body = SideChatBrief),
         (status = 400, body = ErrorBody),
@@ -193,8 +195,28 @@ pub async fn ask(
 pub async fn draft(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    body: Bytes,
 ) -> Result<(StatusCode, Json<SideChatBrief>), ApiError> {
-    let b = chats(&state)?.draft_brief(&id).await?;
+    let input: NewBrief = if body.iter().all(u8::is_ascii_whitespace) {
+        NewBrief::default()
+    } else {
+        serde_json::from_slice(&body)
+            .map_err(|e| ApiError::invalid(format!("invalid brief body: {e}")))?
+    };
+    let chats = chats(&state)?;
+    let b = match input
+        .ask
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| !a.is_empty())
+    {
+        Some(ask) => {
+            chats
+                .write_brief(&id, input.intent.unwrap_or(BriefIntent::Do), ask)
+                .await?
+        }
+        None => chats.draft_brief(&id).await?,
+    };
     Ok((StatusCode::CREATED, Json(b)))
 }
 
@@ -256,6 +278,7 @@ pub async fn brief_action(
         BriefIntent,
         BriefState,
         NewSideChat,
+        NewBrief,
         SideChatAsk,
         UpdateSideChat,
         SendBrief

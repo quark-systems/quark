@@ -19,6 +19,7 @@ import { useAutoGrow } from "../components/Composer";
 import { closedBelow, evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, prStateMeta, prTitle, reviewLabel, reviewMeta, sortChecks, stackedOn } from "../prs";
 import { useDraft } from "../drafts";
 import { ProjectLabel } from "../ui";
+import { Discuss } from "../components/sidechat/ChatsPanel";
 
 /** One PR; given a project it sits in that project's Pull requests tab and leads back to it. */
 export function PullRequestView({ id, project: scope }: { id: string; project?: string }) {
@@ -74,6 +75,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
         <span className={"pill " + st.cls} data-testid="pr-state">{st.label}</span>
         <a className="pill mono" {...externalLink(pr.url)} data-testid="pr-forge-link">{pr.repo}#{pr.number}</a>
         <span className="spacer" />
+        <Discuss pid={pr.project_id} anchor={{ kind: "pull-request", id: pr.id, title: prTitle(pr) }} />
         <PrActions pr={pr} />
       </div>
       <div className="state-note">
