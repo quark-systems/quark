@@ -551,6 +551,61 @@ function projectHostsOf(proj, hours) {
     series: series.map((p) => ({ at: p.at, cpu: now.cpu * scale(p), memory_bytes: Math.round(now.memory_bytes * scale(p)), disk_bytes: now.disk_bytes })), worktrees: slots }] };
 }
 
+// GET /v1/projects/{id}/activity and /v1/activity: the activity timeline. quarkd folds its event
+// stream; the mock builds the same entries from its current state, in time order, numbering them.
+function activityOf(pid) {
+  const out = [];
+  const task = (id) => tasks.get(id);
+  const worker = (id) => ({ kind: "worker", name: task(id)?.title ?? "a worker", task_id: id });
+  const tref = (id) => ({ kind: "task", id, label: task(id)?.title ?? "a worker" });
+  const add = (at, e) => out.push({ at, project_id: e.project_id ?? pid, status: "info", ...e });
+  for (const m of chats.get(pid) ?? []) {
+    const at = m.ts ?? now();
+    const text = (m.text ?? "").trim();
+    const first = text.split("\n").find((l) => l.trim())?.replace(/^[#>*\- ]+/, "") ?? "";
+    if (m.role === "user" && text) add(at, { kind: "message", actor: { kind: "person", name: null }, text: first, detail: text.includes("\n") ? text : null });
+    if (m.role === "assistant" && text) add(at, { kind: "reply", actor: { kind: "coordinator" }, text: first, detail: text.includes("\n") ? text : null });
+    if (m.role === "thinking" && text) add(at, { kind: "thinking", actor: { kind: "coordinator" }, text: first, detail: text.includes("\n") ? text : null });
+  }
+  for (const t of tasks.values()) {
+    if (t.project_id !== pid) continue;
+    add(t.created_at, { kind: "task_started", actor: { kind: "coordinator" }, text: `Started ${t.title}`, status: "running", refs: [tref(t.id)] });
+    if (t.state_note && ["running", "needs_decision"].includes(t.state)) add(t.updated_at, { kind: "task_report", actor: worker(t.id), text: t.state_note, status: "running" });
+    const end = { in_review: ["task_done", `${t.title} is ready for review`, "ok"], done: ["task_done", `${t.title} finished`, "ok"],
+      failed: ["task_failed", `${t.title} failed`, "failed"], blocked: ["task_blocked", `${t.title} is blocked`, "needs_you"], cancelled: ["task_cancelled", `${t.title} was stopped`, "info"] }[t.state];
+    if (end) add(t.updated_at, { kind: end[0], actor: worker(t.id), text: end[1], status: end[2], detail: t.state_note ?? null, refs: [tref(t.id)] });
+  }
+  for (const d of decisions.values()) {
+    if (d.project_id !== pid || d.state === "with_coordinator") continue;
+    const dref = { kind: "decision", id: d.id, label: d.number ? `D-${d.number}` : "Decision" };
+    add(d.opened_at, { kind: "decision_opened", actor: d.task_id ? worker(d.task_id) : { kind: "coordinator" }, text: d.question, status: "needs_you", refs: [dref] });
+    if (d.answered_at) add(d.answered_at, { kind: "decision_answered", actor: { kind: "person", name: d.answered_by }, text: `Answered: ${d.answer ?? ""}`, status: "ok", refs: [dref] });
+  }
+  for (const pr of pulls.values()) {
+    if (pr.project_id !== pid) continue;
+    const ref = { kind: "pull_request", id: pr.id, label: `#${pr.number}${pr.title ? " " + pr.title : ""}`, url: pr.url };
+    add(pr.opened_at ?? pr.updated_at ?? now(), { kind: "pr_opened", actor: pr.task_id ? worker(pr.task_id) : { kind: "quark" }, text: `Opened ${ref.label}`, status: "ok", refs: [ref] });
+    if (pr.checks_state === "failing") add(pr.updated_at ?? now(), { kind: "checks_failed", actor: { kind: "quark" }, text: `Checks failed on #${pr.number}`, status: "failed", refs: [ref] });
+    if (pr.merged_at) add(pr.merged_at, { kind: "pr_merged", actor: { kind: "quark" }, text: `Merged #${pr.number}`, status: "ok", refs: [ref] });
+  }
+  for (const mp of memoryProposals.values()) {
+    if (mp.project_id !== pid || mp.state === "withdrawn") continue;
+    const ref = { kind: "memory", id: mp.id, label: mp.text.slice(0, 80) };
+    add(mp.proposed_at, { kind: "memory_proposed", actor: mp.evidence?.task_id ? worker(mp.evidence.task_id) : { kind: "coordinator" }, text: "Found something to remember", detail: mp.text, status: "needs_you", refs: [ref] });
+    if (mp.decided_at) add(mp.decided_at, { kind: "memory_decided", actor: { kind: "person", name: mp.decided_by }, text: mp.state === "accepted" ? "Kept a memory" : mp.state === "filed" ? "Filed a memory as an issue" : "Discarded a memory", status: "ok", refs: [ref] });
+  }
+  out.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+  return out;
+}
+
+function activityPage(list, q) {
+  const numbered = list.map((e, i) => ({ seq: i + 1, ...e }));
+  const before = q.get("before"), after = q.get("after");
+  const limit = Math.min(500, Math.max(1, Number(q.get("limit")) || 100));
+  const picked = numbered.filter((e) => (before == null || e.seq < Number(before)) && (after == null || e.seq > Number(after))).reverse();
+  return { entries: picked.slice(0, limit), head: numbered.length, more: picked.length > limit };
+}
+
 // GET /v1/projects/{id}/overview: the dashboard's Overview tab. quarkd folds its event log; the mock
 // folds the tasks it holds for live status and its own task events for the digest after `since`.
 /** Done, failed or cancelled: no worker runs for it. */
@@ -1781,6 +1836,16 @@ const server = http.createServer(async (req, res) => {
     const proj = projects.get(decodeURIComponent(r[1]));
     if (!proj) return notFound(res);
     return send(res, 200, projectHostsOf(proj, Math.min(48, Math.max(1, Number(url.searchParams.get("hours")) || 6))));
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/activity$/)) && req.method === "GET") {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    return send(res, 200, activityPage(activityOf(proj.id), url.searchParams));
+  }
+  if (p === "/v1/activity" && req.method === "GET") {
+    const all = [...projects.values()].filter((x) => !x.archived_at).flatMap((x) => activityOf(x.id));
+    all.sort((a, b) => String(a.at).localeCompare(String(b.at)));
+    return send(res, 200, activityPage(all, url.searchParams));
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/overview$/)) && req.method === "GET") {
     const proj = projects.get(decodeURIComponent(r[1]));

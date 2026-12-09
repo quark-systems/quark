@@ -223,3 +223,4 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .updates section { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; padding-top: 8px; }
 .updates h2 { font-size: 13px; margin: 0; }
 .updates label { display: flex; gap: 6px; align-items: center; }
+.since.activity-panel { gap: 12px; overflow: hidden; }

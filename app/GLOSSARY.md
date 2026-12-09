@@ -14,7 +14,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: sidebar, nav, tree.
 - **Agents**: a project's home tab: its coordinator in the middle, always, and the project panel on the right. A worker opens here too, as a tab in the project panel.
   _Avoid_: conversation (as the tab's name), chat tab.
-- **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (what changed since you looked, updates, recent decisions), then one tab per worker or artifact you opened. An open worker can expand to the full width.
+- **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (the project's whole run as one timeline: what people said, what the coordinator thought and did, workers, PRs, decisions, memories and issues, with what waits on you answered in place), then one tab per worker or artifact you opened. An open worker can expand to the full width.
   _Avoid_: sidebar, side panel, inspector.
 - **Work pane**: a worker's views beside its terminal when it is expanded to the full width: Transcript, Changes, PR, Brief, Why this agent. In the project panel the same views, and Terminal, are tabs over the worker.
   _Avoid_: inspector, drawer, details panel.

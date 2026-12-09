@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -30,6 +30,28 @@ const SAMPLE: Decision = {
   answer: null, answered_by: null, answered_at: null, answered_via: null, answer_why: null,
   outcome: null, acted_at: null, rule_id: null, made_rule_id: null,
 };
+
+// A short run for the activity log examples: a worker branches off, fails a test, retries.
+function ActivityLogExample() {
+  const now = Date.now();
+  const at = (m: number) => new Date(now - m * 60_000).toISOString();
+  const rows = [
+    { worker: null, starts: null },
+    { worker: null, starts: "w1" },
+    { worker: "w1" },
+    { worker: "w1" },
+    { worker: "w1" },
+  ];
+  const { rows: rail, lanes } = railFor(rows);
+  const items = [
+    { key: "1", at: at(12), dot: "person" as const, who: "Matt", kind: "message", text: "The export button does nothing on Safari." },
+    { key: "2", at: at(11), dot: "info" as const, who: "Coordinator", kind: "start", text: "Started export-fix", chips: <ActivityChip>export-fix</ActivityChip> },
+    { key: "3", at: at(8), dot: "info" as const, who: "export-fix", kind: "report", text: "Swapped the data URL for a Blob URL", chips: <ActivityChip>ExportButton.tsx</ActivityChip> },
+    { key: "4", at: at(5), dot: "failed" as const, who: "export-fix", kind: "result", badge: { label: "Failed", tone: "failed" as const }, text: "The WebKit test failed: the URL was revoked before the click." },
+    { key: "5", at: at(1), dot: "running" as const, who: "export-fix", kind: "report", badge: { label: "Running", tone: "busy" as const }, text: "Revoking the URL after the click settles" },
+  ].map((it, i) => ({ ...it, rail: rail[i] }));
+  return <ActivityLog items={items} lanes={lanes} className="max-h-[320px] rounded-m border border-line" follow={false} />;
+}
 
 // The first loaded project, so the label examples show a real icon, colour and name.
 function useSampleProject(): string {
@@ -174,6 +196,18 @@ export const CATALOGUE: CatalogueEntry[] = [
     when: "A square button with only an icon, in a toolbar or header where space is short. Its label shows as a tooltip and names it for screen readers.",
     contract: "label (required); kind as Button (default quiet); children is the Icon; any button attribute.",
     example: () => <div className="cat-inline"><IconButton label="Pin"><Icon name="pin" /></IconButton><IconButton label="Download"><Icon name="download" /></IconButton><IconButton label="Expand"><Icon name="expand" /></IconButton></div>,
+  },
+  {
+    name: "ActivityLog",
+    when: "Show a run as moments in time order: a project's timeline, a worker's steps, a feed across projects. Each worker gets its own lane that branches off and rejoins.",
+    contract: "items oldest first ({ key, at, dot, who, kind?, badge?, text, detail?, chips?, card?, group?, rail? }); lanes and each rail from railFor(rows); follows new items unless scrolled up; before for a Show earlier button. A running dot pulses and says Running; never colour alone.",
+    example: () => <ActivityLogExample />,
+  },
+  {
+    name: "ActivityChip",
+    when: "Name a file, worker, PR or issue inside an activity moment.",
+    contract: "children, optional href (a link when it has one), title for the full name.",
+    example: () => <div className="cat-inline"><ActivityChip>ExportButton.tsx</ActivityChip><ActivityChip href="#/catalogue">#412 Fix export</ActivityChip></div>,
   },
   {
     name: "SegmentedControl",

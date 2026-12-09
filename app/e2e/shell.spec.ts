@@ -239,24 +239,27 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
   await expect(panel.getByTestId("panel-work")).toBeVisible();
 });
 
-test("updates: each says what happened, which worker, and the detail in plain words", async ({ page, request }) => {
+test("activity: the project's whole run as one timeline, with what waits on you answered in place", async ({ page }) => {
   await open(page, "#/p/quark");
   await expect(page.getByTestId("connection")).toContainText("connected");
   await page.getByTestId("panel-tab-activity").click();
-  const tasks = await (await request.get("http://127.0.0.1:7392/v1/projects/quark/tasks")).json();
-  const ci = tasks.find((t: { title: string }) => t.title === "OpenAPI check in CI");
-  await request.post("http://127.0.0.1:7392/mock/notice", {
-    data: { project_id: "quark", kind: "now", text: `${ci.id}: done PR quark#2 checks green`, task_id: ci.id, occasion: "done" },
-  });
-  await request.post("http://127.0.0.1:7392/mock/notice", {
-    data: { project_id: "quark", kind: "now", text: "m6-self-host-install: blocked: needs a DNS record", task_id: "m6-self-host-install" },
-  });
-  const items = page.getByTestId("since-updates").getByTestId("since-update");
-  await expect(items.nth(0)).toContainText("Blocked · M6 self host install");
-  await expect(items.nth(0)).toContainText("needs a DNS record");
-  await expect(items.nth(1)).toContainText("Finished · OpenAPI check in CI");
-  await expect(items.nth(1)).toContainText("PR quark#2 checks green");
-  await expect(items.nth(1).getByRole("img", { name: "Finished" })).toBeVisible();
+  const feed = page.getByTestId("activity-feed");
+  const moments = feed.getByTestId("activity-moment");
+  // People, the coordinator, workers and memories share one rail.
+  await expect(moments.filter({ hasText: "What's left before Phase 1 can start?" })).toHaveCount(1);
+  await expect(moments.filter({ hasText: "Started OpenAPI check in CI" }).first()).toBeVisible();
+  // Open decisions and memories are pinned until answered, and a memory is kept from its moment.
+  const pinned = feed.getByTestId("activity-pinned");
+  await expect(pinned).toContainText("Needs you");
+  await expect(pinned).toContainText("Regenerate api/openapi.json");
+  const memory = feed.getByTestId("activity-memory").filter({ hasText: "Regenerate api/openapi.json" });
+  await memory.getByRole("button", { name: "Keep it" }).click();
+  await expect(memory).toHaveCount(0);
+  await expect(pinned).not.toContainText("Regenerate api/openapi.json");
+  // Filters narrow the rail.
+  await feed.getByTestId("activity-filter-talk").click();
+  await expect(moments.filter({ hasText: "Started OpenAPI check in CI" })).toHaveCount(0);
+  await expect(moments.filter({ hasText: "What's left before Phase 1 can start?" })).toHaveCount(1);
 });
 
 test("coordinator commands: shown as a card the moment you ask, from a button or a slash command", async ({ page }) => {

@@ -9,6 +9,7 @@
 //! than growing an existing one.
 
 mod account;
+mod activity;
 mod artifact;
 mod automation;
 mod beads;
@@ -34,6 +35,7 @@ mod terminal;
 mod transcript;
 
 pub use account::*;
+pub use activity::*;
 pub use artifact::*;
 pub use automation::*;
 pub use beads::*;

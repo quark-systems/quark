@@ -715,6 +715,58 @@
         }
       }
     },
+    "/v1/activity": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Every Project's activity in one timeline, newest first: what the\nmenu bar and phone show.",
+        "operationId": "all",
+        "parameters": [
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only entries older than this `seq`: the last entry of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only entries newer than this `seq`: a page's `head`, to catch up.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many entries (default 100, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPage"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/artifacts": {
       "get": {
         "tags": [
@@ -3097,6 +3149,77 @@
           },
           "502": {
             "description": "The engine refused or failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/activity": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "A Project's activity, newest first: what people said, what the\ncoordinator thought and did, workers starting, reporting and finishing,\npull requests opening, updating and merging, decisions, memories,\nissues and artifacts.",
+        "description": "Entries that waited on a person (`needs_you`) name the decision or\nmemory proposal in `refs`; read its current state there.",
+        "operationId": "project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "before",
+            "in": "query",
+            "description": "Only entries older than this `seq`: the last entry of the previous page.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "description": "Only entries newer than this `seq`: a page's `head`, to catch up.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many entries (default 100, at most 500).",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ActivityPage"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -9178,6 +9301,202 @@
             "type": "string"
           }
         }
+      },
+      "ActivityActor": {
+        "type": "object",
+        "description": "Who did it.",
+        "required": [
+          "kind"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/ActorKind"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A person's name, or the worker's title."
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The worker's task, so clients can draw each worker in its own lane."
+          }
+        }
+      },
+      "ActivityEntry": {
+        "type": "object",
+        "description": "One moment in a Project's run.",
+        "required": [
+          "seq",
+          "at",
+          "project_id",
+          "kind",
+          "actor",
+          "text",
+          "status"
+        ],
+        "properties": {
+          "actor": {
+            "$ref": "#/components/schemas/ActivityActor"
+          },
+          "at": {
+            "type": "string",
+            "description": "When it happened (RFC 3339)."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Longer Markdown, such as a coordinator reply or its reasoning."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ActivityKind"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "refs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActivityRef"
+            },
+            "description": "What the entry is about, for chips and links."
+          },
+          "seq": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The event's `seq`: unique and in time order."
+          },
+          "status": {
+            "$ref": "#/components/schemas/ActivityStatus"
+          },
+          "text": {
+            "type": "string",
+            "description": "One sentence saying what happened, written for people."
+          }
+        }
+      },
+      "ActivityKind": {
+        "type": "string",
+        "description": "What kind of moment an entry records.",
+        "enum": [
+          "message",
+          "reply",
+          "thinking",
+          "orchestration",
+          "task_started",
+          "task_report",
+          "task_done",
+          "task_failed",
+          "task_blocked",
+          "task_cancelled",
+          "decision_opened",
+          "decision_answered",
+          "pr_opened",
+          "pr_updated",
+          "pr_merged",
+          "pr_closed",
+          "checks_failed",
+          "checks_passed",
+          "memory_proposed",
+          "memory_decided",
+          "issue_created",
+          "issue_closed",
+          "artifact_published",
+          "artifact_updated",
+          "notice"
+        ]
+      },
+      "ActivityPage": {
+        "type": "object",
+        "description": "One page of a Project's activity, or of every Project's.",
+        "required": [
+          "entries",
+          "head",
+          "more"
+        ],
+        "properties": {
+          "entries": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ActivityEntry"
+            },
+            "description": "Newest first."
+          },
+          "head": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The newest event the timeline has read. Send it back as `after` to\nget only what happened since."
+          },
+          "more": {
+            "type": "boolean",
+            "description": "Older entries exist: send the last entry's `seq` as `before`."
+          }
+        }
+      },
+      "ActivityRef": {
+        "type": "object",
+        "description": "Something an entry is about.",
+        "required": [
+          "kind",
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/ActivityRefKind"
+          },
+          "label": {
+            "type": "string",
+            "description": "What to show on its chip."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "ActivityRefKind": {
+        "type": "string",
+        "enum": [
+          "task",
+          "pull_request",
+          "decision",
+          "memory",
+          "issue",
+          "artifact"
+        ]
+      },
+      "ActivityStatus": {
+        "type": "string",
+        "description": "How the moment reads at a glance. Clients still show the words: status\nis never carried by color alone.",
+        "enum": [
+          "info",
+          "running",
+          "ok",
+          "failed",
+          "needs_you"
+        ]
+      },
+      "ActorKind": {
+        "type": "string",
+        "enum": [
+          "person",
+          "coordinator",
+          "worker",
+          "quark"
+        ]
       },
       "AgentConfig": {
         "type": "object",

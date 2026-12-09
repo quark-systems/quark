@@ -164,6 +164,8 @@ fn epoch_ms(t: SystemTime) -> i64 {
 pub struct Store {
     conn: Mutex<Connection>,
     bus: broadcast::Sender<Event>,
+    /// The activity timeline folded from `events` (`crate::activity`).
+    activity: Mutex<crate::activity::ActivityModel>,
 }
 
 impl Store {
@@ -188,6 +190,7 @@ impl Store {
         Ok(Store {
             conn: Mutex::new(conn),
             bus,
+            activity: Mutex::new(Default::default()),
         })
     }
 
@@ -253,6 +256,63 @@ impl Store {
             }
             Ok(out)
         })
+    }
+
+    /// A page of `project`'s activity timeline, or of every Project's with
+    /// `None`, after folding whatever was logged since the last read.
+    pub fn activity_page(
+        &self,
+        project: Option<&str>,
+        q: crate::activity::PageQuery,
+    ) -> Result<quark_systems::ActivityPage> {
+        const BATCH: u32 = 2000;
+        let mut model = self.activity.lock().unwrap_or_else(|p| p.into_inner());
+        let types: Vec<&str> = crate::activity::TYPES.iter().map(|t| t.as_str()).collect();
+        let list = types
+            .iter()
+            .map(|t| format!("'{t}'"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT seq, project_id, type, ts, payload FROM events
+             WHERE seq > ?1 AND type IN ({list}) ORDER BY seq LIMIT ?2"
+        );
+        loop {
+            let batch = self.read(|c| {
+                let mut stmt = c.prepare_cached(&sql)?;
+                let rows = stmt.query_map(params![model.after(), BATCH], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                    ))
+                })?;
+                let mut out = Vec::new();
+                for row in rows {
+                    let (seq, project_id, ty, ts, payload) = row?;
+                    let Some(event_type) = EventType::parse(&ty) else {
+                        continue;
+                    };
+                    out.push(Event {
+                        seq,
+                        project_id,
+                        event_type,
+                        ts,
+                        payload: serde_json::from_str(&payload).unwrap_or_default(),
+                    });
+                }
+                Ok(out)
+            })?;
+            let full = batch.len() as u32 == BATCH;
+            model.apply_all(&batch);
+            if !full {
+                break;
+            }
+        }
+        let head = self.last_seq()?;
+        Ok(model.page(project, q, head))
     }
 
     // Projects

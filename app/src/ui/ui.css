@@ -146,3 +146,17 @@
 a.bead-ref:hover { background: color-mix(in srgb, currentColor 16%, transparent); }
 .bead-ref-id { font: 0.88em var(--mono); color: color-mix(in srgb, currentColor 78%, var(--background)); white-space: nowrap; }
 .bead-ref-title { margin-left: .45em; }
+
+/* Activity log (ui/ActivityLog.tsx): dots by state, a pulse on the running one, a sheen over its row. */
+.activity-dot { border-color: var(--fg-faint); background: var(--bg); }
+.activity-dot.is-running { border-color: var(--tone-busy); background: var(--tone-busy); animation: activity-pulse 1.6s ease-out infinite; }
+.activity-dot.is-needs-you { border-color: var(--tone-needs-you); background: var(--tone-needs-you); }
+.activity-dot.is-failed { border-color: var(--tone-failed); background: var(--tone-failed); }
+.activity-dot.is-ok { border-color: var(--tone-ready); }
+.activity-dot.is-person { border-color: var(--fg); background: var(--fg); }
+.activity-moment.is-running { background: linear-gradient(90deg, transparent, color-mix(in srgb, var(--tone-busy) 8%, transparent), transparent) no-repeat; background-size: 50% 100%; animation: activity-sheen 2.4s linear infinite; }
+.activity-more { align-self: flex-start; padding: 0; border: 0; background: none; color: var(--link); font: inherit; font-size: 12px; cursor: pointer; }
+.activity-more:hover { text-decoration: underline; }
+@keyframes activity-pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--tone-busy) 55%, transparent); } 70%, 100% { box-shadow: 0 0 0 6px transparent; } }
+@keyframes activity-sheen { from { background-position: -50% 0; } to { background-position: 150% 0; } }
+@media (prefers-reduced-motion: reduce) { .activity-dot.is-running, .activity-moment.is-running { animation: none; } }
