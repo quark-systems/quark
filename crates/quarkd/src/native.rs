@@ -196,19 +196,7 @@ impl Conversations for Transcripts {
         if quark_harness::engine_name(m) == "bob" {
             return quark_dispatch::local::bob::has_task(&self.bob_db, cwd, since);
         }
-        // Kiro CLI has no account directory, so no `transcript` locator: its
-        // sessions are found under `$KIRO_HOME` by working directory.
-        let Some(format) = m
-            .transcript
-            .as_ref()
-            .and_then(|t| session_format(&t.format))
-            .or_else(|| match quark_harness::engine_name(m) {
-                "kiro" => Some(SessionFormat::Kiro),
-                // agy keeps its transcripts under its own app data directory.
-                "agy" => Some(SessionFormat::Antigravity),
-                _ => None,
-            })
-        else {
+        let Some(format) = manifest_format(m) else {
             return false;
         };
         let mut roots = self.roots.clone();
@@ -222,6 +210,22 @@ impl Conversations for Transcripts {
         }
         locate_since(format, cwd, &roots, since).is_some()
     }
+}
+
+/// The session log format `m`'s conversations are found by. Kiro CLI has no
+/// account directory, so no `transcript` locator: its sessions are found
+/// under `$KIRO_HOME` by working directory. IBM Bob keeps a database
+/// instead, so it has none.
+pub fn manifest_format(m: &HarnessManifest) -> Option<SessionFormat> {
+    m.transcript
+        .as_ref()
+        .and_then(|t| session_format(&t.format))
+        .or_else(|| match quark_harness::engine_name(m) {
+            "kiro" => Some(SessionFormat::Kiro),
+            // agy keeps its transcripts under its own app data directory.
+            "agy" => Some(SessionFormat::Antigravity),
+            _ => None,
+        })
 }
 
 /// The session log format of a manifest's `transcript.format`.

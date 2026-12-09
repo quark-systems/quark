@@ -214,6 +214,7 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         host: worker.assignment.host.as_ref().map(|h| h.to_string()),
         unhealthy: worker.health().map(|u| u.reason.clone()),
         unanswered_since: worker.unanswered().and_then(|s| s.delivered_at),
+        parked_at: worker.parked_since(),
     }
 }
 
@@ -424,6 +425,7 @@ impl EngineAdapter for NativeEngine {
         match action {
             TaskControl::Cancel => self.supervisor.cancel(&p, &t).await,
             TaskControl::Interrupt => self.supervisor.interrupt(&p, &t).await,
+            TaskControl::Wake => self.supervisor.wake_now(&p, &t).await.map(drop),
             TaskControl::Relaunch {
                 harness,
                 model,

@@ -213,6 +213,7 @@ function addTask(projectId, t, { silent = false } = {}) {
     pull_request_url: t.pull_request_url ?? null, created_at: t.created_at ?? now(), updated_at: t.updated_at ?? now(),
     account_id: t.account_id ?? (ACCOUNT_ENV[t.harness ?? "claude-code"] ? `default-${t.harness ?? "claude-code"}` : null),
     failovers: t.failovers ?? [], model: t.model ?? null, branch: t.branch ?? null,
+    ...(t.parked_at ? { parked_at: t.parked_at } : {}),
   };
   tasks.set(task.id, task);
   transcripts.set(task.id, []);
@@ -2728,6 +2729,15 @@ const server = http.createServer(async (req, res) => {
       output(task, "\r\n\x1b[31m[worker exited: cancelled]\x1b[0m\r\n");
       return send(res, 204);
     }
+    if (rest === ":wake" && req.method === "POST") {
+      if (!task.parked_at || ended(task)) return send(res, 204);
+      delete task.parked_at;
+      task.state_note = null;
+      task.updated_at = now();
+      emit("task.state_changed", { task: { ...task }, previous_state: task.state }, task.project_id);
+      output(task, "\r\n\x1b[32m[woken: resuming the conversation]\x1b[0m\r\n$ ");
+      return send(res, 204);
+    }
     if (rest === ":interrupt" && req.method === "POST") {
       if (ended(task)) return send(res, 409, { error: { code: "refused", message: `task ${task.id} has no running worker` } });
       output(task, "\r\n\x1b[33m[interrupted by user]\x1b[0m\r\n$ ");
@@ -2867,6 +2877,15 @@ const server = http.createServer(async (req, res) => {
     return send(res, 200, c);
   }
   // A permission prompt appears on a worker's screen: quarkd asks it as that worker's question (quark#236).
+  // A worker in review that quarkd parked after it idled there.
+  if (p === "/mock/tasks/parked" && req.method === "POST") {
+    const task = addTask("quark", {
+      title: "Parked review worker", state: "in_review", harness: "claude-code", parked_at: now(),
+      state_note: "Parked while it waits. A message, failed checks or an answer wakes it.",
+    });
+    output(task, "\x1b[2m[parked]\x1b[0m\r\n");
+    return send(res, 201, task);
+  }
   if ((r = m(/^\/mock\/tasks\/([^/]+)\/screen-prompt$/)) && req.method === "POST") {
     const task = tasks.get(decodeURIComponent(r[1]));
     if (!task) return notFound(res);

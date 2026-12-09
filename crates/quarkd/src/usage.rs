@@ -504,6 +504,7 @@ mod tests {
                         host: None,
                         unhealthy: None,
                         unanswered_since: None,
+                        parked_at: None,
                     }],
                 },
             )
@@ -606,6 +607,7 @@ mod tests {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
         };
         store
             .apply_snapshot(

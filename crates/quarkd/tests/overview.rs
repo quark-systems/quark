@@ -83,6 +83,7 @@ async fn overview_reports_live_status_and_what_changed_since() {
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
+                    parked_at: None,
                 }],
             },
         )

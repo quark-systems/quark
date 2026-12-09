@@ -212,6 +212,9 @@ struct State {
     /// Where each task was last placed. Task events carry the recording
     /// host (this machine's supervisor), not the worker host it runs on.
     placed: HashMap<Key, HostId>,
+    /// Active tasks whose worker is parked: stopped while it waits, so it
+    /// holds no worker slot until a launch wakes it.
+    parked: HashSet<Key>,
     samples: HashMap<HostId, HostSample>,
     /// Hosts with an open unhealthy decision.
     reported: HashSet<HostId>,
@@ -242,6 +245,18 @@ impl State {
             return;
         };
         let key = (e.project.clone(), task);
+        if e.kind.prefix() == quark_supervisor::events::PREFIX {
+            match e.decode::<quark_supervisor::SupervisorEvent>() {
+                Ok(quark_supervisor::SupervisorEvent::Parked { .. }) => {
+                    self.parked.insert(key);
+                }
+                Ok(quark_supervisor::SupervisorEvent::Launched { .. }) => {
+                    self.parked.remove(&key);
+                }
+                _ => {}
+            }
+            return;
+        }
         if kind == kinds::TASK {
             match e.decode::<TaskEvent>() {
                 Ok(TaskEvent::Started { .. }) => {
@@ -252,6 +267,7 @@ impl State {
                 Ok(TaskEvent::Completed | TaskEvent::Failed { .. } | TaskEvent::Cancelled) => {
                     self.active.remove(&key);
                     self.placed.remove(&key);
+                    self.parked.remove(&key);
                 }
                 _ => {}
             }
@@ -326,10 +342,16 @@ impl State {
     }
 
     /// Workers per host and Project: running tasks plus placements the
-    /// host has not started yet.
+    /// host has not started yet. A parked worker holds no slot; one woken
+    /// counts again from its launch (a wake is never held for a slot: the
+    /// worker has a message to read).
     fn running(&self) -> HashMap<HostId, BTreeMap<ProjectId, u32>> {
         let mut out: HashMap<HostId, BTreeMap<ProjectId, u32>> = HashMap::new();
-        for ((project, _), host) in &self.active {
+        for (key, host) in &self.active {
+            if self.parked.contains(key) {
+                continue;
+            }
+            let project = &key.0;
             *out.entry(host.clone())
                 .or_default()
                 .entry(project.clone())

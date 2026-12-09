@@ -2017,3 +2017,16 @@ test("settings: a repo merges PRs into any branch with one switch", async ({ pag
   const p = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/website")).json());
   expect(p.merge_targets).toEqual({ any_branch: ["quark-systems/website"] });
 });
+
+test("opening a parked worker's terminal wakes it", async ({ page }) => {
+  // A worker waiting in review that quarkd parked once it idled there.
+  const tid: string = (await (await page.request.post("http://127.0.0.1:7392/mock/tasks/parked")).json()).id;
+
+  const woke = page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith(`/v1/tasks/${encodeURIComponent(tid)}:wake`));
+  await open(page, `#/t/${encodeURIComponent(tid)}`);
+  await woke;
+  await expect.poll(terminalText(page)).toContain("[woken: resuming the conversation]");
+  await expect(page.locator(".state-note")).toHaveCount(0);
+  // Off the board again, so later tests see the demo as it was.
+  for (const action of ["cancel", "clear"]) await page.request.post(`http://127.0.0.1:7392/v1/tasks/${encodeURIComponent(tid)}:${action}`);
+});

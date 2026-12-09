@@ -96,6 +96,9 @@ pub struct EngineTask {
     /// delivered, while the worker has not answered it.
     #[serde(skip)]
     pub unanswered_since: Option<std::time::SystemTime>,
+    /// When the task's worker was parked, while it is.
+    #[serde(skip)]
+    pub parked_at: Option<std::time::SystemTime>,
 }
 
 /// Which agent a task's current worker was started with.
@@ -196,6 +199,9 @@ pub enum TaskControl {
     /// Interrupt the agent's current turn with its harness's interrupt
     /// keys. The agent keeps running and reads the next message.
     Interrupt,
+    /// Start a parked agent again now (a person opened its terminal), to
+    /// wait for their message. Nothing changes when it is not parked.
+    Wake,
     /// Replace the agent in the same worktree, optionally on another harness,
     /// model or effort. `note` tells the new agent where things stand.
     Relaunch {

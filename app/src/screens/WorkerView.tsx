@@ -84,7 +84,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
         <PaneTabs tab={tab} setTab={setTab} tabs={["terminal", ...views]} />
-        {tab === "terminal" ? <TerminalPanel taskId={id} taskState={task.state} /> : body(tab)}
+        {tab === "terminal" ? <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} /> : body(tab)}
         <WorkerComposer taskId={id} />
       </div>
     );
@@ -96,7 +96,7 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
       <section className="worker-center">
         <WorkerHead task={task}><Controls taskId={id} active={isActive(task.state)} /><ExpandButton fit={fit} /></WorkerHead>
         {task.state_note && <div className="state-note">{task.state_note} <span className="faint">· {ago(task.updated_at)}</span></div>}
-        <TerminalPanel taskId={id} taskState={task.state} />
+        <TerminalPanel taskId={id} taskState={task.state} parkedAt={task.parked_at ?? null} />
         {/* One box under the worker's terminal: to the worker, or to the coordinator about it. */}
         <WorkerComposer taskId={id} />
       </section>
@@ -354,17 +354,24 @@ function useTermStatus(h: TermHandle) {
   return h.status;
 }
 
-function TerminalPanel({ taskId, taskState }: { taskId: string; taskState: string }) {
+function TerminalPanel({ taskId, taskState, parkedAt }: { taskId: string; taskState: string; parkedAt: string | null }) {
   const [gen, setGen] = useState(0);
   const h = useMemo(() => getTerm(taskId), [taskId, gen]);
   const status = useTermStatus(h);
   const body = useRef<HTMLDivElement>(null);
 
   // A task with no terminal gets one when its worker starts: look again
-  // whenever its state changes.
+  // whenever its state changes, or it is parked or woken.
   useEffect(() => {
     if (h.status === "none") { resetTerm(taskId); setGen((g) => g + 1); }
-  }, [taskState]);
+  }, [taskState, parkedAt]);
+
+  // A parked worker was stopped while it waited: opening its terminal wakes
+  // it, resuming its conversation, to wait for your message. Only on
+  // opening: one parked while you look stays parked.
+  useEffect(() => {
+    if (parkedAt) api.wakeTask(taskId).catch(() => {});
+  }, [taskId]);
 
   // Leaving the worker gives the keyboard back: the terminal opens view only every time.
   useEffect(() => () => setTyping(h, false), [h]);
@@ -402,6 +409,7 @@ function TerminalPanel({ taskId, taskState }: { taskId: string; taskState: strin
           </>
         )}
       </div>
+      {parkedAt && <div className="state-note" data-testid="parked-terminal">Parked while it waited. Waking it…</div>}
       {status === "none" ? (
         <div className="unavailable" data-testid="no-terminal"><div className="u-title">{h.error}</div></div>
       ) : status === "unavailable" ? (

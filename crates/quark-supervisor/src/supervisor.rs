@@ -2139,7 +2139,7 @@ impl Supervisor {
                 .transition(project, task, TaskEvent::Failed { reason })
                 .await;
         }
-        let resume = self.resumable(w);
+        let resume = self.resumable(w).await;
         let what = if resume {
             "the same conversation, resumed"
         } else {
@@ -2158,8 +2158,8 @@ impl Supervisor {
     /// Park the worker if it has waited in review or on a decision with
     /// nothing to do for [`Config::park_after`]: no screen change, no
     /// message from it, none waiting for it or unanswered, no prompt on its
-    /// screen (answering one needs the screen), healthy, on this machine,
-    /// and able to resume its conversation (a worker that would wake
+    /// screen (answering one needs the screen), healthy, and able to
+    /// resume its conversation (a worker that would wake
     /// without it is left running). It is stopped and its worktree kept;
     /// [`Supervisor::wake`] starts it again. The caller holds the task's
     /// lock. Returns 1 when it was parked.
@@ -2194,12 +2194,11 @@ impl Supervisor {
             watch.active_at.elapsed()
         };
         if idle < after
-            || w.assignment.host.is_some()
             || w.undelivered().next().is_some()
             || w.unanswered().is_some()
             || w.health().is_some()
             || prompt::detect(&ready::viewport(snap)).is_some()
-            || !self.resumable(w)
+            || !self.resumable(w).await
         {
             return Ok(0);
         }
@@ -2218,18 +2217,37 @@ impl Supervisor {
         Ok(1)
     }
 
+    /// Start a parked worker again now, for a person who opened its
+    /// terminal: told to wait for their message rather than to carry on.
+    /// Returns whether it woke; a worker that is not parked, or whose task
+    /// finished, is left as it is.
+    pub async fn wake_now(&self, project: &ProjectId, task: &TaskId) -> Result<bool> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        self.wake_parked(project, task, true).await
+    }
+
     /// Start a parked worker again if it is needed: a message is waiting
     /// for it, or its task is running again (its decision was answered).
-    /// It continues its conversation when it can, else starts fresh in the
-    /// same worktree with what it missed. A finished task's worker stays
-    /// stopped. The caller holds the task's lock. Returns whether it woke.
+    /// The caller holds the task's lock. Returns whether it woke.
     async fn wake(&self, project: &ProjectId, task: &TaskId) -> Result<bool> {
+        self.wake_parked(project, task, false).await
+    }
+
+    /// [`Supervisor::wake`], or with `opened` whether needed or not. It
+    /// continues its conversation when it can, else starts fresh in the
+    /// same worktree with what it missed. A finished task's worker stays
+    /// stopped.
+    async fn wake_parked(&self, project: &ProjectId, task: &TaskId, opened: bool) -> Result<bool> {
         let w = self.worker(project, task)?;
         if w.parked_since().is_none() || w.is_released() {
             return Ok(false);
         }
         let state = self.state(project, task);
-        let needed = w.undelivered().next().is_some()
+        let waiting = w.undelivered().next().is_some();
+        let needed = opened
+            || waiting
             || matches!(
                 state,
                 TaskState::Running | TaskState::Blocked | TaskState::Paused
@@ -2237,36 +2255,71 @@ impl Supervisor {
         if state.is_finished() || !needed {
             return Ok(false);
         }
-        let resume = self.resumable(&w);
-        let note = if resume {
-            "You were stopped while you waited, to free resources, and this resumes \
-             your conversation in the same worktree. Read what follows and carry on."
-        } else {
-            "You were stopped while you waited, to free resources. This is a new \
-             session in the same worktree, which still has all of your work: check \
-             `git status` and the log, then carry on with what follows."
-        };
-        tracing::info!(%project, %task, resume, "waking a parked worker");
-        self.launch(project, task, Cause::Wake, Some(note), None, resume)
+        // A host asleep is woken first, so its conversation can be found.
+        if let Some(h) = &w.assignment.host {
+            self.host_ready(h).await?;
+        }
+        let resume = self.resumable(&w).await;
+        let mut note = String::from("You were stopped while you waited, to free resources. ");
+        note.push_str(match resume {
+            true => "This resumes your conversation in the same worktree. ",
+            false => {
+                "This is a new session in the same worktree, which still has all of your work: \
+                 check `git status` and the log. "
+            }
+        });
+        note.push_str(match (opened, waiting) {
+            (true, false) => {
+                "A person opened your terminal: wait for their message and do nothing until it \
+                 comes."
+            }
+            _ => "Read what follows and carry on.",
+        });
+        tracing::info!(%project, %task, resume, opened, "waking a parked worker");
+        self.launch(project, task, Cause::Wake, Some(&note), None, resume)
             .await?;
         Ok(true)
     }
 
     /// Whether the worker's next generation can continue its conversation:
     /// its harness resumes, and has logged a conversation in the worktree
-    /// since this task took it.
-    fn resumable(&self, w: &Worker) -> bool {
-        let (Some(conversations), Some(worktree)) = (&self.conversations, &w.worktree) else {
+    /// since this task took it. On a worker host the host is asked, while
+    /// it is connected.
+    async fn resumable(&self, w: &Worker) -> bool {
+        let Some(worktree) = &w.worktree else {
             return false;
         };
         let harness = w
             .current
             .as_ref()
             .map_or(&w.assignment.harness, |g| &g.harness);
-        self.manifests.resolve(harness).is_some_and(|m| {
-            m.launch.can_resume()
-                && conversations.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)
-        })
+        let Some(m) = self.manifests.resolve(harness) else {
+            return false;
+        };
+        if !m.launch.can_resume() {
+            return false;
+        }
+        match &w.assignment.host {
+            None => self
+                .conversations
+                .as_ref()
+                .is_some_and(|c| c.exists(m, &worktree.path, &w.assignment.env, w.worktree_at)),
+            Some(h) => {
+                let Some(place) = self.hosts.as_ref().and_then(|hs| hs.connected(h)) else {
+                    return false;
+                };
+                match place
+                    .has_conversation(m, &worktree.path, w.worktree_at)
+                    .await
+                {
+                    Ok(found) => found,
+                    Err(e) => {
+                        tracing::warn!(task = %w.task, host = %h, error = %e, "could not look for the worker's conversation on its host");
+                        false
+                    }
+                }
+            }
+        }
     }
 
     /// Watch the worker's screen for a prompt waiting for a keypress. One

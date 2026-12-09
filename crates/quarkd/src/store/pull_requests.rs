@@ -683,14 +683,19 @@ impl Store {
         })
     }
 
-    /// Open pull requests a task owns that cannot merge until its worker
-    /// acts: conflicting with their base, or with a failed check.
+    /// Open pull requests a task owns that need its worker: conflicting
+    /// with their base, with a failed check, or reviewed on their head with
+    /// changes requested or a comment (`pr_center` picks which reviews).
     pub fn needing_worker(&self) -> Result<Vec<PrOwner>> {
         let ids: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
-                "SELECT id FROM pull_requests
+                "SELECT id FROM pull_requests pr
                  WHERE state = 'open' AND task_id IS NOT NULL AND sync_error IS NULL
-                   AND (mergeable = 'conflicting' OR checks_state = 'failing')
+                   AND (mergeable = 'conflicting' OR checks_state = 'failing'
+                        OR EXISTS (SELECT 1 FROM reviews r
+                            WHERE r.pull_request_id = pr.id
+                              AND r.state IN ('changes_requested', 'commented')
+                              AND r.commit_sha = pr.head_sha))
                  ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], |r| r.get(0))?;
@@ -1484,6 +1489,7 @@ mod tests {
                 host: None,
                 unhealthy: None,
                 unanswered_since: None,
+                parked_at: None,
             }],
         }
     }
@@ -1710,6 +1716,32 @@ mod tests {
         assert!(store.ensure_pull_requests().unwrap().is_empty());
     }
 
+    #[test]
+    fn a_review_on_the_head_needs_the_worker() {
+        let (store, _) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        let mut pr = forge_pr(CheckStatus::Success);
+        store.apply_forge_pr(&id, &pr).unwrap();
+        assert!(store.needing_worker().unwrap().is_empty());
+        let review = |commit: &str| Review {
+            id: "R1".into(),
+            author: Some("mattsanchez".into()),
+            state: ReviewState::ChangesRequested,
+            body: "Rename it.".into(),
+            submitted_at: None,
+            commit: Some(commit.into()),
+        };
+        // Left on an earlier head: the push since answered it.
+        pr.reviews = vec![review("old")];
+        store.apply_forge_pr(&id, &pr).unwrap();
+        assert!(store.needing_worker().unwrap().is_empty());
+        pr.reviews = vec![review("abc")];
+        store.apply_forge_pr(&id, &pr).unwrap();
+        let needing = store.needing_worker().unwrap();
+        assert_eq!(needing.len(), 1);
+        assert_eq!(needing[0].pull_request.reviews.len(), 1);
+    }
+
     fn merged_pr() -> ForgePr {
         ForgePr {
             state: PullRequestState::Merged,
@@ -1742,6 +1774,7 @@ mod tests {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
         };
         FleetSnapshot { tasks: vec![et] }
     }

@@ -92,6 +92,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0044_artifacts", additive),
     migration!("0045_artifact_comments", additive),
     migration!("0046_merge_any_branch", additive),
+    migration!("0047_task_parked", additive),
 ];
 
 /// The schema version a fully migrated database has.

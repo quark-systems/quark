@@ -159,6 +159,7 @@ impl Setup {
                 host: None,
                 unhealthy: None,
                 unanswered_since: None,
+                parked_at: None,
             }],
         });
     }
@@ -635,6 +636,7 @@ async fn a_limit_the_worker_passed_and_a_finished_task_are_left_alone() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
         }],
     });
     s.claude_session(&s.home().join(".claude"), "s1", &[claude_rate_limit()]);

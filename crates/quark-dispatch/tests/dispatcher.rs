@@ -659,3 +659,56 @@ async fn prunes_low_disk_once_and_raises_unhealthy_hosts_once() {
     assert_eq!(t.spawned, 1);
     assert!(rig.kinds().contains(&"dispatch.host_recovered".to_string()));
 }
+
+#[tokio::test]
+async fn a_parked_worker_frees_its_slot_until_it_wakes() {
+    let rig = Rig::new().await;
+    rig.sample("mac", 50).await;
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    for t in ["t1", "t2", "t3"] {
+        d.submit("p".into(), t.into(), request(t)).await.unwrap();
+    }
+    let t = d.tick().await.unwrap();
+    assert_eq!((t.spawned, t.held), (1, 2));
+
+    let supervisor = |e: quark_supervisor::SupervisorEvent| {
+        NewEvent::typed(
+            "mac".into(),
+            "p".into(),
+            Some("t1".into()),
+            e.kind().as_str(),
+            &e,
+        )
+        .unwrap()
+    };
+    // t1's worker waits in review and is parked: t2 takes its slot.
+    rig.log
+        .append(supervisor(quark_supervisor::SupervisorEvent::Parked {
+            generation: "g1".into(),
+            idle_secs: 600,
+        }))
+        .await
+        .unwrap();
+    assert_eq!(d.tick().await.unwrap().spawned, 1);
+
+    // t1 wakes: it counts again, so t3 waits for a slot.
+    rig.log
+        .append(supervisor(quark_supervisor::SupervisorEvent::Launched {
+            generation: "g2".into(),
+            session: quark_core::session::SessionId("s".into()),
+            backend: "pty".into(),
+            cause: quark_supervisor::Cause::Wake,
+            dir: "/state".into(),
+            harness: "claude".into(),
+            model: None,
+            effort: None,
+        }))
+        .await
+        .unwrap();
+    rig.finish("t2").await;
+    assert_eq!(d.tick().await.unwrap().spawned, 0);
+    rig.finish("t1").await;
+    assert_eq!(d.tick().await.unwrap().spawned, 1);
+}

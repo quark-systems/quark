@@ -140,6 +140,7 @@ fn task(state: TaskState) -> EngineTask {
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        parked_at: None,
         terminal: None,
     }
 }
@@ -524,6 +525,21 @@ async fn interrupt_reaches_the_engine_task() {
         vec![StubWrite::Control {
             task_id: "fix-login".into(),
             action: TaskControl::Interrupt
+        }]
+    );
+}
+
+#[tokio::test]
+async fn wake_reaches_the_engine_task() {
+    let h = harness().await;
+    let tid = project_with_task(&h, Some("/tmp/quark-ws")).await;
+    let (status, _) = call(&h.app, "POST", &format!("/v1/tasks/{tid}:wake"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        h.engine.writes(),
+        vec![StubWrite::Control {
+            task_id: "fix-login".into(),
+            action: TaskControl::Wake
         }]
     );
 }
@@ -1198,6 +1214,7 @@ async fn creating_a_project_provisions_workspace_repo_and_coordinator() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }],
     });

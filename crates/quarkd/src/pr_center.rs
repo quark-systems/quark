@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use quark_systems::{ChecksState, Mergeability, PullRequest};
+use quark_systems::{ChecksState, Mergeability, PullRequest, Review, ReviewState};
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
 use crate::forge::Forge;
@@ -442,26 +442,21 @@ impl PrCenter {
         };
         for owner in stuck {
             let pr = &owner.pull_request;
-            let Some((problem, message)) = worker_problem(pr) else {
-                continue;
-            };
-            let key = (
-                pr.id.clone(),
-                pr.head_sha.clone().unwrap_or_default(),
-                problem,
-            );
-            if self.flagged.lock().unwrap().contains(&key) {
-                continue;
-            }
-            let Ok((ws, task)) = owner_target(&owner) else {
-                continue;
-            };
-            match self.engine.send_message(&ws, &task, &message).await {
-                Ok(()) => {
-                    tracing::info!(pr = %pr.url, problem, "told the worker");
-                    self.flagged.lock().unwrap().insert(key);
+            for (on, problem, message) in worker_problems(pr) {
+                let key = (pr.id.clone(), on, problem);
+                if self.flagged.lock().unwrap().contains(&key) {
+                    continue;
                 }
-                Err(e) => tracing::warn!(pr = %pr.url, error = %e, "worker not told"),
+                let Ok((ws, task)) = owner_target(&owner) else {
+                    continue;
+                };
+                match self.engine.send_message(&ws, &task, &message).await {
+                    Ok(()) => {
+                        tracing::info!(pr = %pr.url, problem, "told the worker");
+                        self.flagged.lock().unwrap().insert(key);
+                    }
+                    Err(e) => tracing::warn!(pr = %pr.url, error = %e, "worker not told"),
+                }
             }
         }
     }
@@ -605,6 +600,77 @@ fn ends_on_its_own(e: &PrError) -> bool {
         | PrError::Store(_)
         | PrError::Forge(_) => true,
     }
+}
+
+/// Everything `pr`'s worker should be told, each once: what it is about
+/// (the head commit for a conflict or failed checks, the review's id for a
+/// review), what kind, and the message.
+fn worker_problems(pr: &PullRequest) -> Vec<(String, &'static str, String)> {
+    let mut out = Vec::new();
+    if let Some((problem, message)) = worker_problem(pr) {
+        out.push((pr.head_sha.clone().unwrap_or_default(), problem, message));
+    }
+    for r in pr.reviews.iter().filter(|r| asks_worker(pr, r)) {
+        out.push((r.id.clone(), "review", review_message(pr, r)));
+    }
+    out
+}
+
+/// Longest review text quoted to a worker; it reads the rest itself.
+const REVIEW_QUOTE: usize = 4000;
+
+/// Whether review `r` asks `pr`'s worker for something: changes requested,
+/// or a comment with something to say from a person, on the head as it is
+/// now (a push answers the reviews before it). The author's own reviews,
+/// and bots' comments, are left out.
+fn asks_worker(pr: &PullRequest, r: &Review) -> bool {
+    if r.commit.is_none() || r.commit != pr.head_sha {
+        return false;
+    }
+    if r.author.is_some() && r.author == pr.author {
+        return false;
+    }
+    match r.state {
+        ReviewState::ChangesRequested => true,
+        ReviewState::Commented => {
+            !r.body.trim().is_empty() && !r.author.as_deref().is_some_and(is_bot)
+        }
+        _ => false,
+    }
+}
+
+fn is_bot(login: &str) -> bool {
+    login.ends_with("[bot]") || login == "github-actions"
+}
+
+/// What a worker is told about review `r` on its pull request.
+fn review_message(pr: &PullRequest, r: &Review) -> String {
+    let url = &pr.url;
+    let who = r.author.as_deref().unwrap_or("A reviewer");
+    let what = match r.state {
+        ReviewState::ChangesRequested => "requested changes on",
+        _ => "commented on",
+    };
+    let mut body = r.body.trim().to_string();
+    if body.len() > REVIEW_QUOTE {
+        let mut end = REVIEW_QUOTE;
+        while !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        body.truncate(end);
+        body.push_str("\n[...]");
+    }
+    let quoted = match body.is_empty() {
+        true => String::new(),
+        false => format!(":\n\n{body}"),
+    };
+    format!(
+        "{who} {what} your pull request {url}{quoted}\n\nRead every comment on it, inline ones \
+         too (`gh pr view {url} --comments`, and `gh api repos/{}/pulls/{}/comments`). Make \
+         the changes it asks for on the same branch and push, then reply on each thread with \
+         what you did or why not.",
+        pr.repo, pr.number
+    )
 }
 
 /// What stands in `pr`'s way, and the steering message that says so. A
@@ -836,6 +902,85 @@ pub async fn merge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reviewed(reviews: Vec<Review>) -> PullRequest {
+        let mut pr: PullRequest = serde_json::from_value(serde_json::json!({
+            "id": "pr_1", "project_id": "p", "task_id": "t", "url": "https://github.com/o/r/pull/7",
+            "provider": "github", "repo": "o/r", "number": 7, "title": null, "body": null,
+            "author": "quark-bot", "state": "open", "head_ref": "b", "base_ref": "main",
+            "head_sha": "h2", "mergeable": "mergeable", "checks_state": "passing",
+            "review_decision": "changes_requested", "additions": null, "deletions": null,
+            "changed_files": null, "checks": [], "reviews": [], "evidence": null,
+            "opened_at": null, "updated_at": null, "merged_at": null, "closed_at": null,
+            "synced_at": null, "sync_error": null
+        }))
+        .unwrap();
+        pr.reviews = reviews;
+        pr
+    }
+
+    fn review(id: &str, author: &str, state: ReviewState, body: &str, commit: &str) -> Review {
+        Review {
+            id: id.into(),
+            author: Some(author.into()),
+            state,
+            body: body.into(),
+            submitted_at: None,
+            commit: Some(commit.into()),
+        }
+    }
+
+    #[test]
+    fn reviews_on_the_head_asking_for_something_reach_the_worker() {
+        let pr = reviewed(vec![
+            review(
+                "r1",
+                "matt",
+                ReviewState::ChangesRequested,
+                "Rename it.",
+                "h2",
+            ),
+            // Answered by the push since.
+            review(
+                "r2",
+                "matt",
+                ReviewState::ChangesRequested,
+                "Old ask.",
+                "h1",
+            ),
+            review("r3", "matt", ReviewState::Approved, "", "h2"),
+            review(
+                "r4",
+                "matt",
+                ReviewState::Commented,
+                "Why a loop here?",
+                "h2",
+            ),
+            review("r5", "matt", ReviewState::Commented, "  ", "h2"),
+            review("r6", "ci[bot]", ReviewState::Commented, "Summary...", "h2"),
+            // The worker's own account.
+            review("r7", "quark-bot", ReviewState::Commented, "Self note", "h2"),
+        ]);
+        let told: Vec<(String, &str)> = worker_problems(&pr)
+            .into_iter()
+            .map(|(on, kind, _)| (on, kind))
+            .collect();
+        assert_eq!(
+            told,
+            [("r1".to_string(), "review"), ("r4".to_string(), "review")]
+        );
+        let (_, _, message) = &worker_problems(&pr)[0];
+        assert!(
+            message.starts_with(
+                "matt requested changes on your pull request https://github.com/o/r/pull/7:\n\nRename it."
+            ),
+            "{message}"
+        );
+        assert!(
+            message.contains("gh api repos/o/r/pulls/7/comments"),
+            "{message}"
+        );
+    }
 
     #[test]
     fn the_wait_doubles_per_try_up_to_the_longest() {

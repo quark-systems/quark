@@ -1417,6 +1417,16 @@ impl quark_supervisor::HostPlace for HereAsThere {
         Ok(())
     }
 
+    /// Every worker there has logged its conversation.
+    async fn has_conversation(
+        &self,
+        _: &quark_core::HarnessManifest,
+        _: &std::path::Path,
+        _: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        Ok(true)
+    }
+
     async fn prepare(
         &self,
         _: &quark_core::HarnessManifest,
@@ -1585,4 +1595,61 @@ async fn a_worker_that_cannot_resume_is_never_parked() {
     let w = sup.task(&p, &t).unwrap().1;
     assert!(w.parked_since().is_none());
     assert_eq!(w.current.unwrap(), g);
+}
+
+#[tokio::test]
+async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    sup.spawn(req).await.unwrap();
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    sup.steer(&p, &t, "fix the failing check").await.unwrap();
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    assert!(woken.dir.starts_with(&there));
+    eventually("resumed there", async || {
+        std::fs::read_to_string(woken.dir.join("received"))
+            .unwrap_or_default()
+            .lines()
+            .any(|l| l == "args: --continue")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
+    let env = Env::new();
+    let sup = parking(&env, true).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    // Not parked: nothing to wake.
+    assert!(!sup.wake_now(&p, &t).await.unwrap());
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    assert!(sup.wake_now(&p, &t).await.unwrap());
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    let woken = w.current.unwrap();
+    eventually("told to wait", async || {
+        received(&env, "t1", &woken.id)
+            .iter()
+            .any(|l| l.contains("A person opened your terminal: wait for their message"))
+    })
+    .await;
 }

@@ -156,6 +156,15 @@ pub struct TaskAgent {
     pub worktree_at: Option<SystemTime>,
 }
 
+/// `t` as RFC 3339, to the second.
+fn rfc3339_at(t: SystemTime) -> String {
+    let t = time::OffsetDateTime::from(t)
+        .replace_nanosecond(0)
+        .unwrap_or_else(|_| time::OffsetDateTime::from(t));
+    t.format(&time::format_description::well_known::Rfc3339)
+        .expect("RFC 3339 formatting never fails for UTC")
+}
+
 fn epoch_ms(t: SystemTime) -> i64 {
     t.duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as i64)
@@ -761,6 +770,7 @@ impl Store {
                     .as_ref()
                     .map(|p| p.to_string_lossy().into_owned());
                 let worktree_at = et.worktree.as_ref().and(et.worktree_at).map(epoch_ms);
+                let parked_at = et.parked_at.map(rfc3339_at);
                 match existing.get(&et.id) {
                     None => {
                         let task = Task {
@@ -781,14 +791,16 @@ impl Store {
                             branch: None,
                             cleared_at: None,
                             host: None,
+                            parked_at,
                             created_at: now.clone(),
                             updated_at: now,
                         };
                         tx.execute(
                             "INSERT INTO tasks (id, project_id, engine_id, title, kind, state,
                                  state_note, harness, pull_request_url, created_at, updated_at,
-                                 worktree_path, account_id, worktree_at_ms)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                                 worktree_path, account_id, worktree_at_ms, parked_at)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14,
+                                 ?15)",
                             params![
                                 task.id,
                                 task.project_id,
@@ -803,7 +815,8 @@ impl Store {
                                 task.updated_at,
                                 worktree,
                                 task.account_id,
-                                worktree_at
+                                worktree_at,
+                                task.parked_at
                             ],
                         )?;
                         record_task_pull_requests(tx, &task.id, et)?;
@@ -831,7 +844,8 @@ impl Store {
                             || old.state_note != state_note
                             || old.harness != et.harness
                             || old.pull_request_url != et.pull_request_url
-                            || old.cleared_at != cleared_at;
+                            || old.cleared_at != cleared_at
+                            || old.parked_at != parked_at;
                         // The worktree is not part of the API's task, so a
                         // move alone updates the row without an event.
                         tx.execute(
@@ -861,13 +875,14 @@ impl Store {
                             harness: et.harness.clone(),
                             pull_request_url: et.pull_request_url.clone(),
                             cleared_at,
+                            parked_at,
                             updated_at: now,
                             ..old.clone()
                         };
                         tx.execute(
                             "UPDATE tasks SET title = ?2, kind = ?3, state = ?4, state_note = ?5,
                                  harness = ?6, pull_request_url = ?7, updated_at = ?8,
-                                 cleared_at = ?9
+                                 cleared_at = ?9, parked_at = ?10
                              WHERE id = ?1",
                             params![
                                 task.id,
@@ -878,7 +893,8 @@ impl Store {
                                 task.harness,
                                 task.pull_request_url,
                                 task.updated_at,
-                                task.cleared_at
+                                task.cleared_at,
+                                task.parked_at
                             ],
                         )?;
                         append_event(
@@ -2182,10 +2198,11 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
 
 const TASK_COLUMNS: &str = "id, project_id, title, kind, state, state_note, harness, \
                             pull_request_url, created_at, updated_at, account_id, failovers, \
-                            COALESCE(model_seen, model), branch, cleared_at, host";
+                            COALESCE(model_seen, model), branch, cleared_at, host, parked_at";
 const TASK_SELECT: &str = "SELECT id, project_id, title, kind, state, state_note, harness, \
                            pull_request_url, created_at, updated_at, account_id, failovers, \
-                           COALESCE(model_seen, model), branch, cleared_at, host FROM tasks";
+                           COALESCE(model_seen, model), branch, cleared_at, host, parked_at \
+                           FROM tasks";
 
 fn task_from_row(r: &Row) -> rusqlite::Result<Task> {
     task_from_row_at(r, 0)
@@ -2213,6 +2230,7 @@ fn task_from_row_at(r: &Row, i: usize) -> rusqlite::Result<Task> {
         branch: r.get(i + 13)?,
         cleared_at: r.get(i + 14)?,
         host: r.get(i + 15)?,
+        parked_at: r.get(i + 16)?,
     })
 }
 
@@ -2523,6 +2541,7 @@ mod tests {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }
     }

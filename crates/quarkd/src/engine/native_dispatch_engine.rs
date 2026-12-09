@@ -461,6 +461,7 @@ fn queued_task(p: &Pending) -> EngineTask {
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        parked_at: None,
     }
 }
 

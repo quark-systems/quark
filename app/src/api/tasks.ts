@@ -21,6 +21,8 @@ export interface Task {
   branch?: string | null;
   /** When the finished worker was cleared off the board; its history is kept. */
   cleared_at?: string | null;
+  /** When the waiting worker was parked: stopped, its working copy kept, woken when needed. */
+  parked_at?: string | null;
 }
 
 /** What clearing a project's finished workers did (`POST /v1/projects/{id}/tasks:clear`). */
@@ -74,6 +76,8 @@ export const tasksApi = {
   steer: (id: string, text: string) => req<void>("POST", `/v1/tasks/${enc(id)}/messages`, { text }),
   /** Presses the worker's interrupt key; it keeps running and reads the next message. */
   interruptTask: (id: string) => req<void>("POST", `/v1/tasks/${enc(id)}:interrupt`),
+  /** Starts a parked worker again, resuming its conversation, to wait for a message. */
+  wakeTask: (id: string) => req<void>("POST", `/v1/tasks/${enc(id)}:wake`),
   cancel: (id: string) => req<void>("POST", `/v1/tasks/${enc(id)}:cancel`),
   relaunch: (id: string) => req<void>("POST", `/v1/tasks/${enc(id)}:relaunch`),
   /** With `discard`, work that has not landed is thrown away; commits stay on the worker's branch. */

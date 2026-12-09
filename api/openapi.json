@@ -8294,6 +8294,51 @@
         }
       }
     },
+    "/v1/tasks/{id}:wake": {
+      "post": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Wake a task's parked worker.",
+        "description": "A worker that waited in review or on a decision with nothing to do is\nparked: stopped, its worktree kept (`parked_at` on the task). This\nstarts it again now, resuming its conversation, to wait for a person's\nmessage; the app calls it when the worker's terminal is opened. A\nmessage wakes it too. A worker that is not parked is left as it is.",
+        "operationId": "wake_task",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The worker is running, or was not parked"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The engine refused or failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/terminals/{id}": {
       "get": {
         "tags": [
@@ -17505,6 +17550,13 @@
               "null"
             ],
             "description": "The model the worker runs: what its session log reports, else what\nit was started with. Absent for the harness default before the log\nsays."
+          },
+          "parked_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the task's worker was parked: stopped while it waited in review\nor on a decision, its working copy kept. A message, an answer or\n`POST /v1/tasks/{id}:wake` starts it again with its conversation.\nAbsent while it is not parked."
           },
           "project_id": {
             "type": "string"

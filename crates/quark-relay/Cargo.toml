@@ -16,6 +16,7 @@ path = "src/bin/quark-relay.rs"
 quark-core.workspace = true
 quark-runtime.workspace = true
 quark-harness.workspace = true
+quark-transcript.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 serde.workspace = true

@@ -1140,6 +1140,7 @@ dependencies = [
  "quark-core",
  "quark-harness",
  "quark-runtime",
+ "quark-transcript",
  "serde",
  "serde_json",
  "tempfile",

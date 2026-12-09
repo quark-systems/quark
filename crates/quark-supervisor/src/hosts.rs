@@ -58,6 +58,18 @@ pub trait HostPlace: Send + Sync {
     /// Remove `path` on the host; absent is fine.
     async fn remove(&self, path: &Path) -> Result<()>;
 
+    /// Whether the harness has logged a conversation in `cwd` on the host
+    /// at or after `since`, as [`crate::Conversations`] reads this machine,
+    /// so a worker there can resume it. A host that cannot tell says no.
+    async fn has_conversation(
+        &self,
+        _manifest: &HarnessManifest,
+        _cwd: &Path,
+        _since: Option<std::time::SystemTime>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
     /// Prepare the harness's own config there for `folder` as
     /// `quark_harness::prepare_folder` does here. `Some(true)` when the
     /// harness's hooks reach quarkd, as `quark_harness::hooks_reach_quark`.

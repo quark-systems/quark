@@ -58,7 +58,8 @@ pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 pub const MAX_SUMMARY_BYTES: usize = 64 * 1024;
 
 /// A harness session-log format.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SessionFormat {
     Claude,
     Codex,

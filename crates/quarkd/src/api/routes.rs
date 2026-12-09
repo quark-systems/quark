@@ -435,13 +435,14 @@ pub async fn task_action(
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/tasks/{id}:cancel, :interrupt, :relaunch or :clear",
+            "use POST /v1/tasks/{id}:cancel, :interrupt, :wake, :relaunch or :clear",
         ));
     };
     let id = Path(id.to_string());
     match action {
         "cancel" => cancel_task(state, id).await,
         "interrupt" => interrupt_task(state, id).await,
+        "wake" => wake_task(state, id).await,
         "clear" => {
             let input = if body.iter().all(u8::is_ascii_whitespace) {
                 None
@@ -529,6 +530,33 @@ pub async fn interrupt_task(
         .engine
         .control(&ws, &task, &TaskControl::Interrupt)
         .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Wake a task's parked worker.
+///
+/// A worker that waited in review or on a decision with nothing to do is
+/// parked: stopped, its worktree kept (`parked_at` on the task). This
+/// starts it again now, resuming its conversation, to wait for a person's
+/// message; the app calls it when the worker's terminal is opened. A
+/// message wakes it too. A worker that is not parked is left as it is.
+#[utoipa::path(
+    post,
+    path = "/v1/tasks/{id}:wake",
+    tag = "tasks",
+    params(("id" = String, Path, description = "Task id")),
+    responses(
+        (status = 204, description = "The worker is running, or was not parked"),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody, description = "The engine refused or failed the call")
+    )
+)]
+pub async fn wake_task(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let (ws, task) = engine_target(&state, id).await?;
+    state.engine.control(&ws, &task, &TaskControl::Wake).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1879,6 +1907,7 @@ async fn run_command(
         list_task_messages,
         cancel_task,
         interrupt_task,
+        wake_task,
         relaunch_task,
         list_task_events,
         list_task_dispatch,

@@ -473,6 +473,34 @@ impl quark_supervisor::HostPlace for Place {
         Ok(())
     }
 
+    /// Asks the host's relay to look in the harness's default session
+    /// roots there (a worker host runs every account from the login's own
+    /// config, see [`quark_supervisor::hosts::host_env`]).
+    async fn has_conversation(
+        &self,
+        manifest: &quark_core::HarnessManifest,
+        cwd: &Path,
+        since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<bool> {
+        let Some(format) = crate::native::manifest_format(manifest) else {
+            return Ok(false);
+        };
+        let req = quark_relay::conversation::Request {
+            format,
+            cwd: cwd.to_path_buf(),
+            since_ms: since.map(quark_relay::conversation::epoch_ms),
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let out = self
+            .exec
+            .run(&Cmd::new([self.relay.as_str(), "conversation"]).stdin(body))
+            .await?
+            .check("quark-relay conversation")?;
+        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
+            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
+        Ok(answer.found)
+    }
+
     async fn prepare(
         &self,
         manifest: &quark_core::HarnessManifest,

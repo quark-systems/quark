@@ -129,6 +129,12 @@ pub struct Task {
     /// this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host: Option<String>,
+    /// When the task's worker was parked: stopped while it waited in review
+    /// or on a decision, its working copy kept. A message, an answer or
+    /// `POST /v1/tasks/{id}:wake` starts it again with its conversation.
+    /// Absent while it is not parked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parked_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

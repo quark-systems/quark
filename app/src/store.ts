@@ -115,7 +115,8 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
         const { [t.id]: _gone, ...tasks } = s.tasks;
         return { ...s, tasks };
       }
-      return { ...s, tasks: { ...s.tasks, [t.id]: { ...s.tasks[t.id], ...t } } };
+      // quarkd leaves `parked_at` out once the worker is woken.
+      return { ...s, tasks: { ...s.tasks, [t.id]: { ...s.tasks[t.id], parked_at: null, ...t } } };
     }
     case "decision.opened":
     case "decision.answered":

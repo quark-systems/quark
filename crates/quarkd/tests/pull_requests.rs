@@ -107,6 +107,7 @@ async fn harness() -> Harness {
                     host: None,
                     unhealthy: None,
                     unanswered_since: None,
+                    parked_at: None,
                 }],
             },
         )
@@ -1217,6 +1218,7 @@ async fn a_merge_is_handed_to_every_task_that_reported_the_pull_request() {
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        parked_at: None,
     };
     h.forge
         .set(URL, forge_pr(PullRequestState::Open, CheckStatus::Success));
@@ -1453,6 +1455,7 @@ async fn stacked() -> Harness {
         host: None,
         unhealthy: None,
         unanswered_since: None,
+        parked_at: None,
     };
     h.store
         .apply_snapshot(

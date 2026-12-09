@@ -162,6 +162,7 @@ async fn session_logs_become_coordinator_and_worker_events() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }],
     });
@@ -298,6 +299,7 @@ async fn a_reused_worktree_slot_never_shows_the_previous_tasks_log() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }],
     });
@@ -700,6 +702,7 @@ async fn a_bob_workers_conversation_comes_from_bobs_database() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }],
     });
@@ -841,6 +844,7 @@ async fn a_refused_sign_in_marks_the_worker_unhealthy_until_it_works_again() {
             host: None,
             unhealthy: None,
             unanswered_since: None,
+            parked_at: None,
             terminal: None,
         }],
     });
