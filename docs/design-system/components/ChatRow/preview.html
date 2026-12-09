@@ -1,0 +1,16 @@
+<!-- @dsCard group="Side chats" height=230 subtitle="Attached and standalone, one selected, one unread" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ChatRow preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '380px' } },
+    h(Q.ChatRow, { anchor: 'decision', title: 'Answer history', last: 'D-14 · You: will full history get noisy?', when: '2m', unread: true, selected: true }),
+    h(Q.ChatRow, { anchor: 'pull-request', title: 'Resync slow clients', last: '#95 · Backpressure holds up; page the read', when: '1h' }),
+    h(Q.ChatRow, { anchor: 'issue', title: 'Ranker flaky test', last: 'Likely a seed race', when: '3h' }),
+    h(Q.ChatRow, { title: 'Is Postgres FTS enough for v1?', last: 'Yes up to about 5M documents', when: '4m' })));
+</script>
+</body>
+</html>

@@ -1,0 +1,14 @@
+<!-- @dsCard group="Side chats" height=220 subtitle="Queued with its actions; delivered" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>QueuedNote preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-col', style: { maxWidth: '460px' } },
+    h(Q.QueuedNote, { note: 'Waits for the coordinator to finish its turn', onSendNow: function () {}, onEdit: function () {}, onCancel: function () {} }, 'Start a worker on Ranker flaky test.'),
+    h(Q.QueuedNote, { state: 'delivered', note: '2:31 PM' }, 'Page the resync read before merging #95.')));
+</script>
+</body>
+</html>

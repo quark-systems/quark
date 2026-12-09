@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -569,6 +569,7 @@
     collapse: 'M13.5 2.5 9.5 6.5M9.5 3v3.5H13M2.5 13.5l4-4M6.5 13V9.5H3',
     compare: 'M5 2.5v11M11 2.5v11M2.5 5H5M11 11h2.5M2.5 8H5M11 8h2.5',
     comment: 'M2.5 3h11v7.5H7L4 13v-2.5H2.5z',
+    'side-chat': 'M1.75 2.5h8.5v6H6L3.5 10.5v-2H1.75zM12.25 5.5h2v6H12.5v2l-2.5-2H7',
     restore: 'M2.75 3v3.25H6M3.2 6A5.25 5.25 0 1 1 3 9.5',
     reveal: 'M1.75 4.25h4.5l1.25 1.5h6.75v7.5H1.75zM1.75 4.25v-1.5h4',
     link: 'M6.5 9.5l3-3M7 4.5l1-1a2.5 2.5 0 0 1 3.5 3.5l-1 1M9 11.5l-1 1a2.5 2.5 0 0 1-3.5-3.5l1-1',
@@ -649,8 +650,8 @@
         h('span', null, p.archived ? 'Archived' : p.updated)));
   }
 
-  var REF_LABEL = { decision: 'Decision', worker: 'Worker', 'pull-request': 'Pull request', artifact: 'Artifact' };
-  var REF_ICON = { decision: 'decision', worker: 'worker', 'pull-request': 'pull-request', artifact: 'doc' };
+  var REF_LABEL = { decision: 'Decision', worker: 'Worker', 'pull-request': 'Pull request', artifact: 'Artifact', issue: 'Issue', 'side-chat': 'Side chat' };
+  var REF_ICON = { decision: 'decision', worker: 'worker', 'pull-request': 'pull-request', artifact: 'doc', issue: 'list', 'side-chat': 'side-chat' };
   function ObjectRef(p) {
     var kind = REF_LABEL[p.kind] ? p.kind : 'artifact';
     return h('div', { className: cx('qs-ref', 'qs-ref-' + kind, p.className) },
@@ -889,6 +890,127 @@
       p.children ? h('div', { className: 'qs-setrow-body' }, p.children) : null);
   }
 
+  // Side chats: a second conversation with the coordinator that never enters the main one.
+  // StatePill, CitedAnswer + Cite, SuggestionCard, BriefCard, QueuedNote, StepRow + Trail,
+  // ChatRow and DiscussButton. Mirrors the app's ui/ parts of the same names.
+  var STATE_WORD = { busy: 'Busy', needs: 'Needs you', done: 'Done', queued: 'Queued', failed: 'Failed', idle: 'Idle' };
+  function StateShape(p) {
+    var st = STATE_WORD[p.state] ? p.state : 'idle';
+    return h('span', { className: 'qs-shape qs-shape-' + st, 'aria-hidden': 'true' });
+  }
+  function StatePill(p) {
+    var st = STATE_WORD[p.state] ? p.state : 'idle';
+    return h('span', { className: cx('qs-state', 'qs-state-' + st, p.className) }, h(StateShape, { state: st }), p.label || STATE_WORD[st]);
+  }
+
+  function Cite(p) {
+    return h('a', { href: p.href || '#', className: 'qs-cite', 'aria-label': 'Source ' + p.n }, p.n);
+  }
+  function CitedAnswer(p) {
+    var sources = p.sources || [];
+    return h('div', { className: cx('qs-answer', p.className) },
+      p.author ? h('div', { className: 'qs-answer-who' }, h('span', { className: 'qs-answer-author' }, p.author), p.when ? h('span', null, p.when) : null) : null,
+      p.trail ? h('div', { className: 'qs-answer-trail' }, p.trail) : null,
+      sources.length ? h('ol', { className: 'qs-sources', 'aria-label': 'Sources' }, sources.map(function (s, i) {
+        return h('li', { key: i }, h('a', { href: s.href || '#', className: 'qs-source' },
+          h('span', { className: 'qs-cite', 'aria-hidden': 'true' }, s.n || i + 1),
+          h('span', { className: 'qs-source-title' }, s.title),
+          s.meta ? h('span', { className: 'qs-source-meta' }, s.meta) : null));
+      })) : null,
+      h('div', { className: 'qs-answer-body' }, p.children),
+      p.after || null,
+      p.followUps && p.followUps.length ? h('div', { className: 'qs-followups' }, p.followUps.map(function (f, i) {
+        return h('button', { key: i, type: 'button', className: 'qs-followup', onClick: p.onFollowUp ? function () { p.onFollowUp(f); } : undefined }, f);
+      })) : null);
+  }
+
+  function SuggestionCard(p) {
+    return h('div', { className: cx('qs-suggest', p.className) },
+      h('span', { className: 'qs-suggest-label' }, p.label || 'Suggested'),
+      h('div', { className: 'qs-suggest-body' }, p.children),
+      p.actions ? h('div', { className: 'qs-suggest-actions' }, p.actions) : null);
+  }
+
+  var INTENTS = [
+    { value: 'do', label: 'Do this' }, { value: 'context', label: 'For context' },
+    { value: 'remember', label: 'Remember' }, { value: 'decide', label: 'Needs a decision' }];
+  var INTENT_WORD = { do: 'Do this', context: 'For context', remember: 'Remember', decide: 'Needs a decision' };
+  function BriefField(p) {
+    return h('div', { className: 'qs-brief-field' }, h('span', { className: 'qs-brief-label' }, p.label), h('div', { className: 'qs-brief-value' }, p.children));
+  }
+  function BriefCard(p) {
+    var intent = INTENT_WORD[p.intent] ? p.intent : 'do';
+    var because = p.because || [], sources = p.sources || [];
+    var list = because.length ? h('ul', { className: 'qs-brief-list' }, because.map(function (b, i) { return h('li', { key: i }, b); })) : null;
+    var src = sources.length ? h('span', { className: 'qs-brief-sources' }, sources.map(function (s, i) {
+      return h('span', { key: i, className: 'qs-source qs-source-sm' }, h('span', { className: 'qs-cite', 'aria-hidden': 'true' }, s.n || i + 1), h('span', { className: 'qs-source-title' }, s.title));
+    })) : null;
+    if (p.draft) {
+      return h('section', { className: cx('qs-brief', 'qs-brief-draft', p.className), 'aria-label': 'Brief for the coordinator' },
+        h('div', { className: 'qs-brief-head' }, h('strong', null, p.heading || 'Brief for the coordinator'), h('span', { className: 'qs-brief-note' }, p.note || 'Drafted from this chat. Edit before sending.')),
+        h(SegmentedControl, { label: 'What the brief is for', segments: INTENTS, value: p.onIntent ? intent : undefined, defaultValue: intent, onChange: p.onIntent }),
+        h(BriefField, { label: 'Ask' }, p.ask),
+        list || p.becauseField ? h(BriefField, { label: 'Because' }, p.becauseField || list) : null,
+        p.open ? h(BriefField, { label: 'Still open' }, p.open) : null,
+        src ? h(BriefField, { label: 'Sources' }, src) : null,
+        h('div', { className: 'qs-brief-foot' }, p.footnote ? h('span', { className: 'qs-brief-note' }, p.footnote) : null, h('span', { className: 'qs-brief-actions' }, p.actions)));
+    }
+    return h('section', { className: cx('qs-brief', p.className), 'aria-label': 'Brief from a side chat' },
+      h('div', { className: 'qs-brief-meta' },
+        h(Icon, { name: 'side-chat', size: 14 }),
+        h('span', { className: 'qs-brief-from' }, p.from || 'Side chat'),
+        h('span', { className: 'qs-brief-intent' }, INTENT_WORD[intent]),
+        p.state ? h(StatePill, p.state) : null),
+      h('p', { className: 'qs-brief-ask' }, p.ask),
+      list, p.open ? h('p', { className: 'qs-brief-open' }, 'Still open: ', p.open) : null,
+      src, p.actions ? h('div', { className: 'qs-brief-actions' }, p.actions) : null);
+  }
+
+  function QueuedNote(p) {
+    var st = p.state || 'queued';
+    return h('div', { className: cx('qs-queued', 'qs-queued-' + st, p.className) },
+      h('div', { className: 'qs-queued-body' }, p.children),
+      h('div', { className: 'qs-queued-foot' },
+        h(StatePill, { state: st === 'delivered' ? 'done' : st === 'failed' ? 'failed' : 'queued', label: st === 'delivered' ? 'Delivered' : st === 'failed' ? 'Not delivered' : st === 'sending' ? 'Sending' : 'Queued' }),
+        p.note ? h('span', { className: 'qs-queued-note' }, p.note) : null,
+        st === 'queued' || st === 'failed' ? h('span', { className: 'qs-queued-actions' },
+          p.onSendNow ? h(Button, { variant: 'ghost', onClick: p.onSendNow }, st === 'failed' ? 'Retry' : 'Send now') : null,
+          p.onEdit ? h(Button, { variant: 'ghost', onClick: p.onEdit }, 'Edit') : null,
+          p.onCancel ? h(Button, { variant: 'ghost', onClick: p.onCancel }, 'Cancel') : null) : null));
+  }
+
+  function StepRow(p) {
+    return h('li', { className: cx('qs-step', p.className) },
+      h(StateShape, { state: p.state }),
+      h('span', { className: 'qs-step-text' }, h('span', { className: 'qs-step-title' }, p.title), p.detail ? h('span', { className: 'qs-step-detail' }, p.detail) : null),
+      p.when ? h('span', { className: 'qs-step-when' }, p.when) : null,
+      h('span', { className: 'qs-sr' }, STATE_WORD[p.state] || ''));
+  }
+  function Trail(p) {
+    return h('section', { className: cx('qs-trail', p.className), 'aria-label': p.label || 'Trail' },
+      p.label ? h('span', { className: 'qs-trail-label' }, p.label) : null,
+      h('ol', { className: 'qs-trail-list' }, (p.steps || []).map(function (s, i) { return h(StepRow, Object.assign({ key: i }, s)); })));
+  }
+
+  var CHAT_KIND = { decision: ['decision', 'D'], issue: ['issue', 'I'], 'pull-request': ['pull-request', 'PR'], worker: ['worker', 'W'], artifact: ['artifact', 'A'] };
+  function ChatRow(p) {
+    var k = p.anchor && CHAT_KIND[p.anchor] ? p.anchor : null;
+    return h('a', { href: p.href || '#', className: cx('qs-chatrow', p.selected && 'qs-chatrow-on', p.className), 'aria-current': p.selected ? 'true' : undefined },
+      h('span', { className: cx('qs-chatrow-mark', 'qs-chatrow-' + (k || 'standalone')), 'aria-hidden': 'true' },
+        k ? h(Icon, { name: k === 'artifact' ? 'doc' : k === 'issue' ? 'list' : REF_ICON[k] || 'side-chat', size: 14 }) : h(Icon, { name: 'side-chat', size: 14 })),
+      h('span', { className: 'qs-chatrow-text' }, h('span', { className: 'qs-chatrow-title' }, p.title), p.last ? h('span', { className: 'qs-chatrow-last' }, p.last) : null),
+      p.when ? h('span', { className: 'qs-chatrow-when' }, p.when) : null,
+      p.unread ? h('span', { className: 'qs-chatrow-unread', role: 'img', 'aria-label': 'Unread reply' }) : h('span', { 'aria-hidden': 'true' }));
+  }
+
+  function DiscussButton(p) {
+    return h('button', { type: 'button', className: cx('qs-btn', 'qs-btn-secondary', 'qs-discuss', p.className), onClick: p.onClick,
+      'aria-label': p.count ? 'Discuss, ' + p.count + ' side chat' + (p.count === 1 ? '' : 's') : 'Discuss' },
+      h(Icon, { name: 'side-chat', size: 14 }), p.label || 'Discuss',
+      p.count ? h('span', { className: 'qs-discuss-count', 'aria-hidden': 'true' }, p.count) : null);
+  }
+
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
@@ -897,6 +1019,8 @@
     Icon: Icon, ICON_NAMES: ICON_NAMES, IconButton: IconButton, SegmentedControl: SegmentedControl, Tabs: Tabs, KindMark: KindMark,
     ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread,
     ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor,
+    StatePill: StatePill, CitedAnswer: CitedAnswer, Cite: Cite, SuggestionCard: SuggestionCard, BriefCard: BriefCard,
+    QueuedNote: QueuedNote, StepRow: StepRow, Trail: Trail, ChatRow: ChatRow, DiscussButton: DiscussButton,
     Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow
   });
 })();

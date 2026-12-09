@@ -1,0 +1,21 @@
+<!-- @dsCard group="Side chats" height=520 subtitle="Drafting in the side chat; delivered in the main conversation" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>BriefCard preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { className: 'qs-col', style: { maxWidth: '480px' } },
+    h(Q.BriefCard, { draft: true, intent: 'do',
+      ask: 'Have the Event stream worker page the resync read in 5,000-event chunks before #95 merges.',
+      because: ['Resync reads the whole store in one query', 'At 200k events that blocks the writer for about 2 s'],
+      open: 'Chunk size is a guess; the worker may tune it.', sources: [{ title: 'PR #95 diff' }, { title: 'store/resync.rs' }],
+      footnote: 'Waits for the coordinator to finish its turn', actions: h(React.Fragment, null, h(Q.Button, { variant: 'ghost' }, 'Cancel'), h(Q.Button, { variant: 'primary' }, 'Send brief')) }),
+    h(Q.BriefCard, { intent: 'do', from: 'Side chat · Resync slow clients · about PR #95', state: { state: 'done', label: 'Delivered' },
+      ask: 'Have the Event stream worker page the resync read in 5,000-event chunks before #95 merges.',
+      because: ['Resync reads the whole store in one query', 'At 200k events that blocks the writer for about 2 s'], open: 'chunk size is a guess.',
+      actions: h(Q.Button, { variant: 'ghost' }, 'Open side chat') })));
+</script>
+</body>
+</html>

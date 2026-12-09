@@ -1,0 +1,16 @@
+<!-- @dsCard group="Side chats" height=300 subtitle="Reply with three sources, cite marks, a suggestion and follow-ups" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>CitedAnswer preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '460px' } }, h(Q.CitedAnswer, { author: 'Side chat', when: '2:24 PM',
+    sources: [{ title: 'Decision log', meta: '41 decisions' }, { title: 'Standing rule R-3', meta: '52 hits' }, { title: 'D-9', meta: 're-answered' }],
+    after: h(Q.SuggestionCard, { actions: h(React.Fragment, null, h(Q.Button, { variant: 'primary' }, 'Answer decision'), h(Q.Button, null, 'Send to coordinator')) }, 'Answer D-14 with Full history.'),
+    followUps: ['Show the 3 re-answers', 'What does Only latest lose?'] },
+    'It would not. Standing-rule hits are logged under the rule ', h(Q.Cite, { n: 2 }), ', so history grows only when a person re-answers: 3 times last month ', h(Q.Cite, { n: 1 }), h(Q.Cite, { n: 3 }), '.')));
+</script>
+</body>
+</html>

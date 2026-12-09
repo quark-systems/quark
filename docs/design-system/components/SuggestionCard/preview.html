@@ -1,0 +1,12 @@
+<!-- @dsCard group="Side chats" height=120 subtitle="A suggested answer with its actions" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SuggestionCard preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '420px' } }, h(Q.SuggestionCard, { actions: h(React.Fragment, null, h(Q.Button, { variant: 'primary' }, 'Answer decision'), h(Q.Button, null, 'Send to coordinator'), h(Q.Button, { variant: 'ghost' }, 'Copy')) }, 'Answer D-14 with Full history, folding older answers under "Changed 2 times".')));
+</script>
+</body>
+</html>

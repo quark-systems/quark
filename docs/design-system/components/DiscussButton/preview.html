@@ -1,0 +1,12 @@
+<!-- @dsCard group="Side chats" height=80 subtitle="No chats yet; two chats" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>DiscussButton preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', gap: '8px' } }, h(Q.DiscussButton, null), h(Q.DiscussButton, { count: 2 })));
+</script>
+</body>
+</html>

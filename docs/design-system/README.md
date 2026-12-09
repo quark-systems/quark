@@ -93,6 +93,23 @@ A project's **Settings** is one page of seven groups, in the order a project is 
 - Each group is a `SettingGroup` of `SettingRow`s. Controls are the shared ones (`Select`, `TextInput`, `SegmentedControl`, `Badge`, and the app's `Toggle` switch); a setting's tags say Changed, Commits to project repo, or what needs a look.
 - Never ask people to edit a config file by hand: a setting the coordinator keeps (verification gates) is shown read-only with a way to ask the coordinator for the change.
 
+## Side chats
+
+A **side chat** is a separate conversation with the coordinator about one thing: a decision, issue, worker, PR, artifact, or nothing in particular. It never enters or interrupts the main coordinator conversation. Call it a "side chat", never a "thread", "fork" or "DM".
+
+- **Three lanes.** The main coordinator is for directing work, side chats are for discussing, and the inbox is for things to keep in mind. Every input in the app belongs to one lane; a screen never opens a second main chat.
+- **Starting.** `DiscussButton` on the object ("Discuss"), or the `side-chat` item in the new-tab menu. The chat opens as a closable project panel tab, anchored by an `ObjectRef` of the object it is about.
+- **Finding.** The Chats list is `ChatRow`s: title, anchor, last line, `StatePill`, age.
+- **Answers** are `CitedAnswer`s: numbered `Cite` chips point at the sources (files, PRs, memories, decisions) listed under the answer, then follow-up chips. A side chat reads and suggests only; any action is a `SuggestionCard` the person confirms.
+- **Handing back** is a `BriefCard`, never the transcript. It has Ask, Because, Still open and Sources, and one intent from a `SegmentedControl`: **Do this** (queued for the coordinator's next turn), **For context** (coordinator inbox), **Remember** (project memory), **Needs a decision** (a decision with options). The person edits it before it goes. **Send update** sends only what changed since the last brief.
+- **While it waits**, a brief queued for a busy coordinator shows as a `QueuedNote` above the main composer, with Edit and Withdraw.
+- **Status comes back** as a `Trail` of `StepRow`s on the brief and in the side chat: queued, picked up, worker started, PR opened, done.
+- Typing `@` in the main composer offers side chats; picking one attaches its latest brief as an `ObjectRef` of kind `side-chat`.
+
+**State.** Every state has a shape and a word, so color is never the only signal: busy is a dot, needs you a diamond, done a ring, queued a dashed ring, failed a square, idle a flat dot. Use `StatePill` (or `StateShape` alone in tight rows).
+
+**Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted text: the same `CitedAnswer` replies, `SuggestionCard` actions, `BriefCard` hand-off to the coordinator or the artifact's worker, `StatePill` states and `Trail` status.
+
 ## Token names in the app
 
 The app (`app/src/styles.css`) predates these names and computes most surfaces with `color-mix`. Use this map when moving a value between a mock and the app; new app code should prefer the semantic meaning in the left column.
@@ -120,6 +137,7 @@ The app (`app/src/styles.css`) predates these names and computes most surfaces w
 | `diff-*` | `--diff-*` | Same names |
 | `kind-*` | `.artifact-mark-*` tones | |
 | `mark`, `mark-line` | none yet | |
+| `ok-line`, `busy-line` | none yet | Borders for done and busy states in side chat parts |
 | `radius-sm` / `radius-md` / `radius-xl` | `--radius-s` (6px) / `--radius-m` / `--radius-l` | The app's small radius is 6px, the system's 4px |
 | `control-sm` / `control-md` | `--control-height` (32px) | IconButton is 30px in both |
 | `font-sans`, `font-mono` | `--sans`, `--mono` | Same stacks |

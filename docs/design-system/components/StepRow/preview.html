@@ -1,0 +1,15 @@
+<!-- @dsCard group="Side chats" height=170 subtitle="Trail of what the coordinator did about a brief" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>StepRow preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '420px' } }, h(Q.Trail, { label: 'From the coordinator', steps: [
+    { state: 'done', title: 'Brief delivered', when: '2:31' },
+    { state: 'needs', title: 'Read one detail', detail: '"how was the 2 s measured?"', when: '2:33' },
+    { state: 'busy', title: 'Steered Event stream, holding #95', when: '2:34' }] })));
+</script>
+</body>
+</html>

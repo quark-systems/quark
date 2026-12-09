@@ -25,7 +25,9 @@
   --agent-soft: #2a2238;
   --agent-line: #4b3a63;
   --ok: #4ade80;
+  --ok-line: #1f4d33;
   --busy: #60a5fa;
+  --busy-line: #2a4566;
   --warn: #fbbf24;
   --danger: #f87171;
   --danger-ink: #fda4af;
@@ -74,7 +76,9 @@
   --agent-soft: #ece0fb;
   --agent-line: #d4bdf0;
   --ok: #157a3a;
+  --ok-line: #a7dcb8;
   --busy: #2459d6;
+  --busy-line: #b9d3f3;
   --warn: #a14d06;
   --danger: #c8221f;
   --danger-ink: #b3123a;
