@@ -61,6 +61,11 @@ struct Fold {
     prs: HashMap<String, PrSeen>,
     task_state: HashMap<String, String>,
     task_note: HashMap<String, String>,
+    /// Decision id to whether its last timeline entry was the asking (true)
+    /// or the answer (false). The store re-emits `decision.opened` and
+    /// `decision.answered` when a decision changes (a bead linked, the brief
+    /// revised), so a repeat edits the entry already shown, not a new one.
+    decisions: HashMap<String, bool>,
 }
 
 struct PrSeen {
@@ -284,20 +289,40 @@ impl Fold {
                     return vec![];
                 }
                 let Some(id) = s(p, "id") else { return vec![] };
+                let question = s(p, "question").unwrap_or("A decision");
+                let context = p.pointer("/brief/context").and_then(Value::as_str);
+                if self.decisions.get(id) == Some(&true) {
+                    let shown = self.entries.iter_mut().rev().find(|x| {
+                        x.kind == ActivityKind::DecisionOpened
+                            && x.refs
+                                .iter()
+                                .any(|r| r.kind == ActivityRefKind::Decision && r.id == id)
+                    });
+                    if let Some(x) = shown {
+                        x.text = clip(question, TEXT_MAX);
+                        x.detail = context
+                            .map(|d| clip(d, DETAIL_MAX))
+                            .filter(|d| !d.trim().is_empty());
+                        x.refs = vec![decision_ref(p, id)];
+                    }
+                    return vec![];
+                }
+                self.decisions.insert(id.to_string(), true);
                 let actor = s(p, "task_id").map(worker).unwrap_or_else(coordinator);
                 one((
                     ActivityKind::DecisionOpened,
                     actor,
-                    s(p, "question").unwrap_or("A decision").to_string(),
-                    p.pointer("/brief/context")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    question.to_string(),
+                    context.map(str::to_string),
                     ActivityStatus::NeedsYou,
                     vec![decision_ref(p, id)],
                 ))
             }
             EventType::DecisionAnswered => {
                 let Some(id) = s(p, "id") else { return vec![] };
+                if self.decisions.insert(id.to_string(), false) == Some(false) {
+                    return vec![];
+                }
                 let via = s(p, "answered_via").unwrap_or("");
                 let actor = if matches!(via, "coordinator" | "rule") {
                     coordinator()
@@ -849,5 +874,37 @@ mod tests {
             m.page(None, q(Some(5), None, 1), 7).entries[0].project_id,
             "p2"
         );
+    }
+
+    #[test]
+    fn a_decision_re_emitted_shows_once() {
+        // The store re-emits decision.opened when a bead is linked or the
+        // brief changes, and decision.answered when an answered one gets a bead.
+        let mut m = ActivityModel::default();
+        m.apply_all(&[
+            ev(1, EventType::DecisionOpened, json!({"id":"d1","number":152,"question":"Cut a release?","state":"open"})),
+            ev(2, EventType::DecisionOpened, json!({"id":"d1","number":152,"question":"Cut a release?","state":"open","bead_id":"tempo-x1"})),
+            ev(3, EventType::DecisionOpened, json!({"id":"d1","number":152,"question":"Cut a release from main?","state":"open","brief":{"context":"Why"}})),
+            ev(4, EventType::DecisionAnswered, json!({"id":"d1","number":152,"answer":"Yes","answered_by":"Matt","answered_via":"app"})),
+            ev(5, EventType::DecisionAnswered, json!({"id":"d1","number":152,"answer":"Yes","answered_by":"Matt","answered_via":"app","bead_id":"tempo-x1"})),
+            // Asked again later: a new moment.
+            ev(6, EventType::DecisionOpened, json!({"id":"d1","number":152,"question":"Cut it now?","state":"open"})),
+        ]);
+        use ActivityKind::*;
+        assert_eq!(
+            kinds(&m),
+            vec![DecisionOpened, DecisionAnswered, DecisionOpened]
+        );
+        let page = m.page(
+            Some("p1"),
+            PageQuery {
+                limit: 10,
+                ..Default::default()
+            },
+            0,
+        );
+        let first = page.entries.iter().find(|e| e.seq == 1).unwrap();
+        assert_eq!(first.text, "Cut a release from main?");
+        assert_eq!(first.detail.as_deref(), Some("Why"));
     }
 }
