@@ -392,27 +392,47 @@ export interface ObjectRefProps {
 
 export interface ProseProps { children?: ReactNode; className?: string }
 
-export interface Comment {
-  id?: string;
-  author: string;
-  when?: string;
-  /** The text in the artifact the comment is anchored to. */
-  quote?: string;
-  body: ReactNode;
-  /** open (not sent yet), sent (to the coordinator or a worker), resolved. */
-  state?: 'open' | 'sent' | 'resolved';
-  /** The agent's note on resolving it. */
-  resolution?: ReactNode;
-  actions?: ReactNode;
-}
+/** The margin beside an artifact: Open and Resolved counts, the thread cards, resolved ones folded. */
 export interface CommentThreadProps {
-  comments?: Comment[];
-  /** The new-comment form: the quoted selection, a Textarea, and Send buttons. */
-  draft?: { quote?: string; field: ReactNode; actions: ReactNode };
+  open?: number;
+  resolved?: number;
+  /** "Resolve all done", when more than one thread is Done. */
+  headActions?: ReactNode;
+  /** ThreadCards, level with their spots. */
+  children?: ReactNode;
+  /** The resolved threads, folded: "2 resolved threads folded · Show", then folded ThreadCards. */
+  folded?: ReactNode;
   emptyText?: string;
   label?: string;
   className?: string;
 }
+/** One comment thread: a side chat anchored to quoted words or a pinned element. */
+export interface ThreadCardProps {
+  n?: number;
+  /** Words, Element or Whole artifact. */
+  kind?: 'Words' | 'Element' | 'Whole artifact';
+  /** new (the comment being written), working, queued, done (Done · vN, or Answered without a change), needs_you, failed, resolved (folded to one line). */
+  state?: 'new' | 'working' | 'queued' | 'done' | 'needs_you' | 'failed' | 'resolved';
+  /** The version its change made. */
+  version?: number;
+  quote?: string;
+  /** You and Quark; Quark's are CitedAnswers. */
+  messages?: { who: 'You' | 'Quark' | string; text: ReactNode; sources?: { title: string; meta?: string; href?: string }[] }[];
+  /** A trail step, e.g. "Changed in v3". */
+  status?: string;
+  /** While working: what it is doing; `stop` is its Stop button. */
+  working?: ReactNode;
+  stop?: ReactNode;
+  /** The new comment's Textarea, or a reply's. */
+  field?: ReactNode;
+  /** Comment; or Resolve, Undo, Reply; or Reopen. Never a recipient to choose. */
+  actions?: ReactNode;
+  /** resolved: the one line it folds to. */
+  title?: ReactNode;
+  selected?: boolean;
+  className?: string;
+}
+export interface CommentPinProps { n: number; done?: boolean; className?: string }
 
 export type ActivityDot = 'running' | 'needs-you' | 'ok' | 'failed' | 'person' | 'info';
 /** One row's part of the rail (from `railFor`). Lane 0 is the main lane. */

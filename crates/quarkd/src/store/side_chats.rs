@@ -19,6 +19,9 @@ const MESSAGE: &str =
 const BRIEF: &str = "SELECT id, chat_id, project_id, intent, ask, body, state, is_update,
     outbox_id, decision_id, error, sent_at, created_at FROM side_chat_briefs";
 
+/// The anchor kind of a comment thread's side chat; its id is the comment's.
+pub const COMMENT_ANCHOR: &str = "artifact-comment";
+
 /// Longest `last_line` kept, in characters.
 const LAST_LINE: usize = 140;
 
@@ -202,11 +205,14 @@ impl Store {
     }
 
     /// A Project's side chats, most recently active first: the archived
-    /// ones with `archived`, the others without.
+    /// ones with `archived`, the others without. Comment threads' chats
+    /// live with their artifact and are left out.
     pub fn side_chats(&self, project_id: &str, archived: bool) -> Result<Vec<SideChat>> {
         self.read(|c| {
             let mut st = c.prepare(&format!(
-                "{CHAT} WHERE project_id = ?1 AND archived = ?2 ORDER BY updated_at DESC, id DESC"
+                "{CHAT} WHERE project_id = ?1 AND archived = ?2
+                   AND COALESCE(anchor_kind, '') != '{COMMENT_ANCHOR}'
+                 ORDER BY updated_at DESC, id DESC"
             ))?;
             let rows = st.query_map(params![project_id, archived as i64], chat_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -497,6 +503,7 @@ impl Store {
             let mut st = c.prepare(
                 "SELECT anchor_kind, anchor_id, COUNT(*) FROM side_chats
                  WHERE project_id = ?1 AND archived = 0 AND anchor_kind IS NOT NULL
+                   AND anchor_kind != 'artifact-comment'
                  GROUP BY anchor_kind, anchor_id",
             )?;
             let rows = st.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;

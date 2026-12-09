@@ -85,6 +85,9 @@ pub struct AskRequest {
     /// The Project's workspace, readable from the chat.
     pub workspace: Option<PathBuf>,
     pub prompt: String,
+    /// The system prompt: [`SYSTEM`] for a side chat, another for a
+    /// comment thread.
+    pub system: String,
     /// The harness's id for the conversation, to resume it.
     pub session: Option<String>,
     pub env: Vec<(String, String)>,
@@ -123,7 +126,7 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
             if let Some(m) = &req.model {
                 argv.extend(["--model".into(), m.clone()]);
             }
-            let prompt = format!("{SYSTEM}\n\n{}", req.prompt);
+            let prompt = format!("{}\n\n{}", req.system, req.prompt);
             match &req.session {
                 Some(s) => {
                     argv.extend(["resume".into(), s.clone(), req.prompt.clone()]);
@@ -149,7 +152,7 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 argv.push("--resume".into());
                 req.prompt.clone()
             } else {
-                format!("{SYSTEM}\n\n{}", req.prompt)
+                format!("{}\n\n{}", req.system, req.prompt)
             };
             argv.push(prompt);
             (argv, None)
@@ -165,7 +168,7 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 "--disallowedTools".into(),
                 "Bash Edit MultiEdit Write NotebookEdit Task".into(),
                 "--append-system-prompt".into(),
-                SYSTEM.into(),
+                req.system.clone(),
             ];
             if let Some(m) = &req.model {
                 argv.extend(["--model".into(), m.clone()]);
@@ -329,7 +332,7 @@ struct Meta {
 
 /// The text between the last `open` and the `close` after it, and `text`
 /// without it.
-fn take_tagged(text: &str, open: &str, close: &str) -> (String, Option<String>) {
+pub(crate) fn take_tagged(text: &str, open: &str, close: &str) -> (String, Option<String>) {
     let Some(start) = text.rfind(open) else {
         return (text.trim().to_string(), None);
     };
@@ -533,9 +536,9 @@ impl From<StoreError> for SideChatError {
     }
 }
 
-type Res<T> = Result<T, SideChatError>;
+pub(crate) type Res<T> = Result<T, SideChatError>;
 
-async fn blocking<T: Send + 'static>(
+pub(crate) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, StoreError> + Send + 'static,
 ) -> Res<T> {
     Ok(tokio::task::spawn_blocking(f)
@@ -561,16 +564,18 @@ fn default_model(harness: &str) -> Option<String> {
 
 /// Every side chat's turns.
 pub struct SideChats {
-    store: Arc<Store>,
+    pub(crate) store: Arc<Store>,
     harnesses: Option<Arc<HarnessRegistry>>,
     accounts: Option<Arc<Accounts>>,
-    home: PathBuf,
+    pub(crate) home: PathBuf,
     bd: PathBuf,
     beads: Option<Arc<crate::beads::Beads>>,
     triggers: Option<Arc<quark_triggers::Engine>>,
     asker: Arc<dyn Asker>,
     /// One turn at a time per chat: the person's and the coordinator's.
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Comment threads running now: their spots, and how to stop them.
+    pub(crate) threads: crate::comment_threads::Threads,
 }
 
 impl SideChats {
@@ -587,6 +592,7 @@ impl SideChats {
             triggers: None,
             asker,
             turns: Mutex::new(HashMap::new()),
+            threads: Default::default(),
         }
     }
 
@@ -617,9 +623,15 @@ impl SideChats {
         {
             tracing::warn!(error = %e, "could not recover side chats");
         }
+        if let Err(e) = self
+            .store
+            .fail_working_comments("quarkd restarted before the answer came; reply to try again")
+        {
+            tracing::warn!(error = %e, "could not recover comment threads");
+        }
     }
 
-    fn turn_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    pub(crate) fn turn_lock(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.turns
             .lock()
             .unwrap()
@@ -782,15 +794,16 @@ impl SideChats {
             Some(_) => text.to_string(),
             None => format!("{}\n\n# The person asks\n\n{text}", self.seed(&chat).await),
         };
-        self.run(&chat, &session, prompt).await
+        self.run(&chat, &session, prompt, SYSTEM).await
     }
 
     /// Runs `prompt` in the chat's session, recording which session it was.
-    async fn run(
+    pub(crate) async fn run(
         &self,
         chat: &SideChat,
         session: &crate::store::SideChatSession,
         prompt: String,
+        system: &str,
     ) -> Res<String> {
         let pick = self.pick(chat, session).await?;
         let (s, pid) = (self.store.clone(), chat.project_id.clone());
@@ -810,6 +823,7 @@ impl SideChats {
             cwd: self.home.join("side-chats").join(&chat.id),
             workspace,
             prompt,
+            system: system.to_string(),
             session: resume.clone(),
             env: pick.env,
         };
@@ -914,7 +928,7 @@ impl SideChats {
     }
 
     /// The first turn's context: what the coordinator knows, as of now.
-    async fn seed(&self, chat: &SideChat) -> String {
+    pub(crate) async fn seed(&self, chat: &SideChat) -> String {
         let pid = chat.project_id.clone();
         let mut out = String::from("# Context (as of when this side chat started)\n");
         let (s, p) = (self.store.clone(), pid.clone());
@@ -1106,7 +1120,7 @@ impl SideChats {
         let lock = self.turn_lock(id);
         let _turn = lock.lock().await;
         let text = self
-            .run(&chat, &session, brief_prompt(last.as_ref()))
+            .run(&chat, &session, brief_prompt(last.as_ref()), SYSTEM)
             .await?;
         let (intent, ask, body) = parse_brief(&text).map_err(SideChatError::Failed)?;
         let (s, cid) = (self.store.clone(), id.to_string());
@@ -1380,7 +1394,7 @@ impl SideChats {
                 self.seed(&chat).await
             ),
         };
-        let text = self.run(&chat, &session, prompt).await?;
+        let text = self.run(&chat, &session, prompt, SYSTEM).await?;
         let (body, extra) = parse_answer(&text);
         let (s, cid, b) = (self.store.clone(), id.to_string(), body.clone());
         blocking(move || s.add_side_chat_message(&cid, SideChatRole::Assistant, &b, &extra, None))
@@ -1465,7 +1479,7 @@ pub fn title_from(text: &str) -> String {
     clip(line, 60)
 }
 
-fn clip(s: &str, max: usize) -> String {
+pub(crate) fn clip(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.chars().count() <= max {
         return s.to_string();
@@ -1492,6 +1506,7 @@ mod tests {
             cwd: PathBuf::from("/h/side-chats/sc_1"),
             workspace: Some(PathBuf::from("/w")),
             prompt: "Why?".into(),
+            system: SYSTEM.into(),
             session: session.map(String::from),
             env: vec![],
         }

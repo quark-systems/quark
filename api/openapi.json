@@ -3683,7 +3683,7 @@
         "tags": [
           "artifacts"
         ],
-        "summary": "Record that a comment was sent to an agent (`POST …/comments/{comment}:send`),\nor resolve it (`:resolve`, `:reopen`).",
+        "summary": "Record that a comment was sent to an agent (`POST …/comments/{comment}:send`),\nor resolve it (`:resolve`, `:reopen`). A comment thread also takes\n`:reply` (a ReplyArtifactComment body; Quark answers again), `:stop` and\n`:undo` (a new version without the thread's change).",
         "operationId": "comment_action",
         "parameters": [
           {
@@ -3707,7 +3707,7 @@
           {
             "name": "comment",
             "in": "path",
-            "description": "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, or `:reopen`",
+            "description": "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, `:reopen`, or for a thread `:reply` with a ReplyArtifactComment body, `:stop` or `:undo`",
             "required": true,
             "schema": {
               "type": "string"
@@ -3715,7 +3715,7 @@
           }
         ],
         "requestBody": {
-          "description": "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, none for :reopen",
+          "description": "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, ReplyArtifactComment for :reply, none for :reopen, :stop and :undo",
           "content": {
             "application/json": {
               "schema": {
@@ -10227,8 +10227,37 @@
           "body": {
             "type": "string"
           },
+          "chat_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A comment thread's side chat: its replies, in Quark's answers."
+          },
           "created_at": {
             "type": "string"
+          },
+          "edit_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "The version the thread's latest change made."
+          },
+          "edits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CommentEdit"
+            },
+            "description": "The thread's latest change, so it can be undone and marked."
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the thread's last answer failed."
           },
           "id": {
             "type": "string"
@@ -10969,11 +10998,18 @@
       },
       "CommentAnchor": {
         "type": "object",
-        "description": "Where a comment points in a version's text: the words quoted, with a\nlittle text either side so the spot is found again.",
+        "description": "Where a comment points in a version's text: the words quoted, with a\nlittle text either side so the spot is found again. A comment pinned on\nan element (a heading, a table row, a box in a page) quotes the\nelement's text and names its path in `element`.",
         "required": [
           "quote"
         ],
         "properties": {
+          "element": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The pinned element's path from the document's root, such as\n`main > section:nth-of-type(2) > h2`; absent for selected words."
+          },
           "prefix": {
             "type": [
               "string",
@@ -10991,11 +11027,32 @@
           }
         }
       },
+      "CommentEdit": {
+        "type": "object",
+        "description": "One change a comment thread made: `find` (exactly once in the version\nit was made on) became `replace`.",
+        "required": [
+          "find",
+          "replace"
+        ],
+        "properties": {
+          "find": {
+            "type": "string"
+          },
+          "replace": {
+            "type": "string"
+          }
+        }
+      },
       "CommentState": {
         "type": "string",
         "enum": [
           "open",
           "sent",
+          "working",
+          "queued",
+          "done",
+          "needs_you",
+          "failed",
           "resolved"
         ]
       },
@@ -15293,6 +15350,10 @@
           "body": {
             "type": "string"
           },
+          "thread": {
+            "type": "boolean",
+            "description": "Start a comment thread: Quark answers at once, editing the spot\nwhen the comment asks for a change. Without it the comment waits to\nbe sent."
+          },
           "version": {
             "type": [
               "integer",
@@ -17312,6 +17373,18 @@
               "null"
             ],
             "description": "Account pool to choose from when the task has no usable account of\nthe harness yet; absent uses the Project agent config's pool when the\nharness matches. A task keeps its account across relaunches."
+          }
+        }
+      },
+      "ReplyArtifactComment": {
+        "type": "object",
+        "description": "`POST …/comments/{comment}:reply`: the person's reply in a thread; a\nresolved thread opens again.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },

@@ -3,7 +3,7 @@
 //! addressed them. Each change emits `artifact.commented` or
 //! `artifact.comment_updated` in the same transaction.
 
-use quark_systems::{ArtifactComment, CommentAnchor, CommentState, EventType};
+use quark_systems::{ArtifactComment, CommentAnchor, CommentEdit, CommentState, EventType};
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 
 use super::{append_event, Event, Result, Store, StoreError};
@@ -11,7 +11,7 @@ use crate::now_rfc3339;
 
 const SELECT: &str = "SELECT id, project_id, artifact_id, version, anchor_quote, anchor_prefix,
     anchor_suffix, body, author, state, sent_to, sent_at, resolved_by, resolve_note, resolved_at,
-    created_at FROM artifact_comments";
+    created_at, anchor_element, chat_id, edit_version, edits, error FROM artifact_comments";
 
 fn from_row(r: &Row) -> rusqlite::Result<ArtifactComment> {
     let quote: Option<String> = r.get(4)?;
@@ -26,6 +26,7 @@ fn from_row(r: &Row) -> rusqlite::Result<ArtifactComment> {
                 quote,
                 prefix: r.get(5)?,
                 suffix: r.get(6)?,
+                element: r.get(16)?,
             }),
             None => None,
         },
@@ -38,6 +39,13 @@ fn from_row(r: &Row) -> rusqlite::Result<ArtifactComment> {
         resolve_note: r.get(13)?,
         resolved_at: r.get(14)?,
         created_at: r.get(15)?,
+        chat_id: r.get(17)?,
+        edit_version: r.get(18)?,
+        edits: r
+            .get::<_, Option<String>>(19)?
+            .and_then(|e| serde_json::from_str::<Vec<CommentEdit>>(&e).ok())
+            .unwrap_or_default(),
+        error: r.get(20)?,
     })
 }
 
@@ -82,8 +90,8 @@ impl Store {
         self.write(|tx, events| {
             tx.execute(
                 "INSERT INTO artifact_comments (id, project_id, artifact_id, version, anchor_quote,
-                   anchor_prefix, anchor_suffix, body, author, state, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10)",
+                   anchor_prefix, anchor_suffix, body, author, state, created_at, anchor_element)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'open', ?10, ?11)",
                 params![
                     id,
                     project_id,
@@ -94,7 +102,8 @@ impl Store {
                     anchor.and_then(|a| a.suffix.as_ref()),
                     body,
                     author,
-                    now_rfc3339()
+                    now_rfc3339(),
+                    anchor.and_then(|a| a.element.as_ref())
                 ],
             )?;
             let c = get(tx, project_id, &id)?;
@@ -157,12 +166,117 @@ impl Store {
                 tx.execute(
                     "UPDATE artifact_comments SET resolved_by = NULL, resolve_note = NULL,
                        resolved_at = NULL,
-                       state = CASE WHEN sent_to IS NULL THEN 'open' ELSE 'sent' END
+                       state = CASE WHEN chat_id IS NOT NULL THEN 'done'
+                         WHEN sent_to IS NULL THEN 'open' ELSE 'sent' END
                      WHERE id = ?1",
                     [&before.id],
                 )?;
             }
             let c = get(tx, project_id, id)?;
+            emit(tx, events, EventType::ArtifactCommentUpdated, &c)?;
+            Ok(c)
+        })
+    }
+}
+
+impl Store {
+    /// A comment by id, in any Project.
+    pub fn artifact_comment(&self, id: &str) -> Result<ArtifactComment> {
+        self.read(|c| {
+            c.query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
+                .optional()?
+                .ok_or(StoreError::NotFound)
+        })
+    }
+
+    /// Makes a comment a thread answered through side chat `chat_id`.
+    pub fn set_comment_chat(&self, id: &str, chat_id: &str) -> Result<ArtifactComment> {
+        self.update_comment(id, |tx, id| {
+            tx.execute(
+                "UPDATE artifact_comments SET chat_id = ?2 WHERE id = ?1",
+                params![id, chat_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Sets a thread's state, and why it failed. Moving off `resolved`
+    /// clears who resolved it.
+    pub fn set_comment_state(
+        &self,
+        id: &str,
+        state: CommentState,
+        error: Option<&str>,
+    ) -> Result<ArtifactComment> {
+        self.update_comment(id, |tx, id| {
+            tx.execute(
+                "UPDATE artifact_comments SET state = ?2, error = ?3,
+                   resolved_by = CASE WHEN ?2 = 'resolved' THEN resolved_by END,
+                   resolve_note = CASE WHEN ?2 = 'resolved' THEN resolve_note END,
+                   resolved_at = CASE WHEN ?2 = 'resolved' THEN resolved_at END
+                 WHERE id = ?1",
+                params![id, state.as_str(), error],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Records a thread's change: made as version `version` (none after an
+    /// undo), with `edits`, its anchor moved to `anchor` when the change
+    /// rewrote the quoted words.
+    pub fn record_comment_edit(
+        &self,
+        id: &str,
+        version: Option<i64>,
+        edits: &[CommentEdit],
+        anchor: Option<&CommentAnchor>,
+    ) -> Result<ArtifactComment> {
+        let edits = (!edits.is_empty())
+            .then(|| serde_json::to_string(edits))
+            .transpose()?;
+        self.update_comment(id, |tx, id| {
+            tx.execute(
+                "UPDATE artifact_comments SET edit_version = ?2, edits = ?3 WHERE id = ?1",
+                params![id, version, edits],
+            )?;
+            if let Some(a) = anchor {
+                tx.execute(
+                    "UPDATE artifact_comments SET anchor_quote = ?2, anchor_prefix = ?3,
+                       anchor_suffix = ?4 WHERE id = ?1",
+                    params![id, a.quote, a.prefix, a.suffix],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Threads left working or queued when quarkd stopped: their answer is
+    /// lost, so they show as failed.
+    pub fn fail_working_comments(&self, why: &str) -> Result<usize> {
+        let ids: Vec<String> = self.read(|c| {
+            let mut st =
+                c.prepare("SELECT id FROM artifact_comments WHERE state IN ('working', 'queued')")?;
+            let rows = st.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+        for id in &ids {
+            self.set_comment_state(id, CommentState::Failed, Some(why))?;
+        }
+        Ok(ids.len())
+    }
+
+    fn update_comment(
+        &self,
+        id: &str,
+        f: impl FnOnce(&Transaction, &str) -> Result<()>,
+    ) -> Result<ArtifactComment> {
+        self.write(|tx, events| {
+            let before = tx
+                .query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            f(tx, &before.id)?;
+            let c = get(tx, &before.project_id, &before.id)?;
             emit(tx, events, EventType::ArtifactCommentUpdated, &c)?;
             Ok(c)
         })
@@ -193,6 +307,7 @@ mod tests {
             quote: "three steps".into(),
             prefix: Some("in ".into()),
             suffix: None,
+            element: None,
         };
         let c = store
             .add_artifact_comment(&p, "art_1", 2, Some(&anchor), "Make it two", "user")

@@ -33,7 +33,7 @@ impl From<SideChatError> for ApiError {
     }
 }
 
-fn chats(state: &AppState) -> Result<Arc<SideChats>, ApiError> {
+pub(super) fn chats(state: &AppState) -> Result<Arc<SideChats>, ApiError> {
     state.side_chats.clone().ok_or_else(|| {
         ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,

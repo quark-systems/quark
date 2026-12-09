@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  OutboxMessage, ReviewUpdated, SideChat, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, wsUrl,
+  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, SideChat, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, wsUrl,
 } from "./api";
 
 export interface AppState {
@@ -153,6 +153,8 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
     case "side_chat.updated": {
       const c = p as SideChat | undefined;
       if (typeof c?.id !== "string") return s;
+      // A comment thread's chat shows in its thread, not the Chats list: only say it changed.
+      if ((c.anchor?.kind as string | undefined) === COMMENT_THREAD_ANCHOR) return { ...s, sideChatActivity: { ...s.sideChatActivity, [c.id]: (s.sideChatActivity[c.id] ?? 0) + 1 } };
       return {
         ...s,
         sideChats: { ...s.sideChats, [c.id]: c },

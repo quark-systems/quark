@@ -125,33 +125,76 @@ test("library: in a plain browser, Download saves the file too", async ({ page }
   expect(Buffer.concat(body).toString()).toContain("<h1>Release board</h1>");
 });
 
-test("library: comment on selected words, send it to the coordinator, see it resolved", async ({ page, request }) => {
-  await open(page, "#/p/quark/a/shadow-latency-by-route");
+test("library: comment on selected words; Quark edits the spot as a new version, then undo and resolve", async ({ page }) => {
+  // Expanded, the threads sit in the margin beside the artifact.
+  await open(page, "#/p/quark/library/shadow-latency-by-route");
   const view = page.getByTestId("artifact-view");
   await expect(view.getByTestId("artifact-table")).toBeVisible();
-  // Select a cell's words, then open comments: they become the quote.
-  await view.getByRole("cell", { name: "/v1/events" }).selectText();
-  await view.getByTestId("artifact-comments-toggle").click();
-  const panel = view.getByTestId("artifact-comments");
-  await expect(panel.getByTestId("artifact-comment-anchor")).toHaveText("/v1/events");
-  await panel.getByRole("textbox", { name: "Comment" }).fill("Why is this one so fast?");
-  await panel.getByTestId("artifact-comment-send").click();
-  const comment = panel.getByTestId("artifact-comment");
-  await expect(comment).toHaveAttribute("data-state", "sent");
-  await expect(comment).toContainText("Sent to Coordinator");
+  const margin = view.getByTestId("comment-margin");
+  await expect(margin.getByTestId("threads-empty")).toBeVisible();
+
+  // Selected words get a Comment chip; it opens a new thread quoting them. One button, no recipient.
+  await view.getByRole("cell", { name: "/v1/events", exact: true }).selectText();
+  await page.getByTestId("thread-tip").click();
+  const fresh = margin.getByTestId("thread-new");
+  await expect(fresh.getByTestId("thread-quote")).toHaveText("/v1/events");
+  await fresh.getByRole("textbox", { name: "Comment" }).fill("Rename it to the full path");
+  await fresh.getByTestId("thread-comment").click();
+
+  // Quark answers at once and the change paints in place as version 2.
+  const thread = margin.getByTestId("thread");
+  await expect(thread).toHaveCount(1);
+  await expect(thread.getByTestId("thread-state")).toHaveText("Done · v2");
+  await expect(thread.getByTestId("thread-answer")).toContainText("revised it in place");
+  await expect(view.getByRole("cell", { name: "/v1/events (revised)" })).toBeVisible();
   await expect(view.getByTestId("artifact-comment-count")).toHaveText("1");
 
-  // The coordinator got it as a message about the artifact, with the comment id to resolve.
-  const chat = await (await request.get("http://127.0.0.1:7392/v1/coordinators/quark/messages?limit=1000")).json();
-  const sent = chat.map((m: { text: string }) => m.text).find((t: string) => t.includes("Why is this one so fast?"));
-  expect(sent).toMatch(/^About "Shadow latency by route" \(#\/p\/quark\/a\/shadow-latency-by-route\):\nComment cmt_\w+ on version 1, on "\/v1\/events":/);
-  const id = /Comment (cmt_\w+)/.exec(sent)![1];
+  // Undo makes a new version without the change; the thread stays, answered.
+  await thread.getByTestId("thread-undo").click();
+  await expect(view.getByRole("cell", { name: "/v1/events", exact: true })).toBeVisible();
+  await expect(thread.getByTestId("thread-state")).toHaveText("Answered");
+  await expect(view.getByRole("combobox", { name: "Version" })).toContainText("v3");
 
-  // The coordinator resolves it with a note, and the comment shows it.
-  await request.post(`http://127.0.0.1:7392/v1/projects/quark/artifacts/shadow-latency-by-route/comments/${id}:resolve`, { data: { note: "It is cached; noted in v2", by: "coordinator" } });
-  await expect(comment).toHaveAttribute("data-state", "resolved");
-  await expect(comment.getByTestId("artifact-comment-resolution")).toHaveText("Coordinator: It is cached; noted in v2");
+  // Resolve folds it to one line under Resolved; Reopen brings it back.
+  await thread.getByTestId("thread-resolve").click();
+  await expect(margin.getByTestId("thread")).toHaveCount(0);
+  await expect(margin.getByTestId("threads-resolved")).toContainText("1 resolved thread folded");
   await expect(view.getByTestId("artifact-comment-count")).toHaveCount(0);
+  await margin.getByText("1 resolved thread folded").click();
+  await margin.getByTestId("thread-reopen").click();
+  await expect(margin.getByTestId("thread")).toHaveCount(1);
+});
+
+test("library: a question waits for you, a reply answers it; pages take pins", async ({ page }) => {
+  await open(page, "#/p/quark/library/slice-3-rollout-plan");
+  const view = page.getByTestId("artifact-view");
+  await expect(view.getByTestId("artifact-prose")).toBeVisible();
+  const margin = view.getByTestId("comment-margin");
+
+  // Comment, then click an element: the thread is on it.
+  await view.getByTestId("thread-start").click();
+  await view.getByTestId("artifact-prose").locator("h1").first().click();
+  const fresh = margin.getByTestId("thread-new");
+  await expect(fresh.getByTestId("thread-quote")).toContainText("Element");
+  await fresh.getByRole("textbox", { name: "Comment" }).fill("Should this live under FinOps?");
+  await fresh.getByTestId("thread-comment").click();
+  const thread = margin.getByTestId("thread").last();
+  await expect(thread.getByTestId("thread-state")).toHaveText("Needs you");
+  await expect(thread).toContainText("Element");
+  await thread.getByTestId("thread-reply").click();
+  await thread.getByRole("textbox", { name: "Reply" }).fill("No, keep it where it is");
+  await thread.getByTestId("thread-send-reply").click();
+  await expect(thread.getByTestId("thread-state")).toHaveText(/^Done/);
+
+  // A page: the picker in the sandbox reports a pinned element to the app.
+  await open(page, "#/p/quark/library/release-board");
+  const frame = page.frameLocator('[data-testid="artifact-frame"]');
+  await expect(frame.locator("#net")).toHaveText("no network");
+  const pv = page.getByTestId("artifact-view");
+  await pv.getByTestId("thread-start").click();
+  await frame.locator("#net").click();
+  const pin = pv.getByTestId("comment-margin").getByTestId("thread-new");
+  await expect(pin.getByTestId("thread-quote")).toContainText("no network");
 });
 
 test("library: every project's artifacts in one place, as a list, and pins on Overview", async ({ page }) => {

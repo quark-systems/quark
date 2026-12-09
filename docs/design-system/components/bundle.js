@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -695,26 +695,46 @@
     return h('div', { className: cx('qs-prose', p.className) }, p.children);
   }
 
-  var COMMENT_STATE = { open: null, sent: 'Sent', resolved: 'Resolved' };
+  // Comment threads (live threads, design D): the margin beside an artifact. Each thread is a side
+  // chat anchored to quoted words or a pinned element; Quark answers at once and edits the spot as
+  // a new version. Cards sit level with their spots. Mirrors the app's components/artifacts/
+  // CommentMargin.tsx; states are StatePills (Working = busy, Queued, Done · vN, Needs you, Failed).
+  var THREAD_PILL = { 'new': null, working: ['busy', 'Working'], queued: ['queued', 'Queued'], done: ['done', 'Done'],
+    needs_you: ['needs', 'Needs you'], failed: ['failed', 'Failed'], resolved: ['done', 'Resolved'] };
+  function CommentPin(p) {
+    return h('span', { className: cx('qs-pin', p.done && 'qs-pin-done', p.className), 'aria-label': 'Thread ' + p.n }, p.n);
+  }
+  function ThreadCard(p) {
+    var st = p.state || 'done', pill = THREAD_PILL[st];
+    var label = pill ? (st === 'done' && p.version ? 'Done · v' + p.version : st === 'done' && !p.version ? 'Answered' : pill[1]) : null;
+    if (st === 'resolved') {
+      return h('div', { className: cx('qs-thread-folded', p.className) }, h(CommentPin, { n: p.n, done: true }),
+        h('span', { className: 'qs-thread-folded-text' }, p.title), p.version ? h('span', { className: 'qs-thread-meta' }, 'kept in v' + p.version) : null,
+        p.actions || null);
+    }
+    return h('article', { className: cx('qs-thread', p.selected && 'qs-thread-selected', st === 'new' && 'qs-thread-new', (st === 'working' || st === 'queued') && 'qs-thread-running', p.className) },
+      h('header', { className: 'qs-thread-head' }, p.n != null ? h(CommentPin, { n: p.n }) : null,
+        h('span', { className: 'qs-thread-kind' }, p.kind || 'Words'),
+        label ? h(StatePill, { state: pill[0], label: label }) : null),
+      p.quote ? h('blockquote', { className: 'qs-comment-quote' }, p.quote) : null,
+      (p.messages || []).map(function (m, i) {
+        return m.who === 'You'
+          ? h('div', { key: i, className: 'qs-thread-said' }, h('span', { className: 'qs-thread-who' }, 'You'), h('p', null, m.text))
+          : h(CitedAnswer, { key: i, author: m.who || 'Quark', sources: m.sources }, m.text);
+      }),
+      p.status ? h('ol', { className: 'qs-thread-trail' }, h(StepRow, { state: 'done', title: p.status })) : null,
+      st === 'working' || st === 'queued' ? h('div', { className: 'qs-thread-running-line' },
+        h('span', null, st === 'queued' ? 'Waits for another thread rewriting this spot.' : (p.working || 'Working on it…')), p.stop || null) : null,
+      p.field || null,
+      p.actions ? h('div', { className: 'qs-comment-actions' }, p.actions) : null);
+  }
   function CommentThread(p) {
-    var comments = p.comments || [];
-    return h('section', { className: cx('qs-comments', p.className), 'aria-label': p.label || 'Comments' },
-      p.draft ? h('div', { className: 'qs-comment-new' },
-        p.draft.quote ? h('blockquote', { className: 'qs-comment-quote' }, p.draft.quote) : null,
-        p.draft.field,
-        h('div', { className: 'qs-comment-actions' }, p.draft.actions)) : null,
-      comments.length ? h('ol', { className: 'qs-comment-list' }, comments.map(function (c, i) {
-        var state = c.state || 'open';
-        return h('li', { key: c.id || i, className: cx('qs-comment', state === 'resolved' && 'qs-comment-resolved') },
-          h('div', { className: 'qs-comment-head' },
-            h('span', { className: 'qs-comment-author' }, c.author),
-            c.when ? h('span', null, c.when) : null,
-            COMMENT_STATE[state] ? h('span', { className: 'qs-comment-state qs-comment-state-' + state }, COMMENT_STATE[state]) : null),
-          c.quote ? h('blockquote', { className: 'qs-comment-quote' }, c.quote) : null,
-          h('p', { className: 'qs-comment-body' }, c.body),
-          c.resolution ? h('p', { className: 'qs-comment-resolution' }, c.resolution) : null,
-          c.actions ? h('div', { className: 'qs-comment-actions' }, c.actions) : null);
-      })) : h('p', { className: 'qs-comments-empty' }, p.emptyText || 'No comments yet. Select text in the artifact to comment on it.'));
+    return h('aside', { className: cx('qs-margin', p.className), 'aria-label': p.label || 'Comment threads' },
+      h('div', { className: 'qs-margin-head' }, h('span', null, 'Open ' + (p.open || 0)), h('span', { className: 'qs-thread-meta' }, 'Resolved ' + (p.resolved || 0)),
+        p.headActions ? h('span', { className: 'qs-margin-head-actions' }, p.headActions) : null),
+      h('div', { className: 'qs-margin-cards' }, p.children || h('p', { className: 'qs-comments-empty' },
+        p.emptyText || 'Select words or press Comment and pick an element. Quark answers each comment at once and makes the change in place.')),
+      p.folded ? h('div', { className: 'qs-margin-folded' }, p.folded) : null);
   }
 
 
@@ -1017,7 +1037,7 @@
     TierChip: TierChip, RingChip: RingChip, RuleState: RuleState, AiLabel: AiLabel, Countdown: Countdown, AccuracyMeter: AccuracyMeter,
     TextInput: TextInput, Textarea: Textarea, Table: Table, Pagination: Pagination, Select: Select, CodeBlock: CodeBlock, Drawer: Drawer,
     Icon: Icon, ICON_NAMES: ICON_NAMES, IconButton: IconButton, SegmentedControl: SegmentedControl, Tabs: Tabs, KindMark: KindMark,
-    ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread,
+    ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread, ThreadCard: ThreadCard, CommentPin: CommentPin,
     ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor,
     StatePill: StatePill, CitedAnswer: CitedAnswer, Cite: Cite, SuggestionCard: SuggestionCard, BriefCard: BriefCard,
     QueuedNote: QueuedNote, StepRow: StepRow, Trail: Trail, ChatRow: ChatRow, DiscussButton: DiscussButton,

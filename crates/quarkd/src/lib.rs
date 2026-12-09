@@ -15,6 +15,7 @@ pub mod chat;
 pub mod classifier;
 pub mod clear;
 pub mod clone_sync;
+pub mod comment_threads;
 pub mod compaction;
 pub mod compat;
 pub mod config;

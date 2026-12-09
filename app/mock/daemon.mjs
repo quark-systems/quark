@@ -790,6 +790,32 @@ function sideAsk(c, text) {
   }, 700);
 }
 
+// Comment threads (quarkd's comment_threads): each answers in its own side chat. A comment with a
+// question mark asks back; one on quoted words in a text artifact rewrites them as a new version.
+const threadTimers = new Map(); // comment id -> timer
+function threadTurn(a, c, said) {
+  const sc = sideChats.get(c.chat_id);
+  sideMessage(sc, "user", said);
+  Object.assign(c, { state: "working", error: null });
+  emit("artifact.comment_updated", { ...c }, a.project_id);
+  threadTimers.set(c.id, setTimeout(() => {
+    const v = libraryVersions.get(a.id).at(-1);
+    const text = v.body.toString("utf8"), quote = c.anchor?.quote;
+    const textual = /^text\/|json|svg/.test(a.mime);
+    if (said.includes("?") || !quote || !textual || !text.includes(quote)) {
+      sideMessage(sc, "assistant", said.includes("?") ? "DevOps owns that data today. Change it anyway?" : "Noted; nothing to change there.");
+      c.state = said.includes("?") ? "needs_you" : "done";
+    } else {
+      const edit = { find: quote, replace: `${quote} (revised)` };
+      const made = publishArtifact(a.project_id, { name: a.file_name, slug: a.slug, note: `Comment: ${c.body.slice(0, 80)}`, created_by: "coordinator", body: text.replace(edit.find, edit.replace) });
+      sideMessage(sc, "assistant", "Done: revised it in place.");
+      sideStatus(sc, `Changed in v${made.artifact.current_version}`);
+      Object.assign(c, { state: "done", edits: [edit], edit_version: made.artifact.current_version, anchor: { ...c.anchor, quote: edit.replace, prefix: null, suffix: null } });
+    }
+    emit("artifact.comment_updated", { ...c }, a.project_id);
+  }, 600));
+}
+
 // Messages sent to each coordinator (quarkd's outbox), and the coordinators mid-step.
 const outboxes = new Map();
 const coordWorking = new Map();
@@ -2168,22 +2194,54 @@ const server = http.createServer(async (req, res) => {
       const b = await readJson(req);
       if (!b?.body?.trim()) return invalid(res, "body is empty");
       const c = { id: `cmt_${Date.now().toString(36)}${list.length}`, project_id: a.project_id, artifact_id: a.id, version: b.version ?? a.current_version,
-        anchor: b.anchor ?? null, body: b.body.trim(), author: "user", state: "open", sent_to: null, sent_at: null, resolved_by: null, resolve_note: null, resolved_at: null, created_at: now() };
+        anchor: b.anchor ?? null, body: b.body.trim(), author: "user", state: "open", sent_to: null, sent_at: null, resolved_by: null, resolve_note: null, resolved_at: null, created_at: now(),
+        chat_id: null, edit_version: null, edits: [], error: null };
       libraryComments.set(a.id, [...list, c]);
+      if (b.thread) {
+        // A comment thread: its own side chat, answered at once (quarkd's comment_threads).
+        const sc = { chat: { id: nextId("sc"), project_id: a.project_id, title: c.body.slice(0, 140), anchor: { kind: "artifact-comment", id: c.id, title: a.title }, state: "idle",
+          harness: null, model: null, error: null, last_line: null, archived: false, created_at: now(), updated_at: now() }, messages: [], briefs: [] };
+        sideChats.set(sc.chat.id, sc);
+        c.chat_id = sc.chat.id;
+        emit("artifact.commented", { ...c }, a.project_id);
+        threadTurn(a, c, c.body);
+        return send(res, 201, { ...c });
+      }
       emit("artifact.commented", { ...c }, a.project_id);
       return send(res, 201, c);
     }
   }
-  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/comments\/([^/:]+):(send|resolve|reopen)$/)) && req.method === "POST") {
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/comments\/([^/:]+):(send|resolve|reopen|reply|stop|undo)$/)) && req.method === "POST") {
     const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
     const c = a && (libraryComments.get(a.id) ?? []).find((x) => x.id === decodeURIComponent(r[3]));
     if (!c) return notFound(res);
     const b = (await readJson(req)) ?? {};
     if (r[4] === "send") Object.assign(c, { sent_to: b.to, sent_at: now(), state: c.state === "resolved" ? "resolved" : "sent" });
     if (r[4] === "resolve") Object.assign(c, { state: "resolved", resolved_by: b.by ?? "user", resolve_note: b.note ?? null, resolved_at: now() });
-    if (r[4] === "reopen") Object.assign(c, { state: c.sent_to ? "sent" : "open", resolved_by: null, resolve_note: null, resolved_at: null });
+    if (r[4] === "reopen") Object.assign(c, { state: c.chat_id ? "done" : c.sent_to ? "sent" : "open", resolved_by: null, resolve_note: null, resolved_at: null });
+    if (r[4] === "reply") {
+      if (!c.chat_id) return invalid(res, "this comment is not a thread Quark answers");
+      if (c.state === "working" || c.state === "queued") return send(res, 409, { error: { code: "busy", message: "Quark is still on this thread; stop it or wait" } });
+      if (!b.text?.trim()) return invalid(res, "the reply is empty");
+      threadTurn(a, c, b.text.trim());
+      return send(res, 200, { ...c });
+    }
+    if (r[4] === "stop") {
+      clearTimeout(threadTimers.get(c.id));
+      sideStatus(sideChats.get(c.chat_id), "Stopped");
+      c.state = "needs_you";
+    }
+    if (r[4] === "undo") {
+      if (!c.edits?.length) return invalid(res, "this thread has no change to undo");
+      const v = libraryVersions.get(a.id).at(-1);
+      let text = v.body.toString("utf8");
+      for (const e of [...c.edits].reverse()) text = text.replace(e.replace, e.find);
+      const made = publishArtifact(a.project_id, { name: a.file_name, slug: a.slug, note: `Undid a comment's change: ${c.body.slice(0, 80)}`, created_by: "coordinator", body: text });
+      sideStatus(sideChats.get(c.chat_id), `Undone in v${made.artifact.current_version}`);
+      Object.assign(c, { edits: [], edit_version: null, state: "done" });
+    }
     emit("artifact.comment_updated", { ...c }, a.project_id);
-    return send(res, 200, c);
+    return send(res, 200, { ...c });
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/artifacts\/([^/]+)\/versions\/(\d+)\/content$/)) && req.method === "GET") {
     const a = artifactOf(decodeURIComponent(r[1]), decodeURIComponent(r[2]));
@@ -2374,7 +2432,7 @@ const server = http.createServer(async (req, res) => {
     if (!proj) return notFound(res);
     if (req.method === "GET") {
       const archived = url.searchParams.get("archived") === "true";
-      return send(res, 200, [...sideChats.values()].filter((c) => c.chat.project_id === proj.id && c.chat.archived === archived)
+      return send(res, 200, [...sideChats.values()].filter((c) => c.chat.project_id === proj.id && c.chat.archived === archived && c.chat.anchor?.kind !== "artifact-comment")
         .map((c) => c.chat).sort((a, b) => b.updated_at.localeCompare(a.updated_at)));
     }
     if (req.method === "POST") {
@@ -3053,6 +3111,7 @@ if (!QUIET) {
 }
 server.listen(PORT, "127.0.0.1", () => console.log(`mock quarkd on http://127.0.0.1:${PORT}${QUIET ? " (quiet)" : ""}`));
 
+const PICKER = fs.readFileSync(path.join(here, "../../crates/quarkd/src/sandbox_picker.js"), "utf8");
 // The library's page sandbox, as quarkd runs it: its own origin, pages only, scripts with no network.
 const PAGE_CSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none'; base-uri 'none'; sandbox allow-scripts";
 http.createServer((req, res) => {
@@ -3061,5 +3120,8 @@ http.createServer((req, res) => {
   const v = a && libraryVersions.get(a.id).find((x) => x.n === Number(m[3]));
   if (!v || v.mime !== "text/html") { res.writeHead(404); return res.end("not a page in this library"); }
   res.writeHead(200, { "content-type": "text/html; charset=utf-8", "content-security-policy": PAGE_CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer" });
-  res.end(v.body);
+  // quarkd adds the comment picker before </body> (sandbox::with_picker).
+  const html = v.body.toString("utf8"), script = `<script data-quark-picker>${PICKER}</script>`;
+  const at = html.toLowerCase().lastIndexOf("</body>");
+  res.end(at < 0 ? html + script : html.slice(0, at) + script + html.slice(at));
 }).listen(SANDBOX_PORT, "127.0.0.1");

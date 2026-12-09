@@ -10,8 +10,8 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use quark_systems::{
     Artifact, ArtifactChanged, ArtifactComment, ArtifactSandbox, ArtifactVersion, CommentAnchor,
-    CommentState, ErrorBody, LibraryKind, NewArtifactComment, ResolveArtifactComment,
-    SendArtifactComment, UpdateArtifact,
+    CommentEdit, CommentState, ErrorBody, LibraryKind, NewArtifactComment, ReplyArtifactComment,
+    ResolveArtifactComment, SendArtifactComment, UpdateArtifact,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -446,7 +446,21 @@ pub async fn add_comment(
             quote: clip(&a.quote, MAX_QUOTE),
             prefix: a.prefix.map(|p| clip(&p, MAX_QUOTE)),
             suffix: a.suffix.map(|p| clip(&p, MAX_QUOTE)),
+            element: a.element.map(|p| clip(&p, MAX_QUOTE)),
         });
+    if input.thread {
+        let chats = super::side_chats::chats(&state)?;
+        let (pid, art2) = (id.clone(), art.clone());
+        let (aid, current) = db(&state, move |s| {
+            let a = s.get_artifact(&pid, &art2)?;
+            Ok((a.id, a.current_version))
+        })
+        .await?;
+        let c = chats
+            .start_thread(&id, &aid, input.version.unwrap_or(current), anchor, &body)
+            .await?;
+        return Ok((StatusCode::CREATED, Json(c)));
+    }
     let c = db(&state, move |s| {
         let a = s.get_artifact(&id, &art)?;
         let version = input.version.unwrap_or(a.current_version);
@@ -468,7 +482,9 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Record that a comment was sent to an agent (`POST …/comments/{comment}:send`),
-/// or resolve it (`:resolve`, `:reopen`).
+/// or resolve it (`:resolve`, `:reopen`). A comment thread also takes
+/// `:reply` (a ReplyArtifactComment body; Quark answers again), `:stop` and
+/// `:undo` (a new version without the thread's change).
 #[utoipa::path(
     post,
     path = "/v1/projects/{id}/artifacts/{artifact}/comments/{comment}",
@@ -476,9 +492,9 @@ fn clip(s: &str, max: usize) -> String {
     params(
         ("id" = String, Path, description = "Project id"),
         ("artifact" = String, Path, description = "Artifact id or slug"),
-        ("comment" = String, Path, description = "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, or `:reopen`")
+        ("comment" = String, Path, description = "`<comment id>:send` with a SendArtifactComment body, `:resolve` with a ResolveArtifactComment body, `:reopen`, or for a thread `:reply` with a ReplyArtifactComment body, `:stop` or `:undo`")
     ),
-    request_body(content = SendArtifactComment, description = "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, none for :reopen", content_type = "application/json"),
+    request_body(content = SendArtifactComment, description = "SendArtifactComment for :send, ResolveArtifactComment (optional) for :resolve, ReplyArtifactComment for :reply, none for :reopen, :stop and :undo", content_type = "application/json"),
     responses(
         (status = 200, body = ArtifactComment),
         (status = 400, body = ErrorBody),
@@ -494,7 +510,7 @@ pub async fn comment_action(
         return Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST …/comments/{comment}:send, :resolve or :reopen",
+            "use POST …/comments/{comment}:send, :resolve, :reopen, :reply, :stop or :undo",
         ));
     };
     let cid = cid.to_string();
@@ -532,6 +548,28 @@ pub async fn comment_action(
                 s.resolve_comment(&id, &cid, "user", None, false)
             })
             .await?
+        }
+        "reply" => {
+            let input: ReplyArtifactComment = serde_json::from_value(parse("reply")?)
+                .map_err(|e| ApiError::invalid(format!("invalid reply body: {e}")))?;
+            if input.text.len() > MAX_COMMENT {
+                return Err(ApiError::invalid(format!(
+                    "a reply is at most {MAX_COMMENT} bytes"
+                )));
+            }
+            super::side_chats::chats(&state)?
+                .reply_thread(&id, &cid, &input.text)
+                .await?
+        }
+        "stop" => {
+            super::side_chats::chats(&state)?
+                .stop_thread(&id, &cid)
+                .await?
+        }
+        "undo" => {
+            super::side_chats::chats(&state)?
+                .undo_thread(&id, &cid)
+                .await?
         }
         _ => return Err(ApiError::not_found()),
     };
@@ -576,7 +614,9 @@ pub async fn sandbox() -> Json<ArtifactSandbox> {
         ArtifactSandbox,
         ArtifactComment,
         CommentAnchor,
+        CommentEdit,
         CommentState,
+        ReplyArtifactComment,
         NewArtifactComment,
         SendArtifactComment,
         ResolveArtifactComment,

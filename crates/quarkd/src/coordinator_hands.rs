@@ -569,11 +569,12 @@ fn artifact_text(
     out
 }
 
-/// An artifact's unresolved comments, for whoever revises it.
+/// An artifact's unresolved comments, for whoever revises it. Comment
+/// threads are left out: Quark answers those itself.
 pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> String {
     let open: Vec<_> = comments
         .iter()
-        .filter(|c| c.state != quark_systems::CommentState::Resolved)
+        .filter(|c| c.state != quark_systems::CommentState::Resolved && !c.is_thread())
         .collect();
     if open.is_empty() {
         return String::new();
@@ -1604,6 +1605,7 @@ mod tests {
             quote: "Pick A.".into(),
             prefix: None,
             suffix: None,
+            element: None,
         };
         let c = store
             .add_artifact_comment(&pid, &art.id, 2, Some(&anchor), "Say why A", "user")

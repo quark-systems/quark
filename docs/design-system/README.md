@@ -108,7 +108,7 @@ A **side chat** is a separate conversation with the coordinator about one thing:
 
 **State.** Every state has a shape and a word, so color is never the only signal: busy is a dot, needs you a diamond, done a ring, queued a dashed ring, failed a square, idle a flat dot. Use `StatePill` (or `StateShape` alone in tight rows).
 
-**Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted text: the same `CitedAnswer` replies, `SuggestionCard` actions, `BriefCard` hand-off to the coordinator or the artifact's worker, `StatePill` states and `Trail` status.
+**Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
 
 ## Token names in the app
 

@@ -1,0 +1,18 @@
+<!-- @dsCard group="Library" height=560 subtitle="New, Queued, Answered, Resolved (folded)" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement, B = function (t, v) { return h(Q.Button, { variant: v || 'ghost' }, t); };
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px', maxWidth: '320px' } },
+    h(Q.ThreadCard, { state: 'new', quote: 'every reason the model gave', field: h(Q.Textarea, { label: 'Comment', hideLabel: true, placeholder: 'What should change here?' }),
+      actions: h(React.Fragment, null, B('Cancel'), B('Comment', 'primary')) }),
+    h(Q.ThreadCard, { n: 5, kind: 'Words', state: 'queued', stop: B('Stop'), messages: [{ who: 'You', text: 'Show the top two reasons only.' }] }),
+    h(Q.ThreadCard, { n: 3, kind: 'Whole artifact', state: 'done', messages: [{ who: 'You', text: 'Who reviews this?' }, { who: 'Quark', text: 'Matt, per the plan [1].', sources: [{ title: 'Phase 6 plan' }] }],
+      actions: h(React.Fragment, null, B('Resolve'), B('Reply')) }),
+    h(Q.ThreadCard, { n: 1, state: 'resolved', title: 'Top two reasons', version: 3, actions: B('Reopen') })));
+</script>
+</body>
+</html>

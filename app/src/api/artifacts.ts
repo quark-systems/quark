@@ -39,9 +39,13 @@ export function artifactContentUrl(pid: string, artifact: string, n: number): st
   return `${daemonUrl()}${base(pid)}/${enc(artifact)}/versions/${n}/content`;
 }
 
-/** Where a comment points: the words quoted, with a little text either side. */
-export interface CommentAnchor { quote: string; prefix?: string | null; suffix?: string | null }
-export type CommentState = "open" | "sent" | "resolved";
+/** Where a comment points: the words quoted, with a little text either side. A pinned element
+ *  quotes its text and names its path in `element`. */
+export interface CommentAnchor { quote: string; prefix?: string | null; suffix?: string | null; element?: string | null }
+/** `open` and `sent` are comments sent by hand; the rest are comment threads Quark answers. */
+export type CommentState = "open" | "sent" | "working" | "queued" | "done" | "needs_you" | "failed" | "resolved";
+/** One change a comment thread made: `find` became `replace`. */
+export interface CommentEdit { find: string; replace: string }
 export interface ArtifactComment {
   id: string; project_id: string; artifact_id: string; version: number; anchor?: CommentAnchor | null;
   body: string;
@@ -52,6 +56,11 @@ export interface ArtifactComment {
   sent_to?: string | null; sent_at?: string | null;
   resolved_by?: string | null; resolve_note?: string | null; resolved_at?: string | null;
   created_at: string;
+  /** A comment thread's side chat, with Quark's replies. */
+  chat_id?: string | null;
+  /** The version the thread's latest change made, and the change. */
+  edit_version?: number | null; edits?: CommentEdit[];
+  error?: string | null;
 }
 
 /** Where the library's pages load; `origin` is null when the sandbox is off. */
@@ -67,8 +76,16 @@ export const artifactsApi = {
   allArtifacts: (q: ArtifactQuery = {}) => req<Artifact[]>("GET", "/v1/artifacts" + query({ ...q })),
   artifactSandbox: () => req<ArtifactSandbox>("GET", "/v1/artifacts/sandbox"),
   artifactComments: (pid: string, id: string) => req<ArtifactComment[]>("GET", `${base(pid)}/${enc(id)}/comments`),
-  addArtifactComment: (pid: string, id: string, c: { body: string; version?: number; anchor?: CommentAnchor | null }) =>
+  /** With `thread`, Quark answers it at once, editing the spot when it asks for a change. */
+  addArtifactComment: (pid: string, id: string, c: { body: string; version?: number; anchor?: CommentAnchor | null; thread?: boolean }) =>
     req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments`, c),
+  replyToComment: (pid: string, id: string, cid: string, text: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:reply`, { text }),
+  stopComment: (pid: string, id: string, cid: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:stop`, {}),
+  /** A new version without the thread's change. */
+  undoComment: (pid: string, id: string, cid: string) =>
+    req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:undo`, {}),
   /** Records that the comment went to `to` (`coordinator` or `task:<id>`); the message itself goes by chat or steer. */
   markCommentSent: (pid: string, id: string, cid: string, to: string) =>
     req<ArtifactComment>("POST", `${base(pid)}/${enc(id)}/comments/${enc(cid)}:send`, { to }),

@@ -5,6 +5,8 @@ import type { DecisionOption } from "./decisions";
 // issue, worker, pull request or artifact) or nothing in particular. It never enters the main
 // conversation; it hands back through a brief the person edits and sends.
 export type SideChatAnchorKind = "decision" | "issue" | "worker" | "pull-request" | "artifact";
+/** The anchor kind of a comment thread's own chat: it lives with its artifact, not in the Chats list. */
+export const COMMENT_THREAD_ANCHOR = "artifact-comment";
 export interface SideChatAnchor { kind: SideChatAnchorKind; id: string; title?: string | null }
 export type SideChatState = "idle" | "busy" | "failed";
 export interface SideChat {

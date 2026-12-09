@@ -27,6 +27,27 @@ sandbox allow-scripts";
 
 static ORIGIN: OnceLock<String> = OnceLock::new();
 
+/// The comment picker every page gets: it reports selected words and pinned
+/// elements to the app that framed the page, and marks comment threads'
+/// spots, by postMessage only.
+pub const PICKER: &str = include_str!("sandbox_picker.js");
+
+/// `html` with the comment picker added before its closing `</body>`, or at
+/// the end when it has none.
+pub fn with_picker(html: &[u8]) -> Vec<u8> {
+    let script = format!("<script data-quark-picker>{PICKER}</script>");
+    let lower = html.to_ascii_lowercase();
+    let at = lower
+        .windows(7)
+        .rposition(|w| w == b"</body>")
+        .unwrap_or(html.len());
+    let mut out = Vec::with_capacity(html.len() + script.len());
+    out.extend_from_slice(&html[..at]);
+    out.extend_from_slice(script.as_bytes());
+    out.extend_from_slice(&html[at..]);
+    out
+}
+
 /// `http://127.0.0.1:<port>` once the sandbox listens.
 pub fn origin() -> Option<&'static str> {
     ORIGIN.get().map(String::as_str)
@@ -85,7 +106,7 @@ async fn page(
     let Some(bytes) = found else {
         return (StatusCode::NOT_FOUND, "not a page in this library").into_response();
     };
-    let mut res = Response::new(Body::from(bytes));
+    let mut res = Response::new(Body::from(with_picker(&bytes)));
     let h = res.headers_mut();
     h.insert(
         header::CONTENT_TYPE,
@@ -110,6 +131,15 @@ async fn page(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_picker_goes_before_the_body_closes() {
+        let out = String::from_utf8(with_picker(b"<html><BODY>hi</Body></html>")).unwrap();
+        assert!(out.starts_with("<html><BODY>hi<script data-quark-picker>"));
+        assert!(out.ends_with("</script></Body></html>"));
+        let bare = String::from_utf8(with_picker(b"<p>x")).unwrap();
+        assert!(bare.starts_with("<p>x<script data-quark-picker>"));
+    }
     use crate::artifacts::{publish, NewVersion};
     use axum::http::Request;
     use tower::ServiceExt;

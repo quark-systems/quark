@@ -1,0 +1,13 @@
+<!-- @dsCard group="Library" height=60 subtitle="Open and resolved" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', gap: '8px' } },
+    h(Q.CommentPin, { n: 1 }), h(Q.CommentPin, { n: 2 }), h(Q.CommentPin, { n: 3, done: true })));
+</script>
+</body>
+</html>

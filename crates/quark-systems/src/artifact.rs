@@ -163,14 +163,28 @@ pub struct ArtifactSandbox {
 }
 
 /// Where a comment points in a version's text: the words quoted, with a
-/// little text either side so the spot is found again.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+/// little text either side so the spot is found again. A comment pinned on
+/// an element (a heading, a table row, a box in a page) quotes the
+/// element's text and names its path in `element`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct CommentAnchor {
     pub quote: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suffix: Option<String>,
+    /// The pinned element's path from the document's root, such as
+    /// `main > section:nth-of-type(2) > h2`; absent for selected words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+}
+
+/// One change a comment thread made: `find` (exactly once in the version
+/// it was made on) became `replace`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct CommentEdit {
+    pub find: String,
+    pub replace: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -180,6 +194,19 @@ pub enum CommentState {
     Open,
     /// Sent to the coordinator or a worker, which has not resolved it.
     Sent,
+    /// A comment thread: Quark is answering or editing that spot now.
+    Working,
+    /// A comment thread waiting for another thread editing the same spot.
+    Queued,
+    /// A comment thread Quark answered; its change, if any, is in
+    /// `edit_version`. The person resolves it, undoes it or replies.
+    Done,
+    /// A comment thread where Quark asked the person something, or was
+    /// stopped: nothing changes until they reply.
+    NeedsYou,
+    /// A comment thread whose answer failed; `error` says why. A reply
+    /// tries again.
+    Failed,
     /// Addressed: an agent or a person resolved it.
     Resolved,
 }
@@ -189,6 +216,11 @@ impl CommentState {
         match self {
             CommentState::Open => "open",
             CommentState::Sent => "sent",
+            CommentState::Working => "working",
+            CommentState::Queued => "queued",
+            CommentState::Done => "done",
+            CommentState::NeedsYou => "needs_you",
+            CommentState::Failed => "failed",
             CommentState::Resolved => "resolved",
         }
     }
@@ -197,6 +229,11 @@ impl CommentState {
         match s {
             "open" => Some(CommentState::Open),
             "sent" => Some(CommentState::Sent),
+            "working" => Some(CommentState::Working),
+            "queued" => Some(CommentState::Queued),
+            "done" => Some(CommentState::Done),
+            "needs_you" => Some(CommentState::NeedsYou),
+            "failed" => Some(CommentState::Failed),
             "resolved" => Some(CommentState::Resolved),
             _ => None,
         }
@@ -225,6 +262,25 @@ pub struct ArtifactComment {
     pub resolve_note: Option<String>,
     pub resolved_at: Option<String>,
     pub created_at: String,
+    /// A comment thread's side chat: its replies, in Quark's answers.
+    #[serde(default)]
+    pub chat_id: Option<String>,
+    /// The version the thread's latest change made.
+    #[serde(default)]
+    pub edit_version: Option<i64>,
+    /// The thread's latest change, so it can be undone and marked.
+    #[serde(default)]
+    pub edits: Vec<CommentEdit>,
+    /// Why the thread's last answer failed.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+impl ArtifactComment {
+    /// Whether Quark answers it as a comment thread.
+    pub fn is_thread(&self) -> bool {
+        self.chat_id.is_some()
+    }
 }
 
 /// `POST /v1/projects/{id}/artifacts/{artifact}/comments`.
@@ -236,6 +292,18 @@ pub struct NewArtifactComment {
     #[serde(default)]
     pub anchor: Option<CommentAnchor>,
     pub body: String,
+    /// Start a comment thread: Quark answers at once, editing the spot
+    /// when the comment asks for a change. Without it the comment waits to
+    /// be sent.
+    #[serde(default)]
+    pub thread: bool,
+}
+
+/// `POST …/comments/{comment}:reply`: the person's reply in a thread; a
+/// resolved thread opens again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReplyArtifactComment {
+    pub text: String,
 }
 
 /// `POST …/comments/{comment}:send`: records who it went to.
