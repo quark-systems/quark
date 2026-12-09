@@ -520,6 +520,14 @@ fn read_events(c: &Connection, since: &str, f: &mut Findings) -> rusqlite::Resul
         "SELECT ts, project, COALESCE(task, ''), payload FROM events
          WHERE kind = ?1 AND ts >= ?2 ORDER BY seq",
     )?;
+    // A parked worker's session is ended on purpose.
+    let parked: std::collections::HashSet<String> = stmt
+        .query_map(["supervisor.parked", since], |r| r.get::<_, String>(3))?
+        .filter_map(|p| {
+            let v: serde_json::Value = serde_json::from_str(&p.ok()?).ok()?;
+            v["generation"].as_str().map(str::to_string)
+        })
+        .collect();
     for (kind, severity) in TROUBLE_KINDS {
         let rows = stmt.query_map([kind, &since], |r| {
             Ok((
@@ -533,7 +541,10 @@ fn read_events(c: &Connection, since: &str, f: &mut Findings) -> rusqlite::Resul
             let (ts, project, task, payload) = row?;
             let v: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
             // A clean exit is how a worker ends; only a failed one is trouble.
-            if *kind == "supervisor.exited" && v["code"].as_i64() == Some(0) {
+            if *kind == "supervisor.exited"
+                && (v["code"].as_i64() == Some(0)
+                    || v["generation"].as_str().is_some_and(|g| parked.contains(g)))
+            {
                 continue;
             }
             let detail = [
@@ -788,6 +799,48 @@ mod tests {
             ]
         );
         assert_eq!(d.findings[1].projects, ["prj_1"]);
+    }
+
+    #[tokio::test]
+    async fn a_parked_workers_exit_is_not_trouble() {
+        use quark_core::{EventKind, EventLog, HostId, NewEvent, ProjectId, TaskId};
+        let dir = tempfile::tempdir().unwrap();
+        let log = quark_eventlog::SqliteEventLog::open(dir.path().join(quark_eventlog::FILE_NAME))
+            .unwrap();
+        let event = |kind: &str, payload: serde_json::Value| {
+            NewEvent::new(
+                HostId::from("h"),
+                ProjectId::from("p"),
+                Some(TaskId::from("t1")),
+                EventKind::new(kind),
+                payload,
+            )
+        };
+        for e in [
+            event(
+                "supervisor.parked",
+                serde_json::json!({"type": "parked", "generation": "g1", "idle_secs": 600}),
+            ),
+            event(
+                "supervisor.exited",
+                serde_json::json!({"type": "exited", "generation": "g1", "code": null}),
+            ),
+            event(
+                "supervisor.exited",
+                serde_json::json!({"type": "exited", "generation": "g2", "code": 3}),
+            ),
+        ] {
+            log.append(e).await.unwrap();
+        }
+        drop(log);
+        let d = report(dir.path()).unwrap();
+        let exits: Vec<u64> = d
+            .findings
+            .iter()
+            .filter(|f| f.summary == "supervisor.exited")
+            .map(|f| f.count)
+            .collect();
+        assert_eq!(exits, [1], "{:?}", d.findings);
     }
 
     /// A home with a migrated `quark.db`, then changed by `sql` the way

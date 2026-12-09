@@ -58,6 +58,9 @@ pub enum Cause {
     Relaunch,
     /// The supervisor replaced a worker whose session ended unexpectedly.
     Recover,
+    /// A parked worker was started again because it was needed: it was
+    /// sent a message, or its decision was answered.
+    Wake,
 }
 
 /// Payload of every `supervisor.*` event; the kind is `supervisor.<type>`.
@@ -107,6 +110,11 @@ pub enum SupervisorEvent {
         reason: String,
         attempt: u32,
     },
+    /// The worker of `generation` waited in review or on a decision with
+    /// nothing to do for `idle_secs`, so it was stopped to free what it
+    /// held. Its worktree is kept, and the next message wakes it with its
+    /// conversation resumed. Cleared by the next generation.
+    Parked { generation: String, idle_secs: u64 },
     /// Worker messages up to and including `through` have been turned into
     /// task transitions.
     Handled { through: Seq },
@@ -128,6 +136,7 @@ impl SupervisorEvent {
             SupervisorEvent::Healthy { .. } => "healthy",
             SupervisorEvent::Stale { .. } => "stale",
             SupervisorEvent::Stalled { .. } => "stalled",
+            SupervisorEvent::Parked { .. } => "parked",
             SupervisorEvent::Handled { .. } => "handled",
             SupervisorEvent::Released { .. } => "released",
         };

@@ -135,6 +135,13 @@ pub struct Launch {
     /// when the harness cannot.
     #[serde(default)]
     pub resume: Vec<String>,
+    /// The whole command that continues the agent's latest conversation,
+    /// used instead of `argv` plus `resume` when resuming is a subcommand
+    /// that must come before the prompt, such as Codex's
+    /// `codex resume --last <prompt>`. Placeholders and `optional` work as
+    /// in `argv`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resume_argv: Vec<String>,
     /// Questions the harness asks on start that the engine answers before
     /// typing anything in.
     #[serde(default)]
@@ -144,6 +151,13 @@ pub struct Launch {
     /// message unsent. Enter on an empty composer does nothing.
     #[serde(default)]
     pub enter_again_ms: Option<u64>,
+}
+
+impl Launch {
+    /// Whether the harness can continue a conversation it logged.
+    pub fn can_resume(&self) -> bool {
+        !self.resume.is_empty() || !self.resume_argv.is_empty()
+    }
 }
 
 /// A start-up question answered by moving a selector, such as Kiro's

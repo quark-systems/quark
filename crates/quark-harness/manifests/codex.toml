@@ -17,6 +17,9 @@ discovery = "the /model picker in Codex"
 argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "{prompt}"]
 optional = [["--model", "{model}"], ["-c", "model_reasoning_effort=\"{effort}\""]]
 prompt_via = "argv"
+# `codex resume --last` continues the newest conversation logged in the
+# working directory; the prompt comes after the subcommand.
+resume_argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "resume", "--last", "{prompt}"]
 
 [account]
 env = "CODEX_HOME"

@@ -169,6 +169,11 @@ fn engine_error(e: CoreError) -> EngineError {
     }
 }
 
+/// What a parked worker's task says: its worker was stopped while it
+/// waited, and what starts it again.
+pub const PARKED_NOTE: &str =
+    "Parked while it waits. A message, failed checks or an answer wakes it.";
+
 fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>) -> EngineTask {
     let current = worker.current.as_ref();
     EngineTask {
@@ -181,10 +186,11 @@ fn engine_task(record: &TaskRecord, worker: &Worker, last: Option<&StatusEntry>)
         kind: Some(TaskKind::Ship),
         state: record.state,
         // An unhealthy worker's reason says more than its last message,
-        // which it wrote before it stopped.
+        // which it wrote before it stopped; so does a parked one's.
         state_note: worker
             .health()
             .map(|u| u.reason.clone())
+            .or_else(|| worker.parked_since().map(|_| PARKED_NOTE.to_string()))
             .or_else(|| last.map(|e| e.note.clone()).filter(|n| !n.is_empty())),
         state_source: Some(SOURCE.to_string()),
         harness: Some(

@@ -104,6 +104,7 @@ impl NativeSupervision {
             base: format!("http://{}{WORKER_PREFIX}", config.listen),
         });
         sup_config.harness_defaults = Some(quark_harness::defaults::path(&config.home));
+        sup_config.park_after = park_after_from_env();
         let supervisor = Arc::new(
             Supervisor::open(
                 log,
@@ -168,6 +169,19 @@ impl Transcripts {
                 .unwrap_or_default(),
             roots: SessionRoots::from_env(),
         }
+    }
+}
+
+/// [`quark_supervisor::PARK_AFTER`], or `QUARK_PARK_AFTER_SECS` when set;
+/// `None` (never park) when that is 0.
+pub fn park_after_from_env() -> Option<std::time::Duration> {
+    let secs = std::env::var("QUARK_PARK_AFTER_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok());
+    match secs {
+        Some(0) => None,
+        Some(s) => Some(std::time::Duration::from_secs(s)),
+        None => Some(quark_supervisor::PARK_AFTER),
     }
 }
 

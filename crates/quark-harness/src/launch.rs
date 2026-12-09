@@ -57,13 +57,32 @@ fn holds_prompt(arg: &str) -> bool {
 /// `launch.optional` group whose placeholders all have values inserted
 /// before the first prompt argument, or at the end.
 pub fn argv(m: &HarnessManifest, vars: &LaunchVars) -> Vec<String> {
-    let split = m
-        .launch
-        .argv
+    fill_argv(m, &m.launch.argv, vars)
+}
+
+/// The argv that continues the agent's latest conversation in its working
+/// directory, or `None` when `m` cannot. `launch.resume_argv` is filled
+/// like [`argv`] in its place, for a harness whose resume is a subcommand
+/// that comes before the prompt (`codex resume --last <prompt>`); else
+/// `launch.resume` is appended to [`argv`].
+pub fn resume_argv(m: &HarnessManifest, vars: &LaunchVars) -> Option<Vec<String>> {
+    if !m.launch.resume_argv.is_empty() {
+        return Some(fill_argv(m, &m.launch.resume_argv, vars));
+    }
+    if m.launch.resume.is_empty() {
+        return None;
+    }
+    let mut out = argv(m, vars);
+    out.extend(m.launch.resume.iter().cloned());
+    Some(out)
+}
+
+fn fill_argv(m: &HarnessManifest, template: &[String], vars: &LaunchVars) -> Vec<String> {
+    let split = template
         .iter()
         .position(|a| holds_prompt(a))
-        .unwrap_or(m.launch.argv.len());
-    let (head, tail) = m.launch.argv.split_at(split);
+        .unwrap_or(template.len());
+    let (head, tail) = template.split_at(split);
     let optional = m.launch.optional.iter().filter_map(|group| {
         group
             .iter()

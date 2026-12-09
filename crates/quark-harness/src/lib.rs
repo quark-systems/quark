@@ -27,7 +27,7 @@ use quark_core::{CoreError, HarnessRegistry, Result};
 
 pub use account::{auth_status, config_dir};
 pub use host::{probe_version, resolve_bin, tool_dirs, widen_path, HostEnv, Keychain};
-pub use launch::{argv, LaunchVars};
+pub use launch::{argv, resume_argv, LaunchVars};
 pub use prepare::{hooks_reach_quark, launch_warnings, prepare_folder};
 
 /// The built-in manifests as `(file name, TOML)`, in display order.

@@ -97,7 +97,8 @@ pub struct Inputs<'a> {
     pub extra_env: &'a BTreeMap<String, String>,
     pub urls: Option<&'a WorkerUrls>,
     /// Continue the agent's latest conversation in the worktree (the
-    /// manifest's `launch.resume`), which already holds the brief.
+    /// manifest's `launch.resume` or `launch.resume_argv`), which already
+    /// holds the brief.
     pub resume: bool,
 }
 
@@ -144,10 +145,12 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         cwd: Some(path_str(i.worktree)),
         env: env.clone(),
     };
-    let mut argv = quark_harness::argv(m, &vars);
-    if i.resume {
-        argv.extend(m.launch.resume.iter().cloned());
-    }
+    let argv = match i.resume {
+        true => quark_harness::resume_argv(m, &vars).ok_or_else(|| {
+            CoreError::Invalid(format!("harness {} cannot resume a conversation", m.id))
+        })?,
+        false => quark_harness::argv(m, &vars),
+    };
 
     env.insert(env::PROJECT.into(), i.project.to_string());
     env.insert(env::TASK.into(), i.task.to_string());
@@ -370,6 +373,45 @@ mod tests {
         // A harness that cannot resume starts as it always does.
         i.resume = false;
         assert!(!plan(&i).unwrap().argv.contains(&"--continue".to_string()));
+    }
+
+    #[test]
+    fn codex_resumes_with_its_subcommand_before_the_prompt() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("codex").unwrap();
+        let env = BTreeMap::new();
+        let mut i = inputs(&ids, m, &[], &env, None);
+        i.model = Some("gpt-5.5");
+        i.note = Some("You were parked.");
+        i.resume = true;
+        let p = plan(&i).unwrap();
+        assert_eq!(
+            p.argv[..4],
+            [
+                "codex",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "resume",
+                "--last"
+            ]
+        );
+        assert!(p.argv.windows(2).any(|w| w == ["--model", "gpt-5.5"]));
+        let prompt = p.argv.last().unwrap();
+        assert!(prompt.starts_with("You were parked."), "{prompt}");
+        assert!(!prompt.contains("Fix the parser."), "{prompt}");
+    }
+
+    #[test]
+    fn resuming_a_harness_that_cannot_is_refused() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("gemini").unwrap();
+        assert!(!m.launch.can_resume());
+        let env = BTreeMap::new();
+        let mut i = inputs(&ids, m, &[], &env, None);
+        i.effort = None;
+        i.resume = true;
+        assert!(matches!(plan(&i), Err(CoreError::Invalid(_))));
     }
 
     #[test]

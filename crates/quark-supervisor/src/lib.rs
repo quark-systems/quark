@@ -35,7 +35,7 @@ mod stall;
 mod supervisor;
 
 pub use events::{Assignment, Cause, SupervisorEvent};
-pub use fleet::{Fleet, Generation, Steer, SteerStatus, Unhealthy, Worker};
+pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, Worker};
 pub use hosts::{HostPlace, WorkerHosts};
 pub use launch::WorkerUrls;
 pub use ready::dialog_key;
@@ -43,4 +43,5 @@ pub use secrets::Secrets;
 pub use stall::WAKE_GAP;
 pub use supervisor::{
     assert_isolated, Config, Conversations, Nudge, Quiet, Relaunch, SpawnRequest, Supervisor, Tick,
+    PARK_AFTER,
 };
