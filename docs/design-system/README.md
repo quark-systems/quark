@@ -83,6 +83,16 @@ A project's **Activity** tab is its whole run as one timeline: people's messages
 - Filters are a `SegmentedControl`: All, Talk, Workers, Changes, Needs you.
 - QuarkBar's Activity menu and the iOS Activity rail read the same entries.
 
+## Settings
+
+A project's **Settings** is one page of seven groups, in the order a project is set up: General, Repositories, Coordinator, Dispatch, Verification and merging, Notifications and automation, then Hide, archive or delete.
+
+- The groups are a `SectionNav` down the left, each with its own symbolic `Icon` (`id-card`, `repository`, `compass`, `fork`, `shield-check`, `bell`, `archive`), never numbers.
+- One `SearchBox` looks through every setting by its title, help and the words people use for it, and suggests sections, then settings, to jump to. A jump opens the group and outlines the row (`SettingRow` `focused`); every group and setting has its own link.
+- `FilterChip`s narrow the page: All, Changed, Needs attention, Commits to project repo, each with its count.
+- Each group is a `SettingGroup` of `SettingRow`s. Controls are the shared ones (`Select`, `TextInput`, `SegmentedControl`, `Badge`, and the app's `Toggle` switch); a setting's tags say Changed, Commits to project repo, or what needs a look.
+- Never ask people to edit a config file by hand: a setting the coordinator keeps (verification gates) is shown read-only with a way to ask the coordinator for the change.
+
 ## Token names in the app
 
 The app (`app/src/styles.css`) predates these names and computes most surfaces with `color-mix`. Use this map when moving a value between a mock and the app; new app code should prefer the semantic meaning in the left column.

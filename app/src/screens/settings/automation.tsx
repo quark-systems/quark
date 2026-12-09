@@ -207,7 +207,7 @@ export function AwayPolicy({ pid, a, onSaved }: { pid: string; a: ProjectAutomat
   return (
     <div className="flex flex-col gap-3" data-testid="automation-away">
       <div className="flex flex-wrap items-center gap-2.5 font-sans text-s text-dim">
-        <Badge tone="accent" testid="automation-posture">{cap(a.away.posture)}</Badge>
+        <Badge tone="action" testid="automation-posture">{cap(a.away.posture)}</Badge>
         <span>now. {a.away.waiting} waiting for the next digest, {a.away.held} held for your return.</span>
       </div>
       <div className="flex flex-wrap items-center gap-3">

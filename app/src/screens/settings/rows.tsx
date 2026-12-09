@@ -114,7 +114,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   delivery: ({ ctx }) => {
     const s = ctx.settings;
     if (!s) return { control: <Loading /> };
-    return { help: DELIVERY[s.delivery][1] + " Chosen when the project was created.", control: <Badge tone="accent" testid="settings-delivery-mode">{DELIVERY[s.delivery][0]}</Badge> };
+    return { help: DELIVERY[s.delivery][1] + " Chosen when the project was created.", control: <Badge tone="action" testid="settings-delivery-mode">{DELIVERY[s.delivery][0]}</Badge> };
   },
   gates: ({ ctx }) => ({ children: <Gates ctx={ctx} /> }),
   holdout: ({ ctx }) => ({ children: <Holdout ctx={ctx} /> }),

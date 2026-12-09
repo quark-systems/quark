@@ -245,7 +245,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       <span className="flex-1" />
       {tab !== "harnesses" && <>
         {commit && !dirty && <span className="font-sans text-s text-dim" data-testid="dispatch-commit">Saved as commit <span className="font-mono">{commit.slice(0, 10)}</span></span>}
-        {dirty && <Badge tone="accent" testid="dispatch-dirty">Unsaved changes</Badge>}
+        {dirty && <Badge tone="action" testid="dispatch-dirty">Unsaved changes</Badge>}
         {dirty && <Button kind="quiet" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</Button>}
         {draft && saved && (
           <Select value="" aria-label="Copy rules from" testid="dispatch-copy" disabled={busy} className="w-44" onValueChange={(v) => void copyFrom(v)}>
@@ -403,7 +403,7 @@ function RuleRow({ on, onClick, n, title, sub, fix, candidates }: {
       <span className="flex items-center gap-2 text-control text-fg">
         {n !== undefined && <span className="font-mono text-xs text-dim">{n}</span>}
         <span className="min-w-0 flex-1 truncate">{title}</span>
-        {fix && <Badge tone="accent">Fix</Badge>}
+        {fix && <Badge tone="action">Fix</Badge>}
       </span>
       <span className="flex items-center gap-2 text-s text-dim">
         <span className="min-w-0 flex-1 truncate">{sub}</span>
@@ -436,7 +436,7 @@ function Origin({ saved, copied, armed, busy, onReset }: {
   const n = saved.projects?.length ?? 0;
   return (
     <div className="flex flex-col items-start gap-2 font-sans text-s text-dim" data-testid="dispatch-origin">
-      {copied && <Badge tone="accent" testid="dispatch-copied">Copied from {copied}. Save to keep them.</Badge>}
+      {copied && <Badge tone="action" testid="dispatch-copied">Copied from {copied}. Save to keep them.</Badge>}
       <div>
         {isDefaults
           ? <>{saved.shipped ? "Quark's recommended tiers, with candidates from the harnesses on this computer. Save to make them your own. " : "Your app-wide rules. "}
@@ -566,14 +566,14 @@ function TestResult({ t, draft, rules }: { t: DispatchTest; draft: boolean; rule
       <p className="m-0 text-fg" data-testid="dispatch-test-summary">{t.summary}</p>
       <dl className="m-0 grid grid-cols-[max-content_1fr] items-center gap-x-4 gap-y-1.5">
         <dt className="text-dim">Rules</dt>
-        <dd className="m-0">{draft ? <Badge tone="accent">As edited, not saved</Badge> : <Badge>Saved</Badge>}</dd>
+        <dd className="m-0">{draft ? <Badge tone="action">As edited, not saved</Badge> : <Badge>Saved</Badge>}</dd>
         <dt className="text-dim">Matched rule</dt>
         <dd className="m-0 flex flex-wrap items-center gap-2" data-testid="dispatch-test-rule">
-          {t.rule ? <><Badge tone="accent">{nameOf(t.rule.id)}</Badge>{t.rule.when && <span className="text-dim">{t.rule.when}</span>}</>
+          {t.rule ? <><Badge tone="action">{nameOf(t.rule.id)}</Badge>{t.rule.when && <span className="text-dim">{t.rule.when}</span>}</>
             : <span className="text-dim">none: the coordinator would pick</span>}
         </dd>
         <dt className="text-dim">Decided by</dt>
-        <dd className="m-0"><Badge tone="accent">{DECIDER[t.decided_by] ?? t.decided_by}</Badge></dd>
+        <dd className="m-0"><Badge tone="action">{DECIDER[t.decided_by] ?? t.decided_by}</Badge></dd>
         {t.chosen && <><dt className="text-dim">Would select</dt><dd className="m-0 font-mono" data-testid="dispatch-test-chosen">{profileLabel(t.chosen)}</dd></>}
         <dt className="text-dim">Classifier</dt>
         <dd className="m-0">
@@ -600,7 +600,7 @@ function TestResult({ t, draft, rules }: { t: DispatchTest; draft: boolean; rule
                 <span className="font-mono">{profileLabel(c)}</span>
                 {c.pool && <Badge>pool {c.pool}</Badge>}
                 <Badge>{c.rule_name ?? nameOf(c.rule.id)}</Badge>
-                {chosen && <Badge tone="accent">Would be chosen</Badge>}
+                {chosen && <Badge tone="action">Would be chosen</Badge>}
                 <span className={c.passed ? "text-fg" : "text-red"} data-testid="dispatch-test-reason">{c.reason}</span>
               </div>
               <ul className="m-0 flex list-none flex-col gap-0.5 pl-5 text-s">

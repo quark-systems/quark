@@ -1,0 +1,25 @@
+<!-- @dsCard group="Navigation" height=300 subtitle="Project Settings: seven groups, one open, two with changes" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SectionNav preview</title></head>
+<body>
+<div id="root" style="width:240px"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  var items = [
+    { id: 'general', label: 'General', icon: 'id-card' },
+    { id: 'repositories', label: 'Repositories', icon: 'repository' },
+    { id: 'coordinator', label: 'Coordinator', icon: 'compass' },
+    { id: 'dispatch', label: 'Dispatch', icon: 'fork', marked: true, markLabel: 'Has changed settings' },
+    { id: 'merging', label: 'Verification and merging', icon: 'shield-check' },
+    { id: 'notifications', label: 'Notifications and automation', icon: 'bell', marked: true, markLabel: 'Has changed settings' },
+    { id: 'lifecycle', label: 'Hide, archive or delete', icon: 'archive' }
+  ];
+  function Demo() {
+    var s = React.useState('merging'), at = s[0], setAt = s[1];
+    return h(Q.SectionNav, { label: 'Settings sections', items: items, current: at, onPick: setAt });
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Demo));
+</script>
+</body>
+</html>

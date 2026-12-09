@@ -305,7 +305,8 @@ export interface DrawerProps {
 /** One of the 16px stroke glyphs. Same set as the app's ui/Icon.tsx. */
 export type IconName = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file' | 'pin' | 'download' | 'expand' | 'collapse' | 'compare'
   | 'comment' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
-  | 'decision' | 'worker' | 'pull-request';
+  | 'decision' | 'worker' | 'pull-request' | 'id-card' | 'repository' | 'compass' | 'fork' | 'shield-check' | 'bell'
+  | 'arrow-up' | 'arrow-down';
 
 export interface IconProps {
   name: IconName;
@@ -461,3 +462,55 @@ export interface ActivityLogProps {
 export interface ActivityChipProps { href?: string; title?: string; children?: ReactNode; className?: string }
 /** Lays out the rail for rows oldest first: `worker` marks a worker's own row, `starts` the main-lane row that started one, `ends` its last row. Up to 3 worker lanes; more share the last. */
 export declare function railFor(rows: { worker?: string | null; starts?: string | null; ends?: boolean }[]): { rows: ActivityRailRow[]; lanes: number };
+
+/** A suggestion under a SearchBox. */
+export interface SearchSuggestion { id: string; /** What it is, e.g. "Section" or "Setting". */ kind?: string; label: ReactNode; /** A second line, e.g. where it lives. */ detail?: ReactNode }
+
+export interface SearchBoxProps {
+  value: string;
+  onChange: (value: string) => void;
+  /** Names the box for screen readers; the placeholder is only an example. */
+  label: string;
+  placeholder?: string;
+  /** Shown while the box has focus; the caller filters them by value. */
+  suggestions?: SearchSuggestion[];
+  /** The heading over the suggestions, e.g. "Jump to". */
+  suggestionsLabel?: string;
+  onPick?: (id: string) => void;
+  className?: string;
+}
+
+export interface SectionNavItem { id: string; label: string; icon: IconName; href?: string; count?: number; /** An action dot, e.g. a setting here differs from its default. */ marked?: boolean; markLabel?: string }
+
+export interface SectionNavProps {
+  /** Names the nav. */
+  label: string;
+  items: SectionNavItem[];
+  /** The selected id, or null while a search shows every section. */
+  current: string | null;
+  onPick?: (id: string) => void;
+  className?: string;
+}
+
+export interface SettingGroupProps { id?: string; title: ReactNode; /** The question the group answers. */ question?: ReactNode; icon?: IconName; children: ReactNode; className?: string }
+
+export interface SettingRowProps {
+  /** The anchor a link to this setting scrolls to. */
+  id?: string;
+  /** Says what it does. */
+  title: string;
+  help?: ReactNode;
+  /** The search text, marked in the title. */
+  query?: string;
+  /** Right-aligned beside the title: a Toggle, a Select, a short input. */
+  control?: ReactNode;
+  /** Small status bits under the help line: Badges, a problem. */
+  tags?: ReactNode;
+  /** Outlined, e.g. after a jump from search. */
+  focused?: boolean;
+  /** Wider content under the title: a list, a picker, a form. */
+  children?: ReactNode;
+  className?: string;
+}
+
+export interface HighlightProps { text: string; query?: string }

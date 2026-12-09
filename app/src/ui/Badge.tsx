@@ -2,18 +2,19 @@
 import React from "react";
 import { cx } from "./cx";
 
-export type BadgeTone = "neutral" | "accent" | "agent";
+// The design system's Badge (docs/design-system): action for news or a change, agent for what an agent did.
+export type BadgeTone = "neutral" | "action" | "agent";
 
 const TONE: Record<BadgeTone, string> = {
-  neutral: "border-line-2 text-dim",
-  accent: "border-accent/50 text-fg",
-  agent: "border-violet/50 text-fg",
+  neutral: "bg-selection-strong text-dim",
+  action: "bg-accent text-on-tone",
+  agent: "bg-violet text-on-tone",
 };
 
 export function Badge({ tone = "neutral", children, testid }: { tone?: BadgeTone; children: React.ReactNode; testid?: string }) {
   return (
     <span data-testid={testid}
-      className={cx("inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-full border bg-transparent px-2 font-sans text-xs", TONE[tone])}>
+      className={cx("inline-flex h-[18px] shrink-0 items-center whitespace-nowrap rounded-s px-1.5 font-sans text-[11px] font-semibold", TONE[tone])}>
       {children}
     </span>
   );

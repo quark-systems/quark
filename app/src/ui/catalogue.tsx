@@ -218,8 +218,8 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Badge",
     when: "Stick one or two words to a title: Changed, Commits to project repo, Unsaved changes. Not a button and not a count (use CountBadge).",
-    contract: "children is the words; tone neutral (default), accent for news or a change, agent for something an agent did.",
-    example: () => <div className="cat-inline"><Badge>Commits to project repo</Badge><Badge tone="accent">Changed</Badge><Badge tone="agent">Proposed</Badge></div>,
+    contract: "children is the words; tone neutral (default), action for news or a change, agent for something an agent did.",
+    example: () => <div className="cat-inline"><Badge>Commits to project repo</Badge><Badge tone="action">Changed</Badge><Badge tone="agent">Proposed</Badge></div>,
   },
   {
     name: "FilterChip",
@@ -259,7 +259,7 @@ export const CATALOGUE: CatalogueEntry[] = [
     example: () => (
       <div style={{ width: 520 }} className="rounded-m border border-line bg-surface-1">
         <SettingRow title="Compact the conversation automatically" query="compact" focused={false} help="Quark asks the coordinator to wrap up first."
-          tags={<Badge tone="accent">Changed</Badge>} control={<ToggleSample bare />} />
+          tags={<Badge tone="action">Changed</Badge>} control={<ToggleSample bare />} />
       </div>
     ),
   },

@@ -1,0 +1,25 @@
+<!-- @dsCard group="Forms" height=330 subtitle="A group with a jumped-to row, tags, and a row with a list under it" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SettingRow preview</title></head>
+<body>
+<div id="root" style="max-width:640px"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function Sw(p) {
+    return h('button', { type: 'button', role: 'switch', 'aria-checked': p.on, 'aria-label': p.label,
+      style: { width: '32px', height: '18px', borderRadius: '999px', border: '1px solid ' + (p.on ? 'var(--action)' : 'var(--line-control)'),
+        background: p.on ? 'var(--action)' : 'var(--bg-field)', position: 'relative', padding: 0, cursor: 'pointer' } },
+      h('span', { style: { position: 'absolute', top: '1px', left: p.on ? '15px' : '1px', width: '14px', height: '14px', borderRadius: '50%', background: p.on ? 'var(--on-fill)' : 'var(--ink-3)' } }));
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(
+    h(Q.SettingGroup, { title: 'Verification and merging', question: 'How does work ship?', icon: 'shield-check' },
+      h(Q.SettingRow, { title: 'Delivery', help: 'Every change passes the verification gates before its pull request opens.', control: h(Q.Badge, { tone: 'action' }, 'Gated') }),
+      h(Q.SettingRow, { title: 'Holdout tests', help: 'Hidden tests under holdout/<source> that run before a pull request can merge.',
+        tags: h(React.Fragment, null, h('span', { style: { color: 'var(--danger-ink)', fontSize: '12px' } }, 'On with no tests under holdout/ for firstmate'), h(Q.Badge, { tone: 'neutral' }, 'Commits to project repo')) },
+        h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center', fontSize: '13px' } }, h(Sw, { on: true, label: 'Holdout tests for quark' }), h('span', { className: 'qs-mono' }, 'quark'), h('span', { style: { color: 'var(--ink-3)' } }, 'Runs 1 category: daemon-api'))),
+      h(Q.SettingRow, { title: 'Merge pull requests when checks pass', query: 'checks', focused: true, help: 'The coordinator merges this project’s pull requests as soon as they are green.',
+        tags: h(Q.Badge, { tone: 'action' }, 'Changed'), control: h(Sw, { on: true, label: 'Merge pull requests when checks pass' }) })));
+</script>
+</body>
+</html>

@@ -1,0 +1,26 @@
+<!-- @dsCard group="Navigation" height=260 subtitle="Typing &quot;merg&quot;: a section, then settings, the match marked" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>SearchBox preview</title></head>
+<body>
+<div id="root" style="max-width:420px"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  var all = [
+    { id: 'merging', kind: 'Section', label: 'Verification and merging', detail: 'How does work ship?' },
+    { id: 'merge-when-green', kind: 'Setting', label: 'Merge pull requests when checks pass', detail: 'Verification and merging' },
+    { id: 'merge-targets', kind: 'Setting', label: 'Merge into the base branch', detail: 'Verification and merging' },
+    { id: 'away', kind: 'Setting', label: 'What reaches you while away or quiet', detail: 'Notifications and automation' }
+  ];
+  function Demo() {
+    var s = React.useState('merg'), q = s[0], setQ = s[1];
+    React.useEffect(function () { var i = document.querySelector('input'); if (i) i.focus(); }, []);
+    var shown = all.filter(function (x) { return x.label.toLowerCase().indexOf(q.trim().toLowerCase()) >= 0; })
+      .map(function (x) { return Object.assign({}, x, { label: h(Q.Highlight, { text: x.label, query: q }) }); });
+    return h(Q.SearchBox, { value: q, onChange: setQ, label: 'Search settings', placeholder: 'Search settings, e.g. merge, notify, model',
+      suggestions: shown, suggestionsLabel: q.trim() ? 'Jump to' : 'Often changed', onPick: function () { setQ(''); } });
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Demo));
+</script>
+</body>
+</html>

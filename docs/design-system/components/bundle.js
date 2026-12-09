@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -582,7 +582,16 @@
     library: 'M2.5 2.5h2.5v11H2.5zM6.5 2.5H9v11H6.5zM10.25 3.25l2.4-.65 2.85 10.6-2.4.65z',
     decision: 'M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4M8 11.5h.01',
     worker: 'M4 5h8v7H4zM8 2v3M6 8h.01M10 8h.01M6.5 10.5h3',
-    'pull-request': 'M4.5 2.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM4.5 5.5v5M4.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5V6a2 2 0 0 0-2-2H7.5M9 2.5L7.5 4 9 5.5'
+    'pull-request': 'M4.5 2.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM4.5 5.5v5M4.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5V6a2 2 0 0 0-2-2H7.5M9 2.5L7.5 4 9 5.5',
+    // Settings groups (quark: project Settings redesign)
+    'id-card': 'M2.5 3.5h11v9h-11zM5 6.5h3M5 9.5h6',
+    repository: 'M4 2.5h8.5v11H4a1.5 1.5 0 0 1-1.5-1.5V4A1.5 1.5 0 0 1 4 2.5zM2.5 11.5A1.5 1.5 0 0 1 4 10h8.5M6 5.5h4',
+    compass: 'M13.5 8a5.5 5.5 0 1 1-11 0a5.5 5.5 0 1 1 11 0zM10.25 5.75 9 9 5.75 10.25 7 7z',
+    fork: 'M2.5 8h4l3-3.5h4M6.5 8l3 3.5h4M11.5 2.5l2 2-2 2M11.5 9.5l2 2-2 2',
+    'shield-check': 'M8 2l5 2v4c0 3-2.2 5-5 6c-2.8-1-5-3-5-6V4zM5.75 8l1.5 1.5 3-3',
+    bell: 'M4 11V7.5a4 4 0 0 1 8 0V11l1 1.5H3zM6.5 13.5a1.5 1.5 0 0 0 3 0',
+    'arrow-up': 'M8 13V3M4 7l4-4 4 4',
+    'arrow-down': 'M8 3v10M4 9l4 4 4-4'
   };
   var ICON_NAMES = Object.keys(ICON_PATHS);
   function Icon(p) {
@@ -797,6 +806,89 @@
     return p.href ? h('a', { className: cls, href: p.href, title: p.title }, p.children) : h('span', { className: cls, title: p.title }, p.children);
   }
 
+  // ---- Settings parts (mirrors quark app/src/ui: SearchBox, SectionNav, SettingRow) ----
+
+  /** `text` with the first match of `query` marked (case ignored). */
+  function Highlight(p) {
+    var q = (p.query || '').trim().toLowerCase();
+    var i = q ? p.text.toLowerCase().indexOf(q) : -1;
+    if (i < 0) return h(F, null, p.text);
+    return h(F, null, p.text.slice(0, i), h('mark', { className: 'qs-hl' }, p.text.slice(i, i + q.length)), p.text.slice(i + q.length));
+  }
+
+  var searchSeq = 0;
+  /** A search box with suggestions to jump to: an ARIA combobox. Arrows move, Enter picks, Escape closes then clears. */
+  function SearchBox(p) {
+    var st = window.React.useState(false), open = st[0], setOpen = st[1];
+    var ac = window.React.useState(0), active = ac[0], setActive = ac[1];
+    var idRef = window.React.useRef(null);
+    if (!idRef.current) idRef.current = 'qs-sb-' + (++searchSeq);
+    var list = idRef.current, sugg = p.suggestions || [], shown = open && sugg.length > 0;
+    var at = Math.min(active, sugg.length - 1);
+    function pick(id) { setOpen(false); if (p.onPick) p.onPick(id); }
+    function onKeyDown(e) {
+      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+        e.preventDefault(); setOpen(true);
+        if (sugg.length) setActive((at + (e.key === 'ArrowDown' ? 1 : sugg.length - 1)) % sugg.length);
+      } else if (e.key === 'Enter') { if (shown && sugg[at]) { e.preventDefault(); pick(sugg[at].id); } }
+      else if (e.key === 'Escape') { if (shown) { e.preventDefault(); setOpen(false); } else if (p.value) { e.preventDefault(); p.onChange(''); } }
+    }
+    return h('div', { className: cx('qs-search', p.className) },
+      h('span', { className: 'qs-search-icon' }, h(Icon, { name: 'search', size: 14 })),
+      h('input', { type: 'search', role: 'combobox', className: 'qs-search-input', 'aria-label': p.label, 'aria-expanded': shown,
+        'aria-controls': list, 'aria-autocomplete': 'list', 'aria-activedescendant': shown ? list + '-' + at : undefined,
+        value: p.value, placeholder: p.placeholder, onKeyDown: onKeyDown,
+        onChange: function (e) { p.onChange(e.target.value); setActive(0); setOpen(true); },
+        onFocus: function () { setOpen(true); }, onBlur: function () { setOpen(false); } }),
+      p.value ? h('button', { type: 'button', className: 'qs-search-clear', 'aria-label': 'Clear ' + String(p.label).toLowerCase(), title: 'Clear',
+        onMouseDown: function (e) { e.preventDefault(); }, onClick: function () { p.onChange(''); } }, h(Icon, { name: 'close', size: 12 })) : null,
+      h('div', { id: list, role: 'listbox', 'aria-label': p.suggestionsLabel || 'Suggestions', className: 'qs-search-list', hidden: !shown },
+        p.suggestionsLabel ? h('div', { className: 'qs-search-head' }, p.suggestionsLabel) : null,
+        sugg.map(function (s, i) {
+          return h('div', { key: s.id, id: list + '-' + i, role: 'option', 'aria-selected': i === at, className: 'qs-search-opt',
+            onMouseDown: function (e) { e.preventDefault(); pick(s.id); }, onMouseEnter: function () { setActive(i); } },
+            s.kind ? h('span', { className: 'qs-search-kind' }, s.kind) : null,
+            h('span', { className: 'qs-search-text' }, h('span', { className: 'qs-search-label' }, s.label), s.detail ? h('span', { className: 'qs-search-detail' }, s.detail) : null));
+        }),
+        h('div', { className: 'qs-search-keys' }, '↑↓ move · ↵ jump · Esc close')));
+  }
+
+  /** A page's sections down its left side: icon, name, optional count and a changed dot. Each is a link. */
+  function SectionNav(p) {
+    return h('nav', { className: cx('qs-secnav', p.className), 'aria-label': p.label },
+      (p.items || []).map(function (it) {
+        var on = it.id === p.current;
+        return h('a', { key: it.id, href: it.href || '#', className: 'qs-secnav-item', 'aria-current': on ? 'page' : undefined,
+          onClick: function (e) { if (p.onPick) { if (!it.href) e.preventDefault(); p.onPick(it.id); } } },
+          h('span', { className: 'qs-secnav-icon' }, h(Icon, { name: it.icon })),
+          h('span', { className: 'qs-secnav-label' }, it.label),
+          it.marked ? h('span', { className: 'qs-secnav-dot', role: 'img', 'aria-label': it.markLabel || 'Changed' }) : null,
+          it.count != null ? h('span', { className: 'qs-secnav-count' }, it.count) : null);
+      }));
+  }
+
+  /** One group of settings: an icon, its name and the question it answers, its rows in one box. */
+  function SettingGroup(p) {
+    return h('section', { className: cx('qs-setgroup', p.className), id: p.id, 'aria-label': typeof p.title === 'string' ? p.title : undefined },
+      h('div', { className: 'qs-setgroup-head' },
+        p.icon ? h('span', { className: 'qs-setgroup-icon' }, h(Icon, { name: p.icon })) : null,
+        h('h2', { className: 'qs-setgroup-title' }, p.title),
+        p.question ? h('span', { className: 'qs-setgroup-q' }, p.question) : null),
+      h('div', { className: 'qs-setgroup-box' }, p.children));
+  }
+
+  /** One setting: what it does, a help line, tags, its control on the right and anything wider under it. */
+  function SettingRow(p) {
+    return h('div', { className: cx('qs-setrow', p.focused && 'qs-setrow-focused', p.className), id: p.id },
+      h('div', { className: 'qs-setrow-top' },
+        h('div', { className: 'qs-setrow-text' },
+          h('span', { className: 'qs-setrow-title' }, h(Highlight, { text: p.title, query: p.query })),
+          p.help ? h('span', { className: 'qs-setrow-help' }, p.help) : null,
+          p.tags ? h('span', { className: 'qs-setrow-tags' }, p.tags) : null),
+        p.control ? h('div', { className: 'qs-setrow-control' }, p.control) : null),
+      p.children ? h('div', { className: 'qs-setrow-body' }, p.children) : null);
+  }
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
@@ -804,6 +896,7 @@
     TextInput: TextInput, Textarea: Textarea, Table: Table, Pagination: Pagination, Select: Select, CodeBlock: CodeBlock, Drawer: Drawer,
     Icon: Icon, ICON_NAMES: ICON_NAMES, IconButton: IconButton, SegmentedControl: SegmentedControl, Tabs: Tabs, KindMark: KindMark,
     ArtifactCard: ArtifactCard, ObjectRef: ObjectRef, Prose: Prose, CommentThread: CommentThread,
-    ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor
+    ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor,
+    Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow
   });
 })();

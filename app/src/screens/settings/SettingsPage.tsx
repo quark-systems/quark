@@ -83,7 +83,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
     const st = states[d.id];
     const bits = [
       st?.attention && <span key="a" className="font-sans text-s text-danger-fg" data-testid="setting-attention">{st.attention}</span>,
-      st?.changed && <Badge key="c" tone="accent" testid="setting-changed">Changed</Badge>,
+      st?.changed && <Badge key="c" tone="action" testid="setting-changed">Changed</Badge>,
       d.commits && <Badge key="r" testid="setting-commits">Commits to project repo</Badge>,
     ].filter(Boolean);
     return bits.length ? <>{bits}</> : undefined;
