@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(48);
+  await expect(entries).toHaveCount(59);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -152,7 +152,7 @@ test("routes: project tabs, one Settings page, All projects home, and old links 
   await expect(tabs.getByRole("link", { name: "Agents" })).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("coordinator-chat")).toBeVisible();
   const panel = page.getByTestId("project-panel");
-  await expect(panel.getByRole("tab")).toHaveText(["Work", /^Needs you/, /^PRs/, "Activity"]);
+  await expect(panel.getByRole("tab")).toHaveText(["Work", /^Needs you/, /^PRs/, "Activity", /^Chats/]);
   await page.getByTestId("panel-tab-needs").click();
   await expect(panel.getByTestId("panel-needs")).toBeVisible();
   await page.getByTestId("panel-tab-prs").click();
