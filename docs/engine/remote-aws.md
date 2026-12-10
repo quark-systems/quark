@@ -29,6 +29,7 @@ internet ──HTTPS──▶ CloudFront (one distribution per control plane / d
 
 A data plane stack holds:
 - its KMS key and its state bucket (SSE-KMS, versioned; Litestream);
+- the core's data volume (`CoreDataSize` GiB of encrypted gp3, mounted at `/var/lib/quark`). It holds workspaces, coordinator conversations, Beads, Project repos and worktrees, and outlives any one core. A volume lives in one zone, so the core group uses only the first private subnet;
 - its core and node security groups;
 - the core's and the node's IAM roles;
 - the node launch template;
@@ -70,6 +71,7 @@ What `dataplane` does:
 2. It makes a registration code (`openssl rand`) and runs `quark-control bootstrap` as a one-off Fargate task with the code's **hash**. That creates the admin, the org and the pending data plane, and the task prints the data plane's id.
 3. It deploys the data-plane stack with the core stopped, then puts the code in `quark/<dp>/core/registration-code`, encrypted with the data plane's key. The code goes over stdin, never on a command line.
 4. It starts the core. On boot the core:
+   - attaches the data volume (waiting while a replaced core lets go of it), makes a file system only on a blank one, and mounts it as the quark user's home;
    - restores its SQLite databases from Litestream, if there is a replica;
    - upserts `core-<slug>.<name>.internal`;
    - writes `hosts.yaml` with `node-1..N` and `backends.yaml` pointing at the node launch template;
@@ -133,7 +135,7 @@ Run on 2026-12-10 in us-west-2 with an m8g.xlarge node:
 - **Hibernation works.** A node with a live tmux session hibernated in 16 seconds and was running again 18 seconds after the start call. Its boot time was unchanged, the session and its process were still there, and its relay was back on the core 2 seconds after resuming, on the token it already held. The node's user data can be replaced while it is hibernated.
 - **The default-deny probe:** all 16 flows as the table says, from a node and from the core. The load balancer is closed to nodes, not just answering 403, because it takes traffic only from CloudFront's origin addresses.
 - **Git through the NAT:** a shallow clone of a GitHub repository took about a second. Pushing needs a signed-in user and is part of the client test.
-- **A replaced core comes back whole.** Litestream restores its databases, and its registration, epoch and outstanding node nonces come back from `s3://<state>/remote/`, which a systemd path unit copies on every change.
+- **A replaced core comes back whole.** The next core mounts the same data volume, so workspaces, conversations and Beads are still there. Litestream also keeps the databases in S3, and a systemd path unit copies the registration, epoch and outstanding node nonces to `s3://<state>/remote/` on every change. A new core uses both only when the volume is blank. Before the data volume existed, a replaced core lost every workspace and conversation.
 
 Things the account needed:
 
