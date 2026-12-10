@@ -234,10 +234,12 @@ impl Backend for Ec2 {
             check_label(k)?;
             tags.push(json!({"Key": format!("{LABEL_PREFIX}{k}"), "Value": v}));
         }
+        // $Latest: CloudFormation adds a version on every template change
+        // and leaves the default at the first.
         let lt = if self.config.launch_template.starts_with("lt-") {
-            json!({"LaunchTemplateId": self.config.launch_template, "Version": "$Default"})
+            json!({"LaunchTemplateId": self.config.launch_template, "Version": "$Latest"})
         } else {
-            json!({"LaunchTemplateName": self.config.launch_template, "Version": "$Default"})
+            json!({"LaunchTemplateName": self.config.launch_template, "Version": "$Latest"})
         };
         let mut input = json!({
             "LaunchTemplate": lt,
