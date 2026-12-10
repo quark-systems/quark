@@ -46,11 +46,18 @@ pub struct AccountRow {
 
 /// How a key account's `config_dir` names its Keychain item.
 pub const KEYCHAIN_PREFIX: &str = "keychain:";
+/// The `config_dir` of a token account, which has none.
+pub const TOKEN_ACCOUNT: &str = "token:";
 
 impl AccountRow {
     /// The Keychain service a key account's key is in.
     pub fn key_service(&self) -> Option<&str> {
         self.config_dir.strip_prefix(KEYCHAIN_PREFIX)
+    }
+
+    /// Signs in with its kept token, wherever it launches.
+    pub fn is_token(&self) -> bool {
+        self.config_dir == TOKEN_ACCOUNT
     }
 }
 

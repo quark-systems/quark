@@ -50,6 +50,8 @@ export interface Account {
   removing?: boolean;
   /** The token its workers sign in with on worker hosts (`HarnessInfo.host_token_env`); absent when none is kept. */
   host_token?: KeptCredential | null;
+  /** A token account: signs in everywhere with its kept token (`host_token`), and has no config directory. */
+  token?: boolean;
 }
 /** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
 export interface KeptCredential { hint: string; set_at: string }
@@ -90,6 +92,8 @@ export interface AccountChangeOutcome { account?: Account | null; removed: boole
 /** A config directory, or for a key harness an API key (kept in the Keychain) and its team. */
 export interface CreateAccount {
   harness: string; label?: string | null; config_dir?: string; api_key?: string | null; team_id?: string | null; pools?: string[];
+  /** A sign-in token (from `HarnessInfo.host_token_command`) for a token account; leave `config_dir` empty. */
+  token?: string | null;
 }
 export interface UpdateAccount { label?: string | null; pools?: string[] | null }
 /** Payload of `account.quota_changed`. */

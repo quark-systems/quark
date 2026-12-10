@@ -73,6 +73,8 @@ describe("single-account and key harnesses", () => {
       .toBe("API key in the Keychain, team t-7");
     expect(whereText({ ...account("default-kiro", "kiro"), config_dir: null })).toBe("the harness's own login");
     expect(whereText(account("acc_2", "claude-code"))).toBe("/a/acc_2");
+    expect(whereText({ ...account("acc_3", "claude-code"), config_dir: null, token: true, host_token: { hint: "9876", set_at: "2026-12-10T00:00:00Z" } }))
+      .toBe("signs in with its kept token …9876");
   });
 });
 

@@ -89,6 +89,11 @@ pub struct Account {
     /// is in the Keychain and never returned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_token: Option<KeptCredential>,
+    /// A token account: it signs in everywhere with its kept token
+    /// (`host_token`, made with `HarnessInfo.host_token_command`), and has
+    /// no config directory. The account kind for a cloud data plane's core.
+    #[serde(default)]
+    pub token: bool,
 }
 
 /// A credential Quark keeps in the Keychain, as the API shows it: never the
@@ -293,6 +298,11 @@ pub struct CreateAccount {
     pub team_id: Option<String>,
     #[serde(default)]
     pub pools: Vec<String>,
+    /// A sign-in token, for a token account (`Account.token`): made with
+    /// the harness's `host_token_command`, such as `claude setup-token`, and
+    /// kept as the account's host token. Leave `config_dir` empty.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 /// An API key for a default account to sign in with, kept in the Keychain

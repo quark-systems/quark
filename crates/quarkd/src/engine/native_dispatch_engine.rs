@@ -63,6 +63,8 @@ pub const TICK: Duration = Duration::from_secs(5);
 /// built-in harness's that has one.
 pub const ACCOUNT_ENVS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
+    // Claude Code token accounts: the token's reference.
+    "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
     "CODEX_HOME",
     "GROK_HOME",
     "PI_CODING_AGENT_DIR",

@@ -45,6 +45,12 @@ Refusals are `401` (no or bad token) and `403` (role too low), with `{"error": {
 A core keeps every secret in AWS Secrets Manager instead of the Keychain (`secrets::SecretsManager`, through the `aws` CLI and the instance role). The service names don't change: `quark/accounts/<id>/host-token` is secret `quark/<data plane>/accounts/<id>/host-token`, so the core's role, scoped to `quark/<data plane>/*`, reaches only its own data plane's secrets.
 New secrets are encrypted with the data plane's KMS key and tagged `quark:data-plane`. Values go to the CLI on stdin, never its command line. Reads are cached for a minute.
 
+## Accounts
+
+No one logs in on a core, so its harness accounts are **token accounts** (CRED-2 (a)): a label and a token made with the harness's `host_token_command` (`claude setup-token` for Claude Code), added in the app's Accounts screen. The token is the account's host token, kept in Secrets Manager. Unlike a directory account's, it signs in on the core too: launches carry `QUARK_SECRET_<host_token_env>` for the core (the coordinator, which `coordinator_env` resolves) and `QUARK_HOST_SECRET_<host_token_env>` for workers on nodes. A token account has no config directory, so its agents keep their sessions in the harness's default one. Its quota is not read yet.
+
+The core instance has the same harness CLIs and `gh` as the node image, since coordinators run there.
+
 ## Registration, heartbeat and epoch
 
 - **Key.** On first start the core makes an Ed25519 key and keeps it as `quark/core/signing-key`. It never leaves the data plane.

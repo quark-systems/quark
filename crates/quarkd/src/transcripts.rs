@@ -258,7 +258,11 @@ pub fn roots_with_accounts(store: &Store, roots: &SessionRoots) -> SessionRoots 
         tracing::warn!(error = %e, "could not read accounts for session logs");
         Vec::new()
     });
-    for a in accounts {
+    // Key and token accounts have no directory: their agents log under the default one.
+    for a in accounts
+        .into_iter()
+        .filter(|a| !a.is_token() && a.key_service().is_none())
+    {
         let Some(format) = SessionFormat::for_harness(crate::engine::engine_harness(&a.harness))
         else {
             continue;

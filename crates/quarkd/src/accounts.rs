@@ -46,7 +46,7 @@ use crate::harness::{self, pool_name_ok, Harness, HarnessRegistry};
 use crate::now_rfc3339;
 use crate::secrets::SecretStore;
 use crate::store::{
-    default_account_id, AccountRow, AccountState, Store, StoreError, KEYCHAIN_PREFIX,
+    default_account_id, AccountRow, AccountState, Store, StoreError, KEYCHAIN_PREFIX, TOKEN_ACCOUNT,
 };
 
 /// Longest account label.
@@ -443,10 +443,21 @@ impl Accounts {
                 default: true,
                 launchable,
                 created_at: None,
+                token: false,
             });
             for r in added {
                 let keyed = r.key_service().is_some();
-                let (config_dir, health, launchable) = if keyed {
+                let (config_dir, health, launchable) = if r.is_token() {
+                    (
+                        None,
+                        token_health(host_token(&r.id).is_some()),
+                        h.host_token_env().is_some_and(|v| {
+                            self.forwarded.contains(
+                                &format!("{}{v}", quark_supervisor::secrets::PREFIX).as_str(),
+                            )
+                        }),
+                    )
+                } else if keyed {
                     (
                         None,
                         kept_key_health(),
@@ -483,6 +494,7 @@ impl Accounts {
                     launchable,
                     created_at: Some(r.created_at.clone()),
                     host_token: host_token(&r.id),
+                    token: r.is_token(),
                 });
             }
         }
@@ -506,6 +518,9 @@ impl Accounts {
             .clone();
         if let Some(key) = input.api_key.as_deref() {
             return self.create_key(h.as_ref(), key, &input).await;
+        }
+        if let Some(token) = input.token.as_deref() {
+            return self.create_token(h.as_ref(), token, &input).await;
         }
         if h.account_env().is_none() {
             return Err(AccountError::Invalid(match h.key_env() {
@@ -548,6 +563,67 @@ impl Accounts {
         blocking(move || store.insert_account(&r, &pools)).await?;
         self.announce(&row.id, AccountChange::Created).await;
         self.get(&row.id).await
+    }
+
+    /// Adds a token account: it signs in with `token` (the harness's
+    /// `host_token_command` makes one) on this machine and on worker hosts
+    /// alike, and has no config directory. A cloud data plane's core, where
+    /// no one logs in, has only these.
+    async fn create_token(
+        &self,
+        h: &dyn Harness,
+        token: &str,
+        input: &CreateAccount,
+    ) -> Result<Account> {
+        if h.host_token_env().is_none() {
+            return Err(AccountError::Invalid(format!(
+                "{} takes no sign-in token",
+                h.name()
+            )));
+        }
+        if !input.config_dir.trim().is_empty() {
+            return Err(AccountError::Invalid(
+                "give either token or config_dir, not both".into(),
+            ));
+        }
+        let token = api_key(token).map_err(|_| {
+            AccountError::Invalid("token must be one word: no spaces, quotes or backslashes".into())
+        })?;
+        let id = format!("acc_{}", uuid::Uuid::now_v7().simple());
+        let label = match input
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+        {
+            Some(l) => label(l)?,
+            None => format!("{} token", h.name()),
+        };
+        let pools = pools(&input.pools)?;
+        let row = AccountRow {
+            id: id.clone(),
+            harness: h.id().into(),
+            label,
+            config_dir: TOKEN_ACCOUNT.into(),
+            created_at: now_rfc3339(),
+            team_id: None,
+        };
+        let (store, r) = (self.store.clone(), row.clone());
+        blocking(move || store.insert_account(&r, &pools)).await?;
+        if let Err(e) = self
+            .credentials
+            .set(credentials::ACCOUNT, &id, credentials::HOST_TOKEN, &token)
+            .await
+        {
+            let (store, i) = (self.store.clone(), id.clone());
+            let _ = blocking(move || store.delete_account(&i)).await;
+            return Err(AccountError::Invalid(format!(
+                "could not keep the token: {e}"
+            )));
+        }
+        tracing::info!(account = %id, "added a token account");
+        self.announce(&id, AccountChange::Created).await;
+        self.get(&id).await
     }
 
     /// Adds an account that signs in with `key`, kept in the Keychain.
@@ -930,6 +1006,10 @@ impl Accounts {
         }
         let mut out = Vec::with_capacity(env.len());
         for (k, v) in env {
+            // The coordinator runs here: references for worker hosts are not its.
+            if k.starts_with(quark_supervisor::secrets::HOST_PREFIX) {
+                continue;
+            }
             if !k.starts_with(PREFIX) {
                 out.push((k, v));
                 continue;
@@ -1072,7 +1152,12 @@ impl Accounts {
             (None, true) => Some(String::new()),
             (dir, _) => dir.clone(),
         };
-        let quota = if account.api_key {
+        let quota = if account.token {
+            AccountQuota::empty(
+                QuotaState::Unsupported,
+                Some("a token account's quota is not read yet".into()),
+            )
+        } else if account.api_key {
             match self.secrets.get(&key_service(&account.id)).await {
                 Ok(key) => match self.quota.read_key(provider, &key).await {
                     Ok(json) => parse_quota(provider, &json),
@@ -1155,12 +1240,31 @@ fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
     .filter(|_| !a.default || a.api_key)
     .collect();
     if let (Some(var), Some(_)) = (h.host_token_env(), &a.host_token) {
-        env.push(quark_supervisor::secrets::host_reference(
-            var,
-            &credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN),
-        ));
+        let service = credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN);
+        // A token account signs in with it here too: it has no directory.
+        if a.token {
+            env.push((
+                format!("{}{var}", quark_supervisor::secrets::PREFIX),
+                format!("{}{service}", quark_supervisor::secrets::KEYCHAIN),
+            ));
+        }
+        env.push(quark_supervisor::secrets::host_reference(var, &service));
     }
     env
+}
+
+fn token_health(kept: bool) -> quark_systems::HarnessAuth {
+    if kept {
+        quark_systems::HarnessAuth {
+            state: AuthState::Configured,
+            detail: "signs in with its kept token".into(),
+        }
+    } else {
+        quark_systems::HarnessAuth {
+            state: AuthState::NotConfigured,
+            detail: "no token kept: add one".into(),
+        }
+    }
 }
 
 fn account_env(

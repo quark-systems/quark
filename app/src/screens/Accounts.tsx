@@ -6,7 +6,7 @@
 // and Quark's proposal for each profile left without an account, applied once confirmed.
 // Quota readings arrive live as `account.quota_changed`.
 import React, { useEffect, useMemo, useState } from "react";
-import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, api, HarnessInfo, NotAvailable } from "../api";
+import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, api, HarnessInfo, NotAvailable, remoteConnection } from "../api";
 import {
   addable, availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
   proposedDispositions, quotaCls, quotaText, usageText, whereText,
@@ -400,6 +400,9 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const [label, setLabel] = useState("");
   const [dir, setDir] = useState("");
   const [key, setKey] = useState("");
+  const [token, setToken] = useState("");
+  // Connected to the cloud no one logs in on the core: accounts there are tokens.
+  const [byToken, setByToken] = useState(!!remoteConnection());
   const [team, setTeam] = useState("");
   const [pools, setPools] = useState("");
   const [busy, setBusy] = useState(false);
@@ -412,11 +415,15 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const badPool = parsed.find((p) => !POOL_RE.test(p));
   // A harness that takes keys and no directories (IBM Bob) adds an API key.
   const keyed = !!current?.h?.key_env && !current.h.account_env;
-  const badDir = !keyed && dir.trim() !== "" && !dir.trim().startsWith("/");
+  // A harness that signs in with a token (Claude Code's `claude setup-token`) can add a token account.
+  const tokenable = !keyed && !!current?.h?.host_token_command;
+  const tokened = tokenable && byToken;
+  const badDir = !keyed && !tokened && dir.trim() !== "" && !dir.trim().startsWith("/");
   const badKey = keyed && /[\s"\\]/.test(key.trim());
-  const filled = keyed ? key.trim() !== "" : dir.trim() !== "";
-  const canSubmit = !!harness && filled && !badDir && !badKey && !badPool && !busy;
-  const hint = keyed ? null : loginHint(current?.h, dir.trim());
+  const badToken = tokened && /[\s"\\]/.test(token.trim());
+  const filled = keyed ? key.trim() !== "" : tokened ? token.trim() !== "" : dir.trim() !== "";
+  const canSubmit = !!harness && filled && !badDir && !badKey && !badToken && !badPool && !busy;
+  const hint = keyed || tokened ? null : loginHint(current?.h, dir.trim());
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -425,10 +432,12 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
     try {
       const a = await api.addAccount(keyed
         ? { harness, label: label.trim() || null, api_key: key.trim(), team_id: team.trim() || null, pools: parsed }
-        : { harness, label: label.trim() || null, config_dir: dir.trim(), pools: parsed });
+        : tokened
+          ? { harness, label: label.trim() || null, token: token.trim(), pools: parsed }
+          : { harness, label: label.trim() || null, config_dir: dir.trim(), pools: parsed });
       setAccounts(await api.accounts());
       setAdded(a.label);
-      setLabel(""); setDir(""); setKey(""); setTeam(""); setPools("");
+      setLabel(""); setDir(""); setKey(""); setToken(""); setTeam(""); setPools("");
     } catch (err) {
       setError(errText(err));
     } finally {
@@ -445,7 +454,20 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
         </select>
         <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Label, e.g. Work" aria-label="Label" />
       </div>
-      {keyed ? (
+      {tokenable && (
+        <div className="account-add-row" role="radiogroup" aria-label="Sign in with">
+          <label><input type="radio" checked={!byToken} onChange={() => setByToken(false)} /> A login directory</label>
+          <label><input type="radio" checked={byToken} onChange={() => setByToken(true)} data-testid="sign-in-with-token" /> A token</label>
+        </div>
+      )}
+      {tokened ? (
+        <>
+          <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
+            placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
+          {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
+          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {remoteConnection() ? "in the data plane's secret store" : "in your Keychain"}, never in its database or logs.</div>
+        </>
+      ) : keyed ? (
         <>
           <input type="password" autoComplete="off" value={key} onChange={(e) => setKey(e.target.value)}
             placeholder={`${current?.h?.key_env ?? "API key"}`} aria-label="API key" className={badKey ? "invalid" : ""} />

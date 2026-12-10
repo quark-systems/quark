@@ -808,6 +808,8 @@ pub fn listed_artifact(e: &Evidence, path: &str) -> Result<(), EngineError> {
 /// The stub carries every built-in harness's account variable.
 const STUB_ACCOUNT_ENVS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
+    // Claude Code token accounts: the token's reference.
+    "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
     "CODEX_HOME",
     "PI_CODING_AGENT_DIR",
     "GROK_HOME",

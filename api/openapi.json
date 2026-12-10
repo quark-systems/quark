@@ -9280,6 +9280,10 @@
               "null"
             ],
             "description": "The team a key account's key belongs to, when the harness needs one."
+          },
+          "token": {
+            "type": "boolean",
+            "description": "A token account: it signs in everywhere with its kept token\n(`host_token`, made with `HarnessInfo.host_token_command`), and has\nno config directory. The account kind for a cloud data plane's core."
           }
         }
       },
@@ -11607,6 +11611,13 @@
               "null"
             ],
             "description": "The key's team, e.g. for an IBM Bob key of type \"general\"."
+          },
+          "token": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A sign-in token, for a token account (`Account.token`): made with\nthe harness's `host_token_command`, such as `claude setup-token`, and\nkept as the account's host token. Leave `config_dir` empty."
           }
         }
       },

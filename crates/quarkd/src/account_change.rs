@@ -349,6 +349,7 @@ mod tests {
             availability: AccountAvailability::Enabled,
             removing: false,
             host_token: None,
+            token: false,
         }
     }
 

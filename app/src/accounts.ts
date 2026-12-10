@@ -78,6 +78,7 @@ export function addable(harnesses: HarnessInfo[]): HarnessInfo[] {
 /** Where an account's login is, for its row. */
 export function whereText(a: Account): string {
   if (a.api_key) return a.team_id ? `API key in the Keychain, team ${a.team_id}` : "API key in the Keychain";
+  if (a.token) return a.host_token ? `signs in with its kept token …${a.host_token.hint}` : "no token kept";
   return a.config_dir ?? (a.default ? "the harness's own login" : "no config directory");
 }
 

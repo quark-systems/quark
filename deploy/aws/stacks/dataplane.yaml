@@ -381,7 +381,19 @@ Resources:
               # The core of ${DataPlaneId}: quarkd --role core, with Litestream
               # keeping its SQLite databases in s3://${State}/litestream.
               set -euo pipefail
-              dnf install -y -q git tmux jq
+              dnf install -y -q git tmux jq tar gzip nodejs npm
+              # Coordinators run here: the same harness CLIs and gh as the nodes.
+              cat > /etc/yum.repos.d/gh-cli.repo <<'REPO'
+              [gh-cli]
+              name=GitHub CLI
+              baseurl=https://cli.github.com/packages/rpm
+              enabled=1
+              gpgcheck=1
+              gpgkey=https://cli.github.com/packages/githubcli-archive-keyring.gpg
+              REPO
+              dnf install -y -q gh
+              npm install -g --silent @anthropic-ai/claude-code || echo "Claude Code not installed"
+              npm install -g --silent @openai/codex || echo "Codex not installed"
               install -d -m 0755 /opt/quark/bin
               aws s3 cp --only-show-errors "s3://${Artifacts}/${QuarkBundle}" /tmp/quark.tar.gz
               tar -C /opt/quark/bin --no-same-owner -xzf /tmp/quark.tar.gz

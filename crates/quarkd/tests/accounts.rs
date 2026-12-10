@@ -1344,3 +1344,60 @@ async fn projects_keep_their_own_github_token() {
     assert_eq!(creds["github_token"], Value::Null);
     assert!(s.secrets.services().is_empty());
 }
+
+#[tokio::test]
+async fn a_token_account_signs_in_with_its_token_here_and_on_worker_hosts() {
+    let s = setup_with(&["CLAUDE_CONFIG_DIR", "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN"]);
+    const TOKEN: &str = "sk-ant-oat01-cloud9876";
+    let added = add(
+        &s,
+        json!({"harness": "claude-code", "label": "Team", "token": TOKEN}),
+    )
+    .await;
+    let id = added["id"].as_str().unwrap().to_string();
+    assert!(!added.to_string().contains(TOKEN), "{added}");
+    assert_eq!(added["token"], true);
+    assert!(added["config_dir"].is_null(), "{added}");
+    assert_eq!(added["host_token"]["hint"], "9876");
+    assert_eq!(added["health"]["state"], "configured");
+    assert_eq!(added["launchable"], true);
+    let service = format!("quark/accounts/{id}/host-token");
+    assert_eq!(s.secrets.services(), std::slice::from_ref(&service));
+
+    // Its launches carry the token for this machine and for worker hosts, and no directory.
+    let pool = s.accounts.pool_accounts("claude-code").await.unwrap();
+    let mine = pool.iter().find(|a| a.id == id).unwrap();
+    let reference = format!("keychain:{service}");
+    assert_eq!(
+        mine.env.get("QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN"),
+        Some(&reference)
+    );
+    assert_eq!(
+        mine.env.get("QUARK_HOST_SECRET_CLAUDE_CODE_OAUTH_TOKEN"),
+        Some(&reference)
+    );
+    assert!(!mine.env.contains_key("CLAUDE_CONFIG_DIR"));
+
+    // A coordinator on it gets the token itself.
+    let env = s
+        .accounts
+        .coordinator_env(mine.env.clone().into_iter().collect())
+        .await
+        .unwrap();
+    assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".to_string(), TOKEN.to_string())));
+    assert!(env.iter().all(|(k, _)| !k.starts_with("QUARK_")), "{env:?}");
+
+    // A token and a directory are one or the other; a harness without tokens takes none.
+    let (status, _) = call(
+        &s.app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "claude-code", "token": TOKEN, "config_dir": s.claude_dir("x")})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _) = call(&s.app, "DELETE", &format!("/v1/accounts/{id}"), None).await;
+    assert!(status.is_success(), "{status}");
+    assert!(s.secrets.services().is_empty());
+}
