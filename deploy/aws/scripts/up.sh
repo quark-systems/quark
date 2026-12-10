@@ -165,7 +165,26 @@ dataplane() {
   fi
   say "starting the core"
   deploy "$stack" "$STACKS/dataplane.yaml" "${params[@]}" "CoreRunning=1"
+  roll_core "$NAME-$slug-core"
   say "data plane $dp: $(output "$stack" Address)"
+}
+
+# A new bundle or setup makes a new launch template version, which the ASG
+# uses only for instances it starts: replace a core still on an older one.
+# Its state comes back from S3 (Litestream and home/remote).
+roll_core() {
+  local group="$1" want id have
+  want="$(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$group" \
+    --query "AutoScalingGroups[0].LaunchTemplate.Version" --output text)"
+  read -r id have < <(aws autoscaling describe-auto-scaling-groups --auto-scaling-group-names "$group" \
+    --query "AutoScalingGroups[0].Instances[?LifecycleState=='InService'] | [0].[InstanceId, LaunchTemplate.Version]" \
+    --output text)
+  if [[ -z "$id" || "$id" == None || "$have" == "$want" ]]; then
+    return
+  fi
+  say "replacing the core ($id, launch template version $have -> $want)"
+  aws autoscaling terminate-instance-in-auto-scaling-group --instance-id "$id" \
+    --no-should-decrement-desired-capacity >/dev/null
 }
 
 node_image() {

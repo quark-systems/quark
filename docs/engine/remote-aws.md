@@ -59,7 +59,7 @@ export QUARK_LAUNCH_TAGS=Environment=dev,Service=quark   # if the account's poli
 deploy/aws/scripts/up.sh all pilot           # or step by step:
 deploy/aws/scripts/up.sh network
 deploy/aws/scripts/up.sh control             # builds and pushes the image, makes the signing key
-deploy/aws/scripts/up.sh dataplane pilot     # bootstraps org + data plane, then the core
+deploy/aws/scripts/up.sh dataplane pilot     # bootstraps org + data plane, then the core; run again to ship a new build (replaces the core)
 deploy/aws/scripts/up.sh node-image pilot    # bakes the node image (~15 min)
 deploy/aws/scripts/probe.sh pilot            # once a node runs
 ```
