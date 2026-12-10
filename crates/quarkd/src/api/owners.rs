@@ -1,0 +1,115 @@
+//! A Project's accountable owner: the person its agents' commits are
+//! authored and committed as. On a data plane, whoever creates a Project
+//! owns it; anyone with the right may take it over. Off one there are no
+//! owners, and commits carry the person's own git config.
+
+use axum::extract::{Path, State};
+use axum::http::StatusCode;
+use axum::{Extension, Json};
+use quark_auth::Claims;
+use quark_systems::ErrorBody;
+
+use super::{db, ApiError, AppState};
+use crate::store::ProjectOwner;
+
+/// The owner a signed-in caller would be: `None` without a token or
+/// without a GitHub account in it.
+pub(super) fn caller_as_owner(claims: Option<&Claims>) -> Option<ProjectOwner> {
+    let c = claims?;
+    let (id, login) = c.github_account()?;
+    Some(ProjectOwner::from_github(
+        &c.sub,
+        c.name.as_deref(),
+        id,
+        login,
+    ))
+}
+
+/// The Project's owner; 404 when it has none.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/owner",
+    tag = "projects",
+    params(("id" = String, Path)),
+    responses((status = 200, body = ProjectOwner), (status = 404, body = ErrorBody))
+)]
+pub async fn get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ProjectOwner>, ApiError> {
+    let owner = db(&state, move |s| {
+        s.get_project(&id)?;
+        s.project_owner(&id)
+    })
+    .await?;
+    owner.map(Json).ok_or_else(ApiError::not_found)
+}
+
+/// Make the caller the Project's owner. Its coordinator and workers pick
+/// the new identity up when they next start.
+#[utoipa::path(
+    put,
+    path = "/v1/projects/{id}/owner",
+    tag = "projects",
+    params(("id" = String, Path)),
+    responses(
+        (status = 200, body = ProjectOwner),
+        (status = 409, body = ErrorBody)
+    )
+)]
+pub async fn put(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
+) -> Result<Json<ProjectOwner>, ApiError> {
+    let Some(owner) = caller_as_owner(claims.as_deref()) else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_github",
+            "owning a Project takes a Quark Cloud sign-in with GitHub",
+        ));
+    };
+    let o = owner.clone();
+    db(&state, move |s| {
+        s.get_project(&id)?;
+        s.set_project_owner(&id, &o)
+    })
+    .await?;
+    Ok(Json(owner))
+}
+
+pub(super) fn router() -> axum::Router<AppState> {
+    axum::Router::new().route("/v1/projects/{id}/owner", axum::routing::get(get).put(put))
+}
+
+#[derive(utoipa::OpenApi)]
+#[openapi(paths(get, put))]
+pub(super) struct Api;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims(github: Option<&str>, name: Option<&str>) -> Claims {
+        serde_json::from_value(serde_json::json!({
+            "iss": "cp", "sub": "usr_1", "aud": "dp", "iat": 0, "nbf": 0, "exp": 1,
+            "jti": "j", "kind": "user", "org": "org_1", "role": "admin",
+            "name": name, "github": github,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_github_sign_in_owns_as_its_noreply_address() {
+        let o = caller_as_owner(Some(&claims(Some("42:ada"), Some("Ada L")))).unwrap();
+        assert_eq!(o.name, "Ada L");
+        assert_eq!(o.email, "42+ada@users.noreply.github.com");
+        assert_eq!(o.github, "ada");
+        // No display name: the login.
+        let o = caller_as_owner(Some(&claims(Some("42:ada"), None))).unwrap();
+        assert_eq!(o.name, "ada");
+        // No GitHub account, or no token (a Mac): no owner.
+        assert!(caller_as_owner(Some(&claims(None, Some("Ada")))).is_none());
+        assert!(caller_as_owner(None).is_none());
+    }
+}

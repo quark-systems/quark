@@ -26,6 +26,7 @@ mod merge_targets;
 mod metrics;
 mod openapi;
 mod overview;
+mod owners;
 mod personas;
 mod preferences;
 mod project_repos;
@@ -230,6 +231,10 @@ const MODULES: &[Module] = &[
     Module {
         router: side_chats::router,
         openapi: <side_chats::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: owners::router,
+        openapi: <owners::Api as OpenApi>::openapi,
     },
 ];
 

@@ -65,6 +65,18 @@ pub struct Claims {
     /// A display name, for people only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// The person's GitHub account, `<numeric id>:<login>`, when they
+    /// signed in with GitHub: what their commits are stamped with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<String>,
+}
+
+impl Claims {
+    /// The person's GitHub `(numeric id, login)`, from [`Claims::github`].
+    pub fn github_account(&self) -> Option<(&str, &str)> {
+        let (id, login) = self.github.as_deref()?.split_once(':')?;
+        (!id.is_empty() && !login.is_empty()).then_some((id, login))
+    }
 }
 
 impl Claims {
@@ -112,6 +124,8 @@ pub struct Person<'a> {
     pub org: &'a str,
     pub role: Role,
     pub name: Option<&'a str>,
+    /// Their GitHub `(numeric id, login)`, when they signed in with GitHub.
+    pub github: Option<(&'a str, &'a str)>,
 }
 
 /// Signs tokens as one issuer.
@@ -149,6 +163,7 @@ impl Issuer {
         c.org = Some(person.org.into());
         c.role = Some(person.role);
         c.name = person.name.map(Into::into);
+        c.github = person.github.map(|(id, login)| format!("{id}:{login}"));
         self.sign(&c)
     }
 
@@ -222,6 +237,7 @@ impl Issuer {
             instance: None,
             pool: None,
             name: None,
+            github: None,
         })
     }
 
@@ -364,6 +380,7 @@ mod tests {
             org: "org_1",
             role: Role::Member,
             name: Some("Ada"),
+            github: Some(("42", "ada")),
         };
         i.user(&p, aud, Duration::from_secs(ttl), now()).unwrap()
     }
@@ -374,6 +391,7 @@ mod tests {
         let c = v.verify(&user(&i, "dp_1", 900), now()).unwrap();
         assert_eq!(c.sub, "usr_1");
         assert_eq!(c.role, Some(Role::Member));
+        assert_eq!(c.github_account(), Some(("42", "ada")));
         assert_eq!(c.org.as_deref(), Some("org_1"));
     }
 
@@ -426,7 +444,8 @@ mod tests {
                     sub: "u",
                     org: "o",
                     role: Role::Admin,
-                    name: None
+                    name: None,
+                    github: None,
                 },
                 "dp_1",
                 Duration::from_secs(901),

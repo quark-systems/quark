@@ -15,10 +15,21 @@ A data plane's agents clone, push and open pull requests with tokens from the **
 - **The core** asks the control plane for a token for its org's installation (`POST /v1/data-planes/{dp}/github-token`, with its core token). The control plane mints one per call and stores none. The core does this every 30 minutes:
   - It keeps the token as `quark/core/github-token` in its own Secrets Manager path.
   - It signs `gh` in with it (`gh auth login --with-token`). `gh auth setup-git` then serves git, and `url.https://github.com/.insteadOf` rewrites `git@github.com:` remotes to https.
-  - Commits carry the App's bot as author and committer (`<slug>[bot]`, `<id>+<slug>[bot]@users.noreply.github.com`), which the control plane returns with each token. The core sets it as its git identity, and workers on nodes get it as `GIT_AUTHOR_*` and `GIT_COMMITTER_*`.
+  - Commits are authored and committed as the Project's owner (see "Who commits" below). The App's bot is the fallback: `<slug>[bot]`, `<id>+<slug>[bot]@users.noreply.github.com`, returned by the control plane with each token and set as the core's git identity.
   - A Project with no GitHub token of its own uses this token. Workers on nodes get it as `GH_TOKEN`, and their clones read it through the credential file written when each clone is made.
 
-## Setting it up
+## Who commits
+
+Each Project has an accountable owner, and its agents' commits carry that person as author and committer.
+
+- **Signing in:** a person's data-plane token carries their GitHub account (`github`: `<numeric id>:<login>`) when they signed in to Quark Cloud with GitHub.
+- **Who the owner is:** whoever creates the Project. Anyone allowed to can take it over with `PUT /v1/projects/{id}/owner`; `GET` on the same path reads it.
+- **What commits carry:** the owner's name, and GitHub's noreply address for them (`<id>+<login>@users.noreply.github.com`), so GitHub links the commits to their account.
+  - Coordinators and workers start with `GIT_AUTHOR_*` and `GIT_COMMITTER_*` set to that identity. A new owner applies from the next start.
+  - A Project with no owner commits as the App's bot.
+- **Off a data plane:** a Mac has no owners, and commits carry the person's own git config.
+
+
 
 1. Configure the GitHub App (the one people sign in with) with these permissions:
    - Repository: Contents, Pull requests and Issues set to read and write; Metadata set to read.

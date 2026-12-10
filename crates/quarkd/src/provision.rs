@@ -321,6 +321,7 @@ impl Provisioner {
             .await
             .map_err(|e| format!("Choosing the coordinator's account: {e}"))?;
         account_env.push(crate::beads::agent_env(&self.layout.home, &project.id));
+        account_env.extend(crate::credentials::git_env(&self.store, &project.id));
         self.step(
             "Starting the coordinator",
             "start_coordinator",
