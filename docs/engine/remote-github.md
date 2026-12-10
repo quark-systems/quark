@@ -21,6 +21,8 @@ A data plane's agents clone, push and open pull requests with tokens from the **
 
 1. Configure the GitHub App (the one people sign in with) with these permissions:
    - Repository: Contents, Pull requests and Issues set to read and write; Metadata set to read.
+   - Repository: Checks, Commit statuses and Actions set to read. Merging reads a PR's check runs and statuses, and a failed check's log is read through Actions. Without Checks a merge fails with `Resource not accessible by integration (HTTP 403)`.
+   - Repository: Workflows set to read and write, so a worker can push a change under `.github/workflows`.
    - Organization: Members set to read. This is how the control plane checks who owns an organization.
 2. Generate a private key for the App. Put `{"app_id": "<App ID>", "private_key": "<the PEM>"}` in the control stack's `GitHubAppSecret`, then run `up.sh control` again.
 3. Install the App on the account or organization whose repositories the org works on.
