@@ -1163,6 +1163,13 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(page.getByTestId("dispatch-dirty")).toBeVisible();
   await expect(save).toBeDisabled();
   await editor.getByRole("radio", { name: "Codex" }).click();
+  // Codex's own catalog, read as each enabled account; one only the Work account can use says so.
+  await editor.getByLabel("Candidate 2 model", { exact: true }).click();
+  const codexModels = page.getByRole("listbox", { name: "Candidate 2 model choices" }).getByRole("option");
+  await expect(codexModels.filter({ hasText: "gpt-6.2-sol" })).toContainText("default");
+  await expect(codexModels.filter({ hasText: "gpt-6-luna" })).toContainText("Work");
+  await codexModels.filter({ hasText: "gpt-6.2-sol" }).click();
+  await expect(editor.getByLabel("Candidate 2 model", { exact: true })).toHaveText("gpt-6.2-sol");
   await typeModel("Candidate 2 model", "gpt-5.5");
   await editor.getByTestId("candidate-2-effort-low").click();
   await expect(editor.getByTestId("dispatch-issue")).toHaveCount(0);

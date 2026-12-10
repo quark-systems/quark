@@ -13865,7 +13865,7 @@
               "string",
               "null"
             ],
-            "description": "Why the harness's catalog could not be read, when it has one."
+            "description": "Why the harness's catalog could not be read, when it has one (for an\naccount, its label first). Models other accounts offered still come back."
           },
           "harness": {
             "type": "string"
@@ -13890,6 +13890,13 @@
           "source"
         ],
         "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The enabled accounts whose catalog lists it, by label, when the\naccounts see different models; empty when every account (or the\nmanifest) offers it."
+          },
           "default": {
             "type": "boolean",
             "description": "The model the harness starts with when none is named."

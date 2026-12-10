@@ -1769,6 +1769,8 @@ const HARNESS_MODELS = {
   "claude-code": { models: ["opus", "sonnet", "haiku", "opusplan"].map((id) => ({ id, source: "known", default: false })) },
   kiro: { models: ["auto", "claude-haiku-5.5", "claude-sonnet-5.5", "claude-opus-5.5"].map((id) => ({ id, source: "catalog", default: id === "auto" })) },
   pi: { models: [], error: "pi is not installed" },
+  codex: { models: [{ id: "gpt-6.2-sol", source: "catalog", default: true }, { id: "gpt-6.1-terra", source: "catalog", default: false },
+    { id: "gpt-6-luna", source: "catalog", default: false, accounts: ["Work"] }] },
 };
 
 const HARNESSES = [

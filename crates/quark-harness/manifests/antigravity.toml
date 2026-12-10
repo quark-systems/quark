@@ -17,6 +17,10 @@ discovery = "agy models"
 
 # The prompt rides in the flag's own argument, so a launch without one (the
 # coordinator) leaves no flag behind to swallow the next option.
+# id<TAB>name per line; effort is part of the id.
+catalog = ["agy", "models"]
+catalog_format = "lines"
+
 [launch]
 argv = ["agy", "--dangerously-skip-permissions", "--prompt-interactive={prompt}"]
 optional = [["--model", "{model}"], ["--effort", "{effort}"]]

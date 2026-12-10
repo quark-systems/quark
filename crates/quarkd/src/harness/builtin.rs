@@ -14,8 +14,8 @@ use quark_systems::{
 };
 
 use super::{
-    Account, Detection, Harness, HostEnv, Keys, LaunchError, LaunchPlan, SignalSource, Signals,
-    TranscriptFormat, TranscriptSource,
+    Account, Detection, Harness, HostEnv, Keys, LaunchError, LaunchPlan, ModelAccount,
+    SignalSource, Signals, TranscriptFormat, TranscriptSource,
 };
 
 /// Every built-in harness, in display order.
@@ -143,18 +143,59 @@ impl Harness for ManifestHarness {
         }
     }
 
-    async fn model_list(&self) -> HarnessModelList {
+    async fn model_list(&self, accounts: &[ModelAccount]) -> HarnessModelList {
         let mut models: Vec<HarnessModelOption> = Vec::new();
         let mut error = None;
+        let mut default = self.m.models.default.clone();
         if self.selection != ModelSelection::Automatic {
-            match quark_harness::catalog::list(&self.m, quark_harness::catalog::TIMEOUT).await {
-                Some(Ok(ids)) => models.extend(ids.into_iter().map(|id| HarnessModelOption {
-                    id,
-                    source: ModelSource::Catalog,
-                    default: false,
-                })),
-                Some(Err(why)) => error = Some(why),
-                None => {}
+            let this_computer = [ModelAccount {
+                label: String::new(),
+                env: Vec::new(),
+            }];
+            let readers = if accounts.is_empty() {
+                &this_computer[..]
+            } else {
+                accounts
+            };
+            // Each account's catalog at once; one that hangs holds up only its own.
+            let reads = futures_util::future::join_all(readers.iter().map(|a| {
+                quark_harness::catalog::offered(&self.m, &a.env, quark_harness::catalog::TIMEOUT)
+            }))
+            .await;
+            let mut answered = 0usize;
+            for (a, read) in readers.iter().zip(reads) {
+                match read {
+                    None => break,
+                    Some(Ok(offered)) => {
+                        answered += 1;
+                        default = default.or(offered.default);
+                        for id in offered.ids {
+                            match models.iter_mut().find(|o| o.id == id) {
+                                Some(o) => o.accounts.push(a.label.clone()),
+                                None => models.push(HarnessModelOption {
+                                    id,
+                                    source: ModelSource::Catalog,
+                                    default: false,
+                                    accounts: vec![a.label.clone()],
+                                }),
+                            }
+                        }
+                    }
+                    Some(Err(why)) if error.is_none() => {
+                        error = Some(if a.label.is_empty() {
+                            why
+                        } else {
+                            format!("{}: {why}", a.label)
+                        })
+                    }
+                    Some(Err(_)) => {}
+                }
+            }
+            // Name the accounts only where they differ.
+            for o in &mut models {
+                if o.accounts.len() == answered || o.accounts.iter().all(String::is_empty) {
+                    o.accounts.clear();
+                }
             }
             for id in &self.m.models.known {
                 if !models.iter().any(|o| &o.id == id) {
@@ -162,10 +203,11 @@ impl Harness for ManifestHarness {
                         id: id.clone(),
                         source: ModelSource::Known,
                         default: false,
+                        accounts: Vec::new(),
                     });
                 }
             }
-            if let Some(d) = &self.m.models.default {
+            if let Some(d) = &default {
                 for o in &mut models {
                     o.default = &o.id == d;
                 }
@@ -294,7 +336,9 @@ mod tests {
                 .clone()
         };
         // Claude Code has no catalog command: its manifest's aliases.
-        let claude = ManifestHarness::new(find("claude-code")).model_list().await;
+        let claude = ManifestHarness::new(find("claude-code"))
+            .model_list(&[])
+            .await;
         let ids: Vec<_> = claude.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, ["opus", "sonnet", "haiku", "opusplan"]);
         assert!(claude.models.iter().all(|m| m.source == ModelSource::Known));
@@ -309,7 +353,7 @@ mod tests {
         kiro.models.known = vec!["auto".into(), "custom-x".into()];
         kiro.models.default = Some("auto".into());
         let list = ManifestHarness::new(Arc::new(kiro.clone()))
-            .model_list()
+            .model_list(&[])
             .await;
         let got: Vec<_> = list
             .models
@@ -326,12 +370,71 @@ mod tests {
         );
         // A catalog that fails says why and still offers the known models.
         kiro.models.list = vec!["/no/such/kiro-cli".into()];
-        let broken = ManifestHarness::new(Arc::new(kiro)).model_list().await;
+        let broken = ManifestHarness::new(Arc::new(kiro)).model_list(&[]).await;
         assert!(broken.error.is_some());
         assert_eq!(broken.models.len(), 2);
         // A harness that picks its own model offers none.
-        let bob = ManifestHarness::new(find("bob")).model_list().await;
+        let bob = ManifestHarness::new(find("bob")).model_list(&[]).await;
         assert!(bob.models.is_empty());
+    }
+
+    #[tokio::test]
+    async fn model_lists_read_each_account() {
+        let mut pi = (*quark_harness::builtin()
+            .iter()
+            .find(|m| m.id == "pi")
+            .unwrap()
+            .clone())
+        .clone();
+        // Each account's credentials decide what its catalog lists.
+        pi.models.catalog = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo shared; echo "$ONLY""#.into(),
+        ];
+        pi.models.catalog_format = Some("lines".into());
+        let acct = |label: &str, only: &str| ModelAccount {
+            label: label.into(),
+            env: vec![("ONLY".into(), only.into())],
+        };
+        let list = ManifestHarness::new(Arc::new(pi.clone()))
+            .model_list(&[acct("Work", "work-model"), acct("Home", "home-model")])
+            .await;
+        let got: Vec<_> = list
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.accounts.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("shared", vec![]),
+                ("work-model", vec!["Work".to_string()]),
+                ("home-model", vec!["Home".to_string()]),
+            ]
+        );
+        // One account failing names it, and the others' models still come back.
+        pi.models.catalog = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"[ -n "$ONLY" ] && echo "$ONLY" || { echo 'Authentication required' >&2; exit 1; }"#
+                .into(),
+        ];
+        let list = ManifestHarness::new(Arc::new(pi))
+            .model_list(&[acct("Work", "work-model"), acct("Lapsed", "")])
+            .await;
+        assert_eq!(
+            list.models
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            ["work-model"]
+        );
+        assert!(
+            list.error.as_deref().unwrap().starts_with("Lapsed: "),
+            "{:?}",
+            list.error
+        );
     }
 
     #[test]

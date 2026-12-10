@@ -11,6 +11,9 @@ install_hint = "npm install -g opencode-ai"
 [models]
 selection = "provider_qualified"
 discovery = "opencode models"
+# provider/model per line, for the providers with credentials.
+catalog = ["opencode", "models"]
+catalog_format = "lines"
 
 [launch]
 argv = ["opencode", "--prompt", "{prompt}"]

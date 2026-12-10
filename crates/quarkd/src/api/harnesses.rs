@@ -49,9 +49,11 @@ pub async fn models(
     Path(id): Path<String>,
     Query(q): Query<HarnessQuery>,
 ) -> Result<Json<HarnessModelList>, ApiError> {
+    // Read as every enabled account of the harness: each sees its own models.
+    let accounts = state.accounts.model_accounts(&id).await.unwrap_or_default();
     state
         .harnesses
-        .model_list(&id, q.refresh)
+        .model_list(&id, q.refresh, &accounts)
         .await
         .map(Json)
         .ok_or_else(ApiError::not_found)
