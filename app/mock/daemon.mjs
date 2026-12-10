@@ -775,19 +775,37 @@ function sideMessage(c, role, text, extra = {}) {
   sideChanged(c);
 }
 function sideStatus(c, text, briefId) { sideMessage(c, "status", text, { brief_id: briefId }); }
+function sideLive(c, text) {
+  c.live = text;
+  for (const res of c.listeners ?? []) {
+    if (text === null) { res.write("event: done\ndata: {}\n\n"); res.end(); }
+    else res.write(`data: ${JSON.stringify({ text })}\n\n`);
+  }
+  if (text === null) c.listeners = new Set();
+}
 function sideAsk(c, text) {
   sideMessage(c, "user", text);
   Object.assign(c.chat, { state: "busy", error: null });
   sideChanged(c);
-  setTimeout(() => {
+  const anchor = c.chat.anchor;
+  const answer = `From what the coordinator knows, the cause is in the last run [1]${anchor ? ` of this ${anchor.kind}` : ""}; memory says to keep Safari support [2].`;
+  // Written a few words at a time, as a harness streams it.
+  const words = answer.split(" ");
+  let n = 0;
+  const tick = setInterval(() => {
+    n += 2;
+    sideLive(c, words.slice(0, n).join(" "));
+    if (n < words.length) return;
+    clearInterval(tick);
+    sideLive(c, null);
     Object.assign(c.chat, { state: "idle", harness: "claude-code", model: "sonnet" });
-    const anchor = c.chat.anchor;
-    sideMessage(c, "assistant", `From what the coordinator knows, the cause is in the last run [1]${anchor ? ` of this ${anchor.kind}` : ""}; memory says to keep Safari support [2].`, {
+    if (c.chat.title === "New side chat") c.chat.title = "Safari regression cause";
+    sideMessage(c, "assistant", answer, {
       sources: [{ kind: anchor?.kind ?? "worker", id: anchor?.id ?? null, title: anchor?.title ?? "Last run" }, { kind: "memory", id: null, title: "Keep Safari support" }],
       follow_ups: ["Since when?", "Who else is affected?"],
       suggestions: [{ action: "send_to_coordinator", text: "Ask the coordinator to fix it with a worker." }],
     });
-  }, 700);
+  }, 120);
 }
 
 // Comment threads (quarkd's comment_threads): each answers in its own side chat. A comment with a
@@ -2523,6 +2541,16 @@ const server = http.createServer(async (req, res) => {
       if (text) sideAsk(c, text); else sideChanged(c);
       return send(res, 201, c.chat);
     }
+  }
+  if ((r = m(/^\/v1\/side-chats\/([^/]+)\/live$/)) && req.method === "GET") {
+    const c = sideChats.get(decodeURIComponent(r[1]));
+    if (!c) return notFound(res);
+    res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", ...cors });
+    if (c.live == null) { res.write("event: done\ndata: {}\n\n"); return res.end(); }
+    res.write(`data: ${JSON.stringify({ text: c.live })}\n\n`);
+    (c.listeners ??= new Set()).add(res);
+    req.on("close", () => c.listeners?.delete(res));
+    return;
   }
   if ((r = m(/^\/v1\/side-chats\/([^/]+)$/))) {
     const c = sideChats.get(decodeURIComponent(r[1]));

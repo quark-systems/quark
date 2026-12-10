@@ -41,6 +41,10 @@ use crate::store::{BriefBody, MessageExtra, Store, StoreError, TranscriptSource}
 /// Harnesses that can answer a side chat, in the order one is picked when
 /// the coordinator's own cannot.
 pub const HARNESSES: &[&str] = &["claude-code", "codex", "kiro"];
+/// A side chat's title until its first answer names it.
+pub const UNTITLED: &str = "New side chat";
+/// The read-only tools a Kiro side chat may use without asking.
+const KIRO_READ_TOOLS: &str = "read,grep,glob,web_search,web_fetch";
 /// How long one answer may take.
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest question accepted, in bytes.
@@ -65,7 +69,7 @@ Answer briefly and plainly. When a claim comes from something you read (a decisi
 request, issue, artifact, memory, file or web page), cite it inline as [1], [2] by its place in \
 your sources list.\n\n\
 End every reply with exactly one line:\n\
-<quark-meta>{\"sources\":[{\"kind\":\"decision|issue|worker|pull-request|artifact|memory|file|web\",\
+<quark-meta>{\"title\":\"3 to 6 words naming this chat, in your first reply only\",\"sources\":[{\"kind\":\"decision|issue|worker|pull-request|artifact|memory|file|web\",\
 \"id\":\"its id, path or URL\",\"title\":\"short title\",\"meta\":\"one fact, optional\"}],\
 \"follow_ups\":[\"up to 3 short questions the person may ask next\"],\
 \"suggestions\":[{\"action\":\"answer_decision|file_issue|remember|send_to_coordinator\",\
@@ -105,6 +109,17 @@ pub struct AskReply {
 #[async_trait]
 pub trait Asker: Send + Sync {
     async fn ask(&self, req: AskRequest) -> Result<AskReply, String>;
+
+    /// [`Asker::ask`], calling `on_text` with the answer so far as the
+    /// harness writes it. Askers that cannot stream answer all at once.
+    async fn ask_streaming(
+        &self,
+        req: AskRequest,
+        on_text: &(dyn for<'t> Fn(&'t str) + Send + Sync),
+    ) -> Result<AskReply, String> {
+        let _ = on_text;
+        self.ask(req).await
+    }
 }
 
 /// Runs the harness's command line.
@@ -123,6 +138,9 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 "--sandbox".into(),
                 "read-only".into(),
             ];
+            if let Some(w) = &req.workspace {
+                argv.extend(["--cd".into(), w.to_string_lossy().into_owned()]);
+            }
             if let Some(m) = &req.model {
                 argv.extend(["--model".into(), m.clone()]);
             }
@@ -143,7 +161,9 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 bin,
                 "chat".into(),
                 "--no-interactive".into(),
-                "--trust-tools=fs_read".into(),
+                // Trusted tools read any path, the workspace included; a
+                // V2 name trusts every V3 tool of its kind (Kiro 3.3+).
+                format!("--trust-tools={KIRO_READ_TOOLS}"),
             ];
             if let Some(m) = &req.model {
                 argv.extend(["--model".into(), m.clone()]);
@@ -162,7 +182,9 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 bin,
                 "-p".into(),
                 "--output-format".into(),
-                "json".into(),
+                "stream-json".into(),
+                "--verbose".into(),
+                "--include-partial-messages".into(),
                 "--allowedTools".into(),
                 "Read Grep Glob LS WebSearch WebFetch".into(),
                 "--disallowedTools".into(),
@@ -258,7 +280,14 @@ pub fn parse_output(harness: &str, stdout: &str) -> Result<AskReply, String> {
             })
         }
         _ => {
-            let v: serde_json::Value = serde_json::from_str(stdout.trim())
+            // stream-json ends with a `result` record; plain json is one.
+            let v = stdout
+                .lines()
+                .rev()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+                .find(|v| v["type"] == "result")
+                .map(Ok)
+                .unwrap_or_else(|| serde_json::from_str(stdout.trim()))
                 .map_err(|e| format!("Claude Code's output did not parse: {e}"))?;
             let session = v["session_id"].as_str().map(String::from);
             if v["is_error"].as_bool() == Some(true) {
@@ -276,9 +305,101 @@ pub fn parse_output(harness: &str, stdout: &str) -> Result<AskReply, String> {
     }
 }
 
+/// A reply's text as a harness writes it, one line of output at a time.
+#[derive(Debug, Default)]
+pub struct Partial {
+    text: String,
+}
+
+impl Partial {
+    /// Takes one line of `harness`'s output; true when the text changed.
+    pub fn feed(&mut self, harness: &str, line: &str) -> bool {
+        match harness {
+            "codex" => {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    return false;
+                };
+                // Codex writes whole messages; the latest is the answer.
+                if v["type"] == "item.completed" && v["item"]["type"] == "agent_message" {
+                    if let Some(t) = v["item"]["text"].as_str() {
+                        self.text = t.to_string();
+                        return true;
+                    }
+                }
+                false
+            }
+            "kiro" => {
+                let line = strip_ansi(line);
+                let line = line.strip_prefix("> ").unwrap_or(&line);
+                if self.text.is_empty() && line.trim().is_empty() {
+                    return false;
+                }
+                if !self.text.is_empty() {
+                    self.text.push('\n');
+                }
+                self.text.push_str(line);
+                true
+            }
+            _ => {
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                    return false;
+                };
+                if v["type"] != "stream_event" {
+                    return false;
+                }
+                let e = &v["event"];
+                match e["type"].as_str() {
+                    // A message after a tool call replaces the one before.
+                    Some("message_start") if !self.text.is_empty() => {
+                        self.text.clear();
+                        true
+                    }
+                    Some("content_block_delta") if e["delta"]["type"] == "text_delta" => {
+                        match e["delta"]["text"].as_str() {
+                            Some(t) if !t.is_empty() => {
+                                self.text.push_str(t);
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                    _ => false,
+                }
+            }
+        }
+    }
+
+    /// The text so far, as the person sees it: without the trailing
+    /// `<quark-meta>` or `<quark-brief>` block, even half written.
+    pub fn visible(&self) -> String {
+        visible_text(&self.text)
+    }
+}
+
+/// `text` up to a `<quark-…>` tag, or a tag still being written at its end.
+pub fn visible_text(text: &str) -> String {
+    const TAG: &str = "<quark-";
+    let mut cut = text.find(TAG).unwrap_or(text.len());
+    if let Some(i) = text[..cut].rfind('<') {
+        if TAG.starts_with(&text[i..cut]) {
+            cut = i;
+        }
+    }
+    text[..cut].trim().to_string()
+}
+
 #[async_trait]
 impl Asker for CliAsker {
     async fn ask(&self, req: AskRequest) -> Result<AskReply, String> {
+        self.ask_streaming(req, &|_| {}).await
+    }
+
+    async fn ask_streaming(
+        &self,
+        req: AskRequest,
+        on_text: &(dyn for<'t> Fn(&'t str) + Send + Sync),
+    ) -> Result<AskReply, String> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         std::fs::create_dir_all(&req.cwd).map_err(|e| e.to_string())?;
         let (argv, stdin) = command_line(&req);
         let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -301,16 +422,38 @@ impl Asker for CliAsker {
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        let out = tokio::time::timeout(TURN_TIMEOUT, child.wait_with_output())
+        let mut stderr = child.stderr.take();
+        let err_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            if let Some(e) = stderr.as_mut() {
+                let _ = e.read_to_end(&mut buf).await;
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let stdout = child.stdout.take().ok_or("no output pipe")?;
+        let harness = req.harness.clone();
+        let read = async {
+            let mut lines = BufReader::new(stdout).lines();
+            let mut all = String::new();
+            let mut partial = Partial::default();
+            while let Some(line) = lines.next_line().await.map_err(|e| e.to_string())? {
+                if partial.feed(&harness, &line) {
+                    on_text(&partial.visible());
+                }
+                all.push_str(&line);
+                all.push('\n');
+            }
+            let status = child.wait().await.map_err(|e| e.to_string())?;
+            Ok::<_, String>((all, status))
+        };
+        let (stdout, status) = tokio::time::timeout(TURN_TIMEOUT, read)
             .await
-            .map_err(|_| format!("no answer within {}s", TURN_TIMEOUT.as_secs()))?
-            .map_err(|e| e.to_string())?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
+            .map_err(|_| format!("no answer within {}s", TURN_TIMEOUT.as_secs()))??;
         let reply = parse_output(&req.harness, &stdout);
-        if out.status.success() || reply.is_ok() {
+        if status.success() || reply.is_ok() {
             return reply;
         }
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err_task.await.unwrap_or_default();
         let err = err.trim();
         Err(match reply {
             Err(e) if err.is_empty() => e,
@@ -322,6 +465,8 @@ impl Asker for CliAsker {
 /// What an answer says, apart from its text.
 #[derive(Debug, Default, Deserialize)]
 struct Meta {
+    #[serde(default)]
+    title: Option<String>,
     #[serde(default)]
     sources: Vec<SideChatSource>,
     #[serde(default)]
@@ -349,6 +494,15 @@ pub(crate) fn take_tagged(text: &str, open: &str, close: &str) -> (String, Optio
 }
 
 /// An answer's text and what it carries.
+/// The title an answer gives its chat, when it gives one.
+pub fn answer_title(text: &str) -> Option<String> {
+    let (_, meta) = take_tagged(text, META_OPEN, META_CLOSE);
+    let meta: Meta = serde_json::from_str(&meta?).ok()?;
+    let t = meta.title?;
+    let t = t.trim().trim_matches(['"', '.']).trim();
+    (!t.is_empty()).then(|| clip(t, 60))
+}
+
 pub fn parse_answer(text: &str) -> (String, MessageExtra) {
     let (body, meta) = take_tagged(text, META_OPEN, META_CLOSE);
     let meta: Meta = meta
@@ -576,6 +730,8 @@ pub struct SideChats {
     turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Comment threads running now: their spots, and how to stop them.
     pub(crate) threads: crate::comment_threads::Threads,
+    /// The answer so far of each turn running now, by chat.
+    live: Mutex<HashMap<String, Arc<tokio::sync::watch::Sender<String>>>>,
 }
 
 impl SideChats {
@@ -593,6 +749,7 @@ impl SideChats {
             asker,
             turns: Mutex::new(HashMap::new()),
             threads: Default::default(),
+            live: Mutex::new(HashMap::new()),
         }
     }
 
@@ -675,7 +832,7 @@ impl SideChats {
                     .and_then(|a| a.title.clone())
                     .map(|t| title_from(&t))
             })
-            .unwrap_or_else(|| "New side chat".into());
+            .unwrap_or_else(|| UNTITLED.into());
         let (s, pid) = (self.store.clone(), project_id.to_string());
         let model = model
             .map(str::trim)
@@ -762,6 +919,12 @@ impl SideChats {
         blocking(move || s.side_chat(&cid)).await
     }
 
+    /// The answer so far of the turn `id` is running, as it changes; None
+    /// when no turn runs. The receiver closes when the turn ends.
+    pub fn live(&self, id: &str) -> Option<tokio::sync::watch::Receiver<String>> {
+        self.live.lock().unwrap().get(id).map(|tx| tx.subscribe())
+    }
+
     /// Records an answer, or why there is none.
     async fn finish(&self, id: &str, outcome: Res<String>) {
         let s = self.store.clone();
@@ -770,6 +933,18 @@ impl SideChats {
             match outcome {
                 Ok(text) => {
                     let (body, extra) = parse_answer(&text);
+                    let chat = s.side_chat(&id)?;
+                    if chat.title == UNTITLED {
+                        // Named from the answer, else the first question.
+                        let first = s
+                            .side_chat_messages(&id)?
+                            .into_iter()
+                            .find(|m| m.role == SideChatRole::User)
+                            .map(|m| title_from(&m.text));
+                        if let Some(title) = answer_title(&text).or(first) {
+                            s.update_side_chat(&id, Some(&title), None)?;
+                        }
+                    }
                     s.add_side_chat_message(&id, SideChatRole::Assistant, &body, &extra, None)?;
                     s.set_side_chat_state(&id, SideChatState::Idle, None)?;
                 }
@@ -827,7 +1002,17 @@ impl SideChats {
             session: resume.clone(),
             env: pick.env,
         };
-        let reply = self.asker.ask(req).await.map_err(SideChatError::Failed)?;
+        let tx = Arc::new(tokio::sync::watch::Sender::new(String::new()));
+        self.live
+            .lock()
+            .unwrap()
+            .insert(chat.id.clone(), tx.clone());
+        let on_text = move |t: &str| {
+            tx.send_replace(t.to_string());
+        };
+        let reply = self.asker.ask_streaming(req, &on_text).await;
+        self.live.lock().unwrap().remove(&chat.id);
+        let reply = reply.map_err(SideChatError::Failed)?;
         let (s, cid) = (self.store.clone(), chat.id.clone());
         let new_session = reply.session.or(resume);
         blocking(move || {
@@ -1595,6 +1780,81 @@ mod tests {
         assert_eq!(body.because, vec!["a".to_string()]);
         assert_eq!(body.options.len(), 2);
         assert!(parse_brief("{\"ask\":\"\"}").is_err());
+    }
+
+    #[test]
+    fn kiro_and_codex_can_read_the_workspace() {
+        let (argv, _) = command_line(&req("kiro", None));
+        let trust = argv
+            .iter()
+            .find(|a| a.starts_with("--trust-tools="))
+            .unwrap();
+        for tool in ["read", "grep", "glob"] {
+            assert!(trust.split(['=', ',']).any(|t| t == tool), "{trust}");
+        }
+        assert!(!trust.contains("shell") && !trust.contains("write"));
+        let (argv, _) = command_line(&req("codex", None));
+        assert!(argv.windows(2).any(|w| w[0] == "--cd" && w[1] == "/w"));
+    }
+
+    #[test]
+    fn claude_streams_and_its_result_parses() {
+        let (argv, _) = command_line(&req("claude-code", None));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--output-format" && w[1] == "stream-json"));
+        assert!(argv.iter().any(|a| a == "--include-partial-messages"));
+        let out = "{\"type\":\"system\",\"subtype\":\"init\"}\n\
+            {\"type\":\"result\",\"is_error\":false,\"result\":\"Hi\",\"session_id\":\"s2\"}\n";
+        let r = parse_output("claude-code", out).unwrap();
+        assert_eq!((r.text.as_str(), r.session.as_deref()), ("Hi", Some("s2")));
+    }
+
+    #[test]
+    fn partial_answers_build_up_and_hide_the_meta() {
+        let delta = |t: &str| {
+            format!(
+                "{{\"type\":\"stream_event\",\"event\":{{\"type\":\"content_block_delta\",\"delta\":{{\"type\":\"text_delta\",\"text\":{}}}}}}}",
+                serde_json::to_string(t).unwrap()
+            )
+        };
+        let mut p = Partial::default();
+        assert!(p.feed("claude-code", &delta("Let me look.")));
+        assert!(p.feed(
+            "claude-code",
+            "{\"type\":\"stream_event\",\"event\":{\"type\":\"message_start\"}}"
+        ));
+        assert_eq!(p.visible(), "");
+        p.feed("claude-code", &delta("Switch now [1]."));
+        p.feed("claude-code", &delta("\n<quark-me"));
+        assert_eq!(p.visible(), "Switch now [1].");
+        p.feed("claude-code", &delta("ta>{}</quark-meta>"));
+        assert_eq!(p.visible(), "Switch now [1].");
+        assert!(!p.feed("claude-code", "not json"));
+
+        let mut k = Partial::default();
+        assert!(!k.feed("kiro", ""));
+        k.feed("kiro", "\u{1b}[32m> One\u{1b}[0m");
+        k.feed("kiro", "Two <");
+        assert_eq!(k.visible(), "One\nTwo");
+
+        let mut c = Partial::default();
+        assert!(c.feed(
+            "codex",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\"Done\"}}"
+        ));
+        assert_eq!(c.visible(), "Done");
+    }
+
+    #[test]
+    fn answers_can_name_their_chat() {
+        let t = answer_title("Hi\n<quark-meta>{\"title\":\" \\\"Contributor guidelines.\\\" \",\"sources\":[]}</quark-meta>");
+        assert_eq!(t.as_deref(), Some("Contributor guidelines"));
+        assert_eq!(
+            answer_title("Hi\n<quark-meta>{\"sources\":[]}</quark-meta>"),
+            None
+        );
+        assert_eq!(answer_title("Hi"), None);
     }
 
     #[test]

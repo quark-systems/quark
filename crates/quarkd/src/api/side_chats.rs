@@ -262,9 +262,51 @@ pub async fn brief_action(
     Ok(Json(b))
 }
 
+/// The answer a side chat is writing now, as Server-Sent Events: each
+/// `data` frame is `{"text": "<the answer so far>"}`, and a `done` event
+/// ends the stream when the turn ends (at once when none is running). The
+/// finished answer then arrives as `side_chat.updated`.
+#[utoipa::path(
+    get,
+    path = "/v1/side-chats/{id}/live",
+    tag = "side-chats",
+    params(("id" = String, Path, description = "Side chat id")),
+    responses((status = 200, description = "text/event-stream of the answer so far"))
+)]
+pub async fn live(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<
+    axum::response::sse::Sse<
+        impl futures_util::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    ApiError,
+> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    let chats = chats(&state)?;
+    let cid = id.clone();
+    db(&state, move |s| s.side_chat(&cid)).await?;
+    let rx = chats.live(&id);
+    let idle = rx.is_none();
+    let stream = futures_util::stream::unfold((rx, true), |(rx, first)| async move {
+        let mut rx = rx?;
+        if !first && rx.changed().await.is_err() {
+            return Some((Ok(Event::default().event("done").data("{}")), (None, false)));
+        }
+        let text = rx.borrow_and_update().clone();
+        // At most about ten frames a second; the latest text wins.
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let data = serde_json::json!({ "text": text }).to_string();
+        Some((Ok(Event::default().data(data)), (Some(rx), false)))
+    });
+    let done =
+        futures_util::stream::iter(idle.then(|| Ok(Event::default().event("done").data("{}"))));
+    Ok(Sse::new(futures_util::StreamExt::chain(done, stream)).keep_alive(KeepAlive::default()))
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(list, create, get, update, ask, draft, brief_action),
+    paths(list, create, get, update, ask, draft, brief_action, live),
     components(schemas(
         SideChat,
         SideChatAnchor,
@@ -293,6 +335,7 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/projects/{id}/side-chats", get_route(list).post(create))
         .route("/v1/side-chats/{id}", get_route(get).patch(update))
         .route("/v1/side-chats/{id}/messages", post(ask))
+        .route("/v1/side-chats/{id}/live", get_route(live))
         .route("/v1/side-chats/{id}/briefs", post(draft))
         .route("/v1/side-chats/{id}/briefs/{brief}", post(brief_action))
 }

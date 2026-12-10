@@ -3,7 +3,7 @@
 // with the trail of what the coordinator did about each. It reads and suggests only.
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, ApiError, INTENT_WORD, type BriefIntent, type DecisionOption, type SideChat, type SideChatBrief, type SideChatDetail,
+  api, ApiError, followSideChatAnswer, INTENT_WORD, type BriefIntent, type DecisionOption, type SideChat, type SideChatBrief, type SideChatDetail,
   type SideChatMessage, type SideChatSuggestion,
 } from "../../api";
 import { go, href } from "../../nav";
@@ -16,6 +16,7 @@ import {
 import { Composer } from "../Composer";
 import { briefPill, briefTrail, chatPill, markChatRead } from "../../sideChat";
 import { anchorHref, anchorLabel, sourceHref } from "./anchors";
+import { WriteOn } from "./WriteOn";
 
 function errText(e: unknown): string {
   return e instanceof ApiError || e instanceof Error ? e.message : String(e);
@@ -35,8 +36,30 @@ function useSideChat(id: string) {
   return { detail, missing, reload };
 }
 
+/** The answer the side chat is writing now, while it answers; null before its first words. */
+function useLiveAnswer(id: string, busy: boolean): string | null {
+  const [text, setText] = useState<string | null>(null);
+  useEffect(() => {
+    setText(null);
+    if (!busy) return;
+    let stop = () => {};
+    let retry = 0;
+    let over = false;
+    const follow = () => {
+      stop = followSideChatAnswer(id, (t) => setText(t || null), () => {
+        // The turn may not have started yet; look again while the chat says it is answering.
+        if (!over) retry = window.setTimeout(follow, 400);
+      });
+    };
+    follow();
+    return () => { over = true; stop(); window.clearTimeout(retry); };
+  }, [id, busy]);
+  return busy ? text : null;
+}
+
 export function SideChatView({ pid, id }: { pid: string; id: string }) {
   const { detail, missing, reload } = useSideChat(id);
+  const live = useLiveAnswer(id, detail?.chat.state === "busy");
   const l = useLabels(pid);
   const [text, setText] = useState("");
   const [err, setErr] = useState<string | null>(null);
@@ -45,7 +68,7 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
   const chat = detail?.chat;
   useEffect(() => { if (chat) markChatRead(chat); }, [chat]);
   const count = (detail?.messages.length ?? 0) + (detail?.briefs.length ?? 0);
-  useEffect(() => { end.current?.scrollIntoView?.({ block: "end" }); }, [count, chat?.state]);
+  useEffect(() => { end.current?.scrollIntoView?.({ block: "end" }); }, [count, chat?.state, live]);
 
   if (missing) return <div className="empty">This side chat does not exist on the daemon.</div>;
   if (!detail || !chat) return <div className="empty">Loading…</div>;
@@ -83,7 +106,11 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
         )}
         <Timeline detail={detail} pid={pid} onFollowUp={(q) => void ask(q)} onDraft={(b) => void draftBrief(b)} onError={setErr} />
         {draft && <BriefDraft key={draft.id} chatId={id} brief={draft} onDone={() => void reload()} />}
-        {busy && <div><StatePill state="busy" label="Answering" testid="side-chat-busy" /></div>}
+        {busy && (live
+          ? <CitedAnswer author="Side chat" when="writing…" testid="side-chat-live">
+              <div className="cursor-blink-last" aria-live="polite" aria-busy="true"><BeadMarkdown text={live} project={pid} /></div>
+            </CitedAnswer>
+          : <div className="text-m" data-testid="side-chat-busy"><span className="shimmer">Thinking…</span></div>)}
         {chat.state === "failed" && chat.error && (
           <p className="m-0 text-m text-danger-fg" role="alert" data-testid="side-chat-error">The answer failed: {chat.error}</p>
         )}
@@ -125,7 +152,7 @@ function Header({ chat, pid, onArchive }: { chat: SideChat; pid: string; onArchi
           ? <TextInput value={title} autoFocus onChange={(e) => setTitle(e.target.value)} onBlur={() => void save()} aria-label="Side chat title"
               onKeyDown={(e) => { if (e.key === "Enter") void save(); if (e.key === "Escape") { setTitle(chat.title); setEditing(false); } }} />
           : <button type="button" className="min-w-0 cursor-text truncate border-0 bg-transparent p-0 text-left text-m font-semibold text-fg" title="Rename"
-              onClick={() => { setTitle(chat.title); setEditing(true); }} data-testid="side-chat-title">{chat.title}</button>}
+              onClick={() => { setTitle(chat.title); setEditing(true); }} data-testid="side-chat-title"><WriteOn text={chat.title} /></button>}
         <span className="ml-auto" />
         {chat.state !== "idle" && <StatePill state={pill.state} label={pill.label} />}
         <Button kind="quiet" onClick={onArchive} data-testid="side-chat-archive">{chat.archived ? "Restore" : "Archive"}</Button>

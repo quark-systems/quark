@@ -29,3 +29,21 @@ test("side chat: discuss a decision, get a cited answer, send a brief and see th
   await expect(page.getByRole("region", { name: "Brief from a side chat" }).first()).toContainText("Fix the Safari regression with a worker.");
   await page.screenshot({ path: "test-results/side-chat.png" });
 });
+
+test("side chat: the answer streams in and an untitled chat names itself", async ({ page }) => {
+  await open(page, "#/p/website");
+  await page.getByTestId("panel-tab-chats").click();
+  await page.getByTestId("new-side-chat").click();
+  const view = page.getByTestId("side-chat-view");
+  await expect(view.getByTestId("side-chat-title")).toHaveText("New side chat");
+
+  await view.getByLabel("Message the side chat").fill("What broke the export?");
+  await view.getByLabel("Message the side chat").press("Enter");
+  // While it answers, the words so far show with a caret, before the finished answer replaces them.
+  const live = view.getByTestId("side-chat-live");
+  await expect(live).toContainText("From what the coordinator");
+  await expect(live).toHaveCount(0, { timeout: 10_000 });
+  await expect(view.getByTestId("side-chat-answer")).toContainText("keep Safari support");
+  // The chat's first answer names it; the title writes itself in.
+  await expect(view.getByTestId("side-chat-title")).toHaveText("Safari regression cause");
+});

@@ -7887,6 +7887,31 @@
         }
       }
     },
+    "/v1/side-chats/{id}/live": {
+      "get": {
+        "tags": [
+          "side-chats"
+        ],
+        "summary": "The answer a side chat is writing now, as Server-Sent Events: each\n`data` frame is `{\"text\": \"<the answer so far>\"}`, and a `done` event\nends the stream when the turn ends (at once when none is running). The\nfinished answer then arrives as `side_chat.updated`.",
+        "operationId": "live",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Side chat id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "text/event-stream of the answer so far"
+          }
+        }
+      }
+    },
     "/v1/side-chats/{id}/messages": {
       "post": {
         "tags": [

@@ -33,7 +33,7 @@ impl Asker for Scripted {
         let text = if req.prompt.contains("<quark-brief>") {
             "<quark-brief>{\"intent\":\"do\",\"ask\":\"Fix the export button\",\"because\":[\"Safari drops the click\"],\"sources\":[{\"kind\":\"worker\",\"id\":\"t1\",\"title\":\"Export\"}]}</quark-brief>".to_string()
         } else {
-            "It is Safari [1].\n<quark-meta>{\"sources\":[{\"kind\":\"worker\",\"id\":\"t1\",\"title\":\"Export\"}],\"follow_ups\":[\"Since when?\"],\"suggestions\":[{\"action\":\"send_to_coordinator\",\"text\":\"Ask the coordinator to fix it\"}]}</quark-meta>".to_string()
+            "It is Safari [1].\n<quark-meta>{\"title\":\"Safari export\",\"sources\":[{\"kind\":\"worker\",\"id\":\"t1\",\"title\":\"Export\"}],\"follow_ups\":[\"Since when?\"],\"suggestions\":[{\"action\":\"send_to_coordinator\",\"text\":\"Ask the coordinator to fix it\"}]}</quark-meta>".to_string()
         };
         self.asked.lock().unwrap().push(req);
         Ok(AskReply {
@@ -318,4 +318,65 @@ async fn the_coordinator_asks_a_side_chat_and_reports_back() {
     let msgs = h.store.side_chat_messages(&chat.id).unwrap();
     let roles: Vec<_> = msgs.iter().map(|m| m.role.as_str()).collect();
     assert_eq!(roles, vec!["coordinator", "assistant", "status"]);
+}
+
+#[tokio::test]
+async fn an_untitled_side_chat_is_named_by_its_first_answer() {
+    let h = harness();
+    let (status, chat) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{}/side-chats", h.pid),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{chat}");
+    assert_eq!(chat["title"], "New side chat");
+    let id = chat["id"].as_str().unwrap().to_string();
+
+    // No turn runs: the live answer stream ends at once.
+    let res = h
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/v1/side-chats/{id}/live"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("event: done"));
+
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/side-chats/{id}/messages"),
+        Some(json!({"text": "Why does export fail?"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let d = answered(&h, &id).await;
+    assert_eq!(d["chat"]["title"], "Safari export", "{d}");
+
+    // A title the person gave is kept.
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("/v1/side-chats/{id}"),
+        Some(json!({"title": "Mine"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    call(
+        &h.app,
+        "POST",
+        &format!("/v1/side-chats/{id}/messages"),
+        Some(json!({"text": "Since when?"})),
+    )
+    .await;
+    let d = answered(&h, &id).await;
+    assert_eq!(d["chat"]["title"], "Mine");
 }

@@ -1,4 +1,4 @@
-import { enc, req } from "./client";
+import { daemonUrl, enc, req } from "./client";
 import type { DecisionOption } from "./decisions";
 
 // Side chats: a second conversation with a Project's coordinator about one thing (a decision,
@@ -51,3 +51,41 @@ export const sideChatsApi = {
   sendBrief: (id: string, bid: string, b: SendBrief) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs/${enc(bid)}:send`, b),
   withdrawBrief: (id: string, bid: string) => req<SideChatBrief>("POST", `/v1/side-chats/${enc(id)}/briefs/${enc(bid)}:withdraw`),
 };
+
+/**
+ * Follows the answer a side chat is writing now (`GET /v1/side-chats/{id}/live`, Server-Sent
+ * Events): `onText` gets the answer so far, `onDone` fires when the turn ends or none runs.
+ * Returns a function that stops following.
+ */
+export function followSideChatAnswer(id: string, onText: (text: string) => void, onDone: () => void): () => void {
+  const ctl = new AbortController();
+  void (async () => {
+    try {
+      const r = await fetch(`${daemonUrl()}/v1/side-chats/${enc(id)}/live`, { signal: ctl.signal, headers: { accept: "text/event-stream" } });
+      if (!r.ok || !r.body) return onDone();
+      const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+      let buf = "";
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += value;
+        let cut: number;
+        while ((cut = buf.indexOf("\n\n")) >= 0) {
+          const frame = buf.slice(0, cut);
+          buf = buf.slice(cut + 2);
+          const lines = frame.split("\n");
+          const event = lines.find((l) => l.startsWith("event:"))?.slice(6).trim();
+          const data = lines.filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
+          if (event === "done") { ctl.abort(); return onDone(); }
+          if (data) {
+            try { onText((JSON.parse(data) as { text?: string }).text ?? ""); } catch { /* a keep-alive or a broken frame */ }
+          }
+        }
+      }
+      onDone();
+    } catch {
+      if (!ctl.signal.aborted) onDone();
+    }
+  })();
+  return () => ctl.abort();
+}

@@ -322,6 +322,8 @@ html.theme-light .hljs-deletion { color: #82071e; background-color: #ffebe9; }
 .md td code { white-space: nowrap; }
 .md blockquote { margin: 0 0 8px; padding-left: 10px; border-left: 2px solid var(--line-2); color: var(--fg-dim); }
 .cursor-blink::after { content: "▍"; color: var(--accent); animation: blink 1s steps(1) infinite; }
+/* A reply still being written: the caret follows its last block (side chats). */
+.cursor-blink-last > * > :last-child::after { content: "▍"; margin-left: 1px; color: var(--accent); animation: blink 1s steps(1) infinite; }
 @keyframes blink { 50% { opacity: 0; } }
 /* The message composer: one card, the text on top and its tools along the bottom. */
 .composer { flex: none; display: flex; flex-direction: column; gap: 6px; margin: 8px 10px 10px; padding: 10px 8px 8px 12px; background: var(--bg-2); border: 1px solid var(--line-2); border-radius: var(--radius-l); transition: border-color var(--motion-feedback-duration) var(--motion-ease-out), background-color var(--motion-feedback-duration) var(--motion-ease-out); }
