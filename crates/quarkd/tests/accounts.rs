@@ -1423,3 +1423,30 @@ async fn a_token_account_signs_in_with_its_token_here_and_on_worker_hosts() {
     assert!(status.is_success(), "{status}");
     assert!(s.secrets.services().is_empty());
 }
+
+#[tokio::test]
+async fn a_core_lists_no_harness_login_as_an_account() {
+    let s = setup_with(&["CLAUDE_CONFIG_DIR", "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN"]);
+    let core = Accounts::new(
+        s.store.clone(),
+        Arc::new(HarnessRegistry::new(
+            quarkd::harness::builtin(),
+            HostEnv::default(),
+        )),
+        s.quota.clone(),
+        &["CLAUDE_CONFIG_DIR", "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN"],
+    )
+    .with_secrets(s.secrets.clone())
+    .on_core();
+    add(
+        &s,
+        json!({"harness": "claude-code", "label": "Team", "token": "sk-ant-oat01-core1234"}),
+    )
+    .await;
+    let listed = core.list().await.unwrap();
+    assert!(listed.iter().all(|a| !a.default), "{listed:?}");
+    assert!(
+        listed.iter().any(|a| a.token && a.label == "Team"),
+        "{listed:?}"
+    );
+}

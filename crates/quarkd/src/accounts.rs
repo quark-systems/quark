@@ -287,6 +287,9 @@ pub struct Accounts {
     /// Serializes choices so two starts never pick the same idle account
     /// from stale counts.
     lease_lock: tokio::sync::Mutex<()>,
+    /// A data plane's core: no one logs in here, so harnesses' own logins
+    /// are not accounts (only a kept key makes one).
+    on_core: bool,
 }
 
 impl Accounts {
@@ -305,10 +308,17 @@ impl Accounts {
             secrets,
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
+            on_core: false,
         }
     }
 
     /// Keep key accounts' keys in `secrets` instead of the Keychain.
+    /// As a data plane's core: list no harness's own login as an account.
+    pub fn on_core(mut self) -> Self {
+        self.on_core = true;
+        self
+    }
+
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
         self.credentials = Arc::new(Credentials::new(self.store.clone(), secrets.clone()));
         self.secrets = secrets;
@@ -425,26 +435,29 @@ impl Accounts {
                 (h.auth_status(env, &harness::Account::default()), true)
             };
             let (enabled, availability, removing) = standing(&states, &leases, &default_id);
-            out.push(Account {
-                host_token: host_token(&default_id),
-                enabled,
-                availability,
-                removing,
-                health,
-                quota: quota_for(&default_id),
-                pools: pools.get(&default_id).cloned().unwrap_or_default(),
-                active_tasks: leases.get(&default_id).copied().unwrap_or(0),
-                id: default_id,
-                harness: h.id().into(),
-                label: "Default".into(),
-                config_dir: h.default_config_dir(env).map(|d| d.display().to_string()),
-                api_key: keyed,
-                team_id: None,
-                default: true,
-                launchable,
-                created_at: None,
-                token: false,
-            });
+            let listed = !self.on_core || keyed;
+            if listed {
+                out.push(Account {
+                    host_token: host_token(&default_id),
+                    enabled,
+                    availability,
+                    removing,
+                    health,
+                    quota: quota_for(&default_id),
+                    pools: pools.get(&default_id).cloned().unwrap_or_default(),
+                    active_tasks: leases.get(&default_id).copied().unwrap_or(0),
+                    id: default_id,
+                    harness: h.id().into(),
+                    label: "Default".into(),
+                    config_dir: h.default_config_dir(env).map(|d| d.display().to_string()),
+                    api_key: keyed,
+                    team_id: None,
+                    default: true,
+                    launchable,
+                    created_at: None,
+                    token: false,
+                });
+            }
             for r in added {
                 let keyed = r.key_service().is_some();
                 let (config_dir, health, launchable) = if r.is_token() {

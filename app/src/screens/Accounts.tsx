@@ -74,7 +74,9 @@ export function Accounts() {
             ))}
             {!groups.length && (
               <div className="empty">
-                {available === null ? (connected ? "Loading…" : "Waiting for the daemon…") : "No harness is installed."}
+                {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
+                  : remoteConnection() ? "No accounts on this data plane yet: add one below with a token."
+                  : "No harness is installed."}
               </div>
             )}
             <AddAccount harnesses={harnesses} accounts={accounts} />
@@ -256,12 +258,14 @@ function AccountRow({ account: a, onError, keyEnv, harness }: {
       </div>
       {harness?.host_token_env && (
         <div className="account-host-token">
-          <span className="faint">Worker hosts</span>
-          <KeptToken kept={a.host_token} what="host token" testId={`host-token-${a.id}`}
+          <span className="faint">{a.token ? "Token" : "Worker hosts"}</span>
+          <KeptToken kept={a.host_token} what={a.token ? "token" : "host token"} testId={`host-token-${a.id}`}
             placeholder={harness.host_token_env}
             onSave={async (t) => { await api.setHostToken(a.id, t); setAccounts(await api.accounts()); }}
             onForget={async () => { await api.clearHostToken(a.id); setAccounts(await api.accounts()); }} />
-          <span className="faint">Workers under this account sign in with it on worker hosts, where this Mac's login does not reach.
+          <span className="faint">{a.token
+            ? "Every agent under this account signs in with it."
+            : "Workers under this account sign in with it on worker hosts, where this computer's login does not reach."}
             {harness.host_token_command && <> Make one with <span className="mono">{harness.host_token_command}</span>, signed in as this account.</>}</span>
         </div>
       )}
@@ -392,7 +396,7 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
 function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; accounts: Account[] }) {
   // Only harnesses that take more accounts; before /v1/harnesses answers, the ones listed.
   const options = useMemo(() => {
-    const multi = addable(harnesses);
+    const multi = addable(harnesses).filter((h) => !remoteConnection() || !!h.host_token_command);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
     return [...new Set(accounts.map((a) => a.harness))].map((id) => ({ id, name: id, h: undefined }));
   }, [harnesses, accounts]);
@@ -402,7 +406,8 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const [key, setKey] = useState("");
   const [token, setToken] = useState("");
   // Connected to the cloud no one logs in on the core: accounts there are tokens.
-  const [byToken, setByToken] = useState(!!remoteConnection());
+  const cloud = !!remoteConnection();
+  const [byToken, setByToken] = useState(cloud);
   const [team, setTeam] = useState("");
   const [pools, setPools] = useState("");
   const [busy, setBusy] = useState(false);
@@ -417,7 +422,7 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const keyed = !!current?.h?.key_env && !current.h.account_env;
   // A harness that signs in with a token (Claude Code's `claude setup-token`) can add a token account.
   const tokenable = !keyed && !!current?.h?.host_token_command;
-  const tokened = tokenable && byToken;
+  const tokened = tokenable && (byToken || cloud);
   const badDir = !keyed && !tokened && dir.trim() !== "" && !dir.trim().startsWith("/");
   const badKey = keyed && /[\s"\\]/.test(key.trim());
   const badToken = tokened && /[\s"\\]/.test(token.trim());
@@ -454,7 +459,10 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
         </select>
         <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Label, e.g. Work" aria-label="Label" />
       </div>
-      {tokenable && (
+      {cloud && (
+        <div className="hint-line">No one logs in on a cloud data plane: each account there is a subscription token.</div>
+      )}
+      {tokenable && !cloud && (
         <div className="account-add-row" role="radiogroup" aria-label="Sign in with">
           <label><input type="radio" checked={!byToken} onChange={() => setByToken(false)} /> A login directory</label>
           <label><input type="radio" checked={byToken} onChange={() => setByToken(true)} data-testid="sign-in-with-token" /> A token</label>
