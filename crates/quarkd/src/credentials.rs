@@ -55,6 +55,33 @@ pub fn set_core_github(on: bool) {
     CORE_GITHUB.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static CORE_GIT_IDENTITY: std::sync::RwLock<Option<(String, String)>> =
+    std::sync::RwLock::new(None);
+
+/// The `(name, email)` this core's commits carry: its org's GitHub App bot,
+/// once the control plane has named it.
+pub fn core_git_identity() -> Option<(String, String)> {
+    CORE_GIT_IDENTITY.read().ok()?.clone()
+}
+
+/// Set by the core with each installation token that names the App's bot.
+pub fn set_core_git_identity(identity: Option<(String, String)>) {
+    if let Ok(mut g) = CORE_GIT_IDENTITY.write() {
+        *g = identity;
+    }
+}
+
+/// Git's author and committer variables for `(name, email)`: workers on
+/// worker hosts have no git identity of their own.
+pub fn git_identity_env((name, email): &(String, String)) -> [(String, String); 4] {
+    [
+        ("GIT_AUTHOR_NAME".into(), name.clone()),
+        ("GIT_AUTHOR_EMAIL".into(), email.clone()),
+        ("GIT_COMMITTER_NAME".into(), name.clone()),
+        ("GIT_COMMITTER_EMAIL".into(), email.clone()),
+    ]
+}
+
 /// The Keychain service `owner`'s `kind` credential is kept under.
 pub fn service(scope: &str, owner: &str, kind: &str) -> String {
     match scope {

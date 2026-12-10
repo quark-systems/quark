@@ -474,12 +474,17 @@ impl quark_supervisor::HostPlace for Place {
     /// org's installation token when it has none). (git reads the
     /// same token through the clone's helper, see [`CloneWorktrees`].)
     fn env(&self, project: &ProjectId) -> BTreeMap<String, String> {
-        match self.credentials.github_service(project.as_str()) {
+        let mut env = match self.credentials.github_service(project.as_str()) {
             Some(service) => {
                 BTreeMap::from([quark_supervisor::secrets::reference("GH_TOKEN", &service)])
             }
             None => BTreeMap::new(),
+        };
+        // A worker host has no git identity: commits carry the core's.
+        if let Some(id) = crate::credentials::core_git_identity() {
+            env.extend(crate::credentials::git_identity_env(&id));
         }
+        env
     }
 
     fn state_dir(&self) -> PathBuf {
