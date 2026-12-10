@@ -29,6 +29,10 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
     void start();
     onClose();
   });
+  // Connected already: show the data planes (and each org's GitHub link) without a click.
+  useEffect(() => {
+    if (current && !planes) void dataPlanes(current.control).then(setPlanes, () => {});
+  }, []);
   const local = (signOut: boolean) => run("…", async () => {
     await leaveRemote(current?.control ?? control, signOut);
     void start();
