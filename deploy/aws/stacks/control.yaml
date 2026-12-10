@@ -133,9 +133,16 @@ Resources:
             ManagedRuleGroupStatement:
               VendorName: AWS
               Name: AWSManagedRulesCommonRuleSet
-              # Steering messages and transcripts can be long.
+              # Bodies are a coding tool's: messages, transcripts, diffs and
+              # files hold scripts, paths, URLs and markup as a matter of course,
+              # and are long. The body rules only count; every request still
+              # needs a token, and query and path rules still block.
               RuleActionOverrides:
                 - { Name: SizeRestrictions_BODY, ActionToUse: { Count: {} } }
+                - { Name: CrossSiteScripting_BODY, ActionToUse: { Count: {} } }
+                - { Name: GenericLFI_BODY, ActionToUse: { Count: {} } }
+                - { Name: GenericRFI_BODY, ActionToUse: { Count: {} } }
+                - { Name: EC2MetaDataSSRF_BODY, ActionToUse: { Count: {} } }
                 # Sign-in passes the app's loopback redirect (http://127.0.0.1:port)
                 # as a query argument; the next rule blocks the match elsewhere.
                 - { Name: EC2MetaDataSSRF_QUERYARGUMENTS, ActionToUse: { Count: {} } }
