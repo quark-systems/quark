@@ -54,3 +54,19 @@ test("long text stays inside its box: worker view", async ({ page }) => {
   await page.screenshot({ path: "test-results/long-text-worker.png" });
   expect(found, JSON.stringify(found, null, 1)).toEqual([]);
 });
+
+test("long text stays inside its box: dispatch candidate editor", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await open(page, "#/p/longtext/settings/dispatch");
+  // Claude Code has six effort levels, the most any harness has; each keeps its whole word.
+  await page.getByTestId("dispatch-candidate").first().click();
+  const editor = page.getByTestId("dispatch-candidate-editor");
+  await expect(editor.getByTestId("candidate-1-effort-medium")).toBeVisible();
+  for (const seg of await editor.getByTestId("candidate-1-effort").getByRole("radio").all()) {
+    expect(await seg.evaluate((el) => [el, ...el.querySelectorAll("span")].every((x) => x.scrollWidth <= x.clientWidth)), await seg.getAttribute("aria-label") ?? "").toBe(true);
+  }
+  await page.waitForTimeout(300);
+  const found = await findOverflows(page);
+  await page.screenshot({ path: "test-results/long-text-candidate-editor.png" });
+  expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+});
