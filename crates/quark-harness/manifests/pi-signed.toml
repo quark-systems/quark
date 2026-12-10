@@ -12,6 +12,8 @@ install_hint = "npm install -g @mariozechner/pi-coding-agent"
 [models]
 selection = "free_form"
 discovery = "pi-signed --list-models"
+catalog = ["pi-signed", "--list-models"]
+catalog_format = "table"
 
 [launch]
 argv = ["pi-signed", "{prompt}"]

@@ -93,6 +93,17 @@ pub struct Models {
     /// catalog that cannot be read lets the launch go ahead.
     #[serde(default)]
     pub list: Vec<String>,
+    /// A command printing the models a model picker offers, run as each
+    /// enabled account; never used to refuse a launch. Absent, `list` is
+    /// used. Its output is read as `catalog_format` says.
+    #[serde(default)]
+    pub catalog: Vec<String>,
+    /// `json` (as `list`; objects may name the id `model_id`, `id`, `slug`
+    /// or `selector`, and one with `visibility: "hide"` is left out),
+    /// `lines` (the first word of each line that is a model id) or `table`
+    /// (a header line, then `provider  model  …` rows, read as `provider/model`).
+    #[serde(default)]
+    pub catalog_format: Option<String>,
 }
 
 fn default_selection() -> String {
@@ -107,6 +118,8 @@ impl Default for Models {
             default: None,
             discovery: None,
             list: Vec::new(),
+            catalog: Vec::new(),
+            catalog_format: None,
         }
     }
 }

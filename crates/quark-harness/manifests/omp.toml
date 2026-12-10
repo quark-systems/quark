@@ -12,6 +12,8 @@ install_hint = "Install Oh My Pi and put `omp` on PATH"
 [models]
 selection = "provider_qualified"
 discovery = "omp models"
+catalog = ["omp", "models", "--json"]
+catalog_format = "json"
 
 [launch]
 argv = ["omp", "--auto-approve", "--cwd", "{cwd}", "{prompt}"]

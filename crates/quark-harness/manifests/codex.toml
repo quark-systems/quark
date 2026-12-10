@@ -12,6 +12,9 @@ install_hint = "npm install -g @openai/codex"
 [models]
 selection = "free_form"
 discovery = "the /model picker in Codex"
+# Lists the models this login can use; hidden ones are left out.
+catalog = ["codex", "debug", "models"]
+catalog_format = "json"
 
 [launch]
 argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "{prompt}"]

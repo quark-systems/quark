@@ -25,8 +25,9 @@ export interface HarnessInfo {
 export interface HarnessModelList {
   harness: string;
   selection: HarnessInfo["models"]["selection"];
-  models: { id: string; source: "catalog" | "known"; default?: boolean }[];
-  /** Why the harness's own catalog could not be read. */
+  /** `accounts`: the enabled accounts (labels) whose catalog lists it, when accounts differ. */
+  models: { id: string; source: "catalog" | "known"; default?: boolean; accounts?: string[] }[];
+  /** Why the harness's own catalog could not be read (an account's label first). */
   error?: string | null;
 }
 export type AuthState = "configured" | "not_configured" | "unknown";

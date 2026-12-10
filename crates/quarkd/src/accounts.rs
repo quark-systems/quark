@@ -1048,6 +1048,42 @@ impl Accounts {
         Ok(out)
     }
 
+    /// The enabled accounts of `harness` a model catalog is read as, each
+    /// with the environment that signs in as it (secrets read here). An
+    /// account whose key cannot be read is left out, with a warning.
+    pub async fn model_accounts(&self, harness: &str) -> Result<Vec<crate::harness::ModelAccount>> {
+        use quark_supervisor::secrets::{HOST_PREFIX, PREFIX};
+        let Some(h) = self.harnesses.resolve(harness).cloned() else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for a in self.list().await? {
+            if a.harness != h.id() || !a.enabled {
+                continue;
+            }
+            let env: std::collections::BTreeMap<String, String> = env_of(h.as_ref(), &a)
+                .into_iter()
+                .filter(|(k, _)| !k.starts_with(HOST_PREFIX))
+                .collect();
+            let needs_secret = env.keys().any(|k| k.starts_with(PREFIX));
+            match quark_supervisor::secrets::resolve(
+                env,
+                needs_secret.then_some(self.secrets.as_ref() as _),
+            )
+            .await
+            {
+                Ok(env) => out.push(crate::harness::ModelAccount {
+                    label: a.label,
+                    env: env.into_iter().collect(),
+                }),
+                Err(e) => {
+                    tracing::warn!(account = %a.id, error = %e, "listing models without this account")
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The accounts of `harness` (its id or engine name) as native dispatch
     /// chooses among them, default first. Empty for a harness without
     /// accounts listed. Nothing is leased.

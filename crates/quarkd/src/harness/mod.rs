@@ -149,8 +149,11 @@ pub trait Harness: Send + Sync {
     fn models(&self) -> HarnessModels;
 
     /// The models a picker can offer: the harness's catalog (which may run
-    /// a command) and the ones its manifest names.
-    async fn model_list(&self) -> HarnessModelList {
+    /// a command), read as each of `accounts` (a label and the environment
+    /// that signs in as it; none reads it once as this computer's login),
+    /// then the ones its manifest names.
+    async fn model_list(&self, accounts: &[ModelAccount]) -> HarnessModelList {
+        let _ = accounts;
         HarnessModelList {
             harness: self.id().to_string(),
             selection: self.models().selection,
@@ -350,6 +353,14 @@ pub struct HarnessRegistry {
 
 /// How long a harness's model list is reused before its catalog command
 /// runs again.
+/// An account a model catalog is read as: its label and the environment
+/// (secrets resolved) that signs in as it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelAccount {
+    pub label: String,
+    pub env: Vec<(String, String)>,
+}
+
 pub const MODEL_LIST_TTL: Duration = Duration::from_secs(600);
 
 impl HarnessRegistry {
@@ -381,22 +392,33 @@ impl HarnessRegistry {
     /// The models harness `id` offers, reused for [`MODEL_LIST_TTL`]
     /// unless `refresh`; `None` for an unknown harness. A catalog that
     /// could not be read is not kept, so the next ask tries again.
-    pub async fn model_list(&self, id: &str, refresh: bool) -> Option<HarnessModelList> {
+    /// `id`'s model list read as `accounts`, cached for [`MODEL_LIST_TTL`]
+    /// per harness and set of accounts. A list with an error is not kept.
+    pub async fn model_list(
+        &self,
+        id: &str,
+        refresh: bool,
+        accounts: &[ModelAccount],
+    ) -> Option<HarnessModelList> {
         let h = self.get(id)?;
+        let key = std::iter::once(id)
+            .chain(accounts.iter().map(|a| a.label.as_str()))
+            .collect::<Vec<_>>()
+            .join("\u{0}");
         if !refresh {
             let lists = self.model_lists.lock().unwrap();
-            if let Some((at, list)) = lists.get(id) {
+            if let Some((at, list)) = lists.get(&key) {
                 if at.elapsed() < MODEL_LIST_TTL {
                     return Some(list.clone());
                 }
             }
         }
-        let list = h.model_list().await;
+        let list = h.model_list(accounts).await;
         if list.error.is_none() {
             self.model_lists
                 .lock()
                 .unwrap()
-                .insert(id.to_string(), (Instant::now(), list.clone()));
+                .insert(key, (Instant::now(), list.clone()));
         }
         Some(list)
     }

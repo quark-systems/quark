@@ -127,6 +127,11 @@ pub struct HarnessModelOption {
     /// The model the harness starts with when none is named.
     #[serde(default)]
     pub default: bool,
+    /// The enabled accounts whose catalog lists it, by label, when the
+    /// accounts see different models; empty when every account (or the
+    /// manifest) offers it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<String>,
 }
 
 /// The models a harness offers, for a model picker. A person can still
@@ -137,7 +142,8 @@ pub struct HarnessModelList {
     pub selection: ModelSelection,
     /// The catalog's models first, then the manifest's, each once.
     pub models: Vec<HarnessModelOption>,
-    /// Why the harness's catalog could not be read, when it has one.
+    /// Why the harness's catalog could not be read, when it has one (for an
+    /// account, its label first). Models other accounts offered still come back.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }

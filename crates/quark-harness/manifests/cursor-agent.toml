@@ -12,6 +12,9 @@ install_hint = "curl https://cursor.com/install -fsS | bash"
 [models]
 selection = "free_form"
 discovery = "cursor-agent --list-models (effort is part of the model id)"
+# "Available models for this account"; needs a signed-in account.
+catalog = ["cursor-agent", "models"]
+catalog_format = "lines"
 
 [launch]
 argv = ["cursor-agent", "--trust", "--yolo", "--workspace", "{cwd}", "{prompt}"]

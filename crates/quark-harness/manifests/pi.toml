@@ -12,6 +12,9 @@ install_hint = "npm install -g @mariozechner/pi-coding-agent"
 [models]
 selection = "free_form"
 discovery = "pi --list-models"
+# provider  model  context … table, offered as provider/model.
+catalog = ["pi", "--list-models"]
+catalog_format = "table"
 
 [launch]
 argv = ["pi", "{prompt}"]

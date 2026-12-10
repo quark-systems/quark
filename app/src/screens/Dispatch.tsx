@@ -462,9 +462,11 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
   const { workers, accounts, checks, openCand, setOpenCand, modelLists, loadModels, used } = ctx;
   const key = (i: number) => `${at}:${i}`;
   const set = (i: number, p: DispatchProfile) => onChange(list.map((x, j) => (j === i ? p : x)));
-  const tiles = workers.map((h) => ({ id: h.id, name: h.name, mark: <HarnessLogo harness={h.id} size={18} />, note: h.install.installed ? undefined : "not installed" }));
+  // Harnesses with an enabled account, and the one the candidate already names.
+  const usable = (id: string) => accounts.length === 0 || accounts.some((a) => a.harness === id && a.enabled !== false);
+  const tiles = (keep: string) => workers.filter((h) => h.id === keep || usable(h.id)).map((h) => ({ id: h.id, name: h.name, mark: <HarnessLogo harness={h.id} size={18} />, note: h.install.installed ? undefined : "not installed" }));
   const add = () => {
-    const h = (workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "";
+    const h = (workers.find((x) => x.install.installed && usable(x.id)) ?? workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "";
     onChange([...list, { harness: h }]);
     setOpenCand(key(list.length));
     loadModels(h);
@@ -483,7 +485,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
     const fromHarness = listed && listed !== "loading" && "models" in listed ? listed.models : [];
     const inUse = [...new Set(used.filter((u) => u.harness === c.harness && u.model).map((u) => u.model!))];
     const choices = [
-      ...fromHarness.map((m) => ({ id: m.id, note: m.default ? "default" : undefined })),
+      ...fromHarness.map((m) => ({ id: m.id, note: [m.default ? "default" : "", m.accounts?.length ? m.accounts.join(", ") : ""].filter(Boolean).join(" · ") || undefined })),
       ...inUse.filter((m) => !fromHarness.some((x) => x.id === m)).map((id) => ({ id, note: "in your rules" })),
     ];
     const open = openCand === key(i);
@@ -498,7 +500,7 @@ function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
             tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : [])]}
             quotaLeft={mode === "pool" ? quotaLeft(c, accounts) : null} problem={problem} />
         }>
-        <CandidateEditor label={n} title={`${n} in ${ruleName}`} harnesses={tiles} harness={c.harness}
+        <CandidateEditor label={n} title={`${n} in ${ruleName}`} harnesses={tiles(c.harness)} harness={c.harness}
           // Another harness takes other models and efforts, and has its own pools.
           onHarness={(v) => { set(i, { harness: v }); loadModels(v); }}
           model={auto ? <span className="font-sans text-control text-dim">{name} picks its own model.</span> : (
