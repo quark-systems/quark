@@ -41,6 +41,7 @@ How quarkd's native engine works inside. See the [engine index](engine/README.md
 
 ## Development
 
+- [Contributing](../CONTRIBUTING.md): the pull request flow, DCO sign-off, and the rules every change follows.
 - [Working on Quark](development/README.md): repository layout, crates, tests, CI and agent skills.
 - [Desktop app](../app/README.md): screens, keys, running and testing the app.
 - [App glossary](../app/GLOSSARY.md): the words the app uses.

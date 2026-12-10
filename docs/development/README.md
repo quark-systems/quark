@@ -65,7 +65,7 @@ After changing the API, regenerate the contract with `cargo run -p quarkd -- ope
 - `create-verification` is the generic skill that generated it, adapted from Cursor's create-verification-skill (MIT); it generates a `verify-<app>` skill for any repo.
 - `beads` covers issue tracking with `bd`.
 
-Agents working in this repo follow [`AGENTS.md`](../../AGENTS.md).
+Agents working in this repo follow [`AGENTS.md`](../../AGENTS.md). Everyone follows [CONTRIBUTING.md](../../CONTRIBUTING.md), including the DCO sign-off on every commit.
 
 ## Writing docs
 

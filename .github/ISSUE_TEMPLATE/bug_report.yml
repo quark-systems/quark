@@ -1,0 +1,41 @@
+name: Bug report
+description: Something in Quark doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open a Project with ...
+        2. ...
+  - type: input
+    id: version
+    attributes:
+      label: Quark version
+      description: Shown on the right of the status bar, or `quarkd --version`.
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and machine
+      placeholder: macOS 15.2, Apple M3
+  - type: input
+    id: harness
+    attributes:
+      label: Agent harness and version, if it matters
+      placeholder: Claude Code 2.1.0
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant part of ~/Library/Logs/Quark/quarkd.log. Remove tokens and other secrets first.
+      render: text

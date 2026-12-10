@@ -23,6 +23,11 @@ bd close <id>         # Complete work
 bd dolt push          # Push beads data to remote
 ```
 
+## Commits
+
+- Sign off every commit with `git commit -s` (Developer Certificate of Origin, see [CONTRIBUTING.md](CONTRIBUTING.md#sign-off-your-commits-dco)). The `DCO` check fails a pull request with any commit lacking `Signed-off-by: <author name> <author email>`. When rebasing, use `git rebase --signoff origin/main`.
+- Co-author trailers for agents are fine alongside the sign-off.
+
 ## Desktop app UI
 
 - Words in the app follow [app/GLOSSARY.md](app/GLOSSARY.md): one name per concept, never the words under _Avoid_, and its copy rules.

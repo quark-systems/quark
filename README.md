@@ -70,6 +70,10 @@ The full walkthrough, with Beads (issues and memory), optional pieces such as ac
 
 [`docs/`](docs/README.md) is the documentation index: concepts, the `/v1` API, configuration files, the engine's internals and how to work on Quark itself.
 
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md). Every commit is signed off under the [Developer Certificate of Origin](DCO), and everyone follows the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately as in [SECURITY.md](SECURITY.md).
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
