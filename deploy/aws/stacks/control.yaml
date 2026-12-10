@@ -136,8 +136,35 @@ Resources:
               # Steering messages and transcripts can be long.
               RuleActionOverrides:
                 - { Name: SizeRestrictions_BODY, ActionToUse: { Count: {} } }
+                # Sign-in passes the app's loopback redirect (http://127.0.0.1:port)
+                # as a query argument; the next rule blocks the match elsewhere.
+                - { Name: EC2MetaDataSSRF_QUERYARGUMENTS, ActionToUse: { Count: {} } }
+                - { Name: GenericRFI_QUERYARGUMENTS, ActionToUse: { Count: {} } }
           VisibilityConfig:
             { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: common }
+        - Name: url-arguments-outside-sign-in
+          Priority: 4
+          Action: { Block: {} }
+          Statement:
+            AndStatement:
+              Statements:
+                - OrStatement:
+                    Statements:
+                      - LabelMatchStatement:
+                          Scope: LABEL
+                          Key: "awswaf:managed:aws:core-rule-set:EC2MetaDataSSRF_QueryArguments"
+                      - LabelMatchStatement:
+                          Scope: LABEL
+                          Key: "awswaf:managed:aws:core-rule-set:GenericRFI_QueryArguments"
+                - NotStatement:
+                    Statement:
+                      ByteMatchStatement:
+                        FieldToMatch: { UriPath: {} }
+                        PositionalConstraint: STARTS_WITH
+                        SearchString: /v1/auth/
+                        TextTransformations: [{ Priority: 0, Type: NONE }]
+          VisibilityConfig:
+            { SampledRequestsEnabled: true, CloudWatchMetricsEnabled: true, MetricName: ssrf }
         - Name: bad-inputs
           Priority: 2
           OverrideAction: { None: {} }
