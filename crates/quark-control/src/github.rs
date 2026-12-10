@@ -142,22 +142,41 @@ impl App {
             state: String,
             role: String,
         }
-        let Ok(t) = self.token(installation).await else {
-            return false;
+        let t = match self.token(installation).await {
+            Ok(t) => t,
+            Err(e) => {
+                tracing::warn!(installation, %org, error = %format!("{e:#}"), "no token to check org ownership");
+                return false;
+            }
         };
-        let m: Option<Membership> = async {
-            self.get(&format!("/orgs/{org}/memberships/{login}"), &t.token)
-                .send()
-                .await
-                .ok()?
-                .error_for_status()
-                .ok()?
-                .json()
-                .await
-                .ok()
+        let res = match self
+            .get(&format!("/orgs/{org}/memberships/{login}"), &t.token)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(installation, %org, error = %e, "checking org ownership failed");
+                return false;
+            }
+        };
+        let status = res.status();
+        if !status.is_success() {
+            // 403: the App lacks Organization > Members: read; 404: not a member.
+            tracing::info!(installation, %org, %login, %status, "not linkable: membership not readable");
+            return false;
         }
-        .await;
-        m.is_some_and(|m| m.state == "active" && m.role == "admin")
+        match res.json::<Membership>().await {
+            Ok(m) if m.state == "active" && m.role == "admin" => true,
+            Ok(m) => {
+                tracing::info!(installation, %org, %login, state = %m.state, role = %m.role, "not linkable: not an active owner");
+                false
+            }
+            Err(e) => {
+                tracing::warn!(installation, %org, error = %e, "reading org membership failed");
+                false
+            }
+        }
     }
 }
 
@@ -193,6 +212,7 @@ impl GitHubApp for App {
     async fn linkable(&self, person: &GitHubPerson) -> anyhow::Result<Vec<Installation>> {
         // Users are matched by their numeric id, which never changes hands.
         let all = self.installations_with_ids().await?;
+        tracing::info!(installations = all.len(), person = %person.login, "listing linkable installations");
         let mut out = Vec::new();
         for (account_id, i) in all {
             let mine = match i.kind.as_str() {
