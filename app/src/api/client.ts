@@ -49,6 +49,71 @@ export function setDaemonUrl(url: string) {
 
 export const enc = (s: string) => encodeURIComponent(s);
 
+// ---- remote data planes (docs/engine/remote-control-plane.md) ----
+// Signed in to a control plane, the app talks to one of its data planes' cores. The
+// desktop shell owns the sign-in and the refresh token (src-tauri/src/remote.rs); the
+// page only ever holds short-lived data-plane tokens, asked for per call.
+
+/** Where a remote connection points: a control plane and one of its data planes. */
+export interface RemoteConnection { control: string; dataPlane: string; name?: string }
+export interface DataPlaneToken { token: string; address: string | null; role: string | null; expires_in: number }
+type TokenSource = (conn: RemoteConnection, fresh: boolean) => Promise<DataPlaneToken>;
+
+const REMOTE_KEY = "quark.remote";
+function loadRemote(): RemoteConnection | null {
+  try {
+    const v = JSON.parse(localStorage.getItem(REMOTE_KEY) ?? "null");
+    return v && typeof v.control === "string" && typeof v.dataPlane === "string" ? v : null;
+  } catch { return null; }
+}
+let remote: RemoteConnection | null = loadRemote();
+let tokenSource: TokenSource | null = null;
+export function remoteConnection() { return remote; }
+/** How tokens are minted (the desktop shell's `remote_token`; tests pass their own). */
+export function setTokenSource(f: TokenSource | null) { tokenSource = f; }
+/** Use a remote data plane at `address` from now on, or go back to a local daemon (null). */
+export function setRemoteConnection(conn: RemoteConnection | null, address?: string) {
+  remote = conn;
+  try {
+    if (conn) localStorage.setItem(REMOTE_KEY, JSON.stringify(conn));
+    else localStorage.removeItem(REMOTE_KEY);
+  } catch { /* storage unavailable */ }
+  setDaemonUrl(conn ? (address ?? daemon) : DEFAULT_DAEMON);
+}
+
+/** A token for the current data plane, or null on a local daemon. */
+export async function remoteToken(fresh = false): Promise<string | null> {
+  if (!remote) return null;
+  if (!tokenSource) throw new ApiError(401, "not_signed_in", "Sign in again to reach this data plane");
+  const t = await tokenSource(remote, fresh);
+  if (t.address && t.address.replace(/\/$/, "") !== daemon) setDaemonUrl(t.address);
+  return t.token;
+}
+
+/**
+ * `fetch` for the daemon's own URLs: carries the data plane's token when remote, and
+ * asks for a fresh one once if the core refuses it.
+ */
+export async function daemonFetch(url: string, init: RequestInit = {}): Promise<Response> {
+  // The token goes only to the data plane itself, never to another host.
+  const own = url === daemon || url.startsWith(daemon + "/");
+  const send = async (fresh: boolean) => {
+    const token = own ? await remoteToken(fresh) : null;
+    const headers = new Headers(init.headers);
+    if (token) headers.set("authorization", `Bearer ${token}`);
+    return fetch(url, { ...init, headers });
+  };
+  const r = await send(false);
+  return r.status === 401 && remote && own ? send(true) : r;
+}
+
+/** The WebSocket URL for `path`, with a fresh token when remote (a webview can't set headers). */
+export async function socketUrl(path: string): Promise<string> {
+  const token = await remoteToken(true);
+  if (!token) return wsUrl(path);
+  return wsUrl(path) + (path.includes("?") ? "&" : "?") + `access_token=${enc(token)}`;
+}
+
 /** A Blob body is sent as is, with its own type; anything else as JSON. */
 /**
  * One call to the daemon. A 202 or 204 resolves to `undefined` unless `accepted` asks
@@ -56,7 +121,7 @@ export const enc = (s: string) => encodeURIComponent(s);
  */
 export async function req<T>(method: string, path: string, body?: unknown, accepted = false): Promise<T> {
   const raw = body instanceof Blob;
-  const r = await fetch(daemon + path, {
+  const r = await daemonFetch(daemon + path, {
     method,
     headers: raw ? { "content-type": body.type || "application/octet-stream" }
       : body !== undefined ? { "content-type": "application/json" } : undefined,

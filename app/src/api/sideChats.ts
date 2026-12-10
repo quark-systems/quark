@@ -1,4 +1,4 @@
-import { daemonUrl, enc, req } from "./client";
+import { daemonFetch, daemonUrl, enc, req } from "./client";
 import type { DecisionOption } from "./decisions";
 
 // Side chats: a second conversation with a Project's coordinator about one thing (a decision,
@@ -61,7 +61,7 @@ export function followSideChatAnswer(id: string, onText: (text: string) => void,
   const ctl = new AbortController();
   void (async () => {
     try {
-      const r = await fetch(`${daemonUrl()}/v1/side-chats/${enc(id)}/live`, { signal: ctl.signal, headers: { accept: "text/event-stream" } });
+      const r = await daemonFetch(`${daemonUrl()}/v1/side-chats/${enc(id)}/live`, { signal: ctl.signal, headers: { accept: "text/event-stream" } });
       if (!r.ok || !r.body) return onDone();
       const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
       let buf = "";

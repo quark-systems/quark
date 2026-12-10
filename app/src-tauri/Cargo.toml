@@ -22,6 +22,16 @@ tauri-plugin-opener = "2"
 tauri-plugin-deep-link = "2"
 # tauri::generate_context! embeds plugin config (deep-link schemes) as serde_json values.
 serde_json = "1"
+# Remote Quark (src/remote.rs): control-plane calls, PKCE and the keychain.
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+tokio = { version = "1", features = ["net", "io-util", "sync", "time"] }
+url = "2"
+rand = "0.8"
+sha2 = "0.10"
+base64 = "0.22"
+# macOS Keychain and Windows Credential Manager; elsewhere sign-in lasts until the app quits.
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 
 [profile.release]
 codegen-units = 1

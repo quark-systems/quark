@@ -43,6 +43,10 @@ A `404` with an `ErrorBody` is a real "not found".
 
 ## How the app uses them
 
+- **Remote data planes (Phase 6.6).** In the desktop app, the status bar's Cloud… opens a panel that signs in to a Quark control plane and lists the data planes of the user's orgs; Connect points the app at that data plane's core instead of a local quarkd.
+  The shell does the control-plane side (`src-tauri/src/remote.rs`): sign-in through the browser with PKCE and a one-shot loopback redirect, the refresh token in the system keychain, refreshes single-flight since each one rotates the token, and `POST /v1/tokens` for a 15-minute token per data plane. The page holds only those data-plane tokens.
+  Every request to the core carries `Authorization: Bearer`; a WebSocket, which cannot set headers, takes a freshly minted token as `access_token` on its URL. A `401` asks for a fresh token once and retries. Nothing is sent to any other host with a token.
+  The connection (control URL, data plane id and name) is kept in page storage; the control plane's URL is the user's to type, never built in. QuarkBar still talks only to the local daemon.
 - **Create flow.** The harness picker lists harnesses whose `roles` include `coordinator`, since the Project's agent config runs its coordinator.
   The model field is free text, hinted by `models.discovery`, and hidden when `models.selection` is `automatic`.
   Before creating, the app calls `POST /v1/harnesses:validate` with role `coordinator` and shows any errors.

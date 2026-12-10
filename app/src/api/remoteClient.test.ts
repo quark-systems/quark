@@ -1,0 +1,52 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { daemonFetch, daemonUrl, setRemoteConnection, setTokenSource, socketUrl } from "./client";
+
+const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
+
+afterEach(() => {
+  setRemoteConnection(null);
+  setTokenSource(null);
+  vi.unstubAllGlobals();
+});
+
+describe("remote data plane requests", () => {
+  it("sends the data plane's token and asks for a fresh one once on 401", async () => {
+    const tokens = ["t-old", "t-new"];
+    const asked: boolean[] = [];
+    setTokenSource(async (_c, fresh) => {
+      asked.push(fresh);
+      return { token: tokens.shift()!, address: "https://dp.example.com", role: "admin", expires_in: 900 };
+    });
+    setRemoteConnection(conn, "https://dp.example.com");
+    const seen: (string | null)[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_u: string, init: RequestInit) => {
+      const auth = new Headers(init.headers).get("authorization");
+      seen.push(auth);
+      return new Response("{}", { status: auth === "Bearer t-new" ? 200 : 401 });
+    }));
+    const r = await daemonFetch(daemonUrl() + "/v1/health");
+    expect(r.status).toBe(200);
+    expect(seen).toEqual(["Bearer t-old", "Bearer t-new"]);
+    expect(asked).toEqual([false, true]);
+  });
+
+  it("never sends the token to another host", async () => {
+    setTokenSource(async () => ({ token: "t", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    const f = vi.fn(async (_u: string, init: RequestInit) => {
+      expect(new Headers(init.headers).get("authorization")).toBeNull();
+      return new Response("x");
+    });
+    vi.stubGlobal("fetch", f);
+    await daemonFetch("https://elsewhere.example.com/x");
+    await daemonFetch("https://dp.example.com.evil.example/x");
+    expect(f).toHaveBeenCalledTimes(2);
+  });
+
+  it("puts a fresh token on WebSocket URLs only when remote", async () => {
+    expect(await socketUrl("/v1/events")).not.toContain("access_token");
+    setTokenSource(async () => ({ token: "a b", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    expect(await socketUrl("/v1/events?cursor=3")).toBe("wss://dp.example.com/v1/events?cursor=3&access_token=a%20b");
+  });
+});

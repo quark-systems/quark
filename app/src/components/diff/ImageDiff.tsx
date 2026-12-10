@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from "react";
 import { externalLink } from "../../links";
 import { ImagePreview, PreviewImage } from "../../ui";
 import { DiffFile, imageSides } from "./model";
+import { daemonFetch } from "../../api";
 
 /** Where each version of a file is served, and where to open one that is too large to show. */
 export interface FileSource {
@@ -54,7 +55,7 @@ function Side({ label, path, side, source, onLoaded, onOpen }: {
     setImg({ state: "loading" });
     (async () => {
       try {
-        const res = await fetch(url);
+        const res = await daemonFetch(url);
         if (!res.ok) {
           const body = await res.json().catch(() => null);
           const message = body?.error?.message ?? `The daemon answered ${res.status}`;

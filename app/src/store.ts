@@ -3,7 +3,7 @@
 import { useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, SideChat, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, wsUrl,
+  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, SideChat, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, socketUrl,
 } from "./api";
 
 export interface AppState {
@@ -640,7 +640,18 @@ let generation = 0;
 
 function connect(cursor: number | null) {
   const gen = generation;
-  const sock = new WebSocket(wsUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)));
+  socketUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`))
+    .then((url) => { if (gen === generation) openSocket(url, gen); })
+    .catch((err) => {
+      if (gen !== generation) return;
+      set({ connected: false, error: String(err?.message ?? err) });
+      setTimeout(() => { if (gen === generation) connect(cursor); }, backoff);
+      backoff = Math.min(backoff * 2, 5000);
+    });
+}
+
+function openSocket(url: string, gen: number) {
+  const sock = new WebSocket(url);
   ws = sock;
   sock.onopen = () => { backoff = 250; set({ connected: true, error: null }); };
   sock.onmessage = (m) => {

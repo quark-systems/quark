@@ -1,5 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
-import { daemonUrl, setDaemonUrl } from "./api";
+import { daemonUrl, remoteConnection, setDaemonUrl } from "./api";
+import { remoteAvailable } from "./remote";
+import { RemotePanel } from "./shell/RemotePanel";
 import { RouteView } from "./routes";
 import { start, useStore } from "./store";
 import { LeftList } from "./shell/LeftList";
@@ -80,6 +82,8 @@ function StatusBar() {
   const health = useStore((s) => s.health);
   const [editing, setEditing] = useState(false);
   const [url, setUrl] = useState(daemonUrl());
+  const [remoteOpen, setRemoteOpen] = useState(false);
+  const remote = remoteConnection();
 
   const save = () => {
     setDaemonUrl(url);
@@ -90,7 +94,11 @@ function StatusBar() {
   return (
     <footer className="statusbar">
       <span className={connected ? "ok" : "bad"} data-testid="connection">● {connected ? "connected" : "disconnected"}</span>
-      {editing ? (
+      {remoteOpen && <RemotePanel onClose={() => setRemoteOpen(false)} />}
+      {remote ? (
+        <button className="link mono" title={`${remote.control} · ${daemonUrl()}`} onClick={() => setRemoteOpen(true)}
+          data-testid="remote-connection">☁ {remote.name ?? remote.dataPlane}</button>
+      ) : editing ? (
         <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); save(); }}>
           <input autoFocus value={url} onChange={(e) => setUrl(e.target.value)} aria-label="Daemon URL"
             onKeyDown={(e) => { if (e.key === "Escape") setEditing(false); }} />
@@ -98,6 +106,9 @@ function StatusBar() {
         </form>
       ) : (
         <button className="link mono" title="Change daemon" onClick={() => { setUrl(daemonUrl()); setEditing(true); }}>{daemonUrl()}</button>
+      )}
+      {remoteAvailable() && !remote && !editing && (
+        <button className="link" onClick={() => setRemoteOpen(true)} data-testid="open-remote">Cloud…</button>
       )}
       {health && <span>engine {health.engine} · quarkd {health.version}</span>}
       {error && <span className="bad ellipsis">{error}</span>}

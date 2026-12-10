@@ -26,6 +26,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: preferences, app settings (Settings is a project's).
 - **Appearance**: System, Light or Dark. System follows the computer's setting and is the default.
   _Avoid_: theme, color scheme, dark mode (as a setting's name).
+- **Cloud**: Quark running on a team's servers instead of this computer. You sign in to a **control plane** (by its address) and connect to one of its **data planes**; the status bar shows the data plane's name while connected. Desktop app only.
+  _Avoid_: remote server, cluster, backend.
 - **Component catalogue**: the page listing every shared UI part with when to use it (`#/catalogue`).
 
 ## People and agents

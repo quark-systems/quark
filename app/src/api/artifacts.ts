@@ -1,4 +1,4 @@
-import { daemonUrl, enc, req } from "./client";
+import { daemonFetch, daemonUrl, enc, req } from "./client";
 
 // The Project's library (artifacts): documents, pages, diagrams, images, data and files the
 // coordinator, a worker or you published. Every change is a new version, kept in the Project repo.
@@ -105,7 +105,7 @@ export const artifactsApi = {
   updateArtifact: (pid: string, id: string, body: UpdateArtifact) => req<Artifact>("PATCH", `${base(pid)}/${enc(id)}`, body),
   /** A version's bytes. */
   artifactContent: async (pid: string, id: string, n: number): Promise<Blob> => {
-    const r = await fetch(artifactContentUrl(pid, id, n));
+    const r = await daemonFetch(artifactContentUrl(pid, id, n));
     if (!r.ok) throw new Error(`reading version ${n} failed (${r.status})`);
     return r.blob();
   },

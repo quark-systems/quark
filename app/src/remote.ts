@@ -1,0 +1,58 @@
+// Remote data planes from the desktop app: sign in to a control plane, pick one of its
+// data planes, and talk to that core instead of a local daemon. The desktop shell does
+// the sign-in and holds the refresh token (src-tauri/src/remote.rs); this module only
+// calls it. A plain browser has no shell, so there it is not offered.
+import { setRemoteConnection, setTokenSource, type DataPlaneToken, type RemoteConnection } from "./api/client";
+
+export interface RemoteDataPlane {
+  org: { id: string; name: string; role: string };
+  data_plane: { id: string; name: string; region: string; status: string; address: string | null };
+}
+
+const CONTROL_KEY = "quark.control";
+
+export function remoteAvailable(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+async function invoke<T>(cmd: string, args: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(cmd, args);
+}
+
+/** Lets requests to a remote data plane get their tokens from the shell. Call once at start. */
+export function initRemote() {
+  if (!remoteAvailable()) return;
+  setTokenSource((conn: RemoteConnection, fresh: boolean) =>
+    invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh }));
+}
+
+/** The control plane last signed in to, for the sign-in form. */
+export function lastControl(): string {
+  try { return localStorage.getItem(CONTROL_KEY) ?? ""; } catch { return ""; }
+}
+
+/** Signs in through the browser; resolves once the browser comes back. */
+export async function signIn(control: string): Promise<{ user: { login?: string | null; name: string } }> {
+  const me = await invoke<{ user: { login?: string | null; name: string } }>("remote_sign_in", { control });
+  try { localStorage.setItem(CONTROL_KEY, control.trim()); } catch { /* storage unavailable */ }
+  return me;
+}
+
+export function dataPlanes(control: string): Promise<RemoteDataPlane[]> {
+  return invoke<RemoteDataPlane[]>("remote_data_planes", { control });
+}
+
+/** Points the app at `dp`'s core; the caller restarts the event stream. */
+export async function connectDataPlane(control: string, dp: RemoteDataPlane): Promise<void> {
+  const conn: RemoteConnection = { control: control.trim(), dataPlane: dp.data_plane.id, name: dp.data_plane.name };
+  const t = await invoke<DataPlaneToken>("remote_token", { control: conn.control, dataPlane: conn.dataPlane, fresh: true });
+  if (!t.address) throw new Error(`${dp.data_plane.name} has no address yet; its core has not registered.`);
+  setRemoteConnection(conn, t.address);
+}
+
+/** Back to the local daemon; signs out of the control plane too when `signOut`. */
+export async function leaveRemote(control: string | null, signOut: boolean): Promise<void> {
+  setRemoteConnection(null);
+  if (signOut && control) await invoke<void>("remote_sign_out", { control });
+}

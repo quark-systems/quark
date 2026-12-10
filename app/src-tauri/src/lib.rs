@@ -20,6 +20,7 @@
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
 mod release;
+mod remote;
 
 /// Saves a file the page fetched (artifact and evidence downloads, issue 407). WKWebView
 /// ignores `<a download>` and would show the bytes as text, so the page sends them here as
@@ -220,7 +221,15 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
-        .invoke_handler(tauri::generate_handler![save_download])
+        .manage(remote::Remote::default())
+        .invoke_handler(tauri::generate_handler![
+            save_download,
+            remote::remote_sign_in,
+            remote::remote_me,
+            remote::remote_data_planes,
+            remote::remote_token,
+            remote::remote_sign_out,
+        ])
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
             release::start_quarkbar(app.handle());

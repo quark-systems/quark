@@ -6,8 +6,10 @@ import { App } from "./App";
 import { start, getState } from "./store";
 import { terminalText } from "./terminal";
 import { initTheme } from "./theme";
+import { initRemote } from "./remote";
 
 initTheme();
+initRemote();
 void start();
 // Automation handle for the end-to-end tests.
 (window as any).__quark = { getState, terminalText };
