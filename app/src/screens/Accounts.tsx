@@ -75,7 +75,7 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
-                  : remoteConnection() ? "No accounts on this data plane yet: add one below with a token."
+                  : remoteConnection() ? "No accounts in this Quark Cluster yet: add one below with a token."
                   : "No harness is installed."}
               </div>
             )}
@@ -460,7 +460,7 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
         <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Label, e.g. Work" aria-label="Label" />
       </div>
       {cloud && (
-        <div className="hint-line">No one logs in on a cloud data plane: each account there is a subscription token.</div>
+        <div className="hint-line">No one logs in on a Quark Cluster: each account there is a subscription token.</div>
       )}
       {tokenable && !cloud && (
         <div className="account-add-row" role="radiogroup" aria-label="Sign in with">
@@ -473,7 +473,7 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
           <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
           {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
-          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {remoteConnection() ? "in the data plane's secret store" : "in your Keychain"}, never in its database or logs.</div>
+          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {remoteConnection() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
         </>
       ) : keyed ? (
         <>

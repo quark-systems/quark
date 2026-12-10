@@ -33,9 +33,9 @@ export const RUNTIME: Record<HostRuntime, string> = {
   local: "This machine", ssh: "SSH", hosted: "Hosted", private_cloud: "Private cloud",
 };
 
-/** A host's kind; the daemon's own machine is the data plane's core when the app is connected to the cloud. */
+/** A host's kind; the daemon's own machine is the Quark Cluster's coordinator host when the app is connected to the cloud. */
 export function runtimeLabel(runtime: HostRuntime, remote: boolean): string {
-  return runtime === "local" && remote ? "Core" : RUNTIME[runtime];
+  return runtime === "local" && remote ? "Coordinator host" : RUNTIME[runtime];
 }
 
 export const SLOT: Record<WorktreeSlotState, string> = {
