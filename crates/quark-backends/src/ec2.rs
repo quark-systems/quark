@@ -115,6 +115,10 @@ impl Ec2 {
             )
             .await?
             .check(&format!("aws ec2 {op}"))?;
+        // Some calls, such as modify-instance-attribute, print nothing.
+        if out.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
         json(&out)
     }
 
@@ -639,7 +643,8 @@ mod tests {
     async fn waking_a_stopped_node_gives_it_a_fresh_nonce_first() {
         let (e, fake, nonces) = ec2(vec![
             ("describe-instances", ok(&described("stopped"))),
-            ("modify-instance-attribute", ok("{}")),
+            // The real CLI prints nothing for it.
+            ("modify-instance-attribute", ok("")),
             ("start-instances", ok("{}")),
         ]);
         e.wake("w1").await.unwrap();
