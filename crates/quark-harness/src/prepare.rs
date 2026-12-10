@@ -91,7 +91,16 @@ pub fn prepare_folder(
             keys.push(real);
         }
     }
+    // Claude Code signing in with a token (a token account, a cloud core)
+    // must not open on its first-run login screens, which would take the
+    // agent's brief as answers.
+    let tokened = env
+        .iter()
+        .any(|(k, v)| k.ends_with(TOKEN_ENV) && !v.is_empty());
     edit_json(&state, |v| {
+        if tokened {
+            v["hasCompletedOnboarding"] = json!(true);
+        }
         for key in &keys {
             let p = &mut v["projects"][key.as_str()];
             if !p.is_object() {
@@ -104,6 +113,10 @@ pub fn prepare_folder(
         v["skipDangerousModePermissionPrompt"] = json!(true);
     })
 }
+
+/// Claude Code's sign-in token variable; Quark's secret-backed forms
+/// (`QUARK_SECRET_…`, `QUARK_HOST_SECRET_…`) end with it too.
+const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 /// Marks the hook commands Quark owns in a harness's settings.
 const QUARK_HOOK_MARK: &str = "# QUARK WORKER HOOK";
@@ -471,6 +484,30 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let args = std::fs::read_to_string(dir.path().join("curl.args")).unwrap();
         assert!(args.contains("http://127.0.0.1:9/worker/hooks/t/g/Stop"));
+    }
+
+    #[test]
+    fn a_token_skips_claudes_first_run_screens() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        prepare_folder(claude, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        assert_eq!(
+            read(&home.join(".claude.json"))["hasCompletedOnboarding"],
+            Value::Null
+        );
+        let env = BTreeMap::from([(
+            format!("QUARK_SECRET_{TOKEN_ENV}"),
+            "quark/accounts/a/host-token".to_string(),
+        )]);
+        prepare_folder(claude, &folder, &env, Some(&home)).unwrap();
+        assert_eq!(
+            read(&home.join(".claude.json"))["hasCompletedOnboarding"],
+            true
+        );
     }
 
     #[test]
