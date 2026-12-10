@@ -12,6 +12,8 @@
 #   QUARK_ADMIN_GITHUB_LOGIN  the first admin's GitHub login (required)
 #   QUARK_ORG                 the org's name, default the login
 #   QUARK_LISTENER_PRIORITY   the data plane's ALB rule priority, default 10
+#   QUARK_NODE_AMI            the node image (node-image sets it)
+#   QUARK_NODE_HIBERNATE      true to hibernate sleeping nodes (AWS-6 spike)
 
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 source "$(dirname "$0")/lib.sh"
@@ -154,6 +156,7 @@ dataplane() {
   local params=("Name=$NAME" "DataPlaneId=$dp" "Slug=$slug" "ListenerPriority=$prio" "QuarkBundle=$bundle")
   while IFS= read -r p; do params+=("$p"); done < <(launch_tag_params)
   if [ -n "${QUARK_NODE_AMI:-}" ]; then params+=("NodeAmi=$QUARK_NODE_AMI"); fi
+  if [ -n "${QUARK_NODE_HIBERNATE:-}" ]; then params+=("NodeHibernate=$QUARK_NODE_HIBERNATE"); fi
   if [ -n "$code" ]; then
     # A new data plane: its core may start only once its code is in place.
     say "data plane stack $stack (core stopped)"

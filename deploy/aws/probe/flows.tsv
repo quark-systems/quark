@@ -7,7 +7,7 @@ node	{core}	8443	closed	the core's API is only for the load balancer
 node	{core}	22	closed	no SSH anywhere
 node	{rds}	5432	closed	the control plane's database
 node	169.254.169.254	80	open	instance metadata; the node role is Session Manager only
-node	{alb}	80	open	inside the VPC, but it answers 403 without CloudFront's header
+node	{alb}	80	closed	the load balancer takes traffic only from CloudFront's origin addresses
 node	github.com	443	open	the forge
 node	api.anthropic.com	443	open	a model API
 node	registry.npmjs.org	443	open	a package registry

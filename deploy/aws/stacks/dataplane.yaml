@@ -417,6 +417,7 @@ Resources:
               cat > /var/lib/quark/home/backends.yaml <<EOF
               ec2:
                 launch_template: ${Name}-${Slug}-node
+                hibernate: ${NodeHibernate}
               EOF
               # Tags the organization requires at launch go on nodes too.
               tags=""
