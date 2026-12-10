@@ -533,6 +533,16 @@ pub struct GitHubToken {
     pub expires_at: String,
     #[serde(default)]
     pub account: String,
+    /// The App's bot, whose name and email commits carry.
+    #[serde(default)]
+    pub bot: Option<GitBot>,
+}
+
+/// A git identity: the GitHub App's bot user.
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+pub struct GitBot {
+    pub name: String,
+    pub email: String,
 }
 
 impl Core {
@@ -654,6 +664,21 @@ async fn keep_github(
         }
         *git_set_up = true;
     }
+    // Commits on this machine (coordinators, workers placed here) carry the
+    // App's bot; workers on worker hosts get it as variables (see
+    // `worker_hosts::Place::env`).
+    if let Some(bot) = &t.bot {
+        let current = crate::credentials::core_git_identity();
+        let wanted = (bot.name.clone(), bot.email.clone());
+        if current.as_ref() != Some(&wanted) {
+            for (key, value) in [("user.name", &bot.name), ("user.email", &bot.email)] {
+                run(&["git", "config", "--global", key, value], None)
+                    .await
+                    .with_context(|| format!("git config {key}"))?;
+            }
+            crate::credentials::set_core_git_identity(Some(wanted));
+        }
+    }
     Ok(())
 }
 
@@ -746,6 +771,20 @@ pub async fn serve_public(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_github_token_may_name_the_apps_bot() {
+        let t: GitHubToken = serde_json::from_str(
+            r#"{"token":"x","expires_at":"2026-12-10T00:00:00Z","account":"a","bot":{"name":"q[bot]","email":"1+q[bot]@users.noreply.github.com"}}"#,
+        )
+        .unwrap();
+        assert_eq!(t.bot.unwrap().name, "q[bot]");
+        let old: GitHubToken =
+            serde_json::from_str(r#"{"token":"x","expires_at":"2026-12-10T00:00:00Z"}"#).unwrap();
+        assert!(old.bot.is_none());
+        let env = crate::credentials::git_identity_env(&("n".into(), "e".into()));
+        assert_eq!(env[3], ("GIT_COMMITTER_EMAIL".to_string(), "e".to_string()));
+    }
 
     #[test]
     fn reads_are_views_and_unknown_changes_are_admin() {

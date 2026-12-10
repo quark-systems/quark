@@ -904,7 +904,14 @@ async fn github_token(
         ));
     };
     let t = app.github.token(installation).await?;
+    // Commits go out as the App's bot; without it they still work, as
+    // whoever the host's git names.
+    let bot = app.github.bot().await.unwrap_or_else(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "could not read the GitHub App's bot user");
+        None
+    });
     Ok(Json(json!({
+        "bot": bot,
         "token": t.token,
         "expires_at": t.expires_at.format(&time::format_description::well_known::Rfc3339).map_err(anyhow::Error::from)?,
         "account": account,

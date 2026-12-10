@@ -39,6 +39,26 @@ pub struct InstallationToken {
     pub expires_at: OffsetDateTime,
 }
 
+/// The git identity commits made with the App's tokens carry: its bot
+/// user, so GitHub shows them as the App's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Bot {
+    /// `<slug>[bot]`.
+    pub name: String,
+    /// `<bot user id>+<slug>[bot]@users.noreply.github.com`.
+    pub email: String,
+}
+
+impl Bot {
+    pub fn new(slug: &str, user_id: i64) -> Self {
+        let name = format!("{slug}[bot]");
+        Self {
+            email: format!("{user_id}+{name}@users.noreply.github.com"),
+            name,
+        }
+    }
+}
+
 #[async_trait]
 pub trait GitHubApp: Send + Sync {
     /// Whether the App's id and key are set.
@@ -55,6 +75,11 @@ pub trait GitHubApp: Send + Sync {
 
     /// A token for one installation, with every permission the App has.
     async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken>;
+
+    /// The App's bot identity, for commits. `None` when it is not known.
+    async fn bot(&self) -> anyhow::Result<Option<Bot>> {
+        Ok(None)
+    }
 }
 
 /// No App configured: nothing to link, no tokens.
@@ -83,6 +108,7 @@ pub struct App {
     api: String,
     http: reqwest::Client,
     slug: tokio::sync::OnceCell<String>,
+    bot: tokio::sync::OnceCell<Bot>,
 }
 
 const MAX_PAGES: usize = 10;
@@ -100,6 +126,7 @@ impl App {
                 .timeout(std::time::Duration::from_secs(15))
                 .build()?,
             slug: tokio::sync::OnceCell::new(),
+            bot: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -187,26 +214,37 @@ impl GitHubApp for App {
     }
 
     async fn install_url(&self) -> anyhow::Result<Option<String>> {
-        let slug = self
-            .slug
+        let slug = self.slug().await?;
+        Ok(Some(format!(
+            "https://github.com/apps/{slug}/installations/new"
+        )))
+    }
+
+    async fn bot(&self) -> anyhow::Result<Option<Bot>> {
+        let bot = self
+            .bot
             .get_or_try_init(|| async {
                 #[derive(Deserialize)]
-                struct Me {
-                    slug: String,
+                struct User {
+                    id: i64,
                 }
-                let me: Me = self
-                    .get("/app", &self.jwt()?)
+                let slug = self.slug().await?;
+                // The bot user is public; a JWT is not a user token, so ask
+                // without one.
+                let u: User = self
+                    .http
+                    .get(format!("{}/users/{slug}%5Bbot%5D", self.api))
+                    .header("Accept", "application/vnd.github+json")
+                    .header("X-GitHub-Api-Version", "2022-11-28")
                     .send()
                     .await?
                     .error_for_status()?
                     .json()
                     .await?;
-                anyhow::Ok(me.slug)
+                anyhow::Ok(Bot::new(&slug, u.id))
             })
             .await?;
-        Ok(Some(format!(
-            "https://github.com/apps/{slug}/installations/new"
-        )))
+        Ok(Some(bot.clone()))
     }
 
     async fn linkable(&self, person: &GitHubPerson) -> anyhow::Result<Vec<Installation>> {
@@ -256,6 +294,27 @@ impl GitHubApp for App {
 }
 
 impl App {
+    /// The App's slug, from GitHub once.
+    async fn slug(&self) -> anyhow::Result<String> {
+        self.slug
+            .get_or_try_init(|| async {
+                #[derive(Deserialize)]
+                struct Me {
+                    slug: String,
+                }
+                let me: Me = self
+                    .get("/app", &self.jwt()?)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                anyhow::Ok(me.slug)
+            })
+            .await
+            .cloned()
+    }
+
     async fn installations_with_ids(&self) -> anyhow::Result<Vec<(i64, Installation)>> {
         #[derive(Deserialize)]
         struct Account {
@@ -324,6 +383,13 @@ fn rsa_key(pem: &str) -> anyhow::Result<RsaKeyPair> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bot_identity_is_githubs_noreply_address() {
+        let b = Bot::new("quark-dev", 123);
+        assert_eq!(b.name, "quark-dev[bot]");
+        assert_eq!(b.email, "123+quark-dev[bot]@users.noreply.github.com");
+    }
 
     #[test]
     fn a_pem_that_is_not_a_key_is_refused() {

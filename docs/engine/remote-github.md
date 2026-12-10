@@ -15,6 +15,7 @@ A data plane's agents clone, push and open pull requests with tokens from the **
 - **The core** asks the control plane for a token for its org's installation (`POST /v1/data-planes/{dp}/github-token`, with its core token). The control plane mints one per call and stores none. The core does this every 30 minutes:
   - It keeps the token as `quark/core/github-token` in its own Secrets Manager path.
   - It signs `gh` in with it (`gh auth login --with-token`). `gh auth setup-git` then serves git, and `url.https://github.com/.insteadOf` rewrites `git@github.com:` remotes to https.
+  - Commits carry the App's bot as author and committer (`<slug>[bot]`, `<id>+<slug>[bot]@users.noreply.github.com`), which the control plane returns with each token. The core sets it as its git identity, and workers on nodes get it as `GIT_AUTHOR_*` and `GIT_COMMITTER_*`.
   - A Project with no GitHub token of its own uses this token. Workers on nodes get it as `GH_TOKEN`, and their clones read it through the credential file written when each clone is made.
 
 ## Setting it up
