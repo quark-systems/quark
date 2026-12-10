@@ -302,6 +302,55 @@ struct ServeArgs {
     /// User-level memory directory, shared by every Project [default: <home>/memory]
     #[arg(long, env = "QUARK_USER_MEMORY")]
     user_memory: Option<PathBuf>,
+    /// `local` (the default: loopback only, no tokens) or `core`: also serve
+    /// a public API that takes tokens from the control plane, and keep
+    /// secrets in Secrets Manager (docs/engine/remote-core.md).
+    #[arg(long, env = "QUARKD_ROLE", value_enum, default_value_t = Role::Local)]
+    role: Role,
+    /// Core: where the load balancer reaches the public API.
+    #[arg(long, env = "QUARKD_PUBLIC_LISTEN", default_value = "0.0.0.0:8443")]
+    public_listen: SocketAddr,
+    /// Core: this data plane's id (`dp_…`).
+    #[arg(long, env = "QUARKD_DATA_PLANE")]
+    data_plane: Option<String>,
+    /// Core: the control plane's https URL.
+    #[arg(long, env = "QUARKD_CONTROL_PLANE")]
+    control_plane: Option<String>,
+    /// Core: the https URL clients reach this core at.
+    #[arg(long, env = "QUARKD_ADDRESS")]
+    address: Option<String>,
+    /// Core: the AWS region of its secrets.
+    #[arg(long, env = "AWS_REGION")]
+    region: Option<String>,
+    /// Core: the KMS key new secrets are encrypted with.
+    #[arg(long, env = "QUARKD_KMS_KEY")]
+    kms_key: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum Role {
+    Local,
+    Core,
+}
+
+impl ServeArgs {
+    fn remote(&self) -> anyhow::Result<Option<quarkd::remote_core::RemoteConfig>> {
+        if self.role == Role::Local {
+            return Ok(None);
+        }
+        let need = |v: &Option<String>, flag: &str| {
+            v.clone()
+                .ok_or_else(|| anyhow::anyhow!("--role core needs {flag}"))
+        };
+        Ok(Some(quarkd::remote_core::RemoteConfig {
+            public_listen: self.public_listen,
+            data_plane: need(&self.data_plane, "--data-plane")?,
+            control_plane: need(&self.control_plane, "--control-plane")?,
+            address: need(&self.address, "--address")?,
+            region: need(&self.region, "--region")?,
+            kms_key: self.kms_key.clone(),
+        }))
+    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -467,6 +516,7 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Serve(args) => {
+            let remote = args.remote()?;
             let config = Config {
                 home: args.home.unwrap_or_else(config::default_home),
                 listen: args.listen,
@@ -475,6 +525,7 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                 tmux: args.tmux,
                 quota_refresh_interval: Duration::from_secs(args.quota_refresh_secs.max(30)),
                 user_memory: args.user_memory,
+                remote,
             };
             quarkd::serve(config, args.engine).await
         }

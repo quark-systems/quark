@@ -1,0 +1,63 @@
+# quarkd as a data-plane core
+
+Status: built, 2026-12-10. Code: `crates/quarkd/src/remote_core.rs`. Tokens and roles: [remote auth](remote-auth.md). The control plane: [the control plane](remote-control-plane.md).
+
+A data plane is one tenant's Quark: its Projects, event log, dispatch, coordinators, PR center, Beads and secrets. Its **core** is the same quarkd the Mac runs, started with `--role core`:
+
+```sh
+quarkd serve --role core \
+  --data-plane dp_… \
+  --control-plane https://quark.example.com \
+  --address https://quark.example.com/dp/dp_… \
+  --region us-west-2 \
+  --kms-key alias/quark-dp_… \
+  --public-listen 0.0.0.0:8443
+```
+
+(Every flag also reads `QUARKD_*`; the region reads `AWS_REGION`.)
+
+## Two listeners
+
+| Listener | Who | Auth |
+|---|---|---|
+| Loopback (`127.0.0.1:7777`), unchanged | workers' hooks and MCP (through the relay), the coordinator's hands, local tools | none: only this machine can reach it |
+| Public (`0.0.0.0:8443`) | the app, through the load balancer | a `user` token from the control plane on every request |
+
+The public listener serves the app's `/v1` API and `GET /v1/remote`. It never serves the worker routes or the coordinator's hands, so nothing from the internet can act as a worker.
+`GET /v1/health` is open, for the load balancer's health check.
+
+## The gate
+
+Every other request on the public listener needs `Authorization: Bearer <token>`: a `user` token whose issuer is the control plane, whose audience is this data plane, and whose signature checks against the control plane's JWKS.
+The core fetches the JWKS at start and again when a token names an unknown key, at most once a minute.
+A WebSocket upgrade, which a webview can't add headers to, may carry the token as `?access_token=`; no other request may.
+
+The token's role must allow the request's action ([policy table](remote-auth.md#roles-and-the-policy-table)):
+
+- `GET` and `HEAD` are **View**.
+- Every route that changes something is placed in one table (`remote_core::RULES`) as **Steer**, **Answer**, **Merge** or **Admin**. Accounts, credentials, dispatch, Projects' settings, repos, triggers, personas, setup and updates are Admin; decisions and memory proposals are Answer; PR actions are Merge; tasks, messages, terminals, side chats, artifacts and issue drafts are Steer.
+- A change no row names is **Admin**: a new route is admin-only until it is placed.
+
+Refusals are `401` (no or bad token) and `403` (role too low), with `{"error": {"code", "message"}}`.
+
+## Secrets
+
+A core keeps every secret in AWS Secrets Manager instead of the Keychain (`secrets::SecretsManager`, through the `aws` CLI and the instance role). The service names don't change: `quark/accounts/<id>/host-token` is secret `quark/<data plane>/accounts/<id>/host-token`, so the core's role, scoped to `quark/<data plane>/*`, reaches only its own data plane's secrets.
+New secrets are encrypted with the data plane's KMS key and tagged `quark:data-plane`. Values go to the CLI on stdin, never its command line. Reads are cached for a minute.
+
+## Registration, heartbeat and epoch
+
+- **Key.** On first start the core makes an Ed25519 key and keeps it as `quark/core/signing-key`. It never leaves the data plane.
+- **Registration.** If `<home>/remote/registered.json` is missing, the core reads `quark/core/registration-code` (written by whoever deployed the data plane), registers its public key and address with the control plane, records the org, and deletes the code.
+- **Heartbeat.** Every minute: address, version, epoch and node count, signed with a 5-minute `core` token.
+- **Epoch.** `<home>/remote/epoch` rises on every start and is reported by `GET /v1/remote`. A client that sees it change re-reads state instead of trusting its event cursor, since a restore from Litestream can lose the last second of the log.
+
+## Durability (D-B)
+
+The core's SQLite databases are streamed to the data plane's S3 prefix by Litestream, a sidecar that runs beside quarkd on the instance. On a new instance, the boot script restores them before quarkd starts. The instance runs in an Auto Scaling group of one. The deploy templates set this up (see `deploy/aws`).
+
+## Not yet
+
+- Nodes dialling in over the relay (next), and the node count in the heartbeat.
+- Auditing each request's user in the event log (the claims are on the request already).
+- Waking a stopped core from the control plane.

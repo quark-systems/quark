@@ -25,7 +25,10 @@ quark-persona.workspace = true
 quark-coordinator.workspace = true
 quark-eventlog.workspace = true
 quark-transcript.workspace = true
+quark-auth.workspace = true
 toml = "0.9"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+url = "2"
 quark-triggers.workspace = true
 quark-verify.workspace = true
 anyhow.workspace = true

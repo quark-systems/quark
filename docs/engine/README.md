@@ -16,3 +16,4 @@ It was built slice by slice beside firstmate, the bash engine Quark drove before
 - [Remote workers](remote-workers.md) (Phase 6, proposed): workers on SSH and boxd machines, driven by the local quarkd.
 - [Remote auth](remote-auth.md) (Phase 6): the tokens, keys and role policy between people, the control plane, cores and nodes.
 - [The control plane](remote-control-plane.md) (Phase 6): sign-in, orgs, roles, the data-plane registry and the tokens for one data plane.
+- [quarkd as a data-plane core](remote-core.md) (Phase 6): the public, token-checked API, the route policy, Secrets Manager, registration and heartbeat.

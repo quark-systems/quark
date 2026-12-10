@@ -44,7 +44,7 @@ use time::OffsetDateTime;
 use crate::credentials::{self, Credentials};
 use crate::harness::{self, pool_name_ok, Harness, HarnessRegistry};
 use crate::now_rfc3339;
-use crate::secrets::{Keychain, SecretStore};
+use crate::secrets::SecretStore;
 use crate::store::{
     default_account_id, AccountRow, AccountState, Store, StoreError, KEYCHAIN_PREFIX,
 };
@@ -296,7 +296,7 @@ impl Accounts {
         quota: Arc<dyn QuotaReader>,
         forwarded: &'static [&'static str],
     ) -> Self {
-        let secrets: Arc<dyn SecretStore> = Arc::new(Keychain::default());
+        let secrets: Arc<dyn SecretStore> = Arc::new(crate::secrets::default_store());
         Self {
             credentials: Arc::new(Credentials::new(store.clone(), secrets.clone())),
             store,

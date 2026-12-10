@@ -117,7 +117,7 @@ impl NativeSupervision {
             .await?
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_hosts(Arc::new(places.clone()))
-            .with_secrets(Arc::new(crate::secrets::Keychain::default()))
+            .with_secrets(Arc::new(crate::secrets::default_store()))
             .with_memory(Arc::new(crate::beads::WorkerMemory::new(
                 std::env::var_os("QUARK_BD").map(Into::into),
                 config.home.clone(),

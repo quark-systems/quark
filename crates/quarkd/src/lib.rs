@@ -58,6 +58,7 @@ pub mod project_sources;
 pub mod projector;
 pub mod provision;
 pub mod recovery;
+pub mod remote_core;
 pub mod sandbox;
 pub mod secrets;
 pub mod sessions;
@@ -129,6 +130,17 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             migrated.to
         );
     }
+    // A core keeps secrets in its data plane's Secrets Manager path; chosen
+    // before anything reads one.
+    if let Some(r) = &config.remote {
+        r.check()?;
+        secrets::use_secrets_manager(secrets::SecretsManager::new(
+            &r.region,
+            &r.data_plane,
+            r.kms_key.clone(),
+        ))
+        .map_err(|e| anyhow::anyhow!(e))?;
+    }
     native_worktrees::use_home(&config.home);
     std::fs::create_dir_all(config.home.join("logs"))
         .with_context(|| format!("creating {}", config.home.display()))?;
@@ -139,7 +151,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // every-host items earlier builds read move to their owners first.
     let credentials = Arc::new(credentials::Credentials::new(
         store.clone(),
-        Arc::new(crate::secrets::Keychain::default()),
+        Arc::new(crate::secrets::default_store()),
     ));
     if cfg!(target_os = "macos") {
         let projects: Vec<String> = store
@@ -533,6 +545,37 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
     let memory_triage_task = api::spawn_memory_triage(state.clone());
+    let mut remote_tasks = Vec::new();
+    if let Some(r) = config.remote.clone() {
+        let http = reqwest::Client::builder()
+            .user_agent(concat!("quarkd/", env!("CARGO_PKG_VERSION")))
+            .timeout(std::time::Duration::from_secs(20))
+            .build()?;
+        let core = Arc::new(
+            remote_core::Core::start(
+                r.clone(),
+                &config.home,
+                &secrets::default_store(),
+                http.clone(),
+            )
+            .await
+            .context("starting as a data-plane core")?,
+        );
+        let auth = Arc::new(remote_core::Auth::new(&r, http));
+        if let Err(e) = auth.refresh().await {
+            tracing::warn!(error = %format!("{e:#}"), "control plane keys not fetched yet; will retry on first token");
+        }
+        let public =
+            remote_core::public_router(api::router(state.clone()), auth, core.info.clone());
+        remote_tasks.push(core.clone().spawn_heartbeats());
+        remote_tasks.push(tokio::spawn(async move {
+            if let Err(e) =
+                remote_core::serve_public(r.public_listen, public, shutdown_signal()).await
+            {
+                tracing::error!(error = %format!("{e:#}"), "core API stopped");
+            }
+        }));
+    }
     let mut app = api::router(state);
     if let Some(n) = &native {
         app = app.nest(native::WORKER_PREFIX, n.worker_router());
@@ -547,6 +590,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await?;
+    for t in remote_tasks {
+        t.abort();
+    }
     projector_task.abort();
     outbox_task.abort();
     prompts_task.abort();

@@ -87,7 +87,7 @@ pub fn account_readings(config: &Config) -> Vec<Arc<dyn LocalReading>> {
 /// the API key kept for it in the Keychain when there is one.
 pub fn bob_usage(home: &std::path::Path, user_home: Option<&std::path::Path>) -> BobUsage {
     BobUsage::for_home(home, user_home).with_secrets(
-        Arc::new(crate::secrets::Keychain::default()),
+        Arc::new(crate::secrets::default_store()),
         crate::accounts::key_service(&crate::store::default_account_id(
             quark_dispatch::local::bob::PROVIDER,
         )),
@@ -96,7 +96,7 @@ pub fn bob_usage(home: &std::path::Path, user_home: Option<&std::path::Path>) ->
 
 pub fn kiro_usage(home: &std::path::Path) -> KiroUsage {
     KiroUsage::for_home(home).with_secrets(
-        Arc::new(crate::secrets::Keychain::default()),
+        Arc::new(crate::secrets::default_store()),
         crate::accounts::key_service(&crate::store::default_account_id(
             quark_dispatch::local::kiro::PROVIDER,
         )),

@@ -237,7 +237,7 @@ impl KeySource for KeychainKey {
             return Ok(k);
         }
         use quark_supervisor::Secrets;
-        crate::secrets::Keychain::default()
+        crate::secrets::default_store()
             .get(boxd::KEY_SERVICE)
             .await
             .map_err(CoreError::NotFound)

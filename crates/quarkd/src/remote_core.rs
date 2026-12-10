@@ -1,0 +1,677 @@
+//! quarkd as a data-plane core (`docs/engine/remote-core.md`).
+//!
+//! A core is the same daemon with a second, public listener: the API the app
+//! uses, behind the load balancer, where every request carries a person's
+//! token from the control plane (`docs/engine/remote-auth.md`). The
+//! loopback listener is unchanged and stays the only way in for workers,
+//! hooks and the coordinator's hands, which reach it through the relay.
+//!
+//! The core also keeps its own signing key in the data plane's secret
+//! store, registers with the control plane once, and sends a heartbeat
+//! every minute with a token it signs itself (CRED-1: no secret of the
+//! tenant leaves the data plane).
+
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use axum::extract::{Request, State};
+use axum::http::{header, Method, StatusCode};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use quark_auth::policy::allows;
+use quark_auth::{Action, AuthError, Claims, Issuer, Jwks, KeyPair, TokenKind, Verifier};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use crate::secrets::SecretStore;
+
+/// The core's signing key, in the data plane's own secret store.
+pub const KEY_SERVICE: &str = "quark/core/signing-key";
+/// Written by whoever deployed the data plane; spent on registration.
+pub const REGISTRATION_SERVICE: &str = "quark/core/registration-code";
+const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+/// An unknown `kid` refetches the control plane's keys at most this often.
+const JWKS_REFETCH: Duration = Duration::from_secs(60);
+
+/// How this quarkd runs as a core (`quarkd serve --role core`).
+#[derive(Debug, Clone)]
+pub struct RemoteConfig {
+    /// Where the load balancer reaches the public API.
+    pub public_listen: SocketAddr,
+    pub data_plane: String,
+    /// The control plane's URL; also the issuer of people's tokens.
+    pub control_plane: String,
+    /// The https URL clients reach this core at, given to the control plane.
+    pub address: String,
+    pub region: String,
+    /// The data plane's KMS key for new secrets.
+    pub kms_key: Option<String>,
+}
+
+impl RemoteConfig {
+    pub fn check(&self) -> anyhow::Result<()> {
+        for (what, u) in [
+            ("control plane", &self.control_plane),
+            ("address", &self.address),
+        ] {
+            let url = url::Url::parse(u).with_context(|| format!("{what} URL {u}"))?;
+            if url.scheme() != "https" {
+                anyhow::bail!("the {what} URL must be https: {u}");
+            }
+        }
+        if self.data_plane.is_empty() || self.region.is_empty() {
+            anyhow::bail!("a core needs its data plane id and region");
+        }
+        Ok(())
+    }
+
+    fn core_issuer(&self) -> String {
+        format!("quark-core:{}", self.data_plane)
+    }
+}
+
+// ---- which action a request is ------------------------------------------
+
+/// One row of the route policy: requests with one of `methods` whose path
+/// matches `path` (`{x}` is any one segment, a trailing `*` any rest) need
+/// `action`.
+struct Rule {
+    methods: &'static [&'static str],
+    path: &'static str,
+    action: Action,
+}
+
+const W: &[&str] = &["POST", "PUT", "PATCH", "DELETE"];
+const POST: &[&str] = &["POST"];
+
+/// Every route that changes something, read top to bottom, first match
+/// wins. A read (`GET`, `HEAD`) is [`Action::View`]. A change no row
+/// names needs [`Action::Admin`]: a new route is admin-only until it is
+/// placed here.
+const RULES: &[Rule] = &[
+    // Reads that are POSTs.
+    rule(POST, "/v1/terminals/{id}/snapshot", Action::View),
+    // Who and what the data plane trusts, and how it runs: admin.
+    rule(W, "/v1/accounts*", Action::Admin),
+    rule(W, "/v1/projects/{id}/github-token", Action::Admin),
+    rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
+    rule(W, "/v1/dispatch/defaults", Action::Admin),
+    rule(W, "/v1/harness-defaults", Action::Admin),
+    rule(W, "/v1/harnesses:validate", Action::Admin),
+    rule(W, "/v1/imports/*", Action::Admin),
+    rule(W, "/v1/personas/*", Action::Admin),
+    rule(W, "/v1/projects/{id}/persona", Action::Admin),
+    rule(W, "/v1/preferences", Action::Admin),
+    rule(W, "/v1/projects/{id}/repos*", Action::Admin),
+    rule(W, "/v1/projects/{id}/settings", Action::Admin),
+    rule(W, "/v1/projects/{id}/triggers/*", Action::Admin),
+    rule(W, "/v1/projects/{id}/away/policy", Action::Admin),
+    rule(W, "/v1/projects/{id}/beads:setup", Action::Admin),
+    rule(W, "/v1/projects/{id}/beads/sync-rules", Action::Admin),
+    rule(W, "/v1/rules/*", Action::Admin),
+    rule(W, "/v1/setup/*", Action::Admin),
+    rule(W, "/v1/update/*", Action::Admin),
+    rule(W, "/v1/coordinators/{id}/agent", Action::Admin),
+    rule(W, "/v1/projects", Action::Admin),
+    rule(W, "/v1/projects/{id}", Action::Admin),
+    // Answering for the team.
+    rule(POST, "/v1/decisions/{id}", Action::Answer),
+    rule(
+        POST,
+        "/v1/projects/{id}/memory/proposals/{p}",
+        Action::Answer,
+    ),
+    // Landing work.
+    rule(POST, "/v1/pull-requests/{id}", Action::Merge),
+    // Doing the work.
+    rule(W, "/v1/pull-requests/{id}/comments", Action::Steer),
+    rule(W, "/v1/tasks/{id}", Action::Steer),
+    rule(W, "/v1/tasks/{id}/messages", Action::Steer),
+    rule(W, "/v1/projects/{id}/tasks:clear", Action::Steer),
+    rule(W, "/v1/coordinators/{id}", Action::Steer),
+    rule(W, "/v1/coordinators/{id}/messages*", Action::Steer),
+    rule(W, "/v1/terminals/{id}/input", Action::Steer),
+    rule(W, "/v1/terminals/{id}/resize", Action::Steer),
+    rule(W, "/v1/projects/{id}/side-chats", Action::Steer),
+    rule(W, "/v1/side-chats/*", Action::Steer),
+    rule(W, "/v1/projects/{id}/artifacts*", Action::Steer),
+    rule(W, "/v1/projects/{id}/attachments", Action::Steer),
+    rule(W, "/v1/projects/{id}/inbox", Action::Steer),
+    rule(W, "/v1/projects/{id}/issue-drafts", Action::Steer),
+    rule(W, "/v1/issue-drafts/*", Action::Steer),
+    rule(W, "/v1/projects/{id}/beads:sync", Action::Steer),
+    rule(W, "/v1/projects/{id}/beads/memories/{key}", Action::Steer),
+    rule(W, "/v1/projects/{id}/memory/{entry}", Action::Steer),
+    rule(W, "/v1/collections*", Action::Steer),
+];
+
+const fn rule(methods: &'static [&'static str], path: &'static str, action: Action) -> Rule {
+    Rule {
+        methods,
+        path,
+        action,
+    }
+}
+
+fn path_matches(pattern: &str, path: &str) -> bool {
+    let (pattern, rest_ok) = match pattern.strip_suffix('*') {
+        Some(p) => (p, true),
+        None => (pattern, false),
+    };
+    let mut want = pattern.split('/');
+    let mut got = path.split('/');
+    loop {
+        match (want.next(), got.next()) {
+            (None, None) => return true,
+            (None, Some(_)) => return rest_ok,
+            (Some(w), None) => return rest_ok && w.is_empty(),
+            (Some(w), Some(g)) => {
+                let last = rest_ok && want.clone().next().is_none();
+                let ok = if w.starts_with('{') && w.ends_with('}') {
+                    !g.is_empty()
+                } else if last {
+                    g.starts_with(w)
+                } else {
+                    w == g
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+/// The action a request needs.
+pub fn action_for(method: &Method, path: &str) -> Action {
+    if method == Method::GET || method == Method::HEAD {
+        return Action::View;
+    }
+    RULES
+        .iter()
+        .find(|r| r.methods.contains(&method.as_str()) && path_matches(r.path, path))
+        .map(|r| r.action)
+        .unwrap_or(Action::Admin)
+}
+
+// ---- checking people's tokens -----------------------------------------------
+
+/// Checks people's tokens against the control plane's keys.
+pub struct Auth {
+    control_plane: String,
+    data_plane: String,
+    jwks: RwLock<Jwks>,
+    fetched: Mutex<Option<Instant>>,
+    http: reqwest::Client,
+}
+
+impl Auth {
+    pub fn new(cfg: &RemoteConfig, http: reqwest::Client) -> Self {
+        Self {
+            control_plane: cfg.control_plane.trim_end_matches('/').into(),
+            data_plane: cfg.data_plane.clone(),
+            jwks: RwLock::new(Jwks::default()),
+            fetched: Mutex::new(None),
+            http,
+        }
+    }
+
+    /// For tests: trust these keys and never fetch.
+    pub fn with_keys(control_plane: &str, data_plane: &str, jwks: Jwks) -> Self {
+        Self {
+            control_plane: control_plane.into(),
+            data_plane: data_plane.into(),
+            jwks: RwLock::new(jwks),
+            fetched: Mutex::new(Some(Instant::now() + Duration::from_secs(1 << 30))),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    fn verifier(&self) -> Verifier {
+        Verifier {
+            issuer: self.control_plane.clone(),
+            audience: self.data_plane.clone(),
+            kind: TokenKind::User,
+            jwks: self.jwks.read().unwrap().clone(),
+        }
+    }
+
+    pub async fn verify(&self, token: &str) -> Result<Claims, AuthError> {
+        match self.verifier().verify(token, OffsetDateTime::now_utc()) {
+            Err(AuthError::UnknownKey) if self.may_refetch() => {
+                if let Err(e) = self.refresh().await {
+                    tracing::warn!(error = %format!("{e:#}"), "could not fetch the control plane's keys");
+                }
+                self.verifier().verify(token, OffsetDateTime::now_utc())
+            }
+            other => other,
+        }
+    }
+
+    fn may_refetch(&self) -> bool {
+        let mut at = self.fetched.lock().unwrap();
+        match *at {
+            Some(t) if t.elapsed() < JWKS_REFETCH || t > Instant::now() => false,
+            _ => {
+                *at = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    pub async fn refresh(&self) -> anyhow::Result<()> {
+        let jwks: Jwks = self
+            .http
+            .get(format!("{}/.well-known/jwks.json", self.control_plane))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        *self.jwks.write().unwrap() = jwks;
+        Ok(())
+    }
+}
+
+/// The token on a request: the `Authorization` header, or for a WebSocket
+/// upgrade (which a webview can't add headers to) an `access_token` query
+/// parameter.
+fn token_of(req: &Request) -> Option<String> {
+    if let Some(t) = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+    {
+        return Some(t.trim().to_string());
+    }
+    let upgrade = req
+        .headers()
+        .get(header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    if !upgrade {
+        return None;
+    }
+    url::form_urlencoded::parse(req.uri().query()?.as_bytes())
+        .find(|(k, _)| k == "access_token")
+        .map(|(_, v)| v.into_owned())
+}
+
+fn refuse(status: StatusCode, code: &str, message: &str) -> Response {
+    let mut r = (
+        status,
+        Json(json!({"error": {"code": code, "message": message}})),
+    )
+        .into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        r.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, "Bearer".parse().expect("valid"));
+    }
+    r
+}
+
+/// Paths the load balancer may call without a token.
+const OPEN: &[&str] = &["/v1/health"];
+
+/// The public listener's gate: a valid token for this data plane whose
+/// role allows what the request does.
+pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    if req.method() == Method::OPTIONS
+        || (req.method() == Method::GET && OPEN.contains(&path.as_str()))
+    {
+        return next.run(req).await;
+    }
+    let Some(token) = token_of(&req) else {
+        return refuse(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "missing bearer token",
+        );
+    };
+    let claims = match auth.verify(&token).await {
+        Ok(c) => c,
+        Err(e) => return refuse(StatusCode::UNAUTHORIZED, "unauthorized", &e.to_string()),
+    };
+    let action = action_for(req.method(), &path);
+    let Some(role) = claims.role else {
+        return refuse(StatusCode::UNAUTHORIZED, "unauthorized", "no role");
+    };
+    if !allows(role, action) {
+        tracing::info!(user = %claims.sub, ?role, ?action, %path, "refused for role");
+        return refuse(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "not allowed for your role",
+        );
+    }
+    req.extensions_mut().insert(claims);
+    next.run(req).await
+}
+
+/// The public API: the app's routes, each behind [`require`], plus
+/// `GET /v1/remote` (this core's data plane and epoch). Never the worker
+/// or coordinator routes.
+pub fn public_router(api: axum::Router, auth: Arc<Auth>, info: CoreInfo) -> axum::Router {
+    let info = Arc::new(info);
+    api.route(
+        "/v1/remote",
+        axum::routing::get(move || {
+            let info = info.clone();
+            async move { Json((*info).clone()) }
+        }),
+    )
+    .layer(axum::middleware::from_fn_with_state(auth, require))
+}
+
+// ---- the core's identity -------------------------------------------------------
+
+/// What `GET /v1/remote` reports. The epoch rises on every start, so a
+/// client that sees it change re-reads state instead of trusting its
+/// event cursor (a restore can lose the last second of the log).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CoreInfo {
+    pub data_plane: String,
+    pub org: String,
+    pub control_plane: String,
+    pub epoch: u64,
+    pub version: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Registered {
+    data_plane: String,
+    org: String,
+    control_plane: String,
+}
+
+/// This core: its key, its org, and the client it talks to the control
+/// plane with.
+pub struct Core {
+    cfg: RemoteConfig,
+    issuer: Issuer,
+    pub info: CoreInfo,
+    http: reqwest::Client,
+}
+
+fn remote_dir(home: &Path) -> PathBuf {
+    home.join("remote")
+}
+
+/// Bump and return the epoch kept in `<home>/remote/epoch`.
+fn next_epoch(home: &Path) -> anyhow::Result<u64> {
+    let p = remote_dir(home).join("epoch");
+    let n = std::fs::read_to_string(&p)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+        + 1;
+    std::fs::write(&p, n.to_string())?;
+    Ok(n)
+}
+
+impl Core {
+    /// Load or make the signing key, register once, and bump the epoch.
+    pub async fn start(
+        cfg: RemoteConfig,
+        home: &Path,
+        secrets: &impl SecretStore,
+        http: reqwest::Client,
+    ) -> anyhow::Result<Self> {
+        std::fs::create_dir_all(remote_dir(home))?;
+        let key = match secrets.get(KEY_SERVICE).await {
+            Ok(s) => KeyPair::from_secret(&s).context("the core's signing key")?,
+            Err(_) => {
+                let k = KeyPair::generate()?;
+                secrets
+                    .set(KEY_SERVICE, &k.to_secret())
+                    .await
+                    .map_err(|e| anyhow::anyhow!("keeping the core's signing key: {e}"))?;
+                tracing::info!(kid = k.kid(), "made the core's signing key");
+                k
+            }
+        };
+        let issuer = Issuer::new(cfg.core_issuer(), key);
+        let state_file = remote_dir(home).join("registered.json");
+        let registered: Registered = match std::fs::read(&state_file) {
+            Ok(b) => serde_json::from_slice(&b).context("reading registered.json")?,
+            Err(_) => {
+                let r = register(&cfg, &issuer, secrets, &http).await?;
+                std::fs::write(&state_file, serde_json::to_vec_pretty(&r)?)?;
+                // Spent either way; the core's role may not be allowed to
+                // delete it, which is fine.
+                let _ = secrets.delete(REGISTRATION_SERVICE).await;
+                r
+            }
+        };
+        if registered.data_plane != cfg.data_plane {
+            anyhow::bail!(
+                "this home is registered as {}, not {}",
+                registered.data_plane,
+                cfg.data_plane
+            );
+        }
+        let info = CoreInfo {
+            data_plane: cfg.data_plane.clone(),
+            org: registered.org,
+            control_plane: cfg.control_plane.clone(),
+            epoch: next_epoch(home)?,
+            version: env!("CARGO_PKG_VERSION").into(),
+        };
+        Ok(Self {
+            cfg,
+            issuer,
+            info,
+            http,
+        })
+    }
+
+    /// One heartbeat to the control plane.
+    pub async fn heartbeat(&self, nodes: i32) -> anyhow::Result<()> {
+        let token = self.issuer.core(
+            &self.cfg.data_plane,
+            self.cfg.control_plane.trim_end_matches('/'),
+            &self.info.org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )?;
+        self.http
+            .post(format!(
+                "{}/v1/data-planes/{}/heartbeat",
+                self.cfg.control_plane.trim_end_matches('/'),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(token)
+            .json(&json!({
+                "address": self.cfg.address,
+                "version": self.info.version,
+                "epoch": self.info.epoch as i64,
+                "nodes": nodes,
+            }))
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Heartbeat every minute until dropped.
+    pub fn spawn_heartbeats(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                if let Err(e) = self.heartbeat(0).await {
+                    tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
+                }
+                tokio::time::sleep(HEARTBEAT_EVERY).await;
+            }
+        })
+    }
+}
+
+async fn register(
+    cfg: &RemoteConfig,
+    issuer: &Issuer,
+    secrets: &impl SecretStore,
+    http: &reqwest::Client,
+) -> anyhow::Result<Registered> {
+    let code = secrets.get(REGISTRATION_SERVICE).await.map_err(|e| {
+        anyhow::anyhow!("this core has not registered and has no registration code ({e})")
+    })?;
+    #[derive(Deserialize)]
+    struct Answer {
+        data_plane: String,
+        org: String,
+    }
+    let res = http
+        .post(format!(
+            "{}/v1/data-planes/{}/register",
+            cfg.control_plane.trim_end_matches('/'),
+            cfg.data_plane
+        ))
+        .json(&json!({
+            "code": code,
+            "jwk": issuer.key().public(),
+            "address": cfg.address,
+            "version": env!("CARGO_PKG_VERSION"),
+        }))
+        .send()
+        .await
+        .context("reaching the control plane")?;
+    if !res.status().is_success() {
+        anyhow::bail!(
+            "the control plane refused registration ({}): {}",
+            res.status(),
+            res.text().await.unwrap_or_default()
+        );
+    }
+    let a: Answer = res.json().await?;
+    tracing::info!(data_plane = %a.data_plane, org = %a.org, "registered with the control plane");
+    Ok(Registered {
+        data_plane: a.data_plane,
+        org: a.org,
+        control_plane: cfg.control_plane.clone(),
+    })
+}
+
+/// Serve the public API until `shutdown`.
+pub async fn serve_public(
+    listen: SocketAddr,
+    router: axum::Router,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+) -> anyhow::Result<()> {
+    let listener = tokio::net::TcpListener::bind(listen)
+        .await
+        .with_context(|| format!("binding {listen}"))?;
+    tracing::info!(addr = %listener.local_addr()?, "core API listening");
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_are_views_and_unknown_changes_are_admin() {
+        assert_eq!(action_for(&Method::GET, "/v1/accounts"), Action::View);
+        assert_eq!(action_for(&Method::GET, "/v1/events"), Action::View);
+        assert_eq!(action_for(&Method::POST, "/v1/brand-new"), Action::Admin);
+        assert_eq!(action_for(&Method::DELETE, "/v1/whatever/x"), Action::Admin);
+    }
+
+    #[test]
+    fn every_changing_route_is_placed() {
+        use Action::*;
+        let cases: &[(&str, &str, Action)] = &[
+            ("POST", "/v1/accounts", Admin),
+            ("PUT", "/v1/accounts/a1/host-token", Admin),
+            ("POST", "/v1/accounts/a1/disable", Admin),
+            ("PUT", "/v1/projects/p1/github-token", Admin),
+            ("PATCH", "/v1/projects/p1/settings", Admin),
+            ("PUT", "/v1/projects/p1/dispatch", Admin),
+            ("POST", "/v1/projects/p1/dispatch:test", Admin),
+            ("POST", "/v1/projects/p1/dispatch:reset", Admin),
+            ("PUT", "/v1/dispatch/defaults", Admin),
+            ("PUT", "/v1/harness-defaults", Admin),
+            ("POST", "/v1/harnesses:validate", Admin),
+            ("POST", "/v1/imports/firstmate", Admin),
+            ("PUT", "/v1/personas/default", Admin),
+            ("PUT", "/v1/projects/p1/persona", Admin),
+            ("PATCH", "/v1/preferences", Admin),
+            ("POST", "/v1/projects/p1/repos", Admin),
+            ("DELETE", "/v1/projects/p1/repos/web", Admin),
+            ("PUT", "/v1/projects/p1/triggers/r1", Admin),
+            ("PUT", "/v1/projects/p1/away/policy", Admin),
+            ("POST", "/v1/projects/p1/beads:setup", Admin),
+            ("PUT", "/v1/projects/p1/beads/sync-rules", Admin),
+            ("POST", "/v1/rules/r1/decisions", Admin),
+            ("POST", "/v1/setup/s1", Admin),
+            ("POST", "/v1/update/install", Admin),
+            ("PUT", "/v1/coordinators/c1/agent", Admin),
+            ("POST", "/v1/projects", Admin),
+            ("DELETE", "/v1/projects/p1", Admin),
+            ("POST", "/v1/decisions/d1", Answer),
+            ("POST", "/v1/projects/p1/memory/proposals/m1", Answer),
+            ("POST", "/v1/pull-requests/pr1", Merge),
+            ("POST", "/v1/pull-requests/pr1/comments", Steer),
+            ("POST", "/v1/tasks/t1", Steer),
+            ("POST", "/v1/tasks/t1/messages", Steer),
+            ("POST", "/v1/projects/p1/tasks:clear", Steer),
+            ("POST", "/v1/coordinators/c1", Steer),
+            ("POST", "/v1/coordinators/c1/messages", Steer),
+            ("PATCH", "/v1/coordinators/c1/messages/m1", Steer),
+            ("POST", "/v1/terminals/t1/input", Steer),
+            ("POST", "/v1/terminals/t1/resize", Steer),
+            ("POST", "/v1/terminals/t1/snapshot", View),
+            ("POST", "/v1/projects/p1/side-chats", Steer),
+            ("POST", "/v1/side-chats/s1/briefs/b1", Steer),
+            ("POST", "/v1/projects/p1/artifacts", Steer),
+            ("POST", "/v1/projects/p1/artifacts/a1/comments/c1", Steer),
+            ("POST", "/v1/projects/p1/attachments", Steer),
+            ("POST", "/v1/projects/p1/inbox", Steer),
+            ("POST", "/v1/projects/p1/issue-drafts", Steer),
+            ("PUT", "/v1/issue-drafts/i1", Steer),
+            ("POST", "/v1/projects/p1/beads:sync", Steer),
+            ("DELETE", "/v1/projects/p1/beads/memories/k", Steer),
+            ("POST", "/v1/projects/p1/memory/e1", Steer),
+            ("PATCH", "/v1/collections/c1", Steer),
+        ];
+        for (m, p, want) in cases {
+            let m = Method::from_bytes(m.as_bytes()).unwrap();
+            assert_eq!(action_for(&m, p), *want, "{m} {p}");
+        }
+    }
+
+    #[test]
+    fn patterns_match_whole_segments() {
+        assert!(path_matches("/v1/tasks/{id}", "/v1/tasks/t1"));
+        assert!(!path_matches("/v1/tasks/{id}", "/v1/tasks/t1/x"));
+        assert!(!path_matches("/v1/tasks/{id}", "/v1/tasks/"));
+        assert!(path_matches("/v1/accounts*", "/v1/accounts"));
+        assert!(path_matches("/v1/accounts*", "/v1/accounts/a/key"));
+        assert!(!path_matches(
+            "/v1/projects/{id}",
+            "/v1/projects/p1/github-token"
+        ));
+        assert!(path_matches(
+            "/v1/projects/{id}/dispatch*",
+            "/v1/projects/p/dispatch:test"
+        ));
+        assert!(!path_matches("/v1/update/*", "/v1/updates"));
+    }
+
+    #[test]
+    fn the_epoch_rises_on_every_start() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(remote_dir(dir.path())).unwrap();
+        assert_eq!(next_epoch(dir.path()).unwrap(), 1);
+        assert_eq!(next_epoch(dir.path()).unwrap(), 2);
+    }
+}

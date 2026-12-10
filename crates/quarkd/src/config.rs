@@ -22,6 +22,9 @@ pub struct Config {
     pub quota_refresh_interval: Duration,
     /// User-level memory directory; `<home>/memory` when unset.
     pub user_memory: Option<PathBuf>,
+    /// Run as a data-plane core: a public, token-checked API beside the
+    /// loopback one, secrets in Secrets Manager (`docs/engine/remote-core.md`).
+    pub remote: Option<crate::remote_core::RemoteConfig>,
 }
 
 impl Config {

@@ -1871,6 +1871,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "notify",
+ "quark-auth",
  "quark-backends",
  "quark-coordinator",
  "quark-core",
@@ -1890,6 +1891,7 @@ dependencies = [
  "quark-verify",
  "quark-worker",
  "quark-worktree",
+ "reqwest",
  "rusqlite",
  "semver",
  "serde",
@@ -1907,6 +1909,7 @@ dependencies = [
  "tracing",
  "tracing-appender",
  "tracing-subscriber",
+ "url",
  "utoipa",
  "uuid",
 ]
