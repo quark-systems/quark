@@ -7,6 +7,12 @@ Description: >-
   Every request still needs a short-lived token (docs/engine/remote-auth.md).
 
 Parameters:
+  CloudFrontPrefixList:
+    Type: String
+    AllowedPattern: "pl-[0-9a-f]+"
+    Description: >-
+      The region's com.amazonaws.global.cloudfront.origin-facing prefix list;
+      a VPC origin reaches the ALB from those addresses.
   Name:
     Type: String
     Default: quark
@@ -58,7 +64,7 @@ Resources:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          CidrIp: { "Fn::ImportValue": !Sub "${Name}-vpc-cidr" }
+          SourcePrefixListId: !Ref CloudFrontPrefixList
           Description: CloudFront VPC origin (and nothing without the origin header)
 
   Alb:

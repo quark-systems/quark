@@ -6,12 +6,16 @@
 #   QUARK_AWS_REGION   default us-west-2
 #   QUARK_NAME         prefix of every stack and resource, default quark
 #   QUARK_OWNER        who to tag resources with, default $USER
+#   QUARK_LAUNCH_TAGS  up to two Key=Value tags, comma separated, that the
+#                      account's policies require on new instances, such as
+#                      Environment=dev,Service=quark
 #
 # Secrets never go on a command line: values reach the AWS CLI on stdin
 # (file:///dev/stdin), and stacks read them as Secrets Manager dynamic
 # references.
 
 set -euo pipefail
+shopt -s inherit_errexit 2>/dev/null || true  # bash 4.4+
 
 : "${QUARK_AWS_PROFILE:?set QUARK_AWS_PROFILE to the AWS CLI profile to deploy with}"
 export AWS_PROFILE="$QUARK_AWS_PROFILE"
@@ -29,6 +33,27 @@ die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 # Every stack carries these; CloudFormation copies them to what it makes.
 TAGS=("quark:stack=$NAME" "quark:owner=$OWNER" "quark:managed-by=cloudformation")
+LAUNCH_TAGS=()
+if [ -n "${QUARK_LAUNCH_TAGS:-}" ]; then
+  IFS=, read -r -a LAUNCH_TAGS <<<"$QUARK_LAUNCH_TAGS"
+  [ "${#LAUNCH_TAGS[@]}" -le 2 ] || die "QUARK_LAUNCH_TAGS takes at most two tags"
+  TAGS+=("${LAUNCH_TAGS[@]}")
+fi
+
+# launch_tag_params: LaunchTag1=... LaunchTag2=... for the data plane stack.
+launch_tag_params() {
+  printf 'LaunchTag1=%s\n' "${LAUNCH_TAGS[0]:-}"
+  printf 'LaunchTag2=%s\n' "${LAUNCH_TAGS[1]:-}"
+}
+
+# launch_tag_spec: extra Tags entries for `ec2 run-instances` shorthand.
+launch_tag_spec() {
+  local t out=""
+  for t in ${LAUNCH_TAGS[@]+"${LAUNCH_TAGS[@]}"}; do
+    out="$out,{Key=${t%%=*},Value=${t#*=}}"
+  done
+  printf '%s' "$out"
+}
 
 # deploy STACK TEMPLATE [Key=Value ...]
 deploy() {

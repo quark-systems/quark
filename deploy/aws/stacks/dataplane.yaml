@@ -63,6 +63,18 @@ Parameters:
     Default: "false"
     AllowedValues: ["true", "false"]
     Description: Hibernation needs an encrypted root volume larger than RAM (AWS-6 spike).
+  LaunchTag1:
+    Type: String
+    Default: ""
+    AllowedPattern: "([A-Za-z][A-Za-z0-9 _.:/+@-]*=[A-Za-z0-9 _.:/+@-]*)?"
+    Description: >-
+      Key=Value tag the core and every node carry from launch, for an
+      organization's policies that require tags on RunInstances.
+  LaunchTag2:
+    Type: String
+    Default: ""
+    AllowedPattern: "([A-Za-z][A-Za-z0-9 _.:/+@-]*=[A-Za-z0-9 _.:/+@-]*)?"
+    Description: A second such tag.
   NodeCount:
     Type: Number
     Default: 1
@@ -72,6 +84,8 @@ Parameters:
 
 Conditions:
   HasNodeAmi: !Not [!Equals [!Ref NodeAmi, ""]]
+  HasLaunchTag1: !Not [!Equals [!Ref LaunchTag1, ""]]
+  HasLaunchTag2: !Not [!Equals [!Ref LaunchTag2, ""]]
 
 Resources:
   Key:
@@ -154,7 +168,7 @@ Resources:
           FromPort: 8444
           ToPort: 8444
           SourceSecurityGroupId: !Ref NodeSg
-          Description: this data plane's nodes dialling in
+          Description: nodes of this data plane dialling in
       SecurityGroupEgress:
         - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "AWS APIs, control plane, forges" }
         - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: package mirrors }
@@ -339,6 +353,27 @@ Resources:
               - { Key: Name, Value: !Sub "${Name}-${Slug}-core" }
               - { Key: "quark:data-plane", Value: !Ref DataPlaneId }
               - { Key: "quark:role", Value: core }
+              - !If
+                - HasLaunchTag1
+                - { Key: !Select [0, !Split ["=", !Ref LaunchTag1]], Value: !Select [1, !Split ["=", !Ref LaunchTag1]] }
+                - !Ref AWS::NoValue
+              - !If
+                - HasLaunchTag2
+                - { Key: !Select [0, !Split ["=", !Ref LaunchTag2]], Value: !Select [1, !Split ["=", !Ref LaunchTag2]] }
+                - !Ref AWS::NoValue
+          - ResourceType: volume
+            Tags:
+              - { Key: Name, Value: !Sub "${Name}-${Slug}-core" }
+              - { Key: "quark:data-plane", Value: !Ref DataPlaneId }
+              - { Key: "quark:role", Value: core }
+              - !If
+                - HasLaunchTag1
+                - { Key: !Select [0, !Split ["=", !Ref LaunchTag1]], Value: !Select [1, !Split ["=", !Ref LaunchTag1]] }
+                - !Ref AWS::NoValue
+              - !If
+                - HasLaunchTag2
+                - { Key: !Select [0, !Split ["=", !Ref LaunchTag2]], Value: !Select [1, !Split ["=", !Ref LaunchTag2]] }
+                - !Ref AWS::NoValue
         UserData:
           Fn::Base64: !Sub
             - |
@@ -379,6 +414,12 @@ Resources:
               ec2:
                 launch_template: ${Name}-${Slug}-node
               EOF
+              # Tags the organization requires at launch go on nodes too.
+              tags=""
+              for t in "${LaunchTag1}" "${LaunchTag2}"; do
+                if [ -n "$t" ]; then tags="$tags    \"${!t%%=*}\": \"${!t#*=}\"\n"; fi
+              done
+              if [ -n "$tags" ]; then printf '  tags:\n%b' "$tags" >> /var/lib/quark/home/backends.yaml; fi
               {
                 echo "hosts:"
                 for i in $(seq 1 ${NodeCount}); do

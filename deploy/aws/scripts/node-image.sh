@@ -41,7 +41,7 @@ trap 'rm -rf "$work"' EXIT
   echo 'sync; poweroff'
 } > "$work/user-data"
 
-tags="ResourceType=instance,Tags=[{Key=Name,Value=$NAME-node-builder},{Key=quark:stack,Value=$NAME},{Key=quark:owner,Value=$OWNER},{Key=quark:role,Value=builder}]"
+tags="ResourceType=instance,Tags=[{Key=Name,Value=$NAME-node-builder},{Key=quark:stack,Value=$NAME},{Key=quark:owner,Value=$OWNER},{Key=quark:role,Value=builder}$(launch_tag_spec)]"
 say "starting a builder from $base"
 builder="$(aws ec2 run-instances --image-id "$base" --instance-type t4g.medium \
   --subnet-id "$subnet" --security-group-ids "$sg" \

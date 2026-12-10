@@ -26,21 +26,29 @@ control_image() {
   repo="$(output "$NAME-control" Repository)"
   tag="$(git -C "$ROOT" rev-parse --short=12 HEAD)"
   say "building quark-control $tag"
-  docker build --platform linux/arm64 -f "$AWS_DIR/control/Dockerfile" -t "$repo:$tag" "$ROOT" >&2
   aws ecr get-login-password | docker login --username AWS --password-stdin "${repo%%/*}" >&2
-  docker push "$repo:$tag" >&2
+  docker buildx build --platform linux/arm64 --provenance=false -f "$AWS_DIR/control/Dockerfile" \
+    -t "$repo:$tag" --push "$ROOT" >&2
   printf '%s' "$tag"
+}
+
+cloudfront_prefix_list() {
+  aws ec2 describe-managed-prefix-lists \
+    --filters Name=prefix-list-name,Values=com.amazonaws.global.cloudfront.origin-facing \
+    --query 'PrefixLists[0].PrefixListId' --output text
 }
 
 control() {
   say "control stack $NAME-control (no tasks yet)"
+  local pl
+  pl="$(cloudfront_prefix_list)"
   local running=0 tag=latest
   if stack_exists "$NAME-control"; then
     running="$(aws ecs describe-services --cluster "$NAME" --services control \
       --query 'services[0].desiredCount' --output text 2>/dev/null || echo 0)"
     [ "$running" = "None" ] && running=0
   fi
-  deploy "$NAME-control" "$STACKS/control.yaml" "Name=$NAME" "DesiredCount=$running"
+  deploy "$NAME-control" "$STACKS/control.yaml" "Name=$NAME" "CloudFrontPrefixList=$pl" "DesiredCount=$running"
   tag="$(control_image)"
 
   # The signing key, made once and kept in Secrets Manager.
@@ -49,12 +57,16 @@ control() {
   if ! aws secretsmanager get-secret-value --secret-id "$secret" --query SecretString \
     --output text | grep -q '\.'; then
     say "making the control plane's signing key"
-    docker run --rm --platform linux/arm64 --entrypoint /usr/local/bin/quark-control \
-      "$(output "$NAME-control" Repository):$tag" keygen | put_secret "$secret"
+    local key
+    key="$(docker run --rm --platform linux/arm64 --entrypoint /usr/local/bin/quark-control \
+      "$(output "$NAME-control" Repository):$tag" keygen)"
+    [ -n "$key" ] || die "quark-control keygen printed nothing"
+    printf '%s' "$key" | put_secret "$secret"
+    unset key
   fi
 
   say "starting quark-control $tag"
-  deploy "$NAME-control" "$STACKS/control.yaml" "Name=$NAME" "DesiredCount=1" "ImageTag=$tag"
+  deploy "$NAME-control" "$STACKS/control.yaml" "Name=$NAME" "CloudFrontPrefixList=$pl" "DesiredCount=1" "ImageTag=$tag"
   say "control plane: $(output "$NAME-control" ControlUrl)"
 }
 
@@ -137,6 +149,7 @@ dataplane() {
   fi
   local prio="${QUARK_LISTENER_PRIORITY:-10}"
   local params=("Name=$NAME" "DataPlaneId=$dp" "Slug=$slug" "ListenerPriority=$prio" "QuarkBundle=$bundle")
+  while IFS= read -r p; do params+=("$p"); done < <(launch_tag_params)
   if [ -n "${QUARK_NODE_AMI:-}" ]; then params+=("NodeAmi=$QUARK_NODE_AMI"); fi
   say "data plane stack $stack (core stopped)"
   deploy "$stack" "$STACKS/dataplane.yaml" "${params[@]}" "CoreRunning=0"

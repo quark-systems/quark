@@ -53,6 +53,9 @@ pub struct Config {
     /// Instance family a [`MachineSpec::cpus`] picks a size in, such as
     /// `m7g`; with `None` the template's type is used.
     pub family: Option<String>,
+    /// Extra tags on every instance and volume, such as the ones an
+    /// organization's policies require at launch.
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 /// What the core checks a knocking instance against.
@@ -213,6 +216,12 @@ impl Backend for Ec2 {
             json!({"Key": "Name", "Value": spec.name}),
             json!({"Key": DATA_PLANE_TAG, "Value": self.config.data_plane}),
         ];
+        for (k, v) in &self.config.tags {
+            if k == "Name" || k.starts_with("quark:") {
+                continue;
+            }
+            tags.push(json!({"Key": k, "Value": v}));
+        }
         for (k, v) in &spec.labels {
             check_label(k)?;
             tags.push(json!({"Key": format!("{LABEL_PREFIX}{k}"), "Value": v}));
@@ -521,6 +530,11 @@ mod tests {
                 core: "core.quark.internal:8444".into(),
                 hibernate: false,
                 family: Some("m7g".into()),
+                tags: [
+                    ("Service".into(), "quark".into()),
+                    ("quark:x".into(), "no".into()),
+                ]
+                .into(),
             },
         );
         (e, fake, nonces)
@@ -588,6 +602,13 @@ mod tests {
         let tags = input["TagSpecifications"][0]["Tags"].to_string();
         assert!(tags.contains(r#""Key":"quark:data-plane","Value":"dp1""#));
         assert!(tags.contains(r#""Key":"quark:label:quark-host","Value":"h1""#));
+        assert!(tags.contains(r#""Key":"Service","Value":"quark""#));
+        assert!(
+            !tags.contains("quark:x"),
+            "extra tags can't use quark's own keys"
+        );
+        let volume = input["TagSpecifications"][1]["Tags"].to_string();
+        assert!(volume.contains(r#""Key":"Service","Value":"quark""#));
     }
 
     #[tokio::test]

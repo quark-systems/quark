@@ -164,6 +164,9 @@ pub struct Ec2Settings {
     /// The `aws` CLI, when not on quarkd's `PATH`.
     #[serde(default)]
     pub cli: Option<String>,
+    /// Extra tags on every node and its volumes.
+    #[serde(default)]
+    pub tags: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -635,6 +638,7 @@ impl WorkerHosts {
                     core: nodes.address.clone(),
                     hibernate: s.hibernate,
                     family: s.family,
+                    tags: s.tags,
                 },
             ));
             let waiting = Arc::new(crate::remote_nodes::DialIns::default());
