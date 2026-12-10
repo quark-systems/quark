@@ -1,9 +1,12 @@
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::Json;
-use quark_systems::{AgentConfigValidation, AgentRole, HarnessInfo, ValidateAgentConfig};
+use quark_systems::{
+    AgentConfigValidation, AgentRole, HarnessInfo, HarnessModelList, ValidateAgentConfig,
+};
 use serde::Deserialize;
 use utoipa::IntoParams;
 
+use super::error::ApiError;
 use super::AppState;
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -30,6 +33,30 @@ pub async fn list(
     Json(state.harnesses.list(q.refresh).await)
 }
 
+/// The models harness `id` offers, for a model picker: its own catalog
+/// (Kiro's `--list-models`, read at most every ten minutes unless
+/// `refresh`) and the models its manifest names. People may still type a
+/// model the list leaves out.
+#[utoipa::path(
+    get,
+    path = "/v1/harnesses/{id}/models",
+    tag = "harnesses",
+    params(("id" = String, Path, description = "Harness id"), HarnessQuery),
+    responses((status = 200, body = HarnessModelList), (status = 404, description = "No such harness"))
+)]
+pub async fn models(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<HarnessQuery>,
+) -> Result<Json<HarnessModelList>, ApiError> {
+    state
+        .harnesses
+        .model_list(&id, q.refresh)
+        .await
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
 /// Check an agent config before it is saved. Problems come back in the body
 /// with `valid: false`, not as an error status, so a picker can show them.
 #[utoipa::path(
@@ -51,7 +78,7 @@ pub async fn validate(
 /// them (event payloads), merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(list, validate))]
+#[openapi(paths(list, models, validate))]
 pub(super) struct Api;
 
 /// This module's routes, merged into the `/v1` router.
@@ -60,4 +87,5 @@ pub(super) fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/harnesses", get(list))
         .route("/v1/harnesses:validate", post(validate))
+        .route("/v1/harnesses/{id}/models", get(models))
 }

@@ -109,6 +109,39 @@ pub struct HarnessModels {
     pub discovery: Option<String>,
 }
 
+/// Where a model in a [`HarnessModelList`] comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSource {
+    /// The harness's own catalog command listed it just now.
+    Catalog,
+    /// Named in the harness's manifest.
+    Known,
+}
+
+/// One model a picker can offer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessModelOption {
+    pub id: String,
+    pub source: ModelSource,
+    /// The model the harness starts with when none is named.
+    #[serde(default)]
+    pub default: bool,
+}
+
+/// The models a harness offers, for a model picker. A person can still
+/// type a model the list does not name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessModelList {
+    pub harness: String,
+    pub selection: ModelSelection,
+    /// The catalog's models first, then the manifest's, each once.
+    pub models: Vec<HarnessModelOption>,
+    /// Why the harness's catalog could not be read, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Login or key health for one account.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]

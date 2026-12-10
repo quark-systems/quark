@@ -8,7 +8,10 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use quark_core::harness::HarnessManifest;
 use quark_harness::ManifestRegistry;
-use quark_systems::{AgentConfig, AgentRole, Effort, HarnessAuth, HarnessModels, ModelSelection};
+use quark_systems::{
+    AgentConfig, AgentRole, Effort, HarnessAuth, HarnessModelList, HarnessModelOption,
+    HarnessModels, ModelSelection, ModelSource,
+};
 
 use super::{
     Account, Detection, Harness, HostEnv, Keys, LaunchError, LaunchPlan, SignalSource, Signals,
@@ -140,6 +143,42 @@ impl Harness for ManifestHarness {
         }
     }
 
+    async fn model_list(&self) -> HarnessModelList {
+        let mut models: Vec<HarnessModelOption> = Vec::new();
+        let mut error = None;
+        if self.selection != ModelSelection::Automatic {
+            match quark_harness::catalog::list(&self.m, quark_harness::catalog::TIMEOUT).await {
+                Some(Ok(ids)) => models.extend(ids.into_iter().map(|id| HarnessModelOption {
+                    id,
+                    source: ModelSource::Catalog,
+                    default: false,
+                })),
+                Some(Err(why)) => error = Some(why),
+                None => {}
+            }
+            for id in &self.m.models.known {
+                if !models.iter().any(|o| &o.id == id) {
+                    models.push(HarnessModelOption {
+                        id: id.clone(),
+                        source: ModelSource::Known,
+                        default: false,
+                    });
+                }
+            }
+            if let Some(d) = &self.m.models.default {
+                for o in &mut models {
+                    o.default = &o.id == d;
+                }
+            }
+        }
+        HarnessModelList {
+            harness: self.m.id.clone(),
+            selection: self.selection,
+            models,
+            error,
+        }
+    }
+
     fn efforts(&self) -> &[Effort] {
         &self.efforts
     }
@@ -244,6 +283,56 @@ impl Harness for ManifestHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn model_lists_join_catalog_and_manifest() {
+        let find = |id: &str| {
+            quark_harness::builtin()
+                .iter()
+                .find(|m| m.id == id)
+                .unwrap()
+                .clone()
+        };
+        // Claude Code has no catalog command: its manifest's aliases.
+        let claude = ManifestHarness::new(find("claude-code")).model_list().await;
+        let ids: Vec<_> = claude.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, ["opus", "sonnet", "haiku", "opusplan"]);
+        assert!(claude.models.iter().all(|m| m.source == ModelSource::Known));
+        assert_eq!(claude.error, None);
+        // Kiro's catalog command, read as JSON; a known model already listed is not repeated.
+        let mut kiro = (*find("kiro")).clone();
+        kiro.models.list = vec![
+            "sh".into(),
+            "-c".into(),
+            r#"echo '{"models":[{"model_id":"auto"},{"model_id":"claude-haiku-5.5"}]}'"#.into(),
+        ];
+        kiro.models.known = vec!["auto".into(), "custom-x".into()];
+        kiro.models.default = Some("auto".into());
+        let list = ManifestHarness::new(Arc::new(kiro.clone()))
+            .model_list()
+            .await;
+        let got: Vec<_> = list
+            .models
+            .iter()
+            .map(|m| (m.id.as_str(), m.source, m.default))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("auto", ModelSource::Catalog, true),
+                ("claude-haiku-5.5", ModelSource::Catalog, false),
+                ("custom-x", ModelSource::Known, false)
+            ]
+        );
+        // A catalog that fails says why and still offers the known models.
+        kiro.models.list = vec!["/no/such/kiro-cli".into()];
+        let broken = ManifestHarness::new(Arc::new(kiro)).model_list().await;
+        assert!(broken.error.is_some());
+        assert_eq!(broken.models.len(), 2);
+        // A harness that picks its own model offers none.
+        let bob = ManifestHarness::new(find("bob")).model_list().await;
+        assert!(bob.models.is_empty());
+    }
 
     #[test]
     fn every_builtin_maps_cleanly() {

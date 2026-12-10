@@ -26,6 +26,7 @@ const SCREENS: [string, string, string][] = [
   ["library", "#/p/longtext/library", "main"],
   ["overview", "#/p/longtext/overview", "main"],
   ["settings", "#/p/longtext/settings", "main"],
+  ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
   ["PR center", "#/prs", "main"],
   ["all projects library", "#/library", "main"],
 ];

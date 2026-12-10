@@ -1505,6 +1505,18 @@ function seedLongText() {
     repos: [{ url: "https://github.com/acme-platform-engineering/prism-iris-gateway-with-a-very-long-repository-name.git" }],
     agent_config: { harness: "claude-code" }, created_at: minutesAgo(60), updated_at: minutesAgo(1),
   });
+  // Dispatch rules with a long name and When, long model ids, a floor, and a quota-balanced pool.
+  const cand = (harness, model, effort, extra = {}) => ({ harness, model, effort, pool: null, ...extra });
+  dispatchRules.set(proj.id, {
+    project_id: proj.id, source: "project", revision: hex40(), commit: hex40(), classifier: { provider: "none" }, default_select: "ordered",
+    rules: [
+      { name: "iris-gateway-agentic-presign-route-release-and-rollout", when: long("When"), select: null, candidates: [
+        cand("claude-code", "claude-sonnet-5-5-with-a-long-model-name-for-the-gateway", "xhigh", { floor: { scope: "all_models", min_percent: 15 } }),
+        cand("codex", "gpt-5.5-codex-with-an-unbroken-very-long-model-identifier", "high"), cand("kiro", null, null), cand("pi", "openai/gpt-5.5", null)] },
+      { name: "triage", when: LONG_SENTENCE, select: "quota-balanced", candidates: [cand("claude-code", "haiku", "low"), cand("codex", null, "low")] },
+    ],
+    default: [cand("claude-code", null, "high")],
+  });
   const T = (title, state, extra = {}) => addTask(proj.id, { title, state, ...extra }, { silent: true });
   const t1 = T(long("Ship the iris gateway release"), "running", { branch: "claude/" + LONG_PATH.replace(/[/.]/g, "-"), model: "claude-sonnet-5-5-with-a-long-model-name", updated_at: minutesAgo(2) });
   T(long("Investigate the 401 responses"), "needs_decision", { state_note: long("Asked") + " " + LONG_URL, updated_at: minutesAgo(5) });
@@ -1752,6 +1764,12 @@ function accountList() {
     })
     .sort((a, b) => order.indexOf(a.harness) - order.indexOf(b.harness) || Number(b.default) - Number(a.default));
 }
+
+const HARNESS_MODELS = {
+  "claude-code": { models: ["opus", "sonnet", "haiku", "opusplan"].map((id) => ({ id, source: "known", default: false })) },
+  kiro: { models: ["auto", "claude-haiku-5.5", "claude-sonnet-5.5", "claude-opus-5.5"].map((id) => ({ id, source: "catalog", default: id === "auto" })) },
+  pi: { models: [], error: "pi is not installed" },
+};
 
 const HARNESSES = [
   { id: "claude-code", name: "Claude Code", roles: ["coordinator", "worker"], efforts: ["low", "medium", "high", "xhigh", "max"],
@@ -2679,6 +2697,16 @@ const server = http.createServer(async (req, res) => {
     });
   }
   if (p === "/v1/harnesses" && req.method === "GET") return send(res, 200, HARNESSES);
+  {
+    // A harness's models for a picker: Kiro's catalog command, Claude Code's manifest aliases.
+    const m = p.match(/^\/v1\/harnesses\/([^/]+)\/models$/);
+    if (m && req.method === "GET") {
+      const h = HARNESSES.find((x) => x.id === decodeURIComponent(m[1]));
+      if (!h) return send(res, 404, { error: "not_found", message: "no such harness" });
+      const listed = HARNESS_MODELS[h.id] ?? { models: [] };
+      return send(res, 200, { harness: h.id, selection: h.models.selection, ...listed });
+    }
+  }
   if (p === "/v1/forge/repositories" && req.method === "GET") return send(res, 200, FORGE_REPOS);
   if (p === "/v1/harnesses:validate" && req.method === "POST") {
     const b = await readJson(req);

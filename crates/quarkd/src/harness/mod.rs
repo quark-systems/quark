@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use quark_systems::{
     AgentConfig, AgentConfigValidation, AgentRole, ConfigIssue, Effort, HarnessAuth, HarnessInfo,
-    HarnessInstall, HarnessModels, HarnessSupervision, ModelSelection,
+    HarnessInstall, HarnessModelList, HarnessModels, HarnessSupervision, ModelSelection,
 };
 
 pub use builtin::{all as builtin, from_manifests, ManifestHarness};
@@ -147,6 +147,17 @@ pub trait Harness: Send + Sync {
     fn install_hint(&self) -> &str;
 
     fn models(&self) -> HarnessModels;
+
+    /// The models a picker can offer: the harness's catalog (which may run
+    /// a command) and the ones its manifest names.
+    async fn model_list(&self) -> HarnessModelList {
+        HarnessModelList {
+            harness: self.id().to_string(),
+            selection: self.models().selection,
+            models: Vec::new(),
+            error: None,
+        }
+    }
     /// Accepted effort levels; empty when there is no effort control.
     fn efforts(&self) -> &[Effort];
 
@@ -334,7 +345,12 @@ pub struct HarnessRegistry {
     harnesses: Vec<Arc<dyn Harness>>,
     env: HostEnv,
     cache: Mutex<Option<(Instant, Vec<HarnessInfo>)>>,
+    model_lists: Mutex<std::collections::HashMap<String, (Instant, HarnessModelList)>>,
 }
+
+/// How long a harness's model list is reused before its catalog command
+/// runs again.
+pub const MODEL_LIST_TTL: Duration = Duration::from_secs(600);
 
 impl HarnessRegistry {
     /// The built-in harnesses against this process's environment.
@@ -358,7 +374,31 @@ impl HarnessRegistry {
             harnesses,
             env,
             cache: Mutex::new(None),
+            model_lists: Mutex::new(Default::default()),
         }
+    }
+
+    /// The models harness `id` offers, reused for [`MODEL_LIST_TTL`]
+    /// unless `refresh`; `None` for an unknown harness. A catalog that
+    /// could not be read is not kept, so the next ask tries again.
+    pub async fn model_list(&self, id: &str, refresh: bool) -> Option<HarnessModelList> {
+        let h = self.get(id)?;
+        if !refresh {
+            let lists = self.model_lists.lock().unwrap();
+            if let Some((at, list)) = lists.get(id) {
+                if at.elapsed() < MODEL_LIST_TTL {
+                    return Some(list.clone());
+                }
+            }
+        }
+        let list = h.model_list().await;
+        if list.error.is_none() {
+            self.model_lists
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), (Instant::now(), list.clone()));
+        }
+        Some(list)
     }
 
     pub fn get(&self, id: &str) -> Option<&Arc<dyn Harness>> {

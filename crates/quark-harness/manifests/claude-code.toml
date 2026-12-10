@@ -14,6 +14,8 @@ install_hint = "npm install -g @anthropic-ai/claude-code"
 [models]
 selection = "free_form"
 discovery = "the /model picker in Claude Code"
+# Claude Code's aliases; they follow the newest model of each family.
+known = ["opus", "sonnet", "haiku", "opusplan"]
 
 [launch]
 argv = ["claude", "--dangerously-skip-permissions"]

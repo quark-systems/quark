@@ -1089,19 +1089,32 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await page.getByTestId("settings-nav-dispatch").click();
   await expect(page).toHaveURL(/#\/p\/quark\/settings\/dispatch$/);
 
-  // The rules on the Project repo: one rule with two ordered candidates, then the default.
+  // The rules on the Project repo: one rule with two ordered candidates, then the default. Each rule is
+  // one row; its candidates are chips, and a chip opens its editor.
   const rows = page.getByTestId("dispatch-row");
   const detail = page.getByTestId("dispatch-detail");
   const save = page.getByTestId("dispatch-save");
+  const editor = page.getByTestId("dispatch-candidate-editor");
+  const chip = (row: number, i: number) => rows.nth(row).getByTestId("dispatch-candidate").nth(i);
+  const typeModel = async (label: string, model: string) => {
+    await editor.getByLabel(label, { exact: true }).click();
+    await page.getByLabel(`${label}, other`).fill(model);
+    await page.getByLabel(`${label}, other`).press("Enter");
+    await expect(editor.getByLabel(label, { exact: true })).toHaveText(model);
+    await expect(editor.getByLabel(label, { exact: true })).toBeFocused();
+  };
   await expect(rows).toHaveCount(2);
   await expect(rows.first()).toHaveAttribute("aria-current", "true");
   await expect(rows.first()).toContainText("trivial-edit");
-  await expect(rows.first()).toContainText("2 candidates");
+  await expect(rows.first().getByTestId("dispatch-candidate")).toHaveCount(2);
+  await expect(rows.first().getByTestId("dispatch-select-ordered")).toHaveAttribute("data-state", "on");
+  await expect(rows.first()).toContainText("as Default");
   await expect(rows.nth(1)).toContainText("Default");
   await expect(page.getByTestId("dispatch-classifier")).toContainText("No classifier is configured");
   await expect(detail.getByLabel("Rule name")).toHaveValue("trivial-edit");
-  await expect(detail.getByLabel("Candidate 1 model")).toHaveValue("claude-sonnet-5");
-  await expect(detail.getByLabel("Candidate 2 harness")).toHaveText("Pi (not installed)");
+  await expect(chip(0, 0)).toContainText("claude-sonnet-5");
+  await expect(chip(0, 0)).toContainText("low");
+  await expect(chip(0, 1)).toHaveAttribute("aria-label", /^Candidate 2: Pi · openai\/gpt-5\.5/);
   await expect(save).toBeDisabled();
 
   // t opens the test pane: a description, the rule it matches, and each candidate's pass or fail reason.
@@ -1127,18 +1140,33 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   // Back in the rules, each candidate is checked with its harness as it is edited.
   await describe.press("Escape");
   await page.keyboard.press("r");
-  await detail.getByLabel("Candidate 2 model").fill("gpt-5.5");
-  await expect(detail.getByTestId("dispatch-issue")).toHaveText("Pi needs a provider/model id.");
+  // A model is picked from the ones the harness takes, or typed under Other.
+  await chip(0, 0).click();
+  await expect(editor).toHaveAttribute("aria-label", "Candidate 1 in trivial-edit");
+  await editor.getByLabel("Candidate 1 model", { exact: true }).click();
+  await expect(page.getByRole("listbox", { name: "Candidate 1 model choices" }).getByRole("option"))
+    .toHaveText([/Harness default/, /^opus/, /^sonnet/, /^haiku/, /^opusplan/, /^claude-sonnet-5/]);
+  await page.keyboard.press("Escape");
+  await expect(editor.getByLabel("Candidate 1 model", { exact: true })).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(editor).toHaveCount(0);
+  await chip(0, 1).click();
+  await expect(editor.getByRole("radio", { name: "Pi (not installed)" })).toHaveAttribute("data-state", "checked");
+  await expect(editor.getByLabel("Candidate 2 model", { exact: true })).toHaveText("openai/gpt-5.5");
+  await typeModel("Candidate 2 model", "gpt-5.5");
+  await expect(editor.getByTestId("dispatch-issue")).toHaveText("Pi needs a provider/model id.");
+  await expect(chip(0, 1).getByLabel("Has a problem")).toBeVisible();
   await expect(page.getByTestId("dispatch-dirty")).toBeVisible();
   await expect(save).toBeDisabled();
-  await choose(page, detail.getByLabel("Candidate 2 harness"), "Codex");
-  await detail.getByLabel("Candidate 2 model").fill("gpt-5.5");
-  await choose(page, detail.getByLabel("Candidate 2 effort"), "low");
-  await expect(detail.getByTestId("dispatch-issue")).toHaveCount(0);
+  await editor.getByRole("radio", { name: "Codex" }).click();
+  await typeModel("Candidate 2 model", "gpt-5.5");
+  await editor.getByTestId("candidate-2-effort-low").click();
+  await expect(editor.getByTestId("dispatch-issue")).toHaveCount(0);
   await expect(save).toBeEnabled();
 
   // n adds a rule, which cannot be saved until it says when it applies.
-  await detail.getByLabel("Candidate 2 effort").press("Escape");
+  await page.keyboard.press("Escape");
+  await expect(chip(0, 1)).toBeFocused();
   await page.keyboard.press("n");
   await expect(rows).toHaveCount(3);
   await expect(rows.nth(1)).toHaveAttribute("aria-current", "true");
@@ -1148,32 +1176,45 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await expect(save).toBeDisabled();
   await detail.getByLabel("Rule name").fill("big-feature");
   await detail.getByLabel("When").fill("A feature that spans several crates.");
-  await expect(detail.getByLabel("Candidate 1 harness")).toHaveText("Claude Code");
-  await choose(page, detail.getByLabel("Candidate 1 effort"), "max");
+  await expect(chip(1, 0)).toHaveAttribute("aria-label", /^Candidate 1: Claude Code/);
+  await chip(1, 0).click();
+  await editor.getByTestId("candidate-1-effort-max").click();
   await expect(rows.nth(1)).not.toContainText("Fix");
-  // A candidate's quota floor is shown and edited with it.
-  await detail.getByLabel("Add candidate 1 quota floor").click();
-  await expect(detail.getByLabel("Candidate 1 floor scope")).toHaveText("all models");
-  await detail.getByLabel("Candidate 1 floor percent").fill("20");
-  await expect(detail.getByLabel("Candidate 1 floor percent")).toHaveValue("20");
+  // A candidate's quota floor is edited with it, and shows on its chip.
+  await editor.getByLabel("Candidate 1 quota floor").click();
+  await expect(editor.getByLabel("Candidate 1 floor scope")).toHaveText("All models");
+  await editor.getByLabel("Candidate 1 floor percent").fill("20");
+  await expect(editor.getByLabel("Candidate 1 floor percent")).toHaveValue("20");
+  await expect(chip(1, 0)).toContainText("20%");
 
-  // K moves the rule ahead of the other; j reaches the default, where default_select is.
-  await detail.getByLabel("Candidate 1 effort").press("Escape");
+  // K moves the rule ahead of the other; j reaches the default.
+  await page.keyboard.press("Escape");
+  await expect(chip(1, 0)).toBeFocused();
   await page.keyboard.press("Shift+K");
   await expect(rows.first()).toContainText("big-feature");
   await expect(rows.first()).toHaveAttribute("aria-current", "true");
   await page.keyboard.press("j");
   await page.keyboard.press("j");
   await expect(rows.nth(2)).toHaveAttribute("aria-current", "true");
-  await expect(detail.getByTestId("dispatch-default-select-ordered")).toHaveAttribute("data-state", "on");
-  await detail.getByTestId("dispatch-default-select-quota-balanced").click();
-  await detail.getByTestId("dispatch-add-candidate").click();
-  await choose(page, detail.getByLabel("Candidate 2 harness"), "Codex");
-  await detail.getByLabel("Move candidate 2 up").click();
-  await expect(detail.getByLabel("Candidate 1 harness")).toHaveText("Codex");
+  // In an ordered rule, a candidate moves earlier or later in the chain.
+  await rows.nth(2).getByTestId("dispatch-add-candidate").click();
+  await expect(editor).toHaveAttribute("aria-label", "Candidate 2 in Default");
+  await editor.getByRole("radio", { name: "Codex" }).click();
+  await editor.getByLabel("Move candidate 2 earlier").click();
+  await expect(editor).toHaveAttribute("aria-label", "Candidate 1 in Default");
+  await expect(chip(2, 0)).toHaveAttribute("aria-label", /^Candidate 1: Codex/);
+  await page.keyboard.press("Escape");
+  // By quota makes the candidates a pool: no order, and each shows the quota it has left.
+  await expect(rows.nth(2).getByTestId("dispatch-default-select-ordered")).toHaveAttribute("data-state", "on");
+  await rows.nth(2).getByTestId("dispatch-default-select-quota-balanced").click();
+  await expect(rows.nth(2)).toContainText("Order doesn't matter");
+  await expect(rows.nth(2).getByTestId("candidate-quota").first()).toBeVisible();
+  await expect(rows.first()).toContainText("as Default");
+  await chip(2, 1).click();
+  await expect(editor.getByLabel("Move candidate 2 earlier")).toHaveCount(0);
+  await page.keyboard.press("Escape");
 
   // The edited rules can be tested before they are saved; nothing reaches the Project repo.
-  await detail.getByLabel("Candidate 1 harness").press("Escape");
   await page.keyboard.press("t");
   await expect(page.getByTestId("dispatch-test-scope")).toContainText("Tests the rules as edited here.");
   await describe.press("Control+Enter");
@@ -1987,7 +2028,6 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await open(page, "#/p/website/dispatch");
   const origin = page.getByTestId("dispatch-origin");
   const rows = page.getByTestId("dispatch-row");
-  const detail = page.getByTestId("dispatch-detail");
   const save = page.getByTestId("dispatch-save");
   const reset = page.getByTestId("dispatch-reset");
 
@@ -2002,8 +2042,12 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await expect(page.getByRole("heading", { name: "Dispatch" })).toBeVisible();
   await expect(origin).toContainText("Quark's recommended tiers");
   await expect(page.getByRole("tab", { name: "Test" })).toHaveCount(0);
-  await expect(detail.getByLabel("Candidate 1 model")).toHaveValue("haiku");
-  await choose(page, detail.getByLabel("Candidate 1 effort"), "low");
+  const editor = page.getByTestId("dispatch-candidate-editor");
+  const first = rows.first().getByTestId("dispatch-candidate").first();
+  await expect(first).toContainText("haiku");
+  await first.click();
+  await editor.getByTestId("candidate-1-effort-low").click();
+  await page.keyboard.press("Escape");
   await save.click();
   await expect(origin).toContainText("Your app-wide rules.");
   await expect(reset).toHaveText("Restore recommended tiers");
@@ -2012,7 +2056,7 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await page.goBack();
   await expect(page).toHaveURL(/#\/p\/website\/dispatch$/);
   await page.reload();
-  await expect(detail.getByLabel("Candidate 1 effort")).toHaveText("low");
+  await expect(first).toHaveAttribute("aria-label", /low effort/);
 
   // Rules copied from another project become this project's own once saved.
   await choose(page, page.getByTestId("dispatch-copy"), "Quark MVP");
@@ -2039,7 +2083,7 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await reset.click();
   await reset.click();
   await expect(origin).toContainText("Quark's recommended tiers");
-  await expect(detail.getByLabel("Candidate 1 effort")).toHaveText("high");
+  await expect(first).toHaveAttribute("aria-label", /high effort/);
 });
 
 test("dispatch: harness defaults name the model a harness starts with", async ({ page }) => {

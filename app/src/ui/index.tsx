@@ -105,3 +105,10 @@ export function Row({ href, current, lead, title, sub, trail, indent, dim, testi
 export function CoordinatorMark({ size = 22 }: { size?: number }) {
   return <span className="ui-coord-mark" aria-hidden="true" style={{ width: size, height: size }}>C</span>;
 }
+export { Popover } from "./Popover";
+export { CandidateChip, CandidateSet, FloorTag } from "./CandidateChip";
+export type { CandidateChipProps } from "./CandidateChip";
+export { CandidateEditor } from "./CandidateEditor";
+export type { HarnessTile, CandidateFloor } from "./CandidateEditor";
+export { ModelPicker } from "./ModelPicker";
+export type { ModelChoice } from "./ModelPicker";

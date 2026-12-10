@@ -10,7 +10,7 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Account, api, ApiError, DispatchDefaults, DispatchFloor, DispatchProfile, DispatchRules, DispatchRulesDraft, DispatchRuleSpec, DispatchSelect, DispatchTest,
-  HarnessInfo, HarnessValidation, NotAvailable,
+  HarnessInfo, HarnessModelList, HarnessValidation, NotAvailable,
 } from "../api";
 import { poolsFor } from "../accounts";
 import { allProfiles, cleanDraft, cleanProfile, move, problems, profileKey, profileLabel, sameDraft } from "../dispatch";
@@ -21,8 +21,10 @@ import { Unavailable } from "../components/Unavailable";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
 import {
-  Badge, Button, Field, FieldError, FieldHint, Form, FormActions, FormError, Icon, IconButton, Kbd, SegmentedControl, Select, TextArea, TextInput,
+  Badge, Button, CandidateChip, CandidateEditor, CandidateSet, Field, FieldError, FieldHint, Fit, FloorTag, Form, FormActions, FormError, Icon, IconButton, Kbd,
+  ModelPicker, Popover, SegmentedControl, Select, TextArea, TextInput,
 } from "../ui";
+import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { cx } from "../ui/cx";
 import { HarnessDefaults } from "./HarnessDefaults";
 
@@ -184,6 +186,18 @@ export function Dispatch({ project: pid }: { project?: string }) {
     }
   };
 
+  // One candidate's editor is open at a time, and each harness's models are read once.
+  const [openCand, setOpenCand] = useState<string | null>(null);
+  const [modelLists, setModelLists] = useState<Record<string, HarnessModelList | { error: string } | "loading">>({});
+  const loadModels = (harness: string) => {
+    if (!harness || modelLists[harness]) return;
+    setModelLists((m) => ({ ...m, [harness]: "loading" }));
+    api.harnessModels(harness)
+      .then((l) => setModelLists((m) => ({ ...m, [harness]: l })))
+      .catch((e) => setModelLists((m) => ({ ...m, [harness]: { error: e instanceof NotAvailable ? "" : errText(e) } })));
+  };
+  const cctx: CandidateCtx = { workers, accounts, checks, openCand, setOpenCand, modelLists, loadModels, used: draft ? allProfiles(draft) : [] };
+
   const detail = useRef<HTMLDivElement>(null);
   const describe = useRef<HTMLTextAreaElement>(null);
   const focusFirst = useRef(false);
@@ -200,8 +214,8 @@ export function Dispatch({ project: pid }: { project?: string }) {
         if (e.key === "Enter") { e.preventDefault(); if (tab === "test") void runTest(); else if (tab === "rules") void save(); }
         return;
       }
-      // An open dropdown keeps its own keys.
-      if (t?.closest("[role=listbox]")) return;
+      // An open dropdown or candidate editor keeps its own keys.
+      if (t?.closest("[role=listbox], [role=dialog], [data-radix-popper-content-wrapper]")) return;
       if (t?.closest("input, textarea, select, [contenteditable], [role=combobox]")) {
         if (e.key === "Escape") { e.preventDefault(); t.blur(); }
         return;
@@ -270,72 +284,63 @@ export function Dispatch({ project: pid }: { project?: string }) {
           : connected ? "Loading…" : "Waiting for the daemon…"}
       </div>
     ) : tab === "rules" ? (
-      <div className="grid gap-4 min-[860px]:grid-cols-[minmax(220px,280px)_1fr]">
-        <div className="flex min-w-0 flex-col gap-2" data-testid="dispatch-list">
+      <div className="flex min-w-0 flex-col gap-3" data-testid="dispatch-list">
+        <div className="flex flex-wrap items-start justify-between gap-x-6 gap-y-2">
           <Origin saved={saved!} copied={dirty ? copied : null} armed={resetArmed} busy={busy} onReset={() => void resetRules()} />
-          <div className="flex flex-col overflow-hidden rounded-m border border-line">
-            {draft.rules.map((r, i) => (
-              <RuleRow key={i} on={i === at} onClick={() => setSel(i)} n={i + 1}
-                title={r.name?.trim() || <span className="text-dim">unnamed rule</span>} sub={r.when.trim() || "no condition yet"}
-                fix={mine(i).length > 0} candidates={r.candidates.length} />
-            ))}
-            <RuleRow on={at === count} onClick={() => setSel(count)} title="Default" sub="Every task no rule matches"
-              fix={mine("default").length > 0} candidates={draft.default.length} />
-          </div>
-          <div><Button onClick={addRule} data-testid="dispatch-add-rule"><Icon name="plus" /> Add rule</Button></div>
-          <FieldHint>
-            <span data-testid="dispatch-classifier">
-              {noClassifier ? "No classifier is configured, so the coordinator picks the rule for each task."
-                : <>Classifier <span className="mono">{String(provider ?? "configured")}</span> matches each task to a rule.</>}
-              {" "}Rules are tried in order.
-            </span>
-          </FieldHint>
+          <span className="font-sans text-s text-dim" data-testid="dispatch-classifier">
+            {noClassifier ? "No classifier is configured, so the coordinator picks the rule for each task."
+              : <>Classifier <span className="mono">{String(provider ?? "configured")}</span> matches each task to a rule.</>}
+            {" "}Rules are tried top to bottom; Default catches the rest.
+          </span>
         </div>
-        <div className="flex min-w-0 flex-col gap-3">
-          <div ref={detail} data-testid="dispatch-detail" className="flex flex-col gap-4 rounded-m border border-line bg-surface-2 p-4">
-            {rule ? (
-              <>
+        <div className="flex min-w-0 flex-col overflow-hidden rounded-l border border-line bg-surface-1">
+          {draft.rules.map((r, i) => (
+            <RuleRow key={i} on={i === at} onSelect={() => setSel(i)} n={i + 1} name={r.name?.trim() || ""} when={r.when.trim()}
+              fix={mine(i).length > 0} select={r.select ?? null} defaultSelect={draft.default_select ?? null}
+              onSelectMode={(select) => setRule(i, { ...r, select })} detailRef={i === at ? detail : undefined}
+              candidates={<CandidateList at={i} ruleName={r.name?.trim() || `Rule ${i + 1}`} list={r.candidates}
+                mode={(r.select ?? draft.default_select) === "quota-balanced" ? "pool" : "ordered"} ctx={cctx}
+                onChange={(candidates) => setRule(i, { ...r, candidates })} />}>
+              <div className="grid gap-3 min-[720px]:grid-cols-[minmax(160px,240px)_minmax(0,1fr)]">
                 <Field label="Name">
-                  <TextInput value={rule.name ?? ""} aria-label="Rule name" placeholder="trivial-edit" mono
-                    onChange={(e) => setRule(at, { ...rule, name: e.target.value })} />
+                  <TextInput value={r.name ?? ""} aria-label="Rule name" placeholder="trivial-edit" mono
+                    onChange={(e) => setRule(i, { ...r, name: e.target.value })} />
                 </Field>
-                <Field label="When" hint="The kind of task this rule is for, in plain words.">
-                  <TextArea rows={3} value={rule.when} aria-label="When" placeholder="Small edits to one file: a typo, a rename, a config value."
-                    onChange={(e) => setRule(at, { ...rule, when: e.target.value })} />
+                <Field label="When" hint="The kind of task this rule is for, in plain words. The classifier reads it.">
+                  <TextArea rows={2} value={r.when} aria-label="When" placeholder="Small edits to one file: a typo, a rename, a config value."
+                    onChange={(e) => setRule(i, { ...r, when: e.target.value })} />
                 </Field>
-                <Candidates label="Candidates" list={rule.candidates} workers={workers} accounts={accounts} checks={checks}
-                  onChange={(candidates) => setRule(at, { ...rule, candidates })} />
-                <PickBy label="How a candidate is picked" value={rule.select ?? null} unset={`As the default (${selectWords(draft.default_select)})`}
-                  onChange={(select) => setRule(at, { ...rule, select })} testid="dispatch-select" />
-                {kept(rule).length > 0 && <FieldHint>Also set in dispatch.yaml and kept as written: {kept(rule).join(", ")}.</FieldHint>}
-                {mine(at).map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
-                <div className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-                  <Button kind="quiet" disabled={at === 0} onClick={() => moveRule(at, -1)}><Icon name="arrow-up" /> Move up</Button>
-                  <Button kind="quiet" disabled={at === count - 1} onClick={() => moveRule(at, 1)}><Icon name="arrow-down" /> Move down</Button>
-                  <span className="flex-1" />
-                  <Button kind={armed ? "danger" : "quiet"} data-testid="dispatch-delete"
-                    onClick={() => (armed ? removeRule(at) : setArmed(true))}>
-                    {armed ? "Delete? Press x again" : "Delete rule"}
-                  </Button>
-                </div>
-              </>
-            ) : (
-              <>
-                <FieldHint>A task no rule matches gets one of these.</FieldHint>
-                <Candidates label="Default candidates" list={draft.default} workers={workers} accounts={accounts} checks={checks}
-                  onChange={(list) => edit((d) => ({ ...d, default: list }))} />
-                <PickBy label="Default select" value={draft.default_select ?? null} unset="Not set (ordered)"
-                  hint="How a list of candidates is resolved where a rule does not say."
-                  onChange={(default_select) => edit((d) => ({ ...d, default_select }))} testid="dispatch-default-select" />
-                {mine("default").map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
-              </>
-            )}
-            {err && (
-              <FormError testid="dispatch-error">
-                {err}{stale && <> <Button kind="quiet" onClick={() => void load()}>Load the rules on main</Button></>}
-              </FormError>
-            )}
-          </div>
+              </div>
+              {kept(r).length > 0 && <FieldHint>Also set in dispatch.yaml and kept as written: {kept(r).join(", ")}.</FieldHint>}
+              {mine(i).map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
+              <div className="flex flex-wrap items-center gap-2">
+                <Button kind="quiet" disabled={i === 0} onClick={() => moveRule(i, -1)}><Icon name="arrow-up" /> Move up</Button>
+                <Button kind="quiet" disabled={i === count - 1} onClick={() => moveRule(i, 1)}><Icon name="arrow-down" /> Move down</Button>
+                <span className="flex-1" />
+                <Button kind={armed ? "danger" : "quiet"} data-testid="dispatch-delete"
+                  onClick={() => (armed ? removeRule(i) : setArmed(true))}>
+                  {armed ? "Delete? Press x again" : "Delete rule"}
+                </Button>
+              </div>
+            </RuleRow>
+          ))}
+          <RuleRow on={at === count} onSelect={() => setSel(count)} name="Default" when="Every task no rule matches." isDefault
+            fix={mine("default").length > 0} select={draft.default_select ?? null} defaultSelect={null}
+            onSelectMode={(default_select) => edit((d) => ({ ...d, default_select }))} detailRef={at === count ? detail : undefined}
+            candidates={<CandidateList at="default" ruleName="Default" list={draft.default}
+              mode={draft.default_select === "quota-balanced" ? "pool" : "ordered"} ctx={cctx}
+              onChange={(list) => edit((d) => ({ ...d, default: list }))} />}>
+            <FieldHint>A task no rule matches gets one of these. A rule that doesn't say how it picks follows this one.</FieldHint>
+            {mine("default").map((p) => <FieldError key={p.message}>{p.message}</FieldError>)}
+          </RuleRow>
+        </div>
+        {err && (
+          <FormError testid="dispatch-error">
+            {err}{stale && <> <Button kind="quiet" onClick={() => void load()}>Load the rules on main</Button></>}
+          </FormError>
+        )}
+        <div className="flex flex-wrap items-center gap-3">
+          <Button onClick={addRule} data-testid="dispatch-add-rule"><Icon name="plus" /> Add rule</Button>
           <Keys>
             <Kbd keys="j" /><Kbd keys="k" /> move · <Kbd keys="e" /> edit · <Kbd keys="n" /> new rule · <Kbd keys="J" /><Kbd keys="K" /> reorder ·{" "}
             <Kbd keys="x" /><Kbd keys="x" /> delete · <Kbd keys="⌘/Ctrl ↵" /> save · <Kbd keys="r" /><Kbd keys="t" /> rules/test
@@ -390,39 +395,138 @@ function Keys({ children }: { children: React.ReactNode }) {
   return <div className="flex flex-wrap items-center gap-1 font-sans text-xs text-dim">{children}</div>;
 }
 
-function RuleRow({ on, onClick, n, title, sub, fix, candidates }: {
-  on: boolean; onClick: () => void; n?: number; title: React.ReactNode; sub: string; fix: boolean; candidates: number;
+/** One rule (or the default) as a row: name, When and how it picks on the left, its candidates
+ *  beside them. The selected row opens under itself to edit the name and When. */
+function RuleRow({ on, onSelect, n, name, when, fix, select, defaultSelect, onSelectMode, candidates, isDefault, detailRef, children }: {
+  on: boolean; onSelect: () => void; n?: number; name: string; when: string; fix: boolean;
+  select: DispatchSelect | null; defaultSelect: DispatchSelect | null; onSelectMode: (s: DispatchSelect | null) => void;
+  candidates: React.ReactNode; isDefault?: boolean; detailRef?: React.Ref<HTMLDivElement>; children: React.ReactNode;
 }) {
+  const effective: DispatchSelect = select ?? defaultSelect ?? "ordered";
+  const title = name || "Unnamed rule";
   return (
-    <button type="button" onClick={onClick} data-testid="dispatch-row" aria-current={on ? "true" : undefined}
-      className={cx(
-        "flex cursor-pointer flex-col gap-0.5 border-0 border-b border-line bg-transparent px-3 py-2 text-left font-sans last:border-b-0",
-        "focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent",
-        on ? "bg-selection-strong" : "hover:bg-selection",
-      )}>
-      <span className="flex items-center gap-2 text-control text-fg">
-        {n !== undefined && <span className="font-mono text-xs text-dim">{n}</span>}
-        <span className="min-w-0 flex-1 truncate">{title}</span>
-        {fix && <Badge tone="action">Fix</Badge>}
-      </span>
-      <span className="flex items-center gap-2 text-s text-dim">
-        <span className="min-w-0 flex-1 truncate">{sub}</span>
-        <span className="shrink-0 font-mono text-xs tabular-nums">{candidates} candidate{candidates === 1 ? "" : "s"}</span>
-      </span>
-    </button>
+    <div data-testid="dispatch-row" aria-current={on ? "true" : undefined} role="group" aria-label={isDefault ? "Default" : title}
+      className={cx("flex flex-col gap-3 border-b border-line px-3 py-3 last:border-b-0", on && "bg-selection-subtle", isDefault && "bg-surface-2")}>
+      <div className="flex flex-wrap items-start gap-x-4 gap-y-2">
+        <div className="flex min-w-0 shrink-0 grow-0 basis-[240px] flex-col gap-1.5">
+          <button type="button" onClick={onSelect} aria-expanded={on} data-testid="dispatch-row-select"
+            className="flex min-w-0 cursor-pointer flex-col gap-0.5 rounded-s border-0 bg-transparent p-0 text-left font-sans focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent">
+            <span className="flex min-w-0 items-center gap-2 text-control font-semibold text-fg">
+              {n !== undefined && <span className="font-mono text-xs font-normal text-dim">{n}</span>}
+              <Fit className={cx(!name && !isDefault && "font-normal text-dim")}>{title}</Fit>
+              {fix && <Badge tone="action">Fix</Badge>}
+            </span>
+            <Fit lines={2} className="text-s text-dim">{when || "No condition yet"}</Fit>
+          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedControl size="sm" label={`How ${isDefault ? "the default" : title} picks a candidate`} value={effective}
+              testid={isDefault ? "dispatch-default-select" : "dispatch-select"}
+              onChange={(v) => onSelectMode(v as DispatchSelect)}
+              segments={[{ value: "ordered", label: "In order" }, { value: "quota-balanced", label: "By quota" }]} />
+            {!isDefault && (select === null
+              ? <span className="font-sans text-xs text-dim">as Default</span>
+              : <button type="button" onClick={() => onSelectMode(null)} className="cursor-pointer border-0 bg-transparent p-0 font-sans text-xs text-link hover:underline">Follow Default</button>)}
+          </div>
+        </div>
+        <div className="flex min-w-[260px] flex-1 flex-col">{candidates}</div>
+      </div>
+      {on && <div ref={detailRef} data-testid="dispatch-detail" className="flex flex-col gap-3 border-t border-line pt-3">{children}</div>}
+    </div>
   );
 }
 
-/** How a list of candidates is resolved: the first that can run, or the one with the most quota. */
-function PickBy({ label, value, unset, hint, onChange, testid }: {
-  label: string; value: DispatchSelect | null; unset: string; hint?: string; onChange: (v: DispatchSelect | null) => void; testid?: string;
+/** What every candidate list needs from the editor. */
+interface CandidateCtx {
+  workers: HarnessInfo[]; accounts: Account[]; checks: Record<string, HarnessValidation>;
+  openCand: string | null; setOpenCand: (k: string | null) => void;
+  modelLists: Record<string, HarnessModelList | { error: string } | "loading">; loadModels: (harness: string) => void;
+  /** Every candidate in the rules, for models already in use. */
+  used: DispatchProfile[];
+}
+
+const FLOOR_SCOPES: [string, string][] = [["all_models", "All models"], ["all_products", "All products"]];
+
+/** Quota left for a candidate: the fullest enabled account that would run it (its pool, else the default account). */
+function quotaLeft(c: DispatchProfile, accounts: Account[]): number | null {
+  const fit = accounts.filter((a) => a.harness === c.harness && a.enabled !== false && (c.pool ? a.pools.includes(c.pool) : a.default));
+  const known = fit.map((a) => a.quota.remaining_percent).filter(isNum);
+  return known.length ? Math.max(...known) : null;
+}
+const isNum = (p: number | null | undefined): p is number => typeof p === "number";
+
+/** A rule's candidates as chips, each opening its editor. */
+function CandidateList({ at, ruleName, list, mode, ctx, onChange }: {
+  at: number | "default"; ruleName: string; list: DispatchProfile[]; mode: "ordered" | "pool"; ctx: CandidateCtx;
+  onChange: (list: DispatchProfile[]) => void;
 }) {
+  const { workers, accounts, checks, openCand, setOpenCand, modelLists, loadModels, used } = ctx;
+  const key = (i: number) => `${at}:${i}`;
+  const set = (i: number, p: DispatchProfile) => onChange(list.map((x, j) => (j === i ? p : x)));
+  const tiles = workers.map((h) => ({ id: h.id, name: h.name, mark: <HarnessLogo harness={h.id} size={18} />, note: h.install.installed ? undefined : "not installed" }));
+  const add = () => {
+    const h = (workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "";
+    onChange([...list, { harness: h }]);
+    setOpenCand(key(list.length));
+    loadModels(h);
+  };
+  const chips = list.map((c, i) => {
+    const h = workers.find((x) => x.id === c.harness);
+    const check = checks[profileKey(c)];
+    const n = `Candidate ${i + 1}`;
+    const auto = h?.models.selection === "automatic";
+    const name = h?.name ?? (c.harness || "No harness");
+    const text = auto || !c.model ? name : c.model;
+    const problem = check?.errors[0]?.message ?? (!c.harness ? "Pick a harness." : null);
+    const words = [name, c.model && !auto ? c.model : null, c.effort ? `${c.effort} effort` : null, c.pool ? `pool ${c.pool}` : null,
+      c.floor ? `skipped below ${c.floor.min_percent}% quota left` : null, h && !h.install.installed ? "not installed" : null, problem].filter(Boolean).join(" · ");
+    const listed = modelLists[c.harness];
+    const fromHarness = listed && listed !== "loading" && "models" in listed ? listed.models : [];
+    const inUse = [...new Set(used.filter((u) => u.harness === c.harness && u.model).map((u) => u.model!))];
+    const choices = [
+      ...fromHarness.map((m) => ({ id: m.id, note: m.default ? "default" : undefined })),
+      ...inUse.filter((m) => !fromHarness.some((x) => x.id === m)).map((id) => ({ id, note: "in your rules" })),
+    ];
+    const open = openCand === key(i);
+    return (
+      <Popover key={i} label={`${n} in ${ruleName}`} open={open} testid="dispatch-candidate-editor"
+        // Moving a candidate opens its editor at the new place; focus stays there.
+        onCloseAutoFocus={(e) => { if (openCand !== null) e.preventDefault(); }}
+        onOpenChange={(o) => { setOpenCand(o ? key(i) : null); if (o) loadModels(c.harness); }}
+        trigger={
+          <CandidateChip testid="dispatch-candidate" aria-label={`${n}: ${words}`} title={words} open={open}
+            mark={<HarnessLogo harness={c.harness} size={16} />} text={text} mono={!(auto || !c.model)} effort={c.effort}
+            tags={[...(c.pool ? [<span key="p">pool {c.pool}</span>] : []), ...(c.floor ? [<FloorTag key="f" percent={c.floor.min_percent} />] : [])]}
+            quotaLeft={mode === "pool" ? quotaLeft(c, accounts) : null} problem={problem} />
+        }>
+        <CandidateEditor label={n} title={`${n} in ${ruleName}`} harnesses={tiles} harness={c.harness}
+          // Another harness takes other models and efforts, and has its own pools.
+          onHarness={(v) => { set(i, { harness: v }); loadModels(v); }}
+          model={auto ? <span className="font-sans text-control text-dim">{name} picks its own model.</span> : (
+            <ModelPicker value={c.model ?? ""} label={`${n} model`} choices={choices}
+              placeholder={h?.models.selection === "provider_qualified" ? "Harness default (provider/model)" : "Harness default"}
+              loading={listed === "loading"} error={listed && listed !== "loading" && "error" in listed && listed.error ? listed.error : null}
+              onChange={(model) => set(i, { ...c, model: model || null })} />
+          )}
+          efforts={h?.efforts ?? []} effort={c.effort ?? null} onEffort={(effort) => set(i, { ...c, effort })}
+          pools={poolsFor(accounts, c.harness)} pool={c.pool ?? null} onPool={(pool) => set(i, { ...c, pool })}
+          floor={c.floor ?? null} scopes={FLOOR_SCOPES} onFloor={(floor) => set(i, { ...c, floor })}
+          issues={<>
+            {check?.errors.map((x) => <div key={x.field + x.code} data-testid="dispatch-issue"><FieldError>{x.message}</FieldError></div>)}
+            {check?.warnings.map((x) => <FieldHint key={x.field + x.code}>{x.message}</FieldHint>)}
+            {h && !h.install.installed && <FieldHint>{h.name} is not installed: <span className="mono">{h.install.install_hint}</span></FieldHint>}
+          </>}
+          onMove={mode === "ordered" ? {
+            earlier: i > 0 ? () => { onChange(move(list, i, -1)); setOpenCand(key(i - 1)); } : undefined,
+            later: i < list.length - 1 ? () => { onChange(move(list, i, 1)); setOpenCand(key(i + 1)); } : undefined,
+          } : undefined}
+          onRemove={() => { onChange(list.filter((_, j) => j !== i)); setOpenCand(null); }} />
+      </Popover>
+    );
+  });
   return (
-    <Field group label={label} hint={[hint, value === "quota-balanced" ? "The candidate with the most quota to spend." : value === "ordered" ? "The first candidate that can run." : undefined]}>
-      <SegmentedControl label={label} value={value ?? "unset"} testid={testid}
-        onChange={(v) => onChange(v === "unset" ? null : v as DispatchSelect)}
-        segments={[{ value: "unset", label: unset }, { value: "ordered", label: "Ordered" }, { value: "quota-balanced", label: "Quota-balanced" }]} />
-    </Field>
+    <CandidateSet mode={mode} items={chips} label={`${ruleName} candidates`} testid="dispatch-candidates"
+      add={<IconButton label={`Add candidate to ${ruleName}`} data-testid="dispatch-add-candidate" onClick={add}
+        className="border border-dashed border-line-2"><Icon name="plus" /></IconButton>} />
   );
 }
 
@@ -455,8 +559,6 @@ function Origin({ saved, copied, armed, busy, onReset }: {
   );
 }
 
-function selectWords(s: DispatchSelect | null | undefined) { return s === "quota-balanced" ? "quota-balanced" : "ordered"; }
-
 /** The engine's own fields a rule sets, which the editor keeps and does not edit. */
 function kept(r: DispatchRuleSpec): string[] {
   return [r.why ? "why" : "", r.approval ? "approval" : "", r.floor ? `floor (${floorWords(r.floor)})` : ""].filter(Boolean);
@@ -464,92 +566,6 @@ function kept(r: DispatchRuleSpec): string[] {
 
 function floorWords(f: DispatchFloor) {
   return `${f.provider ? f.provider + " " : ""}${f.scope} below ${f.min_percent}%`;
-}
-
-const FLOOR_SCOPES: [string, string][] = [["all_models", "all models"], ["all_products", "all products"]];
-
-/** A candidate's quota floor: below `min_percent` left at `scope`, dispatch skips the candidate. */
-function QuotaFloor({ label, floor, onChange }: {
-  label: string; floor: DispatchFloor | null; onChange: (f: DispatchFloor | null) => void;
-}) {
-  if (!floor) {
-    return (
-      <div>
-        <Button kind="quiet" aria-label={`Add ${label.toLowerCase()} quota floor`}
-          onClick={() => onChange({ scope: "all_models", min_percent: 15 })}><Icon name="plus" /> Quota floor</Button>
-      </div>
-    );
-  }
-  const scopes = FLOOR_SCOPES.some(([v]) => v === floor.scope) ? FLOOR_SCOPES : [...FLOOR_SCOPES, [floor.scope, floor.scope] as [string, string]];
-  return (
-    <div className="flex flex-wrap items-center gap-2 font-sans text-control text-fg" data-testid="dispatch-floor">
-      <span>Skip it when quota left for</span>
-      <Select value={floor.scope} aria-label={`${label} floor scope`} className="w-36" onValueChange={(scope) => onChange({ ...floor, scope })}>
-        {scopes.map(([v, words]) => <option key={v} value={v}>{words}</option>)}
-      </Select>
-      <span>is below</span>
-      <TextInput mono inputMode="numeric" className="w-16" value={floor.min_percent} aria-label={`${label} floor percent`}
-        onChange={(e) => onChange({ ...floor, min_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)) })} />
-      <span>%</span>
-      <IconButton label={`Remove ${label.toLowerCase()} quota floor`} onClick={() => onChange(null)}><Icon name="close" /></IconButton>
-    </div>
-  );
-}
-
-/** An ordered candidate list: harness, model, effort and account pool each, checked with the harness as it is edited. */
-function Candidates({ label, list, workers, accounts, checks, onChange }: {
-  label: string; list: DispatchProfile[]; workers: HarnessInfo[]; accounts: Account[];
-  checks: Record<string, HarnessValidation>; onChange: (list: DispatchProfile[]) => void;
-}) {
-  const set = (i: number, p: DispatchProfile) => onChange(list.map((x, j) => (j === i ? p : x)));
-  return (
-    <Field group label={label} testid="dispatch-candidates" hint="Tried in order; the first that can run gets the task, unless the rule picks by quota.">
-      {list.map((c, i) => {
-        const h = workers.find((x) => x.id === c.harness);
-        const pools = poolsFor(accounts, c.harness);
-        const check = checks[profileKey(c)];
-        const n = `Candidate ${i + 1}`;
-        return (
-          <div className="flex flex-col gap-2.5 rounded-m border border-line bg-surface-1 p-3" key={i} data-testid="dispatch-candidate">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="w-4 font-mono text-xs text-dim">{i + 1}</span>
-              <Select value={c.harness} aria-label={`${n} harness`} className="w-40"
-                // Another harness takes other models and efforts, and has its own pools.
-                onValueChange={(v) => set(i, { harness: v })}>
-                {!h && <option value={c.harness}>{c.harness || "Pick a harness"}</option>}
-                {workers.map((x) => <option key={x.id} value={x.id}>{x.name}{x.install.installed ? "" : " (not installed)"}</option>)}
-              </Select>
-              {h?.models.selection === "automatic" ? <span className="font-sans text-s text-dim">picks its own model</span> : (
-                <TextInput mono className="min-w-0 flex-[1_1_160px]" value={c.model ?? ""} aria-label={`${n} model`} onChange={(e) => set(i, { ...c, model: e.target.value })}
-                  placeholder={h?.models.selection === "provider_qualified" ? "provider/model" : "Model (optional)"} />
-              )}
-              <Select value={c.effort ?? ""} aria-label={`${n} effort`} className="w-36" onValueChange={(v) => set(i, { ...c, effort: v || null })}>
-                <option value="">Default effort</option>
-                {[...new Set([...(h?.efforts ?? []), ...(c.effort ? [c.effort] : [])])].map((x) => <option key={x} value={x}>{x}</option>)}
-              </Select>
-              <Select value={c.pool ?? ""} aria-label={`${n} account pool`} className="w-40" onValueChange={(v) => set(i, { ...c, pool: v || null })}>
-                <option value="">Default account</option>
-                {[...new Set([...pools, ...(c.pool ? [c.pool] : [])])].map((p) => <option key={p} value={p}>Pool: {p}</option>)}
-              </Select>
-              <span className="ml-auto flex items-center">
-                <IconButton label={`Move ${n.toLowerCase()} up`} disabled={i === 0} onClick={() => onChange(move(list, i, -1))}><Icon name="arrow-up" /></IconButton>
-                <IconButton label={`Move ${n.toLowerCase()} down`} disabled={i === list.length - 1} onClick={() => onChange(move(list, i, 1))}><Icon name="arrow-down" /></IconButton>
-                <IconButton label={`Remove ${n.toLowerCase()}`} onClick={() => onChange(list.filter((_, j) => j !== i))}><Icon name="close" /></IconButton>
-              </span>
-            </div>
-            <QuotaFloor label={n} floor={c.floor ?? null} onChange={(floor) => set(i, { ...c, floor })} />
-            {check?.errors.map((x) => <div key={x.field + x.code} data-testid="dispatch-issue"><FieldError>{x.message}</FieldError></div>)}
-            {check?.warnings.map((x) => <FieldHint key={x.field + x.code}>{x.message}</FieldHint>)}
-            {h && !h.install.installed && <FieldHint>{h.name} is not installed: <span className="mono">{h.install.install_hint}</span></FieldHint>}
-          </div>
-        );
-      })}
-      <div>
-        <Button data-testid="dispatch-add-candidate"
-          onClick={() => onChange([...list, { harness: (workers.find((x) => x.install.installed) ?? workers[0])?.id ?? "" }])}><Icon name="plus" /> Add candidate</Button>
-      </div>
-    </Field>
-  );
 }
 
 const Mark = ({ ok }: { ok: boolean }) => (

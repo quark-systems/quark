@@ -23,9 +23,18 @@ pub enum Listing {
 
 /// Look `model` up in `m`'s catalog.
 pub async fn check(m: &HarnessManifest, model: &str, timeout: Duration) -> Listing {
-    let Some((exe, args)) = m.models.list.split_first() else {
-        return Listing::Listed;
-    };
+    match list(m, timeout).await {
+        None => Listing::Listed,
+        Some(Err(why)) => Listing::Unreadable(why),
+        Some(Ok(ids)) if ids.iter().any(|i| i == model) => Listing::Listed,
+        Some(Ok(ids)) => Listing::Unlisted(ids),
+    }
+}
+
+/// The model ids `m`'s catalog command prints: `None` when the harness has
+/// no catalog command, `Err` with the reason when it could not be read.
+pub async fn list(m: &HarnessManifest, timeout: Duration) -> Option<Result<Vec<String>, String>> {
+    let (exe, args) = m.models.list.split_first()?;
     let out = tokio::time::timeout(
         timeout,
         tokio::process::Command::new(exe)
@@ -38,24 +47,22 @@ pub async fn check(m: &HarnessManifest, model: &str, timeout: Duration) -> Listi
     .await;
     let out = match out {
         Err(_) => {
-            return Listing::Unreadable(format!(
+            return Some(Err(format!(
                 "`{}` did not answer within {}s",
                 m.models.list.join(" "),
                 timeout.as_secs()
-            ))
+            )))
         }
-        Ok(Err(e)) => return Listing::Unreadable(format!("{exe}: {e}")),
+        Ok(Err(e)) => return Some(Err(format!("{exe}: {e}"))),
         Ok(Ok(o)) => o,
     };
-    match ids(&String::from_utf8_lossy(&out.stdout)) {
-        None => Listing::Unreadable(format!(
+    Some(ids(&String::from_utf8_lossy(&out.stdout)).ok_or_else(|| {
+        format!(
             "`{}` printed no readable catalog (exit {})",
             m.models.list.join(" "),
             out.status
-        )),
-        Some(ids) if ids.iter().any(|i| i == model) => Listing::Listed,
-        Some(ids) => Listing::Unlisted(ids),
-    }
+        )
+    }))
 }
 
 /// The model ids in a catalog: `models` (or the top level) as a list of

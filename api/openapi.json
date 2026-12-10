@@ -2356,6 +2356,49 @@
         }
       }
     },
+    "/v1/harnesses/{id}/models": {
+      "get": {
+        "tags": [
+          "harnesses"
+        ],
+        "summary": "The models harness `id` offers, for a model picker: its own catalog\n(Kiro's `--list-models`, read at most every ten minutes unless\n`refresh`) and the models its manifest names. People may still type a\nmodel the list leaves out.",
+        "operationId": "models",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Harness id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "refresh",
+            "in": "query",
+            "description": "Probe the executables again instead of using the recent result.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessModelList"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such harness"
+          }
+        }
+      }
+    },
     "/v1/harnesses:validate": {
       "post": {
         "tags": [
@@ -13808,6 +13851,57 @@
           }
         }
       },
+      "HarnessModelList": {
+        "type": "object",
+        "description": "The models a harness offers, for a model picker. A person can still\ntype a model the list does not name.",
+        "required": [
+          "harness",
+          "selection",
+          "models"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the harness's catalog could not be read, when it has one."
+          },
+          "harness": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HarnessModelOption"
+            },
+            "description": "The catalog's models first, then the manifest's, each once."
+          },
+          "selection": {
+            "$ref": "#/components/schemas/ModelSelection"
+          }
+        }
+      },
+      "HarnessModelOption": {
+        "type": "object",
+        "description": "One model a picker can offer.",
+        "required": [
+          "id",
+          "source"
+        ],
+        "properties": {
+          "default": {
+            "type": "boolean",
+            "description": "The model the harness starts with when none is named."
+          },
+          "id": {
+            "type": "string"
+          },
+          "source": {
+            "$ref": "#/components/schemas/ModelSource"
+          }
+        }
+      },
       "HarnessModels": {
         "type": "object",
         "required": [
@@ -15332,6 +15426,14 @@
           "free_form",
           "provider_qualified",
           "automatic"
+        ]
+      },
+      "ModelSource": {
+        "type": "string",
+        "description": "Where a model in a [`HarnessModelList`] comes from.",
+        "enum": [
+          "catalog",
+          "known"
         ]
       },
       "ModelSpend": {

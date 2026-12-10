@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -577,6 +577,53 @@ export const CATALOGUE: CatalogueEntry[] = [
     contract: "count of side chats about it (shown as a chip); label (Discuss); onClick. The Discuss wrapper in components/sidechat counts and opens them.",
     example: () => <div className="cat-inline"><DiscussButton /><DiscussButton count={2} /></div>,
   },
+  {
+    name: "Popover",
+    when: "A small editor or picker anchored to the thing it edits, such as a candidate chip. For a list of actions, use Menu.",
+    contract: "trigger (one element that forwards its ref, such as CandidateChip), open and onOpenChange (optional, controlled), label names the dialog, width (360), align. Escape and a click outside close it; focus returns to the trigger.",
+    example: () => <Popover label="Example popover" trigger={<CandidateChip mark={<CoordinatorMark size={14} />} text="Open the editor" />}><p className="text-s text-dim">Anything that edits the trigger's value goes here.</p></Popover>,
+  },
+  {
+    name: "CandidateChip",
+    when: "One dispatch candidate (harness, model, effort) shown as a value, not as controls. Clicking it opens its editor.",
+    contract: "mark, text (the model or harness), mono for a model id, effort, tags (FloorTag, an account), quotaLeft (0-100, shows a bar), problem (red mark and its reason), open, chosen. Long models truncate with the full text on hover.",
+    example: () => (
+      <div className="cat-inline">
+        <CandidateChip mark={<CoordinatorMark size={14} />} text="claude-sonnet-5.5" mono effort="high" tags={[<FloorTag key="f" percent={5} />]} />
+        <CandidateChip mark={<CoordinatorMark size={14} />} text="codex" quotaLeft={62} />
+        <CandidateChip mark={<CoordinatorMark size={14} />} text="kiro" problem="No enabled account" />
+      </div>
+    ),
+  },
+  {
+    name: "CandidateSet",
+    when: "The candidates of one dispatch rule: a chain when the rule tries them in order, a pool when it takes whichever has the most quota left.",
+    contract: "mode (ordered draws chevrons between items; pool draws a dashed box and says order doesn't matter), items (CandidateChips), add (the add button), label.",
+    example: () => (
+      <div className="flex flex-col gap-2">
+        <CandidateSet mode="ordered" label="In order" items={[<CandidateChip key="a" mark={<CoordinatorMark size={14} />} text="opus" mono />, <CandidateChip key="b" mark={<CoordinatorMark size={14} />} text="codex" />]} />
+        <CandidateSet mode="pool" label="By quota" items={[<CandidateChip key="a" mark={<CoordinatorMark size={14} />} text="claude-code" quotaLeft={40} />, <CandidateChip key="b" mark={<CoordinatorMark size={14} />} text="codex" quotaLeft={85} />]} />
+      </div>
+    ),
+  },
+  {
+    name: "FloorTag",
+    when: "Inside a CandidateChip, say that the candidate is skipped below a quota floor.",
+    contract: "percent: the floor. Shows a small gauge and the percent.",
+    example: () => <FloorTag percent={10} />,
+  },
+  {
+    name: "CandidateEditor",
+    when: "Edit one dispatch candidate inside a Popover: harness tiles, model, effort, account and quota floor, each on one labelled line.",
+    contract: "label (prefix for every control's name), title, harnesses (tiles) + harness + onHarness, model (a ModelPicker or a note), efforts + effort + onEffort (null = default), pools + pool + onPool, floor + scopes + onFloor (null = off), issues, onMove (earlier/later, ordered rules only), onRemove.",
+    example: () => <CandidateEditorExample />,
+  },
+  {
+    name: "ModelPicker",
+    when: "Pick a model from the ones a harness is known to take, or type any other id under Other.",
+    contract: "value (\"\" = harness default), onChange, choices ({ id, note? }), label, placeholder, loading, error (the list failed; Other still works). A value not in choices shows as custom.",
+    example: () => <ModelPickerExample />,
+  },
 ];
 
 function ToggleSample({ bare }: { bare?: boolean }) {
@@ -613,6 +660,28 @@ function SectionNavExample() {
         { id: "merging", label: "Verification and merging", icon: "shield-check", href: "#/catalogue", marked: true, markLabel: "Has changed settings" },
         { id: "notifications", label: "Notifications and automation", icon: "bell", href: "#/catalogue", count: 2 },
       ]} />
+    </div>
+  );
+}
+
+function ModelPickerExample() {
+  const [m, setM] = useState("sonnet");
+  return <div style={{ width: 280 }}><ModelPicker label="Example model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet", note: "default" }, { id: "haiku" }]} /></div>;
+}
+
+function CandidateEditorExample() {
+  const [h, setH] = useState("claude-code");
+  const [m, setM] = useState("");
+  const [e, setE] = useState<string | null>(null);
+  const [p, setP] = useState<string | null>(null);
+  const [f, setF] = useState<{ scope: string; min_percent: number } | null>({ scope: "all_models", min_percent: 5 });
+  return (
+    <div style={{ width: 360 }} className="rounded-l border border-line bg-popover p-3">
+      <CandidateEditor label="Example candidate" title="Candidate 1" harness={h} onHarness={setH}
+        harnesses={[{ id: "claude-code", name: "Claude Code", mark: <CoordinatorMark size={14} /> }, { id: "codex", name: "Codex", mark: <CoordinatorMark size={14} /> }]}
+        model={<ModelPicker label="Example candidate model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet" }]} />}
+        efforts={["low", "medium", "high"]} effort={e} onEffort={setE} pools={["work", "personal"]} pool={p} onPool={setP}
+        floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF} onRemove={() => {}} />
     </div>
   );
 }
