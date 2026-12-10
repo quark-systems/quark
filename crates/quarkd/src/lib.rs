@@ -203,6 +203,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 &config,
                 Arc::new(events.clone()),
             );
+            if config.remote.is_some() {
+                // A core's workers run on its nodes, never beside its coordinators.
+                parts.hosts = Arc::new(engine::native_dispatch_engine::WorkerHostsOnly {
+                    inner: parts.hosts.clone(),
+                    this: host(),
+                });
+            }
             parts.pool = native_worktrees::shared().map(|pool| {
                 Arc::new(native_worktrees::IdlePrune::new(
                     pool,

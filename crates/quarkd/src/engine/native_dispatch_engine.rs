@@ -119,6 +119,34 @@ impl DispatchParts {
     }
 }
 
+/// The host registry as a data plane's core places workers: without the
+/// core itself, which runs coordinators and leaves workers to its nodes.
+pub struct WorkerHostsOnly {
+    pub inner: Arc<dyn HostRegistry>,
+    pub this: HostId,
+}
+
+#[async_trait]
+impl HostRegistry for WorkerHostsOnly {
+    async fn hosts(&self) -> quark_core::Result<Vec<quark_core::Host>> {
+        let mut all = self.inner.hosts().await?;
+        all.retain(|h| h.id != self.this);
+        Ok(all)
+    }
+
+    async fn register(&self, host: quark_core::Host) -> quark_core::Result<()> {
+        self.inner.register(host).await
+    }
+
+    async fn set_health(
+        &self,
+        id: &HostId,
+        health: quark_core::host::Health,
+    ) -> quark_core::Result<()> {
+        self.inner.set_health(id, health).await
+    }
+}
+
 /// Native dispatch for the native engine. See the module docs.
 pub struct NativeDispatch {
     dispatcher: Arc<Dispatcher>,
@@ -824,6 +852,56 @@ impl ReadModel for Recorded {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Two;
+
+    #[async_trait]
+    impl HostRegistry for Two {
+        async fn hosts(&self) -> quark_core::Result<Vec<quark_core::Host>> {
+            Ok(["local", "node-1"]
+                .into_iter()
+                .map(|id| quark_core::Host {
+                    id: HostId::from(id),
+                    name: id.into(),
+                    runtime: quark_core::host::RuntimeKind::Local,
+                    platform: quark_core::host::Platform {
+                        os: "linux".into(),
+                        arch: "aarch64".into(),
+                    },
+                    capacity: Default::default(),
+                    health: quark_core::host::Health::Healthy,
+                    projects: Vec::new(),
+                    tasks: Vec::new(),
+                })
+                .collect())
+        }
+        async fn register(&self, _: quark_core::Host) -> quark_core::Result<()> {
+            Ok(())
+        }
+        async fn set_health(
+            &self,
+            _: &HostId,
+            _: quark_core::host::Health,
+        ) -> quark_core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_core_places_workers_only_on_its_worker_hosts() {
+        let only = WorkerHostsOnly {
+            inner: Arc::new(Two),
+            this: HostId::from("local"),
+        };
+        let ids: Vec<String> = only
+            .hosts()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|h| h.id.to_string())
+            .collect();
+        assert_eq!(ids, ["node-1"]);
+    }
 
     #[test]
     fn slugs_are_valid_task_ids() {
