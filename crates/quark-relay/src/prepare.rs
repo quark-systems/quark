@@ -40,6 +40,13 @@ pub fn run(req: &Request, home: Option<&Path>) -> Answer {
             error = onboarded(&req.env, home).err().map(|e| e.to_string());
         }
     }
+    // Its hooks tell quarkd the brief landed and each turn ended: without
+    // them a brief pasted before Claude Code's input is live is lost.
+    if error.is_none() {
+        error = quark_harness::install_claude_hooks(&req.manifest, &req.env, home)
+            .err()
+            .map(|e| e.to_string());
+    }
     Answer {
         error,
         hooks_reach_quark: quark_harness::hooks_reach_quark(&req.manifest, &req.env, home),
