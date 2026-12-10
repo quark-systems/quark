@@ -6,6 +6,15 @@ Status: first stood up in us-west-2 on 2026-12-10: network, control plane, one d
 - [cloud nodes](remote-nodes.md)
 - [remote auth](remote-auth.md)
 
+**Names.** People see the remote deployment the way they see the Fleet view: hosts running coordinators and workers. The app and its glossary ([app/GLOSSARY.md](../../app/GLOSSARY.md)) say:
+
+| What people read | In these docs and the code |
+|---|---|
+| Quark Cloud | the control plane (`quark-control`) |
+| Quark Cluster | a data plane (`quark-dp-<name>`, `data_plane` in the API) |
+| Coordinator host | the core (`quarkd serve --role core`) |
+| Worker host | a node (an EC2 worker host running `quark-relay`) |
+
 One AWS account and region holds a shared control plane and one data plane per team, in a VPC of their own with no routes to any corporate network. Everything is CloudFormation through the AWS CLI, tagged `quark:stack`, `quark:owner` and `quark:managed-by`, and taken down by one script.
 
 ```

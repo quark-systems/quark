@@ -31,7 +31,7 @@ describe("host formatting", () => {
 describe("runtimeLabel", () => {
   it("calls the daemon's own machine the core when connected to the cloud", () => {
     expect(runtimeLabel("local", false)).toBe("This machine");
-    expect(runtimeLabel("local", true)).toBe("Core");
+    expect(runtimeLabel("local", true)).toBe("Coordinator host");
     expect(runtimeLabel("hosted", true)).toBe("Hosted");
   });
 });

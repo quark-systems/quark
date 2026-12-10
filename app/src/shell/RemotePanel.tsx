@@ -44,7 +44,7 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
     <div className="remote-panel" role="dialog" aria-label="Remote Quark" data-testid="remote-panel"
       onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}>
       <div className="remote-head">
-        <strong>Quark in the cloud</strong>
+        <strong>Quark Cloud</strong>
         <button className="link" onClick={onClose} aria-label="Close"><Icon name="close" size={12} /></button>
       </div>
       {current && (
@@ -54,16 +54,16 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
         </p>
       )}
       <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); void doSignIn(); }}>
-        <input value={control} onChange={(e) => setControl(e.target.value)} placeholder="https://… control plane"
-          aria-label="Control plane URL" autoFocus={!current} />
+        <input value={control} onChange={(e) => setControl(e.target.value)} placeholder="https://… Quark Cloud address"
+          aria-label="Quark Cloud address" autoFocus={!current} />
         <button className="btn small" type="submit" disabled={!control.trim() || !!busy}>Sign in</button>
-        {!planes && control.trim() && <button className="btn small" type="button" disabled={!!busy} onClick={doList}>List data planes</button>}
+        {!planes && control.trim() && <button className="btn small" type="button" disabled={!!busy} onClick={doList}>List clusters</button>}
       </form>
       {who && <p className="remote-line">Signed in as <strong>{who}</strong>.</p>}
       {busy && <p className="remote-line">{busy}</p>}
       {error && <p className="remote-line bad">{error}</p>}
       {planes && (planes.length === 0
-        ? <p className="remote-line">No data planes in your orgs yet.</p>
+        ? <p className="remote-line">No Quark Clusters in your orgs yet.</p>
         : <ul className="remote-list">
           {planes.map((p) => (
             <li key={p.data_plane.id}>
