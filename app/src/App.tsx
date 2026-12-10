@@ -68,7 +68,8 @@ function UpdateBar() {
   const route = useRoute();
   const status = useUpdateStatus();
   const [seen, setSeen] = useState(seenInstall());
-  const banner = route.name === "updates" ? null : updateBanner(status, seen);
+  // Connected to the cloud, the daemon is the data plane's core: its updates are its operators', not this app's.
+  const banner = route.name === "updates" || remoteConnection() ? null : updateBanner(status, seen);
   if (!banner) return null;
   const last = status?.last_install;
   const dismiss = banner.action === "open" && last ? () => { markInstallSeen(last.started_at); setSeen(last.started_at); } : undefined;

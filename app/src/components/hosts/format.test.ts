@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { bytes, pct, share, sparkPoints, tail } from "./format";
+import { bytes, pct, share, sparkPoints, tail, runtimeLabel } from "./format";
 
 describe("host formatting", () => {
   it("formats bytes in binary units", () => {
@@ -25,5 +25,13 @@ describe("host formatting", () => {
   });
   it("keeps a path's last segment", () => {
     expect(tail("/a/b/wt-3/")).toBe("wt-3");
+  });
+});
+
+describe("runtimeLabel", () => {
+  it("calls the daemon's own machine the core when connected to the cloud", () => {
+    expect(runtimeLabel("local", false)).toBe("This machine");
+    expect(runtimeLabel("local", true)).toBe("Core");
+    expect(runtimeLabel("hosted", true)).toBe("Hosted");
   });
 });

@@ -1,12 +1,12 @@
 // Hosts: every machine Quark runs work on, with its health, sampled CPU, memory, pressure and disk,
 // each Project's share of it, and its worktree pools. Read from the daemon's event log.
 import React, { useEffect, useState } from "react";
-import { api, HostView, HostsView, NotAvailable } from "../api";
+import { api, HostView, HostsView, NotAvailable, remoteConnection } from "../api";
 import { href } from "../nav";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { Spark } from "../components/hosts/Spark";
-import { bytes, HEALTH, pct, RUNTIME, share, SLOT, tail } from "../components/hosts/format";
+import { bytes, HEALTH, pct, runtimeLabel, share, SLOT, tail } from "../components/hosts/format";
 import "../components/hosts/hosts.css";
 import { ProjectLabel } from "../ui";
 
@@ -71,7 +71,7 @@ function Host({ h }: { h: HostView }) {
         </span>
         <span className="spacer" />
         <span className="faint hs-meta">
-          {RUNTIME[h.runtime]}{h.os && ` · ${h.os} ${h.arch}`}{h.capacity.cpus > 0 && ` · ${h.capacity.cpus} CPUs`}
+          {runtimeLabel(h.runtime, !!remoteConnection())}{h.os && ` · ${h.os} ${h.arch}`}{h.capacity.cpus > 0 && ` · ${h.capacity.cpus} CPUs`}
           {memTotal > 0 && ` · ${bytes(memTotal)}`}{h.capacity.max_workers > 0 && ` · up to ${h.capacity.max_workers} workers`}
         </span>
       </div>
