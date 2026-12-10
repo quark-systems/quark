@@ -506,8 +506,10 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .btn.quiet:hover { border-color: var(--line-2); color: var(--fg); }
 .term-typing-note { font: 11.5px var(--sans); color: var(--tone-needs-you); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .pane.term-typing { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone-needs-you) 60%, transparent); }
-.tabs { flex: none; display: flex; gap: 2px; padding: 4px 8px 0; border-bottom: 1px solid var(--line); background: var(--bg-1); }
-.tabs button { border: 0; background: none; padding: 6px 12px; cursor: pointer; color: var(--fg-dim); border-bottom: 2px solid transparent; }
+/* Long text: a tab strip wider than its pane scrolls sideways; tabs never wrap or squeeze. */
+.tabs { flex: none; display: flex; gap: 2px; min-width: 0; padding: 4px 8px 0; border-bottom: 1px solid var(--line); background: var(--bg-1); overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { flex: none; white-space: nowrap; border: 0; background: none; padding: 6px 12px; cursor: pointer; color: var(--fg-dim); border-bottom: 2px solid transparent; }
 .tabs button.on { color: var(--fg); border-bottom-color: var(--accent); }
 .tab-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .changes { flex: 1; min-height: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); }

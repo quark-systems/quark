@@ -44,7 +44,7 @@ for (const width of [1400, 1024]) for (const [name, hash, ready] of SCREENS) {
 }
 
 test("long text stays inside its box: worker view", async ({ page }) => {
-  await page.setViewportSize({ width: 1100, height: 900 });
+  await page.setViewportSize({ width: 1024, height: 900 });
   const tasks = await (await fetch(`${DAEMON}/v1/projects/longtext/tasks`)).json() as { id: string; state: string }[];
   const running = tasks.find((t) => t.state === "running")!;
   await open(page, `#/t/${running.id}`);
