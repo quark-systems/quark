@@ -8,18 +8,21 @@ If it is down, running data planes keep working, and clients holding a valid tok
 
 ## Running it
 
-`quark-control` is one stateless binary over Postgres. On AWS it runs as two Fargate tasks behind the load balancer, with RDS Postgres (`deploy/aws/control/Dockerfile`).
+`quark-control` is one stateless binary over Postgres. On AWS it runs on Fargate behind CloudFront and an internal load balancer, with RDS Postgres ([Quark on AWS](remote-aws.md), `deploy/aws/control/Dockerfile`).
 
 | Setting | Meaning |
 |---|---|
 | `QUARK_CONTROL_URL` | Public https URL; also the token issuer (`iss`) |
 | `QUARK_CONTROL_DATABASE_URL` | Postgres URL, injected as a secret |
+| `QUARK_CONTROL_DATABASE_HOST`, `_PORT`, `_NAME`, `_USER`, `_PASSWORD` | Instead of the URL: its parts, as RDS hands them out (user and password from its managed secret) |
 | `QUARK_CONTROL_DATABASE_CA` | Extra CA roots (the image sets the RDS bundle) |
 | `QUARK_CONTROL_SIGNING_KEY` | `<kid>.<seed>` from `quark-control keygen`, injected as a secret |
-| `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with |
+| `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with. Without them sign-in answers 503 and everything else (keys, registration, heartbeats) works |
 | `QUARK_CONTROL_LISTEN` | Default `0.0.0.0:8080` |
 
 Migrations run at start under an advisory lock, so tasks starting together don't race.
+
+`quark-control bootstrap` makes the first admin before anyone can sign in. It takes the admin's numeric GitHub id and login, an org name, a data plane name and region, and the sha256 of a registration code the deployer made. It creates the user (who signs in later with that GitHub account), the org with them as admin, and a pending data plane, and prints their ids as JSON. Running it again finds what exists and renews the code of a data plane that hasn't registered. The code itself goes only to the data plane's Secrets Manager path; the control plane sees its hash.
 
 ## Sign-in
 

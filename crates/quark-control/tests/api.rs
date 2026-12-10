@@ -556,3 +556,85 @@ async fn sign_in_refuses_network_redirects_and_plain_challenges() {
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+/// What `quark-control bootstrap` does: an admin who has never signed in,
+/// their org and a pending data plane, then a fresh code for it until it
+/// registers.
+#[tokio::test]
+async fn bootstrap_makes_an_admin_and_renews_a_pending_code() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let subject = format!("boot-{}", std::process::id());
+    let user = db
+        .upsert_identity("github", &subject, Some("boot"), "boot")
+        .await
+        .unwrap();
+    let org = db.create_org("boot-org", &user.id).await.unwrap();
+    assert_eq!(org.role, Role::Admin);
+    let hash = |c: &str| {
+        Sha256::digest(c.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let dp = db
+        .create_data_plane(&org.id, "pilot", "us-west-2", &hash("first"))
+        .await
+        .unwrap();
+    assert!(db
+        .renew_registration(&dp.id, &hash("second"))
+        .await
+        .unwrap());
+    let key = KeyPair::generate().unwrap();
+    let jwks = Jwks::of(&[&key]);
+    assert!(!db
+        .register_data_plane(&dp.id, &hash("first"), &jwks, None, None)
+        .await
+        .unwrap());
+    assert!(db
+        .register_data_plane(&dp.id, &hash("second"), &jwks, None, None)
+        .await
+        .unwrap());
+    assert!(!db.renew_registration(&dp.id, &hash("third")).await.unwrap());
+}
+
+/// Sign-in before the OAuth app exists is a clear 503, not a broken
+/// redirect.
+#[tokio::test]
+async fn sign_in_without_a_provider_app_is_unavailable() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let app = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(quark_control::idp::NotConfigured("github")),
+    }));
+    let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
+    let res = app
+        .oneshot(
+            Request::get(format!(
+                "/v1/auth/github/start?redirect_uri=http://127.0.0.1:9/cb&code_challenge={challenge}&code_challenge_method=S256&state=s"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

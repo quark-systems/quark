@@ -18,3 +18,4 @@ It was built slice by slice beside firstmate, the bash engine Quark drove before
 - [The control plane](remote-control-plane.md) (Phase 6): sign-in, orgs, roles, the data-plane registry and the tokens for one data plane.
 - [quarkd as a data-plane core](remote-core.md) (Phase 6): the public, token-checked API, the route policy, Secrets Manager, registration and heartbeat.
 - [Cloud nodes dial in](remote-nodes.md) (Phase 6): EC2 worker nodes, their one-time enrolment, and the relay link they open to the core.
+- [Quark on AWS](remote-aws.md) (Phase 6): the stacks, deploy and teardown scripts, and the default-deny probe for the control plane and data planes.

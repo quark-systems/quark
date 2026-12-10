@@ -24,9 +24,26 @@ pub struct Db {
 /// How to reach Postgres. `tls` is required for anything but a local test
 /// database; `ca_pem` adds roots (RDS signs with its own CA).
 pub struct DbConfig {
+    /// A `postgres://` URL or a `key=value` connection string.
     pub url: String,
     pub tls: bool,
     pub ca_pem: Option<String>,
+}
+
+impl DbConfig {
+    /// A `key=value` connection string from its parts, as RDS hands them
+    /// out (the password from its managed secret). Values are quoted, so a
+    /// password may hold any character.
+    pub fn conninfo(host: &str, port: u16, dbname: &str, user: &str, password: &str) -> String {
+        let q = |v: &str| format!("'{}'", v.replace('\\', "\\\\").replace('\'', "\\'"));
+        format!(
+            "host={} port={port} dbname={} user={} password={}",
+            q(host),
+            q(dbname),
+            q(user),
+            q(password)
+        )
+    }
 }
 
 impl Db {
@@ -561,6 +578,25 @@ impl Db {
         self.data_plane(&id).await?.context("data plane vanished")
     }
 
+    /// A new registration code for a data plane that has not registered.
+    /// `false` when it already has.
+    pub async fn renew_registration(
+        &self,
+        id: &str,
+        registration_hash: &str,
+    ) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET registration_hash = $2
+                  WHERE id = $1 AND status = 'pending'",
+                &[&id, &registration_hash],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
     pub async fn data_plane(&self, id: &str) -> anyhow::Result<Option<DataPlane>> {
         let row = self
             .conn()
@@ -739,4 +775,19 @@ pub struct Heartbeat {
     pub version: Option<String>,
     pub epoch: Option<i64>,
     pub nodes: Option<i32>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conninfo_quotes_any_password() {
+        let pw = r#"a b'c\d=e"#;
+        let s = DbConfig::conninfo("db.example", 5432, "postgres", "quark", pw);
+        let c: tokio_postgres::Config = s.parse().unwrap();
+        assert_eq!(c.get_password(), Some(pw.as_bytes()));
+        assert_eq!(c.get_user(), Some("quark"));
+        assert_eq!(c.get_ports(), &[5432]);
+    }
 }

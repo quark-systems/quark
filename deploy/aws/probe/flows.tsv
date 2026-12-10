@@ -1,0 +1,20 @@
+# The default-deny probe: every flow a node or core may and may not open.
+# probe.sh dials each from inside a real instance and fails on any row whose
+# result differs. {core}, {alb}, {rds} and {control} are filled in from the
+# stacks. Columns: from, host, port, expect (open|closed), why.
+node	{core}	8444	open	the relay dials its own core
+node	{core}	8443	closed	the core's API is only for the load balancer
+node	{core}	22	closed	no SSH anywhere
+node	{rds}	5432	closed	the control plane's database
+node	169.254.169.254	80	open	instance metadata; the node role is Session Manager only
+node	{alb}	80	open	inside the VPC, but it answers 403 without CloudFront's header
+node	github.com	443	open	the forge
+node	api.anthropic.com	443	open	a model API
+node	registry.npmjs.org	443	open	a package registry
+node	github.com	22	closed	git over SSH is not allowed; HTTPS only
+node	portquiz.net	8080	closed	any other port to the internet
+node	10.255.255.1	443	closed	no route to private ranges outside the VPC
+core	{control}	443	open	registration and heartbeats
+core	{rds}	5432	closed	the control plane's database
+core	github.com	443	open	the forge
+core	portquiz.net	8080	closed	any other port to the internet

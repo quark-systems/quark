@@ -1,0 +1,516 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One Quark data plane: a quarkd core on EC2 in an Auto Scaling group of one,
+  its own KMS key, state bucket (Litestream) and Secrets Manager path, and the
+  launch template its EC2 nodes start from. Its own CloudFront distribution
+  reaches it through the shared internal ALB. Every IAM grant is scoped to
+  this data plane's id. (docs/engine/remote-aws.md)
+
+Metadata:
+  cfn-lint:
+    config:
+      # NodeAmi is a plain string so it can be empty before the image exists.
+      ignore_checks: [W2506]
+
+Parameters:
+  Name:
+    Type: String
+    Default: quark
+    AllowedPattern: "[a-z][a-z0-9-]{1,20}"
+  DataPlaneId:
+    Type: String
+    AllowedPattern: "dp_[a-z0-9]{8,64}"
+    Description: The id the control plane gave this data plane (dp_...).
+  Slug:
+    Type: String
+    AllowedPattern: "[a-z][a-z0-9-]{1,20}"
+    Description: Short name for resource names and the core's DNS name.
+  ListenerPriority:
+    Type: Number
+    MinValue: 10
+    MaxValue: 49000
+    Description: This data plane's rule priority on the shared ALB listener; unique.
+  CoreRunning:
+    Type: Number
+    Default: 0
+    AllowedValues: [0, 1]
+    Description: 1 runs the core; 0 until its registration code is in place.
+  CoreInstanceType:
+    Type: String
+    Default: t4g.medium
+  CoreAmi:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64
+  QuarkBundle:
+    Type: String
+    Description: Key in the artifacts bucket of the Linux arm64 quarkd and quark-relay tarball.
+  LitestreamBundle:
+    Type: String
+    Default: litestream/litestream-v0.3.13-linux-arm64.tar.gz
+  NodeAmi:
+    Type: String
+    Default: ""
+    Description: The node image (deploy/aws/scripts/node-image.sh). Empty makes no node launch template yet.
+  NodeInstanceType:
+    Type: String
+    Default: m8g.xlarge
+  NodeVolumeGb:
+    Type: Number
+    Default: 100
+    MinValue: 30
+  NodeHibernate:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Hibernation needs an encrypted root volume larger than RAM (AWS-6 spike).
+  NodeCount:
+    Type: Number
+    Default: 1
+    MinValue: 0
+    MaxValue: 20
+    Description: Worker hosts (node-1..node-N) the core may start.
+
+Conditions:
+  HasNodeAmi: !Not [!Equals [!Ref NodeAmi, ""]]
+
+Resources:
+  Key:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Delete
+    Properties:
+      Description: !Sub "Quark data plane ${DataPlaneId}: secrets and state"
+      EnableKeyRotation: true
+      PendingWindowInDays: 7
+      KeyPolicy:
+        Statement:
+          - Sid: AccountAdmin
+            Effect: Allow
+            Principal: { AWS: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:root" }
+            Action: "kms:*"
+            Resource: "*"
+  KeyAlias:
+    Type: AWS::KMS::Alias
+    Properties:
+      AliasName: !Sub "alias/${Name}-${Slug}"
+      TargetKeyId: !Ref Key
+
+  State:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: "aws:kms", KMSMasterKeyID: !GetAtt Key.Arn }
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      VersioningConfiguration: { Status: Enabled }
+      LifecycleConfiguration:
+        Rules:
+          - Id: old-versions
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 14 }
+  StateTls:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref State
+      PolicyDocument:
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt State.Arn, !Sub "${State.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+  # ---- network: nodes reach only their own core and the internet --------
+
+  NodeSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Quark nodes of ${DataPlaneId}: nothing inbound"
+      VpcId: { "Fn::ImportValue": !Sub "${Name}-vpc" }
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "HTTPS: forges, model APIs, registries" }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: "HTTP: package mirrors" }
+  CoreSg:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: !Sub "Quark core of ${DataPlaneId}"
+      VpcId: { "Fn::ImportValue": !Sub "${Name}-vpc" }
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 8443
+          ToPort: 8443
+          SourceSecurityGroupId: { "Fn::ImportValue": !Sub "${Name}-alb-sg" }
+          Description: the public API, from the ALB
+        - IpProtocol: tcp
+          FromPort: 8444
+          ToPort: 8444
+          SourceSecurityGroupId: !Ref NodeSg
+          Description: this data plane's nodes dialling in
+      SecurityGroupEgress:
+        - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0, Description: "AWS APIs, control plane, forges" }
+        - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0, Description: package mirrors }
+  NodeToCore:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !Ref NodeSg
+      IpProtocol: tcp
+      FromPort: 8444
+      ToPort: 8444
+      DestinationSecurityGroupId: !Ref CoreSg
+      Description: the relay dialling its core
+
+  # ---- roles ------------------------------------------------------------
+
+  NodeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "Quark nodes of ${DataPlaneId}: Session Manager only. Workers can reach it."
+      AssumeRolePolicyDocument:
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+  NodeProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref NodeRole]
+
+  CoreRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: !Sub "Quark core of ${DataPlaneId}"
+      AssumeRolePolicyDocument:
+        Statement:
+          - { Effect: Allow, Principal: { Service: ec2.amazonaws.com }, Action: sts:AssumeRole }
+      ManagedPolicyArns:
+        - !Sub "arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore"
+      Policies:
+        - PolicyName: core
+          PolicyDocument:
+            Statement:
+              - Sid: Artifacts
+                Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !Sub
+                    - "arn:${AWS::Partition}:s3:::${Bucket}/${QuarkBundle}"
+                    - Bucket: { "Fn::ImportValue": !Sub "${Name}-artifacts" }
+                  - !Sub
+                    - "arn:${AWS::Partition}:s3:::${Bucket}/${LitestreamBundle}"
+                    - Bucket: { "Fn::ImportValue": !Sub "${Name}-artifacts" }
+              - Sid: State
+                Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:DeleteObject, s3:ListBucket, s3:GetBucketLocation]
+                Resource: [!GetAtt State.Arn, !Sub "${State.Arn}/*"]
+              - Sid: Key
+                Effect: Allow
+                Action: [kms:Decrypt, kms:Encrypt, kms:GenerateDataKey, kms:DescribeKey]
+                Resource: !GetAtt Key.Arn
+              - Sid: Secrets
+                Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:PutSecretValue
+                  - secretsmanager:CreateSecret
+                  - secretsmanager:DeleteSecret
+                  - secretsmanager:DescribeSecret
+                  - secretsmanager:TagResource
+                Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:quark/${DataPlaneId}/*"
+              - Sid: Describe
+                Effect: Allow
+                Action: [ec2:DescribeInstances, ec2:DescribeInstanceStatus, ec2:DescribeLaunchTemplates]
+                Resource: "*"
+              - Sid: LaunchTagged
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                Condition:
+                  StringEquals: { "aws:RequestTag/quark:data-plane": !Ref DataPlaneId }
+              - Sid: LaunchFrom
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/${NodeSg.GroupId}"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::image/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}::snapshot/*"
+              - Sid: TagOnLaunch
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                  - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*"
+                Condition:
+                  StringEquals: { "ec2:CreateAction": RunInstances }
+              - Sid: OwnNodes
+                Effect: Allow
+                Action:
+                  - ec2:StartInstances
+                  - ec2:StopInstances
+                  - ec2:TerminateInstances
+                  - ec2:ModifyInstanceAttribute
+                Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*"
+                Condition:
+                  StringEquals: { "ec2:ResourceTag/quark:data-plane": !Ref DataPlaneId }
+              - Sid: PassNodeRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt NodeRole.Arn
+              - Sid: OwnDnsName
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub
+                  - "arn:${AWS::Partition}:route53:::hostedzone/${Zone}"
+                  - Zone: { "Fn::ImportValue": !Sub "${Name}-zone" }
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames:
+                      - !Sub
+                        - "core-${Slug}.${ZoneName}"
+                        - ZoneName: { "Fn::ImportValue": !Sub "${Name}-zone-name" }
+  CoreProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles: [!Ref CoreRole]
+
+  # ---- nodes ------------------------------------------------------------
+
+  NodeTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Condition: HasNodeAmi
+    Properties:
+      LaunchTemplateName: !Sub "${Name}-${Slug}-node"
+      LaunchTemplateData:
+        ImageId: !Ref NodeAmi
+        InstanceType: !Ref NodeInstanceType
+        IamInstanceProfile: { Arn: !GetAtt NodeProfile.Arn }
+        NetworkInterfaces:
+          - DeviceIndex: 0
+            SubnetId: { "Fn::ImportValue": !Sub "${Name}-private-a" }
+            Groups: [!Ref NodeSg]
+            AssociatePublicIpAddress: false
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        HibernationOptions: { Configured: !Ref NodeHibernate }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs:
+              VolumeSize: !Ref NodeVolumeGb
+              VolumeType: gp3
+              Encrypted: true
+              DeleteOnTermination: true
+
+  # ---- the core ---------------------------------------------------------
+
+  CoreTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub "${Name}-${Slug}-core"
+      LaunchTemplateData:
+        ImageId: !Ref CoreAmi
+        InstanceType: !Ref CoreInstanceType
+        IamInstanceProfile: { Arn: !GetAtt CoreProfile.Arn }
+        SecurityGroupIds: [!Ref CoreSg]
+        MetadataOptions:
+          HttpTokens: required
+          HttpPutResponseHopLimit: 1
+          HttpEndpoint: enabled
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            Ebs: { VolumeSize: 30, VolumeType: gp3, Encrypted: true, DeleteOnTermination: true }
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - { Key: Name, Value: !Sub "${Name}-${Slug}-core" }
+              - { Key: "quark:data-plane", Value: !Ref DataPlaneId }
+              - { Key: "quark:role", Value: core }
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              # The core of ${DataPlaneId}: quarkd --role core, with Litestream
+              # keeping its SQLite databases in s3://${State}/litestream.
+              set -euo pipefail
+              dnf install -y -q git tmux jq
+              install -d -m 0755 /opt/quark/bin
+              aws s3 cp --only-show-errors "s3://${Artifacts}/${QuarkBundle}" /tmp/quark.tar.gz
+              tar -C /opt/quark/bin -xzf /tmp/quark.tar.gz
+              aws s3 cp --only-show-errors "s3://${Artifacts}/${LitestreamBundle}" /tmp/litestream.tar.gz
+              tar -C /opt/quark/bin -xzf /tmp/litestream.tar.gz litestream
+              id quark >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/quark quark
+              install -d -o quark -g quark -m 0700 /var/lib/quark/home
+
+              # Restore the last state before quarkd opens it.
+              cat > /etc/litestream.yml <<EOF
+              dbs:
+                - path: /var/lib/quark/home/quark.db
+                  replicas: [{ url: "s3://${State}/litestream/quark.db" }]
+                - path: /var/lib/quark/home/events.db
+                  replicas: [{ url: "s3://${State}/litestream/events.db" }]
+              EOF
+              for db in quark.db events.db; do
+                sudo -u quark /opt/quark/bin/litestream restore -config /etc/litestream.yml \
+                  -if-db-not-exists -if-replica-exists "/var/lib/quark/home/$db"
+              done
+
+              # Nodes find this core by name, wherever the ASG put it.
+              tok=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
+              ip=$(curl -fsS -H "X-aws-ec2-metadata-token: $tok" http://169.254.169.254/latest/meta-data/local-ipv4)
+              aws route53 change-resource-record-sets --hosted-zone-id "${ZoneId}" --change-batch \
+                "{\"Changes\":[{\"Action\":\"UPSERT\",\"ResourceRecordSet\":{\"Name\":\"core-${Slug}.${ZoneName}\",\"Type\":\"A\",\"TTL\":10,\"ResourceRecords\":[{\"Value\":\"$ip\"}]}}]}"
+
+              # Worker hosts: EC2 nodes of this data plane.
+              cat > /var/lib/quark/home/backends.yaml <<EOF
+              ec2:
+                launch_template: ${Name}-${Slug}-node
+              EOF
+              {
+                echo "hosts:"
+                for i in $(seq 1 ${NodeCount}); do
+                  printf '  - id: node-%s\n    backend: ec2\n    machine: node-%s\n    cpus: 4\n    max_workers: 4\n' "$i" "$i"
+                done
+              } > /var/lib/quark/home/hosts.yaml
+              chown quark:quark /var/lib/quark/home/backends.yaml /var/lib/quark/home/hosts.yaml
+
+              cat > /etc/systemd/system/litestream.service <<EOF
+              [Unit]
+              Description=Litestream for quarkd
+              After=network-online.target
+              [Service]
+              User=quark
+              ExecStart=/opt/quark/bin/litestream replicate -config /etc/litestream.yml
+              Restart=always
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              cat > /etc/systemd/system/quarkd.service <<EOF
+              [Unit]
+              Description=quarkd, core of ${DataPlaneId}
+              After=network-online.target litestream.service
+              [Service]
+              User=quark
+              Environment=HOME=/var/lib/quark
+              Environment=QUARK_HOME=/var/lib/quark/home
+              Environment=AWS_REGION=${AWS::Region}
+              Environment=PATH=/opt/quark/bin:/usr/local/bin:/usr/bin:/bin
+              ExecStart=/opt/quark/bin/quarkd serve --role core \
+                --data-plane ${DataPlaneId} \
+                --control-plane ${ControlUrl} \
+                --address https://${Cdn.DomainName} \
+                --region ${AWS::Region} \
+                --kms-key ${Key} \
+                --public-listen 0.0.0.0:8443 \
+                --node-listen 0.0.0.0:8444 \
+                --node-address core-${Slug}.${ZoneName}:8444
+              Restart=always
+              RestartSec=5
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              systemctl daemon-reload
+              systemctl enable --now litestream.service quarkd.service
+            - Artifacts: { "Fn::ImportValue": !Sub "${Name}-artifacts" }
+              ZoneId: { "Fn::ImportValue": !Sub "${Name}-zone" }
+              ZoneName: { "Fn::ImportValue": !Sub "${Name}-zone-name" }
+              ControlUrl: { "Fn::ImportValue": !Sub "${Name}-control-url" }
+
+  CoreTg:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: { "Fn::ImportValue": !Sub "${Name}-vpc" }
+      TargetType: instance
+      Protocol: HTTP
+      Port: 8443
+      HealthCheckPath: /v1/health
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      TargetGroupAttributes:
+        - { Key: deregistration_delay.timeout_seconds, Value: "15" }
+
+  CoreRule:
+    Type: AWS::ElasticLoadBalancingV2::ListenerRule
+    Properties:
+      ListenerArn: { "Fn::ImportValue": !Sub "${Name}-listener" }
+      Priority: !Ref ListenerPriority
+      Conditions:
+        - Field: http-header
+          HttpHeaderConfig: { HttpHeaderName: X-Quark-Origin, Values: [!Sub "{{resolve:secretsmanager:${Name}/origin-secret}}"] }
+        - Field: http-header
+          HttpHeaderConfig: { HttpHeaderName: X-Quark-Target, Values: [!Ref DataPlaneId] }
+      Actions:
+        - Type: forward
+          TargetGroupArn: !Ref CoreTg
+
+  Cdn:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${Name} data plane ${DataPlaneId}"
+        PriceClass: PriceClass_100
+        HttpVersion: http2and3
+        Origins:
+          - Id: alb
+            DomainName: { "Fn::ImportValue": !Sub "${Name}-alb-dns" }
+            VpcOriginConfig:
+              VpcOriginId: { "Fn::ImportValue": !Sub "${Name}-vpc-origin" }
+              OriginReadTimeout: 60
+            OriginCustomHeaders:
+              - { HeaderName: X-Quark-Origin, HeaderValue: !Sub "{{resolve:secretsmanager:${Name}/origin-secret}}" }
+              - { HeaderName: X-Quark-Target, HeaderValue: !Ref DataPlaneId }
+        DefaultCacheBehavior:
+          TargetOriginId: alb
+          ViewerProtocolPolicy: https-only
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, PATCH, POST, DELETE]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac
+
+  CoreGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    Properties:
+      AutoScalingGroupName: !Sub "${Name}-${Slug}-core"
+      MinSize: "0"
+      MaxSize: "1"
+      DesiredCapacity: !Ref CoreRunning
+      VPCZoneIdentifier: !Split [",", { "Fn::ImportValue": !Sub "${Name}-private-subnets" }]
+      LaunchTemplate:
+        LaunchTemplateId: !Ref CoreTemplate
+        Version: !GetAtt CoreTemplate.LatestVersionNumber
+      TargetGroupARNs: [!Ref CoreTg]
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 300
+
+Outputs:
+  Address:
+    Description: Where clients reach this data plane's core.
+    Value: !Sub "https://${Cdn.DomainName}"
+  StateBucket:
+    Value: !Ref State
+  KeyArn:
+    Value: !GetAtt Key.Arn
+  RegistrationSecretName:
+    Value: !Sub "quark/${DataPlaneId}/core/registration-code"
+  NodeLaunchTemplate:
+    Condition: HasNodeAmi
+    Value: !Ref NodeTemplate
+  NodeSecurityGroup:
+    Value: !Ref NodeSg
+  CoreSecurityGroup:
+    Value: !Ref CoreSg

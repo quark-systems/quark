@@ -28,6 +28,34 @@ pub trait IdentityProvider: Send + Sync {
 
     /// Trade the provider's code for the person it signed in.
     async fn identify(&self, code: &str, callback: &str) -> anyhow::Result<Identity>;
+
+    /// Whether sign-in can start: `false` until the provider's app is set up.
+    fn ready(&self) -> bool {
+        true
+    }
+}
+
+/// A provider whose app is not set up yet: the control plane serves
+/// everything else (keys, registration, heartbeats) and refuses sign-in.
+pub struct NotConfigured(pub &'static str);
+
+#[async_trait]
+impl IdentityProvider for NotConfigured {
+    fn name(&self) -> &'static str {
+        self.0
+    }
+
+    fn authorize_url(&self, _state: &str, _callback: &str) -> String {
+        String::new()
+    }
+
+    async fn identify(&self, _code: &str, _callback: &str) -> anyhow::Result<Identity> {
+        anyhow::bail!("{} sign-in is not configured", self.0)
+    }
+
+    fn ready(&self) -> bool {
+        false
+    }
 }
 
 /// GitHub OAuth app sign-in. Asks for no scopes: the public profile is all

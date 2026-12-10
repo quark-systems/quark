@@ -1,0 +1,14 @@
+[Unit]
+Description=Quark relay: dial this node's core (docs/engine/remote-nodes.md)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=quark
+# The core's address and a one-time nonce come from the instance's user data.
+ExecStart=/usr/local/bin/quark-relay dial --listen-port 47311 --token-file /var/lib/quark/node-token
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

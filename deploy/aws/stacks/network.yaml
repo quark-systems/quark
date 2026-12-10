@@ -1,0 +1,210 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Quark network: a dedicated VPC in two AZs with no routes to any corporate
+  network. Public subnets hold the load balancer and one NAT gateway; private
+  subnets hold the control plane, cores and nodes. Also the private DNS zone
+  nodes find their core in, and the bucket deploy artifacts are staged in.
+  (docs/engine/remote-aws.md)
+
+Parameters:
+  Name:
+    Type: String
+    Default: quark
+    AllowedPattern: "[a-z][a-z0-9-]{1,20}"
+    Description: Prefix for resource names; one set of stacks per name.
+  VpcCidr:
+    Type: String
+    Default: 10.64.0.0/16
+    AllowedPattern: '(\d{1,3}\.){3}\d{1,3}/16'
+    Description: >-
+      The VPC's range, a /16. Pick one that overlaps nothing you may peer
+      with later.
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Ref Name }]
+
+  Igw:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags: [{ Key: Name, Value: !Ref Name }]
+  IgwAttach:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref Igw }
+
+  # /16 → four /20s: public a, public b, private a, private b.
+  PublicA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [0, !Cidr [!Ref VpcCidr, 16, 12]]
+      Tags: [{ Key: Name, Value: !Sub "${Name}-public-a" }]
+  PublicB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [1, !Cidr [!Ref VpcCidr, 16, 12]]
+      Tags: [{ Key: Name, Value: !Sub "${Name}-public-b" }]
+  PrivateA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      CidrBlock: !Select [8, !Cidr [!Ref VpcCidr, 16, 12]]
+      Tags: [{ Key: Name, Value: !Sub "${Name}-private-a" }]
+  PrivateB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      CidrBlock: !Select [9, !Cidr [!Ref VpcCidr, 16, 12]]
+      Tags: [{ Key: Name, Value: !Sub "${Name}-private-b" }]
+
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Name}-public" }]
+  PublicDefault:
+    Type: AWS::EC2::Route
+    DependsOn: IgwAttach
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref Igw
+  PublicAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicA, RouteTableId: !Ref PublicRoutes }
+  PublicBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicB, RouteTableId: !Ref PublicRoutes }
+
+  # One NAT gateway for both AZs: cheaper, and an AZ outage already pauses
+  # that AZ's nodes. A second one is a copy of these two resources.
+  NatIp:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags: [{ Key: Name, Value: !Sub "${Name}-nat" }]
+  Nat:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref PublicA
+      AllocationId: !GetAtt NatIp.AllocationId
+      Tags: [{ Key: Name, Value: !Ref Name }]
+
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags: [{ Key: Name, Value: !Sub "${Name}-private" }]
+  PrivateDefault:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref Nat
+  PrivateAAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateA, RouteTableId: !Ref PrivateRoutes }
+  PrivateBAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateB, RouteTableId: !Ref PrivateRoutes }
+
+  # S3 without the NAT's per-GB charge (artifacts, Litestream, packages).
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRoutes]
+
+  # Cores register `core-<data plane>.<zone>` here on boot; nodes dial it.
+  Zone:
+    Type: AWS::Route53::HostedZone
+    Properties:
+      Name: !Sub "${Name}.internal"
+      VPCs: [{ VPCId: !Ref Vpc, VPCRegion: !Ref "AWS::Region" }]
+      HostedZoneConfig:
+        Comment: Quark cores, found by their nodes
+
+  # CloudFront adds this header to every request it forwards; the internal
+  # ALB answers nothing without it. Read by the other stacks as a dynamic
+  # reference, so it never passes through a parameter or a command line.
+  OriginSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Name}/origin-secret"
+      Description: Header value CloudFront sends to the internal ALB
+      GenerateSecretString: { PasswordLength: 48, ExcludePunctuation: true }
+
+  # Binaries for cores and the node image, uploaded by the deploy scripts.
+  Artifacts:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules: [{ ObjectOwnership: BucketOwnerEnforced }]
+      LifecycleConfiguration:
+        Rules:
+          - Id: old-builds
+            Status: Enabled
+            NoncurrentVersionExpiration: { NoncurrentDays: 30 }
+      VersioningConfiguration: { Status: Enabled }
+  ArtifactsTls:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref Artifacts
+      PolicyDocument:
+        Statement:
+          - Sid: TlsOnly
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource: [!GetAtt Artifacts.Arn, !Sub "${Artifacts.Arn}/*"]
+            Condition: { Bool: { "aws:SecureTransport": "false" } }
+
+Outputs:
+  VpcId:
+    Value: !Ref Vpc
+    Export: { Name: !Sub "${Name}-vpc" }
+  VpcCidr:
+    Value: !Ref VpcCidr
+    Export: { Name: !Sub "${Name}-vpc-cidr" }
+  PublicSubnets:
+    Value: !Join [",", [!Ref PublicA, !Ref PublicB]]
+    Export: { Name: !Sub "${Name}-public-subnets" }
+  PrivateSubnets:
+    Value: !Join [",", [!Ref PrivateA, !Ref PrivateB]]
+    Export: { Name: !Sub "${Name}-private-subnets" }
+  PrivateSubnetA:
+    Value: !Ref PrivateA
+    Export: { Name: !Sub "${Name}-private-a" }
+  ZoneId:
+    Value: !Ref Zone
+    Export: { Name: !Sub "${Name}-zone" }
+  ZoneName:
+    Value: !Sub "${Name}.internal"
+    Export: { Name: !Sub "${Name}-zone-name" }
+  ArtifactsBucket:
+    Value: !Ref Artifacts
+    Export: { Name: !Sub "${Name}-artifacts" }
+  NatPublicIp:
+    Description: Where nodes' traffic to the internet comes from.
+    Value: !Ref NatIp

@@ -222,6 +222,13 @@ async fn auth_start(
     Query(q): Query<StartQuery>,
 ) -> ApiResult<Redirect> {
     provider_matches(&app, &provider)?;
+    if !app.idp.ready() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_configured",
+            "sign-in is not set up on this control plane yet",
+        ));
+    }
     if !redirect_allowed(&q.redirect_uri) {
         return Err(ApiError::bad("redirect_uri must be loopback or quark://"));
     }
