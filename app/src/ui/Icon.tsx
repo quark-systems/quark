@@ -39,6 +39,7 @@ const PATHS = {
   "arrow-down": "M8 3v10M4 9l4 4 4-4",
   "chevron-right": "M6 3.5 10.5 8 6 12.5",
   "chevron-down": "M3.5 6 8 10.5 12.5 6",
+  check: "M3 8.5l3 3 7-7",
   "side-chat": "M1.75 2.5h8.5v6H6L3.5 10.5v-2H1.75zM12.25 5.5h2v6H12.5v2l-2.5-2H7",
   decision: "M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4M8 11.5h.01",
   worker: "M4 5h8v7H4zM8 2v3M6 8h.01M10 8h.01M6.5 10.5h3",

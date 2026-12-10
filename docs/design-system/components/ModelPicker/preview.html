@@ -1,0 +1,14 @@
+<!-- @dsCard group="Dispatch" height=90 subtitle="Known models, plus Other" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function M(l, c) { return h('span', { style: { display: 'inline-flex', width: '16px', height: '16px', borderRadius: '4px', background: c, color: 'var(--on-fill)', fontSize: '10px', fontWeight: 700, alignItems: 'center', justifyContent: 'center' } }, l); }
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { padding: '12px', width: '280px' } },
+    h(Q.ModelPicker, { label: 'Candidate 1 model', defaultValue: 'sonnet', choices: [{ id: 'opus' }, { id: 'sonnet' }, { id: 'haiku' }, { id: 'claude-sonnet-5', note: 'in your rules' }] })));
+</script>
+</body>
+</html>

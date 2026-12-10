@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -592,6 +592,9 @@
     'shield-check': 'M8 2l5 2v4c0 3-2.2 5-5 6c-2.8-1-5-3-5-6V4zM5.75 8l1.5 1.5 3-3',
     bell: 'M4 11V7.5a4 4 0 0 1 8 0V11l1 1.5H3zM6.5 13.5a1.5 1.5 0 0 0 3 0',
     'arrow-up': 'M8 13V3M4 7l4-4 4 4',
+    'chevron-right': 'M6 3.5 10.5 8 6 12.5',
+    'chevron-down': 'M3.5 6 8 10.5 12.5 6',
+    check: 'M3 8.5l3 3 7-7',
     'arrow-down': 'M8 3v10M4 9l4 4 4-4',
     // Status bar: the cloud data plane (quark: status bar rework)
     cloud: 'M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z'
@@ -1033,6 +1036,138 @@
   }
 
 
+  // ---- Dispatch rules: candidates as values, edited in a popover (README "Dispatch rules") ----
+
+  // A panel anchored under the element that opens it. Escape or a click outside closes it and
+  // focus goes back to the trigger. trigger is one element; the panel is a labelled dialog.
+  function Popover(p) {
+    var st = R.useState(false), open = p.open != null ? p.open : st[0];
+    var box = R.useRef(null), panel = R.useRef(null);
+    function set(v) { if (p.open == null) st[1](v); if (p.onOpenChange) p.onOpenChange(v); }
+    R.useEffect(function () {
+      if (!open) return;
+      var trigger = box.current && box.current.firstElementChild;
+      var first = panel.current && panel.current.querySelector('button, input, select, textarea, [tabindex]');
+      if (first) first.focus();
+      function down(e) { if (box.current && !box.current.contains(e.target)) set(false); }
+      function key(e) { if (e.key === 'Escape') { e.stopPropagation(); set(false); if (trigger) trigger.focus(); } }
+      document.addEventListener('mousedown', down);
+      var el = panel.current; if (el) el.addEventListener('keydown', key);
+      return function () { document.removeEventListener('mousedown', down); if (el) el.removeEventListener('keydown', key); };
+    }, [open]);
+    var trigger = R.cloneElement(p.trigger, { 'aria-expanded': open ? 'true' : 'false', 'aria-haspopup': 'dialog',
+      onClick: function (e) { if (p.trigger.props.onClick) p.trigger.props.onClick(e); set(!open); } });
+    return h('span', { ref: box, className: cx('qs-popover-anchor', p.className) }, trigger,
+      open ? h('div', { ref: panel, role: 'dialog', 'aria-label': p.label, className: cx('qs-popover', p.align === 'end' && 'qs-popover-end'),
+        style: { width: (p.width || 360) + 'px' } }, p.children) : null);
+  }
+
+  // One dispatch candidate as a value: mark, model (or harness), effort, tags, and in a pool the quota left.
+  function CandidateChip(p) {
+    var q = p.quotaLeft;
+    return h('button', Object.assign({ type: 'button' }, rest(p, ['mark', 'text', 'mono', 'effort', 'tags', 'quotaLeft', 'problem', 'open', 'chosen', 'className']), {
+      className: cx('qs-cand', p.open && 'qs-cand-open', p.chosen && 'qs-cand-chosen', p.className), title: p.title || p.text }),
+      p.mark ? h('span', { className: 'qs-cand-mark', 'aria-hidden': 'true' }, p.mark) : null,
+      h('span', { className: cx('qs-cand-text', p.mono && 'qs-mono') }, p.text),
+      p.effort ? h('span', { className: 'qs-cand-meta' }, p.effort) : null,
+      (p.tags || []).map(function (t, i) { return h('span', { key: i, className: 'qs-cand-meta qs-cand-tag' }, t); }),
+      q != null ? h('span', { className: 'qs-cand-quota', title: Math.round(q) + '% quota left' },
+        h('span', { className: 'qs-cand-bar', 'aria-hidden': 'true' }, h('span', { style: { width: Math.max(0, Math.min(100, q)) + '%' }, className: q < 20 ? 'qs-cand-bar-low' : undefined })),
+        h('span', { className: 'qs-cand-meta' }, Math.round(q) + '%')) : null,
+      p.problem ? h('span', { className: 'qs-cand-problem', role: 'img', 'aria-label': 'Has a problem', title: p.problem }) : null);
+  }
+
+  function FloorTag(p) {
+    return h(F, null,
+      h('svg', { width: 13, height: 13, viewBox: '0 0 16 16', 'aria-hidden': 'true', className: 'qs-icon' },
+        h('path', { d: 'M2.5 11a5.5 5.5 0 0 1 11 0M8 11l2.5-3', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8, strokeLinecap: 'round' })),
+      h('span', null, p.percent + '%'));
+  }
+
+  // A rule's candidates: a chain (tried in order) or a pool (the most quota left wins; order doesn't matter).
+  function CandidateSet(p) {
+    var pool = p.mode === 'pool';
+    var items = [];
+    (p.items || []).forEach(function (it, i) {
+      if (i > 0 && !pool) items.push(h('span', { key: 'c' + i, className: 'qs-cand-then', 'aria-hidden': 'true' }, h(Icon, { name: 'chevron-right', size: 14 })));
+      items.push(h('span', { key: 'i' + i, role: 'listitem', className: 'qs-cand-item' }, it));
+    });
+    return h('div', { className: cx('qs-cand-set', pool && 'qs-cand-pool', p.className) },
+      pool ? h('div', { className: 'qs-cand-note' }, "Takes whichever has the most quota left. Order doesn't matter.") : null,
+      h('div', { role: 'list', 'aria-label': p.label, className: 'qs-cand-list' }, items, p.add || null));
+  }
+
+  // A model from the harness's list, or one typed under Other. "" is the harness default.
+  function ModelPicker(p) {
+    var st = R.useState(p.defaultValue || ''), value = p.value != null ? p.value : st[0];
+    var o = R.useState(''), other = o[0];
+    var openSt = R.useState(false), open = openSt[0];
+    function pick(m) { if (p.value == null) st[1](m); if (p.onChange) p.onChange(m); openSt[1](false); o[1](''); }
+    var choices = p.choices || [], listed = choices.some(function (c) { return c.id === value; });
+    var rows = [{ id: '' }].concat(choices, value && !listed ? [{ id: value, note: 'custom' }] : []);
+    var ph = p.placeholder || 'Harness default';
+    return h(Popover, { label: p.label + ' choices', open: open, onOpenChange: openSt[1], width: p.width || 300, className: 'qs-popover-block',
+      trigger: h('button', { type: 'button', role: 'combobox', 'aria-label': p.label, className: cx('qs-input qs-model', value && 'qs-mono') },
+        h('span', { className: cx('qs-model-value', !value && 'qs-model-empty') }, value || ph), h(Icon, { name: 'chevron-down', size: 12 })) },
+      h('div', { role: 'listbox', 'aria-label': p.label + ' choices', className: 'qs-model-list' },
+        rows.map(function (c) {
+          return h('button', { key: c.id || '\u0000', type: 'button', role: 'option', 'aria-selected': c.id === value ? 'true' : 'false', className: 'qs-model-row', onClick: function () { pick(c.id); } },
+            h('span', { className: cx('qs-model-id', c.id ? 'qs-mono' : 'qs-model-empty') }, c.id || ph),
+            c.note ? h('span', { className: 'qs-model-note' }, c.note) : null,
+            c.id === value ? h(Icon, { name: 'check', size: 12 }) : null);
+        }),
+        p.loading ? h('div', { className: 'qs-model-note qs-model-pad' }, "Reading the harness's models…") : null,
+        p.error ? h('div', { className: 'qs-model-note qs-model-pad' }, "Could not read the harness's models: " + p.error) : null),
+      h('form', { className: 'qs-model-other', onSubmit: function (e) { e.preventDefault(); if (other.trim()) pick(other.trim()); } },
+        h('span', { className: 'qs-model-note' }, "Other: a model the list doesn't show"),
+        h('span', { className: 'qs-ce-row' },
+          h('input', { className: 'qs-input qs-mono', value: other, placeholder: 'model id', 'aria-label': p.label + ', other', onChange: function (e) { o[1](e.target.value); } }),
+          h(Button, { type: 'submit', disabled: !other.trim() }, 'Use'))));
+  }
+
+  // Everything about one candidate, one labelled line each: harness tiles, model, effort,
+  // account, quota floor ("Skip when quota left for [scope] is below [n] %"), then move and remove.
+  function CandidateEditor(p) {
+    var label = p.label, lc = label.toLowerCase(), floor = p.floor;
+    function sect(title, body) { return h('div', { className: 'qs-ce-sect' }, h('span', { className: 'qs-ce-label' }, title), body); }
+    return h('div', { className: cx('qs-ce', p.className) },
+      h('div', { className: 'qs-ce-title' }, p.title),
+      sect('Harness', h('div', { role: 'radiogroup', 'aria-label': label + ' harness', className: 'qs-ce-tiles' },
+        (p.harnesses || []).map(function (t) {
+          var on = t.id === p.harness, name = t.note ? t.name + ' (' + t.note + ')' : t.name;
+          return h('button', { key: t.id, type: 'button', role: 'radio', 'aria-checked': on ? 'true' : 'false', 'aria-label': name, title: name,
+            className: 'qs-ce-tile', onClick: function () { if (p.onHarness) p.onHarness(t.id); } },
+            h('span', { className: 'qs-cand-mark' }, t.mark), h('span', { className: 'qs-ce-tile-name' }, t.name));
+        }))),
+      sect('Model', p.model),
+      p.efforts && p.efforts.length ? sect('Effort', h(SegmentedControl, { label: label + ' effort', className: 'qs-seg-stretch', value: p.effort || '',
+        onChange: function (v) { if (p.onEffort) p.onEffort(v || null); },
+        segments: [{ value: '', label: 'Default' }].concat(p.efforts.map(function (e) { return { value: e, label: e }; })) })) : null,
+      p.pools && p.pools.length ? sect('Account', h(Select, { label: label + ' account pool', hideLabel: true, value: p.pool || '',
+        onChange: function (e) { if (p.onPool) p.onPool(e.target.value || null); },
+        options: [{ value: '', label: 'Default account' }].concat(p.pools.map(function (x) { return { value: x, label: 'Pool: ' + x }; })) })) : null,
+      h('div', { className: 'qs-ce-floor' },
+        h('div', { className: 'qs-ce-row qs-ce-floor-head' },
+          h('span', { className: 'qs-ce-floor-words' }, h('span', { className: 'qs-ce-floor-title' }, 'Skip when quota is low'), h('span', { className: 'qs-ce-note' }, 'Try the next candidate instead.')),
+          h('button', { type: 'button', role: 'switch', 'aria-checked': floor ? 'true' : 'false', 'aria-label': label + ' quota floor', className: 'qs-switch',
+            onClick: function () { if (p.onFloor) p.onFloor(floor ? null : { scope: 'all_models', min_percent: 15 }); } }, h('span', null))),
+        floor ? h('div', { className: 'qs-ce-floor-grid' },
+          h('label', { className: 'qs-ce-sect' }, h('span', { className: 'qs-ce-label' }, 'When quota left for'),
+            h('select', { className: 'qs-input qs-select', 'aria-label': label + ' floor scope', value: floor.scope, onChange: function (e) { p.onFloor(Object.assign({}, floor, { scope: e.target.value })); } },
+              (p.scopes || []).map(function (s) { return h('option', { key: s[0], value: s[0] }, s[1]); }))),
+          h('label', { className: 'qs-ce-sect' }, h('span', { className: 'qs-ce-label' }, 'is below %'),
+            h('input', { className: 'qs-input qs-mono', inputMode: 'numeric', 'aria-label': label + ' floor percent', value: floor.min_percent,
+              onChange: function (e) { p.onFloor(Object.assign({}, floor, { min_percent: Math.min(100, Math.max(0, Number(e.target.value) || 0)) })); } }))) : null),
+      p.issues || null,
+      h('div', { className: 'qs-ce-row qs-ce-actions' },
+        p.onMove ? h(F, null,
+          h(Button, { variant: 'ghost', disabled: !p.onMove.earlier, onClick: p.onMove.earlier, 'aria-label': 'Move ' + lc + ' earlier' }, h(Icon, { name: 'arrow-up', size: 14 }), ' Earlier'),
+          h(Button, { variant: 'ghost', disabled: !p.onMove.later, onClick: p.onMove.later, 'aria-label': 'Move ' + lc + ' later' }, h(Icon, { name: 'arrow-down', size: 14 }), ' Later')) : null,
+        h('span', { style: { flex: 1 } }),
+        h(Button, { variant: 'ghost', onClick: p.onRemove, 'aria-label': 'Remove ' + lc }, h(Icon, { name: 'close', size: 14 }), ' Remove')));
+  }
+
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
@@ -1043,6 +1178,7 @@
     ActivityLog: ActivityLog, ActivityChip: ActivityChip, railFor: railFor,
     StatePill: StatePill, CitedAnswer: CitedAnswer, Cite: Cite, SuggestionCard: SuggestionCard, BriefCard: BriefCard,
     QueuedNote: QueuedNote, StepRow: StepRow, Trail: Trail, ChatRow: ChatRow, DiscussButton: DiscussButton,
-    Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow
+    Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow,
+    Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor
   });
 })();

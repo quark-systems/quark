@@ -110,6 +110,17 @@ A **side chat** is a separate conversation with the coordinator about one thing:
 
 **Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
 
+## Dispatch rules
+
+The **Dispatch** rules (project Settings › Dispatch and the app-wide Dispatch screen) are one list of rows, one per rule, then Default. A rule's row shows values, not controls: its name, its When clamped to 2 lines, how it picks (`SegmentedControl` In order / By quota), and its candidates. Editing happens one thing at a time.
+
+- **Candidates are chips.** A `CandidateChip` shows the harness mark, the model (or the harness name when it uses its default), the effort, and tags such as a `FloorTag` or an account pool. A candidate that can't run carries a red mark with the reason on hover.
+- **In order is a chain.** `CandidateSet` `mode="ordered"` puts a chevron between chips: the first that can run gets the task.
+- **By quota is a pool, never a chain.** `CandidateSet` `mode="pool"` draws a dashed box that says order doesn't matter, and each chip shows the quota it has left. No chevrons, no numbers, no Earlier/Later.
+- **A chip opens its editor.** `CandidateEditor` in a `Popover`: harness tiles, model, effort segments, account, and the quota floor as one labelled line ("Skip when quota left for [scope] is below [n] %"), then Earlier/Later (ordered only) and Remove.
+- **Models are picked, not typed.** `ModelPicker` lists the models the harness is known to take (its own catalog, or the ones its manifest names) and models already in the rules; **Other** takes any id. A harness that picks its own model says so instead.
+- The rule's name and When are edited under its row when it is selected; j/k move, J/K reorder, n adds, x x deletes, as before.
+
 ## Long text
 
 Names, titles, questions, options, paths and URLs come from people and agents, so any of them can be longer than its box. Text never runs past an edge, onto a neighbour, or stops mid-letter. Each place that shows unbounded text follows one of these rules:

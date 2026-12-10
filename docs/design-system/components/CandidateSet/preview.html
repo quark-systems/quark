@@ -1,0 +1,21 @@
+<!-- @dsCard group="Dispatch" height=170 subtitle="In order is a chain; by quota is a pool" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function M(l, c) { return h('span', { style: { display: 'inline-flex', width: '16px', height: '16px', borderRadius: '4px', background: c, color: 'var(--on-fill)', fontSize: '10px', fontWeight: 700, alignItems: 'center', justifyContent: 'center' } }, l); }
+  function add() { return h(Q.IconButton, { label: 'Add candidate', icon: 'plus' }); }
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', flexDirection: 'column', gap: '14px', padding: '12px', maxWidth: '560px' } },
+    h(Q.CandidateSet, { mode: 'ordered', label: 'Complex candidates', add: add(), items: [
+      h(Q.CandidateChip, { mark: M('C', '#d97757'), text: 'opus', mono: true, effort: 'high', tags: [h(Q.FloorTag, { percent: 10 })] }),
+      h(Q.CandidateChip, { mark: M('X', '#444'), text: 'gpt-5.5', mono: true, effort: 'high' }),
+      h(Q.CandidateChip, { mark: M('K', '#7c5cff'), text: 'Kiro CLI' })] }),
+    h(Q.CandidateSet, { mode: 'pool', label: 'Trivial candidates', add: add(), items: [
+      h(Q.CandidateChip, { mark: M('C', '#d97757'), text: 'haiku', mono: true, quotaLeft: 41 }),
+      h(Q.CandidateChip, { mark: M('X', '#444'), text: 'Codex', effort: 'low', quotaLeft: 88 })] })));
+</script>
+</body>
+</html>

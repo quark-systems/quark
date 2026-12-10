@@ -1,0 +1,17 @@
+<!-- @dsCard group="Dispatch" height=96 subtitle="Model, effort, floor, quota left, a problem" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function M(l, c) { return h('span', { style: { display: 'inline-flex', width: '16px', height: '16px', borderRadius: '4px', background: c, color: 'var(--on-fill)', fontSize: '10px', fontWeight: 700, alignItems: 'center', justifyContent: 'center' } }, l); }
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '8px', padding: '12px' } },
+    h(Q.CandidateChip, { mark: M('C', '#d97757'), text: 'claude-sonnet-5.5', mono: true, effort: 'high', tags: [h(Q.FloorTag, { percent: 15 })] }),
+    h(Q.CandidateChip, { mark: M('X', '#444'), text: 'Codex', quotaLeft: 62 }),
+    h(Q.CandidateChip, { mark: M('K', '#7c5cff'), text: 'Kiro CLI', quotaLeft: 12, open: true }),
+    h(Q.CandidateChip, { mark: M('P', '#222'), text: 'openai/gpt-5.5', mono: true, problem: 'Pi is not installed' })));
+</script>
+</body>
+</html>

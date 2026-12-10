@@ -1,0 +1,26 @@
+<!-- @dsCard group="Dispatch" height=560 subtitle="Harness tiles, model, effort, account, quota floor" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function M(l, c) { return h('span', { style: { display: 'inline-flex', width: '16px', height: '16px', borderRadius: '4px', background: c, color: 'var(--on-fill)', fontSize: '10px', fontWeight: 700, alignItems: 'center', justifyContent: 'center' } }, l); }
+  function Demo() {
+    var s = React.useState({ harness: 'claude-code', model: 'sonnet', effort: 'high', pool: null, floor: { scope: 'all_models', min_percent: 15 } }), c = s[0];
+    function set(k) { return function (v) { var n = Object.assign({}, c); n[k] = v; s[1](n); }; }
+    return h('div', { style: { width: '360px', padding: '14px', border: '1px solid var(--line-strong)', borderRadius: 'var(--radius-lg)', background: 'var(--bg-raised)' } },
+      h(Q.CandidateEditor, { label: 'Candidate 1', title: 'Candidate 1 in Complex', harness: c.harness, onHarness: set('harness'),
+        harnesses: [{ id: 'claude-code', name: 'Claude Code', mark: M('C', '#d97757') }, { id: 'codex', name: 'Codex', mark: M('X', '#444') },
+          { id: 'kiro', name: 'Kiro CLI', mark: M('K', '#7c5cff') }, { id: 'pi', name: 'Pi', mark: M('P', '#222'), note: 'not installed' }],
+        model: h(Q.ModelPicker, { label: 'Candidate 1 model', value: c.model, onChange: set('model'), choices: [{ id: 'opus' }, { id: 'sonnet' }, { id: 'haiku' }] }),
+        efforts: ['low', 'medium', 'high', 'max'], effort: c.effort, onEffort: set('effort'),
+        pools: ['work', 'personal'], pool: c.pool, onPool: set('pool'),
+        floor: c.floor, scopes: [['all_models', 'All models'], ['all_products', 'All products']], onFloor: set('floor'),
+        onMove: { later: function () {} }, onRemove: function () {} }));
+  }
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { padding: '12px' } }, h(Demo)));
+</script>
+</body>
+</html>

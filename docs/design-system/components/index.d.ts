@@ -599,3 +599,84 @@ export interface ChatRowProps {
 }
 
 export interface DiscussButtonProps { count?: number; label?: string; onClick?: () => void; className?: string }
+
+// ---- Dispatch rules (README "Dispatch rules") ----
+
+export interface PopoverProps {
+  /** One element; it opens and closes the panel. */
+  trigger: ReactNode;
+  /** Names the dialog, e.g. "Candidate 2 in Trivial". */
+  label: string;
+  open?: boolean; onOpenChange?: (open: boolean) => void;
+  /** Panel width in px (360). */
+  width?: number; align?: 'start' | 'end';
+  children: ReactNode; className?: string;
+}
+
+export interface CandidateChipProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'children'> {
+  /** The harness mark. */
+  mark?: ReactNode;
+  /** The model, or the harness name when it uses its default model. */
+  text: string;
+  /** Set for a model id. */
+  mono?: boolean;
+  effort?: string | null;
+  /** FloorTag, an account pool. */
+  tags?: ReactNode[];
+  /** 0-100: quota left, shown as a bar in a quota-balanced pool. */
+  quotaLeft?: number | null;
+  /** Why it can't run; a red mark with this as its tooltip. */
+  problem?: string | null;
+  /** Its editor is open. */
+  open?: boolean;
+  /** The test picked it. */
+  chosen?: boolean;
+}
+
+export interface FloorTagProps { percent: number }
+
+export interface CandidateSetProps {
+  /** ordered: a chain with chevrons, tried left to right. pool: a dashed box, order doesn't matter. */
+  mode: 'ordered' | 'pool';
+  items: ReactNode[];
+  /** The add button, last in the list. */
+  add?: ReactNode;
+  label: string;
+  className?: string;
+}
+
+export interface ModelChoice { id: string; /** "default", "in your rules". */ note?: string }
+export interface ModelPickerProps {
+  /** "" is the harness default. */
+  value?: string; defaultValue?: string; onChange?: (model: string) => void;
+  /** The harness's known models; a value not here shows as custom. */
+  choices: ModelChoice[];
+  label: string; placeholder?: string;
+  loading?: boolean;
+  /** The list could not be read; Other still works. */
+  error?: string | null;
+  width?: number;
+}
+
+export interface HarnessTile { id: string; name: string; mark: ReactNode; /** "not installed". */ note?: string }
+export interface CandidateFloor { scope: string; min_percent: number }
+export interface CandidateEditorProps {
+  /** Prefix of every control's name: "Candidate 2" gives "Candidate 2 harness". */
+  label: string;
+  title: ReactNode;
+  harnesses: HarnessTile[]; harness: string; onHarness?: (id: string) => void;
+  /** A ModelPicker, or a line saying the harness picks its own model. */
+  model: ReactNode;
+  efforts?: string[]; effort?: string | null; onEffort?: (effort: string | null) => void;
+  pools?: string[]; pool?: string | null; onPool?: (pool: string | null) => void;
+  /** null: no floor. */
+  floor: CandidateFloor | null;
+  /** [value, words], e.g. ["all_models", "All models"]. */
+  scopes: [string, string][];
+  onFloor?: (floor: CandidateFloor | null) => void;
+  issues?: ReactNode;
+  /** Ordered rules only; a pool has no order. */
+  onMove?: { earlier?: () => void; later?: () => void };
+  onRemove?: () => void;
+  className?: string;
+}

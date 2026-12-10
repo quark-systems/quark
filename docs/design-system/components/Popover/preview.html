@@ -1,0 +1,15 @@
+<!-- @dsCard group="Dispatch" height=200 subtitle="Click the chip" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  function M(l, c) { return h('span', { style: { display: 'inline-flex', width: '16px', height: '16px', borderRadius: '4px', background: c, color: 'var(--on-fill)', fontSize: '10px', fontWeight: 700, alignItems: 'center', justifyContent: 'center' } }, l); }
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { padding: '12px', minHeight: '170px' } },
+    h(Q.Popover, { label: 'Example', width: 260, trigger: h(Q.CandidateChip, { mark: M('C', '#d97757'), text: 'Open the editor' }) },
+      h('span', { style: { color: 'var(--ink-3)' } }, "Anything that edits the trigger's value."))));
+</script>
+</body>
+</html>
