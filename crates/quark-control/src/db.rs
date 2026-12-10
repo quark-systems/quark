@@ -11,8 +11,10 @@ use tokio_postgres::Row;
 
 use crate::secret;
 
-const MIGRATIONS: &[(&str, &str)] =
-    &[("001_initial", include_str!("../migrations/001_initial.sql"))];
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("001_initial", include_str!("../migrations/001_initial.sql")),
+    ("002_github", include_str!("../migrations/002_github.sql")),
+];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
 
@@ -221,6 +223,65 @@ impl Db {
         self.user(&user_id)
             .await?
             .context("user vanished after sign-in")
+    }
+
+    /// The person's identity with `provider`: (subject, login).
+    pub async fn identity_of(
+        &self,
+        user_id: &str,
+        provider: &str,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT subject, login FROM identities WHERE user_id = $1 AND provider = $2",
+                &[&user_id, &provider],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// The GitHub App installation `org` links, if any.
+    pub async fn org_github(&self, org_id: &str) -> anyhow::Result<Option<(i64, String)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT github_installation, github_account FROM orgs
+                  WHERE id = $1 AND github_installation IS NOT NULL",
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get(0), r.get::<_, Option<String>>(1).unwrap_or_default())))
+    }
+
+    /// Link `org` to an installation, or unlink it with `None`. `false`
+    /// when another org already links that installation.
+    pub async fn set_org_github(
+        &self,
+        org_id: &str,
+        link: Option<(i64, &str)>,
+    ) -> anyhow::Result<bool> {
+        let (id, account) = match link {
+            Some((i, a)) => (Some(i), Some(a)),
+            None => (None, None),
+        };
+        match self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE orgs SET github_installation = $2, github_account = $3 WHERE id = $1",
+                &[&org_id, &id, &account],
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     pub async fn user(&self, id: &str) -> anyhow::Result<Option<User>> {

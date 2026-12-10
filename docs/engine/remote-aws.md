@@ -89,6 +89,8 @@ The builder then powers off. The image is made from it, the builder is terminate
 2. Put `{"client_id": …, "client_secret": …}` in `<name>/control/github-oauth`.
 3. Run `up.sh control` again.
 
+**GitHub for agents** comes from the same App's installation tokens. Its id and private key go in `<name>/control/github-app`; see [GitHub on a data plane](remote-github.md).
+
 ## The default-deny probe
 
 `probe/flows.tsv` lists every flow a node or a core may and may not open, and why: its own core's dial-in port, its core's API, SSH, Postgres, the metadata service, the ALB (closed: it takes only CloudFront's origin addresses), GitHub, a model API, a registry, SSH to GitHub, an arbitrary port, and private ranges outside the VPC. `scripts/probe.sh <slug>` sends `probe/probe.sh` and the table to a running node and to the core through Session Manager. Each instance dials every row, and the probe fails on any row whose result differs. Run it after any change to the network or the security groups.

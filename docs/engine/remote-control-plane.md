@@ -18,6 +18,7 @@ If it is down, running data planes keep working, and clients holding a valid tok
 | `QUARK_CONTROL_DATABASE_CA` | Extra CA roots (the image sets the RDS bundle) |
 | `QUARK_CONTROL_SIGNING_KEY` | `<kid>.<seed>` from `quark-control keygen`, injected as a secret |
 | `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with. Without them sign-in answers 503 and everything else (keys, registration, heartbeats) works |
+| `QUARK_CONTROL_GITHUB_APP_ID`, `_KEY` | The Quark GitHub App and its private key (PEM), for cores' installation tokens ([GitHub on a data plane](remote-github.md)). Without them cores get no GitHub tokens |
 | `QUARK_CONTROL_LISTEN` | Default `0.0.0.0:8080` |
 
 Migrations run at start under an advisory lock, so tasks starting together don't race.
@@ -51,6 +52,9 @@ Tokens, codes and invitations are random 256-bit values, shown once and stored o
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |
 | `GET /v1/data-planes/{dp}/jwks.json` | anyone: the core's public key |
+| `GET /v1/orgs/{org}/github` | any member: the linked installation; for an admin, the installations they may link |
+| `PUT /v1/orgs/{org}/github {installation_id}`, `DELETE …` | admin; only an installation on their own GitHub account or an organization they own |
+| `POST /v1/data-planes/{dp}/github-token` | the core: an hour's token for its org's installation, minted per call and never stored |
 
 People outside an org get 404 for it, not 403, so org ids can't be probed. Errors are `{"error": {"code", "message"}}`.
 

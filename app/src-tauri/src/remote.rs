@@ -59,8 +59,22 @@ struct Tokens {
     expires_in: u64,
 }
 
+/// An id from the control plane, safe as one path segment.
+fn id_segment(id: &str) -> Result<&str, String> {
+    if !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        Ok(id)
+    } else {
+        Err(format!("{id:?} is not an id"))
+    }
+}
+
 /// `https://…`, or a loopback `http://…` for a control plane run locally.
-pub fn control_url(raw: &str) -> Result<String, String> {
+fn control_url(raw: &str) -> Result<String, String> {
     let u = url::Url::parse(raw.trim()).map_err(|_| format!("{raw} is not a URL"))?;
     let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
     if u.scheme() != "https" && !(u.scheme() == "http" && loopback) {
@@ -250,6 +264,47 @@ impl Remote {
         .await
     }
 
+    /// An org's GitHub link and, for an admin, the installations they may
+    /// link.
+    pub async fn org_github(&self, control: &str, org: &str) -> Result<Value, String> {
+        let (control, org) = (control_url(control)?, id_segment(org)?);
+        let mut s = self.state.lock().await;
+        let session = self.session(&mut s, &control).await?;
+        drop(s);
+        answer(
+            http()
+                .get(format!("{control}/v1/orgs/{org}/github"))
+                .bearer_auth(session)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+    }
+
+    /// Link `installation` to `org` (admins).
+    pub async fn link_github(
+        &self,
+        control: &str,
+        org: &str,
+        installation: i64,
+    ) -> Result<Value, String> {
+        let (control, org) = (control_url(control)?, id_segment(org)?);
+        let mut s = self.state.lock().await;
+        let session = self.session(&mut s, &control).await?;
+        drop(s);
+        answer(
+            http()
+                .put(format!("{control}/v1/orgs/{org}/github"))
+                .bearer_auth(session)
+                .json(&serde_json::json!({"installation_id": installation}))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+    }
+
     /// Every data plane of every org the user belongs to.
     pub async fn data_planes(&self, control: &str) -> Result<Vec<DataPlaneEntry>, String> {
         let control = control_url(control)?;
@@ -385,6 +440,25 @@ pub async fn remote_token(
     fresh: bool,
 ) -> Result<DataPlaneToken, String> {
     remote.token(&control, &data_plane, fresh).await
+}
+
+#[tauri::command]
+pub async fn remote_org_github(
+    remote: tauri::State<'_, Remote>,
+    control: String,
+    org: String,
+) -> Result<Value, String> {
+    remote.org_github(&control, &org).await
+}
+
+#[tauri::command]
+pub async fn remote_link_github(
+    remote: tauri::State<'_, Remote>,
+    control: String,
+    org: String,
+    installation: i64,
+) -> Result<Value, String> {
+    remote.link_github(&control, &org, installation).await
 }
 
 #[tauri::command]

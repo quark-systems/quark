@@ -37,6 +37,24 @@ pub use quark_supervisor::secrets::HOST_PREFIX;
 pub const OLD_CLAUDE_TOKEN: &str = "quark/hosts/claude-token";
 pub const OLD_GITHUB_TOKEN: &str = "quark/hosts/github-token";
 
+/// Where a data-plane core keeps its org's GitHub App installation token,
+/// refreshed by [`crate::remote_core`]: what a Project with no GitHub token
+/// of its own clones, pushes and opens pull requests with there.
+pub const CORE_GITHUB_TOKEN: &str = "quark/core/github-token";
+
+static CORE_GITHUB: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this core holds a live installation token.
+pub fn core_github() -> bool {
+    CORE_GITHUB.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set by the core once it keeps an installation token, cleared when its
+/// org unlinks GitHub.
+pub fn set_core_github(on: bool) {
+    CORE_GITHUB.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The Keychain service `owner`'s `kind` credential is kept under.
 pub fn service(scope: &str, owner: &str, kind: &str) -> String {
     match scope {
@@ -157,18 +175,22 @@ impl Credentials {
         }
     }
 
-    /// A Project's GitHub token, read from the Keychain; `None` when none
-    /// is kept or it cannot be read.
+    /// Where a Project's GitHub token is: its own, or on a data-plane core
+    /// the org's installation token. `None` when there is neither.
+    pub fn github_service(&self, project: &str) -> Option<String> {
+        let own = matches!(
+            self.store.credential(PROJECT, project, GITHUB_TOKEN),
+            Ok(Some(_))
+        );
+        github_service_of(project, own, core_github())
+    }
+
+    /// A Project's GitHub token, read from the Keychain (see
+    /// [`Self::github_service`]); `None` when none is kept or it cannot be
+    /// read.
     pub async fn github_token(&self, project: &str) -> Option<String> {
-        self.store
-            .credential(PROJECT, project, GITHUB_TOKEN)
-            .ok()
-            .flatten()?;
-        match self
-            .secrets
-            .get(&service(PROJECT, project, GITHUB_TOKEN))
-            .await
-        {
+        let service = self.github_service(project)?;
+        match self.secrets.get(&service).await {
             Ok(t) => Some(t),
             Err(e) => {
                 tracing::warn!(%project, error = %e, "could not read the Project's GitHub token");
@@ -227,6 +249,15 @@ impl quark_runtime::CloneCredentials for Credentials {
     }
 }
 
+/// A Project's own GitHub token first, then the core's installation token.
+fn github_service_of(project: &str, own: bool, core: bool) -> Option<String> {
+    match (own, core) {
+        (true, _) => Some(service(PROJECT, project, GITHUB_TOKEN)),
+        (false, true) => Some(CORE_GITHUB_TOKEN.to_string()),
+        (false, false) => None,
+    }
+}
+
 fn kept(r: CredentialRow) -> KeptCredential {
     KeptCredential {
         hint: r.hint,
@@ -256,6 +287,19 @@ fn hint(secret: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_projects_own_github_token_comes_before_the_cores() {
+        assert_eq!(
+            github_service_of("p", true, true).as_deref(),
+            Some("quark/projects/p/github-token")
+        );
+        assert_eq!(
+            github_service_of("p", false, true).as_deref(),
+            Some(CORE_GITHUB_TOKEN)
+        );
+        assert_eq!(github_service_of("p", false, false), None);
+    }
+
     use super::*;
     use crate::secrets::MemorySecrets;
     use quark_supervisor::Secrets;

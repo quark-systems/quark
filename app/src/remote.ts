@@ -56,3 +56,22 @@ export async function leaveRemote(control: string | null, signOut: boolean): Pro
   setRemoteConnection(null);
   if (signOut && control) await invoke<void>("remote_sign_out", { control });
 }
+
+export interface GitHubInstallation { id: number; account: string; kind?: string }
+
+/** An org's GitHub link: the App installation its cores clone and push with. */
+export interface OrgGitHub {
+  ready: boolean;
+  install_url?: string | null;
+  installation: GitHubInstallation | null;
+  /** For an admin: installations on their own account or an organization they own. */
+  linkable: GitHubInstallation[];
+}
+
+export function orgGitHub(control: string, org: string): Promise<OrgGitHub> {
+  return invoke<OrgGitHub>("remote_org_github", { control, org });
+}
+
+export function linkGitHub(control: string, org: string, installation: number): Promise<unknown> {
+  return invoke("remote_link_github", { control, org, installation });
+}

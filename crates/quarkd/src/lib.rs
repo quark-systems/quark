@@ -581,6 +581,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         let public =
             remote_core::public_router(api::router(state.clone()), auth, core.info.clone());
         remote_tasks.push(core.clone().spawn_heartbeats());
+        remote_tasks.push(
+            core.clone()
+                .spawn_github(Arc::new(secrets::default_store())),
+        );
         remote_tasks.push(tokio::spawn(async move {
             if let Err(e) =
                 remote_core::serve_public(r.public_listen, public, shutdown_signal()).await

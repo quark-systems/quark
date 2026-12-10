@@ -1,0 +1,316 @@
+//! The Quark GitHub App: short-lived installation tokens for data-plane
+//! cores (`docs/engine/remote-github.md`).
+//!
+//! The App's private key stays here. One key can mint a token for every
+//! installation of the App, so it never goes to a core: an org links one
+//! installation, and its cores ask for a token for that installation only.
+
+use async_trait::async_trait;
+use aws_lc_rs::rand::SystemRandom;
+use aws_lc_rs::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD as B64};
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+
+/// Where the App is installed: a GitHub user or organization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Installation {
+    pub id: i64,
+    /// The user or organization login.
+    pub account: String,
+    /// `User` or `Organization`.
+    pub kind: String,
+}
+
+/// Who wants to link an installation: their GitHub identity.
+#[derive(Debug, Clone)]
+pub struct GitHubPerson {
+    /// GitHub's numeric user id.
+    pub id: String,
+    pub login: String,
+}
+
+/// An installation token and when it stops working.
+#[derive(Debug, Clone)]
+pub struct InstallationToken {
+    pub token: String,
+    pub expires_at: OffsetDateTime,
+}
+
+#[async_trait]
+pub trait GitHubApp: Send + Sync {
+    /// Whether the App's id and key are set.
+    fn ready(&self) -> bool;
+
+    /// Where a person installs the App.
+    async fn install_url(&self) -> anyhow::Result<Option<String>>;
+
+    /// The installations `person` may link to an org: on their own
+    /// account, or on a GitHub organization they administer. Linking hands
+    /// the installation's access to the org's agents, so a member who
+    /// isn't an owner may not.
+    async fn linkable(&self, person: &GitHubPerson) -> anyhow::Result<Vec<Installation>>;
+
+    /// A token for one installation, with every permission the App has.
+    async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken>;
+}
+
+/// No App configured: nothing to link, no tokens.
+pub struct NotConfigured;
+
+#[async_trait]
+impl GitHubApp for NotConfigured {
+    fn ready(&self) -> bool {
+        false
+    }
+    async fn install_url(&self) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+    async fn linkable(&self, _person: &GitHubPerson) -> anyhow::Result<Vec<Installation>> {
+        Ok(Vec::new())
+    }
+    async fn token(&self, _installation: i64) -> anyhow::Result<InstallationToken> {
+        anyhow::bail!("the GitHub App is not configured")
+    }
+}
+
+/// The App on github.com.
+pub struct App {
+    id: String,
+    key: RsaKeyPair,
+    api: String,
+    http: reqwest::Client,
+    slug: tokio::sync::OnceCell<String>,
+}
+
+const MAX_PAGES: usize = 10;
+
+impl App {
+    /// `key_pem` is the private key GitHub generates for the App
+    /// (`BEGIN RSA PRIVATE KEY`), or the same key as PKCS #8.
+    pub fn new(id: String, key_pem: &str) -> anyhow::Result<Self> {
+        Ok(Self {
+            id,
+            key: rsa_key(key_pem)?,
+            api: "https://api.github.com".into(),
+            http: reqwest::Client::builder()
+                .user_agent("quark-control")
+                .timeout(std::time::Duration::from_secs(15))
+                .build()?,
+            slug: tokio::sync::OnceCell::new(),
+        })
+    }
+
+    /// The App's own JWT (RS256, ten minutes at most, `iat` a minute back
+    /// for clock drift).
+    fn jwt(&self) -> anyhow::Result<String> {
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        let head = B64.encode(br#"{"alg":"RS256","typ":"JWT"}"#);
+        let body = B64.encode(
+            json!({"iat": now - 60, "exp": now + 540, "iss": self.id})
+                .to_string()
+                .as_bytes(),
+        );
+        let signing = format!("{head}.{body}");
+        let mut sig = vec![0; self.key.public_modulus_len()];
+        self.key
+            .sign(
+                &RSA_PKCS1_SHA256,
+                &SystemRandom::new(),
+                signing.as_bytes(),
+                &mut sig,
+            )
+            .map_err(|_| anyhow::anyhow!("signing the App's JWT"))?;
+        Ok(format!("{signing}.{}", B64.encode(sig)))
+    }
+
+    fn get(&self, path: &str, bearer: &str) -> reqwest::RequestBuilder {
+        self.http
+            .get(format!("{}{path}", self.api))
+            .bearer_auth(bearer)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
+    /// Whether `login` owns the GitHub organization `org`, asked with that
+    /// organization's own installation (the App needs Members: read).
+    async fn administers(&self, installation: i64, org: &str, login: &str) -> bool {
+        #[derive(Deserialize)]
+        struct Membership {
+            state: String,
+            role: String,
+        }
+        let Ok(t) = self.token(installation).await else {
+            return false;
+        };
+        let m: Option<Membership> = async {
+            self.get(&format!("/orgs/{org}/memberships/{login}"), &t.token)
+                .send()
+                .await
+                .ok()?
+                .error_for_status()
+                .ok()?
+                .json()
+                .await
+                .ok()
+        }
+        .await;
+        m.is_some_and(|m| m.state == "active" && m.role == "admin")
+    }
+}
+
+#[async_trait]
+impl GitHubApp for App {
+    fn ready(&self) -> bool {
+        true
+    }
+
+    async fn install_url(&self) -> anyhow::Result<Option<String>> {
+        let slug = self
+            .slug
+            .get_or_try_init(|| async {
+                #[derive(Deserialize)]
+                struct Me {
+                    slug: String,
+                }
+                let me: Me = self
+                    .get("/app", &self.jwt()?)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json()
+                    .await?;
+                anyhow::Ok(me.slug)
+            })
+            .await?;
+        Ok(Some(format!(
+            "https://github.com/apps/{slug}/installations/new"
+        )))
+    }
+
+    async fn linkable(&self, person: &GitHubPerson) -> anyhow::Result<Vec<Installation>> {
+        // Users are matched by their numeric id, which never changes hands.
+        let all = self.installations_with_ids().await?;
+        let mut out = Vec::new();
+        for (account_id, i) in all {
+            let mine = match i.kind.as_str() {
+                "User" => account_id.to_string() == person.id,
+                "Organization" => self.administers(i.id, &i.account, &person.login).await,
+                _ => false,
+            };
+            if mine {
+                out.push(i);
+            }
+        }
+        Ok(out)
+    }
+
+    async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken> {
+        #[derive(Deserialize)]
+        struct Answer {
+            token: String,
+            #[serde(with = "time::serde::rfc3339")]
+            expires_at: OffsetDateTime,
+        }
+        let a: Answer = self
+            .http
+            .post(format!(
+                "{}/app/installations/{installation}/access_tokens",
+                self.api
+            ))
+            .bearer_auth(self.jwt()?)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(InstallationToken {
+            token: a.token,
+            expires_at: a.expires_at,
+        })
+    }
+}
+
+impl App {
+    async fn installations_with_ids(&self) -> anyhow::Result<Vec<(i64, Installation)>> {
+        #[derive(Deserialize)]
+        struct Account {
+            login: String,
+            #[serde(rename = "type")]
+            kind: String,
+            id: i64,
+        }
+        #[derive(Deserialize)]
+        struct Raw {
+            id: i64,
+            account: Account,
+        }
+        let jwt = self.jwt()?;
+        let mut all = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let batch: Vec<Raw> = self
+                .get(
+                    &format!("/app/installations?per_page=100&page={page}"),
+                    &jwt,
+                )
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            let n = batch.len();
+            all.extend(batch.into_iter().map(|r| {
+                (
+                    r.account.id,
+                    Installation {
+                        id: r.id,
+                        account: r.account.login,
+                        kind: r.account.kind,
+                    },
+                )
+            }));
+            if n < 100 {
+                break;
+            }
+        }
+        Ok(all)
+    }
+}
+
+/// An RSA private key from PEM: PKCS #1, as GitHub hands it out, or
+/// PKCS #8.
+fn rsa_key(pem: &str) -> anyhow::Result<RsaKeyPair> {
+    let pkcs1 = pem.contains("BEGIN RSA PRIVATE KEY");
+    let b64: String = pem
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("-----"))
+        .collect();
+    let der = STANDARD
+        .decode(b64)
+        .map_err(|_| anyhow::anyhow!("the GitHub App key is not PEM"))?;
+    let key = if pkcs1 {
+        RsaKeyPair::from_der(&der)
+    } else {
+        RsaKeyPair::from_pkcs8(&der)
+    };
+    key.map_err(|e| anyhow::anyhow!("the GitHub App key is not an RSA private key: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pem_that_is_not_a_key_is_refused() {
+        assert!(
+            rsa_key("-----BEGIN RSA PRIVATE KEY-----\nAAAA\n-----END RSA PRIVATE KEY-----")
+                .is_err()
+        );
+        assert!(rsa_key("not pem at all").is_err());
+    }
+}

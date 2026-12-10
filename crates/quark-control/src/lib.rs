@@ -8,6 +8,7 @@
 
 pub mod api;
 pub mod db;
+pub mod github;
 pub mod idp;
 pub mod secret;
 
@@ -35,6 +36,9 @@ pub struct App {
     /// URL, such as `https://quark.example.com`.
     pub issuer: Issuer,
     pub idp: Arc<dyn idp::IdentityProvider>,
+    /// The Quark GitHub App, whose installation tokens cores clone and
+    /// push with.
+    pub github: Arc<dyn github::GitHubApp>,
 }
 
 impl App {

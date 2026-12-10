@@ -10,6 +10,7 @@ use anyhow::Context;
 use clap::Parser;
 use quark_auth::{Issuer, KeyPair};
 use quark_control::db::{Db, DbConfig};
+use quark_control::github::{self, GitHubApp};
 use quark_control::idp::{GitHub, IdentityProvider, NotConfigured};
 use quark_control::App;
 
@@ -39,6 +40,12 @@ struct Args {
         hide_env_values = true
     )]
     github_client_secret: Option<String>,
+    /// The Quark GitHub App's id, whose installation tokens cores use.
+    #[arg(long, env = "QUARK_CONTROL_GITHUB_APP_ID")]
+    github_app_id: Option<String>,
+    /// The App's private key (PEM), injected as a secret.
+    #[arg(long, env = "QUARK_CONTROL_GITHUB_APP_KEY", hide_env_values = true)]
+    github_app_key: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -239,12 +246,25 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(NotConfigured("github"))
         }
     };
+    // Cores clone and push with the App's installation tokens; without it
+    // they have no GitHub access from here.
+    let github: Arc<dyn GitHubApp> = match (
+        args.github_app_id.filter(|s| !s.is_empty()),
+        args.github_app_key.filter(|s| !s.is_empty()),
+    ) {
+        (Some(id), Some(key)) => Arc::new(github::App::new(id, &key).context("the GitHub App")?),
+        _ => {
+            tracing::warn!("no GitHub App configured; cores get no GitHub tokens");
+            Arc::new(github::NotConfigured)
+        }
+    };
     let db = args.db.connect().await?;
 
     let app = Arc::new(App {
         db,
         issuer: Issuer::new(args.url.trim_end_matches('/'), key),
         idp,
+        github,
     });
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

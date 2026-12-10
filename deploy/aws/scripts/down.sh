@@ -129,7 +129,7 @@ all() {
   # CloudFormation deletes secrets with a 30-day recovery window, which
   # blocks standing the same name up again until it passes.
   if $purge; then
-    for s in "$NAME/control/signing-key" "$NAME/control/github-oauth" "$NAME/origin-secret"; do
+    for s in "$NAME/control/signing-key" "$NAME/control/github-oauth" "$NAME/control/github-app" "$NAME/origin-secret"; do
       aws secretsmanager delete-secret --secret-id "$s" --force-delete-without-recovery >/dev/null 2>&1 || true
     done
   else

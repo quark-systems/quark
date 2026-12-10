@@ -35,6 +35,10 @@ pub const KEY_SERVICE: &str = "quark/core/signing-key";
 /// Written by whoever deployed the data plane; spent on registration.
 pub const REGISTRATION_SERVICE: &str = "quark/core/registration-code";
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
+/// Installation tokens last an hour: take a new one at half-life.
+const GITHUB_REFRESH: Duration = Duration::from_secs(30 * 60);
+/// Asking again while the org has no installation linked.
+const GITHUB_UNLINKED: Duration = Duration::from_secs(5 * 60);
 /// An unknown `kid` refetches the control plane's keys at most this often.
 const JWKS_REFETCH: Duration = Duration::from_secs(60);
 
@@ -520,6 +524,162 @@ impl Core {
             }
         })
     }
+}
+
+/// The org's GitHub installation token, from the control plane.
+#[derive(Deserialize)]
+pub struct GitHubToken {
+    pub token: String,
+    pub expires_at: String,
+    #[serde(default)]
+    pub account: String,
+}
+
+impl Core {
+    fn core_token(&self) -> anyhow::Result<String> {
+        Ok(self.issuer.core(
+            &self.cfg.data_plane,
+            self.cfg.control_plane.trim_end_matches('/'),
+            &self.info.org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )?)
+    }
+
+    /// A token for the org's GitHub App installation; `None` while the org
+    /// has none linked or the control plane has no App.
+    pub async fn github_token(&self) -> anyhow::Result<Option<GitHubToken>> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/github-token",
+                self.cfg.control_plane.trim_end_matches('/'),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        match res.status() {
+            StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE => Ok(None),
+            _ => Ok(Some(res.error_for_status()?.json().await?)),
+        }
+    }
+
+    /// Keep the org's installation token fresh: in the secret store for
+    /// Projects' workers ([`crate::credentials::CORE_GITHUB_TOKEN`]), and
+    /// as this machine's `gh` login, which git uses too. GitHub's ssh is
+    /// closed to a data plane, so git reaches it over https.
+    pub fn spawn_github(
+        self: Arc<Self>,
+        secrets: Arc<dyn SecretStore>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut git_set_up = false;
+            loop {
+                let wait = match self.github_token().await {
+                    Ok(Some(t)) => match keep_github(&t, secrets.as_ref(), &mut git_set_up).await {
+                        Ok(()) => {
+                            crate::credentials::set_core_github(true);
+                            tracing::info!(account = %t.account, expires_at = %t.expires_at, "GitHub installation token refreshed");
+                            GITHUB_REFRESH
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "could not keep the GitHub installation token");
+                            HEARTBEAT_EVERY
+                        }
+                    },
+                    Ok(None) => {
+                        crate::credentials::set_core_github(false);
+                        GITHUB_UNLINKED
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "asking for a GitHub installation token failed");
+                        HEARTBEAT_EVERY
+                    }
+                };
+                tokio::time::sleep(wait).await;
+            }
+        })
+    }
+}
+
+async fn keep_github(
+    t: &GitHubToken,
+    secrets: &dyn SecretStore,
+    git_set_up: &mut bool,
+) -> anyhow::Result<()> {
+    secrets
+        .set(crate::credentials::CORE_GITHUB_TOKEN, &t.token)
+        .await
+        .map_err(|e| anyhow::anyhow!("keeping the token: {e}"))?;
+    run(
+        &[
+            "gh",
+            "auth",
+            "login",
+            "--hostname",
+            "github.com",
+            "--git-protocol",
+            "https",
+            "--insecure-storage",
+            "--with-token",
+        ],
+        Some(&t.token),
+    )
+    .await
+    .context("gh auth login")?;
+    if !*git_set_up {
+        run(
+            &["gh", "auth", "setup-git", "--hostname", "github.com"],
+            None,
+        )
+        .await
+        .context("gh auth setup-git")?;
+        for from in ["git@github.com:", "ssh://git@github.com/"] {
+            let pattern = format!("^{}$", from.replace('.', "\\."));
+            run(
+                &[
+                    "git",
+                    "config",
+                    "--global",
+                    "--replace-all",
+                    "url.https://github.com/.insteadOf",
+                    from,
+                    &pattern,
+                ],
+                None,
+            )
+            .await
+            .context("git config insteadOf")?;
+        }
+        *git_set_up = true;
+    }
+    Ok(())
+}
+
+/// Run a command, the secret (if any) on its stdin, never its arguments.
+async fn run(argv: &[&str], stdin: Option<&str>) -> anyhow::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    let mut cmd = tokio::process::Command::new(argv[0]);
+    cmd.args(&argv[1..])
+        .stdin(if stdin.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd.spawn()?;
+    if let (Some(s), Some(mut pipe)) = (stdin, child.stdin.take()) {
+        pipe.write_all(s.as_bytes()).await?;
+        drop(pipe);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(60), child.wait_with_output()).await??;
+    if !out.status.success() {
+        anyhow::bail!("{}", String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(())
 }
 
 async fn register(

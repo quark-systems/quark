@@ -297,6 +297,13 @@ Resources:
       Description: GitHub OAuth app for sign-in; empty until the app exists (sign-in is off until then)
       SecretString: '{"client_id":"","client_secret":""}'
 
+  GitHubAppKey:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub "${Name}/control/github-app"
+      Description: The Quark GitHub App's id and private key, for cores' installation tokens; empty until set (cores get no GitHub tokens until then)
+      SecretString: '{"app_id":"","private_key":""}'
+
   # ---- the service ------------------------------------------------------
 
   Logs:
@@ -322,6 +329,7 @@ Resources:
                 Resource:
                   - !Ref SigningKey
                   - !Ref GitHubApp
+                  - !Ref GitHubAppKey
                   - !GetAtt Db.MasterUserSecret.SecretArn
 
   TaskRole:
@@ -365,6 +373,8 @@ Resources:
             - { Name: QUARK_CONTROL_SIGNING_KEY, ValueFrom: !Ref SigningKey }
             - { Name: QUARK_CONTROL_GITHUB_CLIENT_ID, ValueFrom: !Sub "${GitHubApp}:client_id::" }
             - { Name: QUARK_CONTROL_GITHUB_CLIENT_SECRET, ValueFrom: !Sub "${GitHubApp}:client_secret::" }
+            - { Name: QUARK_CONTROL_GITHUB_APP_ID, ValueFrom: !Sub "${GitHubAppKey}:app_id::" }
+            - { Name: QUARK_CONTROL_GITHUB_APP_KEY, ValueFrom: !Sub "${GitHubAppKey}:private_key::" }
           LogConfiguration:
             LogDriver: awslogs
             Options:
@@ -426,6 +436,9 @@ Outputs:
     Value: !Ref SigningKey
   GitHubOAuthSecret:
     Value: !Ref GitHubApp
+  GitHubAppSecret:
+    Description: Where the GitHub App's id and private key go.
+    Value: !Ref GitHubAppKey
   GitHubCallbackUrl:
     Description: The OAuth app's authorization callback URL.
     Value: !Sub "https://${Cdn.DomainName}/v1/auth/github/callback"

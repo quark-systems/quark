@@ -463,19 +463,15 @@ pub struct Place {
 
 #[async_trait::async_trait]
 impl quark_supervisor::HostPlace for Place {
-    /// `GH_TOKEN` for `gh`, from the Project's GitHub token. (git reads the
+    /// `GH_TOKEN` for `gh`, from the Project's GitHub token (on a core, the
+    /// org's installation token when it has none). (git reads the
     /// same token through the clone's helper, see [`CloneWorktrees`].)
     fn env(&self, project: &ProjectId) -> BTreeMap<String, String> {
-        use crate::credentials::{service, GITHUB_TOKEN, PROJECT};
-        match self
-            .credentials
-            .kept(PROJECT, project.as_str(), GITHUB_TOKEN)
-        {
-            Ok(Some(_)) => BTreeMap::from([quark_supervisor::secrets::reference(
-                "GH_TOKEN",
-                &service(PROJECT, project.as_str(), GITHUB_TOKEN),
-            )]),
-            _ => BTreeMap::new(),
+        match self.credentials.github_service(project.as_str()) {
+            Some(service) => {
+                BTreeMap::from([quark_supervisor::secrets::reference("GH_TOKEN", &service)])
+            }
+            None => BTreeMap::new(),
         }
     }
 

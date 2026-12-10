@@ -17,6 +17,7 @@ use base64::Engine;
 use http_body_util::BodyExt;
 use quark_auth::{Issuer, Jwks, KeyPair, Role, TokenKind, Verifier};
 use quark_control::db::{Db, DbConfig};
+use quark_control::github::{GitHubApp, GitHubPerson, Installation, InstallationToken};
 use quark_control::idp::{Identity, IdentityProvider};
 use quark_control::App;
 use serde_json::{json, Value};
@@ -47,6 +48,35 @@ impl IdentityProvider for FakeIdp {
     }
 }
 
+/// The App is installed on each person's own account, as installation
+/// `<their numeric id>`; tokens name the installation.
+struct FakeGitHub;
+
+#[async_trait]
+impl GitHubApp for FakeGitHub {
+    fn ready(&self) -> bool {
+        true
+    }
+    async fn install_url(&self) -> anyhow::Result<Option<String>> {
+        Ok(Some(
+            "https://github.com/apps/quark-test/installations/new".into(),
+        ))
+    }
+    async fn linkable(&self, p: &GitHubPerson) -> anyhow::Result<Vec<Installation>> {
+        Ok(vec![Installation {
+            id: (p.id.parse::<u128>().unwrap() % 1_000_000_000_000) as i64,
+            account: p.login.clone(),
+            kind: "User".into(),
+        }])
+    }
+    async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken> {
+        Ok(InstallationToken {
+            token: format!("ghs_{installation}"),
+            expires_at: OffsetDateTime::now_utc() + Duration::from_secs(3600),
+        })
+    }
+}
+
 async fn app() -> Option<axum::Router> {
     let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").ok()?;
     let db = Db::connect(&DbConfig {
@@ -60,6 +90,7 @@ async fn app() -> Option<axum::Router> {
         db,
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
     });
     Some(quark_control::router(app))
 }
@@ -621,6 +652,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
     .await
     .unwrap();
     let app = quark_control::router(Arc::new(App {
+        github: Arc::new(quark_control::github::NotConfigured),
         db,
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
@@ -637,4 +669,136 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn an_org_links_its_github_installation_and_its_core_takes_tokens() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let who = person();
+    let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Gh"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (_, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "gh", "region": "us-west-2"})),
+    )
+    .await;
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let core_key = KeyPair::generate().unwrap();
+    let (_, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(
+            json!({"code": made["registration_code"], "jwk": core_key.public(),
+                    "address": "https://core.test/gh", "version": "0.4.1"}),
+        ),
+    )
+    .await;
+    let core = Issuer::new(v["core_issuer"].as_str().unwrap(), core_key);
+    let ct = core
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let mint = format!("/v1/data-planes/{dp}/github-token");
+
+    // Nothing linked yet: the admin sees what they may link, the core gets no token.
+    let (s, g, _) = call(&r, "GET", &format!("/v1/orgs/{org}/github"), Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{g}");
+    assert!(g["installation"].is_null());
+    assert_eq!(g["linkable"][0]["id"], mine);
+    assert!(g["install_url"]
+        .as_str()
+        .unwrap()
+        .starts_with("https://github.com/apps/"));
+    assert_eq!(
+        call(&r, "POST", &mint, Some(&ct), None).await.0,
+        StatusCode::CONFLICT
+    );
+
+    // Only an installation they may link.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/github"),
+        Some(at),
+        Some(json!({"installation_id": mine + 1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, l, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/github"),
+        Some(at),
+        Some(json!({"installation_id": mine})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+
+    // The core takes a token for it; a person's token can't.
+    let (s, t, _) = call(&r, "POST", &mint, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["token"], format!("ghs_{mine}"));
+    assert!(t["expires_at"].as_str().is_some());
+    assert_eq!(
+        call(&r, "POST", &mint, Some(at), None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // One installation serves one org.
+    let (_, org2, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Gh2"})),
+    )
+    .await;
+    let org2 = org2["id"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org2}/github"),
+        Some(at),
+        Some(json!({"installation_id": mine})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Unlinked, the core gets none again.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/github"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        call(&r, "POST", &mint, Some(&ct), None).await.0,
+        StatusCode::CONFLICT
+    );
 }

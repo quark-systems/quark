@@ -228,6 +228,8 @@ pub fn run() {
             remote::remote_me,
             remote::remote_data_planes,
             remote::remote_token,
+            remote::remote_org_github,
+            remote::remote_link_github,
             remote::remote_sign_out,
         ])
         .setup(|app| {

@@ -1,7 +1,8 @@
 // Sign in to a Quark control plane and pick a data plane to work in (desktop app only).
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { openExternal } from "../links";
 import { remoteConnection } from "../api";
-import { dataPlanes, lastControl, leaveRemote, signIn, connectDataPlane, type RemoteDataPlane } from "../remote";
+import { dataPlanes, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane, type OrgGitHub, type RemoteDataPlane } from "../remote";
 import { start } from "../store";
 
 export function RemotePanel({ onClose }: { onClose: () => void }) {
@@ -69,6 +70,39 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
             </li>
           ))}
         </ul>)}
+      {planes && [...new Map(planes.map((p) => [p.org.id, p.org])).values()].map((o) => (
+        <GitHubLink key={o.id} control={control} org={o} />
+      ))}
+    </div>
+  );
+}
+
+/** Which GitHub an org's agents clone and push with: the Quark GitHub App, installed on
+ * an account or organization, and linked here by an org admin. */
+function GitHubLink({ control, org }: { control: string; org: RemoteDataPlane["org"] }) {
+  const [g, setG] = useState<OrgGitHub | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const load = () => orgGitHub(control, org.id).then(setG, (e) => setError(String(e?.message ?? e)));
+  useEffect(() => { void load(); }, [control, org.id]);
+  const link = (id: number) => linkGitHub(control, org.id, id).then(load, (e) => setError(String(e?.message ?? e)));
+
+  return (
+    <div className="remote-line" data-testid={`github-${org.name}`}>
+      <strong>GitHub</strong> for {org.name}:{" "}
+      {error ? <span className="bad">{error}</span>
+        : !g ? "…"
+        : !g.ready ? "not set up on this control plane yet."
+        : g.installation ? <>linked to <strong>{g.installation.account}</strong>.</>
+        : org.role !== "admin" ? "not linked yet; an admin of this org links it."
+        : <>
+          not linked.{" "}
+          {g.linkable.map((i) => (
+            <button key={i.id} className="btn small" onClick={() => void link(i.id)}>Link {i.account}</button>
+          ))}{" "}
+          {g.install_url && <button className="link" onClick={() => void openExternal(g.install_url)}>
+            Install the Quark app on GitHub</button>}
+          {g.install_url && <>{" · "}<button className="link" onClick={() => void load()}>Check again</button></>}
+        </>}
     </div>
   );
 }

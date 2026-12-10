@@ -14,6 +14,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::db::{Accept, DataPlane, Heartbeat, LoginState, MemberChange, Spend, User};
+use crate::github::GitHubPerson;
 use crate::{
     secret, App, ACCESS_TTL, INVITATION_TTL, LOGIN_CODE_TTL, LOGIN_STATE_TTL, REFRESH_TTL,
 };
@@ -47,6 +48,11 @@ pub fn router(app: Arc<App>) -> Router {
             get(list_data_planes).post(create_data_plane),
         )
         .route("/v1/orgs/{org}/data-planes/{dp}", delete(delete_data_plane))
+        .route(
+            "/v1/orgs/{org}/github",
+            get(org_github).put(link_github).delete(unlink_github),
+        )
+        .route("/v1/data-planes/{dp}/github-token", post(github_token))
         // A data-plane core.
         .route("/v1/data-planes/{dp}/register", post(register))
         .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
@@ -764,6 +770,145 @@ async fn data_plane_jwks(State(app): St, Path(dp): Path<String>) -> ApiResult<Js
         .filter(|d| d.status == "active")
         .ok_or_else(|| ApiError::not_found("data plane"))?;
     Ok(Json(d.jwks.unwrap_or_default()))
+}
+
+// ---- GitHub ---------------------------------------------------------------------
+
+fn github_off() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "not_configured",
+        "the GitHub App is not set up on this control plane yet",
+    )
+}
+
+/// The caller's GitHub identity, for what they may link.
+async fn github_person(app: &App, user: &str) -> ApiResult<GitHubPerson> {
+    match app.db.identity_of(user, "github").await? {
+        Some((id, Some(login))) => Ok(GitHubPerson { id, login }),
+        _ => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_github",
+            "sign in with GitHub to link a GitHub installation",
+        )),
+    }
+}
+
+/// The org's GitHub link; for an admin, also what they may link.
+async fn org_github(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    let installation = app
+        .db
+        .org_github(&org)
+        .await?
+        .map(|(id, account)| json!({"id": id, "account": account}));
+    if !app.github.ready() {
+        return Ok(Json(
+            json!({"ready": false, "installation": installation, "linkable": []}),
+        ));
+    }
+    let linkable = if role == Role::Admin {
+        let person = github_person(&app, &who.sub).await?;
+        app.github.linkable(&person).await?
+    } else {
+        Vec::new()
+    };
+    Ok(Json(json!({
+        "ready": true,
+        "install_url": app.github.install_url().await?,
+        "installation": installation,
+        "linkable": linkable,
+    })))
+}
+
+#[derive(Deserialize)]
+struct Link {
+    installation_id: i64,
+}
+
+/// Link an installation the admin may link: theirs, or a GitHub
+/// organization's they own. Its access goes to the org's agents.
+async fn link_github(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Json(l): Json<Link>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    if !app.github.ready() {
+        return Err(github_off());
+    }
+    let person = github_person(&app, &who.sub).await?;
+    let Some(i) = app
+        .github
+        .linkable(&person)
+        .await?
+        .into_iter()
+        .find(|i| i.id == l.installation_id)
+    else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "that installation is not yours or an organization you own",
+        ));
+    };
+    if !app
+        .db
+        .set_org_github(&org, Some((i.id, &i.account)))
+        .await?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "linked_elsewhere",
+            "that installation is linked to another org",
+        ));
+    }
+    Ok(Json(
+        json!({"installation": {"id": i.id, "account": i.account}}),
+    ))
+}
+
+async fn unlink_github(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    app.db.set_org_github(&org, None).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A core's token for its org's installation. Minted per call, never
+/// stored; it lasts an hour.
+async fn github_token(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    if !app.github.ready() {
+        return Err(github_off());
+    }
+    let Some((installation, account)) = app.db.org_github(&d.org_id).await? else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_linked",
+            "the org has no GitHub installation linked",
+        ));
+    };
+    let t = app.github.token(installation).await?;
+    Ok(Json(json!({
+        "token": t.token,
+        "expires_at": t.expires_at.format(&time::format_description::well_known::Rfc3339).map_err(anyhow::Error::from)?,
+        "account": account,
+    })))
 }
 
 // ---- helpers ------------------------------------------------------------------
