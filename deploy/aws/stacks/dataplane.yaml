@@ -391,18 +391,21 @@ Resources:
               gpgcheck=1
               gpgkey=https://cli.github.com/packages/githubcli-archive-keyring.gpg
               REPO
-              dnf install -y -q gh
+              dnf install -y -q gh || echo "gh not installed"
               npm install -g --silent @anthropic-ai/claude-code || echo "Claude Code not installed"
               npm install -g --silent @openai/codex || echo "Codex not installed"
               # Beads and Dolt keep each Project's issues and memory; pinned, checked releases.
+              # A failed tool install leaves Setup to say so; quarkd still starts.
               fetch() { curl -fsSL -o "$2" "$1" && echo "$3  $2" | sha256sum -c --quiet -; }
-              fetch https://github.com/gastownhall/beads/releases/download/v1.3.4/beads_1.3.4_linux_arm64.tar.gz \
-                /tmp/beads.tar.gz f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5
-              tar -C /usr/local/bin --no-same-owner -xzf /tmp/beads.tar.gz bd
-              fetch https://github.com/dolthub/dolt/releases/download/v2.7.2/dolt-linux-arm64.tar.gz \
-                /tmp/dolt.tar.gz 5498898fdb4b93ce69deb9e32fb9e0fbaceb734657e6013afc0e914ae9c10afe
-              tar -C /usr/local/bin --no-same-owner --strip-components=2 -xzf /tmp/dolt.tar.gz dolt-linux-arm64/bin/dolt
-              chmod 0755 /usr/local/bin/bd /usr/local/bin/dolt
+              if fetch https://github.com/gastownhall/beads/releases/download/v1.3.4/beads_1.3.4_linux_arm64.tar.gz \
+                /tmp/beads.tar.gz f4ee6eb3ec79bb2d7eb9d717c73efbcb6fa763cc70f726b4d055b72afdd68ad5; then
+                tar -C /usr/local/bin --no-same-owner -xzf /tmp/beads.tar.gz bd && chmod 0755 /usr/local/bin/bd
+              else echo "Beads not installed"; fi
+              if fetch https://github.com/dolthub/dolt/releases/download/v2.7.2/dolt-linux-arm64.tar.gz \
+                /tmp/dolt.tar.gz 5498898fdb4b93ce69deb9e32fb9e0fbaceb734657e6013afc0e914ae9c10afe; then
+                tar -C /usr/local/bin --no-same-owner --strip-components=2 -xzf /tmp/dolt.tar.gz dolt-linux-arm64/bin/dolt \
+                  && chmod 0755 /usr/local/bin/dolt
+              else echo "Dolt not installed"; fi
               install -d -m 0755 /opt/quark/bin
               aws s3 cp --only-show-errors "s3://${Artifacts}/${QuarkBundle}" /tmp/quark.tar.gz
               tar -C /opt/quark/bin --no-same-owner -xzf /tmp/quark.tar.gz

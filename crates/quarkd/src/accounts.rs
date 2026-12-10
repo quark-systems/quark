@@ -928,13 +928,23 @@ impl Accounts {
             (Some(a), _) => a.id.clone(),
             (None, None) => {
                 let id = default_account_id(h.id());
-                if accounts.iter().any(|a| a.id == id && !a.enabled) {
+                // A token account is there to sign agents in: where the default
+                // login isn't known to be signed in (a cloud core, where no one
+                // logs in), a ready one goes first.
+                let signed_in = accounts
+                    .iter()
+                    .any(|a| a.id == id && a.health.state == AuthState::Configured);
+                let token = least_busy(accounts.iter().filter(|a| a.token && ready(a)));
+                if let (false, Some(a)) = (signed_in, token) {
+                    a.id.clone()
+                } else if accounts.iter().any(|a| a.id == id && !a.enabled) {
                     return Err(AccountError::Conflict(format!(
                         "{}'s default account is disabled in Quark: name a pool with an enabled account, or enable it",
                         h.name()
                     )));
+                } else {
+                    id
                 }
-                id
             }
             (None, Some(pool)) => {
                 let members: Vec<&Account> = accounts.iter().filter(|a| in_pool(a)).collect();

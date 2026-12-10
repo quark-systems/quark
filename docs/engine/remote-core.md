@@ -47,7 +47,7 @@ New secrets are encrypted with the data plane's KMS key and tagged `quark:data-p
 
 ## Accounts
 
-No one logs in on a core, so its harness accounts are **token accounts** (CRED-2 (a)): a label and a token made with the harness's `host_token_command` (`claude setup-token` for Claude Code), added in the app's Accounts screen. The token is the account's host token, kept in Secrets Manager. Unlike a directory account's, it signs in on the core too: launches carry `QUARK_SECRET_<host_token_env>` for the core (the coordinator, which `coordinator_env` resolves) and `QUARK_HOST_SECRET_<host_token_env>` for workers on nodes. A token account has no config directory, so its agents keep their sessions in the harness's default one. Its quota is not read yet.
+No one logs in on a core, so its harness accounts are **token accounts** (CRED-2 (a)): a label and a token made with the harness's `host_token_command` (`claude setup-token` for Claude Code), added in the app's Accounts screen. The token is the account's host token, kept in Secrets Manager. Unlike a directory account's, it signs in on the core too: launches carry `QUARK_SECRET_<host_token_env>` for the core (the coordinator, which `coordinator_env` resolves) and `QUARK_HOST_SECRET_<host_token_env>` for workers on nodes. With no pool named, a coordinator or worker takes a ready token account before a default login that isn't known to be signed in, as on a core. A token account has no config directory, so its agents keep their sessions in the harness's default one. Its quota is not read yet.
 
 The core instance has the same harness CLIs and `gh` as the node image, since coordinators run there.
 

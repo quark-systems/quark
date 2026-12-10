@@ -1387,6 +1387,28 @@ async fn a_token_account_signs_in_with_its_token_here_and_on_worker_hosts() {
     assert!(env.contains(&("CLAUDE_CODE_OAUTH_TOKEN".to_string(), TOKEN.to_string())));
     assert!(env.iter().all(|(k, _)| !k.starts_with("QUARK_")), "{env:?}");
 
+    // With no pool named, a coordinator signs in with it, not the default
+    // login, while that isn't signed in (as on a cloud core); then the default.
+    std::fs::remove_file(s.home().join(".claude/.credentials.json")).unwrap();
+    let pid = project(&s, "cloud").await;
+    let lease = s
+        .accounts
+        .lease(&Holder::Coordinator(pid.clone()), &agent(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.account_id, id);
+    s.store.set_coordinator_account(&pid, None).unwrap();
+    std::fs::write(s.home().join(".claude/.credentials.json"), "{}").unwrap();
+    let pid = project(&s, "local").await;
+    let lease = s
+        .accounts
+        .lease(&Holder::Coordinator(pid), &agent(None))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.account_id, "default-claude-code");
+
     // A token and a directory are one or the other; a harness without tokens takes none.
     let (status, _) = call(
         &s.app,
