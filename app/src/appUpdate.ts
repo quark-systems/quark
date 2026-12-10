@@ -14,8 +14,15 @@ export interface UpdateBanner {
 
 /** The banner for `s`, or none when there's nothing to say. A finished install says so
  * once: `seen` is the install (its `started_at`) the person already dismissed. */
-export function updateBanner(s: UpdateStatus | null, seen?: string): UpdateBanner | null {
+export function updateBanner(s: UpdateStatus | null, seen?: string, cloud = false): UpdateBanner | null {
   if (!s) return null;
+  // In the cloud the app works with a data plane, but updates stay with this computer's
+  // Quark: say whose update it is.
+  const b = banner(s, seen);
+  return b && cloud ? { ...b, text: `On this computer: ${b.text}` } : b;
+}
+
+function banner(s: UpdateStatus, seen?: string): UpdateBanner | null {
   const last = s.last_install;
   if (s.state === "installing") {
     const to = last?.to ?? s.offer?.version;

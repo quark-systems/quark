@@ -11,6 +11,11 @@ const base: UpdateStatus = {
 const offer = { version: "0.3.0", replaces_pulled: false };
 
 describe("updateBanner", () => {
+  it("says the update is this computer's when the app works in the cloud", () => {
+    const ready = { ...base, state: "ready", offer: { version: "0.4.1" } } as UpdateStatus;
+    expect(updateBanner(ready, undefined, true)?.text).toBe("On this computer: Quark 0.4.1 is ready to install.");
+  });
+
   it("says nothing when up to date", () => {
     expect(updateBanner(base)).toBeNull();
     expect(updateBanner(null)).toBeNull();

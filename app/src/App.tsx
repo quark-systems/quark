@@ -8,7 +8,7 @@ import { goNextAttention, useAttention } from "./shell/NextAttention";
 import { parseRoute, useRoute } from "./nav";
 import { Palette } from "./Palette";
 import { checkFirstRun } from "./firstRun";
-import { api } from "./api";
+import { api, remoteConnection } from "./api";
 import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateStatus } from "./appUpdate";
 import { UpdateBannerView } from "./screens/Updates";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
@@ -67,7 +67,7 @@ function UpdateBar() {
   const status = useUpdateStatus();
   const [seen, setSeen] = useState(seenInstall());
   // Updates are this computer's (the app and QuarkBar), asked of its own daemon even while the app shows a cloud data plane.
-  const banner = route.name === "updates" ? null : updateBanner(status, seen);
+  const banner = route.name === "updates" ? null : updateBanner(status, seen, !!remoteConnection());
   if (!banner) return null;
   const last = status?.last_install;
   const dismiss = banner.action === "open" && last ? () => { markInstallSeen(last.started_at); setSeen(last.started_at); } : undefined;
