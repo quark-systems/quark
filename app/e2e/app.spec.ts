@@ -1146,10 +1146,14 @@ test("dispatch: edit rules, test them, save them as a commit and test again", as
   await editor.getByLabel("Candidate 1 model", { exact: true }).click();
   await expect(page.getByRole("listbox", { name: "Candidate 1 model choices" }).getByRole("option"))
     .toHaveText([/Harness default/, /^opus/, /^sonnet/, /^haiku/, /^opusplan/, /^claude-sonnet-5/]);
-  await page.keyboard.press("Escape");
+  // Picking a model closes the list and keeps the editor open.
+  await page.getByRole("listbox", { name: "Candidate 1 model choices" }).getByRole("option", { name: /^claude-sonnet-5/ }).click();
+  await expect(page.getByRole("listbox")).toHaveCount(0);
+  await expect(editor.getByLabel("Candidate 1 model", { exact: true })).toHaveText("claude-sonnet-5");
   await expect(editor.getByLabel("Candidate 1 model", { exact: true })).toBeFocused();
   await page.keyboard.press("Escape");
   await expect(editor).toHaveCount(0);
+  await expect(chip(0, 0)).toBeFocused();
   await chip(0, 1).click();
   await expect(editor.getByRole("radio", { name: "Pi (not installed)" })).toHaveAttribute("data-state", "checked");
   await expect(editor.getByLabel("Candidate 2 model", { exact: true })).toHaveText("openai/gpt-5.5");
