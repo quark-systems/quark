@@ -1,0 +1,558 @@
+//! The control plane's API end to end against a real Postgres.
+//!
+//! Runs when `QUARK_CONTROL_TEST_DATABASE_URL` is set (CI starts a Postgres
+//! service; locally `docker run -e POSTGRES_PASSWORD=pw -p 5432:5432
+//! postgres:17` and `postgres://postgres:pw@127.0.0.1/postgres`), and is
+//! skipped otherwise.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
+use base64::Engine;
+use http_body_util::BodyExt;
+use quark_auth::{Issuer, Jwks, KeyPair, Role, TokenKind, Verifier};
+use quark_control::db::{Db, DbConfig};
+use quark_control::idp::{Identity, IdentityProvider};
+use quark_control::App;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use time::OffsetDateTime;
+use tower::ServiceExt;
+
+const URL: &str = "https://cp.test";
+
+/// Signs in whoever the code names: `code` is `<subject>:<login>`.
+struct FakeIdp;
+
+#[async_trait]
+impl IdentityProvider for FakeIdp {
+    fn name(&self) -> &'static str {
+        "github"
+    }
+    fn authorize_url(&self, state: &str, callback: &str) -> String {
+        format!("https://idp.test/authorize?state={state}&redirect_uri={callback}")
+    }
+    async fn identify(&self, code: &str, _callback: &str) -> anyhow::Result<Identity> {
+        let (subject, login) = code.split_once(':').expect("subject:login");
+        Ok(Identity {
+            subject: subject.into(),
+            login: Some(login.into()),
+            name: format!("Person {login}"),
+        })
+    }
+}
+
+async fn app() -> Option<axum::Router> {
+    let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").ok()?;
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .expect("test database");
+    let app = Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+    });
+    Some(quark_control::router(app))
+}
+
+async fn call(
+    r: &axum::Router,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value, Option<String>) {
+    let mut b = Request::builder().method(method).uri(path);
+    if let Some(t) = token {
+        b = b.header("authorization", format!("Bearer {t}"));
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string())),
+        None => b.body(Body::empty()),
+    }
+    .unwrap();
+    let res = r.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let location = res
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, v, location)
+}
+
+fn query(url: &str, key: &str) -> Option<String> {
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+static N: AtomicU64 = AtomicU64::new(0);
+
+/// A unique person for this run.
+fn person() -> String {
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let t = OffsetDateTime::now_utc().unix_timestamp_nanos();
+    format!("{t}{n}:user{t}{n}")
+}
+
+/// Sign `who` (`subject:login`) in the way the app does; returns the
+/// token pair.
+async fn sign_in(r: &axum::Router, who: &str) -> Value {
+    let verifier = "v".repeat(20) + &B64.encode(who.as_bytes()) + &"x".repeat(20);
+    let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
+    let (s, _, loc) = call(
+        r,
+        "GET",
+        &format!(
+            "/v1/auth/github/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&code_challenge={challenge}&state=app1&device=test"
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let (s, _, loc) = call(
+        r,
+        "GET",
+        &format!("/v1/auth/github/callback?code={who}&state={state}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let back = loc.unwrap();
+    assert!(back.starts_with("http://127.0.0.1:4444/cb?"));
+    assert_eq!(query(&back, "state").as_deref(), Some("app1"));
+    let code = query(&back, "code").unwrap();
+
+    // The right verifier trades the code once.
+    let (s, v, _) = call(
+        r,
+        "POST",
+        "/v1/auth/token",
+        None,
+        Some(json!({"code": code, "code_verifier": verifier})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _, _) = call(
+        r,
+        "POST",
+        "/v1/auth/token",
+        None,
+        Some(json!({"code": code, "code_verifier": verifier})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "a code works once");
+    v
+}
+
+#[tokio::test]
+async fn sign_in_org_data_plane_and_tokens() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+
+    let (s, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(me["orgs"], json!([]));
+    assert_eq!(
+        call(&r, "GET", "/v1/me", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+
+    let (s, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Team A"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let org = org["id"].as_str().unwrap().to_string();
+
+    // A data plane, registered by its core.
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "team-a", "region": "us-west-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let code = made["registration_code"].as_str().unwrap();
+    assert_eq!(made["data_plane"]["status"], "pending");
+
+    // No user token for a data plane that hasn't registered.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    let core_key = KeyPair::generate().unwrap();
+    let reg = json!({"code": code, "jwk": core_key.public(),
+                     "address": "https://core.test/dp", "version": "0.4.1"});
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(reg.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["org"], org.as_str());
+    let core_iss = v["core_issuer"].as_str().unwrap().to_string();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(reg),
+    )
+    .await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "a registration code works once"
+    );
+
+    // Heartbeat with the core's own token.
+    let core = Issuer::new(core_iss, core_key);
+    let ct = core
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let beat =
+        json!({"address": "https://core.test/dp", "version": "0.4.2", "epoch": 3, "nodes": 1});
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/heartbeat"),
+        Some(&ct),
+        Some(beat.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    // Another core's key is refused.
+    let rogue = Issuer::new(App::core_issuer(&dp), KeyPair::generate().unwrap())
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/heartbeat"),
+        Some(&rogue),
+        Some(beat.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // A session token is not a core token.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/heartbeat"),
+        Some(at),
+        Some(beat),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    let (s, list, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(list["data_planes"][0]["version"], "0.4.2");
+    assert_eq!(list["data_planes"][0]["status"], "active");
+
+    // A user token for the data plane, verifiable by its core.
+    let (s, tok, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{tok}");
+    assert_eq!(tok["address"], "https://core.test/dp");
+    let (_, jwks, _) = call(&r, "GET", "/.well-known/jwks.json", None, None).await;
+    let claims = Verifier {
+        issuer: URL.into(),
+        audience: dp.clone(),
+        kind: TokenKind::User,
+        jwks: serde_json::from_value::<Jwks>(jwks).unwrap(),
+    }
+    .verify(tok["token"].as_str().unwrap(), OffsetDateTime::now_utc())
+    .unwrap();
+    assert_eq!(claims.role, Some(Role::Admin));
+    assert_eq!(claims.org.as_deref(), Some(org.as_str()));
+
+    // A second person, invited as a viewer.
+    let who = person();
+    let login = who.split_once(':').unwrap().1.to_string();
+    let (s, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "viewer", "login": login})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let bob = sign_in(&r, &who).await;
+    let bt = bob["access_token"].as_str().unwrap();
+    // Not a member yet: the org doesn't exist for them.
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/members"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Someone else can't use Bob's invitation.
+    let eve = sign_in(&r, &person()).await;
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        eve["access_token"].as_str(),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A viewer sees but can't change.
+    let (s, m, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/members"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(m["members"].as_array().unwrap().len(), 2);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(bt),
+        Some(json!({"name": "x", "region": "us-west-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, tok, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(bt),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(tok["role"], "viewer");
+
+    // The last admin can't step down or leave.
+    let ada_id = ada["user"]["id"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "PATCH",
+        &format!("/v1/orgs/{org}/members/{ada_id}"),
+        Some(at),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/members/{ada_id}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+
+    // Deleting the data plane stops its tokens.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn refresh_tokens_rotate_and_a_replay_signs_out() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let t0 = sign_in(&r, &person()).await;
+    let rt0 = t0["refresh_token"].as_str().unwrap();
+    let (s, t1, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": rt0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let rt1 = t1["refresh_token"].as_str().unwrap();
+    assert_ne!(rt0, rt1);
+    // Replaying the old one revokes the family, so the new one dies too.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": rt0})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": rt1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Logout revokes.
+    let t = sign_in(&r, &person()).await;
+    let rt = t["refresh_token"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/logout",
+        None,
+        Some(json!({"refresh_token": rt})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": rt})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn sign_in_refuses_network_redirects_and_plain_challenges() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let c = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!(
+            "/v1/auth/github/start?redirect_uri=https%3A%2F%2Fevil.test%2Fcb&code_challenge={c}"
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/auth/github/start?redirect_uri=quark%3A%2F%2Fcb&code_challenge={c}&code_challenge_method=plain"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        "/v1/auth/github/callback?code=1:x&state=st_forged",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/auth/w3id/start?redirect_uri=quark%3A%2F%2Fcb&code_challenge={c}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

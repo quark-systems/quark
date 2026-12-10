@@ -7,7 +7,8 @@
 //! |---|---|---|---|
 //! | [`TokenKind::User`] | the control plane | one data plane | a person, their org and their [`Role`] there |
 //! | [`TokenKind::Node`] | a data-plane core | that data plane | a node, the machine it is bound to, its pool |
-//! | [`TokenKind::Core`] | the control plane | the control plane | a data-plane core, for heartbeats and registration |
+//! | [`TokenKind::Core`] | the core itself | the control plane | a data-plane core, for heartbeats |
+//! | [`TokenKind::Session`] | the control plane | the control plane | a person, for the control plane's own API |
 //!
 //! A verifier checks the signature against the issuer's [`Jwks`], then the
 //! issuer, the audience, the kind and the time window, and fails closed on

@@ -1,0 +1,47 @@
+[package]
+name = "quark-control"
+description = "The multi-tenant control plane: sign-in, orgs, members and roles, the data-plane registry, and the tokens that let people reach a data plane. Holds no work and no secrets of any tenant."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "quark-control"
+path = "src/main.rs"
+
+[dependencies]
+quark-auth.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+clap.workspace = true
+deadpool-postgres = "0.14"
+getrandom = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-time-0_3"] }
+tokio-postgres-rustls = "0.13"
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url = "2"
+uuid.workspace = true
+webpki-roots = "0.26"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+url = "2"
+sha2 = "0.10"
+base64.workspace = true
+async-trait.workspace = true

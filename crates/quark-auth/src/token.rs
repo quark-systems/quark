@@ -25,6 +25,8 @@ pub enum TokenKind {
     Node,
     /// A data-plane core, for the control plane. `sub` is the data plane id.
     Core,
+    /// A person, for the control plane's own API. `sub` is the user id.
+    Session,
 }
 
 impl TokenKind {
@@ -32,7 +34,7 @@ impl TokenKind {
     /// longer one even when the signature is good.
     pub fn max_lifetime(self) -> Duration {
         match self {
-            TokenKind::User => Duration::from_secs(15 * 60),
+            TokenKind::User | TokenKind::Session => Duration::from_secs(15 * 60),
             TokenKind::Node | TokenKind::Core => Duration::from_secs(60 * 60),
         }
     }
@@ -84,6 +86,7 @@ impl Claims {
                     return Err(AuthError::MissingClaim("org"));
                 }
             }
+            TokenKind::Session => {}
             TokenKind::Node => {
                 if self.instance.as_deref().unwrap_or("").is_empty() {
                     return Err(AuthError::MissingClaim("instance"));
@@ -176,6 +179,20 @@ impl Issuer {
     ) -> Result<String, AuthError> {
         let mut c = self.claims(TokenKind::Core, data_plane, aud, ttl, now)?;
         c.org = Some(org.into());
+        self.sign(&c)
+    }
+
+    /// A person's token for the control plane's own API: `aud` is the
+    /// issuer itself.
+    pub fn session(
+        &self,
+        sub: &str,
+        name: Option<&str>,
+        ttl: Duration,
+        now: OffsetDateTime,
+    ) -> Result<String, AuthError> {
+        let mut c = self.claims(TokenKind::Session, sub, &self.iss, ttl, now)?;
+        c.name = name.map(Into::into);
         self.sign(&c)
     }
 

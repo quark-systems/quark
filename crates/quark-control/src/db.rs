@@ -1,0 +1,742 @@
+//! Postgres: the pool, migrations and every query the API makes.
+
+use std::time::Duration;
+
+use anyhow::Context;
+use deadpool_postgres::{Manager, ManagerConfig, Pool, RecyclingMethod};
+use quark_auth::{Jwks, Role};
+use serde::Serialize;
+use time::OffsetDateTime;
+use tokio_postgres::Row;
+
+use crate::secret;
+
+const MIGRATIONS: &[(&str, &str)] =
+    &[("001_initial", include_str!("../migrations/001_initial.sql"))];
+/// Held while migrating, so two tasks starting together don't race.
+const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
+
+#[derive(Clone)]
+pub struct Db {
+    pool: Pool,
+}
+
+/// How to reach Postgres. `tls` is required for anything but a local test
+/// database; `ca_pem` adds roots (RDS signs with its own CA).
+pub struct DbConfig {
+    pub url: String,
+    pub tls: bool,
+    pub ca_pem: Option<String>,
+}
+
+impl Db {
+    pub async fn connect(cfg: &DbConfig) -> anyhow::Result<Self> {
+        let pg: tokio_postgres::Config = cfg.url.parse().context("parsing the database URL")?;
+        let mgr_cfg = ManagerConfig {
+            recycling_method: RecyclingMethod::Fast,
+        };
+        let mgr = if cfg.tls {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            if let Some(pem) = &cfg.ca_pem {
+                use rustls::pki_types::pem::PemObject;
+                for c in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                    roots
+                        .add(c.context("reading the database CA bundle")?)
+                        .context("adding a database CA")?;
+                }
+            }
+            let tls = rustls::ClientConfig::builder_with_provider(
+                rustls::crypto::aws_lc_rs::default_provider().into(),
+            )
+            .with_safe_default_protocol_versions()?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            Manager::from_config(
+                pg,
+                tokio_postgres_rustls::MakeRustlsConnect::new(tls),
+                mgr_cfg,
+            )
+        } else {
+            Manager::from_config(pg, tokio_postgres::NoTls, mgr_cfg)
+        };
+        let pool = Pool::builder(mgr)
+            .max_size(8)
+            .wait_timeout(Some(Duration::from_secs(10)))
+            .runtime(deadpool_postgres::Runtime::Tokio1)
+            .build()?;
+        let db = Self { pool };
+        db.migrate().await?;
+        Ok(db)
+    }
+
+    async fn migrate(&self) -> anyhow::Result<()> {
+        let mut c = self.pool.get().await?;
+        let tx = c.transaction().await?;
+        tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
+            .await?;
+        tx.batch_execute(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                name TEXT PRIMARY KEY,
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT now())",
+        )
+        .await?;
+        for (name, sql) in MIGRATIONS {
+            let done = tx
+                .query_opt("SELECT 1 FROM schema_migrations WHERE name = $1", &[name])
+                .await?
+                .is_some();
+            if !done {
+                tx.batch_execute(sql)
+                    .await
+                    .with_context(|| format!("migration {name}"))?;
+                tx.execute("INSERT INTO schema_migrations (name) VALUES ($1)", &[name])
+                    .await?;
+                tracing::info!(migration = name, "applied");
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn conn(&self) -> anyhow::Result<deadpool_postgres::Object> {
+        Ok(self.pool.get().await?)
+    }
+
+    pub async fn ping(&self) -> anyhow::Result<()> {
+        self.conn().await?.execute("SELECT 1", &[]).await?;
+        Ok(())
+    }
+
+    // ---- sign-in ------------------------------------------------------
+
+    pub async fn put_login_state(&self, s: &LoginState) -> anyhow::Result<()> {
+        let c = self.conn().await?;
+        c.execute("DELETE FROM login_states WHERE expires_at < now()", &[])
+            .await?;
+        c.execute(
+            "INSERT INTO login_states
+               (state_hash, provider, redirect_uri, app_state, code_challenge, device, expires_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &s.state_hash,
+                &s.provider,
+                &s.redirect_uri,
+                &s.app_state,
+                &s.code_challenge,
+                &s.device,
+                &s.expires_at,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Take (and delete) an unexpired login state.
+    pub async fn take_login_state(&self, state_hash: &str) -> anyhow::Result<Option<LoginState>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "DELETE FROM login_states WHERE state_hash = $1 AND expires_at > now()
+                 RETURNING state_hash, provider, redirect_uri, app_state, code_challenge, device, expires_at",
+                &[&state_hash],
+            )
+            .await?;
+        Ok(row.map(|r| LoginState {
+            state_hash: r.get(0),
+            provider: r.get(1),
+            redirect_uri: r.get(2),
+            app_state: r.get(3),
+            code_challenge: r.get(4),
+            device: r.get(5),
+            expires_at: r.get(6),
+        }))
+    }
+
+    /// The user an identity belongs to, made on first sign-in.
+    pub async fn upsert_identity(
+        &self,
+        provider: &str,
+        subject: &str,
+        login: Option<&str>,
+        name: &str,
+    ) -> anyhow::Result<User> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let existing = tx
+            .query_opt(
+                "SELECT user_id FROM identities WHERE provider = $1 AND subject = $2 FOR UPDATE",
+                &[&provider, &subject],
+            )
+            .await?;
+        let user_id: String = match existing {
+            Some(r) => {
+                let id: String = r.get(0);
+                tx.execute(
+                    "UPDATE identities SET login = $3 WHERE provider = $1 AND subject = $2",
+                    &[&provider, &subject, &login],
+                )
+                .await?;
+                tx.execute(
+                    "UPDATE users SET name = $2, login = $3 WHERE id = $1",
+                    &[&id, &name, &login],
+                )
+                .await?;
+                id
+            }
+            None => {
+                let id = secret::id("usr");
+                tx.execute(
+                    "INSERT INTO users (id, name, login) VALUES ($1, $2, $3)",
+                    &[&id, &name, &login],
+                )
+                .await?;
+                tx.execute(
+                    "INSERT INTO identities (provider, subject, user_id, login) VALUES ($1, $2, $3, $4)",
+                    &[&provider, &subject, &id, &login],
+                )
+                .await?;
+                id
+            }
+        };
+        tx.commit().await?;
+        self.user(&user_id)
+            .await?
+            .context("user vanished after sign-in")
+    }
+
+    pub async fn user(&self, id: &str) -> anyhow::Result<Option<User>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt("SELECT id, name, login FROM users WHERE id = $1", &[&id])
+            .await?;
+        Ok(row.map(|r| User {
+            id: r.get(0),
+            name: r.get(1),
+            login: r.get(2),
+        }))
+    }
+
+    pub async fn put_login_code(
+        &self,
+        code_hash: &str,
+        user_id: &str,
+        challenge: &str,
+        device: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        let c = self.conn().await?;
+        c.execute("DELETE FROM login_codes WHERE expires_at < now()", &[])
+            .await?;
+        c.execute(
+            "INSERT INTO login_codes (code_hash, user_id, code_challenge, device, expires_at)
+             VALUES ($1, $2, $3, $4, $5)",
+            &[&code_hash, &user_id, &challenge, &device, &expires_at],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Take (and delete) an unexpired login code: `(user, challenge, device)`.
+    pub async fn take_login_code(
+        &self,
+        code_hash: &str,
+    ) -> anyhow::Result<Option<(String, String, String)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "DELETE FROM login_codes WHERE code_hash = $1 AND expires_at > now()
+                 RETURNING user_id, code_challenge, device",
+                &[&code_hash],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+    }
+
+    // ---- refresh tokens -------------------------------------------------
+
+    pub async fn put_refresh(
+        &self,
+        token_hash: &str,
+        family: &str,
+        user_id: &str,
+        device: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO refresh_tokens (token_hash, family, user_id, device, expires_at)
+                 VALUES ($1, $2, $3, $4, $5)",
+                &[&token_hash, &family, &user_id, &device, &expires_at],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Spend a refresh token. A token already spent means it was stolen or
+    /// replayed: its whole family is revoked and the call refused.
+    pub async fn spend_refresh(&self, token_hash: &str) -> anyhow::Result<Spend> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(r) = tx
+            .query_opt(
+                "SELECT family, user_id, device, expires_at, spent_at, revoked_at
+                   FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
+                &[&token_hash],
+            )
+            .await?
+        else {
+            return Ok(Spend::Unknown);
+        };
+        let family: String = r.get(0);
+        let expires_at: OffsetDateTime = r.get(3);
+        let spent: Option<OffsetDateTime> = r.get(4);
+        let revoked: Option<OffsetDateTime> = r.get(5);
+        if revoked.is_some() || expires_at < OffsetDateTime::now_utc() {
+            return Ok(Spend::Unknown);
+        }
+        if spent.is_some() {
+            tx.execute(
+                "UPDATE refresh_tokens SET revoked_at = now() WHERE family = $1 AND revoked_at IS NULL",
+                &[&family],
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(Spend::Replayed);
+        }
+        tx.execute(
+            "UPDATE refresh_tokens SET spent_at = now() WHERE token_hash = $1",
+            &[&token_hash],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Spend::Ok {
+            family,
+            user_id: r.get(1),
+            device: r.get(2),
+        })
+    }
+
+    pub async fn revoke_family_of(&self, token_hash: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE refresh_tokens SET revoked_at = now()
+                  WHERE family = (SELECT family FROM refresh_tokens WHERE token_hash = $1)
+                    AND revoked_at IS NULL",
+                &[&token_hash],
+            )
+            .await?;
+        Ok(())
+    }
+
+    // ---- orgs and members ----------------------------------------------
+
+    pub async fn create_org(&self, name: &str, owner: &str) -> anyhow::Result<Org> {
+        let id = secret::id("org");
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        tx.execute("INSERT INTO orgs (id, name) VALUES ($1, $2)", &[&id, &name])
+            .await?;
+        tx.execute(
+            "INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'admin')",
+            &[&id, &owner],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Org {
+            id,
+            name: name.into(),
+            role: Role::Admin,
+        })
+    }
+
+    /// The orgs a user belongs to, with their role in each.
+    pub async fn orgs_of(&self, user_id: &str) -> anyhow::Result<Vec<Org>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT o.id, o.name, m.role FROM memberships m JOIN orgs o ON o.id = m.org_id
+                  WHERE m.user_id = $1 ORDER BY o.created_at",
+                &[&user_id],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Org {
+                    id: r.get(0),
+                    name: r.get(1),
+                    role: role_of(&r, 2)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn role_in(&self, org_id: &str, user_id: &str) -> anyhow::Result<Option<Role>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT role FROM memberships WHERE org_id = $1 AND user_id = $2",
+                &[&org_id, &user_id],
+            )
+            .await?;
+        row.map(|r| role_of(&r, 0)).transpose()
+    }
+
+    pub async fn members(&self, org_id: &str) -> anyhow::Result<Vec<Member>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT u.id, u.name, u.login, m.role FROM memberships m JOIN users u ON u.id = m.user_id
+                  WHERE m.org_id = $1 ORDER BY m.created_at",
+                &[&org_id],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Member {
+                    user: User {
+                        id: r.get(0),
+                        name: r.get(1),
+                        login: r.get(2),
+                    },
+                    role: role_of(&r, 3)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Change a member's role, refusing to leave the org with no admin.
+    pub async fn set_role(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: Role,
+    ) -> anyhow::Result<MemberChange> {
+        self.change_member(org_id, user_id, Some(role)).await
+    }
+
+    pub async fn remove_member(&self, org_id: &str, user_id: &str) -> anyhow::Result<MemberChange> {
+        self.change_member(org_id, user_id, None).await
+    }
+
+    async fn change_member(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        role: Option<Role>,
+    ) -> anyhow::Result<MemberChange> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        // Lock the org's memberships so two demotions can't both pass.
+        let rows = tx
+            .query(
+                "SELECT user_id, role FROM memberships WHERE org_id = $1 FOR UPDATE",
+                &[&org_id],
+            )
+            .await?;
+        let Some(current) = rows.iter().find(|r| r.get::<_, String>(0) == user_id) else {
+            return Ok(MemberChange::NotFound);
+        };
+        let was_admin = role_of(current, 1)? == Role::Admin;
+        let admins = rows
+            .iter()
+            .filter(|r| role_of(r, 1).ok() == Some(Role::Admin))
+            .count();
+        if was_admin && admins == 1 && role != Some(Role::Admin) {
+            return Ok(MemberChange::LastAdmin);
+        }
+        match role {
+            Some(role) => {
+                tx.execute(
+                    "UPDATE memberships SET role = $3 WHERE org_id = $1 AND user_id = $2",
+                    &[&org_id, &user_id, &role.as_str()],
+                )
+                .await?
+            }
+            None => {
+                tx.execute(
+                    "DELETE FROM memberships WHERE org_id = $1 AND user_id = $2",
+                    &[&org_id, &user_id],
+                )
+                .await?
+            }
+        };
+        tx.commit().await?;
+        Ok(MemberChange::Done)
+    }
+
+    pub async fn create_invitation(
+        &self,
+        org_id: &str,
+        role: Role,
+        login: Option<&str>,
+        code_hash: &str,
+        created_by: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<String> {
+        let id = secret::id("inv");
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO invitations (id, org_id, role, login, code_hash, created_by, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[&id, &org_id, &role.as_str(), &login, &code_hash, &created_by, &expires_at],
+            )
+            .await?;
+        Ok(id)
+    }
+
+    /// Accept an invitation for `user`. An existing member keeps the higher
+    /// of their role and the invitation's.
+    pub async fn accept_invitation(&self, code_hash: &str, user: &User) -> anyhow::Result<Accept> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let Some(r) = tx
+            .query_opt(
+                "SELECT id, org_id, role, login FROM invitations
+                  WHERE code_hash = $1 AND accepted_at IS NULL AND expires_at > now() FOR UPDATE",
+                &[&code_hash],
+            )
+            .await?
+        else {
+            return Ok(Accept::Unknown);
+        };
+        let inv_id: String = r.get(0);
+        let org_id: String = r.get(1);
+        let role = role_of(&r, 2)?;
+        let for_login: Option<String> = r.get(3);
+        if let Some(want) = for_login {
+            let matches = user
+                .login
+                .as_deref()
+                .is_some_and(|l| l.eq_ignore_ascii_case(&want));
+            if !matches {
+                return Ok(Accept::NotForYou);
+            }
+        }
+        tx.execute(
+            "INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, $3)
+             ON CONFLICT (org_id, user_id) DO UPDATE SET role =
+               CASE WHEN array_position(ARRAY['viewer','member','admin'], EXCLUDED.role)
+                       > array_position(ARRAY['viewer','member','admin'], memberships.role)
+                    THEN EXCLUDED.role ELSE memberships.role END",
+            &[&org_id, &user.id, &role.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE invitations SET accepted_by = $2, accepted_at = now() WHERE id = $1",
+            &[&inv_id, &user.id],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(Accept::Joined { org_id })
+    }
+
+    // ---- data planes ----------------------------------------------------
+
+    pub async fn create_data_plane(
+        &self,
+        org_id: &str,
+        name: &str,
+        region: &str,
+        registration_hash: &str,
+    ) -> anyhow::Result<DataPlane> {
+        let id = secret::id("dp");
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO data_planes (id, org_id, name, region, status, registration_hash)
+                 VALUES ($1, $2, $3, $4, 'pending', $5)",
+                &[&id, &org_id, &name, &region, &registration_hash],
+            )
+            .await?;
+        self.data_plane(&id).await?.context("data plane vanished")
+    }
+
+    pub async fn data_plane(&self, id: &str) -> anyhow::Result<Option<DataPlane>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(&format!("{DP_SELECT} WHERE id = $1"), &[&id])
+            .await?;
+        row.map(|r| data_plane_of(&r)).transpose()
+    }
+
+    pub async fn data_planes_of(&self, org_id: &str) -> anyhow::Result<Vec<DataPlane>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                &format!(
+                    "{DP_SELECT} WHERE org_id = $1 AND status <> 'deleted' ORDER BY created_at"
+                ),
+                &[&org_id],
+            )
+            .await?;
+        rows.iter().map(data_plane_of).collect()
+    }
+
+    pub async fn delete_data_plane(&self, id: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET status = 'deleted', registration_hash = NULL, jwks = NULL
+                  WHERE id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Spend a pending data plane's registration code and record its keys.
+    /// `false` when the code is wrong or already spent.
+    pub async fn register_data_plane(
+        &self,
+        id: &str,
+        code_hash: &str,
+        jwks: &Jwks,
+        address: Option<&str>,
+        version: Option<&str>,
+    ) -> anyhow::Result<bool> {
+        let jwks = serde_json::to_value(jwks)?;
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE data_planes
+                    SET status = 'active', registration_hash = NULL, jwks = $3,
+                        address = $4, version = $5, last_seen = now()
+                  WHERE id = $1 AND status = 'pending' AND registration_hash = $2",
+                &[&id, &code_hash, &jwks, &address, &version],
+            )
+            .await?;
+        Ok(n == 1)
+    }
+
+    pub async fn heartbeat(&self, id: &str, beat: &Heartbeat) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET address = $2, version = $3, epoch = $4, nodes = $5,
+                        last_seen = now()
+                  WHERE id = $1 AND status = 'active'",
+                &[&id, &beat.address, &beat.version, &beat.epoch, &beat.nodes],
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+const DP_SELECT: &str = "SELECT id, org_id, name, region, status, jwks, address, version, epoch, \
+     nodes, last_seen, created_at FROM data_planes";
+
+fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
+    let jwks: Option<serde_json::Value> = r.get(5);
+    Ok(DataPlane {
+        id: r.get(0),
+        org_id: r.get(1),
+        name: r.get(2),
+        region: r.get(3),
+        status: r.get(4),
+        jwks: jwks.map(serde_json::from_value).transpose()?,
+        address: r.get(6),
+        version: r.get(7),
+        epoch: r.get(8),
+        nodes: r.get(9),
+        last_seen: r.get(10),
+        created_at: r.get(11),
+    })
+}
+
+fn role_of(r: &Row, i: usize) -> anyhow::Result<Role> {
+    let s: String = r.get(i);
+    Role::parse(&s).with_context(|| format!("unknown role {s:?} in the database"))
+}
+
+pub struct LoginState {
+    pub state_hash: String,
+    pub provider: String,
+    pub redirect_uri: String,
+    pub app_state: Option<String>,
+    pub code_challenge: String,
+    pub device: String,
+    pub expires_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct User {
+    pub id: String,
+    pub name: String,
+    pub login: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Org {
+    pub id: String,
+    pub name: String,
+    /// The caller's role in it.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Member {
+    pub user: User,
+    pub role: Role,
+}
+
+pub enum MemberChange {
+    Done,
+    NotFound,
+    LastAdmin,
+}
+
+pub enum Accept {
+    Joined { org_id: String },
+    Unknown,
+    NotForYou,
+}
+
+pub enum Spend {
+    Ok {
+        family: String,
+        user_id: String,
+        device: String,
+    },
+    Unknown,
+    Replayed,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DataPlane {
+    pub id: String,
+    pub org_id: String,
+    pub name: String,
+    pub region: String,
+    pub status: String,
+    #[serde(skip)]
+    pub jwks: Option<Jwks>,
+    pub address: Option<String>,
+    pub version: Option<String>,
+    pub epoch: Option<i64>,
+    pub nodes: Option<i32>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct Heartbeat {
+    pub address: Option<String>,
+    pub version: Option<String>,
+    pub epoch: Option<i64>,
+    pub nodes: Option<i32>,
+}

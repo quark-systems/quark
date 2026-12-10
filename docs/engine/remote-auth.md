@@ -16,6 +16,7 @@ All tokens are compact JWS signed with Ed25519 (`alg: EdDSA`, RFC 8037), with th
 | `user` | the control plane | a data plane id | user id | `org`, `role` | 15 minutes |
 | `core` | the core itself | the control plane's URL | data plane id | `org` | 1 hour |
 | `node` | the node's core | the core's data plane id | node id | `instance` (the machine it is bound to) | 1 hour |
+| `session` | the control plane | the control plane's URL | user id | none | 15 minutes |
 
 Every token also has `iss`, `iat`, `nbf`, `exp`, `jti` and `kind`. People's tokens may carry `name`; node tokens may carry `pool`.
 
@@ -65,7 +66,7 @@ Every core route names the action it needs. A route that names none is refused.
 
 1. Quark.app opens the control plane's sign-in in the browser (GitHub OAuth first; w3id OIDC later, behind the same adapter).
 2. The control plane maps the identity to a user, picks their org and role, and returns a refresh token bound to the device (opaque, stored hashed, rotated on every use).
-3. The app trades the refresh token for a 15-minute `user` token for one data plane (`POST /v1/tokens`) and calls that core with it.
+3. Refreshing returns a 15-minute `session` token for the control plane's own API (orgs, members, data planes). The app trades it for a 15-minute `user` token for one data plane (`POST /v1/tokens`) and calls that core with it.
 4. A core that is down or asleep does not affect sign-in; the app reports it and the control plane can wake it.
 
 ### A core registers and heartbeats

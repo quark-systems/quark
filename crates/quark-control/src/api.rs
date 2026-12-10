@@ -1,0 +1,814 @@
+//! The HTTP API. Every route says who may call it; anything else is
+//! refused.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{delete, get, patch, post};
+use axum::{Json, Router};
+use quark_auth::{Claims, Jwk, Jwks, Person, Role, TokenKind, Verifier};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use time::OffsetDateTime;
+
+use crate::db::{Accept, DataPlane, Heartbeat, LoginState, MemberChange, Spend, User};
+use crate::{
+    secret, App, ACCESS_TTL, INVITATION_TTL, LOGIN_CODE_TTL, LOGIN_STATE_TTL, REFRESH_TTL,
+};
+
+type St = State<Arc<App>>;
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/healthz", get(healthz))
+        .route("/.well-known/jwks.json", get(jwks))
+        // Sign-in (anyone).
+        .route("/v1/auth/{provider}/start", get(auth_start))
+        .route("/v1/auth/{provider}/callback", get(auth_callback))
+        .route("/v1/auth/token", post(auth_token))
+        .route("/v1/auth/refresh", post(auth_refresh))
+        .route("/v1/auth/logout", post(auth_logout))
+        // A signed-in person (session token).
+        .route("/v1/me", get(me))
+        .route("/v1/orgs", post(create_org))
+        .route("/v1/invitations/accept", post(accept_invitation))
+        .route("/v1/tokens", post(issue_token))
+        // A member of the org; admin where the handler says.
+        .route("/v1/orgs/{org}/members", get(members))
+        .route(
+            "/v1/orgs/{org}/members/{user}",
+            patch(set_member_role).delete(remove_member),
+        )
+        .route("/v1/orgs/{org}/invitations", post(create_invitation))
+        .route(
+            "/v1/orgs/{org}/data-planes",
+            get(list_data_planes).post(create_data_plane),
+        )
+        .route("/v1/orgs/{org}/data-planes/{dp}", delete(delete_data_plane))
+        // A data-plane core.
+        .route("/v1/data-planes/{dp}/register", post(register))
+        .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
+        .route("/v1/data-planes/{dp}/jwks.json", get(data_plane_jwks))
+        .with_state(app)
+}
+
+// ---- errors -------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+    fn unauthorized(m: impl Into<String>) -> Self {
+        Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m)
+    }
+    fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "not allowed for your role",
+        )
+    }
+    fn not_found(what: &str) -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            format!("no such {what}"),
+        )
+    }
+    fn bad(m: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, "bad_request", m)
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(e: anyhow::Error) -> Self {
+        tracing::error!(error = %format!("{e:#}"), "internal error");
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let mut r = (
+            self.status,
+            Json(json!({"error": {"code": self.code, "message": self.message}})),
+        )
+            .into_response();
+        if self.status == StatusCode::UNAUTHORIZED {
+            r.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, "Bearer".parse().expect("valid"));
+        }
+        r
+    }
+}
+
+type ApiResult<T> = Result<T, ApiError>;
+
+// ---- who is calling -------------------------------------------------------
+
+fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| ApiError::unauthorized("missing bearer token"))
+}
+
+/// The signed-in person, from a session token.
+fn session(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
+    let v = Verifier {
+        issuer: app.issuer.iss().into(),
+        audience: app.issuer.iss().into(),
+        kind: TokenKind::Session,
+        jwks: Jwks::of(&[app.issuer.key()]),
+    };
+    v.verify(bearer(headers)?, OffsetDateTime::now_utc())
+        .map_err(|e| ApiError::unauthorized(e.to_string()))
+}
+
+/// The caller's role in `org`, refusing non-members and anyone below `min`.
+/// Non-members get 404, so org ids can't be probed.
+async fn require_role(app: &App, org: &str, user: &str, min: Role) -> ApiResult<Role> {
+    let role = app
+        .db
+        .role_in(org, user)
+        .await?
+        .ok_or_else(|| ApiError::not_found("org"))?;
+    if role < min {
+        return Err(ApiError::forbidden());
+    }
+    Ok(role)
+}
+
+// ---- health and keys --------------------------------------------------------
+
+async fn healthz(State(app): St) -> ApiResult<Json<serde_json::Value>> {
+    app.db.ping().await?;
+    Ok(Json(
+        json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+    ))
+}
+
+async fn jwks(State(app): St) -> Json<Jwks> {
+    Json(Jwks::of(&[app.issuer.key()]))
+}
+
+// ---- sign-in ----------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct StartQuery {
+    redirect_uri: String,
+    code_challenge: String,
+    #[serde(default)]
+    code_challenge_method: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+    #[serde(default)]
+    device: Option<String>,
+}
+
+/// Where the app may receive its sign-in code: a loopback address on any
+/// port (RFC 8252 §7.3) or Quark's own URL scheme. Nothing on the network.
+fn redirect_allowed(uri: &str) -> bool {
+    let Ok(u) = url::Url::parse(uri) else {
+        return false;
+    };
+    match u.scheme() {
+        "quark" => true,
+        "http" => {
+            matches!(
+                u.host(),
+                Some(url::Host::Ipv4(ip)) if ip.is_loopback()
+            ) || matches!(u.host(), Some(url::Host::Ipv6(ip)) if ip.is_loopback())
+        }
+        _ => false,
+    }
+}
+
+fn provider_matches(app: &App, provider: &str) -> ApiResult<()> {
+    if provider == app.idp.name() {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("identity provider"))
+    }
+}
+
+fn callback_url(app: &App) -> String {
+    format!("{}/v1/auth/{}/callback", app.url(), app.idp.name())
+}
+
+async fn auth_start(
+    State(app): St,
+    Path(provider): Path<String>,
+    Query(q): Query<StartQuery>,
+) -> ApiResult<Redirect> {
+    provider_matches(&app, &provider)?;
+    if !redirect_allowed(&q.redirect_uri) {
+        return Err(ApiError::bad("redirect_uri must be loopback or quark://"));
+    }
+    if q.code_challenge_method.as_deref().unwrap_or("S256") != "S256"
+        || q.code_challenge.len() != 43
+    {
+        return Err(ApiError::bad("code_challenge must be S256"));
+    }
+    let state = secret::token("st");
+    app.db
+        .put_login_state(&LoginState {
+            state_hash: secret::hash(&state),
+            provider: provider.clone(),
+            redirect_uri: q.redirect_uri,
+            app_state: q.state,
+            code_challenge: q.code_challenge,
+            device: clamp(q.device.as_deref().unwrap_or("unknown device"), 100),
+            expires_at: OffsetDateTime::now_utc() + LOGIN_STATE_TTL,
+        })
+        .await?;
+    Ok(Redirect::to(
+        &app.idp.authorize_url(&state, &callback_url(&app)),
+    ))
+}
+
+#[derive(Deserialize)]
+struct CallbackQuery {
+    code: Option<String>,
+    state: String,
+    error: Option<String>,
+}
+
+async fn auth_callback(
+    State(app): St,
+    Path(provider): Path<String>,
+    Query(q): Query<CallbackQuery>,
+) -> ApiResult<Redirect> {
+    provider_matches(&app, &provider)?;
+    let login = app
+        .db
+        .take_login_state(&secret::hash(&q.state))
+        .await?
+        .ok_or_else(|| ApiError::bad("sign-in expired; start again"))?;
+    let mut back = url::Url::parse(&login.redirect_uri).map_err(|_| ApiError::bad("redirect"))?;
+    if let Some(s) = &login.app_state {
+        back.query_pairs_mut().append_pair("state", s);
+    }
+    let Some(code) = q.code.filter(|_| q.error.is_none()) else {
+        back.query_pairs_mut().append_pair("error", "access_denied");
+        return Ok(Redirect::to(back.as_str()));
+    };
+    let who = app
+        .idp
+        .identify(&code, &callback_url(&app))
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "identity provider refused sign-in");
+            ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "idp",
+                "the identity provider refused the sign-in",
+            )
+        })?;
+    let user = app
+        .db
+        .upsert_identity(
+            app.idp.name(),
+            &who.subject,
+            who.login.as_deref(),
+            &clamp(&who.name, 200),
+        )
+        .await?;
+    let one_time = secret::token("lc");
+    app.db
+        .put_login_code(
+            &secret::hash(&one_time),
+            &user.id,
+            &login.code_challenge,
+            &login.device,
+            OffsetDateTime::now_utc() + LOGIN_CODE_TTL,
+        )
+        .await?;
+    back.query_pairs_mut().append_pair("code", &one_time);
+    Ok(Redirect::to(back.as_str()))
+}
+
+#[derive(Serialize)]
+struct Tokens {
+    refresh_token: String,
+    access_token: String,
+    expires_in: u64,
+    user: User,
+}
+
+async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> ApiResult<Tokens> {
+    let user = app
+        .db
+        .user(user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    let refresh = secret::token("rt");
+    app.db
+        .put_refresh(
+            &secret::hash(&refresh),
+            family,
+            user_id,
+            device,
+            OffsetDateTime::now_utc() + REFRESH_TTL,
+        )
+        .await?;
+    let access = app
+        .issuer
+        .session(
+            user_id,
+            Some(&user.name),
+            ACCESS_TTL,
+            OffsetDateTime::now_utc(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Tokens {
+        refresh_token: refresh,
+        access_token: access,
+        expires_in: ACCESS_TTL.as_secs(),
+        user,
+    })
+}
+
+#[derive(Deserialize)]
+struct TokenRequest {
+    code: String,
+    code_verifier: String,
+}
+
+async fn auth_token(State(app): St, Json(r): Json<TokenRequest>) -> ApiResult<Json<Tokens>> {
+    let (user_id, challenge, device) = app
+        .db
+        .take_login_code(&secret::hash(&r.code))
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("unknown or expired code"))?;
+    if !secret::pkce_matches(&r.code_verifier, &challenge) {
+        return Err(ApiError::unauthorized("code_verifier does not match"));
+    }
+    let family = secret::id("fam");
+    Ok(Json(new_tokens(&app, &user_id, &family, &device).await?))
+}
+
+#[derive(Deserialize)]
+struct RefreshRequest {
+    refresh_token: String,
+}
+
+async fn auth_refresh(State(app): St, Json(r): Json<RefreshRequest>) -> ApiResult<Json<Tokens>> {
+    match app
+        .db
+        .spend_refresh(&secret::hash(&r.refresh_token))
+        .await?
+    {
+        Spend::Ok {
+            family,
+            user_id,
+            device,
+        } => Ok(Json(new_tokens(&app, &user_id, &family, &device).await?)),
+        Spend::Unknown => Err(ApiError::unauthorized("unknown or expired refresh token")),
+        Spend::Replayed => {
+            tracing::warn!("refresh token replayed; its sign-in is revoked");
+            Err(ApiError::unauthorized(
+                "refresh token already used; sign in again",
+            ))
+        }
+    }
+}
+
+async fn auth_logout(State(app): St, Json(r): Json<RefreshRequest>) -> ApiResult<StatusCode> {
+    app.db
+        .revoke_family_of(&secret::hash(&r.refresh_token))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- people and orgs ----------------------------------------------------------
+
+async fn me(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let user = app
+        .db
+        .user(&who.sub)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    let orgs = app.db.orgs_of(&who.sub).await?;
+    Ok(Json(json!({"user": user, "orgs": orgs})))
+}
+
+#[derive(Deserialize)]
+struct NewOrg {
+    name: String,
+}
+
+async fn create_org(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<NewOrg>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let who = session(&app, &headers)?;
+    let name = name_of(&r.name)?;
+    let org = app.db.create_org(&name, &who.sub).await?;
+    Ok((StatusCode::CREATED, Json(json!(org))))
+}
+
+async fn members(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(json!({"members": app.db.members(&org).await?})))
+}
+
+#[derive(Deserialize)]
+struct RoleChange {
+    role: Role,
+}
+
+async fn set_member_role(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, user)): Path<(String, String)>,
+    Json(r): Json<RoleChange>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    member_change(app.db.set_role(&org, &user, r.role).await?)
+}
+
+async fn remove_member(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, user)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    // Anyone may leave; removing someone else takes an admin.
+    if user != who.sub {
+        require_role(&app, &org, &who.sub, Role::Admin).await?;
+    } else {
+        require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    }
+    member_change(app.db.remove_member(&org, &user).await?)
+}
+
+fn member_change(c: MemberChange) -> ApiResult<StatusCode> {
+    match c {
+        MemberChange::Done => Ok(StatusCode::NO_CONTENT),
+        MemberChange::NotFound => Err(ApiError::not_found("member")),
+        MemberChange::LastAdmin => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "last_admin",
+            "an org needs at least one admin",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct NewInvitation {
+    role: Role,
+    /// Only this GitHub login may accept, when set.
+    #[serde(default)]
+    login: Option<String>,
+}
+
+async fn create_invitation(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Json(r): Json<NewInvitation>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let code = secret::token("inv");
+    let expires = OffsetDateTime::now_utc() + INVITATION_TTL;
+    let id = app
+        .db
+        .create_invitation(
+            &org,
+            r.role,
+            r.login.as_deref().map(str::trim).filter(|l| !l.is_empty()),
+            &secret::hash(&code),
+            &who.sub,
+            expires,
+        )
+        .await?;
+    // The code is shown this once.
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "code": code, "role": r.role,
+                    "expires_at": expires.format(&time::format_description::well_known::Rfc3339).ok()})),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AcceptRequest {
+    code: String,
+}
+
+async fn accept_invitation(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<AcceptRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let user = app
+        .db
+        .user(&who.sub)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    match app
+        .db
+        .accept_invitation(&secret::hash(&r.code), &user)
+        .await?
+    {
+        Accept::Joined { org_id } => Ok(Json(json!({"org": org_id}))),
+        Accept::Unknown => Err(ApiError::not_found("invitation")),
+        Accept::NotForYou => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_for_you",
+            "this invitation is for someone else",
+        )),
+    }
+}
+
+// ---- data planes ------------------------------------------------------------
+
+async fn list_data_planes(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(
+        json!({"data_planes": app.db.data_planes_of(&org).await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct NewDataPlane {
+    name: String,
+    region: String,
+}
+
+async fn create_data_plane(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Json(r): Json<NewDataPlane>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let name = name_of(&r.name)?;
+    if !r
+        .region
+        .chars()
+        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        || r.region.is_empty()
+    {
+        return Err(ApiError::bad("region"));
+    }
+    let code = secret::token("reg");
+    let dp = app
+        .db
+        .create_data_plane(&org, &name, &r.region, &secret::hash(&code))
+        .await?;
+    // The registration code is shown this once; the deployer writes it to
+    // the data plane's own secret path and the core spends it on first
+    // start.
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"data_plane": dp, "registration_code": code})),
+    ))
+}
+
+async fn delete_data_plane(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, dp)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let found = app.db.data_plane(&dp).await?;
+    if found.as_ref().map(|d| d.org_id.as_str()) != Some(org.as_str()) {
+        return Err(ApiError::not_found("data plane"));
+    }
+    app.db.delete_data_plane(&dp).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct IssueRequest {
+    data_plane: String,
+}
+
+/// A person's token for one data plane, with their role in its org.
+async fn issue_token(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<IssueRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let dp = app
+        .db
+        .data_plane(&r.data_plane)
+        .await?
+        .filter(|d| d.status == "active")
+        .ok_or_else(|| ApiError::not_found("data plane"))?;
+    let role = app
+        .db
+        .role_in(&dp.org_id, &who.sub)
+        .await?
+        .ok_or_else(|| ApiError::not_found("data plane"))?;
+    let token = app
+        .issuer
+        .user(
+            &Person {
+                sub: &who.sub,
+                org: &dp.org_id,
+                role,
+                name: who.name.as_deref(),
+            },
+            &dp.id,
+            ACCESS_TTL,
+            OffsetDateTime::now_utc(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(json!({
+        "token": token,
+        "expires_in": ACCESS_TTL.as_secs(),
+        "role": role,
+        "address": dp.address,
+    })))
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    code: String,
+    jwk: Jwk,
+    #[serde(default)]
+    address: Option<String>,
+    #[serde(default)]
+    version: Option<String>,
+}
+
+/// A core's first call: spend the registration code, record its key.
+async fn register(
+    State(app): St,
+    Path(dp): Path<String>,
+    Json(r): Json<Registration>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let jwks = Jwks { keys: vec![r.jwk] };
+    if jwks.keys[0].kty != "OKP" || jwks.keys[0].crv != "Ed25519" {
+        return Err(ApiError::bad("jwk must be an Ed25519 key"));
+    }
+    if let Some(a) = &r.address {
+        address_ok(a)?;
+    }
+    let ok = app
+        .db
+        .register_data_plane(
+            &dp,
+            &secret::hash(&r.code),
+            &jwks,
+            r.address.as_deref(),
+            r.version.as_deref(),
+        )
+        .await?;
+    if !ok {
+        return Err(ApiError::unauthorized("unknown data plane or spent code"));
+    }
+    let d = app
+        .db
+        .data_plane(&dp)
+        .await?
+        .ok_or_else(|| ApiError::not_found("data plane"))?;
+    Ok(Json(json!({
+        "data_plane": d.id,
+        "org": d.org_id,
+        "control_plane": app.url(),
+        "issuer": app.issuer.iss(),
+        "core_issuer": App::core_issuer(&d.id),
+    })))
+}
+
+/// The core's own token, checked against the key it registered.
+async fn core_caller(app: &App, headers: &HeaderMap, dp: &str) -> ApiResult<DataPlane> {
+    let d = app
+        .db
+        .data_plane(dp)
+        .await?
+        .filter(|d| d.status == "active")
+        .ok_or_else(|| ApiError::unauthorized("unknown data plane"))?;
+    let v = Verifier {
+        issuer: App::core_issuer(&d.id),
+        audience: app.issuer.iss().into(),
+        kind: TokenKind::Core,
+        jwks: d.jwks.clone().unwrap_or_default(),
+    };
+    let c = v
+        .verify(bearer(headers)?, OffsetDateTime::now_utc())
+        .map_err(|e| ApiError::unauthorized(e.to_string()))?;
+    if c.sub != d.id || c.org.as_deref() != Some(d.org_id.as_str()) {
+        return Err(ApiError::unauthorized("token is for another data plane"));
+    }
+    Ok(d)
+}
+
+async fn heartbeat(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+    Json(b): Json<Heartbeat>,
+) -> ApiResult<StatusCode> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    if let Some(a) = &b.address {
+        address_ok(a)?;
+    }
+    app.db.heartbeat(&d.id, &b).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn data_plane_jwks(State(app): St, Path(dp): Path<String>) -> ApiResult<Json<Jwks>> {
+    let d = app
+        .db
+        .data_plane(&dp)
+        .await?
+        .filter(|d| d.status == "active")
+        .ok_or_else(|| ApiError::not_found("data plane"))?;
+    Ok(Json(d.jwks.unwrap_or_default()))
+}
+
+// ---- helpers ------------------------------------------------------------------
+
+fn name_of(s: &str) -> ApiResult<String> {
+    let s = s.trim();
+    if s.is_empty() || s.chars().count() > 100 || s.chars().any(char::is_control) {
+        return Err(ApiError::bad("name must be 1 to 100 printable characters"));
+    }
+    Ok(s.to_string())
+}
+
+/// A core's address is an https URL; nothing else is handed to clients.
+fn address_ok(a: &str) -> ApiResult<()> {
+    match url::Url::parse(a) {
+        Ok(u) if u.scheme() == "https" && u.host().is_some() => Ok(()),
+        _ => Err(ApiError::bad("address must be an https URL")),
+    }
+}
+
+fn clamp(s: &str, n: usize) -> String {
+    s.chars().filter(|c| !c.is_control()).take(n).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_loopback_and_quark_redirects() {
+        for ok in [
+            "http://127.0.0.1:53211/cb",
+            "http://[::1]:9/cb",
+            "quark://signed-in",
+        ] {
+            assert!(redirect_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "https://evil.example/cb",
+            "http://localhost:1/cb",
+            "http://10.0.0.1/cb",
+            "javascript:alert(1)",
+            "nonsense",
+        ] {
+            assert!(!redirect_allowed(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn addresses_must_be_https() {
+        assert!(address_ok("https://core.example/dp_1").is_ok());
+        assert!(address_ok("http://core.example").is_err());
+        assert!(address_ok("file:///etc/passwd").is_err());
+    }
+}

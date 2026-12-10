@@ -1,0 +1,7 @@
+target
+app/node_modules
+app/dist
+mac
+**/.DS_Store
+.beads
+.claude
