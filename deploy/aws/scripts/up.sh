@@ -154,9 +154,10 @@ dataplane() {
   local params=("Name=$NAME" "DataPlaneId=$dp" "Slug=$slug" "ListenerPriority=$prio" "QuarkBundle=$bundle")
   while IFS= read -r p; do params+=("$p"); done < <(launch_tag_params)
   if [ -n "${QUARK_NODE_AMI:-}" ]; then params+=("NodeAmi=$QUARK_NODE_AMI"); fi
-  say "data plane stack $stack (core stopped)"
-  deploy "$stack" "$STACKS/dataplane.yaml" "${params[@]}" "CoreRunning=0"
   if [ -n "$code" ]; then
+    # A new data plane: its core may start only once its code is in place.
+    say "data plane stack $stack (core stopped)"
+    deploy "$stack" "$STACKS/dataplane.yaml" "${params[@]}" "CoreRunning=0"
     printf '%s' "$code" | put_secret "quark/$dp/core/registration-code" "$(output "$stack" KeyArn)"
   fi
   say "starting the core"

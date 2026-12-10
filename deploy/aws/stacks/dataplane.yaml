@@ -403,6 +403,9 @@ Resources:
                 sudo -u quark /opt/quark/bin/litestream restore -config /etc/litestream.yml \
                   -if-db-not-exists -if-replica-exists "/var/lib/quark/home/$db"
               done
+              # The core's registration, epoch and outstanding node nonces
+              # live in home/remote; a replaced core needs them back.
+              sudo -u quark aws s3 sync --only-show-errors "s3://${State}/remote/" /var/lib/quark/home/remote/
 
               # Nodes find this core by name, wherever the ASG put it.
               tok=$(curl -fsS -X PUT http://169.254.169.254/latest/api/token -H 'X-aws-ec2-metadata-token-ttl-seconds: 60')
@@ -440,6 +443,25 @@ Resources:
               [Install]
               WantedBy=multi-user.target
               EOF
+              # Copy home/remote to S3 whenever it changes.
+              cat > /etc/systemd/system/quark-remote-sync.service <<EOF
+              [Unit]
+              Description=Copy the core's remote state to S3
+              [Service]
+              Type=oneshot
+              User=quark
+              Environment=AWS_REGION=${AWS::Region}
+              ExecStart=/usr/bin/aws s3 sync --only-show-errors --delete /var/lib/quark/home/remote/ s3://${State}/remote/
+              EOF
+              cat > /etc/systemd/system/quark-remote-sync.path <<EOF
+              [Unit]
+              Description=Watch the core's remote state
+              [Path]
+              PathChanged=/var/lib/quark/home/remote
+              [Install]
+              WantedBy=multi-user.target
+              EOF
+              install -d -o quark -g quark -m 0700 /var/lib/quark/home/remote
               cat > /etc/systemd/system/quarkd.service <<EOF
               [Unit]
               Description=quarkd, core of ${DataPlaneId}
@@ -465,7 +487,7 @@ Resources:
               WantedBy=multi-user.target
               EOF
               systemctl daemon-reload
-              systemctl enable --now litestream.service quarkd.service
+              systemctl enable --now litestream.service quark-remote-sync.path quarkd.service
             - Artifacts: { "Fn::ImportValue": !Sub "${Name}-artifacts" }
               ZoneId: { "Fn::ImportValue": !Sub "${Name}-zone" }
               ZoneName: { "Fn::ImportValue": !Sub "${Name}-zone-name" }
