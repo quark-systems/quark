@@ -110,6 +110,20 @@ A **side chat** is a separate conversation with the coordinator about one thing:
 
 **Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
 
+## Long text
+
+Names, titles, questions, options, paths and URLs come from people and agents, so any of them can be longer than its box. Text never runs past an edge, onto a neighbour, or stops mid-letter. Each place that shows unbounded text follows one of these rules:
+
+- **Names truncate.** A name or label on one line (a chip, tab, `Badge`, `FilterChip`, `StatePill`, button label, row title, header title, project name) truncates with an ellipsis, and its full text shows on hover once it is cut. Chips and badges are at most 240px wide.
+- **Previews clamp.** A card's summary, a row's question or a context paragraph clamps to 2 or 3 lines; the full text is one click away.
+- **Answers wrap.** Words people must read whole to act on (a decision's options, follow-up questions, a reply, a brief) wrap onto more lines and never truncate. A decision's options are buttons that grow taller, not wider.
+- **Long tokens break.** A path, URL, branch or id longer than its box breaks anywhere rather than overflowing. Code blocks and tables scroll sideways inside their own box instead.
+- **Controls keep their size.** In a header bar or row, buttons, pills, counts and timestamps keep their width; the title gives way first, then secondary meta. Meta gives way before a title (a source chip's meta truncates before its title). Where even that cannot fit, a part steps aside (a project's tabs move to their own row, a status pill keeps its shape and drops its word) rather than overlap.
+- **Flex children shrink.** A text part inside a flex or grid row has a zero minimum width, so it can shrink instead of pushing the row wider than its parent. Start-aligned stacks cap their children at the stack's width.
+- **Never dim to fit.** Cut text keeps its color; no fades or opacity masks over the end of a line.
+
+In the app these rules live in `ui/Fit` (truncate or clamp with the full text on hover), `Button` (one line, or `wrap` for answers), the chip parts, and a base rule that lets long words break. `e2e/longText.spec.ts` walks every screen with a project whose every field is long and fails on any text that spills, overlaps or is cut.
+
 ## Token names in the app
 
 The app (`app/src/styles.css`) predates these names and computes most surfaces with `color-mix`. Use this map when moving a value between a mock and the app; new app code should prefer the semantic meaning in the left column.

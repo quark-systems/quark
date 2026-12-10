@@ -129,7 +129,7 @@ function InlineCard({ d, send, discuss, ...status }: { d: Decision; send: Send; 
       {open ? (
         <div className="dc-buttons">
           {sortedOptions(d).map((o) => (
-            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy}
+            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy} wrap
               title={o.consequence ?? undefined} onClick={() => void send(o.label)}><BeadText text={o.label} project={pid} short={short} /></Button>
           ))}
           <ButtonLink kind="quiet" href={href({ name: "decisions", project: d.project_id, id: d.id })}>
@@ -159,7 +159,7 @@ function PhoneCard({ d, send, ...status }: { d: Decision; send: Send } & Status)
       {d.state === "open" ? (
         <span className="dc-buttons">
           {sortedOptions(d).slice(0, 2).map((o) => (
-            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy}
+            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy} wrap
               onClick={() => void send(o.label)}><BeadText text={o.label} project={pid} short={short} /></Button>
           ))}
           {!options(d).length && (
@@ -225,7 +225,7 @@ function AnswerForm({ d, send, answerBox, ...status }: {
       {opts.length > 0 && (
         <div className="dc-buttons" role="group" aria-label="Answer with one tap">
           {sortedOptions(d).map((o) => (
-            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy}
+            <Button key={o.label} kind={isRecommended(d, o) ? "primary" : "secondary"} disabled={status.busy} wrap
               title={o.consequence ?? undefined} onClick={() => void send(o.label, { why })}><BeadText text={o.label} project={pid} short={short} /></Button>
           ))}
         </div>

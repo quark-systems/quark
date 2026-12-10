@@ -34,6 +34,7 @@ export type { PreviewImage } from "./ImagePreview";
 export { Button, ButtonLink, IconButton, buttonClass } from "./button";
 export { controlClass } from "./form";
 export { cx } from "./cx";
+export { Fit, showFullTextWhenCut } from "./Fit";
 export type { ButtonKind } from "./button";
 export { FilterChip } from "./FilterChip";
 export { Badge } from "./Badge";

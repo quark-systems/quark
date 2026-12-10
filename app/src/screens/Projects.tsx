@@ -80,7 +80,7 @@ export function Projects() {
                         <StatusDot tone={KIND[i.kind].tone} />
                         <span className={"home-kind " + KIND[i.kind].tone}>{KIND[i.kind].label}</span>
                         <span className="home-title"><BeadText text={i.title} project={i.projectId} /></span>
-                        <span className="home-meta"><ProjectLabel project={i.projectId} size="sm" /> · {ago(i.since)}</span>
+                        <span className="home-meta"><ProjectLabel project={i.projectId} size="sm" /><span className="shrink-0">· {ago(i.since)}</span></span>
                       </a>
                     ))}
                   </div>

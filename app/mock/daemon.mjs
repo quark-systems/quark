@@ -1471,6 +1471,84 @@ fetch("http://127.0.0.1:${PORT}/v1/health").then(() => { document.getElementById
   publishArtifact(quark.id, { name: "flow.mmd", title: "Dispatch flow", created_by: "coordinator", body: "graph LR\n  Issue --> Coordinator --> Worker --> PR\n", at: minutesAgo(150) });
 }
 
+// ---------------------------------------------------------------- long text (e2e/longText.spec.ts)
+
+// POST /mock/long-text adds a Project whose every free-text field is long: run-on sentences, an unbroken
+// path and a bare URL, so the overflow check can walk real screens with text no part can fit on one line.
+const LONG_PATH = "tempo/iris/sandbox/environments/development/gateway-with-the-agentic-presign-route/deploy-the-tagged-release.sh";
+const LONG_URL = "https://tempo-prism.gateway.example.com/arke/v1/agentic/presign?route=agentic-presign-route&release=v0.10.2-rc.1";
+const LONG_SENTENCE = "cut a formal release from main with the merged agentic presign route, then deploy that tagged build to the development cluster and verify it with a bearer token";
+const long = (lead) => `${lead}: ${LONG_SENTENCE} (${LONG_PATH})`;
+function seedLongText() {
+  if (projects.has("longtext")) return projects.get("longtext");
+  const proj = addProject({
+    id: "longtext", name: "Iris gateway agentic presign route rollout to the development cluster with a formal tagged release",
+    goal: long("Goal") + " " + LONG_URL,
+    repos: [{ url: "https://github.com/acme-platform-engineering/prism-iris-gateway-with-a-very-long-repository-name.git" }],
+    agent_config: { harness: "claude-code" }, created_at: minutesAgo(60), updated_at: minutesAgo(1),
+  });
+  const T = (title, state, extra = {}) => addTask(proj.id, { title, state, ...extra }, { silent: true });
+  const t1 = T(long("Ship the iris gateway release"), "running", { branch: "claude/" + LONG_PATH.replace(/[/.]/g, "-"), model: "claude-sonnet-5-5-with-a-long-model-name", updated_at: minutesAgo(2) });
+  T(long("Investigate the 401 responses"), "needs_decision", { state_note: long("Asked") + " " + LONG_URL, updated_at: minutesAgo(5) });
+  T(long("Roll out to dev"), "in_review", { pull_request_url: "https://github.com/acme/prism-deploy/pull/190", updated_at: minutesAgo(9) });
+  T(long("Old attempt"), "failed", { state_note: "Build failed: " + LONG_PATH, updated_at: minutesAgo(30) });
+  T(LONG_PATH, "queued", { updated_at: minutesAgo(40) });
+  recordDispatch(t1, "coordinator", { silent: true, ts: minutesAgo(3) });
+  transcript(t1, "user", long("Task contract") + " " + LONG_URL, { ts: minutesAgo(3) });
+  transcript(t1, "assistant", `Read \`${LONG_PATH}\` and ${LONG_URL}; ${LONG_SENTENCE}.`, { ts: minutesAgo(2) });
+  const options = [
+    { label: "Cut a formal iris release (e.g. v0.10.2) from main, then deploy that tagged build to the development cluster", consequence: long("Consequence") },
+    { label: `Deploy from main directly with ${LONG_PATH}`, consequence: LONG_URL },
+    { label: "Wait", consequence: "Nothing moves." },
+  ];
+  const id = "d-long";
+  decisions.set(id, {
+    id, number: 152, project_id: proj.id, task_id: null, state: "open", opened_at: minutesAgo(4),
+    question: "How should we get an iris-gateway build that includes the merged agentic route onto the tempo-prism gateway at " + LONG_URL + "?",
+    brief: { context: long("Context") + " " + LONG_URL, options, recommended: options[0].label, recommended_why: long("Why"),
+      asked_by: "coordinator", blocks: [t1.id, LONG_URL], evidence: [{ label: long("Evidence"), url: LONG_URL }, { label: LONG_PATH }] },
+    answer: null, answered_by: null, answered_at: null, answered_via: null, answer_why: null, outcome: null, acted_at: null,
+    rule_id: null, made_rule_id: null, bead_id: null,
+  });
+  const d = decisions.get(id);
+  chat(proj.id, "user", long("Please") + " " + LONG_URL, { ts: minutesAgo(5) });
+  chat(proj.id, "tool_call", JSON.stringify({ key: "iris", question: d.question, context: d.brief.context, options, recommended: options[0].label }),
+    { ts: minutesAgo(4), tool_name: "mcp__quark-coordinator__ask_user", tool_call_id: "lt1", tool: { kind: "other", title: "quark-coordinator: ask_user" } });
+  chat(proj.id, "tool_result", `Asked the user (decision ${d.number}).`, { ts: minutesAgo(4), tool_call_id: "lt1" });
+  chat(proj.id, "assistant", `About decision: ${d.question}\n\nRun \`${LONG_PATH}\` against ${LONG_URL}.`, { ts: minutesAgo(3) });
+  const at = minutesAgo(2);
+  const sc = { chat: { id: "sc-long", project_id: proj.id, title: d.question.slice(0, 60), anchor: { kind: "decision", id, title: d.question },
+    state: "idle", harness: "claude-code", model: "sonnet", error: null, last_line: LONG_SENTENCE, archived: false, created_at: at, updated_at: at }, messages: [], briefs: [] };
+  sideChats.set(sc.chat.id, sc);
+  sc.messages.push({ id: "scm-long-1", chat_id: sc.chat.id, role: "user", text: long("Do you understand all the steps"), sources: [], follow_ups: [], suggestions: [], brief_id: null, created_at: at });
+  sc.messages.push({ id: "scm-long-2", chat_id: sc.chat.id, role: "assistant", text: `The release workflow builds the image [1], deploy.sh rolls it out [2], and runbooks land as PRs [3]. ${LONG_URL}`,
+    sources: [
+      { kind: "decision", id, title: "open; recommends cutting v0.10.2 then deploy.sh", meta: "D-152 · asked by the coordinator 3h ago" },
+      { kind: "page", id: null, title: LONG_URL, meta: "fetched 2 minutes ago" },
+      { kind: "memory", id: null, title: "Deliverable and runbooks land as PRs in prism-deploy", meta: "runbooks land as PRs" },
+    ],
+    follow_ups: [long("Which cluster"), "Since when?"], suggestions: [{ action: "send_to_coordinator", text: long("Ask the coordinator") }], brief_id: null, created_at: at });
+  publishArtifact(proj.id, { name: "runbook.md", title: long("Runbook"), summary: long("Summary") + " " + LONG_URL, body: `# Runbook\n\n${LONG_URL}\n\n\`${LONG_PATH}\`\n`, created_by: "coordinator", at });
+  const pr = {
+    id: "pr-long", number: 154, project_id: proj.id, task_id: t1.id, provider: "github", repo: "acme-platform-engineering/prism-iris-gateway-with-a-very-long-repository-name",
+    author: "quark-bot", state: "open", title: long("Agentic presign route"), head_ref: "claude/" + LONG_PATH.replace(/\//g, "-"), base_ref: "main",
+    head_sha: "78d565f0aa", mergeable: "mergeable", checks_state: "passing", review_decision: "review_required", body: `${LONG_SENTENCE}.\n\n${LONG_URL}\n\n\`${LONG_PATH}\``,
+    checks: [{ name: "CI / " + LONG_PATH, status: "success", conclusion: null, details_url: LONG_URL, started_at: minutesAgo(5), completed_at: minutesAgo(4) }],
+    reviews: [], evidence: null, opened_at: minutesAgo(20), updated_at: minutesAgo(3), merged_at: null, closed_at: null, synced_at: minutesAgo(1), sync_error: null,
+    additions: 0, deletions: 0, changed_files: 0,
+  };
+  pr.url = `https://github.com/${pr.repo}/pull/${pr.number}`;
+  pulls.set(pr.id, pr);
+  pullDiffs.set(pr.id, "");
+  Object.assign(beadsOf(proj.id), { state: "ready", dir: "/home/mock/.quark/beads/longtext", prefix: "lt", sync_rules: [], last_sync: null });
+  addIssue(proj.id, { id: "lt-1", title: long("Issue"), description: `${LONG_SENTENCE}\n\n${LONG_URL}`, labels: ["repo:prism-iris-gateway-with-a-very-long-repository-name"] });
+  addIssue(proj.id, { id: "lt-2", title: LONG_PATH, issue_type: "bug", priority: 1 });
+  addMemoryEntry({ id: "2026-12-09-long", project_id: proj.id, text: long("Remember") + " " + LONG_URL, source: "coordinator", date: minutesAgo(50),
+    accepted_at: minutesAgo(49), accepted_by: "matt", evidence: { task_id: t1.id, task_title: t1.title, pull_request_url: LONG_URL, files: [LONG_PATH] } });
+  emit("project.created", proj, proj.id);
+  return proj;
+}
+
 // ---------------------------------------------------------------- background activity
 
 const LOG_LINES = [
@@ -3037,6 +3115,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, pr);
     }
   }
+  if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
   if (p === "/mock/pr-comments" && req.method === "GET") return send(res, 200, prComments);
   // Its base moves on: the next merge rebases it first, as the native engine's guarded merge does.
   if ((r = m(/^\/mock\/pull-requests\/([^/]+)\/behind$/)) && req.method === "POST") {

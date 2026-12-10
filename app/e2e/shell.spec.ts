@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(59);
+  await expect(entries).toHaveCount(60);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -86,7 +86,8 @@ test("next attention: one button and Ctrl+J walk what waits on you, oldest first
     const prs = (await get("/v1/pull-requests")).filter((p: any) => (p.state === "open" || p.state === "draft") && p.checks_state === "failing");
     const asked = new Set(ds.map((d: any) => d.task_id));
     let workers = 0;
-    for (const id of ["quark", "website"]) workers += (await get(`/v1/projects/${id}/tasks`)).filter((t: any) => (t.state === "failed" || t.state === "blocked") && !asked.has(t.id)).length;
+    // Every project, including ones other journeys add (the long-text project).
+    for (const { id } of await get("/v1/projects")) workers += (await get(`/v1/projects/${id}/tasks`)).filter((t: any) => (t.state === "failed" || t.state === "blocked") && !asked.has(t.id)).length;
     return ds.length + prs.length + workers;
   });
   expect(waiting).toBeGreaterThanOrEqual(2); // at least the failed changelog worker and the red tmux PR

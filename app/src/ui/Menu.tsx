@@ -28,8 +28,8 @@ function checkboxItem(c: MenuCheckbox) {
     <DropdownMenu.CheckboxItem key={c.label} checked={c.checked} onCheckedChange={c.onCheckedChange}
       className={ITEM} onSelect={(e) => e.preventDefault()} data-testid={c.testid}>
       <span className={ICON}>{c.icon}</span>
-      <span className="flex-1">{c.label}</span>
-      {c.detail != null && <span className="text-s text-dim">{c.detail}</span>}
+      <span className="min-w-0 flex-1 wrap-anywhere">{c.label}</span>
+      {c.detail != null && <span className="shrink-0 text-s text-dim">{c.detail}</span>}
       <span className="inline-flex w-3.5 justify-center"><DropdownMenu.ItemIndicator className="inline-flex text-fg"><Check /></DropdownMenu.ItemIndicator></span>
     </DropdownMenu.CheckboxItem>
   );
@@ -39,8 +39,8 @@ function item(a: MenuAction) {
   return (
     <DropdownMenu.Item key={a.label} className={cx(ITEM)} onSelect={a.onSelect} data-testid={a.testid}>
       <span className={ICON}>{a.icon}</span>
-      <span className="flex-1">{a.label}</span>
-      {a.detail && <span className="text-s text-dim">{a.detail}</span>}
+      <span className="min-w-0 flex-1 wrap-anywhere">{a.label}</span>
+      {a.detail && <span className="shrink-0 text-s text-dim">{a.detail}</span>}
     </DropdownMenu.Item>
   );
 }
@@ -58,7 +58,7 @@ export function Menu({ trigger, groups, align = "start", label }: {
       <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
         <DropdownMenu.Content align={align} sideOffset={6} aria-label={label} data-testid="ui-menu"
-          className="z-50 min-w-56 rounded-l bg-popover p-1.5 font-sans shadow-popover [animation:popover-open_var(--motion-panel-duration)_var(--motion-pop-ease)]">
+          className="z-50 min-w-56 max-w-[min(420px,var(--radix-dropdown-menu-content-available-width))] rounded-l bg-popover p-1.5 font-sans shadow-popover [animation:popover-open_var(--motion-panel-duration)_var(--motion-pop-ease)]">
           {groups.map((g, i) => (
             <React.Fragment key={i}>
               {i > 0 && <DropdownMenu.Separator className="mx-1 my-1.5 h-px bg-line" />}
@@ -69,7 +69,7 @@ export function Menu({ trigger, groups, align = "start", label }: {
                     {g.options.map((o) => (
                       <DropdownMenu.RadioItem key={o.value} value={o.value} className={ITEM} onSelect={(e) => e.preventDefault()}>
                         <span className={ICON}>{o.icon}</span>
-                        <span className="flex-1">{o.label}</span>
+                        <span className="min-w-0 flex-1 wrap-anywhere">{o.label}</span>
                         <DropdownMenu.ItemIndicator className="inline-flex text-fg"><Check /></DropdownMenu.ItemIndicator>
                       </DropdownMenu.RadioItem>
                     ))}

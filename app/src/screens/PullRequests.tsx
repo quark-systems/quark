@@ -118,7 +118,7 @@ function PrRow({ pr, selected, to, project, onHover }: {
       <div className="pr-main">
         <div className="pr-title ellipsis">{prTitle(pr)}</div>
         <div className="meta">
-          <span className="mono">{pr.repo}#{pr.number}</span>
+          <span className="mono ellipsis" title={`${pr.repo}#${pr.number}`}>{pr.repo}#{pr.number}</span>
           {project && <><span>·</span><ProjectLabel project={project} size="sm" /></>}
           {pr.head_ref && <><span>·</span><span className="mono ellipsis">{pr.head_ref} → {pr.base_ref ?? "?"}</span></>}
         </div>

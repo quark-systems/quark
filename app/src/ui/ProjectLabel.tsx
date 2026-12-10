@@ -7,6 +7,7 @@ import { href } from "../nav";
 import { useStore } from "../store";
 import { ProjectIconMark } from "./projectIcons";
 import { cx } from "./cx";
+import { showFullTextWhenCut } from "./Fit";
 
 /** The sizes a project label comes in: sm for meta lines and kickers, md for rows and cards,
  *  lg for the project's own header. */
@@ -44,7 +45,7 @@ export function ProjectLabel({ project, size = "md", link, fallback, className, 
   const body = (
     <>
       <ProjectIconMark icon={p?.icon} color={p?.icon_color} size={ICON_PX[size]} />
-      <span className={cx("min-w-0 truncate", nameClassName)} data-testid={`${testid}-name`}>{name}</span>
+      <span className={cx("min-w-0 truncate", nameClassName)} data-testid={`${testid}-name`} onMouseEnter={showFullTextWhenCut}>{name}</span>
     </>
   );
   const cls = cx("inline-flex min-w-0 max-w-full items-center align-middle", size === "lg" ? "gap-2" : "gap-1.5", className);

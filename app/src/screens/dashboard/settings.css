@@ -1,7 +1,9 @@
 /* Parts the Settings rows still draw with plain CSS (repo, issue sync, icon pickers). Colors come from the theme tokens in styles.css. */
-.set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.set-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
 /* Rows inside one control, spaced as the section spaces its own children. */
-.set-stack { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; align-self: stretch; }
+.set-stack { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; align-self: stretch; min-width: 0; }
+/* Long text: a start-aligned child is as wide as its content, so it is capped at the stack's width. */
+.set-stack > * { max-width: 100%; }
 .set-error { color: var(--red); font-size: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere; }
 .sync-rules { width: 100%; display: flex; flex-direction: column; gap: 10px; }
 .sync-rule { border: 1px solid var(--line); border-radius: 6px; padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }

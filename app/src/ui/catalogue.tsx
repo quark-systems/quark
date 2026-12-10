@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -216,15 +216,31 @@ export const CATALOGUE: CatalogueEntry[] = [
     example: () => <SegmentedExample />,
   },
   {
+    name: "Fit",
+    when: "Any text you don't control (names, titles, questions, paths, URLs) inside a bounded box: a row, chip, tab, card or header. Names truncate on one line; previews clamp to a few lines. See Long text in docs/design-system/README.md.",
+    contract: "lines (1 truncates with an ellipsis, 2+ clamps); as (the element); title (a fixed tooltip, else the full text shows on hover once cut). Always min-w-0, and long tokens break anywhere. Buttons, chips, ProjectLabel and ObjectRef already apply the rules.",
+    example: () => (
+      <div className="flex w-[260px] flex-col gap-2">
+        <div className="flex min-w-0 items-center gap-2 rounded-m border border-line px-2 py-1.5">
+          <Fit className="flex-1 font-medium">Cut a formal iris release from main, then deploy the tagged build to dev</Fit>
+          <span className="shrink-0 text-s text-dim">4m ago</span>
+        </div>
+        <Fit lines={2} className="text-dim">tempo/iris/sandbox/environments/development/gateway-with-the-agentic-presign-route/deploy.sh</Fit>
+        <Button wrap kind="primary">Cut a formal release from main, then deploy that tagged build</Button>
+        <div className="flex flex-wrap gap-1.5"><FilterChip label="Changed by the coordinator in the last week" count={12} /><Badge>Commits to the project repo on every merge</Badge></div>
+      </div>
+    ),
+  },
+  {
     name: "Badge",
     when: "Stick one or two words to a title: Changed, Commits to project repo, Unsaved changes. Not a button and not a count (use CountBadge).",
-    contract: "children is the words; tone neutral (default), action for news or a change, agent for something an agent did.",
+    contract: "children is the words; tone neutral (default), action for news or a change, agent for something an agent did. One line, at most 240px; longer words truncate with the full text on hover.",
     example: () => <div className="cat-inline"><Badge>Commits to project repo</Badge><Badge tone="action">Changed</Badge><Badge tone="agent">Proposed</Badge></div>,
   },
   {
     name: "FilterChip",
     when: "Narrow a list to one slice of it, with how many are in each: All, Changed, Needs attention. One is selected at a time.",
-    contract: "label; count (tabular, optional); selected (aria-pressed); onClick. Put the chips in a role=group with an aria-label.",
+    contract: "label; count (tabular, optional); selected (aria-pressed); onClick. Put the chips in a role=group with an aria-label. At most 240px; a long label truncates, the count never does.",
     example: () => <FilterChipExample />,
   },
   {
@@ -327,7 +343,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Button",
     when: "An action. One primary per view; quiet for the least likely choice.",
-    contract: "kind: primary | secondary | quiet | danger (undoes or removes something); every other prop is a button's. Say what it does: 'Switch now', not 'OK'. buttonClass(kind) gives the same look to other elements.",
+    contract: "kind: primary | secondary | quiet | danger (undoes or removes something); every other prop is a button's. Say what it does: 'Switch now', not 'OK'. buttonClass(kind) gives the same look to other elements. One line that truncates (full text on hover) and never grows past its container; wrap lets an answer people must read whole (a decision's options) run onto more lines.",
     example: () => <div className="cat-inline"><Button kind="primary">Switch now</Button><Button>Wait a week</Button><Button kind="quiet">Open with evidence</Button><Button kind="danger">Revoke the rule</Button></div>,
   },
   {

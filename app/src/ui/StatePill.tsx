@@ -3,6 +3,7 @@
 // failed a square, idle a flat dot. Text stays the normal color; the border and shape carry the tone.
 import React from "react";
 import { cx } from "./cx";
+import { showFullTextWhenCut } from "./Fit";
 
 export type PillState = "busy" | "needs" | "done" | "queued" | "failed" | "idle";
 
@@ -23,9 +24,9 @@ const BORDER: Record<PillState, string> = {
 /** A state as a pill: its shape and a word. `label` says it more exactly in the same state (Delivered, Held 12:40). */
 export function StatePill({ state, label, className, testid }: { state: PillState; label?: string; className?: string; testid?: string }) {
   return (
-    <span className={cx("inline-flex h-[22px] flex-none items-center gap-1.5 whitespace-nowrap rounded-full border px-2 text-s text-fg", BORDER[state], className)}
-      data-testid={testid} data-state={state}>
-      <StateShape state={state} />{label ?? STATE_WORD[state]}
+    <span className={cx("inline-flex h-[22px] max-w-[240px] flex-none items-center gap-1.5 whitespace-nowrap rounded-full border px-2 text-s text-fg", BORDER[state], className)}
+      data-testid={testid} data-state={state} onMouseEnter={showFullTextWhenCut}>
+      <StateShape state={state} /><span className="min-w-0 truncate">{label ?? STATE_WORD[state]}</span>
     </span>
   );
 }

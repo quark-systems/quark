@@ -32,7 +32,7 @@ export function PersonaPicker({ projectId }: { projectId: string }) {
     <span className="persona-picker flex items-center gap-2" title={current.fallback ?? "Role names and labels this Project uses"}>
       {err && <span className="font-sans text-s text-red" role="alert">{err}</span>}
       <Select value={current.project_override ?? DEFAULT} disabled={busy} testid="persona-picker" aria-label="Persona"
-        className="min-w-48" onValueChange={(v) => void pick(v)}>
+        className="w-48 min-w-0" onValueChange={(v) => void pick(v)}>
         <option value={DEFAULT}>Default ({defaultName})</option>
         {list.packs.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
       </Select>

@@ -73,7 +73,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
         <span className="faint">/</span>
         <h1 className="ellipsis" title={prTitle(pr)}>{prTitle(pr)}</h1>
         <span className={"pill " + st.cls} data-testid="pr-state">{st.label}</span>
-        <a className="pill mono" {...externalLink(pr.url)} data-testid="pr-forge-link">{pr.repo}#{pr.number}</a>
+        <a className="pill mono shrink" title={`${pr.repo}#${pr.number}`} {...externalLink(pr.url)} data-testid="pr-forge-link">{pr.repo}#{pr.number}</a>
         <span className="spacer" />
         <Discuss pid={pr.project_id} anchor={{ kind: "pull-request", id: pr.id, title: prTitle(pr) }} />
         <PrActions pr={pr} />

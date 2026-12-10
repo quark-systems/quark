@@ -119,11 +119,11 @@ export function Select({ value, onValueChange, children, disabled, invalid, clas
       </RSelect.Trigger>
       <RSelect.Portal>
         <RSelect.Content position="popper" sideOffset={4}
-          className="z-50 max-h-(--radix-select-content-available-height) min-w-(--radix-select-trigger-width) overflow-hidden rounded-m bg-popover text-fg shadow-popover">
+          className="z-50 max-h-(--radix-select-content-available-height) max-w-[min(480px,var(--radix-select-content-available-width))] min-w-(--radix-select-trigger-width) overflow-hidden rounded-m bg-popover text-fg shadow-popover">
           <RSelect.Viewport className="p-1">
             {choices.map((c) => (
               <RSelect.Item key={c.value} value={enc(c.value)} disabled={c.disabled}
-                className="flex cursor-pointer select-none items-center gap-2 rounded-s px-3 py-1.5 font-sans text-control text-fg outline-none data-[disabled]:cursor-default data-[disabled]:text-faint data-[highlighted]:bg-selection-strong">
+                className="flex cursor-pointer select-none items-center gap-2 rounded-s px-3 py-1.5 font-sans text-control text-fg outline-none wrap-anywhere data-[disabled]:cursor-default data-[disabled]:text-faint data-[highlighted]:bg-selection-strong">
                 <RSelect.ItemText>{c.label}</RSelect.ItemText>
                 <RSelect.ItemIndicator className="ml-auto text-accent"><Check /></RSelect.ItemIndicator>
               </RSelect.Item>

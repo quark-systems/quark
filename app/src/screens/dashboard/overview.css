@@ -26,3 +26,12 @@ a.ov-task:hover { text-decoration: underline; }
 .ov-agent { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 11px; }
 .ov-when { flex: none; width: 58px; text-align: right; font-size: 11px; }
 .pill.ov-decision { color: var(--violet); background: color-mix(in srgb, var(--violet) 14%, transparent); }
+
+/* The Overview's page frame. Settings moved to its own layout in quark#402 and took these rules with it,
+   which left the Overview unpadded and unable to scroll. */
+.overview { overflow-y: auto; }
+.overview > .set-error { margin: 14px 18px 0; }
+.set-body.ov-body { padding: 14px 18px 40px; display: flex; flex-direction: column; gap: 12px; }
+.overview .set-section { background: var(--bg-1); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; min-width: 0; }
+.overview .set-section h2 { margin: 0; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); }
+.overview .set-section p { margin: 0; }

@@ -267,7 +267,7 @@ function IssueView({ pid, i, asking, onAsk }: { pid: string; i: IssueDetail; ask
           <span className="mono">{i.id}</span><span>{i.issue_type} · P{i.priority}</span>
           {i.status !== "open" && <span>{statusLabel(i.status)}</span>}
           {gh && <span>GitHub <a href={i.external_ref!} target="_blank" rel="noreferrer">{gh}</a></span>}
-          {i.labels.map((l) => <span key={l} className="pill">{l}</span>)}
+          {i.labels.map((l) => <span key={l} className="pill" title={l}>{l}</span>)}
         </div>
         <div className="flex items-start gap-2"><h2 className="min-w-0 flex-1">{i.title}</h2><Discuss pid={pid} anchor={{ kind: "issue", id: i.id, title: i.title }} /></div>
         {i.description && <div className="issue-desc"><BeadText text={i.description} project={pid} link /></div>}

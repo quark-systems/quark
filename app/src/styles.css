@@ -198,6 +198,11 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
   html:not(.theme-light) body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
   button { font: inherit; color: inherit; }
   a { color: var(--link); }
+  /* Long text (docs/design-system/README.md): a word, path or URL longer than its box breaks
+     instead of running past the edge. Single-line names truncate with ui/Fit instead. */
+  body { overflow-wrap: break-word; }
+  /* A native select is as wide as its longest option; it never grows past its container. */
+  select { max-width: 100%; text-overflow: ellipsis; }
 }
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--content) 16%, transparent); border-radius: 9999px; }
@@ -229,6 +234,13 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
 .main { grid-row: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
 .header { height: 40px; flex: none; display: flex; align-items: center; gap: 12px; padding: 0 14px; border-bottom: 1px solid var(--line); background: var(--bg-1); }
 .header h1 { font: 600 13px var(--sans); margin: 0; }
+/* Long text in a header bar: controls, pills and crumbs keep their size on one line; only the title
+   (and a .shrink part such as a repo link) gives way, with an ellipsis. */
+.header > * { flex-shrink: 0; white-space: nowrap; }
+.header > h1, .header > .wh-text, .header > .ellipsis, .header > .spacer { flex-shrink: 1; min-width: 0; }
+.header > select { flex-shrink: 1; min-width: 96px; max-width: 240px; text-overflow: ellipsis; }
+.header > .shrink { flex-shrink: 4; min-width: 80px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; }
+.header > .shrink.pill { display: inline-block; }
 .header .crumb { color: var(--fg-faint); font: 12px var(--mono); }
 .header .spacer { flex: 1; }
 .screen { flex: 1; min-height: 0; overflow: hidden; position: relative; }
@@ -425,10 +437,13 @@ a.side-item { text-decoration: none; }
 .coord-head > * { flex: none; }
 .coord-head .spacer { flex: 1; }
 .coord-avatar { width: 32px; height: 32px; display: grid; place-items: center; border-radius: var(--radius-m); background: color-mix(in srgb, var(--violet) 16%, var(--bg-1)); border: 1px solid color-mix(in srgb, var(--violet) 40%, transparent); color: var(--violet); font-weight: 600; }
-.coord-head > .coord-title { flex: 0 1 auto; min-width: 0; display: flex; flex-direction: column; justify-content: center; gap: 1px; margin-right: 4px; }
-.coord-name { font-weight: 600; font-size: 14px; line-height: 18px; }
+/* Long text: the persona picker gives way first, then the agent line truncates; the role name keeps ~96px. */
+.coord-head > .coord-title { flex: 0 1 auto; min-width: 96px; display: flex; flex-direction: column; justify-content: center; gap: 1px; margin-right: 4px; }
+.coord-name { font-weight: 600; font-size: 14px; line-height: 18px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .coord-title .coord-agent { font-family: var(--mono); font-size: 11px; line-height: 15px; }
 .coord-head .ui-btn, .coord-head .persona-picker > button { height: var(--coord-control); }
+.coord-head > .persona-picker { flex: 0 4 auto; min-width: 96px; }
+.coord-head > .persona-picker button { min-width: 0; max-width: 100%; }
 .coord-head .command-run { height: var(--coord-control); }
 .coord-head .coord-meter { padding: 0 8px; font-size: 12px; }
 .coord-status { display: inline-flex; align-items: center; gap: 6px; height: var(--coord-control); padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 500; line-height: 1; white-space: nowrap; background: var(--bg-2); color: var(--fg-dim); }
@@ -438,7 +453,9 @@ a.side-item { text-decoration: none; }
 .coord-status.ok { color: var(--green); background: color-mix(in srgb, var(--green) 12%, transparent); }
 .coord-status.warn { color: var(--yellow); background: color-mix(in srgb, var(--yellow) 12%, transparent); }
 @container (max-width: 620px) { .coord-head .coord-meter, .coord-title .coord-agent { display: none; } }
-@container (max-width: 520px) { .coord-head .persona-picker { display: none; } }
+@container (max-width: 600px) { .coord-head .persona-picker { display: none; } }
+/* Narrowest: the status pill keeps its dot and drops its word (still read out), so the controls fit. */
+@container (max-width: 440px) { .coord-head .coord-status { font-size: 0; gap: 0; padding: 0 9px; } }
 .panel-head { flex: none; display: flex; align-items: center; gap: 6px; padding: 8px 12px; border-bottom: 1px solid var(--line); font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); }
 .unavailable { overflow-wrap: anywhere; margin: 16px; padding: 14px; border: 1px dashed var(--line-2); border-radius: 8px; color: var(--fg-dim); display: flex; flex-direction: column; gap: 4px; font-size: 12px; }
 .u-title { color: var(--fg); }
@@ -456,7 +473,9 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .pr-brief { display: flex; flex-direction: column; gap: 8px; align-items: flex-start; }
 .pr-brief-title { font-weight: 600; }
 .pane { flex: 1; display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; background: transparent; }
-.pane-head { flex: none; display: flex; align-items: center; gap: 8px; height: 26px; padding: 0 8px; background: var(--bg-1); border-bottom: 1px solid var(--line); font: 11px var(--mono); color: var(--fg-dim); }
+.pane-head > * { flex-shrink: 0; }
+.pane-head > .ellipsis, .pane-head > .spacer { flex-shrink: 1; min-width: 0; }
+.pane-head { flex: none; display: flex; align-items: center; gap: 8px; height: 26px; min-width: 0; padding: 0 8px; white-space: nowrap; background: var(--bg-1); border-bottom: 1px solid var(--line); font: 11px var(--mono); color: var(--fg-dim); }
 .pane-body { flex: 1; min-height: 0; padding: 4px 0 0 6px; }
 .term-host { width: 100%; height: 100%; }
 /* xterm.css paints its viewport black; the terminal theme brings its own (opaque) background. */
@@ -547,10 +566,13 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .pr-list { overflow-y: auto; padding: 8px 0; }
 .pr-row { display: flex; align-items: center; gap: 10px; padding: 8px 14px; color: inherit; text-decoration: none; border-left: 2px solid transparent; }
 .pr-row.sel { background: var(--bg-2); border-left-color: var(--accent); }
-.pr-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+/* Long text: the title and meta keep at least 140px and truncate; the pills wrap under each other first. */
+.pr-main { flex: 1 1 200px; min-width: 140px; display: flex; flex-direction: column; gap: 3px; }
 .pr-title { font-weight: 500; }
-.pr-row .meta { display: flex; gap: 6px; align-items: center; font: 11px var(--mono); color: var(--fg-faint); min-width: 0; }
-.pr-pills { display: flex; gap: 6px; align-items: center; flex: none; }
+.pr-row .meta { display: flex; gap: 6px; align-items: center; font: 11px var(--mono); color: var(--fg-faint); min-width: 0; white-space: nowrap; }
+.pr-row .meta > * { flex-shrink: 0; }
+.pr-row .meta > .ellipsis, .pr-row .meta > [data-testid=project-label] { flex-shrink: 1; }
+.pr-pills { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px 6px; align-items: center; flex: 0 1 auto; min-width: 0; }
 .pr-pills .when { width: 56px; text-align: right; }
 .pr-glyph { width: 16px; text-align: center; font: 600 12px var(--mono); color: var(--fg-faint); flex: none; }
 .pr-glyph.green, .check-row .green { color: var(--green); }

@@ -5,6 +5,7 @@ import React from "react";
 import type { RefKind } from "../objectRefs";
 import { REF_KIND_LABEL } from "../objectRefs";
 import { cx } from "./cx";
+import { showFullTextWhenCut } from "./Fit";
 import type { Tone } from "./tone";
 
 // 16px outline glyphs, one per kind of object.
@@ -40,7 +41,7 @@ export function ObjectRef({ kind, tag, title, status, href, className, testid = 
   const kindLabel = REF_KIND_LABEL[kind];
   return (
     <a
-      href={href} data-testid={testid} data-kind={kind}
+      href={href} data-testid={testid} data-kind={kind} onMouseEnter={showFullTextWhenCut}
       className={cx(
         "group flex min-w-0 items-start gap-2.5 rounded-m border border-line-2 bg-bg px-3 py-2 text-left whitespace-normal no-underline transition-colors",
         "hover:border-accent hover:bg-surface-2 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent",
@@ -54,15 +55,15 @@ export function ObjectRef({ kind, tag, title, status, href, className, testid = 
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-center gap-2 text-xs text-dim">
-          <span className="font-semibold uppercase tracking-wide">{kindLabel}</span>
-          {tag && <span className="font-mono">{tag}</span>}
+          <span className="shrink-0 font-semibold uppercase tracking-wide">{kindLabel}</span>
+          {tag && <span className="min-w-0 truncate font-mono">{tag}</span>}
           {status && (
             <span className="ml-auto inline-flex flex-none items-center gap-1.5 pl-2" data-testid={`${testid}-status`}>
               <span className={"ui-dot " + status.tone} aria-hidden="true" />{status.label}
             </span>
           )}
         </span>
-        <span className="line-clamp-2 text-m font-medium text-fg group-hover:text-link">{title}</span>
+        <span className="line-clamp-2 text-m font-medium text-fg wrap-anywhere group-hover:text-link">{title}</span>
       </span>
     </a>
   );
