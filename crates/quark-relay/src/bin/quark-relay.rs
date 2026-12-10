@@ -62,7 +62,7 @@ async fn main() {
         Some("dial") => {
             let mut cfg = quark_relay::dial::DialConfig {
                 core: None,
-                listen_port: 0,
+                listen_port: quark_relay::dial::DEFAULT_LISTEN_PORT,
                 token_file: std::path::PathBuf::from("/var/lib/quark/node-token"),
                 imds: std::env::var("QUARK_IMDS").unwrap_or_else(|_| "169.254.169.254:80".into()),
             };

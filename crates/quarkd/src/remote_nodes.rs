@@ -40,6 +40,10 @@ pub const NODE_TOKEN_TTL: Duration = Duration::from_secs(3600);
 pub const RENEW_EVERY: Duration = Duration::from_secs(30 * 60);
 /// How long an unspent nonce stays good: a launch or start plus boot.
 pub const NONCE_TTL: Duration = Duration::from_secs(3600);
+/// How long after its node token expired a node may still re-enter with
+/// it, if the instance checks pass as for a nonce: a node that slept or
+/// lost its core for longer than the token lives keeps its sessions.
+pub const EXPIRED_TOKEN_GRACE: Duration = Duration::from_secs(14 * 24 * 3600);
 
 // ---- nonces --------------------------------------------------------------
 
@@ -95,6 +99,18 @@ impl Enrolments {
         let mut e = self.entries.lock().unwrap();
         Self::live(&mut e);
         e.get(&hash(nonce)).map(|(m, _)| m.clone())
+    }
+
+    /// Drop every outstanding nonce for `machine`: it got in another way.
+    pub fn forget(&self, machine: &str) {
+        let mut e = self.entries.lock().unwrap();
+        let before = e.len();
+        e.retain(|_, (m, _)| m != machine);
+        if e.len() != before {
+            if let Err(err) = self.save(&e) {
+                tracing::warn!(error = %err, "could not drop a node nonce");
+            }
+        }
     }
 
     /// Spend a nonce.
@@ -185,6 +201,13 @@ impl DialIns {
             if tokio::time::timeout_at(deadline, notified).await.is_err() {
                 return None;
             }
+        }
+    }
+
+    /// Close and drop `machine`'s waiting link, as its machine goes to sleep.
+    pub fn clear(&self, machine: &str) {
+        if let Some(l) = self.slots.lock().unwrap().remove(machine) {
+            l.close();
         }
     }
 
@@ -326,29 +349,57 @@ impl Gate {
                 quark_relay::frame::PROTOCOL
             ));
         }
+        let now = OffsetDateTime::now_utc();
         if let Some(token) = &knock.token {
-            let c = self
-                .verifier
-                .verify(token, OffsetDateTime::now_utc())
-                .map_err(|e| format!("node token: {e}"))?;
-            if c.instance.as_deref() != Some(knock.instance.as_str()) {
-                return Err("the node token is for another instance".into());
+            match self.verifier.verify(token, now) {
+                Ok(c) => {
+                    if c.instance.as_deref() != Some(knock.instance.as_str()) {
+                        return Err("the node token is for another instance".into());
+                    }
+                    // A wake wrote a nonce the node did not need; it must
+                    // not stay usable from the node.
+                    self.enrolments.forget(&c.sub);
+                    return Ok(c.sub);
+                }
+                Err(quark_auth::AuthError::Expired) => {
+                    // Asleep or cut off longer than a token lives: let it
+                    // back in on the instance checks a nonce gets.
+                    let c = self
+                        .verifier
+                        .verify_expired_within(token, now, EXPIRED_TOKEN_GRACE)
+                        .map_err(|e| format!("node token: {e}"))?;
+                    if c.instance.as_deref() != Some(knock.instance.as_str()) {
+                        return Err("the node token is for another instance".into());
+                    }
+                    self.check_instance(&knock.instance, &c.sub, peer).await?;
+                    self.enrolments.forget(&c.sub);
+                    return Ok(c.sub);
+                }
+                Err(e) => return Err(format!("node token: {e}")),
             }
-            return Ok(c.sub);
         }
         let nonce = knock.nonce.as_deref().ok_or("neither token nor nonce")?;
         let machine = self
             .enrolments
             .peek(nonce)
             .ok_or("unknown or spent nonce")?;
+        self.check_instance(&knock.instance, &machine, peer).await?;
+        self.enrolments
+            .redeem(nonce)
+            .ok_or_else(|| "the nonce was spent meanwhile".to_string())
+    }
+
+    /// The knocking instance is `machine` in this data plane, up, and the
+    /// connection comes from its private address.
+    async fn check_instance(&self, id: &str, machine: &str, peer: IpAddr) -> Result<(), String> {
         let i = self
             .instances
-            .instance(&knock.instance)
+            .instance(id)
             .await
             .map_err(|e| format!("looking the instance up: {e}"))?
             .ok_or("no such instance")?;
         if i.name != machine || i.data_plane != self.data_plane {
-            return Err("the nonce was issued for another machine".into());
+            return Err("the instance is another machine".into());
         }
         if !matches!(i.state, MachineState::Running | MachineState::Starting) {
             return Err(format!("the instance is {:?}", i.state));
@@ -357,9 +408,7 @@ impl Gate {
         if i.private_ip.as_deref() != Some(ip.as_str()) {
             return Err("the knock did not come from the instance's address".into());
         }
-        self.enrolments
-            .redeem(nonce)
-            .ok_or_else(|| "the nonce was spent meanwhile".to_string())
+        Ok(())
     }
 }
 
@@ -504,6 +553,46 @@ mod tests {
             };
             assert!(!knock(f.addr, k).await.ok);
         }
+    }
+
+    #[tokio::test]
+    async fn a_token_knock_spends_the_wake_nonce_and_an_expired_token_needs_the_instance() {
+        let f = fixture("127.0.0.1").await;
+        let long_ago = OffsetDateTime::now_utc() - time::Duration::hours(5);
+        let mint = |at| {
+            f.issuer
+                .node("w1", "dp1", "i-0node", None, NODE_TOKEN_TTL, at)
+                .unwrap()
+        };
+        // A node woken with a nonce that knocks with its live token.
+        let n = f.enrolments.nonce("w1").await.unwrap();
+        let k = Knock {
+            token: Some(mint(OffsetDateTime::now_utc())),
+            nonce: None,
+            ..by_nonce("")
+        };
+        assert!(knock(f.addr, k).await.ok);
+        assert!(f.enrolments.peek(&n).is_none());
+
+        // An expired token gets in from the instance's own address...
+        let k = Knock {
+            token: Some(mint(long_ago)),
+            nonce: None,
+            ..by_nonce("")
+        };
+        assert!(knock(f.addr, k.clone()).await.ok);
+        // ...but not from elsewhere.
+        let f2 = fixture("10.0.1.5").await;
+        let k2 = Knock {
+            token: Some(
+                f2.issuer
+                    .node("w1", "dp1", "i-0node", None, NODE_TOKEN_TTL, long_ago)
+                    .unwrap(),
+            ),
+            nonce: None,
+            ..by_nonce("")
+        };
+        assert!(!knock(f2.addr, k2).await.ok);
     }
 
     #[tokio::test]

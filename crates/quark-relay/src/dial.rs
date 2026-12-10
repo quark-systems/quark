@@ -28,6 +28,10 @@ use crate::frame::PROTOCOL;
 /// The longest knock or answer line.
 pub const MAX_LINE: u64 = 16 << 10;
 
+/// The port workers reach quarkd on through a node's relay; a worker
+/// host's `relay_port` must match it.
+pub const DEFAULT_LISTEN_PORT: u16 = 47_311;
+
 /// How long either side waits for the other's line.
 pub const LINE_TIMEOUT: Duration = Duration::from_secs(15);
 

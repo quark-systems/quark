@@ -56,7 +56,7 @@ async fn a_node_dials_in_trades_its_nonce_and_keeps_renewed_tokens() {
     let upstream_addr = upstream.local_addr().unwrap();
 
     let mut node = tokio::process::Command::new(env!("CARGO_BIN_EXE_quark-relay"))
-        .args(["dial", "--token-file"])
+        .args(["dial", "--listen-port", "0", "--token-file"])
         .arg(&token_file)
         .env("QUARK_IMDS", imds.to_string())
         .kill_on_drop(true)

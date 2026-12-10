@@ -74,7 +74,8 @@ User data goes to the CLI on stdin (`--cli-input-json`), never on its command li
 
 The core admits it in one of two ways:
 
-- **A node token** it minted earlier. The token must be signed with the core's key, with issuer `quark-core:<data plane>`, audience the data plane and kind `node`, and its `instance` claim must match the knock. The token's subject is the machine.
+- **A node token** it minted earlier. The token must be signed with the core's key, with issuer `quark-core:<data plane>`, audience the data plane and kind `node`, and its `instance` claim must match the knock. The token's subject is the machine. A token knock also drops any nonce still outstanding for that machine: a wake writes one into the user data even when the node turns out not to need it, and it must not stay usable from the node.
+- **An expired node token**, up to 14 days past its expiry, plus the same instance checks a nonce gets. This is for a node that slept, or lost its core, for longer than a token lives: it keeps its tmux sessions instead of needing a stop and start for a fresh nonce.
 - **A nonce.** The nonce must be unspent. `describe-instances` on the knocking instance must show the nonce's machine as its `Name` tag, this data plane's tag, and a running or pending state. The instance's private address must also be the connection's peer address. Only then is the nonce spent. A failed check does not spend it.
 
 An admitted node gets `{"ok": true, "token": "…"}` with a one-hour node token. The relay keeps the token in `/var/lib/quark/node-token` (mode 0600) and uses it on its next knock. The core sends a fresh one as a `Token` frame every 30 minutes for as long as the link lasts. A refused node gets `{"ok": false, "error": "…"}`. It drops its token file, rereads the metadata (a wake brings a fresh nonce), and dials again with backoff up to 30 s.
@@ -83,7 +84,8 @@ Either line is at most 16 KiB and must arrive within 15 s.
 
 ## After the knock
 
-- The connection becomes a relay link (`Link::over`). The relay serves workers' connections on its fixed listen port (`--listen-port`, the host's `relay_port`), exactly as a carrier link does.
+- The connection becomes a relay link (`Link::over`). The relay serves workers' connections on its fixed listen port (`--listen-port`, default 47311), exactly as a carrier link does. Workers' URLs carry that port, so the worker host refuses a link whose port is not its `relay_port`.
+- When the host goes idle and its machine is stopped, any link the node opened meanwhile is closed and dropped, so it is never taken for a live one after the wake.
 - The link waits in the core's `DialIns` until the machine's worker host takes it. A newer link from the same machine closes an older one that is still waiting.
 - Sessions on the node live in tmux and outlast any link, as on other hosts.
 

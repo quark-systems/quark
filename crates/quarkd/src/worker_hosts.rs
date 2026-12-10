@@ -907,6 +907,11 @@ impl Connection {
     /// Put the idle host's machine to sleep. It counts as asleep even when
     /// the backend refuses, so the next placement still wakes it.
     async fn sleep(&self) {
+        if let (Reach::Machine { machine, .. }, Some(w)) = (&self.reach, &self.dial_ins) {
+            // The node redials as soon as its link closes; that link must
+            // not be taken for a live one after the machine wakes.
+            w.clear(machine);
+        }
         if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
             match b.hibernate(machine).await {
                 Ok(()) => {
@@ -970,6 +975,16 @@ impl Connection {
                     .wait(machine, READY_WAIT)
                     .await
                     .with_context(|| format!("machine {machine} did not dial in"))?;
+                if link.listen_port() != self.host.relay_port {
+                    // Workers' URLs carry the port; one that moves strands
+                    // the workers already running.
+                    link.close();
+                    bail!(
+                        "machine {machine}'s relay listens on {}, not the host's relay_port {}",
+                        link.listen_port(),
+                        self.host.relay_port
+                    );
+                }
                 if link.version() != RELAY_VERSION {
                     // The node image carries its relay; a newer image
                     // brings a newer one.

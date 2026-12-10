@@ -253,6 +253,27 @@ pub struct Verifier {
 
 impl Verifier {
     pub fn verify(&self, token: &str, now: OffsetDateTime) -> Result<Claims, AuthError> {
+        self.verify_inner(token, now, 0)
+    }
+
+    /// [`Verifier::verify`], also taking a token that expired less than
+    /// `grace` ago. For a party that proves who it is another way as well,
+    /// such as a node re-entering after a long sleep.
+    pub fn verify_expired_within(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+        grace: Duration,
+    ) -> Result<Claims, AuthError> {
+        self.verify_inner(token, now, grace.as_secs() as i64)
+    }
+
+    fn verify_inner(
+        &self,
+        token: &str,
+        now: OffsetDateTime,
+        grace: i64,
+    ) -> Result<Claims, AuthError> {
         let mut parts = token.trim().split('.');
         let (Some(head), Some(body), Some(sig), None) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -288,7 +309,7 @@ impl Verifier {
         }
         let now = now.unix_timestamp();
         let leeway = LEEWAY.as_secs() as i64;
-        if now >= claims.exp + leeway {
+        if now >= claims.exp + leeway + grace {
             return Err(AuthError::Expired);
         }
         if now + leeway < claims.nbf {
@@ -375,6 +396,24 @@ mod tests {
         assert_eq!(
             v.verify(&t, now() - time::Duration::seconds(31)),
             Err(AuthError::NotYetValid)
+        );
+    }
+
+    #[test]
+    fn an_expired_token_passes_only_within_the_grace_asked_for() {
+        let (i, v) = setup();
+        let t = user(&i, "dp_1", 60);
+        let at = |s| now() + time::Duration::seconds(s);
+        let grace = Duration::from_secs(3600);
+        assert!(v.verify_expired_within(&t, at(60 + 600), grace).is_ok());
+        assert_eq!(
+            v.verify_expired_within(&t, at(60 + 30 + 3600), grace),
+            Err(AuthError::Expired)
+        );
+        let (other, _) = setup();
+        assert_eq!(
+            v.verify_expired_within(&user(&other, "dp_1", 60), at(70), grace),
+            Err(AuthError::UnknownKey)
         );
     }
 
