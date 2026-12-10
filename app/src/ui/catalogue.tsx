@@ -188,7 +188,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Icon",
     when: "Draw one of the app's 16px outline icons. Add a glyph to Icon.tsx instead of hand-drawing SVG in a screen.",
-    contract: "name (one of ICON_NAMES); size in px (default 16); label names it for screen readers, else it is decorative. Drawn in the current text color.",
+    contract: "name (one of ICON_NAMES); size in px (default 16); label names it for screen readers, else it is decorative. Drawn in the current text color. Never shrinks in a flex row; the text beside it truncates. Never a text glyph (☁, ✕) in its place.",
     example: () => <div className="cat-inline" style={{ flexWrap: "wrap", gap: 10 }}>{ICON_NAMES.map((n) => <span key={n} title={n}><Icon name={n} /></span>)}</div>,
   },
   {

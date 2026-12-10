@@ -1,6 +1,9 @@
 // 16px outline icons, stroke 1.8, drawn in the current text color. One set for the whole app, so
 // screens stop hand-drawing SVG; add a glyph here when a screen needs a new one.
+// An icon never shrinks: in a flex row beside long text WebKit squeezes an SVG to a dot unless it is
+// told not to, so the size is pinned here rather than at every call site.
 import React from "react";
+import { cx } from "./cx";
 
 const PATHS = {
   doc: "M4.5 1.75h4.75L12 4.5v9.75H4.5zM9.25 1.75V4.5H12M6.5 7.5h3.5M6.5 10h3.5",
@@ -39,6 +42,7 @@ const PATHS = {
   "side-chat": "M1.75 2.5h8.5v6H6L3.5 10.5v-2H1.75zM12.25 5.5h2v6H12.5v2l-2.5-2H7",
   decision: "M8 2a6 6 0 1 1 0 12A6 6 0 0 1 8 2zM6.3 6.3a1.8 1.8 0 1 1 2.4 1.7c-.5.2-.7.6-.7 1.1v.4M8 11.5h.01",
   worker: "M4 5h8v7H4zM8 2v3M6 8h.01M10 8h.01M6.5 10.5h3",
+  cloud: "M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z",
   "pull-request": "M4.5 2.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM4.5 5.5v5M4.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3zM11.5 10.5V6a2 2 0 0 0-2-2H7.5M9 2.5L7.5 4 9 5.5",
 } as const;
 
@@ -48,7 +52,8 @@ export const ICON_NAMES = Object.keys(PATHS) as IconName[];
 /** One icon. Decorative unless `label` is given, which names it for screen readers. */
 export function Icon({ name, size = 16, label, className }: { name: IconName; size?: number; label?: string; className?: string }) {
   return (
-    <svg viewBox="0 0 16 16" width={size} height={size} className={className} role={label ? "img" : undefined}
+    <svg viewBox="0 0 16 16" width={size} height={size} className={cx("inline-block shrink-0 align-middle", className)}
+      style={{ width: size, height: size }} role={label ? "img" : undefined}
       aria-label={label} aria-hidden={label ? undefined : true} focusable="false">
       <path d={PATHS[name]} fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"
         vectorEffect="non-scaling-stroke" />

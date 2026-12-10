@@ -61,7 +61,7 @@ Quark names the coding agent behind each worker with that vendor's mark (Claude 
 
 ## Iconography
 
-Use the `Icon` component: 16px outline glyphs on a 16 grid, `stroke-width` 1.8, round caps and joins, `currentColor`. It is the same set as the app's `ui/Icon.tsx`; add a glyph to both when a screen needs a new one, never hand-draw SVG in a screen. Icon-only buttons are `IconButton`, which requires a label. No emoji anywhere. Product marks are not icons: they come from the Logos assets below.
+Use the `Icon` component: 16px outline glyphs on a 16 grid, `stroke-width` 1.8, round caps and joins, `currentColor`. It is the same set as the app's `ui/Icon.tsx`; add a glyph to both when a screen needs a new one, never hand-draw SVG in a screen. An icon never shrinks in a flex row (the text beside it truncates instead), and a text glyph (☁, ✕, ●) never stands in for an icon. Icon-only buttons are `IconButton`, which requires a label. No emoji anywhere. Product marks are not icons: they come from the Logos assets below.
 
 ## Artifacts and the Library
 

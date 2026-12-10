@@ -3,7 +3,7 @@
 // `#/updates/check`, which checks as it opens.
 import React, { useEffect, useState } from "react";
 import { api, type UpdateSettings, type UpdateStatus } from "../api";
-import { Button, StatusDot, type Tone } from "../ui";
+import { Button, Icon, StatusDot, type Tone } from "../ui";
 import { errText } from "../util";
 import { markInstallSeen, setUpdateStatus, updateSummary, useUpdateStatus } from "../appUpdate";
 
@@ -112,7 +112,7 @@ export function UpdateBannerView({ banner, onInstall, onDismiss }: {
       <span className="spacer" />
       {banner.action === "install" && <Button kind="primary" onClick={onInstall}>Install and restart</Button>}
       {banner.action === "open" && <a className="btn small" href="#/updates">Details</a>}
-      {onDismiss && <button className="link" onClick={onDismiss} aria-label="Dismiss">✕</button>}
+      {onDismiss && <button className="link" onClick={onDismiss} aria-label="Dismiss"><Icon name="close" size={12} /></button>}
     </div>
   );
 }

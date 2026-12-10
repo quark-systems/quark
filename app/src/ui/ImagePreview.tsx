@@ -3,6 +3,7 @@
 // Keys: + and - zoom, 0 fits, 1 is 100%, left and right switch images, Esc closes.
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Dialog } from "radix-ui";
+import { Icon } from "./Icon";
 import { Button } from "./button";
 import { cx } from "./cx";
 import { clampPan, fitView, Size, View, zoomStep, zoomTo, zoomWheel } from "./zoom";
@@ -120,7 +121,7 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
               <Button kind={atFit ? "secondary" : "quiet"} aria-pressed={atFit} title="Fit to window (0)" onClick={showFit}>Fit</Button>
               <Button kind={!atFit && Math.abs(view.scale - 1) < 1e-3 ? "secondary" : "quiet"} title="Actual size (1)" onClick={() => showActual()}>100%</Button>
             </div>
-            <Dialog.Close asChild><Button kind="quiet" aria-label="Close" title="Close (Esc)">✕</Button></Dialog.Close>
+            <Dialog.Close asChild><Button kind="quiet" aria-label="Close" title="Close (Esc)"><Icon name="close" /></Button></Dialog.Close>
           </div>
           <div ref={setViewport} data-testid="image-preview-viewport"
             className={cx("ui-preview-viewport relative min-h-0 flex-1 touch-none select-none overflow-hidden", dragging ? "cursor-grabbing" : "cursor-grab")}

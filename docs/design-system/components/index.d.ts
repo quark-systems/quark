@@ -306,7 +306,7 @@ export interface DrawerProps {
 export type IconName = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file' | 'pin' | 'download' | 'expand' | 'collapse' | 'compare'
   | 'comment' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
   | 'decision' | 'worker' | 'pull-request' | 'id-card' | 'repository' | 'compass' | 'fork' | 'shield-check' | 'bell'
-  | 'arrow-up' | 'arrow-down';
+  | 'arrow-up' | 'arrow-down' | 'cloud';
 
 export interface IconProps {
   name: IconName;

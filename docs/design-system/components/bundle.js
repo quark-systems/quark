@@ -592,7 +592,9 @@
     'shield-check': 'M8 2l5 2v4c0 3-2.2 5-5 6c-2.8-1-5-3-5-6V4zM5.75 8l1.5 1.5 3-3',
     bell: 'M4 11V7.5a4 4 0 0 1 8 0V11l1 1.5H3zM6.5 13.5a1.5 1.5 0 0 0 3 0',
     'arrow-up': 'M8 13V3M4 7l4-4 4 4',
-    'arrow-down': 'M8 3v10M4 9l4 4 4-4'
+    'arrow-down': 'M8 3v10M4 9l4 4 4-4',
+    // Status bar: the cloud data plane (quark: status bar rework)
+    cloud: 'M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z'
   };
   var ICON_NAMES = Object.keys(ICON_PATHS);
   function Icon(p) {

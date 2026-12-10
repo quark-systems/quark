@@ -197,6 +197,9 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
      system's smoothing, which antialiased would thin out and make jagged. */
   html:not(.theme-light) body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; }
   button { font: inherit; color: inherit; }
+  /* A fixed-size drawing (an icon, a logo, a chevron) keeps its size in a flex row: WebKit otherwise
+     shrinks it toward a dot beside long text. Fluid drawings (sparklines) set no width and still flex. */
+  svg[width], img[width] { flex-shrink: 0; }
   a { color: var(--link); }
   /* Long text (docs/design-system/README.md): a word, path or URL longer than its box breaks
      instead of running past the edge. Single-line names truncate with ui/Fit instead. */
@@ -246,9 +249,16 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
 .screen { flex: 1; min-height: 0; overflow: hidden; position: relative; }
 
 .statusbar { grid-column: 1 / 3; display: flex; align-items: center; gap: 14px; padding: 0 10px; background: var(--bg-1); border-top: 1px solid var(--line); font: 11px var(--mono); color: var(--fg-faint); }
+.statusbar > * { min-width: 0; }
+.statusbar .sb-item { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; flex: none; }
+.statusbar .sb-name { flex: 0 1 auto; max-width: 240px; }
 .statusbar .ok { color: var(--green); }
+.statusbar .warn { color: var(--yellow); }
 .statusbar .bad { color: var(--red); }
 .statusbar .spacer { flex: 1; }
+.statusbar a.sb-item { text-decoration: none; }
+.statusbar a.sb-item:hover { text-decoration: underline; }
+.statusbar .ui-dot.busy { box-shadow: none; }
 
 .kbd { display: inline-block; font: 10px var(--mono); color: var(--fg-faint); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; line-height: 15px; }
 .btn { border: 1px solid var(--line-2); background: var(--bg-2); border-radius: 5px; padding: 3px 9px; cursor: pointer; font: 12px var(--sans); }

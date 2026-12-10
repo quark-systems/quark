@@ -4,6 +4,7 @@ import { openExternal } from "../links";
 import { remoteConnection } from "../api";
 import { dataPlanes, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane, type OrgGitHub, type RemoteDataPlane } from "../remote";
 import { start } from "../store";
+import { Icon } from "../ui";
 
 export function RemotePanel({ onClose }: { onClose: () => void }) {
   const current = remoteConnection();
@@ -44,7 +45,7 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
       onKeyDown={(e) => { if (e.key === "Escape") onClose(); }}>
       <div className="remote-head">
         <strong>Quark in the cloud</strong>
-        <button className="link" onClick={onClose} aria-label="Close">✕</button>
+        <button className="link" onClick={onClose} aria-label="Close"><Icon name="close" size={12} /></button>
       </div>
       {current && (
         <p className="remote-line">Connected to <strong>{current.name ?? current.dataPlane}</strong>.{" "}
