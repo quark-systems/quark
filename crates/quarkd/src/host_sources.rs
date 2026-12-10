@@ -107,6 +107,11 @@ impl EngineView {
                 if t.terminal.is_none() && t.worktree.is_none() {
                     continue;
                 }
+                // A worker on a worker host is that host's: its usage and
+                // worktree are not this machine's.
+                if !on_this_host(t.host.as_deref()) {
+                    continue;
+                }
                 out.push(Placed {
                     project: ws.project_id.clone(),
                     task: t.id,
@@ -149,6 +154,11 @@ impl EngineView {
         };
         parse_panes(&out)
     }
+}
+
+/// Whether a task the engine places on `host` runs on this machine.
+fn on_this_host(host: Option<&str>) -> bool {
+    host.is_none_or(|h| h == crate::LOCAL_HOST)
 }
 
 fn parse_panes(out: &str) -> HashMap<String, Vec<u32>> {
@@ -369,6 +379,13 @@ fn merge_tasks(slots: &mut Vec<PoolSlot>, placed: &[Placed]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_on_a_worker_host_is_not_this_machines() {
+        assert!(on_this_host(None));
+        assert!(on_this_host(Some(crate::LOCAL_HOST)));
+        assert!(!on_this_host(Some("node-1")));
+    }
 
     #[test]
     fn panes_by_target() {

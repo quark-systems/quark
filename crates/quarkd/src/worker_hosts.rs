@@ -284,6 +284,10 @@ impl KeySource for KeychainKey {
     }
 }
 
+/// The workers on a host, as `(project, task)`.
+pub type WorkersOn =
+    Arc<dyn Fn(&HostId) -> Vec<(quark_core::ProjectId, quark_core::TaskId)> + Send + Sync>;
+
 /// What connected hosts plug into.
 #[derive(Clone)]
 pub struct Wiring {
@@ -304,6 +308,9 @@ pub struct Wiring {
     /// host with none sleeps after its idle time, even with workers
     /// waiting in review there.
     pub busy: Arc<dyn Fn(&HostId) -> bool + Send + Sync>,
+    /// The workers placed on a host now, as `(project, task)`: its samples
+    /// carry their share of it.
+    pub workers: WorkersOn,
     /// Set when this quarkd is a data plane's core: what EC2 nodes dial.
     pub nodes: Option<NodeWiring>,
 }
@@ -861,7 +868,8 @@ impl Connection {
                 }
             }
             match sample(rt, &self.host.id).await {
-                Ok((s, writable)) => {
+                Ok((mut s, writable, shares)) => {
+                    s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
                     match quark_hosts::recorder::sample_event(&s) {
                         Ok(e) => {
                             if let Err(e) = self.wiring.log.append(e).await {
@@ -1183,23 +1191,89 @@ ma=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
 df=$(df -Pk "$HOME" | awk 'NR==2{print $4}')
 w=0
 mkdir -p "$HOME/.quark" 2>/dev/null && : > "$HOME/.quark/.probe" 2>/dev/null && rm -f "$HOME/.quark/.probe" && w=1
-echo "$cpus $l1 $mt $ma $df $w""#;
+echo "$cpus $l1 $mt $ma $df $w"
+ps -e -o pid=,ppid=,pcpu=,rss= > "$HOME/.quark/.ps" 2>/dev/null
+tmux -L quark list-panes -a -F '#{session_name} #{pane_pid}' 2>/dev/null | while read -r s p; do
+  awk -v root="$p" -v s="$s" '{pid[NR]=$1; pp[NR]=$2; c[NR]=$3; r[NR]=$4}
+    END {t[root]=1; more=1
+      while (more) { more=0; for (i=1;i<=NR;i++) if (!(pid[i] in t) && (pp[i] in t)) { t[pid[i]]=1; more=1 } }
+      for (i=1;i<=NR;i++) if (pid[i] in t) { C+=c[i]; R+=r[i] }
+      print "task", s, C+0, R+0}' "$HOME/.quark/.ps"
+done
+rm -f "$HOME/.quark/.ps""#;
 
 async fn sample(
     rt: &dyn Exec,
     host: &HostId,
-) -> anyhow::Result<(quark_core::telemetry::HostSample, bool)> {
+) -> anyhow::Result<(quark_core::telemetry::HostSample, bool, Vec<TaskShare>)> {
     let out = rt
         .run(&Cmd::sh(SAMPLE_SCRIPT, Vec::<String>::new()).timeout(Duration::from_secs(20)))
         .await?
         .check("sampling the host")?;
-    parse_sample(&out.stdout_str(), host)
+    let text = out.stdout_str();
+    let (s, writable) = parse_sample(&text, host)?;
+    let cpus = text
+        .split_whitespace()
+        .next()
+        .and_then(|c| c.parse::<f64>().ok())
+        .unwrap_or(1.0)
+        .max(1.0);
+    Ok((s, writable, parse_shares(&text, cpus)))
+}
+
+/// One tmux session's share of a worker host: its name (the engine task
+/// id), the share of the host's CPU its processes use, and their memory.
+#[derive(Debug, Clone, PartialEq)]
+struct TaskShare {
+    session: String,
+    cpu: f64,
+    memory_bytes: u64,
+}
+
+/// The `task <session> <pcpu> <rss KB>` lines of a sample. `pcpu` is ps's
+/// percent of one CPU, so it is divided by the host's `cpus`.
+fn parse_shares(out: &str, cpus: f64) -> Vec<TaskShare> {
+    out.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let ["task", session, pcpu, rss] = f.as_slice() else {
+                return None;
+            };
+            Some(TaskShare {
+                session: session.to_string(),
+                cpu: (pcpu.parse::<f64>().ok()? / 100.0 / cpus).clamp(0.0, 1.0),
+                memory_bytes: rss.parse::<u64>().ok()? * 1024,
+            })
+        })
+        .collect()
+}
+
+/// Each worker's share of its host, for the workers `on_host` lists as
+/// `(project, task)`. A worker with no session yet still counts, at zero.
+fn usage_of(
+    on_host: &[(quark_core::ProjectId, quark_core::TaskId)],
+    shares: &[TaskShare],
+) -> Vec<quark_core::telemetry::Usage> {
+    on_host
+        .iter()
+        .map(|(project, task)| {
+            let share = shares.iter().find(|s| s.session == task.as_str());
+            quark_core::telemetry::Usage {
+                project: project.clone(),
+                task: Some(task.clone()),
+                cpu: share.map_or(0.0, |s| s.cpu),
+                memory_bytes: share.map_or(0, |s| s.memory_bytes),
+                disk_bytes: 0,
+            }
+        })
+        .collect()
 }
 
 fn parse_sample(
-    line: &str,
+    out: &str,
     host: &HostId,
 ) -> anyhow::Result<(quark_core::telemetry::HostSample, bool)> {
+    let line = out.lines().next().unwrap_or_default();
     let f: Vec<&str> = line.split_whitespace().collect();
     let [cpus, load, total, avail, free, writable] = f.as_slice() else {
         bail!("unexpected sample {line:?}");
@@ -1354,6 +1428,30 @@ mod tests {
         places.wake(&HostId::from("nyc-1"));
         assert_eq!(*wake.borrow_and_update(), 2);
         places.wake(&HostId::from("nope"));
+    }
+
+    #[test]
+    fn a_worker_hosts_sample_carries_each_workers_share() {
+        let out = "4 1.0 8000000 6000000 50000000 1\ntask t1 150.0 204800\ntask other 10 1024\n";
+        let shares = parse_shares(out, 4.0);
+        assert_eq!(shares.len(), 2);
+        assert!((shares[0].cpu - 0.375).abs() < 1e-9);
+        assert_eq!(shares[0].memory_bytes, 204800 * 1024);
+        let on = [
+            (
+                quark_core::ProjectId::new("p"),
+                quark_core::TaskId::from("t1"),
+            ),
+            (
+                quark_core::ProjectId::new("p"),
+                quark_core::TaskId::from("t2"),
+            ),
+        ];
+        let u = usage_of(&on, &shares);
+        assert_eq!(u.len(), 2);
+        assert_eq!(u[0].memory_bytes, 204800 * 1024);
+        assert_eq!(u[1].cpu, 0.0);
+        assert!(parse_sample(out, &HostId::from("h")).unwrap().1);
     }
 
     #[test]

@@ -527,6 +527,17 @@ impl Supervisor {
         })
     }
 
+    /// The workers placed on worker host `host` that still hold it, as
+    /// `(project, task)`.
+    pub fn workers_on(&self, host: &HostId) -> Vec<(ProjectId, TaskId)> {
+        self.fleet
+            .all()
+            .iter()
+            .filter(|w| w.assignment.host.as_ref() == Some(host) && !w.is_released())
+            .map(|w| (w.project.clone(), w.task.clone()))
+            .collect()
+    }
+
     fn state(&self, project: &ProjectId, task: &TaskId) -> TaskState {
         self.ledger.states().state(project, task)
     }
