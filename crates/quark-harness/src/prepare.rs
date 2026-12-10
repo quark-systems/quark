@@ -136,8 +136,36 @@ fn bob_hook_command(event: &str) -> String {
 /// Quark worker. Other hooks are left as they are, and an outdated Quark
 /// hook is replaced.
 fn install_bob_hooks(h: &quark_core::harness::Hooks, home: &Path) -> std::io::Result<()> {
-    let path = home.join(".bob").join("settings").join("settings.json");
-    edit_json(&path, |v| {
+    install_settings_hooks(h, &home.join(".bob").join("settings").join("settings.json"))
+}
+
+/// Add Quark's hooks to Claude Code's settings for the account `env`
+/// selects (its `CLAUDE_CONFIG_DIR`, else `~/.claude` under `home`), as for
+/// Bob, so a worker's `busy` and `turn_end` reach quarkd. For worker hosts,
+/// whose Claude Code is Quark's alone; on a person's own machine Quark
+/// leaves Claude Code's settings to them. A no-op for other harnesses.
+pub fn install_claude_hooks(
+    m: &HarnessManifest,
+    env: &BTreeMap<String, String>,
+    home: Option<&Path>,
+) -> std::io::Result<()> {
+    let Some(h) = m.hooks.as_ref().filter(|h| h.install == CLAUDE) else {
+        return Ok(());
+    };
+    let path = match env.get(CONFIG_ENV).filter(|d| !d.is_empty()) {
+        Some(dir) => PathBuf::from(dir).join("settings.json"),
+        None => match home {
+            Some(home) => home.join(".claude").join("settings.json"),
+            None => return Ok(()),
+        },
+    };
+    install_settings_hooks(h, &path)
+}
+
+/// Add or refresh a Quark hook for each of the manifest's hook events in a
+/// Claude Code-style settings file, leaving other hooks alone.
+fn install_settings_hooks(h: &quark_core::harness::Hooks, path: &Path) -> std::io::Result<()> {
+    edit_json(path, |v| {
         if !v["hooks"].is_object() {
             v["hooks"] = json!({});
         }
@@ -317,6 +345,35 @@ mod tests {
 
     fn read(p: &Path) -> Value {
         serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_worker_hosts_claude_code_gets_quarks_hooks_beside_its_own() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let none = BTreeMap::new();
+        let settings = home.join(".claude/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(
+            &settings,
+            r#"{"skipDangerousModePermissionPrompt":true,"hooks":{"Stop":[{"hooks":[{"type":"command","command":"mine"}]}]}}"#,
+        )
+        .unwrap();
+        install_claude_hooks(claude, &none, Some(home)).unwrap();
+        install_claude_hooks(claude, &none, Some(home)).unwrap();
+        let v = read(&settings);
+        assert_eq!(v["skipDangerousModePermissionPrompt"], json!(true));
+        let stop = v["hooks"]["Stop"].as_array().unwrap();
+        assert_eq!(stop.len(), 2, "{stop:?}");
+        assert_eq!(stop[0]["hooks"][0]["command"], "mine");
+        assert_eq!(v["hooks"]["UserPromptSubmit"].as_array().unwrap().len(), 1);
+        assert_eq!(hooks_reach_quark(claude, &none, Some(home)), Some(true));
+        // Bob's manifest is not Claude Code's: nothing is written for it.
+        let other = tempfile::tempdir().unwrap();
+        install_claude_hooks(reg.get("bob").unwrap(), &none, Some(other.path())).unwrap();
+        assert!(!other.path().join(".claude").exists());
     }
 
     #[test]
