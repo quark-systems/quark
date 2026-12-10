@@ -35,6 +35,12 @@ pub struct PoolAccount {
     pub ready: bool,
     pub remaining_percent: Option<f64>,
     pub active_tasks: u32,
+    /// It signs in with a kept token rather than a login of its own.
+    #[serde(default)]
+    pub token: bool,
+    /// Its login is known to be signed in (not merely not known to be out).
+    #[serde(default)]
+    pub signed_in: bool,
     /// What a worker under it is started with, such as its config
     /// directory variable.
     pub env: BTreeMap<String, String>,
@@ -94,7 +100,20 @@ pub fn choose<'a>(
         return Ok(Some(a));
     }
     let Some(pool) = pool else {
-        return match accounts.iter().find(|a| a.default) {
+        let default = accounts.iter().find(|a| a.default);
+        // A token account is there to sign agents in: where the default
+        // login isn't known to be signed in (a cloud core, where no one logs
+        // in, lists none), a ready one goes first.
+        if !default.is_some_and(|d| d.signed_in && !d.disabled) {
+            if let Some(t) = least_busy(
+                accounts
+                    .iter()
+                    .filter(|a| a.token && a.ready && !a.disabled),
+            ) {
+                return Ok(Some(t));
+            }
+        }
+        return match default {
             Some(a) if a.disabled => Err(PoolError::Disabled { pool: None }),
             found => Ok(found),
         };
@@ -194,7 +213,33 @@ mod tests {
             remaining_percent: left,
             active_tasks: active,
             env: BTreeMap::new(),
+            token: false,
+            signed_in: true,
         }
+    }
+
+    #[test]
+    fn with_no_pool_a_token_account_stands_in_for_a_default_not_signed_in() {
+        let mut token = acc("tok", &[], true, 0, None);
+        token.token = true;
+        let mut default = acc("default", &[], true, 0, None);
+        assert_eq!(
+            choose(&[default.clone(), token.clone()], None, None)
+                .unwrap()
+                .unwrap()
+                .id,
+            "default"
+        );
+        default.signed_in = false;
+        assert_eq!(
+            choose(&[default, token.clone()], None, None)
+                .unwrap()
+                .unwrap()
+                .id,
+            "tok"
+        );
+        // A core lists no default at all.
+        assert_eq!(choose(&[token], None, None).unwrap().unwrap().id, "tok");
     }
 
     #[test]

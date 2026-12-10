@@ -1070,6 +1070,8 @@ impl Accounts {
                 launchable: a.launchable,
                 remaining_percent: a.quota.remaining_percent,
                 active_tasks: a.active_tasks,
+                token: a.token,
+                signed_in: a.health.state == AuthState::Configured,
             })
             .collect())
     }
