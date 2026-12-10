@@ -195,6 +195,7 @@ impl Backend for Boxd {
             snapshot: true,
             ssh: true,
             max_lifetime: None,
+            dials_in: false,
         }
     }
 

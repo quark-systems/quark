@@ -1523,6 +1523,7 @@ name = "quark-backends"
 version = "0.4.1"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "quark-core",
  "quark-runtime",
  "serde",
@@ -1699,6 +1700,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

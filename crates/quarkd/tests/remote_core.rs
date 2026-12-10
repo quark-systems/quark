@@ -346,6 +346,8 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         address: "https://core.test/dp_1".into(),
         region: "us-west-2".into(),
         kms_key: None,
+        node_listen: "127.0.0.1:0".parse().unwrap(),
+        node_address: "127.0.0.1:0".into(),
     };
     let http = reqwest::Client::new();
 

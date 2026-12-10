@@ -15,6 +15,7 @@
 
 pub mod client;
 pub mod conversation;
+pub mod dial;
 pub mod frame;
 pub mod prepare;
 mod runtime;

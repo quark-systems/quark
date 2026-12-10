@@ -51,6 +51,10 @@ pub struct RemoteConfig {
     pub region: String,
     /// The data plane's KMS key for new secrets.
     pub kms_key: Option<String>,
+    /// Where cloud nodes' relays dial in.
+    pub node_listen: SocketAddr,
+    /// The `host:port` nodes are told to dial.
+    pub node_address: String,
 }
 
 impl RemoteConfig {
@@ -70,7 +74,7 @@ impl RemoteConfig {
         Ok(())
     }
 
-    fn core_issuer(&self) -> String {
+    pub fn core_issuer(&self) -> String {
         format!("quark-core:{}", self.data_plane)
     }
 }
@@ -470,6 +474,11 @@ impl Core {
             info,
             http,
         })
+    }
+
+    /// What this core signs its own tokens with, nodes' included.
+    pub fn issuer(&self) -> &Issuer {
+        &self.issuer
     }
 
     /// One heartbeat to the control plane.

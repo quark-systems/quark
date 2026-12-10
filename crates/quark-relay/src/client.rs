@@ -64,8 +64,8 @@ impl Link {
         let mut child = c.spawn().map_err(|e| {
             CoreError::Backend(format!("could not start the relay carrier {program}: {e}"))
         })?;
-        let mut stdin = child.stdin.take().expect("piped");
-        let mut stdout = child.stdout.take().expect("piped");
+        let stdin = child.stdin.take().expect("piped");
+        let stdout = child.stdout.take().expect("piped");
         let stderr = child.stderr.take().expect("piped");
 
         // Whatever the carrier says about itself goes to the log.
@@ -76,7 +76,23 @@ impl Link {
                 tracing::info!(carrier = %what, "{l}");
             }
         });
+        Self::over(stdout, stdin, upstream, Some(child), vec![log]).await
+    }
 
+    /// A link over any byte stream that reaches `quark-relay serve`: a
+    /// carrier's stdio, or a node's own connection to its core. `child`, if
+    /// any, is killed when the link closes; `tasks` are aborted.
+    pub async fn over<R, W>(
+        mut stdout: R,
+        mut stdin: W,
+        upstream: SocketAddr,
+        child: Option<Child>,
+        mut tasks: Vec<tokio::task::JoinHandle<()>>,
+    ) -> Result<Arc<Link>>
+    where
+        R: tokio::io::AsyncRead + Unpin + Send + 'static,
+        W: tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let hello = match tokio::time::timeout(HELLO_TIMEOUT, frame::read(&mut stdout)).await {
             Ok(Ok(Some(f))) if f.kind == Kind::Hello => f
                 .parse::<Hello>()
@@ -194,8 +210,11 @@ impl Link {
             hello,
             closed,
             closed_tx,
-            child: Mutex::new(Some(child)),
-            tasks: vec![log, writer, reader, pinger],
+            child: Mutex::new(child),
+            tasks: {
+                tasks.extend([writer, reader, pinger]);
+                tasks
+            },
         }))
     }
 
@@ -207,6 +226,13 @@ impl Link {
     /// The relay's version.
     pub fn version(&self) -> &str {
         &self.hello.version
+    }
+
+    /// Hand a dial-in node its renewed token.
+    pub fn send_token(&self, token: &str) -> Result<()> {
+        self.tx
+            .send(Frame::new(0, Kind::Token, token.as_bytes().to_vec()))
+            .map_err(|_| CoreError::Backend("the relay link is down".into()))
     }
 
     pub fn is_closed(&self) -> bool {

@@ -59,6 +59,7 @@ pub mod projector;
 pub mod provision;
 pub mod recovery;
 pub mod remote_core;
+pub mod remote_nodes;
 pub mod sandbox;
 pub mod secrets;
 pub mod sessions;
@@ -217,6 +218,22 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         }
         None => None,
     };
+    // As a data plane's core: its key and registration, before worker hosts
+    // (its EC2 nodes take tokens it signs).
+    let core = match config.remote.clone() {
+        Some(r) => {
+            let http = reqwest::Client::builder()
+                .user_agent(concat!("quarkd/", env!("CARGO_PKG_VERSION")))
+                .timeout(std::time::Duration::from_secs(20))
+                .build()?;
+            let core =
+                remote_core::Core::start(r, &config.home, &secrets::default_store(), http.clone())
+                    .await
+                    .context("starting as a data-plane core")?;
+            Some((Arc::new(core), http))
+        }
+        None => None,
+    };
     // Workers may also run on the hosts in `<home>/hosts.yaml`.
     let worker_hosts = match (&native, &dispatch) {
         (Some(n), Some(d)) => {
@@ -235,6 +252,16 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 busy: {
                     let s = n.supervisor.clone();
                     Arc::new(move |h: &quark_core::HostId| s.busy_on(h))
+                },
+                nodes: match (&config.remote, &core) {
+                    (Some(r), Some((c, _))) => Some(worker_hosts::NodeWiring {
+                        issuer: c.issuer().clone(),
+                        data_plane: r.data_plane.clone(),
+                        region: r.region.clone(),
+                        listen: r.node_listen,
+                        address: r.node_address.clone(),
+                    }),
+                    _ => None,
                 },
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
@@ -546,21 +573,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let task_issues_task = api::spawn_task_issues(state.clone());
     let memory_triage_task = api::spawn_memory_triage(state.clone());
     let mut remote_tasks = Vec::new();
-    if let Some(r) = config.remote.clone() {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("quarkd/", env!("CARGO_PKG_VERSION")))
-            .timeout(std::time::Duration::from_secs(20))
-            .build()?;
-        let core = Arc::new(
-            remote_core::Core::start(
-                r.clone(),
-                &config.home,
-                &secrets::default_store(),
-                http.clone(),
-            )
-            .await
-            .context("starting as a data-plane core")?,
-        );
+    if let (Some(r), Some((core, http))) = (config.remote.clone(), core.clone()) {
         let auth = Arc::new(remote_core::Auth::new(&r, http));
         if let Err(e) = auth.refresh().await {
             tracing::warn!(error = %format!("{e:#}"), "control plane keys not fetched yet; will retry on first token");

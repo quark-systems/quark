@@ -3,9 +3,14 @@
 //! (JSON on stdin, see `quark_relay::prepare`).
 //! `quark-relay conversation`: whether a harness logged a conversation in a
 //! worker's folder (JSON on stdin, see `quark_relay::conversation`).
+//! `quark-relay dial [--core HOST:PORT] [--listen-port N] [--token-file P]`:
+//! a cloud node dials its core and serves the relay over that connection
+//! (see `quark_relay::dial`).
 //! `quark-relay version`: print the version.
 
-const USAGE: &str = "usage: quark-relay serve [--listen-port N] | quark-relay prepare | \
+const USAGE: &str =
+    "usage: quark-relay serve [--listen-port N] | quark-relay dial [--core HOST:PORT] \
+                     [--listen-port N] [--token-file PATH] | quark-relay prepare | \
                      quark-relay conversation | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -54,8 +59,39 @@ async fn main() {
                 std::process::exit(1);
             }
         }
+        Some("dial") => {
+            let mut cfg = quark_relay::dial::DialConfig {
+                core: None,
+                listen_port: 0,
+                token_file: std::path::PathBuf::from("/var/lib/quark/node-token"),
+                imds: std::env::var("QUARK_IMDS").unwrap_or_else(|_| "169.254.169.254:80".into()),
+            };
+            let mut it = args[1..].iter();
+            while let Some(flag) = it.next() {
+                let v = it.next().unwrap_or_else(|| fail());
+                match flag.as_str() {
+                    "--core" => cfg.core = Some(v.clone()),
+                    "--listen-port" => cfg.listen_port = v.parse().unwrap_or_else(|_| fail()),
+                    "--token-file" => cfg.token_file = v.into(),
+                    _ => fail(),
+                }
+            }
+            tracing_subscriber_init();
+            quark_relay::dial::run(cfg).await
+        }
         _ => fail(),
     }
+}
+
+/// Log to stderr; `dial` runs as a service whose journal keeps it.
+fn tracing_subscriber_init() {
+    let _ = tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .try_init();
 }
 
 fn fail() -> ! {

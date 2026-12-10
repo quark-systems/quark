@@ -21,7 +21,24 @@ type Conns = Arc<Mutex<HashMap<u32, mpsc::UnboundedSender<Vec<u8>>>>>;
 /// Serve one link: frames in on `input`, out on `output`, workers'
 /// connections accepted on `127.0.0.1:listen_port` (0 picks a free port).
 /// Returns when `input` ends, which is how the link closes.
-pub async fn serve<R, W>(mut input: R, output: W, listen_port: u16) -> std::io::Result<()>
+pub async fn serve<R, W>(input: R, output: W, listen_port: u16) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    serve_with(input, output, listen_port, None).await
+}
+
+/// What a dial-in relay does with a renewed node token.
+pub type OnToken = Box<dyn Fn(String) + Send + Sync>;
+
+/// [`serve`], also handing renewed node tokens to `on_token`.
+pub async fn serve_with<R, W>(
+    mut input: R,
+    output: W,
+    listen_port: u16,
+    on_token: Option<OnToken>,
+) -> std::io::Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin + Send + 'static,
@@ -92,6 +109,11 @@ where
             }
             Kind::Ping => {
                 let _ = tx.send(Frame::new(0, Kind::Pong, Vec::new()));
+            }
+            Kind::Token => {
+                if let (Some(f2), Ok(t)) = (&on_token, String::from_utf8(f.payload)) {
+                    f2(t);
+                }
             }
             _ => {}
         }

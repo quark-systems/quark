@@ -17,6 +17,7 @@
 //! that a machine is gone.
 
 pub mod boxd;
+pub mod ec2;
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -41,6 +42,11 @@ pub struct Capabilities {
     pub ssh: bool,
     /// Longest a machine may live, if the provider caps it.
     pub max_lifetime: Option<Duration>,
+    /// Machines dial their core instead of being reached through a
+    /// carrier: [`Backend::carrier`] refuses, and quarkd waits for the
+    /// machine's relay to knock (`quark_relay::dial`).
+    #[serde(default)]
+    pub dials_in: bool,
 }
 
 /// Where a machine is in its life.
@@ -94,6 +100,14 @@ pub struct MachineSpec {
     pub cpus: Option<u32>,
     /// Labels to find it by later, such as the Project and task it serves.
     pub labels: BTreeMap<String, String>,
+}
+
+/// Hands out the one-time nonce a dial-in machine knocks with on its first
+/// boot, or after a stop. The core records it before the backend puts it in
+/// the machine's user data.
+#[async_trait]
+pub trait Enrol: Send + Sync {
+    async fn nonce(&self, machine: &str) -> Result<String>;
 }
 
 /// Makes and manages worker machines.

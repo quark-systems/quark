@@ -18,7 +18,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Run the daemon (the default).
-    Serve(ServeArgs),
+    Serve(Box<ServeArgs>),
     /// Print the OpenAPI document for the /v1 API.
     Openapi,
     /// Copy the home's databases to <home>/backups/pre-<label> (the updater
@@ -325,6 +325,16 @@ struct ServeArgs {
     /// Core: the KMS key new secrets are encrypted with.
     #[arg(long, env = "QUARKD_KMS_KEY")]
     kms_key: Option<String>,
+    /// Core: where cloud nodes' relays dial in (docs/engine/remote-nodes.md).
+    #[arg(long, env = "QUARKD_NODE_LISTEN", default_value = "0.0.0.0:8444")]
+    node_listen: SocketAddr,
+    /// Core: the `host:port` nodes are told to dial.
+    #[arg(
+        long,
+        env = "QUARKD_NODE_ADDRESS",
+        default_value = "core.quark.internal:8444"
+    )]
+    node_address: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -349,6 +359,8 @@ impl ServeArgs {
             address: need(&self.address, "--address")?,
             region: need(&self.region, "--region")?,
             kms_key: self.kms_key.clone(),
+            node_listen: self.node_listen,
+            node_address: self.node_address.clone(),
         }))
     }
 }
@@ -401,7 +413,7 @@ fn widen_path() -> Vec<PathBuf> {
 
 async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let command = cli.command.unwrap_or(Command::Serve(cli.serve));
+    let command = cli.command.unwrap_or(Command::Serve(Box::new(cli.serve)));
     // The daemon also logs to <home>/logs, so a daemon the app launched
     // (whose stderr goes nowhere) still leaves a log to diagnose from.
     let log_dir = match &command {
@@ -516,6 +528,7 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Serve(args) => {
+            let args = *args;
             let remote = args.remote()?;
             let config = Config {
                 home: args.home.unwrap_or_else(config::default_home),

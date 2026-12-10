@@ -34,6 +34,9 @@ pub enum Kind {
     Close = 6,
     Ping = 7,
     Pong = 8,
+    /// quarkd → a node that dialled in: a renewed node token (UTF-8). Only
+    /// sent on dial-in links, whose relays know it.
+    Token = 9,
 }
 
 impl Kind {
@@ -47,6 +50,7 @@ impl Kind {
             6 => Kind::Close,
             7 => Kind::Ping,
             8 => Kind::Pong,
+            9 => Kind::Token,
             _ => return None,
         })
     }

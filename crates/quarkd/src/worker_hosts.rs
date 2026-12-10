@@ -29,6 +29,19 @@
 //!   region: nyc
 //!   vcpu: 4
 //! ```
+//!
+//! A core (`quarkd serve --role core`) can also run hosts on EC2 nodes in
+//! its data plane (`backend: ec2`, `docs/engine/remote-nodes.md`). Those
+//! dial in: the machine is launched or started with a one-time nonce, and
+//! the host connects when the node's relay knocks on the core's node
+//! listener instead of over a carrier.
+//!
+//! ```yaml
+//! # <home>/backends.yaml
+//! ec2:
+//!   launch_template: quark-node-dp1
+//!   family: m7g
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -38,6 +51,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use quark_backends::boxd::{self, Boxd, KeySource};
+use quark_backends::ec2::{self, Ec2};
 use quark_backends::{Backend, MachineSpec, MachineState};
 use quark_core::host::{Capacity, Health, Host, HostRegistry, Platform, RuntimeKind};
 use quark_core::{CoreError, HostId, ProjectId};
@@ -51,6 +65,8 @@ pub const HOSTS_FILE: &str = "hosts.yaml";
 pub const BACKENDS_FILE: &str = "backends.yaml";
 /// Where `quark-relay` is on a boxd machine, unless the host says.
 pub const BOXD_RELAY: &str = "/home/boxd/.quark/bin/quark-relay";
+/// Where `quark-relay` is on an EC2 node (the node image puts it there).
+pub const EC2_RELAY: &str = "/usr/local/bin/quark-relay";
 /// Where `quark-relay` is over SSH, from the login's home.
 pub const SSH_RELAY: &str = ".quark/bin/quark-relay";
 /// Where workers on a host reach quarkd, unless the host says.
@@ -128,6 +144,26 @@ pub struct HostConfig {
 pub struct BackendsFile {
     #[serde(default)]
     pub boxd: Option<BoxdSettings>,
+    #[serde(default)]
+    pub ec2: Option<Ec2Settings>,
+}
+
+/// EC2 nodes in a core's own data plane.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ec2Settings {
+    /// The launch template nodes start from (`lt-…` or its name).
+    pub launch_template: String,
+    /// Instance family a host's `cpus` picks a size in, such as `m7g`;
+    /// unset uses the template's type.
+    #[serde(default)]
+    pub family: Option<String>,
+    /// Stop with hibernation (the template must enable it).
+    #[serde(default)]
+    pub hibernate: bool,
+    /// The `aws` CLI, when not on quarkd's `PATH`.
+    #[serde(default)]
+    pub cli: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -197,6 +233,7 @@ impl HostConfig {
     fn relay(&self, reach: &Reach) -> String {
         self.relay.clone().unwrap_or_else(|| {
             match reach {
+                Reach::Machine { backend, .. } if backend == "ec2" => EC2_RELAY,
                 Reach::Machine { .. } => BOXD_RELAY,
                 Reach::Ssh(_) => SSH_RELAY,
             }
@@ -264,6 +301,21 @@ pub struct Wiring {
     /// host with none sleeps after its idle time, even with workers
     /// waiting in review there.
     pub busy: Arc<dyn Fn(&HostId) -> bool + Send + Sync>,
+    /// Set when this quarkd is a data plane's core: what EC2 nodes dial.
+    pub nodes: Option<NodeWiring>,
+}
+
+/// A core's side of dial-in nodes.
+#[derive(Clone)]
+pub struct NodeWiring {
+    /// The core's own signer, which mints node tokens.
+    pub issuer: quark_auth::Issuer,
+    pub data_plane: String,
+    pub region: String,
+    /// Where nodes' relays dial in.
+    pub listen: SocketAddr,
+    /// The `host:port` nodes are told to dial.
+    pub address: String,
 }
 
 /// Each connected host, as the supervisor launches workers there, and the
@@ -557,13 +609,63 @@ impl WorkerHosts {
             });
         let boxd_spec = backends.boxd.unwrap_or_default();
         let mut tasks = Vec::new();
+        let mut dial_ins = None;
+        let ec2: Option<Arc<dyn Backend>> = if file
+            .hosts
+            .iter()
+            .any(|h| h.backend.as_deref() == Some("ec2"))
+        {
+            let nodes = wiring
+                .nodes
+                .clone()
+                .context("EC2 hosts need quarkd to run as a core (--role core)")?;
+            let s = backends
+                .ec2
+                .clone()
+                .context("EC2 hosts need `ec2:` settings in backends.yaml")?;
+            let enrolments = Arc::new(crate::remote_nodes::Enrolments::open(home)?);
+            let backend = Arc::new(Ec2::new(
+                local.clone(),
+                enrolments.clone(),
+                ec2::Config {
+                    cli: s.cli.unwrap_or_else(|| "aws".into()),
+                    region: nodes.region.clone(),
+                    launch_template: s.launch_template,
+                    data_plane: nodes.data_plane.clone(),
+                    core: nodes.address.clone(),
+                    hibernate: s.hibernate,
+                    family: s.family,
+                },
+            ));
+            let waiting = Arc::new(crate::remote_nodes::DialIns::default());
+            let gate = Arc::new(crate::remote_nodes::Gate::new(
+                nodes.issuer.clone(),
+                &nodes.data_plane,
+                enrolments,
+                backend.clone(),
+                waiting.clone(),
+                upstream(wiring.upstream),
+            ));
+            let listener = tokio::net::TcpListener::bind(nodes.listen)
+                .await
+                .with_context(|| format!("binding the node listener {}", nodes.listen))?;
+            tracing::info!(addr = %listener.local_addr()?, "node listener up");
+            tasks.push(tokio::spawn(gate.serve(listener)));
+            dial_ins = Some(waiting);
+            Some(backend as Arc<dyn Backend>)
+        } else {
+            None
+        };
         for h in file.hosts {
             let reach = h.reach()?;
             let backend = match &reach {
                 Reach::Machine { backend, .. } if backend == "boxd" => boxd.clone(),
+                Reach::Machine { backend, .. } if backend == "ec2" => ec2.clone(),
                 Reach::Machine { backend, .. } => bail!("host {}: no backend {backend}", h.id),
                 Reach::Ssh(_) => None,
             };
+            let is_ec2 = matches!(&reach, Reach::Machine { backend, .. } if backend == "ec2");
+            let host_cpus = h.cpus;
             wiring.sessions.expect_host(h.id.clone());
             wiring.remotes.write().unwrap().insert(h.id.clone());
             wiring
@@ -580,7 +682,11 @@ impl WorkerHosts {
                         arch: String::new(),
                     },
                     capacity: Capacity {
-                        cpus: h.cpus.max(boxd_spec.vcpu.unwrap_or(0)),
+                        cpus: if is_ec2 {
+                            h.cpus
+                        } else {
+                            h.cpus.max(boxd_spec.vcpu.unwrap_or(0))
+                        },
                         memory_bytes: 0,
                         disk_bytes: 0,
                         max_workers: h.max_workers,
@@ -602,8 +708,17 @@ impl WorkerHosts {
                 reach,
                 host: h,
                 backend,
-                vcpu: boxd_spec.vcpu,
-                snapshot: boxd_spec.snapshot.clone(),
+                vcpu: if is_ec2 {
+                    (host_cpus > 0).then_some(host_cpus)
+                } else {
+                    boxd_spec.vcpu
+                },
+                snapshot: if is_ec2 {
+                    None
+                } else {
+                    boxd_spec.snapshot.clone()
+                },
+                dial_ins: dial_ins.clone(),
                 wiring: wiring.clone(),
                 local: local.clone(),
                 quark_home: home.to_path_buf(),
@@ -640,6 +755,9 @@ struct Connection {
     backend: Option<Arc<dyn Backend>>,
     vcpu: Option<u32>,
     snapshot: Option<String>,
+    /// Where dial-in machines' links wait, for a backend whose machines
+    /// dial in.
+    dial_ins: Option<Arc<crate::remote_nodes::DialIns>>,
     wiring: Wiring,
     local: Arc<dyn Exec>,
 }
@@ -843,6 +961,22 @@ impl Connection {
     async fn start_relay(&self) -> anyhow::Result<Arc<Link>> {
         if let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) {
             self.ensure_machine(b.as_ref(), machine).await?;
+            if b.capabilities().dials_in {
+                let waiting = self
+                    .dial_ins
+                    .as_ref()
+                    .context("this backend's machines dial in, but no node listener runs")?;
+                let link = waiting
+                    .wait(machine, READY_WAIT)
+                    .await
+                    .with_context(|| format!("machine {machine} did not dial in"))?;
+                if link.version() != RELAY_VERSION {
+                    // The node image carries its relay; a newer image
+                    // brings a newer one.
+                    tracing::info!(host = %self.host.id, have = link.version(), want = RELAY_VERSION, "node runs another relay version");
+                }
+                return Ok(link);
+            }
         }
         let command = vec![
             self.relay.clone(),
