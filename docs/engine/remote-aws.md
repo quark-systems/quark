@@ -1,6 +1,6 @@
 # Quark on AWS
 
-Status: templates and scripts written, 2026-12-10, and not yet deployed. They are linted offline (`cfn-lint`, `shellcheck`). Code: `deploy/aws/`. The pieces they run:
+Status: first stood up in us-west-2 on 2026-12-10: network, control plane, one data plane, the node image, the probe and the hibernation spike. Code: `deploy/aws/`. The pieces they run:
 - [the control plane](remote-control-plane.md)
 - [quarkd as a core](remote-core.md)
 - [cloud nodes](remote-nodes.md)
@@ -55,6 +55,7 @@ Every script reads its settings from the environment. Account ids, VPC ids and a
 export QUARK_AWS_PROFILE=<profile>          # required
 export QUARK_AWS_REGION=us-west-2            # default
 export QUARK_ADMIN_GITHUB_LOGIN=<login>      # the first admin
+export QUARK_LAUNCH_TAGS=Environment=dev,Service=quark   # if the account's policies require tags on new instances
 deploy/aws/scripts/up.sh all pilot           # or step by step:
 deploy/aws/scripts/up.sh network
 deploy/aws/scripts/up.sh control             # builds and pushes the image, makes the signing key
@@ -122,10 +123,24 @@ These are list prices in us-west-2, on demand. The fixed part is about $115 a mo
 
 A busy m8g.xlarge node costs about $0.18 an hour. A stopped node costs about $8 a month for its 100 GB of disk.
 
-## Still to prove (the AWS-6 spike)
+## What the first stand-up showed (the AWS-6 spike)
 
-These have not run against AWS yet:
-- **Hibernation:** a node with live tmux sessions hibernates and wakes with them (`NodeHibernate=true`). The test also checks that its user data can be replaced while it is hibernated. If it can't, the node gets back in on its expired token and the instance checks ([cloud nodes](remote-nodes.md)).
-- **Cold start:** how long a new node takes to run.
-- **Git through the NAT:** a clone and push of a test repository on github.com.
-- **Every template and script, end to end.**
+Run on 2026-12-10 in us-west-2 with an m8g.xlarge node:
+
+- **Cold start:** the core creates a node and the node dials in 15 to 30 seconds later.
+- **Hibernation works.** A node with a live tmux session hibernated in 16 seconds and was running again 18 seconds after the start call. Its boot time was unchanged, the session and its process were still there, and its relay was back on the core 2 seconds after resuming, on the token it already held. The node's user data can be replaced while it is hibernated.
+- **The default-deny probe:** all 16 flows as the table says, from a node and from the core. The load balancer is closed to nodes, not just answering 403, because it takes traffic only from CloudFront's origin addresses.
+- **Git through the NAT:** a shallow clone of a GitHub repository took about a second. Pushing needs a signed-in user and is part of the client test.
+- **A replaced core comes back whole.** Litestream restores its databases, and its registration, epoch and outstanding node nonces come back from `s3://<state>/remote/`, which a systemd path unit copies on every change.
+
+Things the account needed:
+
+- **Launch tags.** The account's service control policy refuses `RunInstances` without `Environment` and `Service` tags. `QUARK_LAUNCH_TAGS` puts up to two tags on every stack, the core and its volumes, every node (through `backends.yaml`), and the image builder.
+- **CloudFront's prefix list.** A VPC origin reaches the ALB from CloudFront's origin-facing addresses, not from inside the VPC, so the ALB's security group allows the `com.amazonaws.global.cloudfront.origin-facing` prefix list.
+- **Bash 3.2.** macOS ships bash 3.2, so the scripts avoid features that need newer versions.
+
+Bugs the stand-up found in the code, all fixed:
+
+- **The AWS CLI and `file:///dev/stdin`.** On Linux the CLI reads a parameter file twice, and a pipe is empty the second time. Input now goes through a private `mktemp` file (`quark_backends::aws_stdin_via_file`).
+- **User data.** `run-instances` input takes the text itself, and only `modify-instance-attribute` takes base64.
+- **Launch template versions.** Nodes launch from `$Latest`, because CloudFormation leaves `$Default` at the first version.
