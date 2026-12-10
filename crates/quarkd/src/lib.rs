@@ -260,6 +260,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                     let s = n.supervisor.clone();
                     Arc::new(move |h: &quark_core::HostId| s.busy_on(h))
                 },
+                workers: {
+                    let s = n.supervisor.clone();
+                    Arc::new(move |h: &quark_core::HostId| s.workers_on(h))
+                },
                 nodes: match (&config.remote, &core) {
                     (Some(r), Some((c, _))) => Some(worker_hosts::NodeWiring {
                         issuer: c.issuer().clone(),
