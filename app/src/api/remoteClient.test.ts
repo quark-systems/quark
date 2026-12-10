@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { daemonFetch, daemonUrl, setRemoteConnection, setTokenSource, socketUrl } from "./client";
+import { daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, setRemoteConnection, setTokenSource, socketUrl } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
@@ -48,5 +48,12 @@ describe("remote data plane requests", () => {
     setTokenSource(async () => ({ token: "a b", address: "https://dp.example.com", role: null, expires_in: 900 }));
     setRemoteConnection(conn, "https://dp.example.com");
     expect(await socketUrl("/v1/events?cursor=3")).toBe("wss://dp.example.com/v1/events?cursor=3&access_token=a%20b");
+  });
+
+  it("asks this computer's daemon about the app's updates while remote", () => {
+    setTokenSource(async () => ({ token: "t", address: "https://dp.example.com", role: null, expires_in: 900 }));
+    setRemoteConnection(conn, "https://dp.example.com");
+    expect(daemonUrl()).toBe("https://dp.example.com");
+    expect(localDaemonUrl()).toBe(DEFAULT_DAEMON);
   });
 });

@@ -120,8 +120,21 @@ export async function socketUrl(path: string): Promise<string> {
  * for a 202's body (a sent coordinator message's id and state).
  */
 export async function req<T>(method: string, path: string, body?: unknown, accepted = false): Promise<T> {
+  return reqAt<T>(daemon, method, path, body, accepted);
+}
+
+/**
+ * The daemon on this computer: the app's own updates (the app and QuarkBar) are this
+ * computer's, so they go there even while the app shows a cloud data plane.
+ */
+export function localDaemonUrl(): string { return remote ? DEFAULT_DAEMON : daemon; }
+export function localReq<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return reqAt<T>(localDaemonUrl(), method, path, body);
+}
+
+async function reqAt<T>(base: string, method: string, path: string, body?: unknown, accepted = false): Promise<T> {
   const raw = body instanceof Blob;
-  const r = await daemonFetch(daemon + path, {
+  const r = await daemonFetch(base + path, {
     method,
     headers: raw ? { "content-type": body.type || "application/octet-stream" }
       : body !== undefined ? { "content-type": "application/json" } : undefined,

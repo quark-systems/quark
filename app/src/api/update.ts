@@ -1,7 +1,7 @@
 // quarkd's updater (crates/quarkd/src/update.rs): what the feed offers, the download, and
 // installing or rolling back the whole Quark.app (quark-updater, update_install.rs).
 
-import { req } from "./client";
+import { localReq } from "./client";
 
 export type UpdateState =
   | "disabled" | "idle" | "checking" | "up_to_date" | "available"
@@ -45,10 +45,10 @@ export interface UpdateStatus {
 }
 
 export const updateApi = {
-  update: () => req<UpdateStatus>("GET", "/v1/update"),
-  checkUpdate: () => req<UpdateStatus>("POST", "/v1/update/check"),
-  downloadUpdate: () => req<UpdateStatus>("POST", "/v1/update/download"),
-  installUpdate: () => req<UpdateStatus>("POST", "/v1/update/install"),
-  rollBackUpdate: () => req<UpdateStatus>("POST", "/v1/update/rollback"),
-  putUpdateSettings: (s: UpdateSettings) => req<UpdateStatus>("PUT", "/v1/update/settings", s),
+  update: () => localReq<UpdateStatus>("GET", "/v1/update"),
+  checkUpdate: () => localReq<UpdateStatus>("POST", "/v1/update/check"),
+  downloadUpdate: () => localReq<UpdateStatus>("POST", "/v1/update/download"),
+  installUpdate: () => localReq<UpdateStatus>("POST", "/v1/update/install"),
+  rollBackUpdate: () => localReq<UpdateStatus>("POST", "/v1/update/rollback"),
+  putUpdateSettings: (s: UpdateSettings) => localReq<UpdateStatus>("PUT", "/v1/update/settings", s),
 };
