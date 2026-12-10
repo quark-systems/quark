@@ -80,7 +80,10 @@ artifacts() {
     -w /src rust:1-bookworm \
     cargo build --release --locked -p quarkd -p quark-relay --target-dir /src/target/aws-linux-arm64 >&2
   cp "$ROOT/target/aws-linux-arm64/release/quarkd" "$ROOT/target/aws-linux-arm64/release/quark-relay" "$dir/"
-  tar -C "$dir" -czf "$dir/quark.tar.gz" quarkd quark-relay
+  # Cargo in Docker on macOS can leave the binaries 0600; ship them 0755,
+  # owned by root, without macOS extended attributes.
+  chmod 0755 "$dir/quarkd" "$dir/quark-relay"
+  COPYFILE_DISABLE=1 tar -C "$dir" --uid 0 --gid 0 --no-xattrs -czf "$dir/quark.tar.gz" quarkd quark-relay
   aws s3 cp --only-show-errors "$dir/quark.tar.gz" "s3://$bucket/quark/quark-$tag-linux-arm64.tar.gz"
   aws s3 cp --only-show-errors "$dir/quark-relay" "s3://$bucket/quark/quark-relay-$tag-linux-arm64"
 

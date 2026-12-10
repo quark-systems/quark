@@ -384,9 +384,10 @@ Resources:
               dnf install -y -q git tmux jq
               install -d -m 0755 /opt/quark/bin
               aws s3 cp --only-show-errors "s3://${Artifacts}/${QuarkBundle}" /tmp/quark.tar.gz
-              tar -C /opt/quark/bin -xzf /tmp/quark.tar.gz
+              tar -C /opt/quark/bin --no-same-owner -xzf /tmp/quark.tar.gz
               aws s3 cp --only-show-errors "s3://${Artifacts}/${LitestreamBundle}" /tmp/litestream.tar.gz
-              tar -C /opt/quark/bin -xzf /tmp/litestream.tar.gz litestream
+              tar -C /opt/quark/bin --no-same-owner -xzf /tmp/litestream.tar.gz litestream
+              chmod 0755 /opt/quark/bin/*
               id quark >/dev/null 2>&1 || useradd --system --create-home --home-dir /var/lib/quark quark
               install -d -o quark -g quark -m 0700 /var/lib/quark/home
 

@@ -252,23 +252,25 @@ impl SecretsManager {
     }
 
     async fn run(&self, args: &[&str], stdin: Option<String>) -> Result<String, String> {
-        let mut cmd = tokio::process::Command::new(&self.bin);
-        cmd.args([
-            "--region",
-            &self.region,
-            "--output",
-            "json",
-            "secretsmanager",
-        ])
-        .args(args)
-        .stdin(if stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+        let mut argv: Vec<String> = [&self.bin, "--region", &self.region, "--output", "json"]
+            .into_iter()
+            .chain(["secretsmanager"])
+            .chain(args.iter().copied())
+            .map(String::from)
+            .collect();
+        if stdin.is_some() {
+            argv = quark_backends::aws_stdin_via_file(argv);
+        }
+        let mut cmd = tokio::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Secrets Manager is not reachable ({}: {e})", self.bin))?;
@@ -486,7 +488,8 @@ case "$verb" in
     [ -s "$f" ] || missing
     printf '{{"SecretString": "%s"}}' "$(cat "$f")" ;;
   put-secret-value|create-secret)
-    body=$(cat)
+    # Like the real CLI, read the input file (stdin arrives as a file).
+    body=$(cat "${{8#file://}}")
     id=$(printf '%s' "$body" | sed -n 's/.*"SecretId":"\([^"]*\)".*/\1/p')
     [ -n "$id" ] || id=$(printf '%s' "$body" | sed -n 's/.*"Name":"\([^"]*\)".*/\1/p')
     f="$store/$(key "$id")"

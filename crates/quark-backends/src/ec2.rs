@@ -98,6 +98,9 @@ impl Ec2 {
             "--output".into(),
             "json".into(),
         ]);
+        if stdin.is_some() {
+            argv = crate::aws_stdin_via_file(argv);
+        }
         let mut cmd = Cmd::new(argv).timeout(CALL_TIMEOUT);
         cmd.stdin = stdin;
         self.exec.run(&cmd).await

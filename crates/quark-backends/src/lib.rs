@@ -19,6 +19,28 @@
 pub mod boxd;
 pub mod ec2;
 
+/// Wraps an `aws` argv that reads `file:///dev/stdin` so the CLI reads a
+/// private temporary file instead. On Linux the AWS CLI reads a parameter
+/// file twice, and a pipe on `/dev/stdin` is empty the second time
+/// ("Invalid JSON received"). The input still never appears on a command
+/// line: `sh` copies stdin into a `mktemp` file (0600), points the argument
+/// at it, and removes it when the call ends.
+pub fn aws_stdin_via_file(argv: Vec<String>) -> Vec<String> {
+    const SCRIPT: &str = r#"f=$(mktemp) || exit 1
+trap 'rm -f "$f"' EXIT
+cat > "$f" || exit 1
+for a; do
+  shift
+  if [ "$a" = file:///dev/stdin ]; then set -- "$@" "file://$f"; else set -- "$@" "$a"; fi
+done
+"$@""#;
+    ["sh", "-c", SCRIPT, "aws-input"]
+        .into_iter()
+        .map(String::from)
+        .chain(argv)
+        .collect()
+}
+
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -140,4 +162,43 @@ pub trait Backend: Send + Sync {
     /// stdout joined to the caller's, for as long as it runs: the carrier
     /// `quark-relay` is started over.
     async fn carrier(&self, name: &str, command: &[String]) -> Result<Cmd>;
+}
+
+#[cfg(test)]
+mod aws_stdin_tests {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    #[test]
+    fn stdin_reaches_the_command_as_a_file_that_is_then_removed() {
+        // Stands in for the AWS CLI: reads the file it was pointed at twice,
+        // which a pipe on /dev/stdin could not survive, and prints its path.
+        let fake = r#"p="${1#file://}"; cat "$p" >/dev/null; cat "$p"; echo; echo "$p""#;
+        let argv = super::aws_stdin_via_file(
+            ["sh", "-c", fake, "fake-aws", "file:///dev/stdin"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        );
+        let mut child = Command::new(&argv[0])
+            .args(&argv[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"SecretString":"s"}"#)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        let mut lines = text.lines();
+        assert_eq!(lines.next(), Some(r#"{"SecretString":"s"}"#));
+        let path = lines.next().unwrap();
+        assert!(!path.contains("/dev/stdin"));
+        assert!(!std::path::Path::new(path).exists(), "{path} left behind");
+    }
 }
