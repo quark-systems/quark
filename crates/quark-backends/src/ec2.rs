@@ -159,10 +159,15 @@ impl Ec2 {
     }
 
     /// The user data a node boots with: whom to dial, and a fresh nonce.
+    /// The user data a node reads: plain text. `run-instances` takes it
+    /// as is (the CLI base64-encodes it), while `modify-instance-attribute`
+    /// takes a blob, which the CLI wants base64-encoded in its JSON input.
     async fn user_data(&self, name: &str) -> Result<String> {
         let nonce = self.enrol.nonce(name).await?;
-        let text = format!("#quark-node\nCORE={}\nNONCE={nonce}\n", self.config.core);
-        Ok(base64::engine::general_purpose::STANDARD.encode(text))
+        Ok(format!(
+            "#quark-node\nCORE={}\nNONCE={nonce}\n",
+            self.config.core
+        ))
     }
 
     fn instance_type(&self, cpus: Option<u32>) -> Option<String> {
@@ -307,7 +312,8 @@ impl Backend for Ec2 {
                 // fresh nonce, since the last one was spent.
                 let input = json!({
                     "InstanceId": i.id,
-                    "UserData": {"Value": self.user_data(name).await?},
+                    "UserData": {"Value": base64::engine::general_purpose::STANDARD
+                        .encode(self.user_data(name).await?)},
                 });
                 self.call_with("modify-instance-attribute", &input).await?;
                 self.cli(&["ec2", "start-instances", "--instance-ids", &i.id], None)
@@ -595,9 +601,9 @@ mod tests {
         let input: Value = serde_json::from_slice(run.stdin.as_ref().unwrap()).unwrap();
         assert_eq!(input["InstanceType"], "m7g.xlarge");
         assert_eq!(input["LaunchTemplate"]["LaunchTemplateName"], "quark-node");
-        let ud = base64::engine::general_purpose::STANDARD
-            .decode(input["UserData"].as_str().unwrap())
-            .unwrap();
+        // Plain text: the CLI encodes it once (sent encoded, a node would
+        // read base64 back from the metadata service).
+        let ud = input["UserData"].as_str().unwrap().as_bytes().to_vec();
         assert_eq!(
             String::from_utf8(ud).unwrap(),
             "#quark-node\nCORE=core.quark.internal:8444\nNONCE=secret-nonce\n"
@@ -652,6 +658,21 @@ mod tests {
             .position(|l| l.contains("start-instances"))
             .unwrap();
         assert!(modify < start);
+        let modify = fake
+            .seen
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|c| c.argv.contains(&"modify-instance-attribute".to_string()))
+            .cloned()
+            .unwrap();
+        let input: Value = serde_json::from_slice(modify.stdin.as_ref().unwrap()).unwrap();
+        let ud = base64::engine::general_purpose::STANDARD
+            .decode(input["UserData"]["Value"].as_str().unwrap())
+            .unwrap();
+        assert!(String::from_utf8(ud)
+            .unwrap()
+            .starts_with("#quark-node\nCORE="));
     }
 
     #[tokio::test]
