@@ -6,7 +6,7 @@
 //!
 //! - **A node token** the core minted earlier: signed with the core's key,
 //!   audience this data plane, kind `node`, and bound to the knocking
-//!   instance.
+//!   instance, which must also pass the instance checks below.
 //! - **A one-time nonce** from [`Enrolments`], issued for one machine just
 //!   before the backend launched or started it and written into its user
 //!   data. The instance must carry that machine's `Name` tag and this data
@@ -356,6 +356,9 @@ impl Gate {
                     if c.instance.as_deref() != Some(knock.instance.as_str()) {
                         return Err("the node token is for another instance".into());
                     }
+                    // Workers on the node can read its token; checking the
+                    // address makes a copy useless anywhere else.
+                    self.check_instance(&knock.instance, &c.sub, peer).await?;
                     // A wake wrote a nonce the node did not need; it must
                     // not stay usable from the node.
                     self.enrolments.forget(&c.sub);
@@ -500,7 +503,8 @@ mod tests {
         let out = link.exec(&Cmd::new(["echo", "up"])).await.unwrap();
         assert_eq!(out.stdout_str().trim(), "up");
 
-        // The token it got opens the door next time; the nonce does not.
+        // The token it got opens the door next time, from the node's own
+        // address; the nonce does not.
         let token = a.token.unwrap();
         assert!(!knock(f.addr, by_nonce(&n)).await.ok);
         let again = Knock {
