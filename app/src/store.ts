@@ -304,6 +304,11 @@ function commit(next: AppState) {
 function set(patch: Partial<AppState>) { commit({ ...state, ...patch }); }
 
 export function getState() { return state; }
+/** Calls `l` (at most once a frame) after the state changes. Returns an unsubscribe. */
+export function subscribe(l: () => void): () => void {
+  listeners.add(l);
+  return () => { listeners.delete(l); };
+}
 export function useStore<T>(sel: (s: AppState) => T): T {
   return useSyncExternalStore(
     (l) => { listeners.add(l); return () => listeners.delete(l); },

@@ -1,0 +1,63 @@
+//! The connection list shared with QuarkBar (crates/quark-client `Store`):
+//! `connections.json` in Application Support, no secrets in it. The webview
+//! reads and writes it through these commands and hears `connections-changed`
+//! when any app on this computer changes it.
+
+use quark_client::store::ConnectionState;
+use quark_client::{Connection, Store};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub const CHANGED: &str = "connections-changed";
+
+/// Keeps the folder watcher alive for the app's lifetime.
+pub struct Watch(#[allow(dead_code)] Option<notify::RecommendedWatcher>);
+
+/// Watches the store's folder and tells every window when the list changes.
+pub fn watch(app: &AppHandle) {
+    use notify::{RecursiveMode, Watcher};
+    let store = app.state::<Store>();
+    let dir = store.dir().to_path_buf();
+    let _ = std::fs::create_dir_all(&dir);
+    let handle = app.clone();
+    let watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        let Ok(ev) = res else { return };
+        if ev.paths.iter().any(|p| {
+            p.file_name()
+                .is_some_and(|n| n == quark_client::store::FILE)
+        }) {
+            let _ = handle.emit(CHANGED, ());
+        }
+    })
+    .and_then(|mut w| w.watch(&dir, RecursiveMode::NonRecursive).map(|_| w));
+    if let Err(e) = &watcher {
+        eprintln!("connections: not watching {}: {e}", dir.display());
+    }
+    app.manage(Watch(watcher.ok()));
+}
+
+#[tauri::command]
+pub fn connections_list(store: tauri::State<'_, Store>) -> Result<Vec<Connection>, String> {
+    store.list().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn connections_upsert(
+    store: tauri::State<'_, Store>,
+    connection: Connection,
+) -> Result<(), String> {
+    store.upsert(connection).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn connections_set_state(
+    store: tauri::State<'_, Store>,
+    id: String,
+    state: ConnectionState,
+) -> Result<bool, String> {
+    store.set_state(&id, state).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub fn connections_remove(store: tauri::State<'_, Store>, id: String) -> Result<bool, String> {
+    store.remove(&id).map_err(|e| e.to_string())
+}

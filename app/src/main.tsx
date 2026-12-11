@@ -3,15 +3,24 @@ import { createRoot } from "react-dom/client";
 import "./tailwind.css";
 import "./styles.css";
 import { App } from "./App";
-import { start, getState } from "./store";
+import { start, getState, subscribe } from "./store";
 import { terminalText } from "./terminal";
 import { initTheme } from "./theme";
 import { initRemote } from "./remote";
-import { initConnections } from "./connections";
+import { initConnections, reportConnectionState } from "./connections";
+import { connectionKind } from "./api/client";
 
 initTheme();
 initRemote();
 initConnections();
+// What this window sees of its connection, for QuarkBar and the other windows.
+subscribe(() => {
+  const s = getState();
+  const signIn = connectionKind() !== "local";
+  if (s.authExpired) reportConnectionState({ signed_in: false });
+  else if (s.asleep) reportConnectionState({ asleep: true });
+  else if (s.connected) reportConnectionState({ asleep: false, last_error: null, ...(signIn ? { signed_in: true } : {}) });
+});
 void start();
 // Automation handle for the end-to-end tests.
 (window as any).__quark = { getState, terminalText };

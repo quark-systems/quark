@@ -63,4 +63,31 @@ describe("connections", () => {
     expect(listConnections().map((c) => c.id)).toEqual(["local"]);
     expect(s.getItem(scopedKey("draft.x", id))).toBeNull();
   });
+
+  it("in the desktop app, shares the list with QuarkBar through the shell", async () => {
+    stubStorage();
+    const shared = [{ id: "cloud:https://cp|dp1", kind: "cloud", name: "pilot", address: "https://pilot", control: "https://cp", cluster: "dp1",
+      last_used: "2026-12-09T00:00:00Z", state: { signed_in: true } }];
+    const calls: [string, Record<string, unknown> | undefined][] = [];
+    const invoke = vi.fn(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push([cmd, args]);
+      return cmd === "connections_list" ? shared : null;
+    });
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke }, addEventListener: () => {} });
+    vi.doMock("@tauri-apps/api/event", () => ({ listen: async () => () => {} }));
+    const { initConnections, listConnections, onConnectionsChanged, reportConnectionState } = await import("./connections");
+    const seen = vi.fn();
+    onConnectionsChanged(seen);
+    initConnections();
+    await vi.waitFor(() => expect(calls.some(([c]) => c === "connections_upsert")).toBe(true));
+    // QuarkBar's Cluster is listed beside this window's own connection, which was added to the shared list.
+    expect(listConnections().map((c) => c.id).sort()).toEqual(["cloud:https://cp|dp1", "local"]);
+    expect(calls.find(([c]) => c === "connections_upsert")![1]).toMatchObject({ connection: { id: "local", kind: "local" } });
+    expect(seen).toHaveBeenCalled();
+    // What this window sees is shared once, not on every repeat.
+    reportConnectionState({ asleep: true });
+    reportConnectionState({ asleep: true });
+    expect(calls.filter(([c]) => c === "connections_set_state")).toHaveLength(1);
+    expect(listConnections().find((c) => c.id === "local")?.state?.asleep).toBe(true);
+  });
 });
