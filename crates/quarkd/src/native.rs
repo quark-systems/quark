@@ -78,7 +78,17 @@ impl NativeSupervision {
             .with_context(|| format!("starting the PTY supervisor ({})", ptyd.display()))?;
         // The supervisor may be one an older quarkd started before an update.
         match sessions.hello().await {
-            Ok(h) if h.protocol == quark_sessions::pty::PROTOCOL => {}
+            Ok(h)
+                if h.protocol == quark_sessions::pty::PROTOCOL
+                    && h.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) => {}
+            // Same protocol, older build: it keeps the environment and limits
+            // it started with, and lacks fixes made since, until restarted.
+            Ok(h) if h.protocol == quark_sessions::pty::PROTOCOL => tracing::warn!(
+                version = h.version.as_deref().unwrap_or("unknown"),
+                ours = env!("CARGO_PKG_VERSION"),
+                "the PTY supervisor is from another build; workers start with its \
+                 environment until it restarts (stop it when no workers run)"
+            ),
             Ok(h) => tracing::info!(
                 protocol = h.protocol,
                 ours = quark_sessions::pty::PROTOCOL,

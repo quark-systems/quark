@@ -183,6 +183,14 @@ pub trait Harness: Send + Sync {
         None
     }
 
+    /// The harness's other sign-in variables, which a key launch clears so
+    /// that a stale value inherited from the daemon or the PTY supervisor
+    /// cannot override or conflict with the key (Bob refuses to start when
+    /// `BOBSHELL_API_KEY` and `BOB_API_KEY` differ).
+    fn other_key_envs(&self) -> Vec<&str> {
+        Vec::new()
+    }
+
     /// The variable a key account's team is passed in, for a launch flag.
     fn team_env(&self) -> Option<&str> {
         None

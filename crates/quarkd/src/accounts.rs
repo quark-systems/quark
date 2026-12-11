@@ -1343,6 +1343,13 @@ fn account_env(
             key_env,
             &key_service(id),
         )];
+        // Empty, so an inherited value of another sign-in variable is
+        // neither used nor checked against the key.
+        env.extend(
+            h.other_key_envs()
+                .into_iter()
+                .map(|v| (v.to_string(), String::new())),
+        );
         if let (Some(var), Some(team)) = (h.team_env(), team_id) {
             env.push((var.into(), team.into()));
         }

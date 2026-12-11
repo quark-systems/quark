@@ -156,3 +156,47 @@ async fn refuses_bad_specs() {
         Err(CoreError::NotFound(_))
     ));
 }
+
+/// A viewer that leaves a quiet session is let go at the next heartbeat; a
+/// [`PtyClient`] that stays (with its side shut down, as every client's is)
+/// keeps streaming and never sees a heartbeat.
+#[tokio::test]
+async fn a_quiet_session_lets_go_of_viewers_that_left() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("ptyd.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let sup = PtySupervisor::new();
+    tokio::spawn(serve_with(listener, sup.clone(), Duration::from_millis(50)));
+    // Silent until told otherwise.
+    let info = sup.create(&spec(&["/bin/sh"])).await.unwrap();
+
+    // Viewers that attach and go away, as a closed terminal or a restarted
+    // quarkd does.
+    for _ in 0..5 {
+        let mut s = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        s.write_all(format!("{{\"op\":\"attach\",\"id\":\"{}\"}}\n", info.id.0).as_bytes())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(s).lines();
+        lines.next_line().await.unwrap().unwrap();
+    }
+    let client = PtyClient::new(&socket);
+    let mut stream = client.attach(&info.id).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while sup.viewers(&info.id).unwrap() != 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("viewers that left are let go");
+
+    // Well past several heartbeats, the client that stayed still streams.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(sup.viewers(&info.id).unwrap(), 1);
+    let mut screen = vt100::Parser::new(10, 40, 0);
+    client.input(&info.id, b"echo still-here\n").await.unwrap();
+    read_until(&mut stream, &mut screen, "still-here").await;
+    sup.kill(&info.id).await.unwrap();
+}

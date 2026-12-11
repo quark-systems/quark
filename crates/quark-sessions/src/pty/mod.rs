@@ -38,7 +38,7 @@ use tokio::sync::broadcast;
 use crate::stream::{Chunk, Viewer, CHANNEL};
 pub use client::{PtyClient, PtydHello};
 pub use proto::PROTOCOL;
-pub use serve::serve;
+pub use serve::{serve, serve_with, HEARTBEAT};
 
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -63,6 +63,8 @@ pub async fn run_daemon(socket: &Path) -> std::io::Result<()> {
     // Nothing answered, so a socket file left here belongs to a dead one.
     let _ = std::fs::remove_file(socket);
     let listener = tokio::net::UnixListener::bind(socket)?;
+    let (before, after) = crate::limits::raise_open_file_limit();
+    tracing::info!(?before, ?after, "open-file limit");
     serve(listener, PtySupervisor::new()).await
 }
 
@@ -113,6 +115,11 @@ impl Session {
 impl PtySupervisor {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// How many viewers are attached to `id`.
+    pub fn viewers(&self, id: &SessionId) -> Result<usize> {
+        Ok(self.get(id)?.tx.receiver_count())
     }
 
     fn get(&self, id: &SessionId) -> Result<Arc<Session>> {
