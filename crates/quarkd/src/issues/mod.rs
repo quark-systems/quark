@@ -136,6 +136,10 @@ pub trait IssueProvider: Send + Sync {
     async fn link(&self, id: &str, kind: IssueLinkKind, to: &str) -> Result<(), IssueError>;
 
     async fn unlink(&self, id: &str, to: &str) -> Result<(), IssueError>;
+
+    /// Drops what the provider keeps in memory (its last listing), when
+    /// the tracker says something changed.
+    fn forget(&self) {}
 }
 
 /// Finds each Project's provider.

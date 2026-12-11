@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark hears about changes made in a Project's external tracker. It reads the tracker every two
+  minutes, and on a Quark Cluster the tracker can call `POST /v1/hooks/issues/{project}` instead:
+  Settings › Issue tracking › Webhook (`POST /v1/projects/{id}/issue-tracking:hook`) makes the
+  signing secret, kept in the Keychain, and says what to set up in GitHub, Jira or Linear. The
+  hook needs no sign-in; a request without the Project's signature gets 404. Either way clients
+  get `beads.changed` with op `tracker`.
+
 - A Project can keep its issues in one Linear team (Settings › Issue tracking: team key and a
   Linear API key, kept in the Keychain via `PUT`/`DELETE /v1/projects/{id}/linear-token`, else
   `LINEAR_API_KEY`). Ids are Linear identifiers (`ENG-12`); status follows workflow state types

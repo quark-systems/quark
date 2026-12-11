@@ -86,12 +86,15 @@ fn harness_with(auto_setup: bool) -> Harness {
         store: store.clone(),
         engine: engine.clone(),
         harnesses: harnesses.clone(),
-        accounts: Arc::new(quarkd::accounts::Accounts::new(
-            store.clone(),
-            harnesses,
-            Arc::new(quarkd::accounts::StubQuota::new()),
-            &["CLAUDE_CONFIG_DIR"],
-        )),
+        accounts: Arc::new(
+            quarkd::accounts::Accounts::new(
+                store.clone(),
+                harnesses,
+                Arc::new(quarkd::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )
+            .with_secrets(Arc::new(quarkd::secrets::MemorySecrets::new())),
+        ),
         sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
         layout: Layout::new(home.path()).with_user_memory(Some(home.path().join("shared"))),
         chat: chat.clone(),
@@ -112,7 +115,9 @@ fn harness_with(auto_setup: bool) -> Harness {
     };
     Harness {
         home,
-        app: api::router(state.clone()),
+        app: api::router(state.clone()).layer(axum::Extension(Arc::new(
+            quarkd::runtime::DaemonRuntime::default(),
+        ))),
         state,
         projector: Projector::new(store.clone(), engine.clone())
             .with_session_roots(Default::default()),
@@ -1365,4 +1370,57 @@ async fn a_project_tracks_its_issues_in_linear() {
     let (status, list) = call(&h.app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
     assert_eq!(status, StatusCode::OK, "{list}");
     assert_eq!(list, json!([]));
+
+    // Linear calls the Project's webhook, signed with its hook secret.
+    let event = br#"{"action":"update","type":"Issue"}"#;
+    let post = |sig: Option<String>| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/v1/hooks/issues/{pid}"))
+            .header("content-type", "application/json");
+        if let Some(sig) = sig {
+            req = req.header("linear-signature", sig);
+        }
+        h.app
+            .clone()
+            .oneshot(req.body(Body::from(&event[..])).unwrap())
+    };
+    let sign = |secret: &str| {
+        use hmac::{Hmac, Mac};
+        let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(event);
+        mac.finalize()
+            .into_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    // No hook made yet: nothing is here.
+    let res = post(Some(sign("guess"))).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    let (status, hook) = call(&h.app, "POST", &format!("{uri}:hook"), None).await;
+    assert_eq!(status, StatusCode::OK, "{hook}");
+    assert_eq!(hook["path"], format!("/v1/hooks/issues/{pid}"));
+    assert!(hook["how"].as_str().unwrap().contains("ENG team"), "{hook}");
+    let secret = hook["secret"].as_str().unwrap();
+    assert_eq!(secret.len(), 64);
+    assert_eq!(post(None).await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        post(Some(sign("guess"))).await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
+    let tracker_changes = || {
+        h.store
+            .events_after(0, 10_000)
+            .unwrap()
+            .into_iter()
+            .filter(|e| e.event_type.as_str() == "beads.changed" && e.payload["op"] == "tracker")
+            .count()
+    };
+    let before = tracker_changes();
+    assert_eq!(
+        post(Some(sign(secret))).await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(tracker_changes(), before + 1, "the hook announces a change");
 }

@@ -157,6 +157,12 @@ impl HostedAuth {
 }
 
 async fn check(mut req: Request, next: Next, verifier: &OidcVerifier) -> Response {
+    // A tracker's webhook carries its own signature, not a sign-in.
+    if req.method() == axum::http::Method::POST
+        && req.uri().path().starts_with(crate::api::ISSUE_HOOK_PATH)
+    {
+        return next.run(req).await;
+    }
     let name =
         HeaderName::from_bytes(verifier.config.header.as_bytes()).expect("checked when parsed");
     let raw = req

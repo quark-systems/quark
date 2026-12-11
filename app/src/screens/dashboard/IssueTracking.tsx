@@ -2,7 +2,7 @@
 // Beads database) or one external tracker; decisions and memory stay in Beads either way. Changing
 // it moves the open issues once (preview first), then the Project keeps them in the new place.
 import React, { useEffect, useState } from "react";
-import { api, IssueMigrationReport, IssueProviderKind, IssueTracking as Tracking, IssueTrackingStatus, JiraMappedStatus, NotAvailable, Project, ProjectCredentials } from "../../api";
+import { api, IssueHook, IssueMigrationReport, IssueProviderKind, IssueTracking as Tracking, IssueTrackingStatus, JiraMappedStatus, NotAvailable, Project, ProjectCredentials } from "../../api";
 import { KeptToken } from "../../components/KeptToken";
 import { githubRepo } from "../../issues";
 import { ago, errText } from "../../util";
@@ -112,6 +112,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
           <span className={status.health.ok ? "" : "bad"} data-testid="issue-tracking-health">Checked {ago(status.health.checked_at)}: {status.health.message}</span>
         </FieldHint>
       )}
+      {current.provider !== "builtin" && <Webhook pid={pid} />}
       {done && (
         <FieldHint>
           <span data-testid="issue-tracking-done">{summary(done)}</span>
@@ -241,6 +242,37 @@ const TOKENS = {
     hint: "Create a personal API key in Linear's security settings. Quark's writes go as the key's owner.",
   },
 };
+
+/** Quark reads an external tracker every two minutes; on a Quark Cluster a webhook shows changes at once. */
+function Webhook({ pid }: { pid: string }) {
+  const [hook, setHook] = useState<IssueHook | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const make = async () => {
+    setBusy(true); setErr(null);
+    try { setHook(await api.makeIssueHook(pid)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  return (
+    <Disclosure summary="Webhook">
+      <div className="flex flex-col gap-2" data-testid="issue-tracking-webhook">
+        <FieldHint>Quark reads the tracker every two minutes. On a Quark Cluster, a webhook from the tracker shows changes at once. Making a new secret replaces the old one.</FieldHint>
+        {hook && (
+          <div className="flex flex-col gap-1">
+            <Field label="Path"><TextInput mono readOnly value={hook.path} data-testid="issue-tracking-webhook-path" /></Field>
+            <Field label="Secret (shown once)"><TextInput mono readOnly value={hook.secret} data-testid="issue-tracking-webhook-secret" /></Field>
+            <FieldHint><span data-testid="issue-tracking-webhook-how">{hook.how}</span></FieldHint>
+          </div>
+        )}
+        {err && <FormError>{err}</FormError>}
+        <div>
+          <Button kind="quiet" onClick={() => void make()} disabled={busy} data-testid="issue-tracking-webhook-make">
+            {busy ? "Making…" : hook ? "Make another secret" : "Make webhook secret"}
+          </Button>
+        </div>
+      </div>
+    </Disclosure>
+  );
+}
 
 /** The token Quark signs in to Jira or Linear with, kept in the Keychain. */
 function TrackerToken({ pid, kind }: { pid: string; kind: keyof typeof TOKENS }) {

@@ -521,6 +521,10 @@ fn wanted_labels(current: &[String], patch: &IssuePatch, issue_type: Option<&str
 
 #[async_trait]
 impl IssueProvider for LinearIssues {
+    fn forget(&self) {
+        self.forget_listing();
+    }
+
     fn kind(&self) -> IssueProviderKind {
         IssueProviderKind::Linear
     }

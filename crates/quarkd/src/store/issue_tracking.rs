@@ -25,6 +25,22 @@ impl Store {
         }
     }
 
+    /// Every Project that keeps its issues in an external tracker.
+    pub fn external_issue_tracking(&self) -> Result<Vec<(String, IssueTracking)>> {
+        let rows: Vec<(String, String)> = self.read(|c| {
+            let mut st = c.prepare("SELECT project_id, settings FROM issue_tracking")?;
+            let rows = st
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(pid, s)| Some((pid, serde_json::from_str::<IssueTracking>(&s).ok()?)))
+            .filter(|(_, t)| !t.is_builtin())
+            .collect())
+    }
+
     /// Sets where the Project keeps its issues; built in removes the row.
     pub fn set_issue_tracking(&self, project_id: &str, t: &IssueTracking) -> Result<()> {
         let settings = serde_json::to_string(t)
