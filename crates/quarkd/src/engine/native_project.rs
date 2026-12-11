@@ -233,11 +233,33 @@ impl ProjectSetup {
         }
         let roots = roots_for(&self.roots, account_env);
         let format = SessionFormat::for_harness(&manifest.id).unwrap_or(SessionFormat::Claude);
+        let log = match wiring {
+            Wiring::Bob => None,
+            _ => locate(format, &ws.root, &roots),
+        };
         let earlier = match wiring {
             // Bob keeps its conversations in its database, not a log file.
             Wiring::Bob => quark_dispatch::local::bob::has_task(&self.bob_db(), &ws.root, None),
-            _ => locate(format, &ws.root, &roots).is_some(),
+            _ => log.is_some(),
         };
+        if let (true, Wiring::Kiro, Some(log), Some(model)) =
+            (resume, wiring, &log, launch_model(manifest, agent))
+        {
+            // A refusal moves a Kiro conversation to a fallback model for
+            // good, and a resume replays that over `--model`: the
+            // coordinator would run on the fallback after every relaunch.
+            match quark_transcript::drop_model_fallbacks(log) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!(
+                    project = %ws.project_id, %model, dropped = n,
+                    "cleared Kiro's model fallback so the coordinator resumes on its chosen model"
+                ),
+                Err(e) => tracing::warn!(
+                    project = %ws.project_id, error = %e,
+                    "could not clear Kiro's model fallback; the coordinator may resume on it"
+                ),
+            }
+        }
         if resume && !earlier {
             return Err(EngineError::Invalid(format!(
                 "the coordinator of {} has no earlier conversation to resume",
@@ -423,12 +445,8 @@ fn launch_argv(
             )));
         }
     }
-    let model = match m.models.selection.as_str() {
-        "automatic" | "none" => None,
-        _ => agent.model.clone().or_else(|| m.models.default.clone()),
-    };
     let vars = LaunchVars {
-        model,
+        model: launch_model(m, agent),
         effort: agent.effort.clone(),
         prompt: None,
         prompt_file: None,
@@ -533,6 +551,15 @@ fn launch_argv(
     }
     argv.extend(harness);
     Ok(argv)
+}
+
+/// The model the launch names: the agent's, or the harness's default, unless
+/// the harness picks its own.
+fn launch_model(m: &HarnessManifest, agent: &AgentConfig) -> Option<String> {
+    match m.models.selection.as_str() {
+        "automatic" | "none" => None,
+        _ => agent.model.clone().or_else(|| m.models.default.clone()),
+    }
 }
 
 fn launch_env(
