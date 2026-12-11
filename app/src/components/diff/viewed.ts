@@ -4,20 +4,21 @@
 import { useCallback, useMemo, useState } from "react";
 import type { DiffFile } from "./model";
 import { changeSignature } from "./fileTree";
+import { scopedKey } from "../../connections";
 
-const PREFIX = "quark.viewed.";
+const key_ = (key: string) => scopedKey(`viewed.${key}`);
 type Marks = Record<string, string>; // path -> change signature when marked
 
 function read(key: string): Marks {
   try {
-    const v = JSON.parse(localStorage.getItem(PREFIX + key) ?? "{}");
+    const v = JSON.parse(localStorage.getItem(key_(key)) ?? "{}");
     return v && typeof v === "object" && !Array.isArray(v) ? v : {};
   } catch { return {}; }
 }
 function write(key: string, marks: Marks) {
   try {
-    if (Object.keys(marks).length) localStorage.setItem(PREFIX + key, JSON.stringify(marks));
-    else localStorage.removeItem(PREFIX + key);
+    if (Object.keys(marks).length) localStorage.setItem(key_(key), JSON.stringify(marks));
+    else localStorage.removeItem(key_(key));
   } catch { /* storage unavailable */ }
 }
 

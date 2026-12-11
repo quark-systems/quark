@@ -15,6 +15,7 @@ import { type Project } from "../api";
 import { go } from "../nav";
 import { useCapabilities } from "../store";
 import { Fit, Menu, type MenuAction, type MenuGroup } from "../ui";
+import { scopedKey } from "../connections";
 
 export type DesktopAppId = "vscodium" | "finder";
 
@@ -123,7 +124,7 @@ export function projectFolders(project: Pick<Project, "workspace_path" | "repos"
   ];
 }
 
-const folderKey = (projectId: string) => `quark.openInFolder.${projectId}`;
+const folderKey = (projectId: string) => scopedKey(`openInFolder.${projectId}`);
 
 export function readLastFolder(projectId: string): string | null {
   try { return localStorage.getItem(folderKey(projectId)); } catch { return null; }
