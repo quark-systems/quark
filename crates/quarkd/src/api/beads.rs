@@ -326,16 +326,21 @@ pub async fn put_issue_tracking(
     if current == wanted {
         return get_issue_tracking(State(state), Path(id)).await;
     }
-    let open = match issues.provider(&id).list().await {
-        Ok(all) => all
-            .iter()
-            .filter(|i| {
-                i.status != "closed" && i.issue_type != "decision" && i.issue_type != "gate"
-            })
-            .count(),
-        // A built-in Project without its Beads database has nothing to move.
-        Err(IssueError::Missing(_)) if current.is_builtin() => 0,
-        Err(e) => return Err(e.into()),
+    // Other settings for the same tracker (a status mapping) move nothing.
+    let open = if current.same_place(&wanted) {
+        0
+    } else {
+        match issues.provider(&id).list().await {
+            Ok(all) => all
+                .iter()
+                .filter(|i| {
+                    i.status != "closed" && i.issue_type != "decision" && i.issue_type != "gate"
+                })
+                .count(),
+            // A built-in Project without its Beads database has nothing to move.
+            Err(IssueError::Missing(_)) if current.is_builtin() => 0,
+            Err(e) => return Err(e.into()),
+        }
     };
     if open > 0 {
         return Err(ApiError::new(

@@ -5824,6 +5824,104 @@
         }
       }
     },
+    "/v1/projects/{id}/jira-token": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Keep the Atlassian API token Quark uses for the Project's Jira issues,\nreplacing any earlier one. It belongs to the account named in the\nProject's Jira issue tracking.",
+        "operationId": "set_jira_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not one word, or the Keychain refused it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Forget the Project's Jira token, from the Keychain too.",
+        "operationId": "clear_jira_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory": {
       "get": {
         "tags": [
@@ -16038,7 +16136,8 @@
         "description": "Where a Project's issues live.",
         "enum": [
           "builtin",
-          "github"
+          "github",
+          "jira"
         ]
       },
       "IssueRef": {
@@ -16081,6 +16180,17 @@
               }
             ]
           },
+          "jira": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/JiraTracker",
+                "description": "The Jira site and project, when `provider` is `jira`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "provider": {
             "$ref": "#/components/schemas/IssueProviderKind"
           }
@@ -16109,6 +16219,39 @@
           }
         ],
         "description": "A Project's issue tracking with whether its tracker works."
+      },
+      "JiraTracker": {
+        "type": "object",
+        "description": "A Jira Cloud project whose issues are the Project's issues. Quark signs\nin as `email` with that person's API token (kept per Project).",
+        "required": [
+          "site",
+          "project",
+          "email"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "The Atlassian account the API token belongs to; Quark's writes go as\nthis person."
+          },
+          "project": {
+            "type": "string",
+            "description": "The project key, as `QRK`."
+          },
+          "site": {
+            "type": "string",
+            "description": "The site, as `https://acme.atlassian.net`."
+          },
+          "statuses": {
+            "type": "object",
+            "description": "Jira status names for Quark's statuses (`open`, `in_progress`,\n`closed`), where the project's workflow names them differently.\nWithout one, a status is found by its category (To Do, In Progress,\nDone).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
       },
       "KeptCredential": {
         "type": "object",
@@ -17677,6 +17820,17 @@
               {
                 "$ref": "#/components/schemas/KeptCredential",
                 "description": "The GitHub token the Project's workers on worker hosts clone, push\nand open pull requests with."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "jira_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeptCredential",
+                "description": "The Jira API token Quark reads and writes the Project's Jira issues\nwith, when it tracks them in Jira."
               },
               {
                 "type": "null"

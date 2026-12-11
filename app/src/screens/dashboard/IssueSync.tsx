@@ -6,6 +6,7 @@ import { api, BeadsStatus, Project, SyncDirection, SyncRule, WriteSyncRule } fro
 import { loadBeads, setBeads, useStore } from "../../store";
 import { defaultLabel, githubRepo } from "../../issues";
 import { ago, errText } from "../../util";
+import { describe } from "./IssueTracking";
 import { Button, Field, FieldHint, FormActions, FormError, Select, TextInput } from "../../ui";
 
 const DIRECTIONS: { value: SyncDirection; label: string }[] = [
@@ -30,7 +31,7 @@ export function IssueSync({ project }: { project: Project }) {
   useEffect(() => { void loadBeads(pid).catch(() => undefined); }, [pid]);
   // Sync rules only run for built-in tracking; an external tracker is the issues' only home.
   useEffect(() => {
-    void api.issueTracking(pid).then((t) => setExternal(t.provider === "github" ? `GitHub Issues in ${t.github?.repository ?? "?"}` : null), () => undefined);
+    void api.issueTracking(pid).then((t) => setExternal(t.provider === "builtin" ? null : describe(t)), () => undefined);
   }, [pid, activity]);
   if (!beads) return <p className="faint">Loading…</p>;
   if (external) return <p className="faint" data-testid="issue-sync-off">Sync rules do not run while this project keeps its issues in {external}.</p>;

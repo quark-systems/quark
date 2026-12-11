@@ -120,6 +120,10 @@ pub struct ProjectCredentials {
     /// The GitHub token the Project's workers on worker hosts clone, push
     /// and open pull requests with.
     pub github_token: Option<KeptCredential>,
+    /// The Jira API token Quark reads and writes the Project's Jira issues
+    /// with, when it tracks them in Jira.
+    #[serde(default)]
+    pub jira_token: Option<KeptCredential>,
 }
 
 fn enabled() -> bool {

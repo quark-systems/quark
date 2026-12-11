@@ -56,7 +56,7 @@ export interface Account {
 /** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
 export interface KeptCredential { hint: string; set_at: string }
 /** What is kept for a project: the GitHub token its workers on worker hosts clone, push and open PRs with. */
-export interface ProjectCredentials { github_token?: KeptCredential | null }
+export interface ProjectCredentials { github_token?: KeptCredential | null; jira_token?: KeptCredential | null }
 export type AccountAvailability = "enabled" | "draining" | "disabled";
 export type AccountChangeAction = "disable" | "remove";
 /** One task or coordinator running under an account. */
@@ -129,4 +129,8 @@ export const accountsApi = {
   setProjectGithubToken: (projectId: string, token: string) =>
     req<ProjectCredentials>("PUT", `/v1/projects/${enc(projectId)}/github-token`, { token }),
   clearProjectGithubToken: (projectId: string) => req<ProjectCredentials>("DELETE", `/v1/projects/${enc(projectId)}/github-token`),
+  /** The Atlassian API token for the Project's Jira issue tracker. */
+  setProjectJiraToken: (projectId: string, token: string) =>
+    req<ProjectCredentials>("PUT", `/v1/projects/${enc(projectId)}/jira-token`, { token }),
+  clearProjectJiraToken: (projectId: string) => req<ProjectCredentials>("DELETE", `/v1/projects/${enc(projectId)}/jira-token`),
 };

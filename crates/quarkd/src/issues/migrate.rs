@@ -44,7 +44,7 @@ impl Issues {
         let to = m.to.clone().normalized();
         to.validate().map_err(IssueError::Invalid)?;
         let from = self.tracking(project_id);
-        if from == to {
+        if from.same_place(&to) {
             return Err(IssueError::Invalid(
                 "the Project already keeps its issues there".into(),
             ));

@@ -103,6 +103,8 @@ pub enum IssueProviderKind {
     Builtin,
     /// One GitHub repository's issues.
     Github,
+    /// One Jira Cloud project's issues.
+    Jira,
 }
 
 /// Where a Project keeps its issues: built in (its Beads database) or one
@@ -115,11 +117,36 @@ pub struct IssueTracking {
     /// The GitHub repository, when `provider` is `github`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub github: Option<GithubTracker>,
+    /// The Jira site and project, when `provider` is `jira`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jira: Option<JiraTracker>,
 }
 
 impl IssueTracking {
     pub fn is_builtin(&self) -> bool {
         self.provider == IssueProviderKind::Builtin
+    }
+
+    /// Whether both name the same issues: the same tracker and repository
+    /// or project, whatever other settings (a status mapping) differ.
+    pub fn same_place(&self, other: &Self) -> bool {
+        let (a, b) = (self.clone().normalized(), other.clone().normalized());
+        a.provider == b.provider
+            && match a.provider {
+                IssueProviderKind::Builtin => true,
+                IssueProviderKind::Github => {
+                    let r = |t: &Self| t.github.as_ref().map(|g| g.repository.to_ascii_lowercase());
+                    r(&a) == r(&b)
+                }
+                IssueProviderKind::Jira => {
+                    let r = |t: &Self| {
+                        t.jira
+                            .as_ref()
+                            .map(|j| (j.site.to_ascii_lowercase(), j.project.clone()))
+                    };
+                    r(&a) == r(&b)
+                }
+            }
     }
 
     /// The settings as stored: only the chosen provider's, trimmed.
@@ -128,6 +155,16 @@ impl IssueTracking {
             github: if self.provider == IssueProviderKind::Github {
                 self.github.map(|g| GithubTracker {
                     repository: g.repository.trim().trim_end_matches(".git").to_string(),
+                })
+            } else {
+                None
+            },
+            jira: if self.provider == IssueProviderKind::Jira {
+                self.jira.map(|j| JiraTracker {
+                    site: j.site.trim().trim_end_matches('/').to_string(),
+                    project: j.project.trim().to_ascii_uppercase(),
+                    email: j.email.trim().to_string(),
+                    statuses: j.statuses,
                 })
             } else {
                 None
@@ -153,6 +190,12 @@ impl IssueTracking {
                     )),
                 }
             }
+            IssueProviderKind::Jira => {
+                let j = self.jira.as_ref().ok_or(
+                    "Jira issue tracking needs `jira.site`, `jira.project` and `jira.email`",
+                )?;
+                j.validate()
+            }
         }
     }
 }
@@ -162,6 +205,79 @@ fn part(s: &str) -> bool {
         && s.len() <= 100
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A Jira Cloud project whose issues are the Project's issues. Quark signs
+/// in as `email` with that person's API token (kept per Project).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct JiraTracker {
+    /// The site, as `https://acme.atlassian.net`.
+    pub site: String,
+    /// The project key, as `QRK`.
+    pub project: String,
+    /// The Atlassian account the API token belongs to; Quark's writes go as
+    /// this person.
+    pub email: String,
+    /// Jira status names for Quark's statuses (`open`, `in_progress`,
+    /// `closed`), where the project's workflow names them differently.
+    /// Without one, a status is found by its category (To Do, In Progress,
+    /// Done).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub statuses: std::collections::BTreeMap<String, String>,
+}
+
+impl JiraTracker {
+    pub fn validate(&self) -> Result<(), String> {
+        let site = self.site.trim().trim_end_matches('/');
+        let host = site
+            .strip_prefix("https://")
+            .or_else(|| {
+                // Plain http only for a local test server.
+                site.strip_prefix("http://")
+                    .filter(|h| h.starts_with("127.0.0.1") || h.starts_with("localhost"))
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{:?} is not a Jira site as https://name.atlassian.net",
+                    self.site
+                )
+            })?;
+        if host.is_empty() || host.contains('/') || host.contains('@') || host.contains(' ') {
+            return Err(format!(
+                "{:?} is not a Jira site as https://name.atlassian.net",
+                self.site
+            ));
+        }
+        let key = self.project.trim();
+        let mut chars = key.chars();
+        let ok = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && key.len() <= 20;
+        if !ok {
+            return Err(format!(
+                "{:?} is not a Jira project key, as QRK",
+                self.project
+            ));
+        }
+        let email = self.email.trim();
+        if !email.contains('@') || email.contains(' ') || email.len() > 254 {
+            return Err(format!(
+                "{:?} is not the email of an Atlassian account",
+                self.email
+            ));
+        }
+        for (k, v) in &self.statuses {
+            if !matches!(k.as_str(), "open" | "in_progress" | "closed") {
+                return Err(format!(
+                    "{k:?} is not a status Quark maps: open, in_progress or closed"
+                ));
+            }
+            if v.trim().is_empty() {
+                return Err(format!("the Jira status for {k} is empty"));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A GitHub repository whose issues are the Project's issues.
@@ -245,6 +361,7 @@ mod tests {
             github: Some(GithubTracker {
                 repository: r.into(),
             }),
+            jira: None,
         };
         assert!(gh("quark-systems/quark").validate().is_ok());
         for bad in ["quark", "a/", "/b", "a/b/c", "a b/c"] {
@@ -252,7 +369,8 @@ mod tests {
         }
         assert!(IssueTracking {
             provider: IssueProviderKind::Github,
-            github: None
+            github: None,
+            jira: None,
         }
         .validate()
         .is_err());
@@ -260,6 +378,42 @@ mod tests {
         assert_eq!(
             serde_json::to_value(IssueTracking::default()).unwrap(),
             serde_json::json!({"provider": "builtin"})
+        );
+    }
+
+    #[test]
+    fn jira_tracking_needs_a_site_a_key_and_an_email() {
+        let jira = |site: &str, key: &str, email: &str| IssueTracking {
+            provider: IssueProviderKind::Jira,
+            github: None,
+            jira: Some(JiraTracker {
+                site: site.into(),
+                project: key.into(),
+                email: email.into(),
+                statuses: Default::default(),
+            }),
+        };
+        assert!(jira("https://acme.atlassian.net", "QRK", "m@acme.io")
+            .validate()
+            .is_ok());
+        assert!(jira("http://127.0.0.1:4000", "QRK", "m@acme.io")
+            .validate()
+            .is_ok());
+        for (s, k, e) in [
+            ("acme.atlassian.net", "QRK", "m@acme.io"),
+            ("http://acme.atlassian.net", "QRK", "m@acme.io"),
+            ("https://acme.atlassian.net/jira", "QRK", "m@acme.io"),
+            ("https://acme.atlassian.net", "1QRK", "m@acme.io"),
+            ("https://acme.atlassian.net", "Q-RK", "m@acme.io"),
+            ("https://acme.atlassian.net", "QRK", "matt"),
+        ] {
+            assert!(jira(s, k, e).validate().is_err(), "{s} {k} {e}");
+        }
+        let n = jira(" https://acme.atlassian.net/ ", " qrk ", " m@acme.io ").normalized();
+        let j = n.jira.unwrap();
+        assert_eq!(
+            (j.site.as_str(), j.project.as_str()),
+            ("https://acme.atlassian.net", "QRK")
         );
     }
 }
