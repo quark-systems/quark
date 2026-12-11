@@ -125,6 +125,20 @@ test("library: in a plain browser, Download saves the file too", async ({ page }
   expect(Buffer.concat(body).toString()).toContain("<h1>Release board</h1>");
 });
 
+test("library: the inline Download link saves a binary artifact byte for byte", async ({ page, request }) => {
+  const file = "download-fixture.bin";
+  const bytes = Buffer.from([0, 1, 128, 255]);
+  const published = await request.post(`http://127.0.0.1:7392/v1/projects/quark/artifacts?name=${file}&slug=download-fixture`, { data: bytes });
+  expect(published.status()).toBe(201);
+  await open(page, "#/p/quark/a/download-fixture");
+  const link = page.getByTestId("artifact-file").getByRole("link", { name: "Download" });
+  const before = page.url();
+  const [download] = await Promise.all([page.waitForEvent("download"), link.click()]);
+  expect(download.suggestedFilename()).toBe(file);
+  expect(Buffer.concat(await (await download.createReadStream()).toArray())).toEqual(bytes);
+  expect(page.url()).toBe(before);
+});
+
 test("library: comment on selected words; Quark edits the spot as a new version, then undo and resolve", async ({ page }) => {
   // Expanded, the threads sit in the margin beside the artifact.
   await open(page, "#/p/quark/library/shadow-latency-by-route");
