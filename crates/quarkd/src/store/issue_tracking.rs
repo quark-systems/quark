@@ -68,3 +68,67 @@ impl Store {
         })
     }
 }
+
+/// A decision's record in the Project's tracker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisionRecord {
+    pub decision_id: String,
+    pub issue_id: String,
+    pub closed: bool,
+}
+
+impl Store {
+    /// The Project's decision records, by decision id.
+    pub fn decision_records(
+        &self,
+        project_id: &str,
+    ) -> Result<std::collections::HashMap<String, DecisionRecord>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT decision_id, issue_id, closed FROM decision_records WHERE project_id = ?1",
+            )?;
+            let rows = st
+                .query_map([project_id], |r| {
+                    Ok(DecisionRecord {
+                        decision_id: r.get(0)?,
+                        issue_id: r.get(1)?,
+                        closed: r.get::<_, i64>(2)? != 0,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .map(|r| (r.decision_id.clone(), r))
+                .collect())
+        })
+    }
+
+    /// Notes the tracker issue recording `decision_id`.
+    pub fn add_decision_record(
+        &self,
+        project_id: &str,
+        decision_id: &str,
+        issue_id: &str,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO decision_records (decision_id, project_id, issue_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (decision_id) DO UPDATE SET issue_id = ?3, closed = 0",
+                params![decision_id, project_id, issue_id, now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Notes that the record was closed with the answer.
+    pub fn close_decision_record(&self, decision_id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "UPDATE decision_records SET closed = 1 WHERE decision_id = ?1",
+                [decision_id],
+            )?;
+            Ok(())
+        })
+    }
+}

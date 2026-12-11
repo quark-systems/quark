@@ -125,6 +125,30 @@ pub struct IssueTracking {
     /// The Linear team, when `provider` is `linear`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear: Option<LinearTracker>,
+    /// Whether decisions also get a record in the tracker. Only for an
+    /// external tracker; decisions are answered in Quark either way.
+    #[serde(default, skip_serializing_if = "IssueDecisions::is_off")]
+    pub decisions: IssueDecisions,
+}
+
+/// What an external tracker shows of the Project's decisions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IssueDecisions {
+    /// Nothing: decisions live in Quark only.
+    #[default]
+    Off,
+    /// One issue per open decision, labelled `decision`, with the brief
+    /// and options, waited for by the issues the decision blocks and
+    /// closed with the answer. One way: closing or commenting on it in the
+    /// tracker does not answer the decision.
+    Record,
+}
+
+impl IssueDecisions {
+    pub fn is_off(&self) -> bool {
+        *self == IssueDecisions::Off
+    }
 }
 
 impl IssueTracking {
@@ -185,6 +209,11 @@ impl IssueTracking {
                 })
             } else {
                 None
+            },
+            decisions: if self.provider == IssueProviderKind::Builtin {
+                IssueDecisions::Off
+            } else {
+                self.decisions
             },
             ..self
         }
@@ -438,6 +467,7 @@ mod tests {
             }),
             jira: None,
             linear: None,
+            ..Default::default()
         };
         assert!(gh("quark-systems/quark").validate().is_ok());
         for bad in ["quark", "a/", "/b", "a/b/c", "a b/c"] {
@@ -448,6 +478,7 @@ mod tests {
             github: None,
             jira: None,
             linear: None,
+            ..Default::default()
         }
         .validate()
         .is_err());
@@ -470,6 +501,7 @@ mod tests {
                 email: email.into(),
                 statuses: Default::default(),
             }),
+            decisions: Default::default(),
         };
         assert!(jira("https://acme.atlassian.net", "QRK", "m@acme.io")
             .validate()
@@ -505,6 +537,7 @@ mod tests {
                 team: team.into(),
                 statuses: Default::default(),
             }),
+            decisions: Default::default(),
         };
         assert!(linear("ENG").validate().is_ok());
         assert!(linear(" eng ").normalized().validate().is_ok());

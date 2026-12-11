@@ -6,6 +6,9 @@
 //! answers the decision in Quark. Standing rules in force are kept as
 //! `quark-rule-*` memories, so agents see them in `bd prime`.
 //!
+//! The same loop also records decisions in an external tracker
+//! ([`super::decision_records`]).
+//!
 //! [`reconcile`] is idempotent: it reads both sides and writes only what
 //! differs, so it runs after any change on either side and on a timer.
 
@@ -70,6 +73,9 @@ pub fn spawn(state: AppState) -> tokio::task::JoinHandle<()> {
                         due.remove(&pid);
                         if let Err(e) = reconcile(&state, &pid).await {
                             tracing::info!(project = %pid, error = %e, "mirroring decisions to Beads failed");
+                        }
+                        if let Err(e) = super::decision_records::reconcile(&state, &pid).await {
+                            tracing::info!(project = %pid, error = %e, "recording decisions in the tracker failed");
                         }
                     }
                 }

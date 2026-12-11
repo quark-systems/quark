@@ -16047,6 +16047,14 @@
           }
         }
       },
+      "IssueDecisions": {
+        "type": "string",
+        "description": "What an external tracker shows of the Project's decisions.",
+        "enum": [
+          "off",
+          "record"
+        ]
+      },
       "IssueDetail": {
         "allOf": [
           {
@@ -16391,6 +16399,10 @@
         "type": "object",
         "description": "Where a Project keeps its issues: built in (its Beads database) or one\nexternal tracker. At most one tracker per Project. Decisions and\nmemories stay in Beads either way.",
         "properties": {
+          "decisions": {
+            "$ref": "#/components/schemas/IssueDecisions",
+            "description": "Whether decisions also get a record in the tracker. Only for an\nexternal tracker; decisions are answered in Quark either way."
+          },
           "github": {
             "oneOf": [
               {

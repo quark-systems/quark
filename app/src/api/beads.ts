@@ -119,6 +119,8 @@ export interface IssueTracking {
   github?: { repository: string } | null;
   jira?: JiraTracker | null;
   linear?: LinearTracker | null;
+  /** `record`: each open decision also gets an issue in the external tracker, closed with the answer. */
+  decisions?: "off" | "record";
 }
 export interface TrackerHealth { ok: boolean; message: string; checked_at: string }
 export interface IssueTrackingStatus extends IssueTracking { health?: TrackerHealth | null }

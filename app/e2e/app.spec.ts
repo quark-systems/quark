@@ -1895,6 +1895,13 @@ test("issue tracking: a project switches to GitHub Issues after a preview", asyn
   await expect(row.getByTestId("issue-tracking-health")).toContainText("Issues are kept in acme/web");
   await expect(page.getByTestId("issue-sync-off")).toBeVisible();
 
+  // Decision records are a setting of the same tracker: saved, nothing moves.
+  await row.getByTestId("issue-tracking-record-decisions").check();
+  await row.getByTestId("issue-tracking-save").click();
+  await expect(row.getByTestId("issue-tracking-save")).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByTestId("setting-issue-tracking").getByTestId("issue-tracking-record-decisions")).toBeChecked();
+
   await open(page, `#/p/${proj.id}/issues`);
   await expect(page.getByTestId("beads-strip")).toContainText("Issues in GitHub Issues in acme/web");
 });

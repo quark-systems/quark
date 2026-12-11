@@ -132,6 +132,41 @@ fn decision_beads(beads: Vec<Listed>, gates: &[Listed]) -> Vec<DecisionBead> {
 /// consequences, the recommendation, who asked, what waits, the evidence,
 /// and how to answer from Beads.
 pub fn description(d: &Decision) -> String {
+    let mut out = brief_parts(d);
+    out.push(format!(
+        "Decision D-{} in Quark. Answer it there, or resolve the gate that blocks this bead with the answer as the reason (`bd gate resolve <gate> --reason <answer>`).",
+        d.number
+    ));
+    out.join("\n\n")
+}
+
+/// A decision's record in an external tracker: the brief, and that the
+/// answer is given in Quark.
+pub fn record_description(d: &Decision) -> String {
+    let mut out = brief_parts(d);
+    let q = d.question.trim();
+    if record_heading(d).len() > MAX_TITLE && q.len() <= MAX_TITLE {
+        // Cut in the title only because of its prefix.
+        out.insert(0, q.to_string());
+    }
+    out.push(format!(
+        "Decision D-{} in Quark. Answer it in Quark; this issue closes with the answer. Closing it or commenting here does not answer it.",
+        d.number
+    ));
+    out.join("\n\n")
+}
+
+/// A decision's record title: `Decision D-<n>: <question>`, cut.
+pub fn record_title(d: &Decision) -> String {
+    title(&record_heading(d))
+}
+
+fn record_heading(d: &Decision) -> String {
+    format!("Decision D-{}: {}", d.number, d.question.trim())
+}
+
+/// The context, options, recommendation, asker, what waits and evidence.
+fn brief_parts(d: &Decision) -> Vec<String> {
     let b: &DecisionBrief = &d.brief;
     let mut out = Vec::new();
     if d.question.trim().len() > MAX_TITLE {
@@ -179,11 +214,7 @@ pub fn description(d: &Decision) -> String {
         }
         out.push(lines.join("\n"));
     }
-    out.push(format!(
-        "Decision D-{} in Quark. Answer it there, or resolve the gate that blocks this bead with the answer as the reason (`bd gate resolve <gate> --reason <answer>`).",
-        d.number
-    ));
-    out.join("\n\n")
+    out
 }
 
 /// The note recording an answer given in Quark.

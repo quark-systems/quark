@@ -11,6 +11,7 @@ mod collections;
 mod credentials;
 mod dashboard;
 mod decision_beads;
+mod decision_records;
 mod decisions;
 mod diagnostics;
 mod dispatch;
@@ -57,6 +58,7 @@ use utoipa::OpenApi;
 use crate::store::Store;
 
 pub use decision_beads::{reconcile as reconcile_decision_beads, spawn as spawn_decision_beads};
+pub use decision_records::reconcile as reconcile_decision_records;
 pub use error::ApiError;
 pub use issue_hooks::spawn_poller as spawn_issue_poller;
 pub use issue_hooks::HOOK_PATH as ISSUE_HOOK_PATH;

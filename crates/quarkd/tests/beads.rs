@@ -1008,7 +1008,8 @@ async fn github() -> (String, Shared, Shared) {
                     let n = all.len() as u64 + 1;
                     let v = json!({
                         "id": 1000 + n, "number": n, "title": b["title"], "body": b["body"],
-                        "state": "open", "labels": [], "assignees": [],
+                        "state": "open", "assignees": [],
+                        "labels": b["labels"].as_array().map(|l| l.iter().map(|n| json!({"name": n})).collect::<Vec<_>>()).unwrap_or_default(),
                         "created_at": "2026-12-11T00:00:00Z", "updated_at": "2026-12-11T00:00:00Z",
                         "html_url": format!("https://github.com/acme/app/issues/{n}")
                     });
@@ -1136,6 +1137,72 @@ async fn a_project_tracks_its_issues_in_github() {
     assert_eq!(made["id"], "app#1");
     assert_eq!(made["external_ref"], "https://github.com/acme/app/issues/1");
 
+    // Decisions recorded in the tracker: an open decision that blocks
+    // app#1 gets a record there, and app#1 is held back until it's answered.
+    let (status, t) = call(
+        &h.app,
+        "PUT",
+        &uri,
+        Some(json!({"provider": "github", "github": {"repository": "acme/app"}, "decisions": "record"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["decisions"], "record");
+    let mut ship = hold("ship", "Ship the log page behind a flag?");
+    ship.brief.blocks = vec!["app#1".into(), "https://github.com/acme/app/pull/9".into()];
+    h.engine.set_holds(vec![ship]);
+    h.projector.refresh_all().await.unwrap();
+    let (_, open) = call(&h.app, "GET", "/v1/decisions?state=open", None).await;
+    let ship = open[0]["id"].as_str().unwrap().to_string();
+    api::reconcile_decision_records(&h.state, &pid)
+        .await
+        .unwrap();
+    api::reconcile_decision_records(&h.state, &pid)
+        .await
+        .unwrap();
+    {
+        let all = gh.lock().unwrap();
+        assert_eq!(all.len(), 2, "one record, made once");
+        assert!(all[1]["title"].as_str().unwrap().starts_with("Decision D-"));
+        assert!(all[1]["body"]
+            .as_str()
+            .unwrap()
+            .contains("Answer it in Quark"));
+    }
+    assert!(posted
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p["n"] == 1 && p["to"] == "dependencies/blocked_by"));
+    let (_, list) = call(&h.app, "GET", &issues, None).await;
+    let by_id = |id: &str| {
+        list.as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(by_id("app#2")["issue_type"], "decision");
+    assert_eq!(by_id("app#1")["ready"], false);
+    let (status, d) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/decisions/{ship}:answer"),
+        Some(json!({"answer": "Behind a flag", "answered_by": "matt"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    api::reconcile_decision_records(&h.state, &pid)
+        .await
+        .unwrap();
+    assert_eq!(gh.lock().unwrap()[1]["state"], "closed");
+    assert!(posted
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p["n"] == 2 && p["to"] == "comments"));
+
     let (status, e) = call(&h.app, "PUT", &uri, Some(json!({"provider": "builtin"}))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{e}");
     assert_eq!(e["error"]["code"], "issues_to_move");
@@ -1236,7 +1303,7 @@ async fn a_project_tracks_its_issues_in_github() {
             .contains(&format!("Moved from {a}.")));
         assert_eq!(
             all[a_gh - 1]["labels"],
-            json!([{"name": "status:in-progress"}])
+            json!([{"name": "status:in-progress"}, {"name": "task"}])
         );
     }
     assert!(posted
