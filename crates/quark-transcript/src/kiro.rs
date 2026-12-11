@@ -199,30 +199,74 @@ pub(crate) fn session_model(log: &std::path::Path) -> Option<String> {
     })
 }
 
-/// Drop the `modelFallback` records from a Kiro session log, returning how
-/// many there were. After a refusal Kiro moves the conversation to another
-/// model for the rest of its session and records that as
-/// `{"payload":{"type":"session_metadata","key":"modelFallback",…}}`; an
-/// interactive `kiro-cli chat --resume --model X` replays the record and runs
-/// on the fallback model, not X (Kiro 3.10.2). Without the record, `--model`
-/// wins. Call it only while no Kiro process has the session open.
-pub fn drop_model_fallbacks(log: &std::path::Path) -> std::io::Result<usize> {
+/// Put a Kiro session back on `model`, returning whether anything changed.
+/// After a refusal Kiro moves a conversation to a fallback model for good:
+/// it records `{"payload":{"type":"session_metadata","key":"modelFallback",…}}`
+/// in the session's log and writes the fallback as `modelId` in the
+/// `session.json` beside it. An interactive `kiro-cli chat --resume --model X`
+/// keeps running on that model, not X (Kiro 3.10.2), so both go: the
+/// records are dropped, and `session.json` names `model` the way a
+/// `--model` launch leaves it (`modelId`, `modelNamedBy` by the client, and
+/// the context snapshot's display). Call it only while no Kiro process has
+/// the session open.
+pub fn set_session_model(log: &std::path::Path, model: &str) -> std::io::Result<bool> {
     let text = std::fs::read_to_string(log)?;
     let mut kept = String::with_capacity(text.len());
-    let mut dropped = 0;
+    let mut dropped = false;
     for line in text.split_inclusive('\n') {
         if is_model_fallback(line) {
-            dropped += 1;
+            dropped = true;
         } else {
             kept.push_str(line);
         }
     }
-    if dropped > 0 {
-        let tmp = log.with_extension("jsonl.quark-tmp");
-        std::fs::write(&tmp, kept)?;
-        std::fs::rename(&tmp, log)?;
+    if dropped {
+        write_replacing(log, kept.as_bytes())?;
     }
-    Ok(dropped)
+    let meta_path = log.with_file_name("session.json");
+    let raw = match std::fs::read(&meta_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(dropped),
+        Err(e) => return Err(e),
+    };
+    let mut meta: Value = serde_json::from_slice(&raw)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    let Some(obj) = meta.as_object_mut() else {
+        return Ok(dropped);
+    };
+    if obj.get("modelId").and_then(Value::as_str) == Some(model)
+        && obj
+            .get("modelNamedBy")
+            .and_then(|n| n.get("modelId"))
+            .and_then(Value::as_str)
+            .is_none_or(|m| m == model)
+    {
+        return Ok(dropped);
+    }
+    obj.insert("modelId".into(), model.into());
+    obj.insert(
+        "modelNamedBy".into(),
+        serde_json::json!({"modelId": model, "by": "client"}),
+    );
+    if obj.contains_key("contextSnapshotModelDisplay") {
+        obj.insert(
+            "contextSnapshotModelDisplay".into(),
+            serde_json::json!({"modelId": model, "display": model}),
+        );
+    }
+    let mut out = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    out.push(b'\n');
+    write_replacing(&meta_path, &out)?;
+    Ok(true)
+}
+
+/// Replace `path` with `bytes` in one step.
+fn write_replacing(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".quark-tmp");
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }
 
 fn is_model_fallback(line: &str) -> bool {
@@ -244,19 +288,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drops_only_the_model_fallback_records() {
+    fn puts_a_session_back_on_its_model() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("messages.jsonl");
+        let meta = dir.path().join("session.json");
         let fallback = r#"{"id":"f","payload":{"type":"session_metadata","key":"modelFallback","value":{"from":"claude-opus-5.5","to":"claude-opus-4.8","scope":"session","trigger":"refusal"}}}"#;
         let said = r#"{"id":"a","payload":{"type":"assistant","content":"the modelFallback key"}}"#;
         let usage = r#"{"id":"u","payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":4}}}"#;
         std::fs::write(&log, format!("{said}\n{fallback}\n{usage}\n")).unwrap();
-        assert_eq!(drop_model_fallbacks(&log).unwrap(), 1);
+        std::fs::write(
+            &meta,
+            r#"{"id":"sess_1","modelId":"claude-opus-4.8","effortLevel":"medium","contextSnapshotModelDisplay":{"modelId":"claude-opus-4.8","display":"claude-opus-4.8"}}"#,
+        )
+        .unwrap();
+
+        assert!(set_session_model(&log, "claude-opus-5.5").unwrap());
         assert_eq!(
             std::fs::read_to_string(&log).unwrap(),
             format!("{said}\n{usage}\n")
         );
-        assert_eq!(drop_model_fallbacks(&log).unwrap(), 0);
+        let m: Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
+        assert_eq!(m["modelId"], "claude-opus-5.5");
+        assert_eq!(
+            m["modelNamedBy"],
+            json!({"modelId": "claude-opus-5.5", "by": "client"})
+        );
+        assert_eq!(
+            m["contextSnapshotModelDisplay"]["display"],
+            "claude-opus-5.5"
+        );
+        assert_eq!(m["effortLevel"], "medium");
+        assert_eq!(session_model(&log).as_deref(), Some("claude-opus-5.5"));
+        // Already on it: nothing to do.
+        assert!(!set_session_model(&log, "claude-opus-5.5").unwrap());
     }
 
     #[test]

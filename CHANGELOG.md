@@ -77,8 +77,8 @@ page lists every merged pull request.
 ### Fixed
 
 - A Kiro coordinator that Kiro had moved to a fallback model after a refusal now resumes on its
-  chosen model: quarkd clears the fallback record before relaunching, since Kiro replays it over
-  `--model`. The coordinator header shows the model actually running when it differs from the
+  chosen model: before relaunching, quarkd clears the fallback record and sets the session's own
+  model (`session.json`) back to the chosen one, since Kiro resumes on those over `--model`. The coordinator header shows the model actually running when it differs from the
   chosen one.
 - IBM Bob workers start again when the PTY supervisor's environment holds an old
   `BOBSHELL_API_KEY`: a key launch now clears Bob's other key variable instead of letting Bob

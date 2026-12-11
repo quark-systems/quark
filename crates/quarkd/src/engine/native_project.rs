@@ -246,17 +246,17 @@ impl ProjectSetup {
             (resume, wiring, &log, launch_model(manifest, agent))
         {
             // A refusal moves a Kiro conversation to a fallback model for
-            // good, and a resume replays that over `--model`: the
+            // good, and a resume stays on it whatever `--model` says: the
             // coordinator would run on the fallback after every relaunch.
-            match quark_transcript::drop_model_fallbacks(log) {
-                Ok(0) => {}
-                Ok(n) => tracing::info!(
-                    project = %ws.project_id, %model, dropped = n,
-                    "cleared Kiro's model fallback so the coordinator resumes on its chosen model"
+            match quark_transcript::set_session_model(log, &model) {
+                Ok(false) => {}
+                Ok(true) => tracing::info!(
+                    project = %ws.project_id, %model,
+                    "put the Kiro session back on the coordinator's chosen model"
                 ),
                 Err(e) => tracing::warn!(
                     project = %ws.project_id, error = %e,
-                    "could not clear Kiro's model fallback; the coordinator may resume on it"
+                    "could not put the Kiro session back on the chosen model; the coordinator may resume on another"
                 ),
             }
         }

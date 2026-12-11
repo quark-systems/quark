@@ -37,7 +37,7 @@ mod tool;
 mod usage;
 
 pub use bob::parse_bob_message;
-pub use kiro::drop_model_fallbacks;
+pub use kiro::set_session_model;
 pub use locate::{locate, locate_since, SessionRoots};
 pub use quark_systems::{
     CompactionInfo, CompactionTrigger, ToolDiffLine, ToolDiffLineKind, ToolInfo, ToolKind,
