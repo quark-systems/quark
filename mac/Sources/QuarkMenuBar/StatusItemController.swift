@@ -10,6 +10,7 @@ import QuarkUI
 final class StatusItemController: NSObject, NSMenuDelegate {
     private let store: Store
     private let daemon: Daemon
+    private let remotes: RemoteConnections
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let menu = NSMenu()
     private var isOpen = false
@@ -20,16 +21,17 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// Activity moments listed in the menu.
     private let activityShown = 6
 
-    init(store: Store, daemon: Daemon) {
+    init(store: Store, daemon: Daemon, remotes: RemoteConnections) {
         self.store = store
         self.daemon = daemon
+        self.remotes = remotes
         super.init()
         menu.delegate = self
         menu.autoenablesItems = false
         item.menu = menu
         item.button?.imagePosition = .imageLeading
         updateIcon()
-        store.objectWillChange.merge(with: daemon.objectWillChange)
+        store.objectWillChange.merge(with: daemon.objectWillChange, remotes.objectWillChange)
             .debounce(for: .milliseconds(100), scheduler: RunLoop.main)
             .sink { [weak self] in
                 self?.updateIcon()
@@ -94,9 +96,32 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             addHosts()
             addQuota()
         }
+        addOtherConnections()
         menu.addItem(.separator())
         addActions()
         fitHostedRows(menu)
+    }
+
+    /// Each Quark Cluster signed in from the desktop app, with what waits on you
+    /// there. Clicking one opens the app on it in a window of its own.
+    private func addOtherConnections() {
+        let all = remotes.summaries
+        guard !all.isEmpty else { return }
+        menu.addItem(.separator())
+        menu.addItem(.sectionHeader(title: "Quark Cloud"))
+        for r in all {
+            let (detail, dot): (String, NSColor) = {
+                switch r.state {
+                case .reading: return ("Reading…", .systemGray)
+                case let .ok(n): return (n == 0 ? "Nothing needs you" : "\(n) waiting on you", n == 0 ? .systemGreen : .systemPurple)
+                case .signedOut: return ("Signed out; sign in from the Quark app", .systemGray)
+                case .asleep: return ("Asleep", .systemGray)
+                case let .unreachable(why): return ("Can't reach it: \(why)", .systemRed)
+                }
+            }()
+            let id = r.connection.id
+            menu.addItem(action(twoLine(r.connection.name, detail, dot: dot)) { Opener.open(DeskLink.home.url(on: id)) })
+        }
     }
 
     private func addAttention(_ status: StatusView) {

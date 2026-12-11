@@ -10,10 +10,14 @@ public struct QuarkClient: Sendable {
 
     public var base: URL
     var session: URLSession
+    /// A Quark Cluster's token for each request (Cloud connections); nil for this Mac's quarkd.
+    public var bearer: (@Sendable () async throws -> String)?
 
-    public init(base: URL = QuarkClient.configuredBase(), session: URLSession = .shared) {
+    public init(base: URL = QuarkClient.configuredBase(), session: URLSession = .shared,
+                bearer: (@Sendable () async throws -> String)? = nil) {
         self.base = base
         self.session = session
+        self.bearer = bearer
     }
 
     /// `QUARK_DAEMON` when set, as for the desktop app, else the default address.
@@ -104,6 +108,10 @@ public struct QuarkClient: Sendable {
         var req = URLRequest(url: c.url!)
         req.httpMethod = method
         req.timeoutInterval = timeout
+        if let bearer {
+            let token = try await bearer()
+            req.setValue("Bearer \(token)", forHTTPHeaderField: "authorization")
+        }
         let (data, resp) = try await session.data(for: req)
         guard let http = resp as? HTTPURLResponse else { throw QuarkError.notHTTP }
         guard (200..<300).contains(http.statusCode) else {

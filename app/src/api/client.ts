@@ -71,6 +71,9 @@ function windowConnection(): WindowConnection | null {
     }
   } catch { /* unreadable list */ }
   if (id === "local") return { daemon: DEFAULT_DAEMON, remote: null };
+  // A Cluster not in this page's copy yet: its first token names its address.
+  const cloud = /^cloud:(.+)\|([^|]+)$/.exec(id);
+  if (cloud) return { daemon: DEFAULT_DAEMON, remote: { control: cloud[1], dataPlane: cloud[2] } };
   if (id.startsWith("daemon:")) return { daemon: id.slice("daemon:".length), remote: null };
   return null;
 }

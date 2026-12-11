@@ -125,6 +125,15 @@ describe("connections", () => {
     expect(JSON.parse(session.getItem("quark.window.connection")!)).toEqual({ daemon: "http://10.0.0.2:7380", remote: null });
   });
 
+  it("a window opened on a Cluster this page has not listed yet still reaches it", async () => {
+    stubStorage();
+    vi.stubGlobal("sessionStorage", new MemStorage());
+    vi.stubGlobal("location", { search: "?connection=" + encodeURIComponent("cloud:https://cp.example|dp9"), hash: "", origin: "app://" });
+    const client = await import("./api/client");
+    expect(client.remoteConnection()).toEqual({ control: "https://cp.example", dataPlane: "dp9" });
+    expect(client.connectionId()).toBe("cloud:https://cp.example|dp9");
+  });
+
   it("the switcher groups this computer's daemons and each Quark Cloud's Clusters", async () => {
     stubStorage();
     const { switcherGroups } = await import("./shell/ConnectionSwitcher");
