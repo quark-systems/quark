@@ -2,13 +2,14 @@
 import { useEffect, useState } from "react";
 import { openExternal } from "../links";
 import { remoteConnection } from "../api";
-import { dataPlanes, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane, type OrgGitHub, type RemoteDataPlane } from "../remote";
+import { dataPlanes, deviceApprove, deviceLookup, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane,
+  type DeviceCodeLink, type OrgGitHub, type RemoteDataPlane } from "../remote";
 import { start } from "../store";
 import { Icon } from "../ui";
 
-export function RemotePanel({ onClose }: { onClose: () => void }) {
+export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; deviceCode?: DeviceCodeLink | null }) {
   const current = remoteConnection();
-  const [control, setControl] = useState(current?.control ?? lastControl());
+  const [control, setControl] = useState(deviceCode?.control ?? current?.control ?? lastControl());
   const [who, setWho] = useState<string | null>(null);
   const [planes, setPlanes] = useState<RemoteDataPlane[] | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -78,6 +79,41 @@ export function RemotePanel({ onClose }: { onClose: () => void }) {
       {planes && [...new Map(planes.map((p) => [p.org.id, p.org])).values()].map((o) => (
         <GitHubLink key={o.id} control={control} org={o} />
       ))}
+      {(planes || deviceCode) && control.trim() && <ApproveDevice control={control.trim()} initial={deviceCode?.code ?? ""} />}
+    </div>
+  );
+}
+
+/** Signs another client in as you: the CLI or the iOS app shows a code (or a QR code that
+ * opens this), you see which device asks, and approve it. It gets its own sign-in. */
+function ApproveDevice({ control, initial }: { control: string; initial: string }) {
+  const [code, setCode] = useState(initial);
+  const [asking, setAsking] = useState<string | null>(null);
+  const [done, setDone] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const fail = (e: any) => setError(String(e?.message ?? e));
+  const lookup = () => { setError(null); setDone(null); void deviceLookup(control, code).then((d) => setAsking(d.device), fail); };
+  const approve = () => void deviceApprove(control, code).then((d) => { setDone(d.device); setAsking(null); setCode(""); }, fail);
+  useEffect(() => { if (initial) lookup(); }, [initial]);
+
+  return (
+    <div className="remote-device" data-testid="approve-device">
+      <strong>Sign in another device</strong>
+      {asking ? (
+        <p className="remote-line">
+          <strong>{asking}</strong> wants to sign in to Quark Cloud as you.{" "}
+          <button className="btn small" onClick={approve} data-testid="approve-device-yes">Approve</button>{" "}
+          <button className="link" onClick={() => setAsking(null)}>Cancel</button>
+        </p>
+      ) : (
+        <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); lookup(); }}>
+          <input value={code} onChange={(e) => setCode(e.target.value)} placeholder="Code shown on the device, like BCDF-GHJK"
+            aria-label="Device code" autoComplete="off" spellCheck={false} />
+          <button className="btn small" type="submit" disabled={code.replace(/[^a-z0-9]/gi, "").length !== 8}>Continue</button>
+        </form>
+      )}
+      {done && <p className="remote-line">Signed in <strong>{done}</strong>.</p>}
+      {error && <p className="remote-line bad">{error}</p>}
     </div>
   );
 }

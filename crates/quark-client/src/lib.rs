@@ -18,6 +18,6 @@ pub mod cloud;
 pub mod secrets;
 pub mod store;
 
-pub use cloud::{Cloud, DataPlaneEntry, DataPlaneToken};
+pub use cloud::{Cloud, DataPlaneEntry, DataPlaneToken, DeviceCode};
 pub use secrets::{default_secrets, FileSecrets, KeychainSecrets, Secrets};
 pub use store::{Connection, ConnectionKind, Store};

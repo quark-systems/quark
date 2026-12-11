@@ -79,6 +79,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri
+      # quark-client is a path dependency from outside this workspace, so the cache keeps
+      # its build like a registry crate's and cargo can miss a change to it.
+      - run: cargo clean --manifest-path src-tauri/Cargo.toml -p quark-client
       - run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
       - run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
       - run: cargo test --manifest-path src-tauri/Cargo.toml

@@ -81,3 +81,59 @@ pub async fn remote_sign_out(
 ) -> Result<(), String> {
     cloud.sign_out(&control).await
 }
+
+#[tauri::command]
+pub async fn remote_device_lookup(
+    cloud: tauri::State<'_, Cloud>,
+    control: String,
+    user_code: String,
+) -> Result<Value, String> {
+    cloud.device_lookup(&control, &user_code).await
+}
+
+#[tauri::command]
+pub async fn remote_device_approve(
+    cloud: tauri::State<'_, Cloud>,
+    control: String,
+    user_code: String,
+) -> Result<Value, String> {
+    cloud.device_approve(&control, &user_code).await
+}
+
+/// `quark://device?control=…&code=…` (a device sign-in QR code): the script
+/// that hands it to the page, which opens Quark Cloud's approve step.
+pub fn device_link_script(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    if u.scheme() != "quark" || u.host_str() != Some("device") {
+        return None;
+    }
+    let get = |k: &str| {
+        u.query_pairs()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.into_owned())
+    };
+    let detail = serde_json::json!({"control": get("control")?, "code": get("code")?});
+    // JSON is a JS literal, so the values cannot break out of it.
+    Some(format!(
+        "window.dispatchEvent(new CustomEvent('quark:device-code', {{ detail: {detail} }}))"
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_link_becomes_a_page_event_with_escaped_values() {
+        let s =
+            device_link_script("quark://device?control=https%3A%2F%2Fcp.example&code=BCDF-GHJK")
+                .unwrap();
+        assert!(s.contains(r#""control":"https://cp.example""#), "{s}");
+        assert!(s.contains(r#""code":"BCDF-GHJK""#));
+        let evil = device_link_script("quark://device?control=x&code=%27%29%3Balert%281%29%2F%2F")
+            .unwrap();
+        assert!(evil.contains(r#""code":"');alert(1)//""#), "{evil}");
+        assert!(device_link_script("quark://open/p/x").is_none());
+        assert!(device_link_script("quark://device?code=x").is_none());
+    }
+}

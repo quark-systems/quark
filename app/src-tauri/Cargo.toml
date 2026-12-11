@@ -27,6 +27,7 @@ quark-client = { path = "../../crates/quark-client" }
 serde = { version = "1", features = ["derive"] }
 # Watches the shared connection list (connections.json) for other apps' writes.
 notify = "8"
+url = "2"
 
 [profile.release]
 codegen-units = 1
