@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project's issues are read and written through one issue provider, so external trackers
+  (GitHub Issues first, then Jira and Linear) can replace the built-in Beads issues later. New
+  `/v1` writes: `POST /v1/projects/{id}/issues`, `PATCH .../issues/{issue_id}` (fields, status,
+  comment, or `close` with a reason), `POST .../issues/{issue_id}/comments`, and
+  `POST`/`DELETE .../issues/{issue_id}/links`. The coordinator files and changes issues with its
+  new `issues`, `issue`, `create_issue` and `update_issue` tools instead of `bd`; what it writes
+  names it as co-author on the Project owner's behalf.
+
 - A hosted quarkd (`--hosted-listen`) can check an OIDC ID token on every request
   (`--hosted-oidc-issuer`, `--hosted-oidc-audience`, optional `--hosted-oidc-email`), or be told
   with `--hosted-trust-gateway` that the gateway in front does. With neither it now warns; a later
