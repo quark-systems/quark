@@ -634,3 +634,128 @@ async fn project_shells_run_in_ptyd_and_stream_without_the_event_log() {
     server.abort();
     let _ = TerminalRole::Shell;
 }
+
+/// A fake OIDC issuer on loopback with one ES256 key, and a signer for it.
+struct FakeIssuer {
+    url: String,
+    key: jsonwebtoken::EncodingKey,
+}
+
+async fn fake_issuer() -> FakeIssuer {
+    use base64::Engine as _;
+    use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_FIXED_SIGNING};
+    let rng = ring::rand::SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+    let pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng).unwrap();
+    let public = pair.public_key().as_ref();
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let jwks = json!({"keys": [{
+        "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig", "kid": "k1",
+        "x": b64.encode(&public[1..33]), "y": b64.encode(&public[33..65]),
+    }]});
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let discovery = json!({"issuer": url, "jwks_uri": format!("{url}/jwks")});
+    let app = axum::Router::new()
+        .route(
+            "/.well-known/openid-configuration",
+            axum::routing::get(move || async move { axum::Json(discovery) }),
+        )
+        .route(
+            "/jwks",
+            axum::routing::get(move || async move { axum::Json(jwks) }),
+        );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    FakeIssuer {
+        url,
+        key: jsonwebtoken::EncodingKey::from_ec_der(pkcs8.as_ref()),
+    }
+}
+
+impl FakeIssuer {
+    fn token(&self, claims: Value) -> String {
+        let mut head = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+        head.kid = Some("k1".into());
+        jsonwebtoken::encode(&head, &claims, &self.key).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn hosted_listener_requires_a_valid_id_token_when_an_issuer_is_set() {
+    use quarkd::hosted_auth::HostedAuth;
+    let issuer = fake_issuer().await;
+    let auth = HostedAuth::from_args(
+        false,
+        Some(issuer.url.clone()),
+        vec!["quark-proxy".into()],
+        None,
+        vec!["dana@example.com".into()],
+    )
+    .unwrap();
+    // The API echoes whether the token header got through.
+    let app = auth.apply(axum::Router::new().route(
+        "/v1/health",
+        axum::routing::get(|h: axum::http::HeaderMap| async move {
+            if h.contains_key("authorization") {
+                "leaked"
+            } else {
+                "ok"
+            }
+        }),
+    ));
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let call = |token: Option<String>| {
+        let app = app.clone();
+        async move {
+            let mut req = Request::get("/v1/health");
+            if let Some(t) = token {
+                req = req.header("authorization", format!("Bearer {t}"));
+            }
+            let res = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+            let status = res.status();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        }
+    };
+    let good = json!({"iss": issuer.url, "aud": "quark-proxy", "exp": now + 300,
+        "email": "Dana@example.com", "email_verified": true});
+
+    let (status, body) = call(None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("token_missing"), "{body}");
+
+    assert_eq!(
+        call(Some(issuer.token(good.clone()))).await,
+        (StatusCode::OK, "ok".into())
+    );
+
+    for (field, value) in [
+        ("aud", json!("someone-else")),
+        ("iss", json!("https://other.example")),
+        ("exp", json!(now - 600)),
+        ("email", json!("eve@example.com")),
+    ] {
+        let mut claims = good.clone();
+        claims[field] = value;
+        let (status, body) = call(Some(issuer.token(claims))).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{field}");
+        assert!(body.contains("token_invalid"), "{field}: {body}");
+    }
+    let (status, _) = call(Some("not-a-jwt".into())).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn a_trusted_gateway_or_no_setting_lets_requests_through() {
+    use quarkd::hosted_auth::HostedAuth;
+    for auth in [HostedAuth::TrustGateway, HostedAuth::Unset] {
+        let app = auth
+            .apply(axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })));
+        let res = app
+            .oneshot(Request::get("/v1/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+    }
+}

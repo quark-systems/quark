@@ -56,9 +56,11 @@ uuid = { workspace = true, features = ["v4"] }
 tracing-appender.workspace = true
 minisign-verify = "0.2"
 semver = "1"
+jsonwebtoken = { version = "9.3", default-features = false }
 
 [dev-dependencies]
 time = { workspace = true, features = ["macros"] }
+ring = "0.17"
 http-body-util = "0.1.5"
 tokio-tungstenite.workspace = true
 tower = { version = "0.5.3", features = ["util"] }

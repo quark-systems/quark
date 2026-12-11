@@ -41,6 +41,7 @@ pub mod guard;
 pub mod harness;
 pub mod home_format;
 pub mod host_sources;
+pub mod hosted_auth;
 pub mod hosts;
 pub mod housekeeping;
 pub mod internal;
@@ -669,7 +670,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
 
     if let Some(hosted_addr) = config.hosted_listen {
         let hosted_api = api::router_with_runtime(state, runtime, &[]);
-        let hosted_app = guard::hosted_router(hosted_api, config.web_dir.clone());
+        let hosted_app = config
+            .hosted_auth
+            .apply(guard::hosted_router(hosted_api, config.web_dir.clone()));
         let hosted_listener = TcpListener::bind(hosted_addr)
             .await
             .with_context(|| format!("binding hosted listener {hosted_addr}"))?;
