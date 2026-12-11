@@ -208,6 +208,23 @@ pub fn parse_gh_repos(out: &[u8]) -> Result<Vec<ForgeRepository>, ForgeError> {
     Ok(repos)
 }
 
+/// Parses one page of `gh api installation/repositories`: what a GitHub
+/// App installation token may list (it cannot call `user/repos`).
+pub fn parse_installation_repos(out: &[u8]) -> Result<Vec<ForgeRepository>, ForgeError> {
+    #[derive(serde::Deserialize)]
+    struct Page {
+        repositories: Vec<ForgeRepository>,
+    }
+    let page: Page = serde_json::from_slice(out).map_err(|e| ForgeError::Parse(e.to_string()))?;
+    Ok(page.repositories)
+}
+
+/// Whether gh was refused because its token is a GitHub App's (on a
+/// Quark Cluster, the org's installation token).
+fn is_app_token_refusal(e: &ForgeError) -> bool {
+    matches!(e, ForgeError::Command(m) if m.contains("Resource not accessible by integration"))
+}
+
 /// GitHub through the `gh` CLI.
 #[derive(Debug, Clone)]
 pub struct GhForge {
@@ -224,6 +241,38 @@ impl Default for GhForge {
 }
 
 impl GhForge {
+    /// The signed-in user's repositories, or with `installation` those of
+    /// the GitHub App installation gh's token belongs to.
+    async fn list_repos(&self, installation: bool) -> Result<Vec<ForgeRepository>, ForgeError> {
+        let pages = MAX_REPOSITORIES / 100;
+        let mut repos = Vec::new();
+        for page in 1..=pages {
+            let path = if installation {
+                format!("installation/repositories?per_page=100&page={page}")
+            } else {
+                format!(
+                    "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page={page}"
+                )
+            };
+            let (out, cut) = self.run(&["api", &path], 16 * 1024 * 1024).await?;
+            if cut {
+                return Err(ForgeError::Parse("answer too large".into()));
+            }
+            let got = if installation {
+                parse_installation_repos(&out)?
+            } else {
+                parse_gh_repos(&out)?
+            };
+            let last = got.len() < 100;
+            repos.extend(got);
+            if last {
+                break;
+            }
+        }
+        repos.truncate(MAX_REPOSITORIES);
+        Ok(repos)
+    }
+
     pub fn new(gh: impl Into<String>) -> Self {
         Self {
             gh: gh.into(),
@@ -574,23 +623,11 @@ impl Forge for GhForge {
                 }
             }
         }
-        let pages = MAX_REPOSITORIES / 100;
-        let mut repos = Vec::new();
-        for page in 1..=pages {
-            let path = format!(
-                "user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member&page={page}"
-            );
-            let (out, cut) = self.run(&["api", &path], 16 * 1024 * 1024).await?;
-            if cut {
-                return Err(ForgeError::Parse("answer too large".into()));
-            }
-            let got = parse_gh_repos(&out)?;
-            let last = got.len() < 100;
-            repos.extend(got);
-            if last {
-                break;
-            }
-        }
+        let repos = match self.list_repos(false).await {
+            // A GitHub App's token lists what its installation reaches.
+            Err(e) if is_app_token_refusal(&e) => self.list_repos(true).await?,
+            other => other?,
+        };
         *self.repos.lock().unwrap() = Some((std::time::Instant::now(), repos.clone()));
         Ok(repos)
     }
@@ -946,6 +983,22 @@ mod tests {
         assert_eq!(repos[0].ssh_url, "git@github.com:a/one.git");
         assert!(repos[0].private && repos[0].description.is_none());
         assert!(parse_gh_repos(b"{").is_err());
+    }
+
+    #[test]
+    fn an_app_token_lists_its_installations_repositories() {
+        let out = r#"{"total_count":1,"repositories":[{"full_name":"org/one","private":false,
+            "archived":false,"description":"d","pushed_at":"2026-10-09T12:00:00Z",
+            "ssh_url":"git@github.com:org/one.git","clone_url":"https://github.com/org/one.git",
+            "stargazers_count":0}]}"#;
+        let repos = parse_installation_repos(out.as_bytes()).unwrap();
+        assert_eq!(repos[0].full_name, "org/one");
+        assert!(is_app_token_refusal(&ForgeError::Command(
+            "gh: Resource not accessible by integration (HTTP 403)".into()
+        )));
+        assert!(!is_app_token_refusal(&ForgeError::Command(
+            "HTTP 404".into()
+        )));
     }
 
     #[test]
