@@ -124,6 +124,10 @@ pub struct ProjectCredentials {
     /// with, when it tracks them in Jira.
     #[serde(default)]
     pub jira_token: Option<KeptCredential>,
+    /// The Linear API key Quark reads and writes the Project's Linear
+    /// issues with, when it tracks them in Linear.
+    #[serde(default)]
+    pub linear_token: Option<KeptCredential>,
 }
 
 fn enabled() -> bool {

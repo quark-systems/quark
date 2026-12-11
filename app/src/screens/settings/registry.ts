@@ -49,7 +49,7 @@ export const SETTINGS: SettingDef[] = [
   { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
-  { id: "issue-tracking", group: "repositories", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, or one Jira project. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
+  { id: "issue-tracking", group: "repositories", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
   { id: "issue-sync", group: "repositories", title: "Issue sync (being retired)", help: "Older per-repository sync rules between Beads and GitHub. Issue tracking above replaces them.", keywords: "github issues beads tracker sync legacy rules" },
   { id: "github-token", group: "repositories", title: "GitHub token for worker hosts", help: "Workers on worker hosts clone, push and open pull requests with it. Kept in the Keychain, used by no other project.", keywords: "pat credential secret keychain auth push token" },
 

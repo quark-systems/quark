@@ -1934,6 +1934,29 @@ test("issue tracking: a project moves to a Jira project with its API token, then
   expect(saved.jira).toMatchObject({ project: "QRK", statuses: { in_progress: "In Review" } });
 });
 
+test("issue tracking: a project moves to a Linear team with its API key", async ({ page }) => {
+  await open(page, "#/");
+  const proj = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Linear check", repos: [{ url: "git@github.com:acme/linear.git" }], agent_config: { harness: "claude-code" } }),
+  })).json());
+  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  const row = page.getByTestId("setting-issue-tracking");
+  await row.getByRole("radio", { name: /Linear/ }).click();
+  await row.getByLabel("Team key").fill("eng");
+  await row.getByTestId("issue-tracking-linear-token-set").click();
+  await row.getByTestId("issue-tracking-linear-token-input").fill("lin_api_wxyz");
+  await row.getByTestId("issue-tracking-linear-token-save").click();
+  await expect(row.getByTestId("issue-tracking-linear-token-state")).toContainText("ends in wxyz");
+  await row.getByTestId("issue-tracking-preview-button").click();
+  await expect(row.getByTestId("issue-tracking-preview")).toContainText("the project switches to Linear");
+  await row.getByTestId("issue-tracking-move").click();
+  await expect(row.getByTestId("issue-tracking-current")).toContainText("Linear team ENG");
+
+  await open(page, `#/p/${proj.id}/issues`);
+  await expect(page.getByTestId("beads-strip")).toContainText("Issues in Linear team ENG");
+});
+
 test("worker view: the project panel's edge drags wider, is remembered, and resets on double-click", async ({ page }) => {
   await open(page, "#/p/quark/work");
   await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();

@@ -105,6 +105,8 @@ pub enum IssueProviderKind {
     Github,
     /// One Jira Cloud project's issues.
     Jira,
+    /// One Linear team's issues.
+    Linear,
 }
 
 /// Where a Project keeps its issues: built in (its Beads database) or one
@@ -120,6 +122,9 @@ pub struct IssueTracking {
     /// The Jira site and project, when `provider` is `jira`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jira: Option<JiraTracker>,
+    /// The Linear team, when `provider` is `linear`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear: Option<LinearTracker>,
 }
 
 impl IssueTracking {
@@ -146,6 +151,10 @@ impl IssueTracking {
                     };
                     r(&a) == r(&b)
                 }
+                IssueProviderKind::Linear => {
+                    let r = |t: &Self| t.linear.as_ref().map(|l| l.team.clone());
+                    r(&a) == r(&b)
+                }
             }
     }
 
@@ -165,6 +174,14 @@ impl IssueTracking {
                     project: j.project.trim().to_ascii_uppercase(),
                     email: j.email.trim().to_string(),
                     statuses: j.statuses,
+                })
+            } else {
+                None
+            },
+            linear: if self.provider == IssueProviderKind::Linear {
+                self.linear.map(|l| LinearTracker {
+                    team: l.team.trim().to_ascii_uppercase(),
+                    statuses: l.statuses,
                 })
             } else {
                 None
@@ -195,6 +212,13 @@ impl IssueTracking {
                     "Jira issue tracking needs `jira.site`, `jira.project` and `jira.email`",
                 )?;
                 j.validate()
+            }
+            IssueProviderKind::Linear => {
+                let l = self
+                    .linear
+                    .as_ref()
+                    .ok_or("Linear issue tracking needs `linear.team`")?;
+                l.validate()
             }
         }
     }
@@ -274,6 +298,44 @@ impl JiraTracker {
             }
             if v.trim().is_empty() {
                 return Err(format!("the Jira status for {k} is empty"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A Linear team whose issues are the Project's issues. Quark signs in with
+/// the Project's Linear API key; writes go as its owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct LinearTracker {
+    /// The team key, as `ENG`.
+    pub team: String,
+    /// Linear workflow state names for Quark's statuses (`open`,
+    /// `in_progress`, `closed`), where the team has several of a kind.
+    /// Without one, a state is found by its type (unstarted, started,
+    /// completed).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub statuses: std::collections::BTreeMap<String, String>,
+}
+
+impl LinearTracker {
+    pub fn validate(&self) -> Result<(), String> {
+        let key = self.team.trim();
+        let mut chars = key.chars();
+        let ok = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric())
+            && key.len() <= 7;
+        if !ok {
+            return Err(format!("{:?} is not a Linear team key, as ENG", self.team));
+        }
+        for (k, v) in &self.statuses {
+            if !matches!(k.as_str(), "open" | "in_progress" | "closed") {
+                return Err(format!(
+                    "{k:?} is not a status Quark maps: open, in_progress or closed"
+                ));
+            }
+            if v.trim().is_empty() {
+                return Err(format!("the Linear state for {k} is empty"));
             }
         }
         Ok(())
@@ -362,6 +424,7 @@ mod tests {
                 repository: r.into(),
             }),
             jira: None,
+            linear: None,
         };
         assert!(gh("quark-systems/quark").validate().is_ok());
         for bad in ["quark", "a/", "/b", "a/b/c", "a b/c"] {
@@ -371,6 +434,7 @@ mod tests {
             provider: IssueProviderKind::Github,
             github: None,
             jira: None,
+            linear: None,
         }
         .validate()
         .is_err());
@@ -386,6 +450,7 @@ mod tests {
         let jira = |site: &str, key: &str, email: &str| IssueTracking {
             provider: IssueProviderKind::Jira,
             github: None,
+            linear: None,
             jira: Some(JiraTracker {
                 site: site.into(),
                 project: key.into(),
@@ -415,5 +480,25 @@ mod tests {
             (j.site.as_str(), j.project.as_str()),
             ("https://acme.atlassian.net", "QRK")
         );
+    }
+
+    #[test]
+    fn linear_tracking_needs_a_team_key() {
+        let linear = |team: &str| IssueTracking {
+            provider: IssueProviderKind::Linear,
+            github: None,
+            jira: None,
+            linear: Some(LinearTracker {
+                team: team.into(),
+                statuses: Default::default(),
+            }),
+        };
+        assert!(linear("ENG").validate().is_ok());
+        assert!(linear(" eng ").normalized().validate().is_ok());
+        for bad in ["", "1ENG", "EN-G", "TOOLONGKEY"] {
+            assert!(linear(bad).validate().is_err(), "{bad}");
+        }
+        assert!(linear("eng").same_place(&linear("ENG")));
+        assert!(!linear("ENG").same_place(&linear("OPS")));
     }
 }

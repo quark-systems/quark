@@ -11,7 +11,7 @@ use axum::Json;
 use quark_systems::{ErrorBody, ProjectCredentials, SetCredential};
 
 use super::{db, ApiError, AppState};
-use crate::credentials::{GITHUB_TOKEN, JIRA_TOKEN, PROJECT};
+use crate::credentials::{GITHUB_TOKEN, JIRA_TOKEN, LINEAR_TOKEN, PROJECT};
 use crate::runtime::DaemonRuntime;
 
 fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
@@ -34,6 +34,10 @@ async fn credentials(state: &AppState, id: &str) -> Result<ProjectCredentials, A
             .credentials()
             .kept(PROJECT, id, GITHUB_TOKEN)?,
         jira_token: state.accounts.credentials().kept(PROJECT, id, JIRA_TOKEN)?,
+        linear_token: state
+            .accounts
+            .credentials()
+            .kept(PROJECT, id, LINEAR_TOKEN)?,
     })
 }
 
@@ -173,6 +177,63 @@ pub async fn clear_jira_token(
     Ok(Json(credentials(&state, &id).await?))
 }
 
+/// Keep the Linear API key Quark uses for the Project's Linear issues,
+/// replacing any earlier one. Quark's writes go as its owner.
+#[utoipa::path(
+    put,
+    path = "/v1/projects/{id}/linear-token",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = SetCredential,
+    responses(
+        (status = 200, body = ProjectCredentials),
+        (status = 400, body = ErrorBody, description = "Not one word, or the Keychain refused it"),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn set_linear_token(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Path(id): Path<String>,
+    Json(input): Json<SetCredential>,
+) -> Result<Json<ProjectCredentials>, ApiError> {
+    ensure_keychain(&rt)?;
+    credentials(&state, &id).await?;
+    state
+        .accounts
+        .credentials()
+        .set(PROJECT, &id, LINEAR_TOKEN, &input.token)
+        .await?;
+    tracing::info!(project = %id, "kept a Linear key for the Project");
+    Ok(Json(credentials(&state, &id).await?))
+}
+
+/// Forget the Project's Linear API key, from the Keychain too.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{id}/linear-token",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, body = ProjectCredentials),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn clear_linear_token(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Path(id): Path<String>,
+) -> Result<Json<ProjectCredentials>, ApiError> {
+    ensure_keychain(&rt)?;
+    credentials(&state, &id).await?;
+    state
+        .accounts
+        .credentials()
+        .clear(PROJECT, &id, LINEAR_TOKEN)
+        .await?;
+    Ok(Json(credentials(&state, &id).await?))
+}
+
 #[derive(utoipa::OpenApi)]
 #[openapi(
     paths(
@@ -180,7 +241,9 @@ pub async fn clear_jira_token(
         set_github_token,
         clear_github_token,
         set_jira_token,
-        clear_jira_token
+        clear_jira_token,
+        set_linear_token,
+        clear_linear_token
     ),
     components(schemas(quark_systems::KeptCredential))
 )]
@@ -198,5 +261,9 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/jira-token",
             put(set_jira_token).delete(clear_jira_token),
+        )
+        .route(
+            "/v1/projects/{id}/linear-token",
+            put(set_linear_token).delete(clear_linear_token),
         )
 }

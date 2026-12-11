@@ -1315,3 +1315,54 @@ async fn a_project_tracks_its_issues_in_jira() {
     assert_eq!(status, StatusCode::OK, "{t}");
     assert_eq!(t["jira"]["statuses"]["in_progress"], "In Review");
 }
+
+/// A tiny Linear: team ENG with no issues.
+async fn linear() -> String {
+    use axum::routing::post;
+    let app = Router::new().route(
+        "/graphql",
+        post(|axum::Json(b): axum::Json<Value>| async move {
+            let q = b["query"].as_str().unwrap_or_default();
+            let data = if q.contains("viewer") {
+                json!({"viewer": {"name": "Matt"}})
+            } else if q.contains("teams(") {
+                let found = b["variables"]["key"] == "ENG";
+                json!({"teams": {"nodes": if found { json!([{"id": "t1", "name": "Engineering", "key": "ENG"}]) } else { json!([]) }}})
+            } else {
+                json!({"issues": {"nodes": [], "pageInfo": {"hasNextPage": false}}})
+            };
+            axum::Json(json!({ "data": data }))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}/graphql")
+}
+
+/// A Project keeps its issues in a Linear team.
+#[tokio::test]
+async fn a_project_tracks_its_issues_in_linear() {
+    let api = linear().await;
+    // SAFETY: the only test in this binary that reads these.
+    unsafe {
+        std::env::set_var("QUARK_LINEAR_API", &api);
+        std::env::set_var("LINEAR_API_KEY", "lin_api_x");
+    }
+    let h = harness_with(false);
+    let pid = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/issue-tracking");
+    let to = |team: &str| json!({"provider": "linear", "linear": {"team": team}});
+    let (status, e) = call(&h.app, "PUT", &uri, Some(to("OPS"))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{e}");
+    let (status, t) = call(&h.app, "PUT", &uri, Some(to("eng"))).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["linear"]["team"], "ENG");
+    assert_eq!(
+        t["health"]["message"],
+        "Quark can read and write the issues in Engineering (ENG) as Matt."
+    );
+    let (status, list) = call(&h.app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list, json!([]));
+}

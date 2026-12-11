@@ -25,6 +25,7 @@ use quark_systems::{
 
 pub mod github;
 pub mod jira;
+pub mod linear;
 pub mod migrate;
 
 use crate::beads::{Beads, BeadsError};
@@ -179,6 +180,9 @@ impl Issues {
         project_id: &str,
         tracking: &IssueTracking,
     ) -> Box<dyn IssueProvider> {
+        if let (IssueProviderKind::Linear, Some(l)) = (tracking.provider, &tracking.linear) {
+            return Box::new(self.linear(project_id, l));
+        }
         match (tracking.provider, &tracking.github, &tracking.jira) {
             (IssueProviderKind::Github, Some(g), _) => Box::new(github::GithubIssues::new(
                 github::api_base(),
@@ -210,6 +214,9 @@ impl Issues {
         project_id: &str,
         tracking: &IssueTracking,
     ) -> Result<String, IssueError> {
+        if let (IssueProviderKind::Linear, Some(l)) = (tracking.provider, &tracking.linear) {
+            return self.linear(project_id, l).check().await;
+        }
         match (tracking.provider, &tracking.github, &tracking.jira) {
             (IssueProviderKind::Jira, _, Some(j)) => self.jira(project_id, j).check().await,
             (IssueProviderKind::Github, Some(g), _) => {
@@ -241,9 +248,24 @@ impl Issues {
     fn jira(&self, project_id: &str, j: &quark_systems::JiraTracker) -> jira::JiraIssues {
         jira::JiraIssues::new(
             j,
-            Arc::new(ProjectJiraToken {
+            Arc::new(ProjectToken {
                 credentials: self.credentials.clone(),
                 project_id: project_id.to_string(),
+                kind: crate::credentials::JIRA_TOKEN,
+                env: "JIRA_API_TOKEN",
+            }),
+        )
+    }
+
+    fn linear(&self, project_id: &str, l: &quark_systems::LinearTracker) -> linear::LinearIssues {
+        linear::LinearIssues::new(
+            linear::api_base(),
+            l,
+            Arc::new(ProjectToken {
+                credentials: self.credentials.clone(),
+                project_id: project_id.to_string(),
+                kind: crate::credentials::LINEAR_TOKEN,
+                env: "LINEAR_API_KEY",
             }),
         )
     }
@@ -303,22 +325,24 @@ impl github::TokenSource for ProjectGithubToken {
     }
 }
 
-/// A Project's Jira API token: its own kept one (Keychain), else
-/// `JIRA_API_TOKEN`.
-struct ProjectJiraToken {
+/// A Project's Jira or Linear token: its own kept one (Keychain), else the
+/// environment variable (`JIRA_API_TOKEN`, `LINEAR_API_KEY`).
+struct ProjectToken {
     credentials: Option<Arc<Credentials>>,
     project_id: String,
+    kind: &'static str,
+    env: &'static str,
 }
 
 #[async_trait]
-impl github::TokenSource for ProjectJiraToken {
+impl github::TokenSource for ProjectToken {
     async fn token(&self) -> Option<String> {
         if let Some(c) = &self.credentials {
-            if let Some(t) = c.jira_token(&self.project_id).await {
+            if let Some(t) = c.project_token(&self.project_id, self.kind).await {
                 return Some(t);
             }
         }
-        std::env::var("JIRA_API_TOKEN")
+        std::env::var(self.env)
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())

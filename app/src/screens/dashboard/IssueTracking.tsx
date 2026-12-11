@@ -12,18 +12,20 @@ const PROVIDERS: { value: IssueProviderKind; label: string; description: string 
   { value: "builtin", label: "Built in", description: "Issues live in this project's own Beads database, outside its repos." },
   { value: "github", label: "GitHub Issues", description: "One GitHub repository's issues are this project's issues. Agents read and write them there." },
   { value: "jira", label: "Jira", description: "One Jira Cloud project's issues are this project's issues, written as the person whose API token it is." },
+  { value: "linear", label: "Linear", description: "One Linear team's issues are this project's issues, written as the person whose API key it is." },
 ];
 
-const MAPPED: { key: JiraMappedStatus; label: string; hint: string }[] = [
-  { key: "open", label: "Open", hint: "To Do" },
-  { key: "in_progress", label: "In progress", hint: "In Progress" },
-  { key: "closed", label: "Closed", hint: "Done" },
+const MAPPED: { key: JiraMappedStatus; label: string; jira: string; linear: string }[] = [
+  { key: "open", label: "Open", jira: "To Do", linear: "Todo" },
+  { key: "in_progress", label: "In progress", jira: "In Progress", linear: "In Progress" },
+  { key: "closed", label: "Closed", jira: "Done", linear: "Done" },
 ];
 
 const host = (site: string) => site.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 export const describe = (t: Tracking) =>
   t.provider === "github" ? `GitHub Issues in ${t.github?.repository ?? "?"}`
     : t.provider === "jira" ? `Jira project ${t.jira?.project ?? "?"} on ${host(t.jira?.site ?? "?")}`
+    : t.provider === "linear" ? `Linear team ${t.linear?.team ?? "?"}`
     : "Built in (Beads)";
 /** Same issues: same tracker and repository or project, whatever else differs. */
 const samePlace = (a: Tracking, b: Tracking) => {
@@ -31,9 +33,11 @@ const samePlace = (a: Tracking, b: Tracking) => {
   const low = (x?: string | null) => (x ?? "").trim().replace(/\/+$/, "").toLowerCase();
   if (a.provider === "github") return low(a.github?.repository) === low(b.github?.repository);
   if (a.provider === "jira") return low(a.jira?.site) === low(b.jira?.site) && low(a.jira?.project) === low(b.jira?.project);
+  if (a.provider === "linear") return low(a.linear?.team) === low(b.linear?.team);
   return true;
 };
-const statusesOf = (t: Tracking) => JSON.stringify(Object.entries(t.jira?.statuses ?? {}).filter(([, v]) => v?.trim()).sort());
+const mappingOf = (t: Tracking) => (t.provider === "linear" ? t.linear?.statuses : t.jira?.statuses) ?? {};
+const statusesOf = (t: Tracking) => JSON.stringify(Object.entries(mappingOf(t)).filter(([, v]) => v?.trim()).sort());
 
 export function IssueTracking({ project }: { project: Project }) {
   const pid = project.id;
@@ -48,14 +52,15 @@ export function IssueTracking({ project }: { project: Project }) {
 
 function Editor({ project, status, onChanged }: { project: Project; status: IssueTrackingStatus; onChanged: (s: IssueTrackingStatus) => void }) {
   const pid = project.id;
-  const current: Tracking = { provider: status.provider, github: status.github ?? null, jira: status.jira ?? null };
+  const current: Tracking = { provider: status.provider, github: status.github ?? null, jira: status.jira ?? null, linear: status.linear ?? null };
   const repos = (project.repos ?? []).map((r) => githubRepo(r.url)).filter((r): r is string => !!r);
   const [provider, setProvider] = useState<IssueProviderKind>(current.provider);
   const [repository, setRepository] = useState(current.github?.repository ?? repos[0] ?? "");
   const [site, setSite] = useState(current.jira?.site ?? "");
   const [jiraKey, setJiraKey] = useState(current.jira?.project ?? "");
   const [email, setEmail] = useState(current.jira?.email ?? "");
-  const [statuses, setStatuses] = useState<Partial<Record<JiraMappedStatus, string>>>(current.jira?.statuses ?? {});
+  const [team, setTeam] = useState(current.linear?.team ?? "");
+  const [statuses, setStatuses] = useState<Partial<Record<JiraMappedStatus, string>>>(mappingOf(current));
   const [closeSource, setCloseSource] = useState(true);
   const [preview, setPreview] = useState<IssueMigrationReport | null>(null);
   const [done, setDone] = useState<IssueMigrationReport | null>(null);
@@ -65,15 +70,17 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
   const kept = Object.fromEntries(Object.entries(statuses).map(([k, v]) => [k, v?.trim()]).filter(([, v]) => v));
   const wanted: Tracking = provider === "github" ? { provider, github: { repository: repository.trim() } }
     : provider === "jira" ? { provider, jira: { site: site.trim(), project: jiraKey.trim().toUpperCase(), email: email.trim(), statuses: kept } }
+    : provider === "linear" ? { provider, linear: { team: team.trim().toUpperCase(), statuses: kept } }
     : { provider };
   const changed = !samePlace(wanted, current);
-  // Only other settings for the same tracker (the Jira status mapping): saved, nothing moves.
+  // Only other settings for the same tracker (its status mapping): saved, nothing moves.
   const tweaked = !changed && (statusesOf(wanted) !== statusesOf(current) || (wanted.jira?.email ?? "") !== (current.jira?.email ?? ""));
   // One external tracker to another goes through built in, so nothing is lost on the way.
   const viaBuiltin = changed && current.provider !== "builtin" && wanted.provider !== "builtin";
   const fromExternal = current.provider !== "builtin";
   const complete = provider === "github" ? repository.includes("/")
-    : provider === "jira" ? !!site.trim() && !!jiraKey.trim() && email.includes("@") : true;
+    : provider === "jira" ? !!site.trim() && !!jiraKey.trim() && email.includes("@")
+    : provider === "linear" ? !!team.trim() : true;
 
   const run = async <T,>(what: NonNullable<typeof busy>, f: () => Promise<T>) => {
     setBusy(what); setErr(null);
@@ -89,7 +96,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
   const save = () => run("move", async () => { await api.setIssueTracking(pid, wanted); onChanged(await api.checkIssueTracking(pid)); });
   const reset = () => {
     setProvider(current.provider); setRepository(current.github?.repository ?? repos[0] ?? "");
-    setSite(current.jira?.site ?? ""); setJiraKey(current.jira?.project ?? ""); setEmail(current.jira?.email ?? ""); setStatuses(current.jira?.statuses ?? {});
+    setSite(current.jira?.site ?? ""); setJiraKey(current.jira?.project ?? ""); setEmail(current.jira?.email ?? ""); setTeam(current.linear?.team ?? ""); setStatuses(mappingOf(current));
     setPreview(null); setErr(null);
   };
   const edit = <T,>(set: (v: T) => void) => (v: T) => { set(v); setPreview(null); };
@@ -132,24 +139,38 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
           <Field label="Atlassian account email">
             <TextInput value={email} placeholder="you@company.com" onChange={(e) => edit(setEmail)(e.target.value)} />
           </Field>
-          <JiraToken pid={pid} />
-          <Disclosure summary="Status mapping">
-            <FieldHint>Leave empty to use each status's category. Name a status where the workflow has several, such as In Review.</FieldHint>
-            <ControlRow>
-              {MAPPED.map((m) => (
-                <Field key={m.key} label={m.label}>
-                  <TextInput value={statuses[m.key] ?? ""} placeholder={m.hint}
-                    onChange={(e) => edit(setStatuses)({ ...statuses, [m.key]: e.target.value })} />
-                </Field>
-              ))}
-            </ControlRow>
-          </Disclosure>
+          <TrackerToken pid={pid} kind="jira" />
         </>
+      )}
+      {provider === "linear" && (
+        <>
+          <Field label="Team key">
+            <TextInput mono value={team} placeholder="ENG" onChange={(e) => edit(setTeam)(e.target.value)} />
+          </Field>
+          <TrackerToken pid={pid} kind="linear" />
+        </>
+      )}
+      {(provider === "jira" || provider === "linear") && (
+        <Disclosure summary="Status mapping">
+          <FieldHint>
+            {provider === "jira"
+              ? "Leave empty to use each status's category. Name a status where the workflow has several, such as In Review."
+              : "Leave empty to use the team's first state of each type. Name a state where the team has several, such as In Review."}
+          </FieldHint>
+          <ControlRow>
+            {MAPPED.map((m) => (
+              <Field key={m.key} label={m.label}>
+                <TextInput value={statuses[m.key] ?? ""} placeholder={provider === "jira" ? m.jira : m.linear}
+                  onChange={(e) => edit(setStatuses)({ ...statuses, [m.key]: e.target.value })} />
+              </Field>
+            ))}
+          </ControlRow>
+        </Disclosure>
       )}
       {changed && fromExternal && !viaBuiltin && (
         <label className="sync-on">
           <input type="checkbox" checked={closeSource} onChange={(e) => { setCloseSource(e.target.checked); setPreview(null); }} />{" "}
-          Close the issues in {current.github?.repository ?? current.jira?.project ?? "the tracker"} once they are moved
+          Close the issues in {current.github?.repository ?? current.jira?.project ?? current.linear?.team ?? "the tracker"} once they are moved
         </label>
       )}
       <FieldHint>
@@ -197,7 +218,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
 function summary(r: IssueMigrationReport): string {
   const made = r.moved.filter((m) => !m.linked).length;
   const found = r.moved.length - made;
-  const where = r.to === "github" ? "GitHub Issues" : r.to === "jira" ? "Jira" : "built-in tracking";
+  const where = r.to === "github" ? "GitHub Issues" : r.to === "jira" ? "Jira" : r.to === "linear" ? "Linear" : "built-in tracking";
   if (!r.moved.length) return r.dry_run ? `No open issues to move; the project switches to ${where}.` : `Switched to ${where}.`;
   const parts = [
     `${made} issue${made === 1 ? "" : "s"} ${r.dry_run ? "to create" : "created"}`,
@@ -208,8 +229,22 @@ function summary(r: IssueMigrationReport): string {
   return r.dry_run ? `Moving to ${where}: ${parts.join(", ")}.` : `Moved to ${where}: ${parts.join(", ")}.`;
 }
 
-/** The Atlassian API token Quark signs in to Jira with, kept in the Keychain. */
-function JiraToken({ pid }: { pid: string }) {
+const TOKENS = {
+  jira: {
+    what: "Jira API token", placeholder: "ATATT…", field: "jira_token" as const,
+    set: api.setProjectJiraToken, clear: api.clearProjectJiraToken,
+    hint: "Create one at id.atlassian.com under Security › API tokens, signed in as the account above.",
+  },
+  linear: {
+    what: "Linear API key", placeholder: "lin_api_…", field: "linear_token" as const,
+    set: api.setProjectLinearToken, clear: api.clearProjectLinearToken,
+    hint: "Create a personal API key in Linear's security settings. Quark's writes go as the key's owner.",
+  },
+};
+
+/** The token Quark signs in to Jira or Linear with, kept in the Keychain. */
+function TrackerToken({ pid, kind }: { pid: string; kind: keyof typeof TOKENS }) {
+  const t = TOKENS[kind];
   const [creds, setCreds] = useState<ProjectCredentials | null>(null);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
@@ -219,11 +254,11 @@ function JiraToken({ pid }: { pid: string }) {
   if (!creds) return null;
   return (
     <div className="flex flex-col gap-1">
-      <span className="font-sans text-control font-medium text-dim">Jira API token</span>
-      <KeptToken kept={creds.jira_token} what="Jira API token" testId="issue-tracking-jira-token" placeholder="ATATT…"
-        onSave={async (t) => setCreds(await api.setProjectJiraToken(pid, t))}
-        onForget={async () => setCreds(await api.clearProjectJiraToken(pid))} />
-      <FieldHint>Create one at id.atlassian.com under Security › API tokens, signed in as the account above.</FieldHint>
+      <span className="font-sans text-control font-medium text-dim">{t.what}</span>
+      <KeptToken kept={creds[t.field]} what={t.what} testId={`issue-tracking-${kind}-token`} placeholder={t.placeholder}
+        onSave={async (v) => setCreds(await t.set(pid, v))}
+        onForget={async () => setCreds(await t.clear(pid))} />
+      <FieldHint>{t.hint}</FieldHint>
     </div>
   );
 }
