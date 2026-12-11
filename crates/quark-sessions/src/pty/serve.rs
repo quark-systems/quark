@@ -112,6 +112,7 @@ async fn handle(sup: &PtySupervisor, request: Request) -> Result<Response> {
         Request::Hello => Response::Hello {
             protocol: super::proto::PROTOCOL,
             version: env!("CARGO_PKG_VERSION").to_string(),
+            build: super::BUILD.get().cloned().flatten(),
         },
         Request::Attach { .. } => unreachable!("handled by the connection"),
     })

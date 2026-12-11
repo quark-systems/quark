@@ -15,6 +15,7 @@
 //! sessions, as losing the tmux server ends tmux's.
 
 mod client;
+mod pool;
 mod proto;
 mod serve;
 mod spawn;
@@ -37,6 +38,7 @@ use tokio::sync::broadcast;
 
 use crate::stream::{Chunk, Viewer, CHANNEL};
 pub use client::{PtyClient, PtydHello};
+pub use pool::PtyPool;
 pub use proto::PROTOCOL;
 pub use serve::{serve, serve_with, HEARTBEAT};
 
@@ -63,9 +65,30 @@ pub async fn run_daemon(socket: &Path) -> std::io::Result<()> {
     // Nothing answered, so a socket file left here belongs to a dead one.
     let _ = std::fs::remove_file(socket);
     let listener = tokio::net::UnixListener::bind(socket)?;
+    // Before anything can replace the binary: the build this process runs.
+    let _ = BUILD.set(std::env::current_exe().ok().and_then(|e| build_of(&e)));
     let (before, after) = crate::limits::raise_open_file_limit();
     tracing::info!(?before, ?after, "open-file limit");
     serve(listener, PtySupervisor::new()).await
+}
+
+/// The build this supervisor runs, set once it starts serving as a daemon.
+static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+
+/// Names the build of the binary at `path`: its path and when it was
+/// written. An update or a rebuild writes a new file, so a supervisor
+/// started from the old one names another build than the file now there,
+/// even when the release version is the same.
+pub fn build_of(path: &Path) -> Option<String> {
+    let path = std::fs::canonicalize(path).ok()?;
+    let meta = std::fs::metadata(&path).ok()?;
+    let written = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some(format!("{}@{written}:{}", path.display(), meta.len()))
 }
 
 /// Rows of scrollback each screen model keeps.

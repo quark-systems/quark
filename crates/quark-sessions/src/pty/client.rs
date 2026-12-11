@@ -26,6 +26,9 @@ pub struct PtydHello {
     pub protocol: u32,
     /// Its release version; `None` for a supervisor from before `hello`.
     pub version: Option<String>,
+    /// The binary it runs, as [`super::build_of`] names it; `None` for a
+    /// supervisor from before 0.4.2.
+    pub build: Option<String>,
 }
 
 /// A [`SessionBackend`] for the `quark-ptyd` listening on one socket. Every
@@ -99,17 +102,34 @@ impl PtyClient {
     /// protocol 1 and doesn't say its version.
     pub async fn hello(&self) -> Result<PtydHello> {
         match self.request(&Request::Hello).await {
-            Ok(Response::Hello { protocol, version }) => Ok(PtydHello {
+            Ok(Response::Hello {
+                protocol,
+                version,
+                build,
+            }) => Ok(PtydHello {
                 protocol,
                 version: Some(version),
+                build,
             }),
             Ok(r) => Err(unexpected(r)),
             Err(CoreError::Invalid(_)) => Ok(PtydHello {
                 protocol: 1,
                 version: None,
+                build: None,
             }),
             Err(e) => Err(e),
         }
+    }
+
+    /// The process id of the supervisor listening on the socket.
+    pub async fn pid(&self) -> Result<u32> {
+        let stream = self.connect().await?;
+        stream
+            .peer_cred()
+            .ok()
+            .and_then(|c| c.pid())
+            .and_then(|p| u32::try_from(p).ok())
+            .ok_or_else(|| CoreError::Backend("the PTY supervisor's process id is unknown".into()))
     }
 
     async fn connect(&self) -> Result<UnixStream> {

@@ -39,9 +39,22 @@ pub enum Response {
     Done,
     Session(SessionInfo),
     Sessions(Vec<SessionInfo>),
-    Snapshot { size: TermSize, data: String },
-    Hello { protocol: u32, version: String },
-    Error { kind: ErrorKind, message: String },
+    Snapshot {
+        size: TermSize,
+        data: String,
+    },
+    Hello {
+        protocol: u32,
+        version: String,
+        /// The binary it runs ([`super::build_of`]); absent from a supervisor
+        /// from before 0.4.2.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        build: Option<String>,
+    },
+    Error {
+        kind: ErrorKind,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

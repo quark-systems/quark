@@ -4,8 +4,10 @@
 //!
 //! - starts the PTY supervisor (`quark-ptyd` from [`PTYD_ENV`], else this
 //!   binary as `quarkd ptyd`) on
-//!   `run/ptyd.sock`, or reuses the one already listening, so worker
-//!   sessions outlive a daemon crash;
+//!   `run/ptyd.sock`, or reuses the one already listening when it runs this
+//!   build, so worker sessions outlive a daemon crash; one of another build
+//!   keeps its sessions until they end, and new ones start on a fresh one
+//!   ([`PtyPool`]);
 //! - builds a [`Supervisor`] over the event log, the native worktree pool
 //!   (or treehouse, `QUARK_WORKTREE_POOL`; see [`crate::native_worktrees`]), the
 //!   harness manifests in `<home>/harnesses`, and the host's sandbox;
@@ -25,7 +27,7 @@ use quark_core::EventLog;
 use quark_harness::ManifestRegistry;
 use quark_isolation::HostIsolation;
 use quark_runtime::{RoutedSessions, RoutedWorktrees};
-use quark_sessions::pty::PtyClient;
+use quark_sessions::pty::PtyPool;
 use quark_supervisor::{Conversations, Supervisor, WorkerUrls};
 use quark_transcript::{locate_since, SessionFormat, SessionRoots};
 use quark_worktree::TreehouseProvider;
@@ -38,6 +40,9 @@ pub const PTYD_ENV: &str = "QUARK_PTYD";
 pub const WORKER_PREFIX: &str = "/v1/worker";
 /// How often the supervisor looks at its workers.
 pub const TICK: Duration = Duration::from_secs(2);
+/// How often a PTY supervisor of an older build is checked for sessions
+/// still running, and stopped when none are.
+const REAP_EVERY: Duration = Duration::from_secs(30);
 
 /// The PTY supervisor to start: the program and the arguments before
 /// `--socket <path>`. [`PTYD_ENV`] names a `quark-ptyd` binary; otherwise
@@ -61,6 +66,7 @@ pub struct NativeSupervision {
     /// Where the supervisor launches workers on worker hosts.
     pub places: crate::worker_hosts::Places,
     task: tokio::task::JoinHandle<()>,
+    reaper: tokio::task::JoinHandle<()>,
 }
 
 impl NativeSupervision {
@@ -73,37 +79,31 @@ impl NativeSupervision {
         let host = crate::host();
         let socket = config.run_dir().join("ptyd.sock");
         let (ptyd, args) = ptyd_command();
-        let sessions = PtyClient::start_with(&socket, &ptyd, &args)
-            .await
-            .with_context(|| format!("starting the PTY supervisor ({})", ptyd.display()))?;
-        // The supervisor may be one an older quarkd started before an update.
-        match sessions.hello().await {
-            Ok(h)
-                if h.protocol == quark_sessions::pty::PROTOCOL
-                    && h.version.as_deref() == Some(env!("CARGO_PKG_VERSION")) => {}
-            // Same protocol, older build: it keeps the environment and limits
-            // it started with, and lacks fixes made since, until restarted.
-            Ok(h) if h.protocol == quark_sessions::pty::PROTOCOL => tracing::warn!(
-                version = h.version.as_deref().unwrap_or("unknown"),
-                ours = env!("CARGO_PKG_VERSION"),
-                "the PTY supervisor is from another build; workers start with its \
-                 environment until it restarts (stop it when no workers run)"
-            ),
-            Ok(h) => tracing::info!(
-                protocol = h.protocol,
-                ours = quark_sessions::pty::PROTOCOL,
-                version = h.version.as_deref().unwrap_or("before 0.1.1"),
-                "the PTY supervisor is from another build"
-            ),
-            Err(e) => tracing::warn!(error = %e, "the PTY supervisor did not answer hello"),
-        }
+        // A supervisor of another build (left by quarkd before an update or
+        // a rebuild) keeps its sessions but gets no new ones; a fresh one of
+        // this build takes the socket ([`PtyPool`]).
+        let ptys = Arc::new(
+            PtyPool::start(&config.run_dir(), &ptyd, &args)
+                .await
+                .with_context(|| format!("starting the PTY supervisor ({})", ptyd.display()))?,
+        );
+        let reaper = {
+            let ptys = ptys.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(REAP_EVERY);
+                loop {
+                    tick.tick().await;
+                    ptys.reap().await;
+                }
+            })
+        };
         let pool = crate::native_worktrees::pool(log.clone(), host.clone()).await;
         // Workers on worker hosts get their terminals and clones there
         // ([`crate::worker_hosts`]); everything else stays on this machine.
         let worktrees = Arc::new(RoutedWorktrees::new(Arc::new(
             TreehouseProvider::new(pool).with_events(log.clone(), host.clone()),
         )));
-        let sessions = Arc::new(RoutedSessions::new(Arc::new(sessions)));
+        let sessions = Arc::new(RoutedSessions::new(ptys));
         let places = crate::worker_hosts::Places::default();
         let (manifests, errors) = ManifestRegistry::load(&config.home.join("harnesses"));
         for e in errors {
@@ -143,6 +143,7 @@ impl NativeSupervision {
             worktrees,
             places,
             task,
+            reaper,
         })
     }
 
@@ -154,6 +155,7 @@ impl NativeSupervision {
     /// Stop supervising. Worker sessions keep running in `quark-ptyd`.
     pub fn stop(self) {
         self.task.abort();
+        self.reaper.abort();
     }
 }
 
