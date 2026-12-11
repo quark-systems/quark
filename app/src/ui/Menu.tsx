@@ -37,7 +37,7 @@ function checkboxItem(c: MenuCheckbox) {
 
 function item(a: MenuAction) {
   return (
-    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-faint opacity-70")} onSelect={a.onSelect} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
+    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-dim")} onSelect={a.onSelect} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
       <span className={ICON}>{a.icon}</span>
       <span className="min-w-0 flex-1 wrap-anywhere">{a.label}</span>
       {a.detail && <span className="shrink-0 text-s text-dim">{a.detail}</span>}
