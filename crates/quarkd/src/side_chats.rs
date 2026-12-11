@@ -45,6 +45,51 @@ pub const HARNESSES: &[&str] = &["claude-code", "codex", "kiro"];
 pub const UNTITLED: &str = "New side chat";
 /// The read-only tools a Kiro side chat may use without asking.
 const KIRO_READ_TOOLS: &str = "read,grep,glob,web_search,web_fetch";
+/// The Kiro agent a side chat runs as, from its own directory
+/// (`<chat dir>/.kiro/agents/`), so `~/.kiro` is left alone.
+pub const KIRO_AGENT: &str = "quark-side-chat";
+const KIRO_AGENT_FILE: &str = ".kiro/agents/quark-side-chat.json";
+/// Shell commands a side chat may run without asking: they read the
+/// Project's repositories and pull requests and change nothing. Each is a
+/// command prefix; anything else is refused, since a headless turn cannot
+/// ask. [`SHELL_DENIED`] wins over these.
+pub const SHELL_READS: &[&str] = &[
+    "cd",
+    "pwd",
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "wc",
+    "git log",
+    "git show",
+    "git diff",
+    "git status",
+    "git blame",
+    "git grep",
+    "git ls-files",
+    "git ls-tree",
+    "git rev-parse",
+    "git cat-file",
+    "git describe",
+    "git shortlog",
+    "gh pr view",
+    "gh pr diff",
+    "gh pr list",
+    "gh pr checks",
+    "gh pr status",
+    "gh issue view",
+    "gh issue list",
+    "gh run view",
+    "gh run list",
+    "gh repo view",
+    "gh release view",
+    "gh release list",
+];
+/// Parts of a command that make an allowed read write or reach further:
+/// file output (`--output`, redirects), a browser (`--web`) and command
+/// substitution.
+pub const SHELL_DENIED: &[&str] = &["*--output*", "*>*", "*--web*", "*$(*", "*`*"];
 /// How long one answer may take.
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest question accepted, in bytes.
@@ -62,7 +107,10 @@ const BRIEF_CLOSE: &str = "</quark-brief>";
 pub const SYSTEM: &str = "You are a side chat with the coordinator of a Quark Project: a second \
 conversation the person opened to discuss something without interrupting the main coordinator. \
 You never act. You read and advise only: never edit files, run commands that change anything, \
-start or steer workers, answer decisions, merge, or send messages. When something should be done, \
+start or steer workers, answer decisions, merge, or send messages. You may investigate: read files \
+in the Project's workspace and its repositories, and run read-only commands there without asking \
+(git log, show, diff, status, blame, grep; gh pr view, diff, checks; gh issue view; gh run view). \
+Run git inside a repository (cd into it first). Any other command is refused; never retry one. When something should be done, \
 propose it as a suggestion; the person presses it. To get the main coordinator to act, suggest \
 send_to_coordinator.\n\n\
 Answer briefly and plainly. When a claim comes from something you read (a decision, worker, pull \
@@ -161,6 +209,10 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 bin,
                 "chat".into(),
                 "--no-interactive".into(),
+                // Read-only shell commands come from the agent's rules
+                // ([`kiro_agent`]), written into the chat's directory.
+                "--agent".into(),
+                KIRO_AGENT.into(),
                 // Trusted tools read any path, the workspace included; a
                 // V2 name trusts every V3 tool of its kind (Kiro 3.3+).
                 format!("--trust-tools={KIRO_READ_TOOLS}"),
@@ -185,13 +237,18 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
                 "stream-json".into(),
                 "--verbose".into(),
                 "--include-partial-messages".into(),
-                "--allowedTools".into(),
-                "Read Grep Glob LS WebSearch WebFetch".into(),
-                "--disallowedTools".into(),
-                "Bash Edit MultiEdit Write NotebookEdit Task".into(),
+                // The flag beats a `defaultMode` in the person's settings
+                // (bypassPermissions would allow every command).
+                "--permission-mode".into(),
+                "default".into(),
                 "--append-system-prompt".into(),
                 req.system.clone(),
             ];
+            // One rule per argument: rules hold spaces (`Bash(git log:*)`).
+            argv.push("--allowedTools".into());
+            argv.extend(claude_allowed());
+            argv.push("--disallowedTools".into());
+            argv.extend(claude_denied());
             if let Some(m) = &req.model {
                 argv.extend(["--model".into(), m.clone()]);
             }
@@ -204,6 +261,69 @@ pub fn command_line(req: &AskRequest) -> (Vec<String>, Option<String>) {
             (argv, Some(req.prompt.clone()))
         }
     }
+}
+
+/// Claude's `--allowedTools`: the read tools and [`SHELL_READS`].
+fn claude_allowed() -> Vec<String> {
+    let mut out = vec![
+        "Read".to_string(),
+        "Grep".into(),
+        "Glob".into(),
+        "LS".into(),
+    ];
+    out.extend(["WebSearch".into(), "WebFetch".into()]);
+    out.extend(SHELL_READS.iter().map(|c| format!("Bash({c}:*)")));
+    out
+}
+
+/// Claude's `--disallowedTools`: every writing tool and [`SHELL_DENIED`].
+/// Deny rules win over allow rules and over any permission mode.
+fn claude_denied() -> Vec<String> {
+    let mut out: Vec<String> = ["Edit", "MultiEdit", "Write", "NotebookEdit", "Task"]
+        .iter()
+        .map(|t| t.to_string())
+        .collect();
+    out.extend(SHELL_DENIED.iter().map(|p| format!("Bash({p})")));
+    out
+}
+
+/// The Kiro agent a side chat runs as ([`KIRO_AGENT`]): every tool, with
+/// permission rules that allow reads and [`SHELL_READS`] and deny writing.
+/// A headless turn treats anything unmatched as denied.
+pub fn kiro_agent() -> serde_json::Value {
+    let mut shell: Vec<String> = Vec::new();
+    for c in SHELL_READS {
+        shell.push(c.to_string());
+        shell.push(format!("{c} *"));
+    }
+    serde_json::json!({
+        "name": KIRO_AGENT,
+        "description": "A Quark side chat: reads and advises only. Quark writes this file; edits here are replaced.",
+        "tools": "*",
+        "includeMcpJson": false,
+        "permissions": { "rules": [
+            { "capability": "fs_write", "effect": "deny" },
+            { "capability": "subagent", "effect": "deny" },
+            { "capability": "shell", "match": SHELL_DENIED, "effect": "deny" },
+            { "capability": "fs_read", "effect": "allow" },
+            { "capability": "web_search", "effect": "allow" },
+            { "capability": "web_fetch", "effect": "allow" },
+            { "capability": "shell", "match": shell, "effect": "allow" },
+        ]},
+    })
+}
+
+/// Write [`kiro_agent`] into the chat's directory `cwd`.
+fn install_kiro_agent(cwd: &Path) -> std::io::Result<()> {
+    let path = cwd.join(KIRO_AGENT_FILE);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let text = serde_json::to_string_pretty(&kiro_agent()).expect("json");
+    if std::fs::read_to_string(&path).is_ok_and(|old| old == text) {
+        return Ok(());
+    }
+    std::fs::write(path, text)
 }
 
 /// `s` without terminal escape sequences.
@@ -401,6 +521,9 @@ impl Asker for CliAsker {
     ) -> Result<AskReply, String> {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
         std::fs::create_dir_all(&req.cwd).map_err(|e| e.to_string())?;
+        if req.harness == "kiro" {
+            install_kiro_agent(&req.cwd).map_err(|e| e.to_string())?;
+        }
         let (argv, stdin) = command_line(&req);
         let mut cmd = tokio::process::Command::new(&argv[0]);
         cmd.args(&argv[1..])
@@ -1139,6 +1262,13 @@ impl SideChats {
             out.push_str(&format!("\nProject: {} ({})\n", project.name, project.id));
             if let Some(w) = &project.workspace_path {
                 out.push_str(&format!("Workspace (read it for code and plans): {w}\n"));
+                let clones = crate::host_sources::clones(Path::new(w));
+                if !clones.is_empty() {
+                    out.push_str("Repositories (git and gh work inside them):\n");
+                    for c in clones {
+                        out.push_str(&format!("- {}\n", c.display()));
+                    }
+                }
             }
             out.push_str("\n## Workers\n");
             let live: Vec<_> = tasks.iter().filter(|t| t.cleared_at.is_none()).collect();
@@ -1703,8 +1833,11 @@ mod tests {
         assert_eq!(&argv[..2], &["claude-code".to_string(), "-p".to_string()]);
         assert!(argv.windows(2).any(|w| w[0] == "--resume" && w[1] == "s1"));
         assert!(argv.windows(2).any(|w| w[0] == "--add-dir" && w[1] == "/w"));
-        let denied = argv.iter().position(|a| a == "--disallowedTools").unwrap();
-        assert!(argv[denied + 1].contains("Bash") && argv[denied + 1].contains("Edit"));
+        assert!(argv.iter().any(|a| a == "--disallowedTools"));
+        assert!(argv.iter().any(|a| a == "Edit") && argv.iter().any(|a| a == "Write"));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--permission-mode" && w[1] == "default"));
         assert_eq!(stdin.as_deref(), Some("Why?"));
     }
 
@@ -1795,6 +1928,71 @@ mod tests {
         assert!(!trust.contains("shell") && !trust.contains("write"));
         let (argv, _) = command_line(&req("codex", None));
         assert!(argv.windows(2).any(|w| w[0] == "--cd" && w[1] == "/w"));
+    }
+
+    #[test]
+    fn side_chats_may_run_read_only_commands_and_nothing_else() {
+        let (argv, _) = command_line(&req("claude-code", None));
+        let flag = |f: &str| {
+            let i = argv.iter().position(|a| a == f).unwrap();
+            argv[i + 1..]
+                .iter()
+                .take_while(|a| !a.starts_with("--"))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let (allowed, denied) = (flag("--allowedTools"), flag("--disallowedTools"));
+        for c in [
+            "Bash(git log:*)",
+            "Bash(gh pr diff:*)",
+            "Bash(gh pr view:*)",
+            "Read",
+        ] {
+            assert!(allowed.iter().any(|a| a == c), "{c} in {allowed:?}");
+        }
+        // Bare Bash is neither allowed (anything) nor denied (nothing).
+        assert!(!allowed.iter().any(|a| a == "Bash") && !denied.iter().any(|a| a == "Bash"));
+        assert!(denied.iter().any(|a| a == "Bash(*--output*)"));
+        for w in [
+            "git push",
+            "git commit",
+            "git checkout",
+            "gh pr merge",
+            "rm",
+            "gh api",
+        ] {
+            assert!(!SHELL_READS.iter().any(|c| w.starts_with(c)), "{w}");
+        }
+
+        let (argv, _) = command_line(&req("kiro", None));
+        assert!(argv
+            .windows(2)
+            .any(|w| w[0] == "--agent" && w[1] == KIRO_AGENT));
+        let agent = kiro_agent();
+        let rules = agent["permissions"]["rules"].as_array().unwrap();
+        let rule = |cap: &str, effect: &str| {
+            rules
+                .iter()
+                .find(|r| r["capability"] == cap && r["effect"] == effect)
+                .cloned()
+        };
+        assert!(rule("fs_write", "deny").is_some());
+        let shell = rule("shell", "allow").unwrap();
+        let shell: Vec<_> = shell["match"].as_array().unwrap().iter().collect();
+        assert!(shell.iter().any(|m| *m == "git log *") && shell.iter().any(|m| *m == "git log"));
+        assert!(rule("shell", "deny").unwrap()["match"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "*>*"));
+
+        let dir = tempfile::tempdir().unwrap();
+        install_kiro_agent(dir.path()).unwrap();
+        let file = std::fs::read_to_string(dir.path().join(KIRO_AGENT_FILE)).unwrap();
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&file).unwrap(),
+            agent
+        );
     }
 
     #[test]
