@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
   COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
@@ -91,12 +91,17 @@ export const DEFAULT_CAPABILITIES: Capabilities = {
   hosts: true,
   import: true,
   editor_url_template: null,
+  shells: true,
+  local_paths: true,
+  secrets: "keychain",
 };
 
-/** Effective capabilities for `health`; missing fields on older daemons default to enabled. */
-export function effectiveCapabilities(health: Health | null): Capabilities {
-  const c = health?.capabilities;
-  if (!c) return DEFAULT_CAPABILITIES;
+/**
+ * Effective capabilities for `health`; missing fields on older daemons default to enabled.
+ * Paths on this computer are offered only on a Local connection, whatever the backend says.
+ */
+export function effectiveCapabilities(health: Health | null, kind: ConnectionKind = connectionKind()): Capabilities {
+  const c = health?.capabilities ?? DEFAULT_CAPABILITIES;
   return {
     keychain: c.keychain ?? true,
     sandbox: c.sandbox ?? true,
@@ -104,6 +109,9 @@ export function effectiveCapabilities(health: Health | null): Capabilities {
     hosts: c.hosts ?? true,
     import: c.import ?? true,
     editor_url_template: c.editor_url_template ?? null,
+    shells: c.shells ?? true,
+    local_paths: (c.local_paths ?? true) && kind === "local" && !health?.hosted,
+    secrets: c.secrets ?? (c.keychain === false ? "none" : "keychain"),
   };
 }
 

@@ -48,6 +48,30 @@ pub struct Capabilities {
     /// Example (hosted): `/code/?folder={path}`; (desktop): `vscodium://file/{path}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_url_template: Option<String>,
+    /// Whether `/v1/shells` (the terminal drawer) is served. A Quark
+    /// Cluster core leaves shells off its public API.
+    #[serde(default = "default_true")]
+    pub shells: bool,
+    /// Whether Project folders are on the same machine as this daemon's
+    /// loopback clients, so a desktop app there may open them in local
+    /// apps (Finder, VSCodium) and offer local folder pickers. False on a
+    /// hosted workspace and on a Quark Cluster core.
+    #[serde(default = "default_true")]
+    pub local_paths: bool,
+    /// Where API keys and tokens are kept: the macOS Keychain, a managed
+    /// secret store (a Quark Cluster's Secrets Manager), or nowhere.
+    #[serde(default)]
+    pub secrets: SecretsKind,
+}
+
+/// Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SecretsKind {
+    #[default]
+    Keychain,
+    Managed,
+    None,
 }
 
 impl Default for Capabilities {
@@ -59,6 +83,9 @@ impl Default for Capabilities {
             hosts: true,
             import: true,
             editor_url_template: None,
+            shells: true,
+            local_paths: true,
+            secrets: SecretsKind::Keychain,
         }
     }
 }

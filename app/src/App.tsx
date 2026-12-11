@@ -26,8 +26,8 @@ export function App() {
   const health = useStore((s) => s.health);
   const caps = useCapabilities();
   useEffect(() => { if (health) void checkFirstRun(); }, [health]);
-  const latest = useRef({ queue });
-  latest.current = { queue };
+  const latest = useRef({ queue, shells: caps.shells !== false });
+  latest.current = { queue, shells: caps.shells !== false };
 
   useEffect(() => {
     // Capture phase, so shortcuts work even when a terminal has focus.
@@ -36,6 +36,7 @@ export function App() {
       if (!mod || e.shiftKey || e.altKey) return;
       const k = e.key.toLowerCase();
       if (k === "`" || e.code === "Backquote") {
+        if (!latest.current.shells) return;
         e.preventDefault(); e.stopPropagation();
         toggleShellDrawer();
       } else if (k === "p") { e.preventDefault(); e.stopPropagation(); setPalette((p) => !p); }
@@ -61,11 +62,11 @@ export function App() {
         <WorkspaceAsleepBar />
         {health && caps.updates && <UpdateBar />}
         <div className="main-stage">
-          <ShellToggle />
+          {caps.shells !== false && <ShellToggle />}
           <ScreenBoundary resetKey={JSON.stringify(route)}><RouteView /></ScreenBoundary>
         </div>
         {hasDock && <Dock ref={dock} mod={MOD} />}
-        <ShellDrawer />
+        {caps.shells !== false && <ShellDrawer />}
       </main>
       <StatusBar />
       {palette && <Palette onClose={() => setPalette(false)} />}

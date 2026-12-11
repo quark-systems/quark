@@ -11031,9 +11031,21 @@
             "type": "boolean",
             "description": "Whether API keys and tokens can be stored in the local Keychain."
           },
+          "local_paths": {
+            "type": "boolean",
+            "description": "Whether Project folders are on the same machine as this daemon's\nloopback clients, so a desktop app there may open them in local\napps (Finder, VSCodium) and offer local folder pickers. False on a\nhosted workspace and on a Quark Cluster core."
+          },
           "sandbox": {
             "type": "boolean",
             "description": "Whether the loopback HTML artifact preview sandbox is running."
+          },
+          "secrets": {
+            "$ref": "#/components/schemas/SecretsKind",
+            "description": "Where API keys and tokens are kept: the macOS Keychain, a managed\nsecret store (a Quark Cluster's Secrets Manager), or nowhere."
+          },
+          "shells": {
+            "type": "boolean",
+            "description": "Whether `/v1/shells` (the terminal drawer) is served. A Quark\nCluster core leaves shells off its public API."
           },
           "updates": {
             "type": "boolean",
@@ -17981,6 +17993,15 @@
         "enum": [
           "answer",
           "merge_approval"
+        ]
+      },
+      "SecretsKind": {
+        "type": "string",
+        "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
+        "enum": [
+          "keychain",
+          "managed",
+          "none"
         ]
       },
       "SendArtifactComment": {

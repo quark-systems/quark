@@ -218,16 +218,32 @@ describe("capabilities, session pause, wake, and instance_id", () => {
   });
 
   it("defaults capabilities to enabled when absent and honors explicit flags", () => {
-    expect(effectiveCapabilities(null)).toEqual({
+    expect(effectiveCapabilities(null, "local")).toEqual({
       keychain: true, sandbox: true, updates: true, hosts: true, import: true, editor_url_template: null,
+      shells: true, local_paths: true, secrets: "keychain",
     });
     const h: Health = {
       status: "ok", version: "0.4.1", engine: "native", last_seq: 1,
       capabilities: { keychain: false, sandbox: false, updates: false, hosts: false, import: false, editor_url_template: "/code/?folder={path}" },
     };
-    expect(effectiveCapabilities(h)).toEqual({
+    expect(effectiveCapabilities(h, "local")).toEqual({
       keychain: false, sandbox: false, updates: false, hosts: false, import: false, editor_url_template: "/code/?folder={path}",
+      shells: true, local_paths: true, secrets: "none",
     });
+  });
+
+  it("reads a Cluster core's own capabilities and offers local paths only on a Local connection", () => {
+    const core: Health = {
+      status: "ok", version: "0.4.1", engine: "native", last_seq: 1,
+      capabilities: { keychain: true, sandbox: true, updates: false, hosts: true, import: false, shells: false, local_paths: false, secrets: "managed" },
+    };
+    const c = effectiveCapabilities(core, "cloud");
+    expect(c.shells).toBe(false);
+    expect(c.local_paths).toBe(false);
+    expect(c.secrets).toBe("managed");
+    // An older core that does not say: still no local paths on a Cloud connection.
+    expect(effectiveCapabilities({ ...core, capabilities: undefined }, "cloud").local_paths).toBe(false);
+    expect(effectiveCapabilities({ ...core, hosted: true, capabilities: undefined }, "local").local_paths).toBe(false);
   });
 
   it("sets authExpired on 401 and stops WebSocket reconnects", async () => {
