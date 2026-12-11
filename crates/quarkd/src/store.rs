@@ -58,6 +58,7 @@ pub use pull_requests::{
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
 pub use side_chats::{
     one_line as side_chat_one_line, BriefBody, MessageExtra, SideChatSession, COMMENT_ANCHOR,
+    ISSUE_DRAFT_ANCHOR,
 };
 
 /// One `worker.output` event to append.

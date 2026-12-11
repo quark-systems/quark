@@ -5068,7 +5068,7 @@
           "beads"
         ],
         "summary": "Start a New issue draft with the user's description of the work.",
-        "description": "The message goes to the Project's coordinator, which drafts beads and\nsends them back with `PUT /v1/issue-drafts/{id}`; they arrive as\n`issue_draft.updated` events. Nothing is created in Beads until the draft\nis accepted. When the coordinator cannot be reached the draft says so.",
+        "description": "The draft runs in a side chat of its own, never in the coordinator's\nmain conversation; its drafts arrive as `issue_draft.updated` events\n(`PUT /v1/issue-drafts/{id}` also writes them). Nothing is created in Beads until the draft\nis accepted. When the coordinator cannot be reached the draft says so.",
         "operationId": "start_draft",
         "parameters": [
           {

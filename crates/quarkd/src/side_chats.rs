@@ -723,7 +723,7 @@ pub struct SideChats {
     accounts: Option<Arc<Accounts>>,
     pub(crate) home: PathBuf,
     bd: PathBuf,
-    beads: Option<Arc<crate::beads::Beads>>,
+    pub(crate) beads: Option<Arc<crate::beads::Beads>>,
     triggers: Option<Arc<quark_triggers::Engine>>,
     asker: Arc<dyn Asker>,
     /// One turn at a time per chat: the person's and the coordinator's.

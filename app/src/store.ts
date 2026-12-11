@@ -3,7 +3,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
+  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
@@ -196,8 +196,8 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
     case "side_chat.updated": {
       const c = p as SideChat | undefined;
       if (typeof c?.id !== "string") return s;
-      // A comment thread's chat shows in its thread, not the Chats list: only say it changed.
-      if ((c.anchor?.kind as string | undefined) === COMMENT_THREAD_ANCHOR) return { ...s, sideChatActivity: { ...s.sideChatActivity, [c.id]: (s.sideChatActivity[c.id] ?? 0) + 1 } };
+      // A comment thread's or issue draft's chat shows where it lives, not in the Chats list: only say it changed.
+      if ([COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR].includes(c.anchor?.kind as string)) return { ...s, sideChatActivity: { ...s.sideChatActivity, [c.id]: (s.sideChatActivity[c.id] ?? 0) + 1 } };
       return {
         ...s,
         sideChats: { ...s.sideChats, [c.id]: c },
