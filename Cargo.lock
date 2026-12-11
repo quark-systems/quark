@@ -1950,6 +1950,7 @@ dependencies = [
  "notify",
  "quark-auth",
  "quark-backends",
+ "quark-client",
  "quark-coordinator",
  "quark-core",
  "quark-dispatch",

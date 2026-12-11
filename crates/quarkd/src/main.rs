@@ -127,6 +127,13 @@ enum Command {
         #[arg(long, env = "QUARKD_BD", default_value = "bd")]
         bd: PathBuf,
     },
+    /// The connections this computer's Quark clients share (the desktop
+    /// app, QuarkBar and this CLI): list them, sign in to Quark Cloud from a
+    /// machine with no browser, and check that one answers.
+    Connections {
+        #[command(subcommand)]
+        action: quarkd::connections_cli::Action,
+    },
     /// Bring projects over from another tool, through the running daemon.
     Import {
         #[command(subcommand)]
@@ -528,6 +535,7 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Import { source } => import(source).await,
+        Command::Connections { action } => quarkd::connections_cli::run(action).await,
         Command::Openapi => {
             print!("{}", quarkd::api::ApiDoc::json());
             Ok(())
