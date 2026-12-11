@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "connections": [
+    {
+      "id": "local",
+      "kind": "local",
+      "name": "This Mac",
+      "address": "http://127.0.0.1:7380",
+      "last_used": "2026-12-11T09:00:00Z"
+    },
+    {
+      "id": "hosted:https://ws.example.com",
+      "kind": "hosted",
+      "name": "ws.example.com",
+      "address": "https://ws.example.com",
+      "last_used": "2026-12-10T09:00:00Z",
+      "state": { "asleep": true, "updated_at": "2026-12-10T10:00:00Z" }
+    },
+    {
+      "id": "cloud:https://cloud.quark.example|dp_pilot",
+      "kind": "cloud",
+      "name": "pilot",
+      "address": "https://pilot.cluster.quark.example",
+      "control": "https://cloud.quark.example",
+      "cluster": "dp_pilot",
+      "last_used": "2026-12-09T09:00:00Z",
+      "state": { "signed_in": true }
+    }
+  ]
+}

@@ -19,6 +19,7 @@
 // adapted from MonoCode (https://github.com/hardbeat920/monocode), MIT, Copyright (c) 2026 Nick.
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
+mod connections;
 mod release;
 mod remote;
 
@@ -345,7 +346,8 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_deep_link::init())
-        .manage(remote::Remote::default())
+        .manage(remote::cloud())
+        .manage(quark_client::Store::open_default())
         .invoke_handler(tauri::generate_handler![
             available_desktop_apps,
             open_workspace_in_app,
@@ -357,10 +359,15 @@ pub fn run() {
             remote::remote_org_github,
             remote::remote_link_github,
             remote::remote_sign_out,
+            connections::connections_list,
+            connections::connections_upsert,
+            connections::connections_set_state,
+            connections::connections_remove,
         ])
         .setup(|app| {
             use tauri_plugin_deep_link::DeepLinkExt;
             release::start_quarkbar(app.handle());
+            connections::watch(app.handle());
             #[cfg(target_os = "macos")]
             {
                 app.set_menu(app_menu(app.handle())?)?;

@@ -4,6 +4,11 @@
 // Quark Cluster through Quark Cloud (Cloud). Today's owners stay as they are
 // (the daemon URL and `quark.remote` in client.ts, the desktop shell's
 // sign-in); this module only lists what was used and scopes state to it.
+//
+// In the desktop app the list is the one QuarkBar shares (step 3): the shell
+// keeps it in connections.json (crates/quark-client) and says when any app
+// changes it. localStorage holds a copy so the list reads synchronously; a
+// plain browser has only that copy.
 import { connectionId, connectionKind, daemonUrl, onConnectionChange, remoteConnection, type ConnectionKind } from "./api/client";
 
 export interface Connection {
@@ -16,6 +21,8 @@ export interface Connection {
   control?: string;
   cluster?: string;
   last_used: string;
+  /** What a client last saw of it: signed in, asleep, an error. Shared with QuarkBar. */
+  state?: { signed_in?: boolean; asleep?: boolean; last_error?: string | null; updated_at?: string };
 }
 
 const LIST_KEY = "quark.connections";
@@ -45,6 +52,52 @@ function read(): Connection[] {
 
 function write(list: Connection[]) {
   try { localStorage.setItem(LIST_KEY, JSON.stringify(list)); } catch { /* not remembered */ }
+  listeners.forEach((f) => f());
+}
+
+// ---- the list shared with QuarkBar (desktop app only) ----------------------
+
+type Invoke = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+const listeners = new Set<() => void>();
+
+function shell(): { invoke: Invoke } | null {
+  if (typeof window === "undefined") return null;
+  const t = (window as unknown as { __TAURI_INTERNALS__?: { invoke?: Invoke } }).__TAURI_INTERNALS__;
+  return typeof t?.invoke === "function" ? { invoke: t.invoke.bind(t) as Invoke } : null;
+}
+
+/** Calls the list's change listeners (the switcher re-reads). Returns an unsubscribe. */
+export function onConnectionsChanged(f: () => void): () => void {
+  listeners.add(f);
+  return () => { listeners.delete(f); };
+}
+
+/** Takes the shared list into the local copy. */
+export async function syncConnections(): Promise<void> {
+  const sh = shell();
+  if (!sh) return;
+  try {
+    const list = await sh.invoke<Connection[]>("connections_list");
+    if (Array.isArray(list)) write(list);
+  } catch { /* the shell is older than the shared list */ }
+}
+
+function share(cmd: string, args: Record<string, unknown>) {
+  const sh = shell();
+  if (sh) void sh.invoke(cmd, args).catch(() => { /* kept locally */ });
+}
+
+/** Records what this window sees of a connection, for QuarkBar and other windows. */
+export function reportConnectionState(state: NonNullable<Connection["state"]>, id: string = connectionId()) {
+  const stamped = { ...state, updated_at: new Date().toISOString() };
+  const list = read();
+  const c = list.find((x) => x.id === id);
+  if (!c) return;
+  const old = c.state ?? {};
+  if ((Object.keys(state) as (keyof typeof state)[]).every((k) => old[k] === state[k])) return;
+  c.state = { ...c.state, ...stamped };
+  write(list);
+  share("connections_set_state", { id, state: stamped });
 }
 
 /** The connection this window shows now. */
@@ -74,12 +127,16 @@ export function listConnections(): Connection[] {
 
 /** Records the current connection as used now. */
 export function rememberConnection(c: Connection = currentConnection()) {
-  write([c, ...read().filter((x) => x.id !== c.id)]);
+  const old = read().find((x) => x.id === c.id);
+  const next = old?.state && !c.state ? { ...c, state: old.state } : c;
+  write([next, ...read().filter((x) => x.id !== c.id)]);
+  share("connections_upsert", { connection: next });
 }
 
 /** Forgets a connection and the state kept for it. */
 export function forgetConnection(id: string) {
   write(read().filter((x) => x.id !== id));
+  share("connections_remove", { id });
   const prefix = scopedKey("", id);
   try {
     for (const k of Object.keys(localStorage)) if (k.startsWith(prefix)) localStorage.removeItem(k);
@@ -114,7 +171,15 @@ function saveRoute(id: string = connectionId()) {
  * connection where it was left (its Projects and workers are not the old one's).
  */
 export function initConnections() {
-  rememberConnection();
+  // The shared list first, so this window's entry is added to it, not over it.
+  if (shell()) {
+    void syncConnections().then(() => rememberConnection());
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) => listen("connections-changed", () => { void syncConnections(); }))
+      .catch(() => { /* no events: the copy is refreshed at start */ });
+  } else {
+    rememberConnection();
+  }
   const browser = typeof window !== "undefined" && typeof location !== "undefined";
   if (browser) window.addEventListener("hashchange", () => saveRoute());
   onConnectionChange((prev) => {
