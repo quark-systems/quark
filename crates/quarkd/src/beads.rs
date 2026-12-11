@@ -43,7 +43,7 @@ use crate::store::Store;
 
 mod decisions;
 pub mod firstmate;
-pub use decisions::{answer_note, rule_memory, DecisionBead};
+pub use decisions::{answer_note, record_description, record_title, rule_memory, DecisionBead};
 
 /// Quark's notes about a database, next to its `.beads`.
 const SIDECAR: &str = "quark-beads.json";

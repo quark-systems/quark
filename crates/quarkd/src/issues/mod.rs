@@ -23,6 +23,7 @@ use quark_systems::{
     NewIssue,
 };
 
+pub mod decided;
 pub mod github;
 pub mod jira;
 pub mod linear;
@@ -178,12 +179,25 @@ impl Issues {
         self.provider_for(project_id, &self.tracking(project_id))
     }
 
-    /// The provider `tracking` names for `project_id`.
+    /// The provider `tracking` names for `project_id`. An external one
+    /// also shows the Project's open decisions (see [`decided`]).
     pub fn provider_for(
         &self,
         project_id: &str,
         tracking: &IssueTracking,
     ) -> Box<dyn IssueProvider> {
+        let inner = self.tracker_for(project_id, tracking);
+        if inner.kind() == IssueProviderKind::Builtin {
+            return inner;
+        }
+        Box::new(decided::Decided {
+            inner,
+            store: self.store.clone(),
+            project_id: project_id.to_string(),
+        })
+    }
+
+    fn tracker_for(&self, project_id: &str, tracking: &IssueTracking) -> Box<dyn IssueProvider> {
         if let (IssueProviderKind::Linear, Some(l)) = (tracking.provider, &tracking.linear) {
             return Box::new(self.linear(project_id, l));
         }

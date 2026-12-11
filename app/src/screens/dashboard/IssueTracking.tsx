@@ -52,7 +52,7 @@ export function IssueTracking({ project }: { project: Project }) {
 
 function Editor({ project, status, onChanged }: { project: Project; status: IssueTrackingStatus; onChanged: (s: IssueTrackingStatus) => void }) {
   const pid = project.id;
-  const current: Tracking = { provider: status.provider, github: status.github ?? null, jira: status.jira ?? null, linear: status.linear ?? null };
+  const current: Tracking = { provider: status.provider, github: status.github ?? null, jira: status.jira ?? null, linear: status.linear ?? null, decisions: status.decisions ?? "off" };
   const repos = (project.repos ?? []).map((r) => githubRepo(r.url)).filter((r): r is string => !!r);
   const [provider, setProvider] = useState<IssueProviderKind>(current.provider);
   const [repository, setRepository] = useState(current.github?.repository ?? repos[0] ?? "");
@@ -61,6 +61,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
   const [email, setEmail] = useState(current.jira?.email ?? "");
   const [team, setTeam] = useState(current.linear?.team ?? "");
   const [statuses, setStatuses] = useState<Partial<Record<JiraMappedStatus, string>>>(mappingOf(current));
+  const [record, setRecord] = useState(current.decisions === "record");
   const [closeSource, setCloseSource] = useState(true);
   const [preview, setPreview] = useState<IssueMigrationReport | null>(null);
   const [done, setDone] = useState<IssueMigrationReport | null>(null);
@@ -68,13 +69,15 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
   const [err, setErr] = useState<string | null>(null);
 
   const kept = Object.fromEntries(Object.entries(statuses).map(([k, v]) => [k, v?.trim()]).filter(([, v]) => v));
-  const wanted: Tracking = provider === "github" ? { provider, github: { repository: repository.trim() } }
-    : provider === "jira" ? { provider, jira: { site: site.trim(), project: jiraKey.trim().toUpperCase(), email: email.trim(), statuses: kept } }
-    : provider === "linear" ? { provider, linear: { team: team.trim().toUpperCase(), statuses: kept } }
+  const decisions = record ? "record" as const : "off" as const;
+  const wanted: Tracking = provider === "github" ? { provider, github: { repository: repository.trim() }, decisions }
+    : provider === "jira" ? { provider, jira: { site: site.trim(), project: jiraKey.trim().toUpperCase(), email: email.trim(), statuses: kept }, decisions }
+    : provider === "linear" ? { provider, linear: { team: team.trim().toUpperCase(), statuses: kept }, decisions }
     : { provider };
   const changed = !samePlace(wanted, current);
   // Only other settings for the same tracker (its status mapping): saved, nothing moves.
-  const tweaked = !changed && (statusesOf(wanted) !== statusesOf(current) || (wanted.jira?.email ?? "") !== (current.jira?.email ?? ""));
+  const tweaked = !changed && (statusesOf(wanted) !== statusesOf(current) || (wanted.jira?.email ?? "") !== (current.jira?.email ?? "")
+    || (wanted.decisions ?? "off") !== (current.decisions ?? "off"));
   // One external tracker to another goes through built in, so nothing is lost on the way.
   const viaBuiltin = changed && current.provider !== "builtin" && wanted.provider !== "builtin";
   const fromExternal = current.provider !== "builtin";
@@ -96,7 +99,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
   const save = () => run("move", async () => { await api.setIssueTracking(pid, wanted); onChanged(await api.checkIssueTracking(pid)); });
   const reset = () => {
     setProvider(current.provider); setRepository(current.github?.repository ?? repos[0] ?? "");
-    setSite(current.jira?.site ?? ""); setJiraKey(current.jira?.project ?? ""); setEmail(current.jira?.email ?? ""); setTeam(current.linear?.team ?? ""); setStatuses(mappingOf(current));
+    setSite(current.jira?.site ?? ""); setJiraKey(current.jira?.project ?? ""); setEmail(current.jira?.email ?? ""); setTeam(current.linear?.team ?? ""); setStatuses(mappingOf(current)); setRecord(current.decisions === "record");
     setPreview(null); setErr(null);
   };
   const edit = <T,>(set: (v: T) => void) => (v: T) => { set(v); setPreview(null); };
@@ -167,6 +170,12 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
             ))}
           </ControlRow>
         </Disclosure>
+      )}
+      {provider !== "builtin" && (
+        <label className="sync-on">
+          <input type="checkbox" checked={record} onChange={(e) => { setRecord(e.target.checked); setPreview(null); }} data-testid="issue-tracking-record-decisions" />{" "}
+          Record decisions in the tracker: each open decision gets an issue there, which the issues it blocks wait for, closed with the answer. Answer them in Quark.
+        </label>
       )}
       {changed && fromExternal && !viaBuiltin && (
         <label className="sync-on">

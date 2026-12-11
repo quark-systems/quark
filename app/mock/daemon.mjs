@@ -2513,12 +2513,13 @@ const server = http.createServer(async (req, res) => {
     const health = (t) => ({ ok: true, checked_at: now(), message: t.provider === "github" ? `Issues are kept in ${t.github.repository}.` : t.provider === "jira" ? `Quark can read and write the issues in ${t.jira.project} as ${t.jira.email}.` : t.provider === "linear" ? `Quark can read and write the issues in ${t.linear.team} as Matt.` : "Issues are kept in the Project's Beads database." });
     const place = (t) => JSON.stringify([t.provider, t.github?.repository ?? null, t.jira?.site ?? null, t.jira?.project ?? null, t.linear?.team ?? null]);
     const parse = (b) => {
-      if (b?.provider === "github") return { provider: "github", github: { repository: String(b.github?.repository ?? "").trim().replace(/\.git$/, "") } };
+      const decisions = b?.decisions === "record" ? { decisions: "record" } : {};
+      if (b?.provider === "github") return { provider: "github", github: { repository: String(b.github?.repository ?? "").trim().replace(/\.git$/, "") }, ...decisions };
       if (b?.provider === "jira") {
         const j = b.jira ?? {};
-        return { provider: "jira", jira: { site: String(j.site ?? "").trim().replace(/\/+$/, ""), project: String(j.project ?? "").trim().toUpperCase(), email: String(j.email ?? "").trim(), statuses: j.statuses ?? {} } };
+        return { provider: "jira", jira: { site: String(j.site ?? "").trim().replace(/\/+$/, ""), project: String(j.project ?? "").trim().toUpperCase(), email: String(j.email ?? "").trim(), statuses: j.statuses ?? {} }, ...decisions };
       }
-      if (b?.provider === "linear") return { provider: "linear", linear: { team: String(b.linear?.team ?? "").trim().toUpperCase(), statuses: b.linear?.statuses ?? {} } };
+      if (b?.provider === "linear") return { provider: "linear", linear: { team: String(b.linear?.team ?? "").trim().toUpperCase(), statuses: b.linear?.statuses ?? {} }, ...decisions };
       return { provider: "builtin" };
     };
     const bad = (t) => t.provider === "github" && !/^[\w.-]+\/[\w.-]+$/.test(t.github.repository) ? `"${t.github.repository}" is not a GitHub repository as owner/repo`

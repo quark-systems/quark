@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project with an external tracker can record its decisions there (Settings › Issue tracking ›
+  Record decisions, `decisions: record` on `PUT /v1/projects/{id}/issue-tracking`). Each open
+  decision gets one issue labelled `decision` with its brief and options; the issues it blocks
+  wait for it; once answered in Quark the issue gets the answer and closes. One way: closing it
+  in the tracker does not answer the decision. With or without records, an issue an open
+  decision blocks is no longer ready, and a record reads as a decision, not work.
+
 - Quark hears about changes made in a Project's external tracker. It reads the tracker every two
   minutes, and on a Quark Cluster the tracker can call `POST /v1/hooks/issues/{project}` instead:
   Settings › Issue tracking › Webhook (`POST /v1/projects/{id}/issue-tracking:hook`) makes the

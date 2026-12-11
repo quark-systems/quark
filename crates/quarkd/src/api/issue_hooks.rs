@@ -195,7 +195,7 @@ fn how(t: &IssueTracking, path: &str) -> String {
 }
 
 /// Tells clients to read the Project's issues again.
-fn announce(state: &AppState, project_id: &str) {
+pub(super) fn announce(state: &AppState, project_id: &str) {
     let payload = serde_json::to_value(quark_systems::BeadsChanged {
         project_id: project_id.to_string(),
         issue_id: None,

@@ -42,6 +42,7 @@ mod screen_prompts;
 mod side_chats;
 mod switches;
 mod task_issues;
+pub use issue_tracking::DecisionRecord;
 pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 
