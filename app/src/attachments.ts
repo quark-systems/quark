@@ -4,8 +4,9 @@
 import React, { useCallback, useState } from "react";
 import { api, Attachment } from "./api";
 import { errText } from "./util";
+import { scopedKey } from "./connections";
 
-const PREFIX = "quark.attachments.";
+const key_ = (key: string) => scopedKey(`attachments.${key}`);
 
 export interface Attached extends Attachment {
   image: boolean;
@@ -18,7 +19,7 @@ const previews = new Map<string, string>();
 
 export function readAttached(key: string): Attached[] {
   try {
-    const list = JSON.parse(localStorage.getItem(PREFIX + key) ?? "[]");
+    const list = JSON.parse(localStorage.getItem(key_(key)) ?? "[]");
     return Array.isArray(list) ? list.map((a: Attached) => ({ ...a, preview: previews.get(a.path) })) : [];
   } catch { return []; }
 }
@@ -26,8 +27,8 @@ export function readAttached(key: string): Attached[] {
 /** An empty list is removed rather than stored. */
 export function writeAttached(key: string, list: Attached[]) {
   try {
-    if (list.length) localStorage.setItem(PREFIX + key, JSON.stringify(list.map(({ preview: _, ...a }) => a)));
-    else localStorage.removeItem(PREFIX + key);
+    if (list.length) localStorage.setItem(key_(key), JSON.stringify(list.map(({ preview: _, ...a }) => a)));
+    else localStorage.removeItem(key_(key));
   } catch { /* storage unavailable */ }
 }
 

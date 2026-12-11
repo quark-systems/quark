@@ -38,6 +38,10 @@ export function workerCounts(tasks: { project_id: string; state: string; cleared
   return { running, queued };
 }
 
+const OPEN_REMOTE = "quark:open-remote";
+/** Opens the Quark Cloud panel (sign in, pick a Cluster) from anywhere in the window. */
+export function openRemotePanel() { window.dispatchEvent(new Event(OPEN_REMOTE)); }
+
 export function StatusBar() {
   const connected = useStore((s) => s.connected);
   const error = useStore((s) => s.error);
@@ -45,6 +49,11 @@ export function StatusBar() {
   const [editing, setEditing] = useState(false);
   const [url, setUrl] = useState(daemonUrl());
   const [remoteOpen, setRemoteOpen] = useState(false);
+  useEffect(() => {
+    const open = () => setRemoteOpen(true);
+    window.addEventListener(OPEN_REMOTE, open);
+    return () => window.removeEventListener(OPEN_REMOTE, open);
+  }, []);
   const remote = remoteConnection();
   // Served by a hosted quarkd, the page belongs to that daemon: its address is shown, not changed.
   const hosted = isHostedPage() || !!health?.hosted;

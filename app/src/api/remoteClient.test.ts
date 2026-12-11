@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, setRemoteConnection, setTokenSource, socketUrl } from "./client";
+import { ApiError, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketUrl } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
 afterEach(() => {
   setRemoteConnection(null);
   setTokenSource(null);
+  setAuthExpiredHandler(null);
   vi.unstubAllGlobals();
 });
 
@@ -28,6 +29,21 @@ describe("remote data plane requests", () => {
     expect(r.status).toBe(200);
     expect(seen).toEqual(["Bearer t-old", "Bearer t-new"]);
     expect(asked).toEqual([false, true]);
+  });
+
+  it("treats a refused Quark Cloud sign-in as this connection's 401, and passes other failures on", async () => {
+    let expired = 0;
+    setAuthExpiredHandler(() => { expired++; });
+    setRemoteConnection(conn, "https://dp.example.com");
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}")));
+    setTokenSource(async () => { throw "signed out by the control plane; sign in again"; });
+    const e = await daemonFetch(daemonUrl() + "/v1/health").catch((x) => x);
+    expect(e).toBeInstanceOf(ApiError);
+    expect((e as ApiError).status).toBe(401);
+    expect(expired).toBe(1);
+    setTokenSource(async () => { throw new Error("error sending request"); });
+    await expect(daemonFetch(daemonUrl() + "/v1/health")).rejects.toThrow(/sending request/);
+    expect(expired).toBe(1);
   });
 
   it("never sends the token to another host", async () => {

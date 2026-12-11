@@ -70,8 +70,10 @@ export function wsUrl(path: string) { return daemonUrl().replace(/^http/, "ws") 
 /** Point the app at another daemon and remember it for this viewer. */
 export function setDaemonUrl(url: string) {
   if (isHostedPage()) return;
-  daemon = url.trim().replace(/\/$/, "") || DEFAULT_DAEMON;
-  try { localStorage.setItem(STORAGE_KEY, daemon); } catch { /* storage unavailable */ }
+  switching(() => {
+    daemon = url.trim().replace(/\/$/, "") || DEFAULT_DAEMON;
+    try { localStorage.setItem(STORAGE_KEY, daemon); } catch { /* storage unavailable */ }
+  });
 }
 
 let onAuthExpired: (() => void) | null = null;
@@ -108,23 +110,71 @@ export function connectionKind(): ConnectionKind {
   if (remote) return "cloud";
   return isHostedPage() ? "hosted" : "local";
 }
+
+/**
+ * A stable id for the connection this window shows, used to keep client state
+ * (drafts, read marks, last route) per connection: `local` for this computer's
+ * quarkd, `daemon:<url>` for another address typed in, `hosted:<origin>` for a
+ * hosted page, `cloud:<control>|<cluster>` for a Quark Cluster.
+ */
+export function connectionId(): string {
+  if (remote) return `cloud:${remote.control.replace(/\/$/, "")}|${remote.dataPlane}`;
+  if (isHostedPage()) return `hosted:${typeof location !== "undefined" ? location.origin : ""}`;
+  return daemon === DEFAULT_DAEMON ? "local" : `daemon:${daemon}`;
+}
+
+type ConnectionListener = (prev: string, next: string) => void;
+const connectionListeners = new Set<ConnectionListener>();
+/** Called after the window moves to another connection, with the old and new ids. */
+export function onConnectionChange(fn: ConnectionListener): () => void {
+  connectionListeners.add(fn);
+  return () => { connectionListeners.delete(fn); };
+}
+let switchDepth = 0;
+/** Runs `change`, then tells listeners once if the connection id moved (nested calls count once). */
+function switching(change: () => void) {
+  const prev = connectionId();
+  switchDepth++;
+  try { change(); } finally { switchDepth--; }
+  if (switchDepth > 0) return;
+  const next = connectionId();
+  if (next !== prev) connectionListeners.forEach((l) => l(prev, next));
+}
+
 /** How tokens are minted (the desktop shell's `remote_token`; tests pass their own). */
 export function setTokenSource(f: TokenSource | null) { tokenSource = f; }
 /** Use a remote data plane at `address` from now on, or go back to a local daemon (null). */
 export function setRemoteConnection(conn: RemoteConnection | null, address?: string) {
-  remote = conn;
-  try {
-    if (conn) localStorage.setItem(REMOTE_KEY, JSON.stringify(conn));
-    else localStorage.removeItem(REMOTE_KEY);
-  } catch { /* storage unavailable */ }
-  setDaemonUrl(conn ? (address ?? daemon) : DEFAULT_DAEMON);
+  switching(() => {
+    remote = conn;
+    try {
+      if (conn) localStorage.setItem(REMOTE_KEY, JSON.stringify(conn));
+      else localStorage.removeItem(REMOTE_KEY);
+    } catch { /* storage unavailable */ }
+    setDaemonUrl(conn ? (address ?? daemon) : DEFAULT_DAEMON);
+  });
+}
+
+const SIGNED_OUT = /not signed in|signed out|sign in again/i;
+function signedOut(message: string): ApiError {
+  onAuthExpired?.();
+  return new ApiError(401, "not_signed_in", message);
 }
 
 /** A token for the current data plane, or null on a local daemon. */
 export async function remoteToken(fresh = false): Promise<string | null> {
   if (!remote) return null;
-  if (!tokenSource) throw new ApiError(401, "not_signed_in", "Sign in again to reach this data plane");
-  const t = await tokenSource(remote, fresh);
+  if (!tokenSource) throw signedOut("Sign in again to reach this data plane");
+  let t: DataPlaneToken;
+  try {
+    t = await tokenSource(remote, fresh);
+  } catch (e) {
+    // Quark Cloud refused the sign-in (revoked or expired refresh token): the connection's
+    // credential is gone, not the app's. Anything else (Quark Cloud unreachable) is passed on.
+    const msg = String((e as Error)?.message ?? e);
+    if (SIGNED_OUT.test(msg)) throw signedOut(msg);
+    throw e;
+  }
   if (t.address && t.address.replace(/\/$/, "") !== daemon) setDaemonUrl(t.address);
   return t.token;
 }

@@ -5,7 +5,7 @@ import { api, NotAvailable, Terminal } from "../api";
 import { useRoute } from "../nav";
 import { isPaused, useStore } from "../store";
 import { mountTerminal, resetTerm, TermHandle, TermStatus } from "../terminal";
-import { IconButton } from "../ui";
+import { Button, Icon, IconButton } from "../ui";
 import { errText } from "../util";
 
 let drawerOpen = false;
@@ -191,44 +191,38 @@ export function ShellDrawer() {
                   <span className="shell-tab-icon mono" aria-hidden="true">&gt;_</span>
                   <span className="ellipsis">{label}</span>
                 </button>
-                <button
-                  type="button"
+                <IconButton
                   className="shell-tab-close"
-                  aria-label={`Close ${label}`}
-                  title={`Close ${label}`}
+                  label={`Close ${label}`}
                   onClick={() => void closeTab(s.id)}
                   data-testid={`shell-close-${s.id}`}
                 >
-                  ×
-                </button>
+                  <Icon name="close" size={12} />
+                </IconButton>
               </div>
             );
           })}
-          <button
-            type="button"
+          <IconButton
             className="shell-add"
-            aria-label="New terminal"
-            title="New terminal"
+            label="New terminal"
             disabled={creating || unavailable || paused}
             onClick={() => void createOne()}
             data-testid="shell-new"
           >
-            +
-          </button>
+            <Icon name="plus" size={13} />
+          </IconButton>
         </div>
         <div className="shell-actions">
           {loading && <span className="faint">opening…</span>}
           {err && <span className="bad ellipsis" title={err}>{err}</span>}
-          <button
-            type="button"
+          <IconButton
             className="shell-hide"
-            aria-label="Hide terminal panel"
-            title="Hide terminal panel (Ctrl+`)"
+            label="Hide terminal panel (Ctrl+`)"
             onClick={closeShellDrawer}
             data-testid="shell-hide"
           >
-            ×
-          </button>
+            <Icon name="close" size={13} />
+          </IconButton>
         </div>
       </div>
       <div className="shell-body">
@@ -245,7 +239,7 @@ export function ShellDrawer() {
         ) : !loading && !err ? (
           <div className="shell-empty faint">
             <span>No terminals open.</span>
-            <button type="button" className="btn small" onClick={() => void createOne()}>New terminal</button>
+            <Button onClick={() => void createOne()}>New terminal</Button>
           </div>
         ) : null}
       </div>
@@ -284,7 +278,7 @@ function ShellTerminalBody({ id, onRetry }: { id: string; onRetry: () => void })
     return (
       <div className="shell-empty">
         <span className="bad">{handle?.error ?? "Terminal failed"}</span>
-        <button type="button" className="btn small" onClick={onRetry}>Retry</button>
+        <Button onClick={onRetry}>Retry</Button>
       </div>
     );
   }

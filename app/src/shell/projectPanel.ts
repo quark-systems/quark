@@ -2,13 +2,15 @@
 // PRs, Activity, Chats), which workers, library artifacts and side chats are open as tabs beside them, and whether an
 // open worker is expanded to the full width. Remembered in this browser only; a worker in the URL is always open.
 import { useSyncExternalStore } from "react";
+import { scopedKey } from "../connections";
+import { onConnectionChange } from "../api/client";
 
 export type PanelTab = "work" | "needs" | "prs" | "activity" | "chats";
 export const PANEL_TABS: PanelTab[] = ["work", "needs", "prs", "activity", "chats"];
 
 export type PanelState = { tab: PanelTab; workers: string[]; expanded: boolean; artifacts: string[]; sideChats: string[] };
 
-const KEY = "quark.projectPanel";
+const key = () => scopedKey("projectPanel");
 const MAX_OPEN = 8;
 const EMPTY: PanelState = { tab: "work", workers: [], expanded: false, artifacts: [], sideChats: [] };
 
@@ -16,7 +18,7 @@ type All = Record<string, PanelState>;
 
 function read(): All {
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? "{}");
+    const v = JSON.parse(localStorage.getItem(key()) ?? "{}");
     if (!v || typeof v !== "object") return {};
     // States remembered before a field existed get its default, so every reader sees whole states.
     return Object.fromEntries(Object.entries(v as All).map(([pid, s]) => [pid, { ...EMPTY, ...s, artifacts: Array.isArray(s?.artifacts) ? s.artifacts : [], sideChats: Array.isArray(s?.sideChats) ? s.sideChats : [] }]));
@@ -25,10 +27,12 @@ function read(): All {
 
 let all: All = typeof localStorage === "undefined" ? {} : read();
 const ls = new Set<() => void>();
+// Another connection has its own Projects and so its own panels.
+onConnectionChange(() => { all = read(); ls.forEach((l) => l()); });
 
 function write(pid: string, next: PanelState) {
   all = { ...all, [pid]: next };
-  try { localStorage.setItem(KEY, JSON.stringify(all)); } catch { /* not remembered */ }
+  try { localStorage.setItem(key(), JSON.stringify(all)); } catch { /* not remembered */ }
   ls.forEach((l) => l());
 }
 

@@ -245,29 +245,42 @@ fn has_macos_app(bundle_name: &str) -> bool {
     false
 }
 
-/// Lists desktop apps available on this machine for "Open in ...".
-/// Add future targets (e.g. "cursor", "bob") here and in `open_workspace_in_app`.
+/// Lists desktop apps available on this machine for "Open in ...", in the app's order.
+/// Add targets here, in `open_workspace_in_app` and in `DESKTOP_TARGETS` (OpenInEditor.tsx).
 #[tauri::command]
 fn available_desktop_apps() -> Vec<String> {
     let mut apps = Vec::new();
     #[cfg(target_os = "macos")]
     {
-        apps.push("finder".to_string());
+        if has_macos_app("Visual Studio Code.app") || has_on_path("code") {
+            apps.push("vscode".to_string());
+        }
+        if has_macos_app("Cursor.app") || has_on_path("cursor") {
+            apps.push("cursor".to_string());
+        }
         if has_macos_app("VSCodium.app") || has_on_path("codium") {
             apps.push("vscodium".to_string());
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
-        apps.push("finder".to_string());
-        if has_on_path("codium") {
-            apps.push("vscodium".to_string());
+        for (id, bin) in [
+            ("vscode", "code"),
+            ("cursor", "cursor"),
+            ("vscodium", "codium"),
+        ] {
+            if has_on_path(bin) {
+                apps.push(id.to_string());
+            }
         }
     }
+    apps.push("finder".to_string());
     apps
 }
 
-/// Opens a local project directory in the chosen desktop app (`finder`, `vscodium`, ...).
+/// Opens a local project directory in the chosen desktop app (`vscode`, `cursor`, `vscodium`,
+/// `finder`). The app is started and left running: an editor's CLI can stay in the foreground
+/// for as long as its window is open, so Quark does not wait for it.
 #[tauri::command]
 fn open_workspace_in_app(path: String, app: String) -> Result<(), String> {
     let dir = std::path::Path::new(&path);
@@ -276,50 +289,54 @@ fn open_workspace_in_app(path: String, app: String) -> Result<(), String> {
         return Err(format!("project folder does not exist: {path}"));
     }
     #[cfg(target_os = "macos")]
-    let mut cmd = match app.as_str() {
-        "finder" => {
-            let mut c = std::process::Command::new("open");
-            c.arg("--").arg(dir);
-            c
+    let mut cmd = {
+        let bundle = match app.as_str() {
+            "finder" => None,
+            "vscode" => Some("Visual Studio Code"),
+            "cursor" => Some("Cursor"),
+            "vscodium" => Some("VSCodium"),
+            other => return Err(format!("unsupported desktop app: {other}")),
+        };
+        let mut c = std::process::Command::new("open");
+        if let Some(b) = bundle {
+            c.args(["-a", b]);
         }
-        "vscodium" => {
-            let mut c = std::process::Command::new("open");
-            c.args(["-a", "VSCodium", "--"]).arg(dir);
-            c
-        }
-        other => return Err(format!("unsupported desktop app: {other}")),
+        c.arg("--").arg(dir);
+        c
     };
     #[cfg(not(target_os = "macos"))]
-    let mut cmd = match app.as_str() {
-        "finder" => {
-            let mut c = std::process::Command::new("xdg-open");
-            c.arg(dir);
-            c
-        }
-        "vscodium" => {
-            let mut c = std::process::Command::new("codium");
-            c.arg(dir);
-            c
-        }
-        other => return Err(format!("unsupported desktop app: {other}")),
+    let mut cmd = {
+        let bin = match app.as_str() {
+            "finder" => "xdg-open",
+            "vscode" => "code",
+            "cursor" => "cursor",
+            "vscodium" => "codium",
+            other => return Err(format!("unsupported desktop app: {other}")),
+        };
+        let mut c = std::process::Command::new(bin);
+        c.arg(dir);
+        c
     };
     // Started from an Electron app's shell (an editor's terminal or agent), Quark can inherit
-    // ELECTRON_RUN_AS_NODE; VSCodium launched with it runs as plain Node and quits at once.
+    // ELECTRON_RUN_AS_NODE; an editor launched with it runs as plain Node and quits at once.
     cmd.env_remove("ELECTRON_RUN_AS_NODE");
-    let result = cmd
-        .status()
-        .map_err(|e| format!("could not launch {app}: {e}"))
-        .and_then(|status| {
-            if status.success() {
-                Ok(())
-            } else {
-                Err(format!("{app} exited with status {status}"))
-            }
-        });
-    if let Err(e) = &result {
-        eprintln!("open in {app} failed: {e}");
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match cmd.spawn() {
+        Ok(mut child) => {
+            // Reap it in the background so a quick exit leaves no zombie.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(e) => {
+            let msg = format!("could not launch {app}: {e}");
+            eprintln!("open in {app} failed: {msg}");
+            Err(msg)
+        }
     }
-    result
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

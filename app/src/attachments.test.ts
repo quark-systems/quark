@@ -32,7 +32,7 @@ describe("attachments", () => {
   it("keeps a list per box, without thumbnails, and drops an empty one", () => {
     writeAttached("worker:t1", [{ path: "/a", name: "a.png", bytes: 3, image: true, preview: "blob:x" }]);
     expect(readAttached("worker:t1")).toEqual([{ path: "/a", name: "a.png", bytes: 3, image: true, preview: undefined }]);
-    expect(store.m.get("quark.attachments.worker:t1")).not.toContain("blob:");
+    expect(store.m.get("quark.c.local.attachments.worker:t1")).not.toContain("blob:");
     expect(readAttached("worker:t2")).toEqual([]);
     writeAttached("worker:t1", []);
     expect(store.m.size).toBe(0);

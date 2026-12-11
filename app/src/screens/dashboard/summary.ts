@@ -1,9 +1,10 @@
 // The Overview tab's logic, kept apart from the screen so it can be tested: where the last visit
 // is remembered, and the one-line summary of a digest.
 import type { OverviewDigest, PulseState } from "../../api";
+import { scopedKey } from "../../connections";
 
 // The event log position of the last visit, per Project, remembered per viewer.
-const seenKey = (project: string) => `quark.overview.seen.${project}`;
+const seenKey = (project: string) => scopedKey(`overview.seen.${project}`);
 
 export function lastSeen(project: string): number | null {
   try {

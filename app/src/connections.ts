@@ -1,0 +1,132 @@
+// The connections this app has used, and client state kept per connection
+// (plans: client connections design, step 2). A connection is a named way to
+// reach one quarkd: this computer's (Local), a hosted workspace (Hosted), or a
+// Quark Cluster through Quark Cloud (Cloud). Today's owners stay as they are
+// (the daemon URL and `quark.remote` in client.ts, the desktop shell's
+// sign-in); this module only lists what was used and scopes state to it.
+import { connectionId, connectionKind, daemonUrl, onConnectionChange, remoteConnection, type ConnectionKind } from "./api/client";
+
+export interface Connection {
+  id: string;
+  kind: ConnectionKind;
+  name: string;
+  /** The daemon's address (Local, Hosted) or the Cluster's last known address (Cloud). */
+  address: string;
+  /** Quark Cloud's URL and the Cluster's id, for Cloud. */
+  control?: string;
+  cluster?: string;
+  last_used: string;
+}
+
+const LIST_KEY = "quark.connections";
+const SCOPE = "quark.c.";
+const MIGRATED_KEY = "quark.c.migrated";
+
+/**
+ * Per-Project and per-object state written before connections had scopes. On
+ * first start it moves under the connection the window was showing.
+ */
+const LEGACY_PREFIXES = [
+  "quark.draft.", "quark.attachments.", "quark.viewed.", "quark.overview.seen.", "quark.openInFolder.",
+];
+const LEGACY_KEYS = ["quark.sideChatsRead", "quark.projectPanel"];
+
+/** `quark.c.<connection>.<name>`: where `name` is kept for the current connection. */
+export function scopedKey(name: string, id: string = connectionId()): string {
+  return `${SCOPE}${encodeURIComponent(id)}.${name}`;
+}
+
+function read(): Connection[] {
+  try {
+    const v = JSON.parse(localStorage.getItem(LIST_KEY) ?? "[]");
+    return Array.isArray(v) ? v.filter((c) => c && typeof c.id === "string") : [];
+  } catch { return []; }
+}
+
+function write(list: Connection[]) {
+  try { localStorage.setItem(LIST_KEY, JSON.stringify(list)); } catch { /* not remembered */ }
+}
+
+/** The connection this window shows now. */
+export function currentConnection(): Connection {
+  const id = connectionId();
+  const kind = connectionKind();
+  const remote = remoteConnection();
+  const address = daemonUrl();
+  const name = kind === "cloud" ? (remote?.name ?? remote?.dataPlane ?? "Quark Cluster")
+    : kind === "hosted" ? hostName(address)
+      : id === "local" ? "This Mac" : hostName(address);
+  return {
+    id, kind, name, address,
+    ...(remote ? { control: remote.control, cluster: remote.dataPlane } : {}),
+    last_used: new Date().toISOString(),
+  };
+}
+
+function hostName(url: string): string {
+  try { return new URL(url).host; } catch { return url; }
+}
+
+/** Every connection used from this app, most recent first. */
+export function listConnections(): Connection[] {
+  return read().sort((a, b) => b.last_used.localeCompare(a.last_used));
+}
+
+/** Records the current connection as used now. */
+export function rememberConnection(c: Connection = currentConnection()) {
+  write([c, ...read().filter((x) => x.id !== c.id)]);
+}
+
+/** Forgets a connection and the state kept for it. */
+export function forgetConnection(id: string) {
+  write(read().filter((x) => x.id !== id));
+  const prefix = scopedKey("", id);
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith(prefix)) localStorage.removeItem(k);
+  } catch { /* storage unavailable */ }
+}
+
+/** Moves state written before scopes existed under the current connection, once. */
+export function migrateLegacyState() {
+  try {
+    if (localStorage.getItem(MIGRATED_KEY)) return;
+    for (const k of Object.keys(localStorage)) {
+      const legacy = LEGACY_KEYS.includes(k) || LEGACY_PREFIXES.some((p) => k.startsWith(p));
+      if (!legacy) continue;
+      const to = scopedKey(k.slice("quark.".length));
+      const v = localStorage.getItem(k);
+      if (v != null && localStorage.getItem(to) == null) localStorage.setItem(to, v);
+      localStorage.removeItem(k);
+    }
+    localStorage.setItem(MIGRATED_KEY, "1");
+  } catch { /* storage unavailable */ }
+}
+
+const ROUTE = "route";
+
+function saveRoute(id: string = connectionId()) {
+  try { localStorage.setItem(scopedKey(ROUTE, id), location.hash || "#/"); } catch { /* not remembered */ }
+}
+
+/**
+ * Starts keeping state per connection: migrates old keys, records the current
+ * connection, keeps each connection's last route, and on a switch opens the new
+ * connection where it was left (its Projects and workers are not the old one's).
+ */
+export function initConnections() {
+  rememberConnection();
+  const browser = typeof window !== "undefined" && typeof location !== "undefined";
+  if (browser) window.addEventListener("hashchange", () => saveRoute());
+  onConnectionChange((prev) => {
+    if (browser) saveRoute(prev);
+    rememberConnection();
+    if (!browser) return;
+    let next: string | null = null;
+    try { next = localStorage.getItem(scopedKey(ROUTE)); } catch { /* none */ }
+    const target = next || "#/";
+    if (location.hash !== target) location.hash = target;
+  });
+}
+
+// Before any module reads its scoped state (some read at load).
+if (typeof localStorage !== "undefined") migrateLegacyState();

@@ -3,6 +3,7 @@
 // screens in `components/sidechat/`.
 import type { SideChat, SideChatAnchor, SideChatBrief, SideChatMessage } from "./api";
 import type { PillState } from "./ui/StatePill";
+import { scopedKey } from "./connections";
 
 /** `html` with each `[n]` outside code, for `n` from 1 to `count`, drawn as a cite mark. */
 export function markCites(html: string, count: number): string {
@@ -92,12 +93,12 @@ export function sideCommand(text: string): string | null {
 }
 
 /** A side chat's last read mark, by id, in this browser; a reply after it is unread. */
-const READ_KEY = "quark.sideChatsRead";
+const readKey = () => scopedKey("sideChatsRead");
 function readMarks(): Record<string, string> {
-  try { return JSON.parse(localStorage.getItem(READ_KEY) ?? "{}") ?? {}; } catch { return {}; }
+  try { return JSON.parse(localStorage.getItem(readKey()) ?? "{}") ?? {}; } catch { return {}; }
 }
 export function markChatRead(c: Pick<SideChat, "id" | "updated_at">) {
-  try { localStorage.setItem(READ_KEY, JSON.stringify({ ...readMarks(), [c.id]: c.updated_at })); } catch { /* not remembered */ }
+  try { localStorage.setItem(readKey(), JSON.stringify({ ...readMarks(), [c.id]: c.updated_at })); } catch { /* not remembered */ }
 }
 export function isUnread(c: Pick<SideChat, "id" | "updated_at" | "state" | "last_line">): boolean {
   if (c.state === "busy" || !c.last_line) return false;

@@ -218,9 +218,10 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 
 /* Main stage and top-right terminal drawer toggle. */
 .main-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
-.main-stage > .header,
-.main-stage > .project-header,
-.main-stage > .library-all > .library-all-head { padding-right: 52px; }
+/* Room for the toggle only where it shows (a Quark Cluster serves no shells, so no toggle). */
+.main-stage:has(> .shell-toggle) > .header,
+.main-stage:has(> .shell-toggle) > .project-header,
+.main-stage:has(> .shell-toggle) > .library-all > .library-all-head { padding-right: 52px; }
 
 .shell-toggle { position: absolute; top: 5px; right: 12px; z-index: 20; }
 .main-stage:has(> .project-header) .shell-toggle { top: 11px; }
@@ -269,12 +270,8 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
   padding: 0 4px 0 8px; border: 0; background: none; color: inherit; font: 12px var(--sans); cursor: pointer;
 }
 .shell-tab-icon { font-size: 11px; color: var(--fg-faint); flex: none; }
-.shell-tab-close, .shell-add, .shell-hide {
-  flex: none; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
-  border: 0; border-radius: var(--radius-s); background: none; color: var(--fg-faint); font: 14px/1 var(--sans); cursor: pointer;
-}
-.shell-tab-close:hover, .shell-add:hover, .shell-hide:hover { background: var(--selection-hover); color: var(--fg); }
-.shell-add:disabled { opacity: .45; cursor: default; }
+/* IconButtons, sized down to fit the 30px tab bar. */
+.ui-btn.shell-tab-close, .ui-btn.shell-add, .ui-btn.shell-hide { width: 22px; height: 22px; }
 .shell-actions { flex: none; display: inline-flex; align-items: center; gap: 8px; font-size: 12px; }
 .shell-body { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
 .shell-term { flex: 1; min-height: 0; padding: 4px 6px; }
