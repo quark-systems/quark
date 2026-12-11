@@ -75,3 +75,17 @@ export function orgGitHub(control: string, org: string): Promise<OrgGitHub> {
 export function linkGitHub(control: string, org: string, installation: number): Promise<unknown> {
   return invoke("remote_link_github", { control, org, installation });
 }
+
+/** A device asking to sign in with a code: its name, shown before approving. */
+export function deviceLookup(control: string, userCode: string): Promise<{ device: string; expires_in: number }> {
+  return invoke("remote_device_lookup", { control, userCode });
+}
+
+/** Signs the device waiting on `userCode` in as the person signed in here. */
+export function deviceApprove(control: string, userCode: string): Promise<{ device: string }> {
+  return invoke("remote_device_approve", { control, userCode });
+}
+
+/** A device sign-in code that arrived by link (`quark://device?control=…&code=…`). */
+export interface DeviceCodeLink { control: string; code: string }
+export const DEVICE_CODE_EVENT = "quark:device-code";

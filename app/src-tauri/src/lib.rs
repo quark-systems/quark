@@ -151,11 +151,17 @@ fn link_hash(url: &str) -> Option<String> {
 
 /// Shows the main window on the route `url` names.
 fn open_link(app: &AppHandle, url: &str) {
-    let (Some(hash), Some(window)) = (link_hash(url), app.get_webview_window("main")) else {
+    let Some(window) = app.get_webview_window("main") else {
         return;
     };
-    // `link_hash` only lets through characters that need no escaping in a JS string.
-    let _ = window.eval(format!("location.hash = '{hash}'"));
+    if let Some(script) = remote::device_link_script(url) {
+        let _ = window.eval(script);
+    } else if let Some(hash) = link_hash(url) {
+        // `link_hash` only lets through characters that need no escaping in a JS string.
+        let _ = window.eval(format!("location.hash = '{hash}'"));
+    } else {
+        return;
+    }
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
@@ -359,6 +365,8 @@ pub fn run() {
             remote::remote_org_github,
             remote::remote_link_github,
             remote::remote_sign_out,
+            remote::remote_device_lookup,
+            remote::remote_device_approve,
             connections::connections_list,
             connections::connections_upsert,
             connections::connections_set_state,

@@ -13,6 +13,8 @@ struct Plane {
     current: u32,
     revoked: bool,
     refreshes: u32,
+    /// Device-code polls answered `authorization_pending` before approval.
+    pending_polls: u32,
 }
 
 /// A control plane that rotates refresh tokens and revokes on reuse.
@@ -70,6 +72,25 @@ async fn control_plane() -> (String, Arc<Mutex<Plane>>) {
                                 json!({"refresh_token": format!("rt_{}", pl.current), "access_token": format!("at_{}", pl.current), "expires_in": 0}),
                             )
                         }
+                    } else if line.starts_with("POST /v1/auth/device/token") {
+                        if pl.pending_polls > 0 {
+                            pl.pending_polls -= 1;
+                            (
+                                400,
+                                json!({"error": {"code": "authorization_pending", "message": "waiting"}}),
+                            )
+                        } else {
+                            (
+                                200,
+                                json!({"refresh_token": "rt_0", "access_token": "at_dev", "expires_in": 900}),
+                            )
+                        }
+                    } else if line.starts_with("POST /v1/auth/device") {
+                        (
+                            200,
+                            json!({"device_code": "dc_1", "user_code": "BCDF-GHJK", "expires_in": 600, "interval": 1,
+                            "verification_uri_complete": "quark://device?code=BCDF-GHJK"}),
+                        )
                     } else if line.starts_with("GET /v1/me") {
                         (200, json!({"orgs": []}))
                     } else {
@@ -141,4 +162,30 @@ async fn a_revoked_sign_in_says_sign_in_again_and_forgets_the_secret() {
     );
     let err = c.me(&url).await.unwrap_err();
     assert!(err.contains("not signed in"), "{err}");
+}
+
+#[tokio::test]
+async fn a_device_signs_in_once_its_code_is_approved_elsewhere() {
+    let (url, plane) = control_plane().await;
+    plane.lock().unwrap().pending_polls = 1;
+    let dir = tempfile::tempdir().unwrap();
+    let c = Cloud::new(
+        Store::new(dir.path()),
+        Box::new(FileSecrets::new(dir.path())),
+        false,
+    );
+    let mut shown = None;
+    c.device_sign_in(&url, "Quark CLI on test", |d| {
+        shown = Some(d.user_code.clone())
+    })
+    .await
+    .expect("signed in");
+    assert_eq!(shown.as_deref(), Some("BCDF-GHJK"));
+    assert_eq!(
+        quark_client::Secrets::get(&FileSecrets::new(dir.path()), &format!("cloud:{url}"))
+            .unwrap()
+            .as_deref(),
+        Some("rt_0")
+    );
+    assert_eq!(plane.lock().unwrap().pending_polls, 0);
 }

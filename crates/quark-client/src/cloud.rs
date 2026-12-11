@@ -56,6 +56,25 @@ pub struct DataPlaneEntry {
     pub data_plane: Value,
 }
 
+/// A pending device sign-in: show `user_code` (or `verification_uri_complete`
+/// as a QR code) to someone signed in elsewhere.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DeviceCode {
+    pub device_code: String,
+    pub user_code: String,
+    #[serde(default)]
+    pub verification_uri: Option<String>,
+    #[serde(default)]
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    #[serde(default = "default_interval")]
+    pub interval: u64,
+}
+
+fn default_interval() -> u64 {
+    5
+}
+
 #[derive(Deserialize)]
 struct Tokens {
     refresh_token: String,
@@ -415,6 +434,106 @@ impl Cloud {
         .await?;
         s.tokens.insert(key, (t.clone(), good_until(t.expires_in)));
         Ok(t)
+    }
+
+    /// What a device sign-in code would sign in (its device name), so the
+    /// person approving sees it first.
+    pub async fn device_lookup(&self, control: &str, user_code: &str) -> Result<Value, String> {
+        self.post_session(
+            control,
+            "/v1/auth/device/lookup",
+            json!({"user_code": user_code}),
+        )
+        .await
+    }
+
+    /// Signs the device waiting on `user_code` in as this person.
+    pub async fn device_approve(&self, control: &str, user_code: &str) -> Result<Value, String> {
+        self.post_session(
+            control,
+            "/v1/auth/device/approve",
+            json!({"user_code": user_code}),
+        )
+        .await
+    }
+
+    async fn post_session(&self, control: &str, path: &str, body: Value) -> Result<Value, String> {
+        let control = control_url(control)?;
+        let mut s = self.state.lock().await;
+        let session = self.session(&mut s, &control).await?;
+        drop(s);
+        answer(
+            http()
+                .post(format!("{control}{path}"))
+                .bearer_auth(session)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .await
+    }
+
+    /// Signs this client in without a browser (RFC 8628): asks Quark Cloud
+    /// for a code, hands it to `show` (print it, draw a QR code), and polls
+    /// until someone signed in elsewhere approves it.
+    pub async fn device_sign_in(
+        &self,
+        control: &str,
+        device: &str,
+        show: impl FnOnce(&DeviceCode),
+    ) -> Result<Value, String> {
+        let control = control_url(control)?;
+        let start: DeviceCode = answer(
+            http()
+                .post(format!("{control}/v1/auth/device"))
+                .json(&json!({"device": device}))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?,
+        )
+        .await?;
+        show(&start);
+        let deadline = Instant::now() + Duration::from_secs(start.expires_in);
+        let every = Duration::from_secs(start.interval.max(1));
+        let t: Tokens = loop {
+            if Instant::now() >= deadline {
+                return Err("the code expired before anyone approved it; try again".into());
+            }
+            tokio::time::sleep(every).await;
+            let res = http()
+                .post(format!("{control}/v1/auth/device/token"))
+                .json(&json!({"device_code": start.device_code}))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if res.status().is_success() {
+                break res.json().await.map_err(|e| e.to_string())?;
+            }
+            let body: Value = res.json().await.unwrap_or(Value::Null);
+            match body["error"]["code"].as_str() {
+                Some("authorization_pending") | Some("slow_down") => continue,
+                _ => {
+                    return Err(body["error"]["message"]
+                        .as_str()
+                        .unwrap_or("Quark Cloud refused the sign-in")
+                        .to_string())
+                }
+            }
+        };
+        let lock = self.lock().await?;
+        self.secrets
+            .set(&cloud_account(&control), &t.refresh_token)?;
+        drop(lock);
+        self.mark_signed_in(&control, true);
+        let mut s = self.state.lock().await;
+        s.sessions.insert(
+            control.clone(),
+            (t.access_token.clone(), good_until(t.expires_in)),
+        );
+        s.tokens.retain(|(c, _), _| c != &control);
+        drop(s);
+        self.me(&control).await
     }
 
     pub async fn sign_out(&self, control: &str) -> Result<(), String> {
