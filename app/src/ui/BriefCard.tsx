@@ -1,13 +1,14 @@
 // How a side chat hands off to the main coordinator: a short brief, never the transcript. `draft`
-// is the editable form in the side chat (intent switch, Ask, Because, Still open, Sources); without
-// it the card is the sent brief, read-only, with where it came from and its state.
+// is the editable form in the side chat (Ask, Because, Still open, Sources; how it is sent goes with
+// the Send button in `actions`); `pending` is the card while the side chat writes the draft;
+// without either it is the sent brief, read-only, with where it came from and its state.
 import React from "react";
 import { cx } from "./cx";
 import { Icon } from "./Icon";
-import { SegmentedControl } from "./SegmentedControl";
 import { StatePill, type PillState } from "./StatePill";
 
 export type BriefIntentValue = "do" | "context" | "remember" | "decide";
+/** How a brief goes to the coordinator; one brief, one way. The content is the same for each. */
 export const BRIEF_INTENTS: { value: BriefIntentValue; label: string }[] = [
   { value: "do", label: "Do this" }, { value: "context", label: "For context" },
   { value: "remember", label: "Remember" }, { value: "decide", label: "Needs a decision" },
@@ -36,7 +37,9 @@ function Sources({ sources }: { sources: { title: string }[] }) {
 }
 
 export function BriefCard(p: {
-  draft?: boolean; intent: BriefIntentValue; onIntent?: (i: BriefIntentValue) => void;
+  draft?: boolean; intent: BriefIntentValue;
+  /** The side chat is writing the draft: the card shows that, with `note` saying what it does. */
+  pending?: boolean;
   /** Draft: the editable fields. Sent: the text. */
   ask: React.ReactNode; because?: React.ReactNode | string[]; open?: React.ReactNode;
   sources?: { title: string }[]; heading?: string; note?: React.ReactNode; footnote?: React.ReactNode;
@@ -48,6 +51,19 @@ export function BriefCard(p: {
     ? (p.because.length ? <ul className="m-0 flex flex-col gap-0.5 pl-[18px]">{p.because.map((b, i) => <li key={i}>{b}</li>)}</ul> : null)
     : p.because;
   const box = "flex flex-col gap-2 rounded-m border border-violet/40 bg-violet/10 px-3 py-2.5 text-m text-fg";
+  if (p.pending) {
+    return (
+      <section className={cx(box, p.className)} aria-label={p.heading ?? "Brief for the coordinator"} aria-busy="true" data-testid={p.testid ?? "brief-pending"}>
+        <div className="flex flex-wrap items-center gap-2">
+          <strong>{p.heading ?? "Brief for the coordinator"}</strong>
+          <span className="ml-auto"><StatePill state="busy" label="Drafting" /></span>
+        </div>
+        <span className="text-s text-dim">{p.note ?? "Writing the brief from this chat. You edit it before it goes."}</span>
+        <span className="ui-skeleton h-3 w-4/5" aria-hidden="true" />
+        <span className="ui-skeleton h-3 w-3/5" aria-hidden="true" />
+      </section>
+    );
+  }
   if (p.draft) {
     return (
       <section className={cx(box, p.className)} aria-label="Brief for the coordinator" data-testid={p.testid ?? "brief-draft"}>
@@ -55,7 +71,6 @@ export function BriefCard(p: {
           <strong>{p.heading ?? "Brief for the coordinator"}</strong>
           <span className="text-s text-dim">{p.note ?? "Drafted from this chat. Edit before sending."}</span>
         </div>
-        <SegmentedControl label="What the brief is for" value={p.intent} onChange={(v) => p.onIntent?.(v)} segments={BRIEF_INTENTS} testid="brief-intent" />
         <Field label="Ask">{p.ask}</Field>
         {because && <Field label="Because">{because}</Field>}
         {p.open && <Field label="Still open">{p.open}</Field>}

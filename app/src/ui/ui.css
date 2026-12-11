@@ -181,3 +181,7 @@ a.ui-cite:hover { color: var(--link); }
 .ui-answer-body p { margin: 0 0 6px; }
 .ui-answer-body > :last-child { margin-bottom: 0; }
 .ui-unread { width: 8px; height: 8px; border-radius: 2px; background: var(--violet); transform: rotate(45deg); }
+/* A line of text still being written: a faint bar with a slow sheen (BriefCard pending). */
+.ui-skeleton { display: block; border-radius: 4px; background: linear-gradient(90deg, color-mix(in srgb, var(--fg) 8%, transparent) 0%, color-mix(in srgb, var(--fg) 16%, transparent) 50%, color-mix(in srgb, var(--fg) 8%, transparent) 100%); background-size: 200% 100%; animation: ui-skeleton 1.4s linear infinite; }
+@keyframes ui-skeleton { from { background-position: 100% 0; } to { background-position: -100% 0; } }
+@media (prefers-reduced-motion: reduce) { .ui-skeleton { animation: none; } }

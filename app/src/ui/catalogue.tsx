@@ -548,7 +548,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "BriefCard",
     when: "A side chat's hand-off to the coordinator: draft (editable, in the side chat) or sent (read-only, in the side chat and the coordinator's conversation). Never the transcript.",
-    contract: "draft with onIntent and editable ask/because/open fields; intent do | context | remember | decide; sent: ask, because (string[]), open, from, state ({ state, label }), children (its Trail), actions.",
+    contract: "pending while the side chat writes it (heading, note); draft with editable ask/because/open fields, and how it is sent (intent do | context | remember | decide, a Select) beside Send in actions, never tabs: the content is the same for each; sent: ask, because (string[]), open, from, state ({ state, label }), children (its Trail), actions.",
     example: () => <div className="cat-inline" style={{ flexDirection: "column", alignItems: "stretch", maxWidth: 520 }}>
       <BriefCard intent="do" ask="Fix the Safari export button" because={["Safari 18 drops the click", "The worker stalled on its test"]} open="Whether Firefox is affected"
         from="Side chat: Why does export fail?" state={{ state: "done", label: "Delivered" }}>
