@@ -273,8 +273,12 @@ impl Worker {
                     effort,
                     exited: None,
                     started_at: Some(at),
-                    in_turn: false,
-                    last_turn_at: None,
+                    // Every launch types a brief or the message that woke it, so the
+                    // agent is working until it says otherwise. Harnesses whose busy
+                    // state comes from the screen, a transcript or an extension never
+                    // send a `busy` signal; without this they looked idle mid-turn.
+                    in_turn: true,
+                    last_turn_at: Some(at),
                 });
             }
             SupervisorEvent::Steer { id, text } => {
@@ -287,6 +291,15 @@ impl Worker {
             SupervisorEvent::Delivered { id, generation } => {
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     if s.delivered_to.is_none() {
+                        // A message typed into the running agent starts a turn.
+                        if let Some(g) = self
+                            .current
+                            .as_mut()
+                            .filter(|g| g.id == generation && g.exited.is_none())
+                        {
+                            g.in_turn = true;
+                            g.last_turn_at = Some(at);
+                        }
                         s.delivered_to = Some(generation);
                         s.delivered_at = Some(at);
                         s.delivered_seq = Some(seq);
@@ -322,6 +335,9 @@ impl Worker {
                 }
             }
             SupervisorEvent::Parked { generation, .. } => {
+                if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
+                    g.in_turn = false;
+                }
                 if self.current.as_ref().is_some_and(|g| g.id == generation) {
                     self.parked = Some(Parked {
                         generation,
@@ -658,9 +674,10 @@ mod tests {
         for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
             fleet.apply(&ev).await.unwrap();
         }
-        // Newly launched / idle worker is not in a turn and has no turn timestamp yet.
-        assert!(!fleet.any_in_turn());
-        assert_eq!(fleet.last_turn_at(), None);
+        // A launch types the brief: the worker is in a turn until it says otherwise,
+        // even when its harness never sends `busy` (screen- or transcript-read busy state).
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(100)));
 
         // Stale generation signal is ignored.
         fleet
@@ -670,13 +687,13 @@ mod tests {
                 "g0",
                 sys_ts(110),
                 WorkerMessage::Signal {
-                    signal: "busy".into(),
+                    signal: "turn_end".into(),
                 },
             ))
             .await
             .unwrap();
-        assert!(!fleet.any_in_turn());
-        assert_eq!(fleet.last_turn_at(), None);
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(100)));
 
         // Busy starts a turn and updates last_turn_at.
         fleet
@@ -756,6 +773,65 @@ mod tests {
             .unwrap();
         assert!(!fleet.any_in_turn());
         assert_eq!(fleet.last_turn_at(), Some(sys_ts(140)));
+    }
+
+    #[tokio::test]
+    async fn a_delivered_message_starts_a_turn_and_parking_ends_it() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g1",
+                sys_ts(110),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+        for (seq, e) in [
+            (
+                4,
+                SupervisorEvent::Steer {
+                    id: "s1".into(),
+                    text: "one more thing".into(),
+                },
+            ),
+            (
+                5,
+                SupervisorEvent::Delivered {
+                    id: "s1".into(),
+                    generation: "g1".into(),
+                },
+            ),
+        ] {
+            fleet
+                .apply(&supervisor_event(seq, "t1", sys_ts(120), e))
+                .await
+                .unwrap();
+        }
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(120)));
+        fleet
+            .apply(&supervisor_event(
+                6,
+                "t1",
+                sys_ts(130),
+                SupervisorEvent::Parked {
+                    generation: "g1".into(),
+                    idle_secs: 600,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
     }
 
     #[tokio::test]
