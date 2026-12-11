@@ -21,6 +21,9 @@ const BRIEF: &str = "SELECT id, chat_id, project_id, intent, ask, body, state, i
 
 /// The anchor kind of a comment thread's side chat; its id is the comment's.
 pub const COMMENT_ANCHOR: &str = "artifact-comment";
+/// The anchor kind of a New issue draft's own chat (`crate::issue_drafts`):
+/// it lives in the New issue drawer, not in the Chats list.
+pub const ISSUE_DRAFT_ANCHOR: &str = "issue-draft";
 
 /// Longest `last_line` kept, in characters.
 const LAST_LINE: usize = 140;
@@ -211,11 +214,31 @@ impl Store {
         self.read(|c| {
             let mut st = c.prepare(&format!(
                 "{CHAT} WHERE project_id = ?1 AND archived = ?2
-                   AND COALESCE(anchor_kind, '') != '{COMMENT_ANCHOR}'
+                   AND COALESCE(anchor_kind, '') NOT IN ('{COMMENT_ANCHOR}', '{ISSUE_DRAFT_ANCHOR}')
                  ORDER BY updated_at DESC, id DESC"
             ))?;
             let rows = st.query_map(params![project_id, archived as i64], chat_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+    }
+
+    /// The newest side chat in a Project anchored to `kind` `id`, if any.
+    pub fn side_chat_by_anchor(
+        &self,
+        project_id: &str,
+        kind: &str,
+        id: &str,
+    ) -> Result<Option<SideChat>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!(
+                    "{CHAT} WHERE project_id = ?1 AND anchor_kind = ?2 AND anchor_id = ?3
+                     ORDER BY created_at DESC, id DESC LIMIT 1"
+                ),
+                params![project_id, kind, id],
+                chat_row,
+            )
+            .optional()?)
         })
     }
 
@@ -503,7 +526,7 @@ impl Store {
             let mut st = c.prepare(
                 "SELECT anchor_kind, anchor_id, COUNT(*) FROM side_chats
                  WHERE project_id = ?1 AND archived = 0 AND anchor_kind IS NOT NULL
-                   AND anchor_kind != 'artifact-comment'
+                   AND anchor_kind NOT IN ('artifact-comment', 'issue-draft')
                  GROUP BY anchor_kind, anchor_id",
             )?;
             let rows = st.query_map([project_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;

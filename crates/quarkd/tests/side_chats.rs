@@ -30,7 +30,9 @@ struct Scripted {
 #[async_trait]
 impl Asker for Scripted {
     async fn ask(&self, req: AskRequest) -> Result<AskReply, String> {
-        let text = if req.prompt.contains("<quark-brief>") {
+        let text = if req.system.contains("drafting issues") {
+            "One issue.\n<quark-issues>{\"issues\":[{\"key\":\"1\",\"title\":\"Fix the Safari export button\",\"issue_type\":\"bug\",\"priority\":1,\"labels\":[],\"description\":\"Safari drops the click\",\"blocked_by\":[]}],\"related\":[]}</quark-issues>".to_string()
+        } else if req.prompt.contains("<quark-brief>") {
             "<quark-brief>{\"intent\":\"do\",\"ask\":\"Fix the export button\",\"because\":[\"Safari drops the click\"],\"sources\":[{\"kind\":\"worker\",\"id\":\"t1\",\"title\":\"Export\"}]}</quark-brief>".to_string()
         } else {
             "It is Safari [1].\n<quark-meta>{\"title\":\"Safari export\",\"sources\":[{\"kind\":\"worker\",\"id\":\"t1\",\"title\":\"Export\"}],\"follow_ups\":[\"Since when?\"],\"suggestions\":[{\"action\":\"send_to_coordinator\",\"text\":\"Ask the coordinator to fix it\"}]}</quark-meta>".to_string()
@@ -47,6 +49,7 @@ struct H {
     app: Router,
     store: Arc<Store>,
     asker: Arc<Scripted>,
+    chat: Arc<RecordingInput>,
     pid: String,
     _home: tempfile::TempDir,
 }
@@ -76,6 +79,7 @@ fn harness() -> H {
         })
         .unwrap()
         .id;
+    let chat = Arc::new(RecordingInput::new());
     let app = api::router(AppState {
         store: store.clone(),
         engine: Arc::new(StubEngine::new()),
@@ -88,7 +92,7 @@ fn harness() -> H {
         )),
         sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
         layout: Layout::new(home.path()),
-        chat: Arc::new(RecordingInput::new()),
+        chat: chat.clone(),
         forge: Arc::new(quarkd::forge::StubForge::new()),
         events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
         triggers: None,
@@ -101,6 +105,7 @@ fn harness() -> H {
         app,
         store,
         asker,
+        chat,
         pid,
         _home: home,
     }
@@ -379,4 +384,69 @@ async fn an_untitled_side_chat_is_named_by_its_first_answer() {
     .await;
     let d = answered(&h, &id).await;
     assert_eq!(d["chat"]["title"], "Mine");
+}
+
+#[tokio::test]
+async fn issue_drafting_runs_in_a_side_chat_not_the_main_conversation() {
+    let h = harness();
+    let (status, d) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{}/issue-drafts", h.pid),
+        Some(json!({"text": "Export fails in Safari"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{d}");
+    let id = d["id"].as_str().unwrap().to_string();
+    let mut draft = d;
+    for _ in 0..100 {
+        if draft["waiting"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        draft = serde_json::to_value(h.store.get_issue_draft(&id).unwrap()).unwrap();
+    }
+    assert_eq!(draft["waiting"], false, "{draft}");
+    assert_eq!(draft["issues"][0]["title"], "Fix the Safari export button");
+    assert_eq!(draft["messages"][1]["text"], "One issue.");
+    assert!(
+        h.chat.sent().is_empty(),
+        "nothing typed into the coordinator"
+    );
+    {
+        let asked = h.asker.asked.lock().unwrap();
+        assert!(asked[0].prompt.contains("Export fails in Safari"));
+        assert!(asked[0].prompt.contains("# Open issues"));
+    }
+    // Its chat stays out of the Chats list.
+    let (_, list) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{}/side-chats", h.pid),
+        None,
+    )
+    .await;
+    assert_eq!(list.as_array().unwrap().len(), 0, "{list}");
+
+    // A reply resumes the same chat.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/issue-drafts/{id}/messages"),
+        Some(json!({"text": "Make it P0"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for _ in 0..100 {
+        if h.asker.asked.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let asked = h.asker.asked.lock().unwrap();
+    assert_eq!(asked[1].session.as_deref(), Some("sess-1"));
+    assert!(asked[1]
+        .prompt
+        .starts_with("The person replied:\n\nMake it P0"));
+    assert!(h.chat.sent().is_empty());
 }

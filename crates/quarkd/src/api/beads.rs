@@ -320,9 +320,9 @@ fn message_text(input: &DraftText) -> Result<String, ApiError> {
 
 /// Start a New issue draft with the user's description of the work.
 ///
-/// The message goes to the Project's coordinator, which drafts beads and
-/// sends them back with `PUT /v1/issue-drafts/{id}`; they arrive as
-/// `issue_draft.updated` events. Nothing is created in Beads until the draft
+/// The draft runs in a side chat of its own, never in the coordinator's
+/// main conversation; its drafts arrive as `issue_draft.updated` events
+/// (`PUT /v1/issue-drafts/{id}` also writes them). Nothing is created in Beads until the draft
 /// is accepted. When the coordinator cannot be reached the draft says so.
 #[utoipa::path(
     post,
@@ -347,7 +347,11 @@ pub async fn start_draft(
         let (id, text) = (id.clone(), text.clone());
         db(&state, move |s| s.create_issue_draft(&id, &text)).await?
     };
-    let ask = first_ask(state.beads.api_base(), &draft.id, &text) + &sync_hint(&state, &id).await;
+    let hint = sync_hint(&state, &id).await;
+    if let Some(chats) = &state.side_chats {
+        return Ok(Json(in_side_chat(&state, chats, draft, &text, hint).await?));
+    }
+    let ask = first_ask(state.beads.api_base(), &draft.id, &text) + &hint;
     Ok(Json(send(&state, &p, draft, ask).await?))
 }
 
@@ -388,14 +392,45 @@ pub async fn refine_draft(
         .await?
     };
     let p = project(&state, &draft.project_id).await?;
+    let hint = sync_hint(&state, &draft.project_id).await;
+    if let Some(chats) = &state.side_chats {
+        return Ok(Json(in_side_chat(&state, chats, draft, &text, hint).await?));
+    }
     let current = serde_json::to_string(&draft.issues).unwrap_or_default();
-    let ask = refine_ask(state.beads.api_base(), &draft.id, &text, &current)
-        + &sync_hint(&state, &draft.project_id).await;
+    let ask = refine_ask(state.beads.api_base(), &draft.id, &text, &current) + &hint;
     Ok(Json(send(&state, &p, draft, ask).await?))
 }
 
-/// Types `ask` into the coordinator; a draft it cannot reach stops waiting
-/// and says why in the side chat.
+/// Drafts in the draft's own side chat (`crate::issue_drafts`), out of
+/// the coordinator's main conversation; a draft that cannot start stops
+/// waiting and says why.
+async fn in_side_chat(
+    state: &AppState,
+    chats: &std::sync::Arc<crate::side_chats::SideChats>,
+    draft: IssueDraft,
+    text: &str,
+    hint: String,
+) -> Result<IssueDraft, ApiError> {
+    let Err(e) = chats.draft_issues(&draft, text, hint).await else {
+        return Ok(draft);
+    };
+    let (id, why) = (draft.id.clone(), e.to_string());
+    db(state, move |s| {
+        s.update_issue_draft(&id, |d| {
+            d.waiting = false;
+            d.messages.push(DraftMessage {
+                role: DraftRole::Coordinator,
+                text: format!("Nothing was drafted: {why}"),
+                at: crate::now_rfc3339(),
+            });
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Types `ask` into the coordinator, when the daemon runs no side chats; a
+/// draft it cannot reach stops waiting and says why in the side chat.
 async fn send(
     state: &AppState,
     p: &quark_systems::Project,

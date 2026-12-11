@@ -7,6 +7,8 @@ import type { DecisionOption } from "./decisions";
 export type SideChatAnchorKind = "decision" | "issue" | "worker" | "pull-request" | "artifact";
 /** The anchor kind of a comment thread's own chat: it lives with its artifact, not in the Chats list. */
 export const COMMENT_THREAD_ANCHOR = "artifact-comment";
+/** The anchor kind of a New issue draft's own chat: it lives in the New issue drawer. */
+export const ISSUE_DRAFT_ANCHOR = "issue-draft";
 export interface SideChatAnchor { kind: SideChatAnchorKind; id: string; title?: string | null }
 export type SideChatState = "idle" | "busy" | "failed";
 export interface SideChat {
