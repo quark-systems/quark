@@ -24,8 +24,10 @@ page lists every merged pull request.
   start). It lets go of viewers that detached from a quiet session within 15 seconds, where it
   used to hold their sockets until the program printed something. quarkd and the supervisor also
   raise their open-file limit from launchd's 256.
-- quarkd warns when the PTY supervisor it finds is from an older build, since workers keep
-  starting with that supervisor's environment until it restarts.
+- quarkd no longer keeps using a PTY supervisor from an older build after an update or a
+  rebuild. It moves the old one aside, starts a fresh one of its own build for every new
+  worker and shell, keeps the old one's running sessions reachable, and stops it once nothing
+  runs in it.
 
 ## 0.4.1
 

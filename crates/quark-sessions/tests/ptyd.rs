@@ -149,3 +149,109 @@ async fn a_supervisor_from_before_hello_speaks_protocol_1() {
     assert_eq!(hello.protocol, 1);
     assert_eq!(hello.version, None);
 }
+
+/// Stops every `quark-ptyd` whose command line names `dir`.
+struct StopAll<'a>(&'a Path);
+
+impl Drop for StopAll<'_> {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("pkill")
+            .arg("-f")
+            .arg(self.0)
+            .status();
+    }
+}
+
+/// An update or rebuild: quarkd finds a supervisor of another build. Its
+/// running session keeps running and stays reachable; new sessions start on
+/// a fresh supervisor of the current build; the old one is stopped once its
+/// sessions end.
+#[tokio::test]
+async fn a_new_build_gets_a_fresh_supervisor_and_the_old_one_drains() {
+    use quark_sessions::pty::PtyPool;
+
+    let dir = short_dir();
+    let run = dir.path().join("run");
+    let _stop = StopAll(dir.path());
+    // Two builds of the supervisor: the same binary written twice.
+    let old_bin = dir.path().join("old-ptyd");
+    let new_bin = dir.path().join("new-ptyd");
+    std::fs::copy(PTYD, &old_bin).unwrap();
+    std::fs::copy(PTYD, &new_bin).unwrap();
+
+    let before = PtyPool::start(&run, &old_bin, &[]).await.unwrap();
+    let old_pid = before.current().pid().await.unwrap();
+    let worker = before.create(&spec("w", &["/bin/sh"])).await.unwrap();
+    drop(before);
+
+    // The same build again: reused, nothing moved aside.
+    let same = PtyPool::start(&run, &old_bin, &[]).await.unwrap();
+    assert_eq!(same.current().pid().await.unwrap(), old_pid);
+    assert!(same.old_pids().is_empty());
+    drop(same);
+
+    let after = PtyPool::start_with_grace(&run, &new_bin, &[], Duration::ZERO)
+        .await
+        .unwrap();
+    let new_pid = after.current().pid().await.unwrap();
+    assert_ne!(new_pid, old_pid);
+    assert_eq!(after.old_pids(), vec![old_pid]);
+    assert!(run.join(format!("ptyd-old-{old_pid}.sock")).exists());
+
+    // The running worker is untouched and still driven through the pool.
+    let listed = after.list().await.unwrap();
+    assert!(listed.iter().any(|s| s.id == worker.id && s.alive));
+    after
+        .input(&worker.id, b"echo kept-$((40+2))\n")
+        .await
+        .unwrap();
+    let mut stream = after.attach(&worker.id).await.unwrap();
+    let mut screen = vt100::Parser::new(24, 80, 0);
+    read_until(&mut stream, &mut screen, "kept-42").await;
+    drop(stream);
+
+    // New sessions start on the current build.
+    let fresh = after.create(&spec("w2", &["/bin/sh"])).await.unwrap();
+    assert!(
+        fresh.id.0.starts_with(&format!("pty-{new_pid}-")),
+        "{fresh:?}"
+    );
+
+    // While the worker runs, the old supervisor stays.
+    after.reap().await;
+    assert_eq!(after.old_pids(), vec![old_pid]);
+
+    // Once it ends, the old supervisor is stopped and its socket removed.
+    after.input(&worker.id, b"exit\n").await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            after.reap().await;
+            if after.old_pids().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the old supervisor is stopped once nothing runs in it");
+    assert!(!run.join(format!("ptyd-old-{old_pid}.sock")).exists());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while std::process::Command::new("kill")
+            .args(["-0", &old_pid.to_string()])
+            .status()
+            .unwrap()
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the old supervisor's process exits");
+    // The fresh one keeps serving.
+    assert!(after.list().await.unwrap().iter().any(|s| s.id == fresh.id));
+
+    // A later quarkd of the new build finds nothing to move aside.
+    let later = PtyPool::start(&run, &new_bin, &[]).await.unwrap();
+    assert_eq!(later.current().pid().await.unwrap(), new_pid);
+    assert!(later.old_pids().is_empty());
+}
