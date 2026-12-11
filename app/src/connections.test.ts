@@ -90,4 +90,59 @@ describe("connections", () => {
     expect(calls.filter(([c]) => c === "connections_set_state")).toHaveLength(1);
     expect(listConnections().find((c) => c.id === "local")?.state?.asleep).toBe(true);
   });
+
+  it("switches a window between a daemon and a Cluster, and lists a Quark Cloud's Clusters", async () => {
+    stubStorage();
+    const client = await import("./api/client");
+    const { initConnections, listConnections, rememberClusters, switchTo } = await import("./connections");
+    initConnections();
+    rememberClusters("https://cp.example/", [{ id: "dp1", name: "pilot", address: "https://pilot.example" }]);
+    const pilot = listConnections().find((c) => c.id === "cloud:https://cp.example|dp1")!;
+    expect(pilot).toMatchObject({ kind: "cloud", name: "pilot", control: "https://cp.example", cluster: "dp1" });
+    switchTo(pilot);
+    expect(client.connectionId()).toBe("cloud:https://cp.example|dp1");
+    expect(client.daemonUrl()).toBe("https://pilot.example");
+    switchTo(listConnections().find((c) => c.id === "local")!);
+    expect(client.connectionId()).toBe("local");
+    expect(client.remoteConnection()).toBeNull();
+  });
+
+  it("a window opened on a connection keeps it to itself", async () => {
+    const s = stubStorage({
+      "quark.daemon": "http://127.0.0.1:7380",
+      "quark.connections": JSON.stringify([{ id: "cloud:https://cp|dp1", kind: "cloud", name: "pilot", address: "https://pilot", control: "https://cp", cluster: "dp1", last_used: "x" }]),
+    });
+    const session = new MemStorage();
+    vi.stubGlobal("sessionStorage", session);
+    vi.stubGlobal("location", { search: "?connection=" + encodeURIComponent("cloud:https://cp|dp1"), hash: "", origin: "app://" });
+    const client = await import("./api/client");
+    expect(client.windowHasOwnConnection()).toBe(true);
+    expect(client.connectionId()).toBe("cloud:https://cp|dp1");
+    client.setRemoteConnection(null);
+    client.setDaemonUrl("http://10.0.0.2:7380");
+    // The main window's (and the next launch's) connection is untouched.
+    expect(s.getItem("quark.daemon")).toBe("http://127.0.0.1:7380");
+    expect(JSON.parse(session.getItem("quark.window.connection")!)).toEqual({ daemon: "http://10.0.0.2:7380", remote: null });
+  });
+
+  it("the switcher groups this computer's daemons and each Quark Cloud's Clusters", async () => {
+    stubStorage();
+    const { switcherGroups } = await import("./shell/ConnectionSwitcher");
+    const list = [
+      { id: "local", kind: "local", name: "This Mac", address: "http://127.0.0.1:7380", last_used: "3" },
+      { id: "cloud:https://cp|b", kind: "cloud", name: "beta", address: "", control: "https://cp", cluster: "b", last_used: "", state: { signed_in: false } },
+      { id: "cloud:https://cp|a", kind: "cloud", name: "alpha", address: "", control: "https://cp", cluster: "a", last_used: "", state: { asleep: true } },
+    ] as const;
+    const picked: string[] = [];
+    const groups = switcherGroups(list as any, "local", { pick: (c) => picked.push(c.id), addAddress: () => {} });
+    expect(groups.map((g) => g.label)).toEqual(["This computer and other daemons", "Quark Cloud · cp", undefined]);
+    const cloud = (groups[1] as any).actions;
+    expect(cloud.map((a: any) => [a.label, a.detail])).toEqual([["alpha", "asleep"], ["beta", "signed out"]]);
+    expect((groups[0] as any).actions[0].detail).toBe("this window");
+    cloud[0].onSelect();
+    (groups[0] as any).actions[0].onSelect();
+    expect(picked).toEqual(["cloud:https://cp|a"]);
+    // No New window outside the desktop app.
+    expect((groups[2] as any).actions.map((a: any) => a.testid)).toEqual(["connection-add-address"]);
+  });
 });

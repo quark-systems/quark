@@ -9,7 +9,8 @@
 // keeps it in connections.json (crates/quark-client) and says when any app
 // changes it. localStorage holds a copy so the list reads synchronously; a
 // plain browser has only that copy.
-import { connectionId, connectionKind, daemonUrl, onConnectionChange, remoteConnection, type ConnectionKind } from "./api/client";
+import { connectionId, connectionKind, daemonUrl, DEFAULT_DAEMON, onConnectionChange, remoteConnection, setDaemonUrl, setRemoteConnection,
+  type ConnectionKind } from "./api/client";
 
 export interface Connection {
   id: string;
@@ -131,6 +132,46 @@ export function rememberConnection(c: Connection = currentConnection()) {
   const next = old?.state && !c.state ? { ...c, state: old.state } : c;
   write([next, ...read().filter((x) => x.id !== c.id)]);
   share("connections_upsert", { connection: next });
+}
+
+/** Moves this window to `c`. The caller restarts the event stream (`start()`). */
+export function switchTo(c: Connection) {
+  if (c.kind === "cloud" && c.control && c.cluster) {
+    setRemoteConnection({ control: c.control, dataPlane: c.cluster, name: c.name }, c.address);
+  } else if (c.kind !== "hosted") {
+    // Local or another daemon address. A hosted workspace opens in its own page until pairing lands.
+    setRemoteConnection(null);
+    setDaemonUrl(c.id === "local" ? DEFAULT_DAEMON : c.address);
+  }
+}
+
+/** Opens `c` in a new window of the desktop app, leaving this one where it is. */
+export async function openInNewWindow(c: Connection): Promise<boolean> {
+  const sh = shell();
+  if (!sh) return false;
+  await sh.invoke("open_window", { connection: c.id });
+  return true;
+}
+
+/** Whether the desktop app can open more windows. */
+export function canOpenWindows(): boolean { return !!shell(); }
+
+/** Lists every Cluster a Quark Cloud sign-in reaches, so the switcher offers them. */
+export function rememberClusters(control: string, clusters: { id: string; name: string; address: string | null }[]) {
+  const list = read();
+  const base = control.replace(/\/$/, "");
+  for (const dp of clusters) {
+    const id = `cloud:${base}|${dp.id}`;
+    const old = list.find((x) => x.id === id);
+    const c: Connection = {
+      ...(old ?? { last_used: "" }), id, kind: "cloud", name: dp.name, address: dp.address ?? old?.address ?? "",
+      control: base, cluster: dp.id,
+    };
+    if (old && old.name === c.name && old.address === c.address) continue;
+    if (old) Object.assign(old, c); else list.push(c);
+    share("connections_upsert", { connection: c });
+  }
+  write(list);
 }
 
 /** Forgets a connection and the state kept for it. */

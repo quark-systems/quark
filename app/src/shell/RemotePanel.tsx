@@ -5,6 +5,7 @@ import { remoteConnection } from "../api";
 import { dataPlanes, deviceApprove, deviceLookup, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane,
   type DeviceCodeLink, type OrgGitHub, type RemoteDataPlane } from "../remote";
 import { start } from "../store";
+import { rememberClusters } from "../connections";
 import { Icon } from "../ui";
 
 export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; deviceCode?: DeviceCodeLink | null }) {
@@ -20,12 +21,18 @@ export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; devi
     setError(null);
     try { await f(); } catch (e: any) { setError(String(e?.message ?? e)); } finally { setBusy(null); }
   };
+  // Every Cluster listed here is offered in the connection switcher too.
+  const showPlanes = (ps: RemoteDataPlane[], at: string) => {
+    setPlanes(ps);
+    rememberClusters(at, ps.filter((p) => p.data_plane.status === "active")
+      .map((p) => ({ id: p.data_plane.id, name: p.data_plane.name, address: p.data_plane.address })));
+  };
   const doSignIn = () => run("Waiting for the browser…", async () => {
     const me = await signIn(control);
     setWho(me.user.login ?? me.user.name);
-    setPlanes(await dataPlanes(control));
+    showPlanes(await dataPlanes(control), control.trim());
   });
-  const doList = () => run("Loading…", async () => setPlanes(await dataPlanes(control)));
+  const doList = () => run("Loading…", async () => showPlanes(await dataPlanes(control), control.trim()));
   const connect = (dp: RemoteDataPlane) => run(`Connecting to ${dp.data_plane.name}…`, async () => {
     await connectDataPlane(control, dp);
     void start();
@@ -33,7 +40,7 @@ export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; devi
   });
   // Connected already: show the data planes (and each org's GitHub link) without a click.
   useEffect(() => {
-    if (current && !planes) void dataPlanes(current.control).then(setPlanes, () => {});
+    if (current && !planes) void dataPlanes(current.control).then((ps) => showPlanes(ps, current.control), () => {});
   }, []);
   const local = (signOut: boolean) => run("…", async () => {
     await leaveRemote(current?.control ?? control, signOut);
