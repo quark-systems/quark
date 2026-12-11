@@ -13,10 +13,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use time::OffsetDateTime;
 
-use crate::db::{Accept, DataPlane, Heartbeat, LoginState, MemberChange, Spend, User};
+use crate::db::{Accept, DataPlane, DevicePoll, Heartbeat, LoginState, MemberChange, Spend, User};
 use crate::github::GitHubPerson;
 use crate::{
-    secret, App, ACCESS_TTL, INVITATION_TTL, LOGIN_CODE_TTL, LOGIN_STATE_TTL, REFRESH_TTL,
+    secret, App, ACCESS_TTL, DEVICE_CODE_TTL, DEVICE_POLL_INTERVAL, INVITATION_TTL, LOGIN_CODE_TTL,
+    LOGIN_STATE_TTL, REFRESH_TTL,
 };
 
 type St = State<Arc<App>>;
@@ -31,6 +32,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/token", post(auth_token))
         .route("/v1/auth/refresh", post(auth_refresh))
         .route("/v1/auth/logout", post(auth_logout))
+        // Device sign-in (RFC 8628): a new client asks and polls; a
+        // signed-in person looks the code up and approves it.
+        .route("/v1/auth/device", post(device_start))
+        .route("/v1/auth/device/token", post(device_token))
+        .route("/v1/auth/device/lookup", post(device_lookup))
+        .route("/v1/auth/device/approve", post(device_approve))
         // A signed-in person (session token).
         .route("/v1/me", get(me))
         .route("/v1/orgs", post(create_org))
@@ -412,6 +419,123 @@ async fn auth_logout(State(app): St, Json(r): Json<RefreshRequest>) -> ApiResult
         .revoke_family_of(&secret::hash(&r.refresh_token))
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- device sign-in ----------------------------------------------------------
+
+#[derive(Deserialize)]
+struct DeviceStart {
+    #[serde(default)]
+    device: Option<String>,
+}
+
+/// A client with no browser of its own asks to be signed in. It shows
+/// `user_code` (or `verification_uri_complete` as a QR code) and polls
+/// `/v1/auth/device/token` with `device_code` every `interval` seconds.
+async fn device_start(
+    State(app): St,
+    Json(r): Json<DeviceStart>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let device_code = secret::token("dc");
+    let user_code = secret::user_code();
+    app.db
+        .put_device_code(
+            &secret::hash(&device_code),
+            &secret::hash(&user_code),
+            &clamp(r.device.as_deref().unwrap_or("unknown device"), 100),
+            OffsetDateTime::now_utc() + DEVICE_CODE_TTL,
+        )
+        .await?;
+    let mut complete = url::Url::parse("quark://device").expect("valid");
+    complete
+        .query_pairs_mut()
+        .append_pair("control", app.url())
+        .append_pair("code", &user_code);
+    Ok(Json(json!({
+        "device_code": device_code,
+        "user_code": user_code,
+        "verification_uri": format!("{}/device", app.url()),
+        "verification_uri_complete": complete.as_str(),
+        "expires_in": DEVICE_CODE_TTL.as_secs(),
+        "interval": DEVICE_POLL_INTERVAL,
+    })))
+}
+
+#[derive(Deserialize)]
+struct DeviceTokenRequest {
+    device_code: String,
+}
+
+/// RFC 8628 §3.5: `authorization_pending` until approved, then the device's
+/// own token pair (once), then `expired_token`.
+async fn device_token(
+    State(app): St,
+    Json(r): Json<DeviceTokenRequest>,
+) -> ApiResult<Json<Tokens>> {
+    match app
+        .db
+        .take_device_code(&secret::hash(&r.device_code))
+        .await?
+    {
+        DevicePoll::Approved { user_id, device } => {
+            let family = secret::id("fam");
+            Ok(Json(new_tokens(&app, &user_id, &family, &device).await?))
+        }
+        DevicePoll::Pending => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "authorization_pending",
+            "waiting for someone signed in to approve this device",
+        )),
+        DevicePoll::Unknown => Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "expired_token",
+            "this sign-in expired or was used; start again",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct UserCode {
+    user_code: String,
+}
+
+fn user_code_hash(typed: &str) -> ApiResult<String> {
+    secret::normalize_user_code(typed)
+        .map(|c| secret::hash(&c))
+        .ok_or_else(|| ApiError::bad("a code is eight letters, like BCDF-GHJK"))
+}
+
+/// What a code would sign in, so the person approving sees the device's
+/// name before saying yes.
+async fn device_lookup(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<UserCode>,
+) -> ApiResult<Json<serde_json::Value>> {
+    session(&app, &headers)?;
+    let (device, expires) = app
+        .db
+        .pending_device(&user_code_hash(&r.user_code)?)
+        .await?
+        .ok_or_else(|| ApiError::not_found("pending sign-in for that code"))?;
+    let left = (expires - OffsetDateTime::now_utc()).whole_seconds().max(0);
+    Ok(Json(json!({"device": device, "expires_in": left})))
+}
+
+/// Signs the waiting device in as the caller.
+async fn device_approve(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<UserCode>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let device = app
+        .db
+        .approve_device(&user_code_hash(&r.user_code)?, &who.sub)
+        .await?
+        .ok_or_else(|| ApiError::not_found("pending sign-in for that code"))?;
+    tracing::info!(user = %who.sub, device = %device, "device sign-in approved");
+    Ok(Json(json!({"device": device})))
 }
 
 // ---- people and orgs ----------------------------------------------------------
