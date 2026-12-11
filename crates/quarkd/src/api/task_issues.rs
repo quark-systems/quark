@@ -14,8 +14,9 @@ use quark_systems::{EventType, TaskState};
 use tokio::sync::broadcast::error::RecvError;
 
 use super::{db, AppState};
-use crate::beads::BeadsError;
+use crate::issues::IssueError;
 use crate::store::TaskIssueLink;
+use quark_systems::IssuePatch;
 
 /// How long a burst of changes settles before a reconcile.
 const DEBOUNCE: Duration = Duration::from_millis(500);
@@ -112,27 +113,25 @@ pub fn step(link: &TaskIssueLink, status: &str) -> Step {
 }
 
 /// Brings one Project's linked issues in line with their tasks. Does
-/// nothing when the Project has no Beads database.
-pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), BeadsError> {
+/// nothing when the Project has nowhere to keep issues yet.
+pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), IssueError> {
     let links = {
         let pid = project_id.to_string();
         db(state, move |s| s.open_task_issues(&pid))
             .await
-            .map_err(|e| BeadsError::Invalid(e.message().to_string()))?
+            .map_err(|e| IssueError::Invalid(e.message().to_string()))?
     };
-    let home = state.layout.home.clone();
+    let issues = super::beads::issues(state);
+    let provider = issues.provider(project_id);
+    let by = issues.engine(project_id);
     for link in links {
         if link.task_state.is_none() {
             continue;
         }
-        let status = match state
-            .beads
-            .issue_status(&home, project_id, &link.issue_id)
-            .await
-        {
-            Err(BeadsError::Missing) => return Ok(()),
-            Err(BeadsError::NotFound(_)) => {
-                tracing::info!(project = %project_id, issue = %link.issue_id, "a task's issue is not in Beads; letting it go");
+        let status = match provider.status(&link.issue_id).await {
+            Err(IssueError::Missing(_)) => return Ok(()),
+            Err(IssueError::NotFound(_)) => {
+                tracing::info!(project = %project_id, issue = %link.issue_id, "a task's issue is not in the tracker; letting it go");
                 record(state, project_id, &link.engine_id, "released").await;
                 continue;
             }
@@ -142,10 +141,11 @@ pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), BeadsEr
             Step::Wait => continue,
             Step::Record(s) => s,
             Step::Status(to, s) => {
-                let r = state
-                    .beads
-                    .set_issue_status(&state.store, &home, project_id, &link.issue_id, to)
-                    .await;
+                let patch = IssuePatch {
+                    status: Some(to.to_string()),
+                    ..Default::default()
+                };
+                let r = provider.update(&link.issue_id, &patch, &by).await;
                 if !applied(project_id, &link.issue_id, r)? {
                     continue;
                 }
@@ -154,10 +154,11 @@ pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), BeadsEr
             Step::Close(reason) => {
                 // The task is done (its PR landed), so the issue closes even
                 // if another open issue still blocks it.
-                let r = state
-                    .beads
-                    .close_issue(&state.store, &home, project_id, &link.issue_id, &reason)
-                    .await;
+                let patch = IssuePatch {
+                    close: Some(reason),
+                    ..Default::default()
+                };
+                let r = provider.update(&link.issue_id, &patch, &by).await;
                 if !applied(project_id, &link.issue_id, r)? {
                     continue;
                 }
@@ -169,17 +170,17 @@ pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), BeadsEr
     Ok(())
 }
 
-/// Whether a change to one issue went through. A refusal from `bd` about
-/// that issue is logged and skipped, so it does not hold up the Project's
-/// other issues; it is tried again on the next reconcile.
+/// Whether a change to one issue went through. A refusal from the tracker
+/// about that issue is logged and skipped, so it does not hold up the
+/// Project's other issues; it is tried again on the next reconcile.
 fn applied(
     project_id: &str,
     issue_id: &str,
-    r: Result<(), BeadsError>,
-) -> Result<bool, BeadsError> {
+    r: Result<(), IssueError>,
+) -> Result<bool, IssueError> {
     match r {
         Ok(()) => Ok(true),
-        Err(e @ BeadsError::Bd { .. }) => {
+        Err(e @ IssueError::Failed(_)) => {
             tracing::info!(project = %project_id, issue = %issue_id, error = %e, "keeping a task issue in step failed");
             Ok(false)
         }

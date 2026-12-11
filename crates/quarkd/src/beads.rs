@@ -31,8 +31,8 @@ use std::time::Duration;
 
 use quark_systems::{
     BeadsChanged, BeadsMemory, BeadsState, BeadsStatus, DraftIssue, EventType, Issue, IssueComment,
-    IssueDetail, IssueRef, MemoryProposalState, Project, RelatedIssue, SyncDirection, SyncRule,
-    SyncTracker, TrackerSync, WriteSyncRule,
+    IssueDetail, IssueLinkKind, IssuePatch, IssueRef, MemoryProposalState, Project, RelatedIssue,
+    SyncDirection, SyncRule, SyncTracker, TrackerSync, WriteSyncRule,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -407,9 +407,18 @@ impl Beads {
         dir: &Path,
         args: &[&str],
     ) -> Result<T, BeadsError> {
+        self.json_env(dir, args, &[]).await
+    }
+
+    async fn json_env<T: serde::de::DeserializeOwned>(
+        &self,
+        dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<T, BeadsError> {
         let mut all = args.to_vec();
         all.push("--json");
-        let out = self.bd(dir, &all, &[]).await?;
+        let out = self.bd(dir, &all, env).await?;
         serde_json::from_str(&out).map_err(|e| BeadsError::Bd {
             args: args.join(" "),
             message: format!("unreadable output: {e}"),
@@ -769,6 +778,7 @@ impl Beads {
         home: &Path,
         project_id: &str,
         drafts: &[DraftIssue],
+        actor: Option<&str>,
     ) -> Result<BTreeMap<String, String>, BeadsError> {
         let dir = Self::ready_dir(home, project_id)?;
         let plan = graph_plan(drafts)?;
@@ -780,7 +790,10 @@ impl Beads {
         std::fs::write(file.path(), plan.to_string())
             .map_err(|e| BeadsError::Invalid(e.to_string()))?;
         let path = file.path().to_string_lossy().into_owned();
-        let out: GraphResult = self.json(&dir, &["create", "--graph", &path]).await?;
+        let env: Vec<(&str, &str)> = actor.map(|a| ("BEADS_ACTOR", a)).into_iter().collect();
+        let out: GraphResult = self
+            .json_env(&dir, &["create", "--graph", &path], &env)
+            .await?;
         Ok(out.ids)
     }
 
@@ -893,6 +906,91 @@ impl Beads {
             }
         }
         changed(store, project_id, Some(id.to_string()), "close");
+        Ok(())
+    }
+
+    /// Applies `patch` to the issue: fields first, then a comment, then
+    /// closing. `actor` is who the change is recorded as.
+    pub async fn update_issue(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        patch: &IssuePatch,
+        actor: Option<&str>,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        validate_patch(patch).map_err(BeadsError::Invalid)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let env: Vec<(&str, &str)> = actor.map(|a| ("BEADS_ACTOR", a)).into_iter().collect();
+        let args = update_args(id, patch);
+        if args.len() > 2 {
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            self.bd(&dir, &args, &env).await?;
+        }
+        if let Some(text) = patch.comment.as_deref() {
+            self.bd(&dir, &["comments", "add", id, "--", text.trim()], &env)
+                .await?;
+        }
+        if let Some(reason) = patch.close.as_deref() {
+            // Closing says the work is settled, so an open blocker does not
+            // keep it open (as for `close_issue`).
+            let reason = reason.trim();
+            match self
+                .bd(&dir, &["close", id, "--reason", reason], &env)
+                .await
+            {
+                Err(BeadsError::Bd { message, .. }) if is_blocked(&message) => {
+                    self.bd(&dir, &["close", id, "--force", "--reason", reason], &env)
+                        .await?;
+                }
+                r => {
+                    r?;
+                }
+            }
+        }
+        changed(store, project_id, Some(id.to_string()), "update");
+        Ok(())
+    }
+
+    /// Links the issue to `to`: it waits for `to`, `to` is its parent, or
+    /// they are related.
+    pub async fn link(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        kind: IssueLinkKind,
+        to: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        valid_id(to)?;
+        if id == to {
+            return Err(BeadsError::Invalid("an issue cannot link to itself".into()));
+        }
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["dep", "add", id, to, "--type", dep_type(kind)], &[])
+            .await?;
+        changed(store, project_id, Some(id.to_string()), "dep_add");
+        Ok(())
+    }
+
+    /// Removes the link from the issue to `to`.
+    pub async fn unlink(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        to: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        valid_id(to)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["dep", "remove", id, to], &[]).await?;
+        changed(store, project_id, Some(id.to_string()), "dep_remove");
         Ok(())
     }
 
@@ -1283,6 +1381,105 @@ pub fn validate_drafts(drafts: &[DraftIssue]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Beads' dependency type for a link kind.
+fn dep_type(kind: IssueLinkKind) -> &'static str {
+    match kind {
+        IssueLinkKind::BlockedBy => "blocks",
+        IssueLinkKind::Parent => "parent-child",
+        IssueLinkKind::Related => "related",
+    }
+}
+
+/// Statuses a patch may set; closing goes through `close`.
+const PATCH_STATUSES: &[&str] = &["open", "in_progress", "blocked", "deferred"];
+
+/// Checks a patch before any of it is written.
+pub fn validate_patch(p: &IssuePatch) -> Result<(), String> {
+    if p.is_empty() {
+        return Err("the change is empty".into());
+    }
+    if let Some(t) = &p.title {
+        if t.trim().is_empty() || t.len() > 500 {
+            return Err("a title is 1 to 500 characters".into());
+        }
+    }
+    if p.description
+        .as_ref()
+        .is_some_and(|d| d.len() > MAX_FIELD_BYTES)
+        || p.comment
+            .as_ref()
+            .is_some_and(|c| c.len() > MAX_FIELD_BYTES)
+    {
+        return Err("the text is too long".into());
+    }
+    if p.comment.as_ref().is_some_and(|c| c.trim().is_empty()) {
+        return Err("the comment is empty".into());
+    }
+    if p.priority.is_some_and(|n| n > 4) {
+        return Err("priority is 0 to 4".into());
+    }
+    if let Some(s) = &p.status {
+        if !PATCH_STATUSES.contains(&s.as_str()) {
+            return Err(format!(
+                "status is one of {}; close an issue with `close` and a reason",
+                PATCH_STATUSES.join(", ")
+            ));
+        }
+        if p.close.is_some() {
+            return Err("give `status` or `close`, not both".into());
+        }
+    }
+    if let Some(r) = &p.close {
+        if r.trim().is_empty() || r.len() > 1000 {
+            return Err("closing needs a reason of at most 1000 characters".into());
+        }
+    }
+    for l in p.add_labels.iter().chain(&p.remove_labels) {
+        valid_label(l)?;
+    }
+    Ok(())
+}
+
+/// A label `bd` takes as one value.
+pub fn valid_label(l: &str) -> Result<(), String> {
+    if l.trim().is_empty()
+        || l.len() > 100
+        || l.contains(',')
+        || l.starts_with('-')
+        || l.chars().any(char::is_control)
+    {
+        return Err(format!("{l:?} is not a label"));
+    }
+    Ok(())
+}
+
+/// `bd update` arguments for the patch's fields; just `update <id>` when
+/// it changes none.
+fn update_args(id: &str, p: &IssuePatch) -> Vec<String> {
+    let mut a = vec!["update".to_string(), id.to_string()];
+    // `--flag=value`, so a value starting with `-` is never read as a flag.
+    let mut put = |flag: &str, v: String| a.push(format!("{flag}={v}"));
+    if let Some(t) = &p.title {
+        put("--title", t.trim().to_string());
+    }
+    if let Some(d) = &p.description {
+        put("--description", d.trim().to_string());
+    }
+    if let Some(n) = p.priority {
+        put("--priority", n.to_string());
+    }
+    if let Some(s) = &p.status {
+        put("--status", s.clone());
+    }
+    for l in &p.add_labels {
+        put("--add-label", l.trim().to_string());
+    }
+    for l in &p.remove_labels {
+        put("--remove-label", l.trim().to_string());
+    }
+    a
 }
 
 /// `bd create --graph` input for the drafts: a draft's `blocked_by` names

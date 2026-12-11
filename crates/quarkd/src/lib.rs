@@ -24,6 +24,7 @@ pub mod coordinator_agy;
 pub mod coordinator_commands;
 pub mod coordinator_hands;
 pub mod coordinator_http;
+pub mod coordinator_issues;
 pub mod coordinator_prompt;
 pub mod credentials;
 pub mod crew_dispatch;
@@ -46,6 +47,7 @@ pub mod hosts;
 pub mod housekeeping;
 pub mod internal;
 pub mod issue_drafts;
+pub mod issues;
 pub mod memory;
 pub mod metrics;
 pub mod native;
@@ -505,7 +507,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             hands: Arc::new(
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
                     .with_channels(triggers.clone())
-                    .with_side_chats(side_chats.clone()),
+                    .with_side_chats(side_chats.clone())
+                    .with_issues(issues::Issues::new(
+                        beads.clone(),
+                        store.clone(),
+                        layout.home.clone(),
+                    )),
             ),
             base_url: format!("http://{}", config.listen),
         };

@@ -152,7 +152,9 @@ impl SideChats {
         let Some(beads) = &self.beads else {
             return "Unknown: the issue tracker is not available.\n".into();
         };
-        match beads.issues(&self.home, project_id).await {
+        let issues =
+            crate::issues::Issues::new(beads.clone(), self.store.clone(), self.home.clone());
+        match issues.provider(project_id).list().await {
             Ok(issues) => {
                 let open: Vec<_> = issues.iter().filter(|i| i.status != "closed").collect();
                 if open.is_empty() {

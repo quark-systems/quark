@@ -109,7 +109,7 @@ pub fn note(waiting: &[MemoryProposal], told: &HashSet<String>) -> Option<String
     let what = format!(
         "Workers proposed {} for Project memory; the user sees none until you vet {}. \
          For each, call `vet_memory`: endorse a durable fact (tighten its text if needed), \
-         file work that has a done-state as an issue (`bd create`, then `file` with its id), \
+         file work that has a done-state as an issue (`create_issue`, then `file` with its id), \
          or drop progress, snapshot state and duplicates. `memory_proposals` lists all that wait.",
         match new.len() {
             1 => "a learning".to_string(),

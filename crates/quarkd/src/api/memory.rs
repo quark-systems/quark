@@ -574,9 +574,10 @@ pub async fn file(
     };
     let drafts = [draft];
     crate::beads::validate_drafts(&drafts).map_err(ApiError::invalid)?;
-    let created = state
-        .beads
-        .create(&state.layout.home, &project_id, &drafts)
+    let by = crate::issues::Authorship::person(super::beads::issues(&state).owner(&project_id));
+    let created = super::beads::issues(&state)
+        .provider(&project_id)
+        .create(&drafts, &by)
         .await?;
     let Some(issue) = created.get("1").cloned() else {
         return Err(ApiError::new(

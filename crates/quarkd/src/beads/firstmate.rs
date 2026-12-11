@@ -94,7 +94,7 @@ impl Beads {
                     blocked_by: Vec::new(),
                 })
                 .collect();
-            let ids = self.create(home, project_id, &drafts).await?;
+            let ids = self.create(home, project_id, &drafts, None).await?;
             for b in chunk {
                 let Some(bead) = ids.get(&b.id) else { continue };
                 known.insert(b.id.clone(), bead.clone());
