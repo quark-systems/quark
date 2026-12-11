@@ -11,9 +11,9 @@
 //   (VSCodium, Finder; extensible to Cursor, IBM Bob, etc.). An uninstalled app appears grayed out
 //   and navigates to Setup (`#/setup`) when clicked so the person can install it with Homebrew.
 import React, { useEffect, useState } from "react";
-import { isHostedPage, type Project } from "../api";
+import { type Project } from "../api";
 import { go } from "../nav";
-import { useCapabilities, useStore } from "../store";
+import { useCapabilities } from "../store";
 import { Fit, Menu, type MenuAction, type MenuGroup } from "../ui";
 
 export type DesktopAppId = "vscodium" | "finder";
@@ -206,8 +206,8 @@ function MainLabel({ folder, icon }: { folder: OpenFolder; icon: React.ReactNode
 
 export function OpenInEditor({ project }: { project: Pick<Project, "id" | "workspace_path" | "repos"> }) {
   const caps = useCapabilities();
-  const hosted = useStore((s) => s.health?.hosted) || isHostedPage();
-  const desktop = !hosted && isDesktopApp();
+  // Local apps open only folders on this computer: a Local connection whose daemon says its paths are local.
+  const desktop = !!caps.local_paths && isDesktopApp();
   const [available, setAvailable] = useState<Set<string>>(() => new Set(["finder"]));
   const [remembered, setRemembered] = useState<DesktopAppId | null>(() => readLastDesktopApp());
   const [rememberedFolder, setRememberedFolder] = useState<string | null>(() => readLastFolder(project.id));

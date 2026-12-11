@@ -102,6 +102,12 @@ function loadRemote(): RemoteConnection | null {
 let remote: RemoteConnection | null = loadRemote();
 let tokenSource: TokenSource | null = null;
 export function remoteConnection() { return remote; }
+/** What kind of backend this window is connected to: this computer's quarkd, a hosted workspace, or a Quark Cluster through Quark Cloud. */
+export type ConnectionKind = "local" | "hosted" | "cloud";
+export function connectionKind(): ConnectionKind {
+  if (remote) return "cloud";
+  return isHostedPage() ? "hosted" : "local";
+}
 /** How tokens are minted (the desktop shell's `remote_token`; tests pass their own). */
 export function setTokenSource(f: TokenSource | null) { tokenSource = f; }
 /** Use a remote data plane at `address` from now on, or go back to a local daemon (null). */

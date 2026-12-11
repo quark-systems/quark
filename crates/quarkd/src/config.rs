@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use quark_systems::Capabilities;
+use quark_systems::{Capabilities, SecretsKind};
 
 use crate::engine::{EngineAdapter, StubEngine};
 
@@ -88,23 +88,36 @@ impl Config {
     /// Effective feature capabilities advertised on `/v1/health` and enforced by `quarkd`.
     pub fn capabilities(&self) -> Capabilities {
         let hosted = self.is_hosted();
+        let core = self.remote.is_some();
         // Cores use Secrets Manager. Otherwise, the Keychain is only
         // available by default for local macOS installs.
         let keychain_disabled = self
             .disable_keychain
-            .unwrap_or(self.remote.is_none() && (hosted || !cfg!(target_os = "macos")));
+            .unwrap_or(!core && (hosted || !cfg!(target_os = "macos")));
         let sandbox_disabled = self.disable_sandbox.unwrap_or(hosted);
-        let updates_disabled = self.disable_updates.unwrap_or(hosted);
+        // A core's app and QuarkBar update from the Mac they run on, and a
+        // core has no local tool to import from.
+        let updates_disabled = self.disable_updates.unwrap_or(hosted || core);
         let hosts_disabled = self.disable_hosts.unwrap_or(hosted);
-        let import_disabled = self.disable_import.unwrap_or(hosted);
+        let import_disabled = self.disable_import.unwrap_or(hosted || core);
         let editor_url_template = match self.editor_url_template.as_deref() {
             Some("") => None,
             Some(custom) => Some(custom.to_string()),
+            // A core's folders are on the coordinator host: no editor
+            // link unless the deployment names one.
+            None if core => None,
             None => Some(if hosted {
                 DEFAULT_HOSTED_EDITOR_URL.to_string()
             } else {
                 DEFAULT_DESKTOP_EDITOR_URL.to_string()
             }),
+        };
+        let secrets = if keychain_disabled {
+            SecretsKind::None
+        } else if core {
+            SecretsKind::Managed
+        } else {
+            SecretsKind::Keychain
         };
         Capabilities {
             keychain: !keychain_disabled,
@@ -113,6 +126,10 @@ impl Config {
             hosts: !hosts_disabled,
             import: !import_disabled,
             editor_url_template,
+            // `api::core_router` leaves /v1/shells off a core.
+            shells: !core,
+            local_paths: !hosted && !core,
+            secrets,
         }
     }
 
@@ -176,5 +193,93 @@ pub fn build_engine(kind: EngineKind) -> anyhow::Result<Arc<dyn EngineAdapter>> 
     match kind {
         EngineKind::Stub => Ok(Arc::new(StubEngine::new())),
         EngineKind::Native => anyhow::bail!("the native engine is built by serve"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn config() -> Config {
+        Config {
+            home: PathBuf::from("/tmp/quark-test"),
+            listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            refresh_interval: Duration::from_secs(1),
+            pr_refresh_interval: Duration::from_secs(1),
+            tmux: None,
+            quota_refresh_interval: Duration::from_secs(1),
+            user_memory: None,
+            allow_origins: Vec::new(),
+            hosted_listen: None,
+            web_dir: None,
+            hosted: false,
+            disable_keychain: None,
+            disable_sandbox: None,
+            disable_updates: None,
+            disable_hosts: None,
+            disable_import: None,
+            github_connect_url: None,
+            editor_url_template: None,
+            remote: None,
+        }
+    }
+
+    fn remote() -> crate::remote_core::RemoteConfig {
+        crate::remote_core::RemoteConfig {
+            public_listen: SocketAddr::from(([0, 0, 0, 0], 8443)),
+            data_plane: "dp".into(),
+            control_plane: "https://cloud.example".into(),
+            address: "https://cluster.example".into(),
+            region: "us-west-2".into(),
+            kms_key: None,
+            node_listen: SocketAddr::from(([0, 0, 0, 0], 47312)),
+            node_address: "cluster.example:47312".into(),
+        }
+    }
+
+    #[test]
+    fn a_local_daemon_serves_shells_and_local_paths() {
+        let c = config().capabilities();
+        assert!(c.shells);
+        assert!(c.local_paths);
+        assert!(c.updates);
+        assert!(c.import);
+        assert_eq!(
+            c.editor_url_template.as_deref(),
+            Some(DEFAULT_DESKTOP_EDITOR_URL)
+        );
+    }
+
+    #[test]
+    fn a_core_advertises_its_own_capabilities() {
+        let c = Config {
+            remote: Some(remote()),
+            ..config()
+        }
+        .capabilities();
+        assert!(!c.shells, "core_router has no /v1/shells");
+        assert!(!c.local_paths, "folders are on the coordinator host");
+        assert!(!c.updates);
+        assert!(!c.import);
+        assert!(c.hosts);
+        assert!(c.keychain);
+        assert_eq!(c.secrets, SecretsKind::Managed);
+        assert_eq!(c.editor_url_template, None);
+    }
+
+    #[test]
+    fn a_hosted_workspace_has_shells_but_no_local_paths_or_secrets() {
+        let c = Config {
+            hosted: true,
+            ..config()
+        }
+        .capabilities();
+        assert!(c.shells);
+        assert!(!c.local_paths);
+        assert_eq!(c.secrets, SecretsKind::None);
+        assert_eq!(
+            c.editor_url_template.as_deref(),
+            Some(DEFAULT_HOSTED_EDITOR_URL)
+        );
     }
 }

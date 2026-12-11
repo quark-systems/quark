@@ -54,6 +54,12 @@ export interface Capabilities {
   hosts: boolean;
   import: boolean;
   editor_url_template?: string | null;
+  /** Whether /v1/shells (the terminal drawer) is served; a Quark Cluster core has none. */
+  shells?: boolean;
+  /** Whether Project folders are on the daemon's own machine, so local apps may open them. */
+  local_paths?: boolean;
+  /** Where keys and tokens are kept. */
+  secrets?: "keychain" | "managed" | "none";
 }
 
 export interface Health {
