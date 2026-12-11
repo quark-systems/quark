@@ -41,7 +41,7 @@ pub const HANDOFF_FILE: &str = "handoff.md";
 /// What the engine types into the old coordinator before a handoff.
 pub const WRAP_UP_NOTE: &str = "Your Project is moving to another coordinator agent, which \
      cannot read this conversation. First save what only this conversation holds: memory \
-     with `remember`, open work as Beads issues (`bd create`), questions for the user with \
+     with `remember`, open work as issues (`create_issue`), questions for the user with \
      `ask_user`. Then reply with a handoff brief and nothing else: what you were doing, what \
      you promised the user, what is waiting on whom, and what you would do next. Start it \
      with \"Handoff brief:\". Do not start new work.";
@@ -412,7 +412,7 @@ pub fn handoff_text(
     );
     match s.brief.as_deref().map(str::trim).filter(|b| !b.is_empty()) {
         Some(b) => out.push_str(b),
-        None => out.push_str("The previous coordinator left no brief. Read `fleet`, the open decisions and Beads (`bd ready`) to pick up the work."),
+        None => out.push_str("The previous coordinator left no brief. Read `fleet`, the open decisions and the ready issues (`issues`) to pick up the work."),
     }
     out.push_str("\n\n## Open decisions\n\n");
     out.push_str(&list_or_none(decisions));
@@ -443,7 +443,7 @@ pub fn brief_note(s: &CoordinatorSwitch) -> String {
         ),
         SwitchKind::Handoff => format!(
             "The user changed this Project's coordinator from {from} to {to}, and you are the \
-             new one. Read the handoff in your instructions, check `fleet` and `bd ready`, \
+             new one. Read the handoff in your instructions, check `fleet` and `issues`, \
              then carry on with the work. Tell the user in one line that you took over."
         ),
     }

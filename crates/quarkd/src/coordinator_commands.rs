@@ -253,7 +253,7 @@ pub fn note(command: CoordinatorCommand, asked: Asked, facts: &Facts) -> String 
                  only they can clear), **Recently landed** (finished and merged work, with full \
                  pull request links), **Underway** (one line per running worker and where it \
                  stands), **Next** (queued or blocked issues and what each waits on, from \
-                 `bd ready` and `bd blocked`). One line per item, most important first. The \
+                 `issues` with `ready` and `blocked`). One line per item, most important first. The \
                  engine's snapshot is below; read `fleet` or Beads only to fill gaps. Do not \
                  start, steer, answer or cancel anything for this: name what you would do in \
                  its section instead. Answer in this conversation."
@@ -283,8 +283,8 @@ pub fn note(command: CoordinatorCommand, asked: Asked, facts: &Facts) -> String 
                  rule the user stated in passing, how something in the Project works, why a \
                  decision went the way it did. One fact per call; skip task progress and \
                  anything `bd memories` already has. 2. File each piece of undone work you are \
-                 holding that has no issue with `bd create` (and `bd dep add` when it waits on \
-                 other work), and fix an open issue you now know is wrong with `bd update`. \
+                 holding that has no issue with `create_issue` (with `blocked_by` when it waits on \
+                 other work), and fix an open issue you now know is wrong with `update_issue`. \
                  3. Where you cannot judge the right record, leave it. Do not start, steer or \
                  cancel work for this. Then reply in a few lines: what you remembered (the user \
                  reviews it in Memory), what you filed or corrected, and what you left and why."
@@ -487,6 +487,6 @@ mod tests {
             &Facts::default(),
         );
         assert!(full.starts_with("Engine note: Your context holds about 151k tokens"));
-        assert!(full.contains("`remember`") && full.contains("bd create"));
+        assert!(full.contains("`remember`") && full.contains("create_issue"));
     }
 }

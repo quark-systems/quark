@@ -78,6 +78,20 @@ export interface IssueDetail extends Issue {
   related_issues: (IssueRef & { kind: string })[];
   comments: IssueComment[];
 }
+/** A new issue, filed through the Project's issue tracker. */
+export interface NewIssue {
+  title: string; description?: string; issue_type?: IssueType | null; priority?: number | null;
+  labels?: string[]; blocked_by?: string[]; parent?: string | null;
+}
+/** A change to an issue; absent fields stay. Closing takes `close` with the reason. */
+export interface IssuePatch {
+  title?: string | null; description?: string | null; priority?: number | null;
+  add_labels?: string[]; remove_labels?: string[];
+  status?: "open" | "in_progress" | "blocked" | "deferred" | null;
+  close?: string | null; comment?: string | null;
+}
+export type IssueLinkKind = "blocked_by" | "parent" | "related";
+
 /** The Issues tab's filters. */
 export type IssueFilter = "ready" | "in_progress" | "blocked" | "closed" | "open" | "all";
 
@@ -128,6 +142,15 @@ export const beadsApi = {
   issues: (pid: string, filter: IssueFilter = "all") =>
     req<Issue[]>("GET", `/v1/projects/${enc(pid)}/issues?filter=${filter}`),
   issue: (pid: string, id: string) => req<IssueDetail>("GET", `/v1/projects/${enc(pid)}/issues/${enc(id)}`),
+  createIssue: (pid: string, issue: NewIssue) => req<IssueDetail>("POST", `/v1/projects/${enc(pid)}/issues`, issue),
+  updateIssue: (pid: string, id: string, patch: IssuePatch) =>
+    req<IssueDetail>("PATCH", `/v1/projects/${enc(pid)}/issues/${enc(id)}`, patch),
+  commentIssue: (pid: string, id: string, text: string) =>
+    req<IssueDetail>("POST", `/v1/projects/${enc(pid)}/issues/${enc(id)}/comments`, { text }),
+  linkIssue: (pid: string, id: string, kind: IssueLinkKind, to: string) =>
+    req<IssueDetail>("POST", `/v1/projects/${enc(pid)}/issues/${enc(id)}/links`, { kind, to }),
+  unlinkIssue: (pid: string, id: string, to: string) =>
+    req<IssueDetail>("DELETE", `/v1/projects/${enc(pid)}/issues/${enc(id)}/links/${enc(to)}`),
   issueDrafts: (pid: string) => req<IssueDraft[]>("GET", `/v1/projects/${enc(pid)}/issue-drafts`),
   /** Opens a draft with Matt's first message and sends it to the coordinator. */
   startIssueDraft: (pid: string, text: string) => req<IssueDraft>("POST", `/v1/projects/${enc(pid)}/issue-drafts`, { text }),

@@ -10,8 +10,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     AcceptIssueDraft, BeadsMemory, BeadsState, BeadsStatus, DraftMessage, DraftRole, DraftText,
-    ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, SyncDirection, SyncRule,
-    WriteIssueDraft, WriteSyncRules,
+    ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink, IssuePatch, NewIssue,
+    NewIssueComment, SyncDirection, SyncRule, WriteIssueDraft, WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -20,6 +20,7 @@ use super::{db, ApiError, AppState};
 use crate::beads::{validate_drafts, BeadsError};
 use crate::chat::MAX_MESSAGE_BYTES;
 use crate::engine::WorkspaceRef;
+use crate::issues::{create_one, Authorship, IssueError, Issues};
 
 impl From<BeadsError> for ApiError {
     fn from(e: BeadsError) -> Self {
@@ -38,6 +39,34 @@ impl From<BeadsError> for ApiError {
             BeadsError::Invalid(m) => ApiError::invalid(m),
         }
     }
+}
+
+impl From<IssueError> for ApiError {
+    fn from(e: IssueError) -> Self {
+        let message = e.to_string();
+        match e {
+            IssueError::Missing(_) => ApiError::new(StatusCode::CONFLICT, "no_beads", message),
+            IssueError::Unavailable(_) => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "issues_unavailable",
+                message,
+            ),
+            IssueError::Failed(_) => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "issues_failed", message)
+            }
+            IssueError::NotFound(_) => ApiError::new(StatusCode::NOT_FOUND, "not_found", message),
+            IssueError::Invalid(m) => ApiError::invalid(m),
+        }
+    }
+}
+
+/// Where the Project's issues are read and written.
+pub(super) fn issues(state: &AppState) -> Issues {
+    Issues::new(
+        state.beads.clone(),
+        state.store.clone(),
+        state.layout.home.clone(),
+    )
 }
 
 /// The Project, or 404.
@@ -204,7 +233,7 @@ pub async fn list_issues(
 ) -> Result<Json<Vec<Issue>>, ApiError> {
     project(&state, &id).await?;
     let filter = q.filter.unwrap_or_default();
-    let all = state.beads.issues(&state.layout.home, &id).await?;
+    let all = issues(&state).provider(&id).list().await?;
     Ok(Json(all.into_iter().filter(|i| keep(filter, i)).collect()))
 }
 
@@ -228,9 +257,155 @@ pub async fn get_issue(
     Path((id, issue)): Path<(String, String)>,
 ) -> Result<Json<IssueDetail>, ApiError> {
     project(&state, &id).await?;
-    Ok(Json(
-        state.beads.issue(&state.layout.home, &id, &issue).await?,
-    ))
+    Ok(Json(issues(&state).provider(&id).get(&issue).await?))
+}
+
+/// Who a person's write in the app is recorded as: the Project's owner,
+/// when it has one, else the tracker's own credential.
+fn by_person(state: &AppState, project_id: &str) -> Authorship {
+    Authorship::person(issues(state).owner(project_id))
+}
+
+/// File a new issue.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issues",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = NewIssue,
+    responses(
+        (status = 201, body = IssueDetail),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn create_issue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(new): Json<NewIssue>,
+) -> Result<(StatusCode, Json<IssueDetail>), ApiError> {
+    project(&state, &id).await?;
+    validate_drafts(&[crate::issues::draft_of(&new)]).map_err(ApiError::invalid)?;
+    let provider = issues(&state).provider(&id);
+    let issue = create_one(provider.as_ref(), &new, &by_person(&state, &id)).await?;
+    Ok((StatusCode::CREATED, Json(provider.get(&issue).await?)))
+}
+
+/// Change an issue: its fields, its status, a comment, or close it with a
+/// reason.
+#[utoipa::path(
+    patch,
+    path = "/v1/projects/{id}/issues/{issue_id}",
+    tag = "beads",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("issue_id" = String, Path, description = "Issue id, e.g. `qk-44`")
+    ),
+    request_body = IssuePatch,
+    responses(
+        (status = 200, body = IssueDetail),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`no_beads`")
+    )
+)]
+pub async fn update_issue(
+    State(state): State<AppState>,
+    Path((id, issue)): Path<(String, String)>,
+    Json(patch): Json<IssuePatch>,
+) -> Result<Json<IssueDetail>, ApiError> {
+    project(&state, &id).await?;
+    crate::beads::validate_patch(&patch).map_err(ApiError::invalid)?;
+    let provider = issues(&state).provider(&id);
+    provider.get(&issue).await?;
+    provider
+        .update(&issue, &patch, &by_person(&state, &id))
+        .await?;
+    Ok(Json(provider.get(&issue).await?))
+}
+
+/// Comment on an issue.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issues/{issue_id}/comments",
+    tag = "beads",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("issue_id" = String, Path, description = "Issue id")
+    ),
+    request_body = NewIssueComment,
+    responses(
+        (status = 200, body = IssueDetail),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn comment_issue(
+    State(state): State<AppState>,
+    Path((id, issue)): Path<(String, String)>,
+    Json(c): Json<NewIssueComment>,
+) -> Result<Json<IssueDetail>, ApiError> {
+    let patch = IssuePatch {
+        comment: Some(c.text),
+        ..Default::default()
+    };
+    update_issue(State(state), Path((id, issue)), Json(patch)).await
+}
+
+/// Link an issue to another: it waits for it, it is its parent, or they
+/// are related.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issues/{issue_id}/links",
+    tag = "beads",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("issue_id" = String, Path, description = "Issue id")
+    ),
+    request_body = IssueLink,
+    responses(
+        (status = 200, body = IssueDetail),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn link_issue(
+    State(state): State<AppState>,
+    Path((id, issue)): Path<(String, String)>,
+    Json(link): Json<IssueLink>,
+) -> Result<Json<IssueDetail>, ApiError> {
+    project(&state, &id).await?;
+    let provider = issues(&state).provider(&id);
+    provider.get(&issue).await?;
+    provider.get(link.to.trim()).await?;
+    provider.link(&issue, link.kind, link.to.trim()).await?;
+    Ok(Json(provider.get(&issue).await?))
+}
+
+/// Remove the link from an issue to another.
+#[utoipa::path(
+    delete,
+    path = "/v1/projects/{id}/issues/{issue_id}/links/{to}",
+    tag = "beads",
+    params(
+        ("id" = String, Path, description = "Project id"),
+        ("issue_id" = String, Path, description = "Issue id"),
+        ("to" = String, Path, description = "The linked issue's id")
+    ),
+    responses(
+        (status = 200, body = IssueDetail),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn unlink_issue(
+    State(state): State<AppState>,
+    Path((id, issue, to)): Path<(String, String, String)>,
+) -> Result<Json<IssueDetail>, ApiError> {
+    project(&state, &id).await?;
+    let provider = issues(&state).provider(&id);
+    provider.unlink(&issue, &to).await?;
+    Ok(Json(provider.get(&issue).await?))
 }
 
 /// The Project's Beads memories, which `bd prime` gives every agent.
@@ -480,8 +655,8 @@ fn put_command(base: &str, draft_id: &str) -> String {
     )
 }
 
-const DRAFT_RULES: &str = "Do not create any beads yourself: nothing exists until the user accepts the drafts in Quark. \
-Check the open beads first (`bd list`, `bd search`) so you neither duplicate one nor miss a related one. \
+const DRAFT_RULES: &str = "Do not create any issues yourself: nothing exists until the user accepts the drafts in Quark. \
+Check the open issues first (`issues` with `open`, and `q` to search) so you neither duplicate one nor miss a related one. \
 Split the work where it is really separate pieces. `blocked_by` names another draft's key or an existing issue id; \
 `related` lists existing issue ids that are related but separate. Priority is 0 (highest) to 4. \
 Send the whole set each time; it replaces the previous drafts.";
@@ -648,9 +823,10 @@ pub async fn accept_draft(
         ));
     }
     let issues = input.issues.unwrap_or(draft.issues);
-    let created = state
-        .beads
-        .create(&state.layout.home, &draft.project_id, &issues)
+    let by = by_person(&state, &draft.project_id);
+    let created = self::issues(&state)
+        .provider(&draft.project_id)
+        .create(&issues, &by)
         .await?;
     let first = issues
         .first()
@@ -734,6 +910,11 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         put_sync_rules,
         list_issues,
         get_issue,
+        create_issue,
+        update_issue,
+        comment_issue,
+        link_issue,
+        unlink_issue,
         list_memories,
         forget_memory,
         list_drafts,
@@ -760,8 +941,26 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/projects/{id}/beads:setup", post(setup_beads))
         .route("/v1/projects/{id}/beads:sync", post(sync_beads))
         .route("/v1/projects/{id}/beads/sync-rules", put(put_sync_rules))
-        .route("/v1/projects/{id}/issues", get(list_issues))
-        .route("/v1/projects/{id}/issues/{issue_id}", get(get_issue))
+        .route(
+            "/v1/projects/{id}/issues",
+            get(list_issues).post(create_issue),
+        )
+        .route(
+            "/v1/projects/{id}/issues/{issue_id}",
+            get(get_issue).patch(update_issue),
+        )
+        .route(
+            "/v1/projects/{id}/issues/{issue_id}/comments",
+            post(comment_issue),
+        )
+        .route(
+            "/v1/projects/{id}/issues/{issue_id}/links",
+            post(link_issue),
+        )
+        .route(
+            "/v1/projects/{id}/issues/{issue_id}/links/{to}",
+            delete(unlink_issue),
+        )
         .route("/v1/projects/{id}/beads/memories", get(list_memories))
         .route(
             "/v1/projects/{id}/beads/memories/{key}",
@@ -786,7 +985,7 @@ mod tests {
         let a = first_ask("http://127.0.0.1:7380", "draft_1", "PRs that go red");
         assert!(a.contains("PRs that go red"));
         assert!(a.contains("curl -sS -X PUT http://127.0.0.1:7380/v1/issue-drafts/draft_1"));
-        assert!(a.contains("Do not create any beads yourself"));
+        assert!(a.contains("Do not create any issues yourself"));
         let r = refine_ask("http://h", "draft_1", "make it P0", "[]");
         assert!(r.contains("make it P0") && r.contains("The drafts are now: []"));
     }

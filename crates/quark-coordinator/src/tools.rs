@@ -220,6 +220,60 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
     },
+    /// The Project's issues: ready ones by default.
+    Issues {
+        /// ready, open, in_progress, blocked, closed or all.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        filter: Option<String>,
+        /// Words in the title, description or labels.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+    },
+    /// One issue with its links and comments.
+    Issue { id: String },
+    /// File a new issue.
+    CreateIssue {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        issue_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_by: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
+    /// Change an issue: fields, status, a comment, links, or close it.
+    UpdateIssue {
+        id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        add_labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        remove_labels: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        /// Close it with this reason.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        close: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        comment: Option<String>,
+        /// Issues it now waits for.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        blocked_by: Vec<String>,
+        /// Issues it no longer waits for (or is no longer linked to).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        unlink: Vec<String>,
+    },
     /// Ask a side chat that sent you a brief one question about it.
     ReadSideChat { id: String, question: String },
     /// Report what you did about a side chat's brief, on its trail.
@@ -254,6 +308,10 @@ impl ToolCall {
             ToolCall::Artifacts { .. } => "artifacts",
             ToolCall::ReadArtifact { .. } => "read_artifact",
             ToolCall::ResolveComment { .. } => "resolve_comment",
+            ToolCall::Issues { .. } => "issues",
+            ToolCall::Issue { .. } => "issue",
+            ToolCall::CreateIssue { .. } => "create_issue",
+            ToolCall::UpdateIssue { .. } => "update_issue",
             ToolCall::ReadSideChat { .. } => "read_side_chat",
             ToolCall::SideChatStatus { .. } => "side_chat_status",
         }
@@ -272,6 +330,8 @@ impl ToolCall {
                 | ToolCall::Artifacts { .. }
                 | ToolCall::ReadArtifact { .. }
                 | ToolCall::ReadSideChat { .. }
+                | ToolCall::Issues { .. }
+                | ToolCall::Issue { .. }
         )
     }
 
@@ -456,7 +516,7 @@ impl ToolCall {
                     "file" => match issue {
                         Some(i) if is_issue_id(i) => Ok(()),
                         _ => Err(
-                            "`file` needs `issue`: the id of the issue you filed with `bd create`"
+                            "`file` needs `issue`: the id of the issue you filed with `create_issue`"
                                 .into(),
                         ),
                     },
@@ -504,11 +564,105 @@ impl ToolCall {
                 blank("id", id)?;
                 blank("question", question)
             }
+            ToolCall::Issues { filter, .. } => match filter.as_deref() {
+                None => Ok(()),
+                Some(f) if ISSUE_FILTERS.contains(&f) => Ok(()),
+                Some(f) => Err(format!(
+                    "`filter` is one of {}, not {f:?}",
+                    ISSUE_FILTERS.join(", ")
+                )),
+            },
+            ToolCall::Issue { id } => issue_ref("id", id),
+            ToolCall::CreateIssue {
+                title,
+                priority,
+                blocked_by,
+                parent,
+                ..
+            } => {
+                blank("title", title)?;
+                priority_ok(*priority)?;
+                for b in blocked_by {
+                    issue_ref("blocked_by", b)?;
+                }
+                match parent {
+                    Some(p) => issue_ref("parent", p),
+                    None => Ok(()),
+                }
+            }
+            ToolCall::UpdateIssue {
+                id,
+                title,
+                priority,
+                add_labels,
+                remove_labels,
+                status,
+                close,
+                comment,
+                description,
+                blocked_by,
+                unlink,
+            } => {
+                issue_ref("id", id)?;
+                priority_ok(*priority)?;
+                if let Some(t) = title {
+                    blank("title", t)?;
+                }
+                if let Some(c) = comment {
+                    blank("comment", c)?;
+                }
+                if let Some(r) = close {
+                    blank("close", r)?;
+                }
+                if status.as_deref() == Some("closed") {
+                    return Err("close an issue with `close` and the reason, not `status`".into());
+                }
+                if status.is_some() && close.is_some() {
+                    return Err("give `status` or `close`, not both".into());
+                }
+                for b in blocked_by.iter().chain(unlink) {
+                    issue_ref("blocked_by", b)?;
+                }
+                if title.is_none()
+                    && description.is_none()
+                    && priority.is_none()
+                    && add_labels.is_empty()
+                    && remove_labels.is_empty()
+                    && status.is_none()
+                    && close.is_none()
+                    && comment.is_none()
+                    && blocked_by.is_empty()
+                    && unlink.is_empty()
+                {
+                    return Err("say what to change".into());
+                }
+                Ok(())
+            }
             ToolCall::SideChatStatus { id, text } => {
                 blank("id", id)?;
                 blank("text", text)
             }
         }
+    }
+}
+
+/// The lists `issues` can show.
+pub const ISSUE_FILTERS: &[&str] = &["ready", "open", "in_progress", "blocked", "closed", "all"];
+
+fn issue_ref(field: &str, v: &str) -> std::result::Result<(), String> {
+    if is_issue_id(v.trim()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{field}` {v:?} is not an issue id such as quark-e1c"
+        ))
+    }
+}
+
+fn priority_ok(p: Option<u8>) -> std::result::Result<(), String> {
+    match p {
+        Some(n) if n > 4 => Err("`priority` is 0 (highest) to 4".into()),
+        _ => Ok(()),
     }
 }
 
@@ -603,7 +757,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "brief": text("The worker's instructions."),
                     "repo": text("The Project repo to work in, when there is more than one."),
                     "rule": rule_schema(),
-                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not run `bd update` or `bd close` on it yourself.")
+                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself.")
                 }),
                 &["title", "brief"],
             ),
@@ -714,8 +868,60 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "issues",
+            description: "The Project's issues, one per line with id, status, priority, type and title, and what each waits for. `ready` (the default) lists open issues with nothing they wait for still open: the work that can start now. Decisions are not issues; they are in the decision log.",
+            input_schema: object(
+                json!({
+                    "filter": {"type": "string", "enum": ISSUE_FILTERS, "description": "ready (default), open (everything not closed), in_progress, blocked, closed or all."},
+                    "q": text("Words in the title, description or labels.")
+                }),
+                &[],
+            ),
+        },
+        ToolSpec {
+            name: "issue",
+            description: "One issue in full: description, status, labels, what it waits for and what waits for it, related issues and comments.",
+            input_schema: object(json!({"id": text("The issue's id (quark-e1c).")}), &["id"]),
+        },
+        ToolSpec {
+            name: "create_issue",
+            description: "File an issue: anything with a done-state (a bug, a follow-up, a cleanup, a leftover resource, unaddressed review comments, an unmet acceptance criterion, work the user asked for that no task covers). It is recorded as yours on the Project owner's behalf. Read `issues` first so you do not file a duplicate.",
+            input_schema: object(
+                json!({
+                    "title": text("What needs doing, in a few words."),
+                    "description": text("What, why, and what done looks like."),
+                    "type": {"type": "string", "enum": ["bug", "feature", "task", "epic", "chore"], "description": "Default task."},
+                    "priority": {"type": "integer", "minimum": 0, "maximum": 4, "description": "0 (highest) to 4; default 2."},
+                    "labels": {"type": "array", "items": {"type": "string"}},
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues this one waits for, by id."},
+                    "parent": text("The epic it is part of, by id.")
+                }),
+                &["title"],
+            ),
+        },
+        ToolSpec {
+            name: "update_issue",
+            description: "Change an issue: its title, description, priority or labels; its status; add a comment; what it waits for; or close it with the reason. Never change or close an issue a task is working on (Quark claims it while the task runs and closes it when the work lands); close an issue only when the work it describes is settled. Decisions are not issues: never touch one here.",
+            input_schema: object(
+                json!({
+                    "id": text("The issue's id."),
+                    "title": text("New title."),
+                    "description": text("New description, in full."),
+                    "priority": {"type": "integer", "minimum": 0, "maximum": 4},
+                    "add_labels": {"type": "array", "items": {"type": "string"}},
+                    "remove_labels": {"type": "array", "items": {"type": "string"}},
+                    "status": {"type": "string", "enum": ["open", "in_progress", "blocked", "deferred"]},
+                    "close": text("Close it, with this reason (where the work landed, or why it is no longer needed)."),
+                    "comment": text("A comment to add."),
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues it now waits for, by id."},
+                    "unlink": {"type": "array", "items": {"type": "string"}, "description": "Issues to remove its link to, by id."}
+                }),
+                &["id"],
+            ),
+        },
+        ToolSpec {
             name: "remember",
-            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `bd create`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change.",
+            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `create_issue`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change.",
             input_schema: object(json!({"fact": text("The fact, standing alone.")}), &["fact"]),
         },
         ToolSpec {
@@ -740,13 +946,13 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "vet_memory",
-            description: "Manage any open memory proposal: a worker's learning waiting on you ([needs your vetting]) or one already in the user's review queue ([with the user for review]), yours or a worker's. Sort it by the What goes where rule: `endorse` a durable fact (give `text` to tighten it, or to merge a duplicate into it before you drop the other; it then waits for the user), `file` work that has a done-state (create the issue with `bd create` first and pass its id as `issue`), or `drop` progress, snapshot state, duplicates, anything stale or not worth keeping. Only the user accepts a proposal into memory. `reason` is one line the user sees.",
+            description: "Manage any open memory proposal: a worker's learning waiting on you ([needs your vetting]) or one already in the user's review queue ([with the user for review]), yours or a worker's. Sort it by the What goes where rule: `endorse` a durable fact (give `text` to tighten it, or to merge a duplicate into it before you drop the other; it then waits for the user), `file` work that has a done-state (file the issue with `create_issue` first and pass its id as `issue`), or `drop` progress, snapshot state, duplicates, anything stale or not worth keeping. Only the user accepts a proposal into memory. `reason` is one line the user sees.",
             input_schema: object(
                 json!({
                     "id": text("The proposal's id (mpr_…)."),
                     "verdict": {"type": "string", "enum": ["endorse", "file", "drop"]},
                     "text": text("endorse only: the text to send on instead of the worker's."),
-                    "issue": text("file only: the issue's id from `bd create`."),
+                    "issue": text("file only: the issue's id from `create_issue`."),
                     "reason": text("Why, in one line.")
                 }),
                 &["id", "verdict", "reason"],
@@ -930,6 +1136,14 @@ mod tests {
             "resolve_comment" => json!({"id": "cmt_1", "note": "Cut to two steps in v3"}),
             "read_side_chat" => json!({"id": "sc_1", "question": "Which repo?"}),
             "side_chat_status" => json!({"id": "sc_1", "text": "Started a worker"}),
+            "issues" => json!({"filter": "blocked", "q": "login"}),
+            "issue" => json!({"id": "quark-e1c"}),
+            "create_issue" => {
+                json!({"title": "Fix login", "type": "bug", "priority": 1, "labels": ["ui"], "blocked_by": ["quark-a1"], "parent": "quark-9b8"})
+            }
+            "update_issue" => {
+                json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1"]})
+            }
             "load_skill" => json!({"name": "s"}),
             "fleet" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),
@@ -941,6 +1155,27 @@ mod tests {
             let v = serde_json::to_value(&call).unwrap();
             assert_eq!(serde_json::from_value::<ToolCall>(v).unwrap(), call);
         }
+    }
+
+    #[test]
+    fn issue_tools_check_their_arguments() {
+        let bad = |name: &str, args: Value| ToolCall::parse(name, &args).unwrap_err();
+        assert!(bad("issues", json!({"filter": "mine"})).contains("filter"));
+        assert!(bad("issue", json!({"id": "e1c"})).contains("issue id"));
+        assert!(bad("create_issue", json!({"title": " "})).contains("title"));
+        assert!(bad("create_issue", json!({"title": "t", "priority": 7})).contains("priority"));
+        assert!(bad("update_issue", json!({"id": "qk-1"})).contains("what to change"));
+        assert!(bad("update_issue", json!({"id": "qk-1", "status": "closed"})).contains("close"));
+        assert!(bad(
+            "update_issue",
+            json!({"id": "qk-1", "status": "open", "close": "done"})
+        )
+        .contains("not both"));
+        assert!(ToolCall::parse("update_issue", &json!({"id": "qk-1", "close": "Landed"})).is_ok());
+        assert!(!ToolCall::parse("issues", &json!({})).unwrap().acts());
+        assert!(ToolCall::parse("create_issue", &json!({"title": "t"}))
+            .unwrap()
+            .acts());
     }
 
     #[test]

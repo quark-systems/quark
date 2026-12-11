@@ -288,6 +288,7 @@ pub struct EngineHands {
     engine: Arc<dyn EngineAdapter>,
     channels: Option<Arc<quark_triggers::Engine>>,
     side_chats: Option<Arc<crate::side_chats::SideChats>>,
+    issues: Option<crate::issues::Issues>,
 }
 
 impl EngineHands {
@@ -297,7 +298,14 @@ impl EngineHands {
             engine,
             channels: None,
             side_chats: None,
+            issues: None,
         }
+    }
+
+    /// Answer the issue tools through each Project's issue provider.
+    pub fn with_issues(mut self, issues: crate::issues::Issues) -> Self {
+        self.issues = Some(issues);
+        self
     }
 
     /// Answer `read_side_chat` and `side_chat_status` through `side_chats`.
@@ -674,6 +682,18 @@ fn not_yet(what: &str, slice: &str) -> CoreError {
 impl Hands for EngineHands {
     async fn run(&self, project: &ProjectId, call: &ToolCall) -> Result<String> {
         let ws = workspace(&self.store, project).await?;
+        if let ToolCall::Issues { .. }
+        | ToolCall::Issue { .. }
+        | ToolCall::CreateIssue { .. }
+        | ToolCall::UpdateIssue { .. } = call
+        {
+            let issues = self.issues.as_ref().ok_or_else(|| {
+                CoreError::Invalid("issues are not available in this daemon".into())
+            })?;
+            return crate::coordinator_issues::run(issues, &ws.project_id, call)
+                .await
+                .unwrap_or_else(|| Err(CoreError::Invalid("not an issue tool".into())));
+        }
         match call {
             ToolCall::Fleet {} => {
                 let tasks = self.tasks(&ws).await?;
@@ -1146,6 +1166,10 @@ impl Hands for EngineHands {
                     id.trim()
                 ))
             }
+            ToolCall::Issues { .. }
+            | ToolCall::Issue { .. }
+            | ToolCall::CreateIssue { .. }
+            | ToolCall::UpdateIssue { .. } => unreachable!("answered above"),
             // The coordinator answers it from the Project's prompt.
             ToolCall::LoadSkill { .. } => Err(CoreError::Invalid(
                 "load_skill is answered by the coordinator".into(),

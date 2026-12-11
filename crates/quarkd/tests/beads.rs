@@ -812,3 +812,144 @@ async fn decisions_are_beads_with_gates_and_either_side_answers() {
     let memories = bd_json(&h, &pid, &["memories"]);
     assert!(memories.get(&key).is_none(), "{memories}");
 }
+
+/// Filing and changing issues through `/v1`: create with a blocker and a
+/// parent, edit fields, comment, link and unlink, close with a reason.
+#[tokio::test]
+async fn issues_are_filed_and_changed_through_the_provider() {
+    if !installed() {
+        eprintln!("bd or dolt is not installed; skipping the issue writes");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    set_up(&h, &pid).await;
+    let issues = format!("/v1/projects/{pid}/issues");
+
+    let (status, bad) = call(&h.app, "POST", &issues, Some(json!({"title": " "}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+
+    let (status, epic) = call(
+        &h.app,
+        "POST",
+        &issues,
+        Some(json!({"title": "Login rework", "issue_type": "epic"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{epic}");
+    let epic = epic["id"].as_str().unwrap().to_string();
+    let (_, first) = call(&h.app, "POST", &issues, Some(json!({"title": "Schema"}))).await;
+    let first = first["id"].as_str().unwrap().to_string();
+    let (status, second) = call(
+        &h.app,
+        "POST",
+        &issues,
+        Some(json!({
+            "title": "Login form",
+            "description": "-starts with a dash",
+            "issue_type": "bug",
+            "priority": 1,
+            "labels": ["ui"],
+            "blocked_by": [first],
+            "parent": epic
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{second}");
+    let id = second["id"].as_str().unwrap().to_string();
+    assert_eq!(second["issue_type"], "bug");
+    assert_eq!(second["priority"], 1);
+    assert_eq!(second["labels"], json!(["ui"]));
+    assert_eq!(second["description"], "-starts with a dash");
+    assert_eq!(second["blocked"], true);
+    assert_eq!(second["blocked_by_issues"][0]["id"], first.as_str());
+    assert!(
+        second["related_issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["id"] == epic.as_str()),
+        "{second}"
+    );
+
+    let one = format!("{issues}/{id}");
+    let (status, bad) = call(&h.app, "PATCH", &one, Some(json!({"status": "closed"}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}");
+    let (status, changed) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(json!({
+            "title": "Login form v2",
+            "priority": 0,
+            "add_labels": ["web"],
+            "remove_labels": ["ui"],
+            "status": "in_progress",
+            "comment": "Seen on Safari"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["title"], "Login form v2");
+    assert_eq!(changed["priority"], 0);
+    assert_eq!(changed["labels"], json!(["web"]));
+    assert_eq!(changed["status"], "in_progress");
+    assert_eq!(changed["comments"][0]["text"], "Seen on Safari");
+
+    let (status, unlinked) = call(&h.app, "DELETE", &format!("{one}/links/{first}"), None).await;
+    assert_eq!(status, StatusCode::OK, "{unlinked}");
+    assert_eq!(unlinked["blocked"], false);
+    let (status, linked) = call(
+        &h.app,
+        "POST",
+        &format!("{one}/links"),
+        Some(json!({"kind": "blocked_by", "to": first})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["blocked"], true);
+
+    let (status, closed) = call(
+        &h.app,
+        "PATCH",
+        &format!("{issues}/{first}"),
+        Some(json!({"close": "Landed in #12"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{closed}");
+    assert_eq!(closed["status"], "closed");
+    // Its blocker closed, so it no longer waits.
+    let (_, now) = call(&h.app, "GET", &one, None).await;
+    assert_eq!(now["blocked"], false, "{now}");
+    let (_, ready) = call(&h.app, "GET", &format!("{issues}?filter=ready"), None).await;
+    assert!(
+        ready
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["id"] == epic.as_str()),
+        "{ready}"
+    );
+    let (status, _) = call(&h.app, "GET", &format!("{issues}/nope-1"), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Closing settles the work even while an open issue still blocks it.
+    let (_, blocker) = call(&h.app, "POST", &issues, Some(json!({"title": "Later"}))).await;
+    let blocker = blocker["id"].as_str().unwrap().to_string();
+    call(
+        &h.app,
+        "POST",
+        &format!("{one}/links"),
+        Some(json!({"kind": "blocked_by", "to": blocker})),
+    )
+    .await;
+    let (status, done) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(json!({"close": "Landed in #13"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["status"], "closed");
+}
