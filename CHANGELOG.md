@@ -15,6 +15,18 @@ page lists every merged pull request.
   with `--hosted-trust-gateway` that the gateway in front does. With neither it now warns; a later
   release refuses to start. See [Hosted listener](docs/engine/hosted-listener.md).
 
+### Fixed
+
+- IBM Bob workers start again when the PTY supervisor's environment holds an old
+  `BOBSHELL_API_KEY`: a key launch now clears Bob's other key variable instead of letting Bob
+  refuse to start ("the program has exited").
+- The PTY supervisor no longer runs out of file descriptors ("Too many open files" on a worker
+  start). It lets go of viewers that detached from a quiet session within 15 seconds, where it
+  used to hold their sockets until the program printed something. quarkd and the supervisor also
+  raise their open-file limit from launchd's 256.
+- quarkd warns when the PTY supervisor it finds is from an older build, since workers keep
+  starting with that supervisor's environment until it restarts.
+
 ## 0.4.1
 
 ### Fixed

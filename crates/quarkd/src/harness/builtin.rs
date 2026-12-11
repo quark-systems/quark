@@ -237,6 +237,20 @@ impl Harness for ManifestHarness {
         self.m.account.as_ref()?.key_env.as_deref()
     }
 
+    fn other_key_envs(&self) -> Vec<&str> {
+        let Some(a) = self.m.account.as_ref() else {
+            return Vec::new();
+        };
+        let Some(key) = a.key_env.as_deref() else {
+            return Vec::new();
+        };
+        a.auth_env
+            .iter()
+            .map(String::as_str)
+            .filter(|v| *v != key)
+            .collect()
+    }
+
     fn team_env(&self) -> Option<&str> {
         self.m.account.as_ref()?.team_env.as_deref()
     }

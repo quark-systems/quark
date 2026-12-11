@@ -815,6 +815,7 @@ async fn bob_takes_more_accounts_as_api_keys_kept_out_of_the_database() {
     let s = setup_with(&[
         "CLAUDE_CONFIG_DIR",
         "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
         "BOB_TEAM_ID",
     ]);
     exe(&s.dir.path().join("bin/bob"), "echo 2.0.8");
@@ -900,6 +901,7 @@ async fn bob_takes_more_accounts_as_api_keys_kept_out_of_the_database() {
                 "QUARK_SECRET_BOB_API_KEY".to_string(),
                 format!("keychain:{service}")
             ),
+            ("BOBSHELL_API_KEY".to_string(), String::new()),
             ("BOB_TEAM_ID".to_string(), "team-7".to_string()),
         ]
     );
@@ -1018,6 +1020,7 @@ async fn a_coordinator_shell_gets_every_kept_key() {
         "CLAUDE_CONFIG_DIR",
         "QUARK_SECRET_KIRO_API_KEY",
         "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
         "BOB_TEAM_ID",
     ]);
     exe(&s.dir.path().join("bin/kiro-cli"), "echo 1.20.0");
@@ -1041,12 +1044,15 @@ async fn a_coordinator_shell_gets_every_kept_key() {
     )
     .await;
 
-    // Each kept key is read into the variable its CLI signs in with.
+    // Each kept key is read into the variable its CLI signs in with, and
+    // the CLI's other sign-in variables are cleared: Bob refuses to start
+    // when an inherited BOBSHELL_API_KEY differs from BOB_API_KEY.
     let mut env = s.accounts.coordinator_env(own.clone()).await.unwrap();
     env.sort();
     assert_eq!(
         env,
         [
+            ("BOBSHELL_API_KEY".to_string(), String::new()),
             ("BOB_API_KEY".to_string(), "bob_ak_bob1".to_string()),
             ("BOB_TEAM_ID".to_string(), "team-7".to_string()),
             ("CLAUDE_CONFIG_DIR".to_string(), "/c".to_string()),

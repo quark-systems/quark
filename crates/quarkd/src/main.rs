@@ -487,6 +487,13 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
         _ => None,
     };
     let _log_guard = init_tracing(log_dir.as_deref());
+    if let Command::Serve(_) = &command {
+        // The PTY supervisor raises its own when quarkd starts it.
+        let (before, after) = quark_sessions::limits::raise_open_file_limit();
+        if before != after {
+            tracing::info!(?before, ?after, "raised the open-file limit");
+        }
+    }
     if !widened.is_empty() && log_dir.is_some() {
         let dirs: Vec<String> = widened.iter().map(|d| d.display().to_string()).collect();
         tracing::info!(dirs = %dirs.join(":"), "added tool directories to PATH");

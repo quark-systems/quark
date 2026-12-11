@@ -16,6 +16,7 @@
 //!
 //! Neither depends on quarkd; quarkd depends on this crate.
 
+pub mod limits;
 pub mod pty;
 mod stream;
 pub mod tmux;

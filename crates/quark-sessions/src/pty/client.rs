@@ -167,11 +167,14 @@ struct Remote {
 #[async_trait]
 impl OutputStream for Remote {
     async fn next(&mut self) -> Option<Output> {
-        let line = self.lines.next_line().await.ok()??;
-        serde_json::from_str::<Frame>(&line)
-            .ok()?
-            .into_output()
-            .ok()
+        loop {
+            let line = self.lines.next_line().await.ok()??;
+            match serde_json::from_str::<Frame>(&line).ok()? {
+                // The supervisor's check that this viewer is still here.
+                Frame::Bytes { data } if data.is_empty() => continue,
+                frame => return frame.into_output().ok(),
+            }
+        }
     }
 }
 
