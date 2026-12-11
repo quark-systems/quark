@@ -618,7 +618,9 @@ impl Beads {
                 tokio::time::sleep(SYNC_INTERVAL).await;
                 let Some(this) = this.upgrade() else { return };
                 let rules = this.status(&h, &pid).await.sync_rules;
-                if rules.iter().any(|r| r.enabled) {
+                // A Project on an external tracker keeps no issues here.
+                let builtin = store.issue_tracking(&pid).map_or(true, |t| t.is_builtin());
+                if builtin && rules.iter().any(|r| r.enabled) {
                     if let Err(e) = this.sync(&store, &h, &pid).await {
                         tracing::info!(project = %pid, error = %e, "issue sync failed");
                     }
@@ -1674,7 +1676,7 @@ fn write_sidecar(dir: &Path, side: &Sidecar) -> Result<(), String> {
 }
 
 /// `GITHUB_TOKEN`, else the token `gh` is signed in with.
-async fn github_token() -> Option<String> {
+pub(crate) async fn github_token() -> Option<String> {
     if let Ok(t) = std::env::var("GITHUB_TOKEN") {
         if !t.trim().is_empty() {
             return Some(t.trim().to_string());

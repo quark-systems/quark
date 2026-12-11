@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project can keep its issues in one GitHub repository's Issues instead of its Beads database
+  (`GET`/`PUT /v1/projects/{id}/issue-tracking`, `POST .../issue-tracking:check`). Quark then
+  lists, files, claims and closes issues there (ids like `quark#42`; status and priority as
+  `status:*` and `P0`–`P4` labels; waits-for as GitHub issue dependencies; parents as
+  sub-issues), using the Project's GitHub token. Decisions and memories stay in Beads. Switching
+  is refused while the current tracker still has open issues; moving them comes next.
+
 - A Project's issues are read and written through one issue provider, so external trackers
   (GitHub Issues first, then Jira and Linear) can replace the built-in Beads issues later. New
   `/v1` writes: `POST /v1/projects/{id}/issues`, `PATCH .../issues/{issue_id}` (fields, status,

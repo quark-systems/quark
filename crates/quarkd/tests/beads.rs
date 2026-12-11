@@ -953,3 +953,145 @@ async fn issues_are_filed_and_changed_through_the_provider() {
     assert_eq!(status, StatusCode::OK, "{done}");
     assert_eq!(done["status"], "closed");
 }
+
+/// A tiny GitHub: one repository whose issues start empty.
+async fn github() -> String {
+    use axum::routing::get;
+    let issues: Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let (list, add) = (issues.clone(), issues.clone());
+    let app = Router::new()
+        .route(
+            "/repos/acme/app",
+            get(|| async {
+                axum::Json(json!({"has_issues": true, "permissions": {"push": true}}))
+            }),
+        )
+        .route(
+            "/repos/acme/app/issues",
+            get(
+                move |q: axum::extract::Query<std::collections::HashMap<String, String>>| {
+                    let list = list.clone();
+                    async move {
+                        let all = list.lock().unwrap().clone();
+                        let state = q.get("state").cloned().unwrap_or_default();
+                        let page = q.get("page").cloned().unwrap_or_default();
+                        let out: Vec<Value> = if page == "1" {
+                            all.into_iter()
+                                .filter(|i| i["state"] == state.as_str())
+                                .collect()
+                        } else {
+                            vec![]
+                        };
+                        axum::Json(json!(out))
+                    }
+                },
+            )
+            .post(move |axum::Json(b): axum::Json<Value>| {
+                let add = add.clone();
+                async move {
+                    let mut all = add.lock().unwrap();
+                    let n = all.len() as u64 + 1;
+                    let v = json!({
+                        "id": 1000 + n, "number": n, "title": b["title"], "body": b["body"],
+                        "state": "open", "labels": [], "assignees": [],
+                        "created_at": "2026-12-11T00:00:00Z", "updated_at": "2026-12-11T00:00:00Z",
+                        "html_url": format!("https://github.com/acme/app/issues/{n}")
+                    });
+                    all.push(v.clone());
+                    (StatusCode::CREATED, axum::Json(v))
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/app/issues/{n}",
+            get(move |axum::extract::Path(n): axum::extract::Path<usize>| {
+                let issues = issues.clone();
+                async move {
+                    issues
+                        .lock()
+                        .unwrap()
+                        .get(n - 1)
+                        .cloned()
+                        .map(axum::Json)
+                        .ok_or(StatusCode::NOT_FOUND)
+                }
+            }),
+        )
+        .route(
+            "/repos/acme/app/issues/{n}/{*rest}",
+            get(|| async { axum::Json(json!([])) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A Project moves its issues to GitHub Issues: the tracker is checked,
+/// issues are then read and filed there, and moving away while it holds
+/// open issues is refused.
+#[tokio::test]
+async fn a_project_tracks_its_issues_in_github() {
+    let api = github().await;
+    // SAFETY: the only test in this binary that reads these.
+    unsafe {
+        std::env::set_var("QUARK_GITHUB_API", &api);
+        std::env::set_var("GITHUB_TOKEN", "tok");
+    }
+    let h = harness_with(false);
+    let pid = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/issue-tracking");
+    let (status, t) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(t, json!({"provider": "builtin"}));
+
+    let (status, e) = call(
+        &h.app,
+        "PUT",
+        &uri,
+        Some(json!({"provider": "github", "github": {"repository": "app"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
+    let (status, e) = call(
+        &h.app,
+        "PUT",
+        &uri,
+        Some(json!({"provider": "github", "github": {"repository": "acme/missing"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{e}");
+
+    // No Beads database here, so nothing has to move.
+    let (status, t) = call(
+        &h.app,
+        "PUT",
+        &uri,
+        Some(json!({"provider": "github", "github": {"repository": "acme/app.git"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["github"]["repository"], "acme/app");
+    assert_eq!(t["health"]["ok"], true);
+    let (_, checked) = call(&h.app, "POST", &format!("{uri}:check"), None).await;
+    assert_eq!(checked["health"]["ok"], true, "{checked}");
+
+    let issues = format!("/v1/projects/{pid}/issues");
+    let (status, list) = call(&h.app, "GET", &issues, None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list, json!([]));
+    let (status, made) = call(
+        &h.app,
+        "POST",
+        &issues,
+        Some(json!({"title": "Login breaks"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    assert_eq!(made["id"], "app#1");
+    assert_eq!(made["external_ref"], "https://github.com/acme/app/issues/1");
+
+    let (status, e) = call(&h.app, "PUT", &uri, Some(json!({"provider": "builtin"}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{e}");
+    assert_eq!(e["error"]["code"], "issues_to_move");
+}

@@ -5122,6 +5122,163 @@
         }
       }
     },
+    "/v1/projects/{id}/issue-tracking": {
+      "get": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Where the Project keeps its issues: built in (its Beads database) or\none external tracker.",
+        "operationId": "get_issue_tracking",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueTrackingStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Set where the Project keeps its issues. The tracker is checked first.\nMoving to another tracker while the current one still holds open\nissues is refused (`issues_to_move`): those issues have to move with a\nmigration, so nothing is left behind.",
+        "operationId": "put_issue_tracking",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueTracking"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueTrackingStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`issues_to_move`: the current tracker has open issues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`issues_unavailable`: the tracker cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/issue-tracking:check": {
+      "post": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Check whether Quark can use the Project's tracker now.",
+        "operationId": "check_issue_tracking",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueTrackingStatus"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/issues": {
       "get": {
         "tags": [
@@ -14385,6 +14542,19 @@
           "skipped"
         ]
       },
+      "GithubTracker": {
+        "type": "object",
+        "description": "A GitHub repository whose issues are the Project's issues.",
+        "required": [
+          "repository"
+        ],
+        "properties": {
+          "repository": {
+            "type": "string",
+            "description": "`owner/repo`."
+          }
+        }
+      },
       "HarnessAuth": {
         "type": "object",
         "required": [
@@ -15719,6 +15889,14 @@
           }
         }
       },
+      "IssueProviderKind": {
+        "type": "string",
+        "description": "Where a Project's issues live.",
+        "enum": [
+          "builtin",
+          "github"
+        ]
+      },
       "IssueRef": {
         "type": "object",
         "description": "An issue linked to another, with enough to label the link.",
@@ -15743,6 +15921,50 @@
             "type": "string"
           }
         }
+      },
+      "IssueTracking": {
+        "type": "object",
+        "description": "Where a Project keeps its issues: built in (its Beads database) or one\nexternal tracker. At most one tracker per Project. Decisions and\nmemories stay in Beads either way.",
+        "properties": {
+          "github": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GithubTracker",
+                "description": "The GitHub repository, when `provider` is `github`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "provider": {
+            "$ref": "#/components/schemas/IssueProviderKind"
+          }
+        }
+      },
+      "IssueTrackingStatus": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/IssueTracking"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "health": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/TrackerHealth",
+                    "description": "Set by `:check`; absent until then."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A Project's issue tracking with whether its tracker works."
       },
       "KeptCredential": {
         "type": "object",
@@ -20487,6 +20709,28 @@
           "plan",
           "other"
         ]
+      },
+      "TrackerHealth": {
+        "type": "object",
+        "description": "Whether Quark can use the Project's tracker now.",
+        "required": [
+          "ok",
+          "message",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "When it was checked (RFC 3339 UTC)."
+          },
+          "message": {
+            "type": "string",
+            "description": "What works, or what is wrong and how to fix it."
+          },
+          "ok": {
+            "type": "boolean"
+          }
+        }
       },
       "TrackerSync": {
         "type": "object",

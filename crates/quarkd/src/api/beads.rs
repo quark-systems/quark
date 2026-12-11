@@ -10,8 +10,9 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     AcceptIssueDraft, BeadsMemory, BeadsState, BeadsStatus, DraftMessage, DraftRole, DraftText,
-    ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink, IssuePatch, NewIssue,
-    NewIssueComment, SyncDirection, SyncRule, WriteIssueDraft, WriteSyncRules,
+    ErrorBody, GithubTracker, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink,
+    IssuePatch, IssueProviderKind, IssueTracking, IssueTrackingStatus, NewIssue, NewIssueComment,
+    SyncDirection, SyncRule, TrackerHealth, WriteIssueDraft, WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -67,6 +68,7 @@ pub(super) fn issues(state: &AppState) -> Issues {
         state.store.clone(),
         state.layout.home.clone(),
     )
+    .with_credentials(state.accounts.credentials().clone())
 }
 
 /// The Project, or 404.
@@ -233,7 +235,19 @@ pub async fn list_issues(
 ) -> Result<Json<Vec<Issue>>, ApiError> {
     project(&state, &id).await?;
     let filter = q.filter.unwrap_or_default();
-    let all = issues(&state).provider(&id).list().await?;
+    let issues = issues(&state);
+    let provider = issues.provider(&id);
+    let mut all = provider.list().await?;
+    // Decisions stay in Beads whichever tracker holds the issues.
+    if provider.kind() != IssueProviderKind::Builtin {
+        if let Ok(beads) = issues.builtin(&id).list().await {
+            all.extend(
+                beads
+                    .into_iter()
+                    .filter(|i| i.issue_type == "decision" || i.issue_type == "gate"),
+            );
+        }
+    }
     Ok(Json(all.into_iter().filter(|i| keep(filter, i)).collect()))
 }
 
@@ -258,6 +272,146 @@ pub async fn get_issue(
 ) -> Result<Json<IssueDetail>, ApiError> {
     project(&state, &id).await?;
     Ok(Json(issues(&state).provider(&id).get(&issue).await?))
+}
+
+/// Where the Project keeps its issues: built in (its Beads database) or
+/// one external tracker.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/issue-tracking",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    responses((status = 200, body = IssueTrackingStatus), (status = 404, body = ErrorBody))
+)]
+pub async fn get_issue_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<IssueTrackingStatus>, ApiError> {
+    project(&state, &id).await?;
+    Ok(Json(IssueTrackingStatus {
+        tracking: issues(&state).tracking(&id),
+        health: None,
+    }))
+}
+
+/// Set where the Project keeps its issues. The tracker is checked first.
+/// Moving to another tracker while the current one still holds open
+/// issues is refused (`issues_to_move`): those issues have to move with a
+/// migration, so nothing is left behind.
+#[utoipa::path(
+    put,
+    path = "/v1/projects/{id}/issue-tracking",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = IssueTracking,
+    responses(
+        (status = 200, body = IssueTrackingStatus),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`issues_to_move`: the current tracker has open issues"),
+        (status = 503, body = ErrorBody, description = "`issues_unavailable`: the tracker cannot be used")
+    )
+)]
+pub async fn put_issue_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(wanted): Json<IssueTracking>,
+) -> Result<Json<IssueTrackingStatus>, ApiError> {
+    project(&state, &id).await?;
+    wanted.validate().map_err(ApiError::invalid)?;
+    let wanted = IssueTracking {
+        github: if wanted.provider == IssueProviderKind::Github {
+            wanted.github.map(|g| GithubTracker {
+                repository: g.repository.trim().trim_end_matches(".git").to_string(),
+            })
+        } else {
+            None
+        },
+        ..wanted
+    };
+    let issues = issues(&state);
+    let current = issues.tracking(&id);
+    if current == wanted {
+        return get_issue_tracking(State(state), Path(id)).await;
+    }
+    let open = match issues.provider(&id).list().await {
+        Ok(all) => all
+            .iter()
+            .filter(|i| {
+                i.status != "closed" && i.issue_type != "decision" && i.issue_type != "gate"
+            })
+            .count(),
+        // A built-in Project without its Beads database has nothing to move.
+        Err(IssueError::Missing(_)) if current.is_builtin() => 0,
+        Err(e) => return Err(e.into()),
+    };
+    if open > 0 {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "issues_to_move",
+            format!("the Project's current tracker has {open} open issues; move them with a migration first"),
+        ));
+    }
+    let message = issues.check(&id, &wanted).await?;
+    {
+        let (pid, t) = (id.clone(), wanted.clone());
+        db(&state, move |s| s.set_issue_tracking(&pid, &t)).await?;
+    }
+    changed_issues(&state, &id);
+    Ok(Json(IssueTrackingStatus {
+        tracking: wanted,
+        health: Some(TrackerHealth {
+            ok: true,
+            message,
+            checked_at: crate::now_rfc3339(),
+        }),
+    }))
+}
+
+/// Check whether Quark can use the Project's tracker now.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issue-tracking:check",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    responses((status = 200, body = IssueTrackingStatus), (status = 404, body = ErrorBody))
+)]
+pub async fn check_issue_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<IssueTrackingStatus>, ApiError> {
+    project(&state, &id).await?;
+    let issues = issues(&state);
+    let tracking = issues.tracking(&id);
+    let (ok, message) = match issues.check(&id, &tracking).await {
+        Ok(m) => (true, m),
+        Err(e) => (false, e.to_string()),
+    };
+    Ok(Json(IssueTrackingStatus {
+        tracking,
+        health: Some(TrackerHealth {
+            ok,
+            message,
+            checked_at: crate::now_rfc3339(),
+        }),
+    }))
+}
+
+/// Tells clients to read the Project's issues again.
+fn changed_issues(state: &AppState, project_id: &str) {
+    let payload = serde_json::to_value(quark_systems::BeadsChanged {
+        project_id: project_id.to_string(),
+        issue_id: None,
+        op: "tracking".into(),
+    })
+    .unwrap_or_default();
+    if let Err(e) = state.store.emit(
+        Some(project_id),
+        quark_systems::EventType::BeadsChanged,
+        payload,
+    ) {
+        tracing::warn!(error = %e, "recording a beads.changed event failed");
+    }
 }
 
 /// Who a person's write in the app is recorded as: the Project's owner,
@@ -910,6 +1064,9 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         put_sync_rules,
         list_issues,
         get_issue,
+        get_issue_tracking,
+        put_issue_tracking,
+        check_issue_tracking,
         create_issue,
         update_issue,
         comment_issue,
@@ -944,6 +1101,14 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/issues",
             get(list_issues).post(create_issue),
+        )
+        .route(
+            "/v1/projects/{id}/issue-tracking",
+            get(get_issue_tracking).put(put_issue_tracking),
+        )
+        .route(
+            "/v1/projects/{id}/issue-tracking:check",
+            post(check_issue_tracking),
         )
         .route(
             "/v1/projects/{id}/issues/{issue_id}",

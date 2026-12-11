@@ -19,10 +19,14 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use quark_systems::{
-    DraftIssue, Issue, IssueDetail, IssueLinkKind, IssuePatch, IssueProviderKind, NewIssue,
+    DraftIssue, Issue, IssueDetail, IssueLinkKind, IssuePatch, IssueProviderKind, IssueTracking,
+    NewIssue,
 };
 
+pub mod github;
+
 use crate::beads::{Beads, BeadsError};
+use crate::credentials::Credentials;
 use crate::store::Store;
 
 /// Why an issue read or write failed.
@@ -131,22 +135,97 @@ pub struct Issues {
     beads: Arc<Beads>,
     store: Arc<Store>,
     home: PathBuf,
+    credentials: Option<Arc<Credentials>>,
 }
 
 impl Issues {
     pub fn new(beads: Arc<Beads>, store: Arc<Store>, home: PathBuf) -> Self {
-        Self { beads, store, home }
+        Self {
+            beads,
+            store,
+            home,
+            credentials: None,
+        }
     }
 
-    /// The provider that holds `project_id`'s issues. Every Project keeps
-    /// them in Beads until it switches to an external tracker.
+    /// Read each Project's tracker token from its kept credentials.
+    pub fn with_credentials(mut self, credentials: Arc<Credentials>) -> Self {
+        self.credentials = Some(credentials);
+        self
+    }
+
+    /// Where `project_id` keeps its issues.
+    pub fn tracking(&self, project_id: &str) -> IssueTracking {
+        self.store.issue_tracking(project_id).unwrap_or_default()
+    }
+
+    /// The provider that holds `project_id`'s issues: its Beads database,
+    /// or the one external tracker it switched to.
     pub fn provider(&self, project_id: &str) -> Box<dyn IssueProvider> {
-        Box::new(Builtin {
-            beads: self.beads.clone(),
-            store: self.store.clone(),
-            home: self.home.clone(),
-            project_id: project_id.to_string(),
-        })
+        self.provider_for(project_id, &self.tracking(project_id))
+    }
+
+    /// The provider `tracking` names for `project_id`.
+    pub fn provider_for(
+        &self,
+        project_id: &str,
+        tracking: &IssueTracking,
+    ) -> Box<dyn IssueProvider> {
+        match (tracking.provider, &tracking.github) {
+            (IssueProviderKind::Github, Some(g)) => Box::new(github::GithubIssues::new(
+                github::api_base(),
+                g.repository.clone(),
+                Arc::new(ProjectGithubToken {
+                    credentials: self.credentials.clone(),
+                    project_id: project_id.to_string(),
+                }),
+            )),
+            _ => Box::new(Builtin {
+                beads: self.beads.clone(),
+                store: self.store.clone(),
+                home: self.home.clone(),
+                project_id: project_id.to_string(),
+            }),
+        }
+    }
+
+    /// The built-in provider, whatever the Project's tracking: its Beads
+    /// database, which keeps decisions in every mode.
+    pub fn builtin(&self, project_id: &str) -> Box<dyn IssueProvider> {
+        self.provider_for(project_id, &IssueTracking::default())
+    }
+
+    /// Whether Quark can use `tracking`'s tracker for the Project now.
+    pub async fn check(
+        &self,
+        project_id: &str,
+        tracking: &IssueTracking,
+    ) -> Result<String, IssueError> {
+        match (tracking.provider, &tracking.github) {
+            (IssueProviderKind::Github, Some(g)) => {
+                github::GithubIssues::new(
+                    github::api_base(),
+                    g.repository.clone(),
+                    Arc::new(ProjectGithubToken {
+                        credentials: self.credentials.clone(),
+                        project_id: project_id.to_string(),
+                    }),
+                )
+                .check()
+                .await
+            }
+            _ => {
+                let s = self.beads.status(&self.home, project_id).await;
+                match s.state {
+                    quark_systems::BeadsState::Ready => {
+                        Ok("Issues are kept in the Project's Beads database.".into())
+                    }
+                    _ => Err(IssueError::Unavailable(s.detail.unwrap_or_else(|| {
+                        "the Project's Beads database is not ready".into()
+                    }))),
+                }
+            }
+        }
     }
 
     /// Authorship for a write the Project's coordinator makes: the
@@ -182,6 +261,25 @@ impl Issues {
             .ok()
             .flatten()
             .map(|o| o.name)
+    }
+}
+
+/// A Project's GitHub token: its own kept one (Keychain), else
+/// `GITHUB_TOKEN`, else `gh auth token`.
+struct ProjectGithubToken {
+    credentials: Option<Arc<Credentials>>,
+    project_id: String,
+}
+
+#[async_trait]
+impl github::TokenSource for ProjectGithubToken {
+    async fn token(&self) -> Option<String> {
+        if let Some(c) = &self.credentials {
+            if let Some(t) = c.github_token(&self.project_id).await {
+                return Some(t);
+            }
+        }
+        crate::beads::github_token().await
     }
 }
 
