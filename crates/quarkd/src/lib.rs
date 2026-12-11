@@ -508,11 +508,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
                     .with_channels(triggers.clone())
                     .with_side_chats(side_chats.clone())
-                    .with_issues(issues::Issues::new(
-                        beads.clone(),
-                        store.clone(),
-                        layout.home.clone(),
-                    )),
+                    .with_issues(
+                        issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
+                            .with_credentials(accounts.credentials().clone()),
+                    ),
             ),
             base_url: format!("http://{}", config.listen),
         };

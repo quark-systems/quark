@@ -667,9 +667,20 @@ fn priority_ok(p: Option<u8>) -> std::result::Result<(), String> {
 }
 
 /// Why `start_task` refuses an `agent`, and what to do instead.
-/// Whether `s` reads as a Beads issue id: a prefix, a dash, then letters,
-/// digits, dots or dashes (`quark-e1c`, `gluon-12.3`).
+/// Whether `s` reads as an issue id: a Beads id (a prefix, a dash, then
+/// letters, digits, dots or dashes: `quark-e1c`, `gluon-12.3`) or a GitHub
+/// issue (`quark#42`).
 pub fn is_issue_id(s: &str) -> bool {
+    // A GitHub issue: `quark#42`.
+    if let Some((repo, n)) = s.rsplit_once('#') {
+        return s.len() <= 120
+            && !repo.is_empty()
+            && repo
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/'))
+            && !n.is_empty()
+            && n.chars().all(|c| c.is_ascii_digit());
+    }
     let Some((prefix, rest)) = s.split_once('-') else {
         return false;
     };
@@ -1180,7 +1191,14 @@ mod tests {
 
     #[test]
     fn a_task_names_its_issue_by_id() {
-        for ok in ["quark-e1c", "gluon-12.3", "qk-44", "my_proj-a-b"] {
+        for ok in [
+            "quark-e1c",
+            "gluon-12.3",
+            "qk-44",
+            "my_proj-a-b",
+            "quark#42",
+            "acme/app#7",
+        ] {
             assert!(is_issue_id(ok), "{ok}");
         }
         for bad in [
@@ -1190,6 +1208,9 @@ mod tests {
             "quark-",
             "quark e1c",
             "quark-e1c; rm",
+            "quark#",
+            "#42",
+            "quark#4x",
             "--help",
         ] {
             assert!(!is_issue_id(bad), "{bad}");

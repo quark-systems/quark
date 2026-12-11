@@ -31,6 +31,7 @@ mod coordinator;
 mod credentials;
 mod decisions;
 mod failover;
+mod issue_tracking;
 mod memory;
 mod migrations;
 mod outbox;

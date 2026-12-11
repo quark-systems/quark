@@ -92,6 +92,17 @@ export interface IssuePatch {
 }
 export type IssueLinkKind = "blocked_by" | "parent" | "related";
 
+/** Where a Project keeps its issues: built in (its Beads database) or one external tracker.
+ *  Decisions and memories stay in Beads either way. */
+export type IssueProviderKind = "builtin" | "github";
+export interface IssueTracking {
+  provider: IssueProviderKind;
+  /** `owner/repo`, when `provider` is `github`. */
+  github?: { repository: string } | null;
+}
+export interface TrackerHealth { ok: boolean; message: string; checked_at: string }
+export interface IssueTrackingStatus extends IssueTracking { health?: TrackerHealth | null }
+
 /** The Issues tab's filters. */
 export type IssueFilter = "ready" | "in_progress" | "blocked" | "closed" | "open" | "all";
 
@@ -142,6 +153,12 @@ export const beadsApi = {
   issues: (pid: string, filter: IssueFilter = "all") =>
     req<Issue[]>("GET", `/v1/projects/${enc(pid)}/issues?filter=${filter}`),
   issue: (pid: string, id: string) => req<IssueDetail>("GET", `/v1/projects/${enc(pid)}/issues/${enc(id)}`),
+  issueTracking: (pid: string) => req<IssueTrackingStatus>("GET", `/v1/projects/${enc(pid)}/issue-tracking`),
+  /** Refused with `issues_to_move` (409) while the current tracker has open issues. */
+  setIssueTracking: (pid: string, tracking: IssueTracking) =>
+    req<IssueTrackingStatus>("PUT", `/v1/projects/${enc(pid)}/issue-tracking`, tracking),
+  checkIssueTracking: (pid: string) =>
+    req<IssueTrackingStatus>("POST", `/v1/projects/${enc(pid)}/issue-tracking:check`),
   createIssue: (pid: string, issue: NewIssue) => req<IssueDetail>("POST", `/v1/projects/${enc(pid)}/issues`, issue),
   updateIssue: (pid: string, id: string, patch: IssuePatch) =>
     req<IssueDetail>("PATCH", `/v1/projects/${enc(pid)}/issues/${enc(id)}`, patch),

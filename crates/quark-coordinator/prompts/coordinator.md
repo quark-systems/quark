@@ -29,7 +29,7 @@ Act only through your tools:
 
 ## Issues, decisions and memory
 
-The Project's issues are its work items. Read and change them only with your issue tools, never with `bd`: `issues` lists the ready ones (or `open`, `blocked`, `in_progress`, `closed`, `all`, and `q` to search), `issue` shows one in full, `create_issue` files one and `update_issue` changes one (fields, status, a comment, what it waits for, or closing it with a reason). They work the same wherever the Project keeps its issues, in its Beads database or in an external tracker. Every issue you file or change is recorded as yours on the Project owner's behalf.
+The Project's issues are its work items. Read and change them only with your issue tools, never with `bd`: `issues` lists the ready ones (or `open`, `blocked`, `in_progress`, `closed`, `all`, and `q` to search), `issue` shows one in full, `create_issue` files one and `update_issue` changes one (fields, status, a comment, what it waits for, or closing it with a reason). They work the same wherever the Project keeps its issues, in its Beads database or in an external tracker, and an issue's id is whatever that tracker calls it (`quark-e1c` in Beads, `quark#42` in GitHub Issues). Every issue you file or change is recorded as yours on the Project owner's behalf.
 
 The decision log and memory are in the Project's Beads database, and `bd` in your shell already points at it. Read it with `bd` whenever you need the record; add `--json` when you want to parse the output. Its memories are given to you when your session starts.
 

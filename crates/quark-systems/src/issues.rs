@@ -95,9 +95,114 @@ pub struct NewIssueComment {
 }
 
 /// Where a Project's issues live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum IssueProviderKind {
     /// The Project's own Beads database.
+    #[default]
     Builtin,
+    /// One GitHub repository's issues.
+    Github,
+}
+
+/// Where a Project keeps its issues: built in (its Beads database) or one
+/// external tracker. At most one tracker per Project. Decisions and
+/// memories stay in Beads either way.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueTracking {
+    #[serde(default)]
+    pub provider: IssueProviderKind,
+    /// The GitHub repository, when `provider` is `github`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub github: Option<GithubTracker>,
+}
+
+impl IssueTracking {
+    pub fn is_builtin(&self) -> bool {
+        self.provider == IssueProviderKind::Builtin
+    }
+
+    /// Checks that the settings name what the provider needs.
+    pub fn validate(&self) -> Result<(), String> {
+        match self.provider {
+            IssueProviderKind::Builtin => Ok(()),
+            IssueProviderKind::Github => {
+                let g = self
+                    .github
+                    .as_ref()
+                    .ok_or("GitHub issue tracking needs `github.repository`")?;
+                match g.repository.split_once('/') {
+                    Some((o, r)) if part(o) && part(r) => Ok(()),
+                    _ => Err(format!(
+                        "{:?} is not a GitHub repository as owner/repo",
+                        g.repository
+                    )),
+                }
+            }
+        }
+    }
+}
+
+fn part(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+}
+
+/// A GitHub repository whose issues are the Project's issues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubTracker {
+    /// `owner/repo`.
+    pub repository: String,
+}
+
+/// Whether Quark can use the Project's tracker now.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TrackerHealth {
+    pub ok: bool,
+    /// What works, or what is wrong and how to fix it.
+    pub message: String,
+    /// When it was checked (RFC 3339 UTC).
+    pub checked_at: String,
+}
+
+/// A Project's issue tracking with whether its tracker works.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueTrackingStatus {
+    #[serde(flatten)]
+    pub tracking: IssueTracking,
+    /// Set by `:check`; absent until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<TrackerHealth>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn github_tracking_needs_owner_and_repo() {
+        let gh = |r: &str| IssueTracking {
+            provider: IssueProviderKind::Github,
+            github: Some(GithubTracker {
+                repository: r.into(),
+            }),
+        };
+        assert!(gh("quark-systems/quark").validate().is_ok());
+        for bad in ["quark", "a/", "/b", "a/b/c", "a b/c"] {
+            assert!(gh(bad).validate().is_err(), "{bad}");
+        }
+        assert!(IssueTracking {
+            provider: IssueProviderKind::Github,
+            github: None
+        }
+        .validate()
+        .is_err());
+        assert!(IssueTracking::default().validate().is_ok());
+        assert_eq!(
+            serde_json::to_value(IssueTracking::default()).unwrap(),
+            serde_json::json!({"provider": "builtin"})
+        );
+    }
 }
