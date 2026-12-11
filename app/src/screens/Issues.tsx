@@ -180,6 +180,25 @@ export function Issues({ project: pid, id }: { project: string; id?: string }) {
 function BeadsStrip({ b, onNew }: { b: BeadsStatus; onNew: () => void }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
+  // An external tracker holds the issues; Beads keeps only decisions then.
+  const activity = useStore((s) => s.beadsActivity[b.project_id] ?? 0);
+  const [tracker, setTracker] = useState<string | null>(null);
+  useEffect(() => {
+    void api.issueTracking(b.project_id).then((t) => setTracker(t.provider === "github" ? (t.github?.repository ?? null) : null), () => undefined);
+  }, [b.project_id, activity]);
+  if (tracker) {
+    return (
+      <div className="beads-strip" data-testid="beads-strip">
+        <span className="beads-dot ok" aria-hidden="true" />
+        <span className="grow">Issues in GitHub Issues · {tracker} · decisions stay in Beads</span>
+        <a className="btn" href={href({ name: "settings", project: b.project_id, group: "repositories", setting: "issue-tracking" })} data-testid="issue-tracking-settings">Tracker settings</a>
+        <button type="button" className="btn primary" onClick={onNew} title="New issue (n)">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
+          New issue
+        </button>
+      </div>
+    );
+  }
   const sync = async () => {
     setBusy(true); setErr(null);
     try { setBeads(await api.syncBeads(b.project_id)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }

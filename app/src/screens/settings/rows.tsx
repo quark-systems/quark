@@ -18,6 +18,7 @@ import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectRepos } from "../../components/ProjectRepos";
 import { IssueSync } from "../dashboard/IssueSync";
+import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
 import { SettingDef } from "./registry";
@@ -71,6 +72,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   collections: ({ ctx }) => ({ children: <ProjectCollections project={ctx.project} /> }),
 
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
+  "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
   "issue-sync": ({ ctx }) => ({ children: <IssueSync project={ctx.project} /> }),
   "github-token": ({ ctx }) => ({ children: <GithubToken pid={ctx.pid} /> }),
 

@@ -10,9 +10,10 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     AcceptIssueDraft, BeadsMemory, BeadsState, BeadsStatus, DraftMessage, DraftRole, DraftText,
-    ErrorBody, GithubTracker, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink,
-    IssuePatch, IssueProviderKind, IssueTracking, IssueTrackingStatus, NewIssue, NewIssueComment,
-    SyncDirection, SyncRule, TrackerHealth, WriteIssueDraft, WriteSyncRules,
+    ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink, IssueMigration,
+    IssueMigrationReport, IssuePatch, IssueProviderKind, IssueTracking, IssueTrackingStatus,
+    NewIssue, NewIssueComment, SyncDirection, SyncRule, TrackerHealth, WriteIssueDraft,
+    WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -319,16 +320,7 @@ pub async fn put_issue_tracking(
 ) -> Result<Json<IssueTrackingStatus>, ApiError> {
     project(&state, &id).await?;
     wanted.validate().map_err(ApiError::invalid)?;
-    let wanted = IssueTracking {
-        github: if wanted.provider == IssueProviderKind::Github {
-            wanted.github.map(|g| GithubTracker {
-                repository: g.repository.trim().trim_end_matches(".git").to_string(),
-            })
-        } else {
-            None
-        },
-        ..wanted
-    };
+    let wanted = wanted.normalized();
     let issues = issues(&state);
     let current = issues.tracking(&id);
     if current == wanted {
@@ -395,6 +387,38 @@ pub async fn check_issue_tracking(
             checked_at: crate::now_rfc3339(),
         }),
     }))
+}
+
+/// Move the Project's open issues to another tracker, once, and switch to
+/// it. Built in → GitHub closes each bead with "Moved to <url>"; GitHub →
+/// built in leaves the GitHub issues open unless `close_source`. Tasks
+/// linked to a moved issue follow it. Decisions stay in Beads. Safe to run
+/// again after a failure; `dry_run` only reports.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issue-tracking:migrate",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = IssueMigration,
+    responses(
+        (status = 200, body = IssueMigrationReport),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody, description = "`issues_failed`: the tracker refused a write; run it again"),
+        (status = 503, body = ErrorBody, description = "`issues_unavailable`: the tracker cannot be used")
+    )
+)]
+pub async fn migrate_issue_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(m): Json<IssueMigration>,
+) -> Result<Json<IssueMigrationReport>, ApiError> {
+    project(&state, &id).await?;
+    let report = issues(&state).migrate(&id, &m).await?;
+    if !report.dry_run {
+        changed_issues(&state, &id);
+    }
+    Ok(Json(report))
 }
 
 /// Tells clients to read the Project's issues again.
@@ -1067,6 +1091,7 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         get_issue_tracking,
         put_issue_tracking,
         check_issue_tracking,
+        migrate_issue_tracking,
         create_issue,
         update_issue,
         comment_issue,
@@ -1109,6 +1134,10 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/issue-tracking:check",
             post(check_issue_tracking),
+        )
+        .route(
+            "/v1/projects/{id}/issue-tracking:migrate",
+            post(migrate_issue_tracking),
         )
         .route(
             "/v1/projects/{id}/issues/{issue_id}",

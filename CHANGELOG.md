@@ -10,12 +10,19 @@ page lists every merged pull request.
 
 ### Added
 
+- Settings › Issue tracking moves a Project's open issues to GitHub Issues, or back to built in,
+  once (`POST /v1/projects/{id}/issue-tracking:migrate`, with a `dry_run` preview). Each issue
+  is created in the new place with its status, labels, waits-for and parent links, tasks working
+  on it follow it, and the issues left behind are closed with a link (an external tracker's only
+  with `close_source`). A move that stops part way can be run again without duplicates; issues
+  the old sync mirrored are matched, not copied. Decisions stay in Beads.
+
 - A Project can keep its issues in one GitHub repository's Issues instead of its Beads database
   (`GET`/`PUT /v1/projects/{id}/issue-tracking`, `POST .../issue-tracking:check`). Quark then
   lists, files, claims and closes issues there (ids like `quark#42`; status and priority as
   `status:*` and `P0`–`P4` labels; waits-for as GitHub issue dependencies; parents as
   sub-issues), using the Project's GitHub token. Decisions and memories stay in Beads. Switching
-  is refused while the current tracker still has open issues; moving them comes next.
+  is refused while the current tracker still has open issues; they move with a migration.
 
 - A Project's issues are read and written through one issue provider, so external trackers
   (GitHub Issues first, then Jira and Linear) can replace the built-in Beads issues later. New
@@ -29,6 +36,12 @@ page lists every merged pull request.
   (`--hosted-oidc-issuer`, `--hosted-oidc-audience`, optional `--hosted-oidc-email`), or be told
   with `--hosted-trust-gateway` that the gateway in front does. With neither it now warns; a later
   release refuses to start. See [Hosted listener](docs/engine/hosted-listener.md).
+
+### Deprecated
+
+- Per-repository issue sync rules (Settings › Issue sync) are being retired in the next release
+  in favour of Issue tracking. They still run for built-in tracking and never for an external
+  tracker.
 
 ### Fixed
 

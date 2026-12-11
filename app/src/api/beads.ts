@@ -102,6 +102,32 @@ export interface IssueTracking {
 }
 export interface TrackerHealth { ok: boolean; message: string; checked_at: string }
 export interface IssueTrackingStatus extends IssueTracking { health?: TrackerHealth | null }
+/** A one-time move of the Project's open issues to another tracker, after which it keeps them there. */
+export interface IssueMigration {
+  to: IssueTracking;
+  /** Only say what would happen. */
+  dry_run?: boolean;
+  /** Also close the issues in the external tracker they leave (beads leaving are always closed). */
+  close_source?: boolean;
+}
+export interface MovedIssue {
+  from: string;
+  /** Absent in a dry run for an issue still to create. */
+  to?: string | null;
+  title: string;
+  /** Already in the target from an earlier move or sync; nothing is created. */
+  linked: boolean;
+}
+export interface IssueMigrationReport {
+  dry_run: boolean; from: IssueProviderKind; to: IssueProviderKind;
+  moved: MovedIssue[];
+  /** "Waits for" and parent links recreated in the target. */
+  links: number;
+  /** Tasks now pointing at the moved issues. */
+  tasks: number;
+  /** The Project now keeps its issues in the target. */
+  switched: boolean;
+}
 
 /** The Issues tab's filters. */
 export type IssueFilter = "ready" | "in_progress" | "blocked" | "closed" | "open" | "all";
@@ -159,6 +185,9 @@ export const beadsApi = {
     req<IssueTrackingStatus>("PUT", `/v1/projects/${enc(pid)}/issue-tracking`, tracking),
   checkIssueTracking: (pid: string) =>
     req<IssueTrackingStatus>("POST", `/v1/projects/${enc(pid)}/issue-tracking:check`),
+  /** Moves the open issues to `to` and switches to it; safe to run again after a failure. */
+  migrateIssueTracking: (pid: string, m: IssueMigration) =>
+    req<IssueMigrationReport>("POST", `/v1/projects/${enc(pid)}/issue-tracking:migrate`, m),
   createIssue: (pid: string, issue: NewIssue) => req<IssueDetail>("POST", `/v1/projects/${enc(pid)}/issues`, issue),
   updateIssue: (pid: string, id: string, patch: IssuePatch) =>
     req<IssueDetail>("PATCH", `/v1/projects/${enc(pid)}/issues/${enc(id)}`, patch),

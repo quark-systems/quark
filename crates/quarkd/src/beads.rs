@@ -956,6 +956,23 @@ impl Beads {
         Ok(())
     }
 
+    /// Records where the issue is mirrored or moved to (`external_ref`).
+    pub async fn set_external_ref(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        url: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let flag = format!("--external-ref={url}");
+        self.bd(&dir, &["update", id, &flag], &[]).await?;
+        changed(store, project_id, Some(id.to_string()), "update");
+        Ok(())
+    }
+
     /// Links the issue to `to`: it waits for `to`, `to` is its parent, or
     /// they are related.
     pub async fn link(

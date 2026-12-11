@@ -80,6 +80,37 @@ impl Store {
         })
     }
 
+    /// Points every open link to `from` at `to`, when the issue moved to
+    /// another tracker. Returns how many links moved.
+    pub fn move_task_issue(&self, project_id: &str, from: &str, to: &str) -> Result<usize> {
+        self.write(|tx, _| {
+            Ok(tx.execute(
+                "UPDATE task_issues SET issue_id = ?3, updated_at = ?4
+                 WHERE project_id = ?1 AND issue_id = ?2 AND state IN ('linked', 'claimed')",
+                params![project_id, from, to, now_rfc3339()],
+            )?)
+        })
+    }
+
+    /// How many open task links point at any of `issue_ids`.
+    pub fn count_task_issues(&self, project_id: &str, issue_ids: &[String]) -> Result<usize> {
+        let ids: std::collections::HashSet<&str> = issue_ids.iter().map(String::as_str).collect();
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT issue_id FROM task_issues
+                 WHERE project_id = ?1 AND state IN ('linked', 'claimed')",
+            )?;
+            let rows = st.query_map(params![project_id], |r| r.get::<_, String>(0))?;
+            let mut n = 0;
+            for r in rows {
+                if ids.contains(r?.as_str()) {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        })
+    }
+
     /// Records where a link stands: `claimed`, `closed` or `released`.
     pub fn set_task_issue_state(
         &self,
