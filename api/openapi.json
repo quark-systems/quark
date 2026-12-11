@@ -5900,6 +5900,82 @@
         }
       }
     },
+    "/v1/projects/{id}/owner": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's owner; 404 when it has none.",
+        "operationId": "get",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectOwner"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Make the caller the Project's owner. Its coordinator and workers pick\nthe new identity up when they next start.",
+        "operationId": "put",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectOwner"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/persona": {
       "get": {
         "tags": [
@@ -16656,6 +16732,34 @@
           },
           "project_id": {
             "type": "string"
+          }
+        }
+      },
+      "ProjectOwner": {
+        "type": "object",
+        "description": "The person a Project's commits are authored and committed as.",
+        "required": [
+          "user_id",
+          "name",
+          "email",
+          "github"
+        ],
+        "properties": {
+          "email": {
+            "type": "string",
+            "description": "GitHub's noreply address for them, so GitHub links the commits to\ntheir account."
+          },
+          "github": {
+            "type": "string",
+            "description": "Their GitHub login."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name commits carry."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "Their Quark Cloud user id."
           }
         }
       },

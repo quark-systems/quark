@@ -653,6 +653,11 @@ async fn issue_token(
         .role_in(&dp.org_id, &who.sub)
         .await?
         .ok_or_else(|| ApiError::not_found("data plane"))?;
+    // Their GitHub account, so the cluster stamps their commits with it.
+    let github = match app.db.identity_of(&who.sub, "github").await? {
+        Some((id, Some(login))) => Some((id, login)),
+        _ => None,
+    };
     let token = app
         .issuer
         .user(
@@ -661,6 +666,7 @@ async fn issue_token(
                 org: &dp.org_id,
                 role,
                 name: who.name.as_deref(),
+                github: github.as_ref().map(|(i, l)| (i.as_str(), l.as_str())),
             },
             &dp.id,
             ACCESS_TTL,

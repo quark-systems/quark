@@ -272,6 +272,7 @@ impl CoordinatorRecovery {
         let env = match lease {
             Ok(mut env) => {
                 env.push(crate::beads::agent_env(&self.home, &project.id));
+                env.extend(crate::credentials::git_env(&self.store, &project.id));
                 env
             }
             Err(e) => {

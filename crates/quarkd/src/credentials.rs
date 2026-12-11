@@ -71,8 +71,30 @@ pub fn set_core_git_identity(identity: Option<(String, String)>) {
     }
 }
 
-/// Git's author and committer variables for `(name, email)`: workers on
-/// worker hosts have no git identity of their own.
+/// Who `project`'s agents commit as: its accountable owner, else this
+/// core's GitHub App bot. `None` off a data plane, where the person's own
+/// git config applies.
+pub fn git_identity(store: &Store, project: &str) -> Option<(String, String)> {
+    match store.project_owner(project) {
+        Ok(Some(o)) => Some((o.name, o.email)),
+        Ok(None) => core_git_identity(),
+        Err(e) => {
+            tracing::warn!(%project, error = %e, "reading the Project's owner; committing as the App");
+            core_git_identity()
+        }
+    }
+}
+
+/// [`git_identity`] as the variables an agent starts with. They win over
+/// any git config, so a Project's commits carry its owner even where
+/// another Project's agents share the machine.
+pub fn git_env(store: &Store, project: &str) -> Vec<(String, String)> {
+    git_identity(store, project)
+        .map(|id| git_identity_env(&id).to_vec())
+        .unwrap_or_default()
+}
+
+/// Git's author and committer variables for `(name, email)`.
 pub fn git_identity_env((name, email): &(String, String)) -> [(String, String); 4] {
     [
         ("GIT_AUTHOR_NAME".into(), name.clone()),
@@ -105,6 +127,11 @@ impl std::fmt::Debug for Credentials {
 impl Credentials {
     pub fn new(store: Arc<Store>, secrets: Arc<dyn SecretStore>) -> Self {
         Self { store, secrets }
+    }
+
+    /// [`git_env`] for `project`.
+    pub fn git_env(&self, project: &str) -> Vec<(String, String)> {
+        git_env(&self.store, project)
     }
 
     /// `owner`'s `kind` credential, when one is kept.

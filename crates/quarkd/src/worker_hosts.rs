@@ -480,10 +480,9 @@ impl quark_supervisor::HostPlace for Place {
             }
             None => BTreeMap::new(),
         };
-        // A worker host has no git identity: commits carry the core's.
-        if let Some(id) = crate::credentials::core_git_identity() {
-            env.extend(crate::credentials::git_identity_env(&id));
-        }
+        // A worker host has no git identity: commits carry the Project's
+        // owner, else the core's App bot.
+        env.extend(self.credentials.git_env(project.as_str()));
         env
     }
 

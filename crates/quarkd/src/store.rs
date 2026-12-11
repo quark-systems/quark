@@ -34,6 +34,7 @@ mod failover;
 mod memory;
 mod migrations;
 mod outbox;
+mod owners;
 mod preferences;
 mod pull_requests;
 mod screen_prompts;
@@ -49,6 +50,7 @@ pub use coordinator::{coordinator_decision_id, coordinator_decision_key};
 pub use credentials::CredentialRow;
 pub use failover::is_daemon_decision;
 pub use memory::{NewProposal, PendingLearning};
+pub use owners::ProjectOwner;
 pub use pull_requests::{
     artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
     StrandedMerge,

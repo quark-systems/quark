@@ -102,11 +102,14 @@ pub async fn list_projects(
 )]
 pub async fn create_project(
     State(state): State<AppState>,
+    claims: Option<axum::Extension<quark_auth::Claims>>,
     Json(input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    // On a data plane its creator is accountable for its commits.
+    let owner = super::owners::caller_as_owner(claims.as_deref());
     Ok((
         StatusCode::CREATED,
-        Json(create_and_provision(&state, input).await?),
+        Json(create_and_provision(&state, input, owner).await?),
     ))
 }
 
@@ -115,12 +118,21 @@ pub async fn create_project(
 pub(super) async fn create_and_provision(
     state: &AppState,
     input: CreateProject,
+    owner: Option<crate::store::ProjectOwner>,
 ) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
     if let Some(agent) = &input.agent_config {
         check_coordinator_agent(state, agent).await?;
     }
-    let project = db(state, move |s| s.create_project(input)).await?;
+    // The owner is recorded before provisioning starts its coordinator.
+    let project = db(state, move |s| {
+        let p = s.create_project(input)?;
+        if let Some(o) = &owner {
+            s.set_project_owner(&p.id, o)?;
+        }
+        Ok(p)
+    })
+    .await?;
     if project.status == ProjectStatus::Provisioning {
         start_provisioning(state, &project.id);
     }
