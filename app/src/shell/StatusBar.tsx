@@ -1,7 +1,9 @@
 // The status bar along the bottom of the window: the connection, then what runs and what limits it.
 // Every item is short and fixed; a name in it (a data plane, an account) truncates with Fit.
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Account, daemonUrl, isHostedPage, remoteConnection, setDaemonUrl } from "../api";
+import { DEFAULT_DAEMON, setRemoteConnection } from "../api/client";
+import { ConnectionSwitcher } from "./ConnectionSwitcher";
 import { remoteAvailable } from "../remote";
 import { RemotePanel } from "./RemotePanel";
 import { DEVICE_CODE_EVENT, type DeviceCodeLink } from "../remote";
@@ -66,7 +68,11 @@ export function StatusBar() {
   // Served by a hosted quarkd, the page belongs to that daemon: its address is shown, not changed.
   const hosted = isHostedPage() || !!health?.hosted;
 
+  const addAddress = useCallback(() => { setUrl(remote ? DEFAULT_DAEMON : daemonUrl()); setEditing(true); }, [remote]);
+  const openCloud = useCallback(() => setRemoteOpen(true), []);
   const save = () => {
+    // Another address is a daemon of its own, not this Cluster's.
+    if (remote) setRemoteConnection(null);
     setDaemonUrl(url);
     setEditing(false);
     void start();
@@ -80,10 +86,7 @@ export function StatusBar() {
       </span>
       {remoteOpen && <RemotePanel key={deviceCode?.code ?? "panel"} deviceCode={deviceCode}
         onClose={() => { setRemoteOpen(false); setDeviceCode(null); }} />}
-      {remote ? (
-        <button className="link mono sb-item sb-name" title={`${remote.control} · ${daemonUrl()}`} onClick={() => setRemoteOpen(true)}
-          data-testid="remote-connection"><Icon name="cloud" size={13} label="Cloud" /><Fit>{remote.name ?? remote.dataPlane}</Fit></button>
-      ) : hosted ? (
+      {hosted ? (
         <span className="mono sb-item sb-name" data-testid="daemon-url"><Fit>{daemonUrl()}</Fit></span>
       ) : editing ? (
         <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); save(); }}>
@@ -92,12 +95,7 @@ export function StatusBar() {
           <button className="btn small" type="submit">Connect</button>
         </form>
       ) : (
-        <button className="link mono sb-item sb-name" title="Change daemon" onClick={() => { setUrl(daemonUrl()); setEditing(true); }}>
-          <Fit>{daemonUrl()}</Fit>
-        </button>
-      )}
-      {remoteAvailable() && !remote && !editing && (
-        <button className="link sb-item" onClick={() => setRemoteOpen(true)} data-testid="open-remote"><Icon name="cloud" size={13} />Cloud…</button>
+        <ConnectionSwitcher onAddAddress={addAddress} onOpenCloud={remoteAvailable() ? openCloud : undefined} />
       )}
       {connected && <Workers />}
       {connected && <Quota />}

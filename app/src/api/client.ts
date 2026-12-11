@@ -44,12 +44,49 @@ export function apiMismatch(apiVersion: number | undefined, apiMin: number | und
 }
 const STORAGE_KEY = "quark.daemon";
 
+/**
+ * One connection per window: a window opened with `?connection=<id>` (the switcher's New
+ * window) shows that connection and keeps any switch in its own sessionStorage, so the
+ * main window and the next launch keep theirs.
+ */
+const WINDOW_KEY = "quark.window.connection";
+interface WindowConnection { daemon: string; remote: RemoteConnection | null }
+function windowConnection(): WindowConnection | null {
+  if (typeof location === "undefined") return null;
+  try {
+    const saved = sessionStorage.getItem(WINDOW_KEY);
+    if (saved) return JSON.parse(saved) as WindowConnection;
+  } catch { /* no session storage */ }
+  const id = new URLSearchParams(location.search).get("connection");
+  if (!id) return null;
+  try {
+    const list = JSON.parse(localStorage.getItem("quark.connections") ?? "[]") as
+      { id: string; kind: string; address: string; control?: string; cluster?: string; name?: string }[];
+    const c = list.find((x) => x.id === id);
+    if (c) {
+      return {
+        daemon: c.address.replace(/\/$/, ""),
+        remote: c.kind === "cloud" && c.control && c.cluster ? { control: c.control, dataPlane: c.cluster, name: c.name } : null,
+      };
+    }
+  } catch { /* unreadable list */ }
+  if (id === "local") return { daemon: DEFAULT_DAEMON, remote: null };
+  if (id.startsWith("daemon:")) return { daemon: id.slice("daemon:".length), remote: null };
+  return null;
+}
+const fromWindow = windowConnection();
+const windowScoped = !!fromWindow;
+function saveWindow() {
+  try { sessionStorage.setItem(WINDOW_KEY, JSON.stringify({ daemon, remote })); } catch { /* not kept */ }
+}
+
 /** Whether the page was served from quarkd's hosted listener (same-origin only). */
 export function isHostedPage(): boolean {
   return typeof document !== "undefined" && !!document.querySelector('meta[name="quark-hosted"]');
 }
 
 function initialDaemon(): string {
+  if (fromWindow && !isHostedPage()) return fromWindow.daemon;
   if (isHostedPage()) {
     return (typeof location !== "undefined" ? location.origin : "").replace(/\/$/, "");
   }
@@ -72,7 +109,8 @@ export function setDaemonUrl(url: string) {
   if (isHostedPage()) return;
   switching(() => {
     daemon = url.trim().replace(/\/$/, "") || DEFAULT_DAEMON;
-    try { localStorage.setItem(STORAGE_KEY, daemon); } catch { /* storage unavailable */ }
+    if (windowScoped) saveWindow();
+    else try { localStorage.setItem(STORAGE_KEY, daemon); } catch { /* storage unavailable */ }
   });
 }
 
@@ -101,7 +139,10 @@ function loadRemote(): RemoteConnection | null {
     return v && typeof v.control === "string" && typeof v.dataPlane === "string" ? v : null;
   } catch { return null; }
 }
-let remote: RemoteConnection | null = loadRemote();
+let remote: RemoteConnection | null = fromWindow ? fromWindow.remote : loadRemote();
+if (windowScoped) saveWindow();
+/** Whether this window keeps its own connection (opened on one by New window). */
+export function windowHasOwnConnection() { return windowScoped; }
 let tokenSource: TokenSource | null = null;
 export function remoteConnection() { return remote; }
 /** What kind of backend this window is connected to: this computer's quarkd, a hosted workspace, or a Quark Cluster through Quark Cloud. */
@@ -147,10 +188,12 @@ export function setTokenSource(f: TokenSource | null) { tokenSource = f; }
 export function setRemoteConnection(conn: RemoteConnection | null, address?: string) {
   switching(() => {
     remote = conn;
-    try {
-      if (conn) localStorage.setItem(REMOTE_KEY, JSON.stringify(conn));
-      else localStorage.removeItem(REMOTE_KEY);
-    } catch { /* storage unavailable */ }
+    if (!windowScoped) {
+      try {
+        if (conn) localStorage.setItem(REMOTE_KEY, JSON.stringify(conn));
+        else localStorage.removeItem(REMOTE_KEY);
+      } catch { /* storage unavailable */ }
+    }
     setDaemonUrl(conn ? (address ?? daemon) : DEFAULT_DAEMON);
   });
 }

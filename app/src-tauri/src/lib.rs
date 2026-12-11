@@ -346,6 +346,49 @@ fn open_workspace_in_app(path: String, app: String) -> Result<(), String> {
     }
 }
 
+/// A Quark window. `connection` opens it on that connection (`?connection=<id>`),
+/// kept for that window only; without it the window follows the app's last one.
+fn build_window(app: &AppHandle, label: &str, connection: Option<&str>) -> tauri::Result<()> {
+    let mut flags = shell_flags();
+    if let Some(id) = connection {
+        flags.push(format!("connection={}", encode(id)));
+    }
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page_path(flags).into()))
+        .title("Quark")
+        .inner_size(1440.0, 900.0)
+        .min_inner_size(960.0, 600.0)
+        // Files dropped on the window reach the page as HTML drop events,
+        // so a prompt box can take them as attachments.
+        .disable_drag_drop_handler();
+    #[cfg(target_os = "macos")]
+    let builder = {
+        use tauri::window::{Effect, EffectState, EffectsBuilder};
+        let builder = builder
+            .title_bar_style(tauri::TitleBarStyle::Overlay)
+            .hidden_title(true);
+        if glass_enabled() {
+            builder.transparent(true).effects(
+                EffectsBuilder::new()
+                    .effect(Effect::UnderWindowBackground)
+                    .state(EffectState::Active)
+                    .build(),
+            )
+        } else {
+            builder
+        }
+    };
+    builder.build()?;
+    Ok(())
+}
+
+/// Opens another window, on `connection` when given (one connection per window).
+#[tauri::command]
+fn open_window(app: AppHandle, connection: Option<String>) -> Result<(), String> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    build_window(&app, &format!("window-{n}"), connection.as_deref()).map_err(|e| e.to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -356,6 +399,7 @@ pub fn run() {
         .manage(quark_client::Store::open_default())
         .invoke_handler(tauri::generate_handler![
             available_desktop_apps,
+            open_window,
             open_workspace_in_app,
             save_download,
             remote::remote_sign_in,
@@ -396,35 +440,7 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let _ = serve_links(link_socket(&home), move |url| open_link(&handle, url));
             }
-            let builder = WebviewWindowBuilder::new(
-                app,
-                "main",
-                WebviewUrl::App(page_path(shell_flags()).into()),
-            )
-            .title("Quark")
-            .inner_size(1440.0, 900.0)
-            .min_inner_size(960.0, 600.0)
-            // Files dropped on the window reach the page as HTML drop events,
-            // so a prompt box can take them as attachments.
-            .disable_drag_drop_handler();
-            #[cfg(target_os = "macos")]
-            let builder = {
-                use tauri::window::{Effect, EffectState, EffectsBuilder};
-                let builder = builder
-                    .title_bar_style(tauri::TitleBarStyle::Overlay)
-                    .hidden_title(true);
-                if glass_enabled() {
-                    builder.transparent(true).effects(
-                        EffectsBuilder::new()
-                            .effect(Effect::UnderWindowBackground)
-                            .state(EffectState::Active)
-                            .build(),
-                    )
-                } else {
-                    builder
-                }
-            };
-            builder.build()?;
+            build_window(app.handle(), "main", None)?;
             // Launched by a link: open its route once the window exists.
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
