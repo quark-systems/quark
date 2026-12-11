@@ -69,6 +69,7 @@ pub mod secrets;
 pub mod sessions;
 pub mod settings;
 pub mod setup;
+pub mod shells;
 pub mod side_chats;
 pub mod spend;
 pub mod status;
@@ -189,12 +190,6 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     if native_engine {
         if let Err(e) = sessions.ensure_server().await {
             tracing::warn!(error = %e, "terminal sessions unavailable");
-        }
-    }
-    // Re-attach any workspace shell windows that survived a daemon restart (Q5).
-    if config.remote.is_none() {
-        if let Err(e) = sessions.adopt_shells().await {
-            tracing::debug!(error = %e, "workspace shells not adopted");
         }
     }
     let events_path = config.events_path();
@@ -604,6 +599,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         coordinator: native_turns,
         side_chats: Some(side_chats),
     };
+    // Drawer shells run in quark-ptyd beside the workers, so only with the
+    // native engine; a core serves none (`api::core_router`).
+    let shells = shells::Shells::new(match (&native, &config.remote) {
+        (Some(n), None) => Some(n.supervisor.sessions().clone()),
+        _ => None,
+    });
+    let mut capabilities = capabilities;
+    capabilities.shells = capabilities.shells && shells.available();
     let runtime = Arc::new(runtime::DaemonRuntime {
         instance_id,
         hosted,
@@ -611,6 +614,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         github_connect_url: config.github_connect_url(),
         activity: Arc::new(runtime::ActivityTracker::new()),
         supervisor: native.as_ref().map(|n| n.supervisor.clone()),
+        shells,
     });
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());

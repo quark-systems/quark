@@ -36,7 +36,8 @@ export function App() {
       if (!mod || e.shiftKey || e.altKey) return;
       const k = e.key.toLowerCase();
       if (k === "`" || e.code === "Backquote") {
-        if (!latest.current.shells) return;
+        // Ctrl+` only: Cmd+` is the Mac's own "next window".
+        if (!latest.current.shells || !e.ctrlKey || e.metaKey) return;
         e.preventDefault(); e.stopPropagation();
         toggleShellDrawer();
       } else if (k === "p") { e.preventDefault(); e.stopPropagation(); setPalette((p) => !p); }

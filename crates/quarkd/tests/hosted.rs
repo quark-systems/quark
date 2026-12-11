@@ -101,6 +101,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
         github_connect_url: Some("/settings/github".into()),
         activity: Arc::new(ActivityTracker::new()),
         supervisor: None,
+        shells: quarkd::shells::Shells::new(None),
     });
     let api_router = api::router_with_runtime(state, runtime, &[]);
     let hosted = quarkd::guard::hosted_router(api_router, Some(web.path().to_path_buf()));
@@ -328,6 +329,7 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         github_connect_url: None,
         activity: activity_tracker.clone(),
         supervisor: None,
+        shells: quarkd::shells::Shells::new(None),
     });
 
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
@@ -509,30 +511,47 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
 }
 
 #[tokio::test]
-async fn shell_terminal_lifecycle_over_tmux() {
-    // Skip gracefully if tmux is unavailable on this machine.
-    if std::process::Command::new("tmux")
-        .arg("-V")
-        .output()
-        .is_err()
-    {
-        return;
-    }
-    let home = tempfile::tempdir().unwrap();
-    let run_dir = tempfile::tempdir_in("/tmp").unwrap();
-    let store = Arc::new(Store::open_in_memory().unwrap());
-    let sessions =
-        quarkd::sessions::Sessions::detect(None, run_dir.path().to_path_buf(), store.clone());
-    let state = test_state(home.path(), store, sessions.clone(), None);
-    let app = api::router(state);
+async fn project_shells_run_in_ptyd_and_stream_without_the_event_log() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
 
-    // Create shell.
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let project = store
+        .create_project(CreateProject {
+            name: "Demo".into(),
+            workspace_path: Some(home.path().display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let other = store
+        .create_project(CreateProject {
+            name: "Other".into(),
+            workspace_path: Some(home.path().display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let backend = Arc::new(quark_core::fake::FakeSessions::new());
+    let runtime = Arc::new(DaemonRuntime {
+        shells: quarkd::shells::Shells::new(Some(backend.clone())),
+        ..DaemonRuntime::default()
+    });
+    let state = test_state(
+        home.path(),
+        store.clone(),
+        quarkd::sessions::Sessions::disabled("no tmux"),
+        None,
+    );
+    let app = api::router_with_runtime(state, runtime, &[]);
+    let seq_before = store.last_seq().unwrap();
+
+    // Open one in the Project's workspace.
     let res = app
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
-                .uri("/v1/shells")
+                .uri(format!("/v1/projects/{}/shells", project.id))
                 .header("content-type", "application/json")
                 .body(Body::from(json!({"title": "Login"}).to_string()))
                 .unwrap(),
@@ -544,72 +563,74 @@ async fn shell_terminal_lifecycle_over_tmux() {
     let id = shell["id"].as_str().unwrap().to_string();
     assert_eq!(shell["role"], "shell");
     assert_eq!(shell["title"], "Login");
+    assert_eq!(shell["project_id"], project.id.as_str());
 
-    // Listed by GET /v1/shells.
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("GET")
-                .uri("/v1/shells")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(res.status(), StatusCode::OK);
-    let list = json_body(res).await;
-    assert!(list.as_array().unwrap().iter().any(|t| t["id"] == id));
+    // Listed under its Project only.
+    for (pid, n) in [(project.id.as_str(), 1), (other.id.as_str(), 0)] {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/v1/projects/{pid}/shells"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(json_body(res).await.as_array().unwrap().len(), n);
+    }
 
-    // Type into shell and verify screen reflects output.
-    let b64 = base64::Engine::encode(
+    // Typed bytes come back on the stream, and nothing reaches the event log.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app.clone()).await.unwrap();
+    });
+    let (mut ws, _) =
+        tokio_tungstenite::connect_async(format!("ws://{addr}/v1/shells/{id}/stream"))
+            .await
+            .unwrap();
+    let typed = base64::Engine::encode(
         &base64::engine::general_purpose::STANDARD,
-        b"echo QUARK_SHELL_OK\r",
+        b"QUARK_SHELL_OK",
     );
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri(format!("/v1/terminals/{id}/input"))
-                .header("content-type", "application/json")
-                .body(Body::from(json!({"data_b64": b64}).to_string()))
-                .unwrap(),
-        )
+    ws.send(Message::Text(
+        json!({"type": "input", "data_b64": typed})
+            .to_string()
+            .into(),
+    ))
+    .await
+    .unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(frame["type"], "snapshot");
+    assert_eq!(frame["data_b64"], typed);
+    assert_eq!(
+        store.last_seq().unwrap(),
+        seq_before,
+        "shell output must not be recorded"
+    );
+
+    // Closing ends the stream.
+    let client = reqwest::Client::new();
+    let res = client
+        .delete(format!("http://{addr}/v1/shells/{id}"))
+        .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-
-    let mut saw = false;
-    for _ in 0..30 {
-        if let Ok(text) = sessions.screen_text(&id).await {
-            if text.contains("QUARK_SHELL_OK") {
-                saw = true;
-                break;
-            }
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    assert!(saw, "shell terminal did not echo expected marker");
-
-    // Close shell.
-    let res = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("DELETE")
-                .uri(format!("/v1/shells/{id}"))
-                .body(Body::empty())
-                .unwrap(),
-        )
+    assert_eq!(res.status(), reqwest::StatusCode::NO_CONTENT);
+    let frame = tokio::time::timeout(Duration::from_secs(5), ws.next())
         .await
+        .unwrap()
+        .unwrap()
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NO_CONTENT);
-    assert!(sessions.list_shells().is_empty());
-
-    // Clean up private tmux server.
-    if let Ok(server) = sessions.server() {
-        let _ = server.run(&["kill-server"]).await;
-    }
+    let frame: Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+    assert_eq!(frame["type"], "exited");
+    server.abort();
     let _ = TerminalRole::Shell;
 }

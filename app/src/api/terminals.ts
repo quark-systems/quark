@@ -12,6 +12,13 @@ export interface TerminalOutput {
   terminal_id: string; role: TerminalRole; task_id?: string | null; kind: "output" | "snapshot";
   data_b64: string; cols?: number | null; rows?: number | null;
 }
+/** A frame of a shell's live stream (`/v1/shells/{id}/stream`); shell output is never in the event log. */
+export type ShellFrame =
+  | { type: "snapshot"; data_b64: string; cols: number; rows: number }
+  | { type: "output"; data_b64: string }
+  | { type: "exited"; code?: number | null };
+export const shellStreamPath = (id: string) => `/v1/shells/${enc(id)}/stream`;
+
 export interface CreateShell {
   cwd?: string;
   title?: string;
@@ -19,11 +26,11 @@ export interface CreateShell {
 
 export const terminalsApi = {
   terminal: (id: string) => req<Terminal>("GET", `/v1/terminals/${enc(id)}`),
-  /** List plain workspace shell terminals. */
-  shells: () => req<Terminal[]>("GET", "/v1/shells"),
-  /** Open a new plain workspace shell terminal. */
-  createShell: (body?: CreateShell) => req<Terminal>("POST", "/v1/shells", body),
-  /** Close a plain workspace shell terminal. */
+  /** A Project's plain shells (the terminal drawer). */
+  shells: (project: string) => req<Terminal[]>("GET", `/v1/projects/${enc(project)}/shells`),
+  /** Opens a shell for a Project, in its workspace unless `cwd` says otherwise. */
+  createShell: (project: string, body?: CreateShell) => req<Terminal>("POST", `/v1/projects/${enc(project)}/shells`, body),
+  /** Ends a shell. */
   closeShell: (id: string) => req<void>("DELETE", `/v1/shells/${enc(id)}`),
   /** Appends a snapshot `worker.output` event for the terminal and returns it. */
   terminalSnapshot: (id: string) => req<DaemonEvent<TerminalOutput>>("POST", `/v1/terminals/${enc(id)}/snapshot`),

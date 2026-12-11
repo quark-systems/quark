@@ -74,72 +74,195 @@ pub async fn get_terminal(
     Ok(Json(state.sessions.get(&id)?))
 }
 
-/// List plain workspace shell terminals (Q5).
-#[utoipa::path(
-    get,
-    path = "/v1/shells",
-    tag = "terminals",
-    responses((status = 200, body = Vec<Terminal>))
-)]
-pub async fn list_shells(State(state): State<AppState>) -> Json<Vec<Terminal>> {
-    Json(state.sessions.list_shells())
+impl From<crate::shells::ShellError> for ApiError {
+    fn from(e: crate::shells::ShellError) -> Self {
+        use crate::shells::ShellError;
+        match e {
+            ShellError::NotFound => ApiError::not_found(),
+            ShellError::Invalid(m) => ApiError::invalid(m),
+            e @ ShellError::Unavailable => ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "unavailable",
+                e.to_string(),
+            ),
+            ShellError::Backend(e) => {
+                ApiError::new(StatusCode::BAD_GATEWAY, "session_error", e.to_string())
+            }
+        }
+    }
 }
 
-/// Open a new plain workspace shell terminal on the private tmux server (Q5).
+/// A Project's plain shells for the terminal drawer, oldest first.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/shells",
+    tag = "terminals",
+    params(("id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, body = Vec<Terminal>),
+        (status = 404, body = ErrorBody),
+        (status = 503, body = ErrorBody)
+    )
+)]
+pub async fn list_shells(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<Terminal>>, ApiError> {
+    let project = id.clone();
+    db(&state, move |s| s.get_project(&project)).await?;
+    Ok(Json(rt.shells.list(&id).await?))
+}
+
+/// Open a login shell for a Project, in `cwd` or the Project's workspace.
+///
+/// Its output is not recorded: watch it on `GET /v1/shells/{id}/stream`.
 #[utoipa::path(
     post,
-    path = "/v1/shells",
+    path = "/v1/projects/{id}/shells",
     tag = "terminals",
+    params(("id" = String, Path, description = "Project id")),
     request_body = Option<CreateShell>,
     responses(
         (status = 201, body = Terminal),
         (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
         (status = 503, body = ErrorBody)
     )
 )]
 pub async fn create_shell(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Path(id): Path<String>,
     input: Option<Json<CreateShell>>,
 ) -> Result<(StatusCode, Json<Terminal>), ApiError> {
     let req = input.map(|j| j.0).unwrap_or_default();
+    let pid = id.clone();
+    let project = db(&state, move |s| s.get_project(&pid)).await?;
     let cwd = req
         .cwd
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    if let Some(dir) = &cwd {
-        if !dir.is_dir() {
-            return Err(ApiError::invalid(format!(
-                "working directory does not exist: {}",
-                dir.display()
-            )));
-        }
-    }
+        .map(PathBuf::from)
+        .or_else(|| {
+            project
+                .workspace_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
+        .ok_or_else(|| ApiError::invalid("no working directory for the shell"))?;
     rt.activity.record_activity();
-    let term = state.sessions.create_shell(cwd, req.title).await?;
+    let term = rt.shells.create(&id, cwd, req.title).await?;
     Ok((StatusCode::CREATED, Json(term)))
 }
 
-/// Close a plain workspace shell terminal.
+/// End a shell.
 #[utoipa::path(
     delete,
     path = "/v1/shells/{id}",
     tag = "terminals",
-    params(("id" = String, Path, description = "Shell terminal id")),
+    params(("id" = String, Path, description = "Shell id")),
     responses(
         (status = 204, description = "Closed"),
-        (status = 400, body = ErrorBody),
-        (status = 404, body = ErrorBody)
+        (status = 404, body = ErrorBody),
+        (status = 503, body = ErrorBody)
     )
 )]
 pub async fn close_shell(
-    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    state.sessions.close_shell(&id).await?;
+    rt.shells.close(&id).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A shell's screen and output, live (WebSocket).
+///
+/// Server frames are JSON `ShellFrame`s: first a `snapshot` that repaints the
+/// screen at its size, then `output`, and `exited` when the shell ends.
+/// Client frames are JSON too: `{"type":"input","data_b64":…}` types bytes,
+/// `{"type":"resize","cols":…,"rows":…}` resizes. Nothing is recorded.
+#[utoipa::path(
+    get,
+    path = "/v1/shells/{id}/stream",
+    tag = "terminals",
+    params(("id" = String, Path, description = "Shell id")),
+    responses(
+        (status = 101, description = "Switching to WebSocket; each frame is a ShellFrame",
+            body = quark_systems::ShellFrame),
+        (status = 404, body = ErrorBody),
+        (status = 503, body = ErrorBody)
+    )
+)]
+pub async fn stream_shell(
+    ws: axum::extract::ws::WebSocketUpgrade,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    Path(id): Path<String>,
+) -> Result<axum::response::Response, ApiError> {
+    let (session, size, output) = rt.shells.attach(&id).await?;
+    Ok(ws.on_upgrade(move |socket| async move {
+        if let Err(e) = run_shell_stream(socket, rt, session, size, output).await {
+            tracing::debug!(error = %e, "shell stream closed");
+        }
+    }))
+}
+
+async fn run_shell_stream(
+    mut socket: axum::extract::ws::WebSocket,
+    rt: Arc<DaemonRuntime>,
+    session: quark_core::session::SessionId,
+    size: quark_core::session::TermSize,
+    mut output: Box<dyn quark_core::session::OutputStream>,
+) -> anyhow::Result<()> {
+    use axum::extract::ws::Message;
+    use quark_core::session::{Output, TermSize};
+    use quark_systems::{ShellFrame, ShellInput};
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let send = |frame: ShellFrame| -> anyhow::Result<Message> {
+        Ok(Message::Text(serde_json::to_string(&frame)?.into()))
+    };
+    let mut first = true;
+    loop {
+        tokio::select! {
+            out = output.next() => match out {
+                Some(Output::Bytes { data }) => {
+                    let data_b64 = b64.encode(&data);
+                    let frame = if std::mem::take(&mut first) {
+                        ShellFrame::Snapshot { data_b64, cols: size.cols, rows: size.rows }
+                    } else {
+                        ShellFrame::Output { data_b64 }
+                    };
+                    socket.send(send(frame)?).await?;
+                }
+                Some(Output::Exited { code }) => {
+                    socket.send(send(ShellFrame::Exited { code })?).await?;
+                    return Ok(());
+                }
+                None => return Ok(()),
+            },
+            incoming = socket.recv() => match incoming {
+                None | Some(Err(_)) | Some(Ok(Message::Close(_))) => return Ok(()),
+                Some(Ok(Message::Text(text))) => match serde_json::from_str::<ShellInput>(&text) {
+                    Ok(ShellInput::Input { data_b64 }) => {
+                        let bytes = b64.decode(data_b64.as_bytes())?;
+                        rt.activity.record_activity();
+                        rt.shells.input(&session, &bytes).await?;
+                    }
+                    Ok(ShellInput::Resize { cols, rows }) => {
+                        if cols > 0 && rows > 0 {
+                            rt.shells.resize(&session, TermSize { cols, rows }).await?;
+                        }
+                    }
+                    Err(e) => tracing::debug!(error = %e, "ignoring a shell frame"),
+                },
+                Some(Ok(_)) => {}
+            },
+        }
+    }
 }
 
 /// Type raw bytes into a terminal.
@@ -231,6 +354,7 @@ pub async fn snapshot(
         list_shells,
         create_shell,
         close_shell,
+        stream_shell,
         input,
         resize,
         snapshot
@@ -240,6 +364,8 @@ pub async fn snapshot(
         quark_systems::TerminalChunkKind,
         quark_systems::TerminalOutput,
         quark_systems::CreateShell,
+        quark_systems::ShellFrame,
+        quark_systems::ShellInput,
     ))
 )]
 pub(super) struct Api;
@@ -255,10 +381,14 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/terminals/{id}/snapshot", post(snapshot))
 }
 
-/// Plain workspace shells are available on local and hosted workspace daemons.
+/// Plain shells are served by local and hosted workspace daemons, not cores.
 pub(super) fn shell_router() -> axum::Router<AppState> {
     use axum::routing::{delete, get};
     axum::Router::new()
-        .route("/v1/shells", get(list_shells).post(create_shell))
+        .route(
+            "/v1/projects/{id}/shells",
+            get(list_shells).post(create_shell),
+        )
         .route("/v1/shells/{id}", delete(close_shell))
+        .route("/v1/shells/{id}/stream", get(stream_shell))
 }

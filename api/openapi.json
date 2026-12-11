@@ -6337,6 +6337,131 @@
         }
       }
     },
+    "/v1/projects/{id}/shells": {
+      "get": {
+        "tags": [
+          "terminals"
+        ],
+        "summary": "A Project's plain shells for the terminal drawer, oldest first.",
+        "operationId": "list_shells",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Terminal"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "terminals"
+        ],
+        "summary": "Open a login shell for a Project, in `cwd` or the Project's workspace.",
+        "description": "Its output is not recorded: watch it on `GET /v1/shells/{id}/stream`.",
+        "operationId": "create_shell",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CreateShell"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Terminal"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/side-chats": {
       "get": {
         "tags": [
@@ -7770,61 +7895,29 @@
         }
       }
     },
-    "/v1/shells": {
-      "get": {
+    "/v1/shells/{id}": {
+      "delete": {
         "tags": [
           "terminals"
         ],
-        "summary": "List plain workspace shell terminals (Q5).",
-        "operationId": "list_shells",
-        "responses": {
-          "200": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/Terminal"
-                  }
-                }
-              }
+        "summary": "End a shell.",
+        "operationId": "close_shell",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Shell id",
+            "required": true,
+            "schema": {
+              "type": "string"
             }
           }
-        }
-      },
-      "post": {
-        "tags": [
-          "terminals"
         ],
-        "summary": "Open a new plain workspace shell terminal on the private tmux server (Q5).",
-        "operationId": "create_shell",
-        "requestBody": {
-          "content": {
-            "application/json": {
-              "schema": {
-                "oneOf": [
-                  {
-                    "$ref": "#/components/schemas/CreateShell"
-                  },
-                  {
-                    "type": "null"
-                  }
-                ]
-              }
-            }
-          }
-        },
         "responses": {
-          "201": {
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Terminal"
-                }
-              }
-            }
+          "204": {
+            "description": "Closed"
           },
-          "400": {
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -7845,18 +7938,19 @@
         }
       }
     },
-    "/v1/shells/{id}": {
-      "delete": {
+    "/v1/shells/{id}/stream": {
+      "get": {
         "tags": [
           "terminals"
         ],
-        "summary": "Close a plain workspace shell terminal.",
-        "operationId": "close_shell",
+        "summary": "A shell's screen and output, live (WebSocket).",
+        "description": "Server frames are JSON `ShellFrame`s: first a `snapshot` that repaints the\nscreen at its size, then `output`, and `exited` when the shell ends.\nClient frames are JSON too: `{\"type\":\"input\",\"data_b64\":…}` types bytes,\n`{\"type\":\"resize\",\"cols\":…,\"rows\":…}` resizes. Nothing is recorded.",
+        "operationId": "stream_shell",
         "parameters": [
           {
             "name": "id",
             "in": "path",
-            "description": "Shell terminal id",
+            "description": "Shell id",
             "required": true,
             "schema": {
               "type": "string"
@@ -7864,10 +7958,17 @@
           }
         ],
         "responses": {
-          "204": {
-            "description": "Closed"
+          "101": {
+            "description": "Switching to WebSocket; each frame is a ShellFrame",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ShellFrame"
+                }
+              }
+            }
           },
-          "400": {
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -7876,7 +7977,7 @@
               }
             }
           },
-          "404": {
+          "503": {
             "content": {
               "application/json": {
                 "schema": {
@@ -11980,14 +12081,14 @@
       },
       "CreateShell": {
         "type": "object",
-        "description": "Request to open a plain workspace shell terminal.",
+        "description": "Request to open a Project's plain shell.",
         "properties": {
           "cwd": {
             "type": [
               "string",
               "null"
             ],
-            "description": "Optional working directory. Defaults to the user's home directory."
+            "description": "Working directory; the Project's workspace when left out."
           },
           "title": {
             "type": [
@@ -18171,6 +18272,133 @@
           "error"
         ]
       },
+      "ShellFrame": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "The screen, repainted at `cols` x `rows`; always the first frame.",
+            "required": [
+              "data_b64",
+              "cols",
+              "rows",
+              "type"
+            ],
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "data_b64": {
+                "type": "string"
+              },
+              "rows": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "snapshot"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "Output after the snapshot.",
+            "required": [
+              "data_b64",
+              "type"
+            ],
+            "properties": {
+              "data_b64": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "output"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "description": "The shell ended; the stream closes.",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "code": {
+                "type": [
+                  "integer",
+                  "null"
+                ],
+                "format": "int32"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "exited"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A frame of `GET /v1/shells/{id}/stream`, server to client."
+      },
+      "ShellInput": {
+        "oneOf": [
+          {
+            "type": "object",
+            "description": "Bytes typed or pasted.",
+            "required": [
+              "data_b64",
+              "type"
+            ],
+            "properties": {
+              "data_b64": {
+                "type": "string"
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "input"
+                ]
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": [
+              "cols",
+              "rows",
+              "type"
+            ],
+            "properties": {
+              "cols": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "rows": {
+                "type": "integer",
+                "format": "int32",
+                "minimum": 0
+              },
+              "type": {
+                "type": "string",
+                "enum": [
+                  "resize"
+                ]
+              }
+            }
+          }
+        ],
+        "description": "A frame of `GET /v1/shells/{id}/stream`, client to server."
+      },
       "SideChat": {
         "type": "object",
         "description": "One side chat.",
@@ -19369,7 +19597,7 @@
       },
       "Terminal": {
         "type": "object",
-        "description": "A live terminal: one session pane the daemon streams as `worker.output`.",
+        "description": "A live terminal: a worker's or coordinator's session, streamed as\n`worker.output`, or a Project's plain shell, streamed on its own.",
         "required": [
           "id",
           "project_id",

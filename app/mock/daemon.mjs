@@ -62,6 +62,7 @@ const withApplied = (rule) => ({ applied: [...decisions.values()].filter((d) => 
 const chats = new Map(); // project id -> ChatMessage[]
 const transcripts = new Map(); // task id -> TranscriptEntry[]
 const terms = new Map(); // task id -> { cols, rows, screen: string, line: string }
+const shells = new Map(); // shell id -> { project, term, screen }
 const diffOf = new Map(); // task id -> unified diff text
 const pulls = new Map(); // PR id -> PullRequest
 // Each PR's comments on the forge (PrComment[]), as quarkd syncs them (quark-ual): on the conversation,
@@ -1856,6 +1857,21 @@ const server = http.createServer(async (req, res) => {
     const all = url.searchParams.get("include_archived") === "true";
     return send(res, 200, [...projects.values()].filter((x) => all || !x.archived_at));
   }
+  // A Project's plain shells, as quarkd runs them in quark-ptyd. Output streams on the shell's own socket.
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/shells$/))) {
+    const pid = decodeURIComponent(r[1]);
+    if (!projects.has(pid)) return send(res, 404, { error: "no such project" });
+    if (req.method === "GET") return send(res, 200, [...shells.values()].filter((x) => x.project === pid).map((x) => x.term));
+    if (req.method === "POST") {
+      const id = "shell-" + hex40().slice(0, 12);
+      const term = { id, project_id: pid, role: "shell", task_id: null, title: "zsh", cols: 120, rows: 30 };
+      shells.set(id, { project: pid, term, screen: "$ " });
+      return send(res, 201, term);
+    }
+  }
+  if ((r = m(/^\/v1\/shells\/([^/]+)$/)) && req.method === "DELETE") {
+    return shells.delete(decodeURIComponent(r[1])) ? send(res, 204) : send(res, 404, { error: "no such shell" });
+  }
   if (p === "/v1/imports/firstmate" && req.method === "POST") {
     const b = await readJson(req);
     const out = b ? importFirstmate(b) : { error: "body must be JSON" };
@@ -3233,6 +3249,23 @@ const server = http.createServer(async (req, res) => {
 const wss = new WebSocketServer({ noServer: true });
 server.on("upgrade", (req, socket, head) => {
   const url = new URL(req.url, "http://x");
+  const sh = /^\/v1\/shells\/([^/]+)\/stream$/.exec(url.pathname);
+  if (sh) {
+    const shell = shells.get(decodeURIComponent(sh[1]));
+    if (!shell) return socket.destroy();
+    // Like quarkd: a repaint first, then output; input is echoed back as a shell would.
+    return wss.handleUpgrade(req, socket, head, (ws) => {
+      const b64 = (t) => Buffer.from(t).toString("base64");
+      ws.send(JSON.stringify({ type: "snapshot", data_b64: b64(shell.screen), cols: 120, rows: 30 }));
+      ws.on("message", (raw) => {
+        let f; try { f = JSON.parse(String(raw)); } catch { return; }
+        if (f.type !== "input") return;
+        const text = Buffer.from(f.data_b64, "base64").toString().replace(/\r/g, "\r\n");
+        shell.screen += text;
+        ws.send(JSON.stringify({ type: "output", data_b64: b64(text) }));
+      });
+    });
+  }
   if (url.pathname !== "/v1/events") return socket.destroy();
   wss.handleUpgrade(req, socket, head, (ws) => {
     const c = url.searchParams.get("cursor");
