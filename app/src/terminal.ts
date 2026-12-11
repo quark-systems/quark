@@ -126,6 +126,7 @@ async function open(h: TermHandle) {
   h.adapter = adapter;
   adapter.setInput(h.typing);
   adapter.fit();
+  if (h.typing) adapter.focus();
   setStatus(h, "live");
 }
 
@@ -154,4 +155,17 @@ export function terminalText(id: string): string | null {
 export function attach(h: TermHandle, container: HTMLElement) {
   if (h.host.parentElement !== container) container.appendChild(h.host);
   h.adapter?.fit();
+}
+
+/** Mounts terminal `id` into `container` with resize tracking and returns handle + unmount cleanup. */
+export function mountTerminal(id: string, container: HTMLElement, opts?: { typing?: boolean }): { handle: TermHandle; unmount: () => void } {
+  const handle = getTerm(id);
+  if (opts?.typing !== undefined) setTyping(handle, opts.typing);
+  attach(handle, container);
+  const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => handle.adapter?.fit()) : null;
+  ro?.observe(container);
+  return {
+    handle,
+    unmount: () => { ro?.disconnect(); },
+  };
 }

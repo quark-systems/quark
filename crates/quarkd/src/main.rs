@@ -302,6 +302,44 @@ struct ServeArgs {
     /// User-level memory directory, shared by every Project [default: <home>/memory]
     #[arg(long, env = "QUARK_USER_MEMORY")]
     user_memory: Option<PathBuf>,
+    /// Extra allowed `Origin` headers on the loopback listener (comma-separated or repeated).
+    #[arg(
+        long = "allow-origin",
+        env = "QUARKD_ALLOW_ORIGINS",
+        value_delimiter = ','
+    )]
+    allow_origins: Vec<String>,
+    /// Optional non-loopback address to serve the web app and browser `/v1` API
+    /// (without `/v1/worker/*`, `/v1/coordinator/*`, or internal probes).
+    #[arg(long, env = "QUARKD_HOSTED_LISTEN")]
+    hosted_listen: Option<SocketAddr>,
+    /// Directory containing the built web app (`app/dist`), served by `--hosted-listen`.
+    #[arg(long, env = "QUARKD_WEB_DIR")]
+    web_dir: Option<PathBuf>,
+    /// Run in hosted workspace mode (auto-enabled when `--hosted-listen` is set).
+    #[arg(long, env = "QUARKD_HOSTED", default_value_t = false)]
+    hosted: bool,
+    /// Disable local Keychain secret storage (default: true when hosted or off macOS).
+    #[arg(long, env = "QUARKD_DISABLE_KEYCHAIN")]
+    disable_keychain: Option<bool>,
+    /// Disable the loopback HTML artifact preview sandbox (default: true when hosted).
+    #[arg(long, env = "QUARKD_DISABLE_SANDBOX")]
+    disable_sandbox: Option<bool>,
+    /// Disable the self-updater UI (default: true when hosted).
+    #[arg(long, env = "QUARKD_DISABLE_UPDATES")]
+    disable_updates: Option<bool>,
+    /// Disable the remote Worker Hosts UI (default: true when hosted).
+    #[arg(long, env = "QUARKD_DISABLE_HOSTS")]
+    disable_hosts: Option<bool>,
+    /// Disable the local Import Projects UI (default: true when hosted).
+    #[arg(long, env = "QUARKD_DISABLE_IMPORT")]
+    disable_import: Option<bool>,
+    /// Platform URL to link failed GitHub auth checks to in hosted mode.
+    #[arg(long, env = "QUARKD_GITHUB_CONNECT_URL")]
+    github_connect_url: Option<String>,
+    /// URL template for "Open in VS Code / VSCodium" (`{path}` placeholder; empty disables).
+    #[arg(long, env = "QUARKD_EDITOR_URL")]
+    editor_url: Option<String>,
     /// `local` (the default: loopback only, no tokens) or `core`: also serve
     /// a public API that takes tokens from the control plane, and keep
     /// secrets in Secrets Manager (docs/engine/remote-core.md).
@@ -538,6 +576,17 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                 tmux: args.tmux,
                 quota_refresh_interval: Duration::from_secs(args.quota_refresh_secs.max(30)),
                 user_memory: args.user_memory,
+                allow_origins: args.allow_origins,
+                hosted_listen: args.hosted_listen,
+                web_dir: args.web_dir,
+                hosted: args.hosted,
+                disable_keychain: args.disable_keychain,
+                disable_sandbox: args.disable_sandbox,
+                disable_updates: args.disable_updates,
+                disable_hosts: args.disable_hosts,
+                disable_import: args.disable_import,
+                github_connect_url: args.github_connect_url,
+                editor_url_template: args.editor_url,
                 remote,
             };
             quarkd::serve(config, args.engine).await

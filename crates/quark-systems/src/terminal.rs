@@ -11,6 +11,19 @@ pub enum TerminalRole {
     Coordinator,
     /// A task's worker session. Its terminal id is the task id.
     Worker,
+    /// A plain workspace shell terminal (e.g. for agent login and everyday shell tasks).
+    Shell,
+}
+
+/// Request to open a plain workspace shell terminal.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct CreateShell {
+    /// Optional working directory. Defaults to the user's home directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Optional display title for the shell tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// A live terminal: one session pane the daemon streams as `worker.output`.

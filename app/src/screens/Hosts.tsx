@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { api, HostView, HostsView, NotAvailable, remoteConnection } from "../api";
 import { href } from "../nav";
+import { isPaused, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { Spark } from "../components/hosts/Spark";
@@ -15,18 +16,23 @@ const WINDOWS = [1, 6, 24, 48] as const;
 const REFRESH_MS = 30_000;
 
 export function Hosts() {
+  const paused = useStore((s) => s.asleep || s.authExpired);
   const [hours, setHours] = useState<number>(6);
   const [v, setV] = useState<HostsView | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
+    if (paused) return;
     let live = true;
-    const load = () => api.hosts(hours).then((r) => { if (live) { setV(r); setErr(null); } })
-      .catch((e) => { if (!live) return; if (e instanceof NotAvailable) setUnavailable(true); else setErr(errText(e)); });
+    const load = () => {
+      if (isPaused()) return;
+      api.hosts(hours).then((r) => { if (live) { setV(r); setErr(null); } })
+        .catch((e) => { if (!live) return; if (e instanceof NotAvailable) setUnavailable(true); else setErr(errText(e)); });
+    };
     void load();
     const t = setInterval(load, REFRESH_MS);
     return () => { live = false; clearInterval(t); };
-  }, [hours]);
+  }, [hours, paused]);
   return (
     <>
       <div className="header">

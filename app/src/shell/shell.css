@@ -215,3 +215,92 @@ button.since-item { width: 100%; font: inherit; text-align: left; cursor: pointe
 .updates h2 { font-size: 13px; margin: 0; }
 .updates label { display: flex; gap: 6px; align-items: center; }
 .since.activity-panel { gap: 12px; overflow: hidden; }
+
+/* Main stage and top-right terminal drawer toggle. */
+.main-stage { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.main-stage > .header,
+.main-stage > .project-header,
+.main-stage > .library-all > .library-all-head { padding-right: 52px; }
+
+.shell-toggle { position: absolute; top: 5px; right: 12px; z-index: 20; }
+.main-stage:has(> .project-header) .shell-toggle { top: 11px; }
+.shell-toggle.on { color: var(--fg); background: var(--selection-strong); }
+
+/* Hosted auth-expired and workspace-asleep banners. */
+.session-banner {
+  display: flex; align-items: center; gap: 10px;
+  padding: 8px 14px; border-bottom: 1px solid var(--line);
+  background: var(--surface-2); font-size: 13px; color: var(--fg);
+}
+.session-banner .spacer { flex: 1; }
+.session-banner.auth-expired {
+  background: color-mix(in srgb, var(--tone-failed) 14%, var(--surface-1));
+  border-bottom-color: color-mix(in srgb, var(--tone-failed) 40%, transparent);
+}
+.session-banner.workspace-asleep {
+  background: color-mix(in srgb, var(--tone-needs-you) 12%, var(--surface-1));
+  border-bottom-color: color-mix(in srgb, var(--tone-needs-you) 35%, transparent);
+}
+
+/* Collapsible bottom shell terminal panel (Q5). */
+.shell-panel {
+  flex: none; min-height: 140px; display: flex; flex-direction: column;
+  border-top: 1px solid var(--line-2); background: var(--background);
+}
+.shell-resize { flex: none; height: 5px; cursor: ns-resize; background: transparent; }
+.shell-resize:hover { background: var(--accent-soft); }
+.shell-bar {
+  flex: none; display: flex; align-items: center; gap: 8px;
+  min-height: 34px; padding: 0 8px;
+  border-bottom: 1px solid var(--line); background: var(--surface-1);
+}
+.shell-tabs {
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 2px;
+  overflow-x: auto; scrollbar-width: none;
+}
+.shell-tab {
+  display: inline-flex; align-items: center; max-width: 200px; min-width: 80px;
+  height: 26px; border-radius: var(--radius-s); color: var(--fg-dim);
+}
+.shell-tab:hover { background: var(--selection-subtle); color: var(--fg); }
+.shell-tab.on { background: var(--selection-strong); color: var(--fg); }
+.shell-tab-btn {
+  flex: 1; min-width: 0; height: 100%; display: inline-flex; align-items: center; gap: 6px;
+  padding: 0 4px 0 8px; border: 0; background: none; color: inherit; font: 12px var(--sans); cursor: pointer;
+}
+.shell-tab-icon { font-size: 11px; color: var(--fg-faint); flex: none; }
+.shell-tab-close, .shell-add, .shell-hide {
+  flex: none; width: 22px; height: 22px; display: inline-flex; align-items: center; justify-content: center;
+  border: 0; border-radius: var(--radius-s); background: none; color: var(--fg-faint); font: 14px/1 var(--sans); cursor: pointer;
+}
+.shell-tab-close:hover, .shell-add:hover, .shell-hide:hover { background: var(--selection-hover); color: var(--fg); }
+.shell-add:disabled { opacity: .45; cursor: default; }
+.shell-actions { flex: none; display: inline-flex; align-items: center; gap: 8px; font-size: 12px; }
+.shell-body { flex: 1; min-height: 0; display: flex; flex-direction: column; position: relative; }
+.shell-term { flex: 1; min-height: 0; padding: 4px 6px; }
+.shell-term .term-host { width: 100%; height: 100%; }
+.shell-empty {
+  flex: 1; display: flex; align-items: center; justify-content: center; gap: 10px;
+  font-size: 13px; color: var(--fg-dim);
+}
+
+/* Split button for "Open <folder> in <App>" in the project header. */
+.ph-open-in { gap: 5px; }
+.ph-split {
+  flex: none; display: inline-flex; align-items: center;
+  border: 1px solid var(--line-2); border-radius: var(--radius-s);
+  background: var(--surface-1); overflow: hidden;
+}
+.ph-split-main, .ph-split-more {
+  height: 28px; display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+  border: 0; background: transparent; color: var(--fg-dim);
+  font: 13px/1 var(--sans); cursor: pointer;
+}
+.ph-split-main { padding: 0 8px 0 10px; text-decoration: none; }
+/* The folder the button opens, cut short so a long repository name cannot crowd the tabs. */
+.ph-open-folder { max-width: 160px; color: var(--fg); }
+.ph-split-more {
+  width: 24px; padding: 0;
+  border-left: 1px solid var(--line);
+}
+.ph-split-main:hover, .ph-split-more:hover { background: var(--selection-subtle); color: var(--fg); }

@@ -156,6 +156,12 @@ pub struct Generation {
     /// When it was launched.
     #[serde(default)]
     pub started_at: Option<SystemTime>,
+    /// Whether the worker is currently inside a harness turn.
+    #[serde(default)]
+    pub in_turn: bool,
+    /// When the worker last started, ended, or reported turn activity.
+    #[serde(default)]
+    pub last_turn_at: Option<SystemTime>,
 }
 
 impl Generation {
@@ -267,6 +273,8 @@ impl Worker {
                     effort,
                     exited: None,
                     started_at: Some(at),
+                    in_turn: false,
+                    last_turn_at: None,
                 });
             }
             SupervisorEvent::Steer { id, text } => {
@@ -310,6 +318,7 @@ impl Worker {
             SupervisorEvent::Exited { generation, code } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.exited = Some(code);
+                    g.in_turn = false;
                 }
             }
             SupervisorEvent::Parked { generation, .. } => {
@@ -382,6 +391,25 @@ impl Fleet {
         found.sort_by_key(|w| w.current.as_ref().is_some_and(|g| g.exited.is_none()));
         found.last().map(|w| (*w).clone())
     }
+
+    /// Whether any non-released worker has a live generation currently in a turn.
+    pub fn any_in_turn(&self) -> bool {
+        self.lock().workers.values().any(|w| {
+            !w.is_released()
+                && w.current
+                    .as_ref()
+                    .is_some_and(|g| g.exited.is_none() && g.in_turn)
+        })
+    }
+
+    /// Most recent turn activity across workers' current generations, if any.
+    pub fn last_turn_at(&self) -> Option<SystemTime> {
+        self.lock()
+            .workers
+            .values()
+            .filter_map(|w| w.current.as_ref().and_then(|g| g.last_turn_at))
+            .max()
+    }
 }
 
 #[async_trait]
@@ -404,6 +432,36 @@ impl ReadModel for Fleet {
                 if let Some(w) = inner.workers.get_mut(&key) {
                     for s in &mut w.steers {
                         s.acknowledge(&env.generation, event.seq, at, &env.message);
+                    }
+                    if let Some(g) = w
+                        .current
+                        .as_mut()
+                        .filter(|g| g.id == env.generation && g.exited.is_none())
+                    {
+                        match &env.message {
+                            WorkerMessage::Signal { signal } if signal == "busy" => {
+                                g.in_turn = true;
+                                g.last_turn_at = Some(at);
+                            }
+                            WorkerMessage::Signal { signal } if signal == "turn_end" => {
+                                g.in_turn = false;
+                                g.last_turn_at = Some(at);
+                            }
+                            WorkerMessage::Done { .. } => {
+                                g.in_turn = false;
+                                g.last_turn_at = Some(at);
+                            }
+                            WorkerMessage::Report { state, .. } => {
+                                if matches!(
+                                    state.to_ascii_lowercase().as_str(),
+                                    "blocked" | "failed"
+                                ) {
+                                    g.in_turn = false;
+                                }
+                                g.last_turn_at = Some(at);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -490,4 +548,314 @@ impl TaskDirectory for Fleet {
 /// Whether `event` is one the supervisor turns into a task transition.
 pub(crate) fn is_worker_message(event: &Event) -> bool {
     event.kind.as_str() == kinds::WORKER
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    use quark_core::isolation::{IsolationMode, Policy};
+    use quark_core::worker::Transport;
+    use quark_core::{HostId, NewEvent};
+
+    fn sys_ts(unix_secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(unix_secs)
+    }
+
+    fn supervisor_event(seq: u64, task: &str, at: SystemTime, ev: SupervisorEvent) -> Event {
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from(task)),
+            ev.kind(),
+            &ev,
+        )
+        .unwrap()
+        .with_seq(Seq(seq));
+        e.ts = at.into();
+        e
+    }
+
+    fn worker_event(
+        seq: u64,
+        task: &str,
+        generation: &str,
+        at: SystemTime,
+        message: WorkerMessage,
+    ) -> Event {
+        let env = WorkerEnvelope {
+            task: TaskId::from(task),
+            generation: generation.into(),
+            via: Transport::Hook,
+            message,
+        };
+        let mut e = NewEvent::typed(
+            HostId::from("h"),
+            ProjectId::from("p"),
+            Some(TaskId::from(task)),
+            kinds::WORKER,
+            &env,
+        )
+        .unwrap()
+        .with_seq(Seq(seq));
+        e.ts = at.into();
+        e
+    }
+
+    fn assign_and_launch(
+        task: &str,
+        generation: &str,
+        seq_base: u64,
+        at: SystemTime,
+    ) -> [Event; 2] {
+        [
+            supervisor_event(
+                seq_base,
+                task,
+                at,
+                SupervisorEvent::Assigned {
+                    assignment: Assignment {
+                        title: task.into(),
+                        brief: "do it".into(),
+                        repo: PathBuf::from("/tmp/repo"),
+                        branch: format!("quark/{task}"),
+                        base: None,
+                        harness: "codex".into(),
+                        model: None,
+                        effort: None,
+                        isolation: IsolationMode::Native,
+                        policy: Policy::default(),
+                        env: BTreeMap::new(),
+                        host: None,
+                    },
+                },
+            ),
+            supervisor_event(
+                seq_base + 1,
+                task,
+                at,
+                SupervisorEvent::Launched {
+                    generation: generation.into(),
+                    session: SessionId(format!("s-{task}-{generation}")),
+                    backend: "tmux".into(),
+                    cause: Cause::Spawn,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                },
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn turn_tracking_tracks_signals_reports_and_exits() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), None);
+
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        // Newly launched / idle worker is not in a turn and has no turn timestamp yet.
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), None);
+
+        // Stale generation signal is ignored.
+        fleet
+            .apply(&worker_event(
+                3,
+                "t1",
+                "g0",
+                sys_ts(110),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), None);
+
+        // Busy starts a turn and updates last_turn_at.
+        fleet
+            .apply(&worker_event(
+                4,
+                "t1",
+                "g1",
+                sys_ts(120),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(120)));
+
+        // Working report updates last_turn_at without ending the turn.
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(125),
+                WorkerMessage::Report {
+                    state: "working".into(),
+                    note: "still going".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(125)));
+
+        // turn_end clears in_turn and updates last_turn_at.
+        fleet
+            .apply(&worker_event(
+                6,
+                "t1",
+                "g1",
+                sys_ts(130),
+                WorkerMessage::Signal {
+                    signal: "turn_end".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(130)));
+
+        // Busy again, then Exited clears in_turn.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(140),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        fleet
+            .apply(&supervisor_event(
+                8,
+                "t1",
+                sys_ts(145),
+                SupervisorEvent::Exited {
+                    generation: "g1".into(),
+                    code: Some(0),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(140)));
+    }
+
+    #[tokio::test]
+    async fn turn_tracking_handles_done_blocked_and_released_workers() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        for ev in assign_and_launch("t2", "g1", 3, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+
+        fleet
+            .apply(&worker_event(
+                5,
+                "t1",
+                "g1",
+                sys_ts(200),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        fleet
+            .apply(&worker_event(
+                6,
+                "t2",
+                "g1",
+                sys_ts(210),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(210)));
+
+        // Done ends t1's turn, but t2 is still in a turn.
+        fleet
+            .apply(&worker_event(
+                7,
+                "t1",
+                "g1",
+                sys_ts(220),
+                WorkerMessage::Done {
+                    summary: "finished".into(),
+                    pull_request: None,
+                    more_pull_requests: Vec::new(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(220)));
+
+        // Blocked report ends t2's turn.
+        fleet
+            .apply(&worker_event(
+                8,
+                "t2",
+                "g1",
+                sys_ts(230),
+                WorkerMessage::Report {
+                    state: "blocked".into(),
+                    note: "need input".into(),
+                    key: None,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+        assert_eq!(fleet.last_turn_at(), Some(sys_ts(230)));
+
+        // A released worker is ignored by any_in_turn.
+        fleet
+            .apply(&worker_event(
+                9,
+                "t1",
+                "g1",
+                sys_ts(240),
+                WorkerMessage::Signal {
+                    signal: "busy".into(),
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(fleet.any_in_turn());
+        fleet
+            .apply(&supervisor_event(
+                10,
+                "t1",
+                sys_ts(245),
+                SupervisorEvent::Released {
+                    outcome: ReturnOutcome::Returned,
+                },
+            ))
+            .await
+            .unwrap();
+        assert!(!fleet.any_in_turn());
+    }
 }

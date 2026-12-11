@@ -2,8 +2,10 @@
 //! reviews, review comments routed to the owning worker, and merges through
 //! the engine's guarded merge path.
 
+use std::sync::Arc;
+
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
@@ -283,6 +285,7 @@ pub fn worker_message(url: &str, c: &PullRequestComment) -> String {
 /// Dispatches `POST /v1/pull-requests/{id}:<action>`.
 pub async fn action(
     state: State<AppState>,
+    rt: Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(target): Path<String>,
     body: Bytes,
 ) -> Result<Json<PullRequest>, ApiError> {
@@ -302,6 +305,7 @@ pub async fn action(
                     ApiError::invalid(format!("invalid merge body: {e}"))
                 })?))
             };
+            let _op = rt.activity.begin_op();
             merge(state, Path(id.to_string()), input).await
         }
         "close" => close(state, Path(id.to_string())).await,

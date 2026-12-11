@@ -1,6 +1,6 @@
 // Projects and daemon health.
 
-import { enc, req } from "./client";
+import { enc, req, WAKE_HEADER } from "./client";
 
 export interface AgentConfig {
   harness: string; model?: string | null; effort?: string | null;
@@ -47,6 +47,15 @@ export interface CreateProject {
   name: string; goal?: string | null; workspace_path?: string | null;
   repos?: RepoSource[]; agent_config?: AgentConfig; dispatch_preset?: DispatchPreset; delivery?: DeliveryPolicy;
 }
+export interface Capabilities {
+  keychain: boolean;
+  sandbox: boolean;
+  updates: boolean;
+  hosts: boolean;
+  import: boolean;
+  editor_url_template?: string | null;
+}
+
 export interface Health {
   status: string; version: string; engine: string; last_seq: number;
   /** The `/v1` contract version; daemons from before it existed speak 1. */
@@ -55,6 +64,12 @@ export interface Health {
   api_min?: number;
   /** Optional capabilities (quark_systems::FEATURES); missing on daemons before 0.1.1. */
   features?: string[];
+  /** Unique daemon instance id; changes when the workspace behind an origin switches or daemon restarts. */
+  instance_id?: string;
+  /** Whether quarkd is serving behind a hosted listener. */
+  hosted?: boolean;
+  /** Feature capabilities advertised by the daemon. */
+  capabilities?: Capabilities;
 }
 
 export const projectsApi = {
@@ -62,7 +77,8 @@ export const projectsApi = {
   attach: (pid: string, file: Blob, name: string) =>
     req<Attachment>("POST", `/v1/projects/${enc(pid)}/attachments?name=${enc(name)}`, file),
   forgeRepositories: (refresh = false) => req<ForgeRepository[]>("GET", `/v1/forge/repositories${refresh ? "?refresh=true" : ""}`),
-  health: () => req<Health>("GET", "/v1/health"),
+  health: (opts?: { wake?: boolean }) =>
+    req<Health>("GET", "/v1/health", undefined, false, opts?.wake ? { [WAKE_HEADER]: "1" } : undefined),
   /** Every project, archived ones too; screens hide those with `archived_at`. */
   projects: () => req<Project[]>("GET", "/v1/projects?include_archived=true"),
   project: (id: string) => req<Project>("GET", `/v1/projects/${enc(id)}`),

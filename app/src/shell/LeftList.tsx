@@ -4,7 +4,7 @@
 import React, { useMemo, useState } from "react";
 import { href, Route, useRoute } from "../nav";
 import { api } from "../api";
-import { setCollections, useStore } from "../store";
+import { setCollections, useCapabilities, useStore } from "../store";
 import { CountBadge, Icon, Menu, MenuGroup, ProjectMark, Row, TextInput } from "../ui";
 import { useLabels } from "../persona";
 import { leftListGroups, ProjectGroup, visibleProjects } from "./groups";
@@ -26,6 +26,7 @@ export function LeftList({ mod }: { mod: string }) {
   const groups = useMemo(() => leftListGroups(visibleProjects(projects, showHidden), tasks, decisions), [projects, tasks, decisions, showHidden]);
   const openPrs = useStore((s) => Object.values(s.pullRequests).filter((p) => p.state === "open" || p.state === "draft").length);
   const collections = useStore((s) => s.collections);
+  const caps = useCapabilities();
   const byCollection = useGroupByCollection();
   const grouped = byCollection && collections.length > 0;
   const sections = useMemo(() => collectionSections(collections, groups), [collections, groups]);
@@ -74,8 +75,10 @@ export function LeftList({ mod }: { mod: string }) {
       <div className="ll-foot">
         <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title="Accounts"
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" /></svg>} />
-        <Row href={href({ name: "hosts" })} current={route.name === "hosts"} testid="nav-hosts" title="Hosts"
-          lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /></svg>} />
+        {caps.hosts && (
+          <Row href={href({ name: "hosts" })} current={route.name === "hosts"} testid="nav-hosts" title="Hosts"
+            lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="4" width="18" height="7" rx="2" /><rect x="3" y="13" width="18" height="7" rx="2" /></svg>} />
+        )}
       </div>
     </nav>
   );

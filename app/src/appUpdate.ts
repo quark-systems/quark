@@ -1,8 +1,9 @@
 // What the app shows about Quark updates: the banner above every screen, the Updates
 // screen's summary line, and the shared copy of GET /v1/update both read. quarkd owns
 // updates (crates/quarkd/src/update.rs); the app only reports and asks.
-import { useSyncExternalStore } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 import { api, NotAvailable, type UpdateStatus } from "./api";
+import { effectiveCapabilities, getState, isPaused, useStore } from "./store";
 import type { Tone } from "./ui/tone";
 
 export interface UpdateBanner {
@@ -73,23 +74,51 @@ export function setUpdateStatus(s: UpdateStatus | null) {
   schedule(s?.state === "installing" || s?.state === "checking" || s?.state === "downloading" ? 3_000 : 300_000);
 }
 
+function updatesEnabled(): boolean {
+  const h = getState().health;
+  return h !== null && effectiveCapabilities(h).updates;
+}
+
+function clearTimer() {
+  if (timer) {
+    clearTimeout(timer);
+    timer = undefined;
+  }
+}
+
 function schedule(ms: number) {
-  if (timer) clearTimeout(timer);
+  clearTimer();
+  if (!updatesEnabled() || isPaused()) return;
   timer = setTimeout(() => void refreshUpdate(), ms);
 }
 
 export async function refreshUpdate() {
+  if (!updatesEnabled() || isPaused()) {
+    clearTimer();
+    return;
+  }
   try { setUpdateStatus(await api.update()); }
   catch (e) {
     // A daemon from before updates, or one restarting mid-install: keep the last answer.
     if (e instanceof NotAvailable) { status = null; listeners.forEach((l) => l()); return; }
+    if (!updatesEnabled() || isPaused()) { clearTimer(); return; }
     schedule(status?.state === "installing" ? 3_000 : 300_000);
   }
 }
 
 export function useUpdateStatus(): UpdateStatus | null {
+  const health = useStore((s) => s.health);
+  const paused = useStore((s) => s.asleep || s.authExpired);
+  const enabled = health !== null && effectiveCapabilities(health).updates;
+  useEffect(() => {
+    if (!enabled || paused) {
+      clearTimer();
+      return;
+    }
+    if (!timer) void refreshUpdate();
+  }, [enabled, paused]);
   return useSyncExternalStore(
-    (l) => { listeners.add(l); if (listeners.size === 1 && !timer) void refreshUpdate(); return () => listeners.delete(l); },
+    (l) => { listeners.add(l); return () => listeners.delete(l); },
     () => status,
   );
 }

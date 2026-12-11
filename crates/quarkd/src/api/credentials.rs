@@ -2,12 +2,27 @@
 //! clone, push and open pull requests with. Kept in the Keychain
 //! ([`crate::credentials`]); never returned.
 
-use axum::extract::{Path, State};
+use std::sync::Arc;
+
+use axum::extract::{Extension, Path, State};
+use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{ErrorBody, ProjectCredentials, SetCredential};
 
 use super::{db, ApiError, AppState};
 use crate::credentials::{GITHUB_TOKEN, PROJECT};
+use crate::runtime::DaemonRuntime;
+
+fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
+    if !rt.capabilities.keychain {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "keychain_disabled",
+            "local Keychain storage is disabled in this environment",
+        ));
+    }
+    Ok(())
+}
 
 async fn credentials(state: &AppState, id: &str) -> Result<ProjectCredentials, ApiError> {
     let pid = id.to_string();
@@ -57,9 +72,11 @@ pub async fn get(
 )]
 pub async fn set_github_token(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<SetCredential>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
+    ensure_keychain(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts
@@ -83,8 +100,10 @@ pub async fn set_github_token(
 )]
 pub async fn clear_github_token(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<ProjectCredentials>, ApiError> {
+    ensure_keychain(&rt)?;
     credentials(&state, &id).await?;
     state
         .accounts

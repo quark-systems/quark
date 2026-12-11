@@ -1,5 +1,7 @@
+use std::sync::Arc;
+
 use axum::body::Bytes;
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
@@ -35,7 +37,10 @@ use crate::worktree::{self, WorktreeError};
     tag = "daemon",
     responses((status = 200, body = Health))
 )]
-pub async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiError> {
+pub async fn health(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
+) -> Result<Json<Health>, ApiError> {
     let last_seq = db(&state, |s| s.last_seq()).await?;
     Ok(Json(Health {
         status: "ok".into(),
@@ -48,6 +53,9 @@ pub async fn health(State(state): State<AppState>) -> Result<Json<Health>, ApiEr
             .collect(),
         engine: state.engine.name().into(),
         last_seq,
+        instance_id: rt.instance_id.clone(),
+        hosted: rt.hosted,
+        capabilities: rt.capabilities.clone(),
     }))
 }
 
@@ -395,12 +403,14 @@ async fn engine_target(state: &AppState, id: String) -> Result<(WorkspaceRef, St
 )]
 pub async fn send_task_message(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<SendTaskMessage>,
 ) -> Result<StatusCode, ApiError> {
     if input.text.trim().is_empty() {
         return Err(ApiError::invalid("text is empty"));
     }
+    rt.activity.record_activity();
     let (ws, task) = engine_target(&state, id).await?;
     if input.interrupt {
         state
@@ -1285,10 +1295,12 @@ pub async fn coordinator_messages(
 )]
 pub async fn send_coordinator_message(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<CoordinatorMessage>,
 ) -> Result<(StatusCode, Json<CoordinatorMessageAccepted>), ApiError> {
     chat::validate(&input.text).map_err(ApiError::invalid)?;
+    rt.activity.record_activity();
     if let Some(command) = CoordinatorCommand::from_slash(&input.text) {
         return run_command(&state, &id, command).await;
     }

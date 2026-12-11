@@ -1,6 +1,9 @@
-import { describe, expect, it } from "vitest";
-import { AppState, applyEvent, initialState, NOTICES_KEPT } from "./store";
-import type { DaemonEvent, Task } from "./api";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  AppState, applyEvent, effectiveCapabilities, getState, handleEvent, initialState,
+  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start,
+} from "./store";
+import { api, ASLEEP_HEADER, type DaemonEvent, type Health, type Task, WAKE_HEADER } from "./api";
 
 const task = (over: Partial<Task> = {}): Task => ({
   id: "t1", project_id: "p1", title: "Fix the parser", state: "queued",
@@ -167,5 +170,186 @@ describe("beads", () => {
     for (let i = 2; i < NOTICES_KEPT + 5; i++) s = applyEvent(s, ev(i, "notice.posted", n));
     expect(s.notices).toHaveLength(NOTICES_KEPT);
     expect(s.notices[s.notices.length - 1].seq).toBe(NOTICES_KEPT + 4);
+  });
+});
+
+/** The event socket opens once its URL resolves (a data plane token when remote), a few microtasks after start(). */
+async function socketOpened() {
+  for (let i = 0; i < 5; i++) await Promise.resolve();
+}
+
+describe("capabilities, session pause, wake, and instance_id", () => {
+  class FakeWebSocket {
+    static instances: FakeWebSocket[] = [];
+    url: string;
+    closed = false;
+    onopen: (() => void) | null = null;
+    onmessage: ((ev: { data: string }) => void) | null = null;
+    onclose: (() => void) | null = null;
+    onerror: (() => void) | null = null;
+    constructor(url: string) {
+      this.url = url;
+      FakeWebSocket.instances.push(this);
+    }
+    close() { this.closed = true; }
+    emitOpen() { this.onopen?.(); }
+    emitClose() { this.onclose?.(); }
+  }
+
+  function stubDaemon(routes: (url: string, init?: RequestInit) => Response | Promise<Response>) {
+    FakeWebSocket.instances = [];
+    vi.stubGlobal("WebSocket", FakeWebSocket);
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input).replace(/^https?:\/\/[^/]+/, "");
+      return routes(path, init);
+    }));
+  }
+
+  function jsonResponse(body: unknown, status = 200, headers: Record<string, string> = {}) {
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json", ...headers },
+    });
+  }
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it("defaults capabilities to enabled when absent and honors explicit flags", () => {
+    expect(effectiveCapabilities(null)).toEqual({
+      keychain: true, sandbox: true, updates: true, hosts: true, import: true, editor_url_template: null,
+    });
+    const h: Health = {
+      status: "ok", version: "0.4.1", engine: "native", last_seq: 1,
+      capabilities: { keychain: false, sandbox: false, updates: false, hosts: false, import: false, editor_url_template: "/code/?folder={path}" },
+    };
+    expect(effectiveCapabilities(h)).toEqual({
+      keychain: false, sandbox: false, updates: false, hosts: false, import: false, editor_url_template: "/code/?folder={path}",
+    });
+  });
+
+  it("sets authExpired on 401 and stops WebSocket reconnects", async () => {
+    vi.useFakeTimers();
+    stubDaemon((path) => {
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 5, instance_id: "inst-1" });
+      if (path === "/v1/projects/p1") return jsonResponse({ error: { message: "unauthorized" } }, 401);
+      return jsonResponse([]);
+    });
+
+    await start();
+    await socketOpened();
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    const sock = FakeWebSocket.instances[0];
+    sock.emitOpen();
+    expect(getState().connected).toBe(true);
+
+    await expect(api.project("p1")).rejects.toThrow(/401/);
+    expect(getState().authExpired).toBe(true);
+    expect(getState().connected).toBe(false);
+    expect(isPaused()).toBe(true);
+    expect(sock.closed).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("pauses on 503 with ASLEEP_HEADER, stops reconnects, and wakes with X-Quark-Wake", async () => {
+    vi.useFakeTimers();
+    let asleep = false;
+    let wakeSeen = false;
+    stubDaemon((path, init) => {
+      if (path === "/v1/health") {
+        if (new Headers(init?.headers).get(WAKE_HEADER) === "1") {
+          wakeSeen = true;
+          asleep = false;
+        }
+        if (asleep) return jsonResponse({ error: { message: "asleep" } }, 503, { [ASLEEP_HEADER]: "1" });
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+      }
+      if (path.startsWith("/v1/projects?include_archived=true")) {
+        return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
+      }
+      return jsonResponse([]);
+    });
+
+    await start();
+    await socketOpened();
+    const sock1 = FakeWebSocket.instances[0];
+    sock1.emitOpen();
+    handleEvent(ev(12, "project.updated", { id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }));
+    expect(getState().lastSeq).toBe(12);
+
+    // Workspace goes asleep and WebSocket closes.
+    asleep = true;
+    sock1.emitClose();
+    await vi.runAllTicks();
+    await socketOpened();
+
+    expect(getState().asleep).toBe(true);
+    expect(getState().connected).toBe(false);
+    expect(isPaused()).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    // Resuming sends X-Quark-Wake: 1 and reconnects from lastSeq (12).
+    await resumeWorkspace();
+    await socketOpened();
+    expect(wakeSeen).toBe(true);
+    expect(getState().asleep).toBe(false);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(FakeWebSocket.instances[1].url).toMatch(/\/v1\/events\?cursor=12$/);
+  });
+
+  it("resets store state and runs fresh start() when health.instance_id changes", async () => {
+    vi.useFakeTimers();
+    let instanceId = "inst-1";
+    stubDaemon((path) => {
+      if (path === "/v1/health") {
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: instanceId === "inst-1" ? 5 : 1, instance_id: instanceId });
+      }
+      if (path.startsWith("/v1/projects?include_archived=true")) {
+        return jsonResponse([{
+          id: instanceId === "inst-1" ? "p1" : "p2",
+          name: instanceId === "inst-1" ? "Old Project" : "New Project",
+          created_at: "t", updated_at: "t",
+        }]);
+      }
+      return jsonResponse([]);
+    });
+
+    await start();
+    await socketOpened();
+    expect(Object.keys(getState().projects)).toEqual(["p1"]);
+    expect(getState().instanceId).toBe("inst-1");
+    FakeWebSocket.instances[0].emitOpen();
+    handleEvent(ev(7, "task.created", task({ id: "t-old", project_id: "p1" })));
+    expect(getState().tasks["t-old"]).toBeDefined();
+
+    // Workspace behind origin switches to another instance.
+    instanceId = "inst-2";
+    FakeWebSocket.instances[0].emitClose();
+    await vi.advanceTimersByTimeAsync(0);
+    await Promise.resolve();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getState().instanceId).toBe("inst-2");
+    expect(Object.keys(getState().projects)).toEqual(["p2"]);
+    expect(getState().tasks).toEqual({});
+    expect(getState().lastSeq).toBe(1);
+    expect(FakeWebSocket.instances[FakeWebSocket.instances.length - 1].url).toMatch(/\/v1\/events\?cursor=1$/);
+  });
+
+  it("routes worker.output events for shell terminals to onOutput subscribers", () => {
+    const received: { data: string; seq: number }[] = [];
+    const unsub = onOutput("sh-1", (chunk, seq) => received.push({ data: chunk.data_b64, seq }));
+    const nextSeq = getState().lastSeq + 1;
+    handleEvent(ev(nextSeq, "worker.output", {
+      terminal_id: "sh-1", role: "shell", kind: "output", data_b64: "aGVsbG8=",
+    }, null));
+    unsub();
+    expect(received).toEqual([{ data: "aGVsbG8=", seq: nextSeq }]);
   });
 });

@@ -137,14 +137,23 @@ coordinator_mcp() { # project
 # id once the Project lists it running. Returns 2 when the engine serves no
 # such tool.
 start_task() { # project title
-  local url out
+  local url out answer slug
   url=$(coordinator_mcp "$1")
   [ -n "$url" ] || return 2
   out=$(curl -s -X POST -H 'content-type: application/json' "$url" -d "$(jq -nc --arg t "$2" \
     '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: "start_task",
-      arguments: {title: $t, brief: "A durability journey worker: answer what you are sent.",
-                  agent: {harness: "claude-code", effort: "low"}}}}')")
+      arguments: {title: $t, brief: "A durability journey worker: answer what you are sent."}}}')")
   echo "$out" | jq -e '.result.isError == false' >/dev/null || { echo "start_task: $out" >&2; return 1; }
+  # With no rules file, dispatch leaves the pick to the coordinator via choose_profile.
+  answer=$(echo "$out" | jq -r '.result.content[0].text // empty')
+  if [[ $answer == *"Pick with choose_profile for task "* ]]; then
+    slug=${answer##*choose_profile for task }
+    slug=${slug%.}
+    out=$(curl -s -X POST -H 'content-type: application/json' "$url" -d "$(jq -nc --arg t "$slug" \
+      '{jsonrpc: "2.0", id: 2, method: "tools/call", params: {name: "choose_profile",
+        arguments: {task: $t, agent: {harness: "claude-code", effort: "low"}}}}')")
+    echo "$out" | jq -e '.result.isError == false' >/dev/null || { echo "choose_profile: $out" >&2; return 1; }
+  fi
   wait_for 60 bash -c "'$Q' api GET /v1/projects/$1/tasks 2>/dev/null | jq -e --arg t '$2' 'any(.[]; .title == \$t and .state == \"running\")' >/dev/null" ||
     { echo "start_task: $2 is not running 60s after it was started" >&2; return 1; }
   api GET "/v1/projects/$1/tasks" | jq -r --arg t "$2" '.[] | select(.title == $t) | .id' | head -1

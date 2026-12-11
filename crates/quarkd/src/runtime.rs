@@ -1,0 +1,92 @@
+//! Runtime configuration and live activity state shared with `/v1` API handlers
+//! via an Axum [`axum::Extension`].
+//!
+//! Keeping these in an extension (with a desktop-compatible [`Default`]) lets
+//! handlers access hosted flags, persisted `instance_id`, and activity tracking
+//! without requiring every unit test's [`crate::api::AppState`] fixture to
+//! specify them.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use quark_systems::Capabilities;
+use time::OffsetDateTime;
+
+/// Tracks user-driven activity and in-flight long-running operations (setup
+/// fixes, PR merges, verifications) for the Q7 loopback idle-probe endpoint.
+#[derive(Debug, Default)]
+pub struct ActivityTracker {
+    last_activity: Mutex<Option<OffsetDateTime>>,
+    in_flight_ops: AtomicUsize,
+}
+
+impl ActivityTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record a user message, terminal keystroke, or other activity that should
+    /// advance `last_activity` on the idle probe.
+    pub fn record_activity(&self) {
+        self.record_activity_at(OffsetDateTime::now_utc());
+    }
+
+    pub fn record_activity_at(&self, at: OffsetDateTime) {
+        let mut last = self.last_activity.lock().unwrap_or_else(|p| p.into_inner());
+        if last.is_none_or(|prev| at > prev) {
+            *last = Some(at);
+        }
+    }
+
+    pub fn last_activity(&self) -> Option<OffsetDateTime> {
+        *self.last_activity.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Mark a setup, verification, or merge operation as in flight until the
+    /// returned guard is dropped.
+    pub fn begin_op(self: &Arc<Self>) -> OpGuard {
+        self.in_flight_ops.fetch_add(1, Ordering::SeqCst);
+        OpGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    pub fn has_in_flight(&self) -> bool {
+        self.in_flight_ops.load(Ordering::SeqCst) > 0
+    }
+}
+
+/// RAII guard for an in-flight setup, verification, or merge operation.
+pub struct OpGuard {
+    tracker: Arc<ActivityTracker>,
+}
+
+impl Drop for OpGuard {
+    fn drop(&mut self) {
+        self.tracker.in_flight_ops.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Runtime flags and handles attached to the `/v1` router as an `Extension`.
+#[derive(Clone)]
+pub struct DaemonRuntime {
+    pub instance_id: String,
+    pub hosted: bool,
+    pub capabilities: Capabilities,
+    pub github_connect_url: Option<String>,
+    pub activity: Arc<ActivityTracker>,
+    pub supervisor: Option<Arc<quark_supervisor::Supervisor>>,
+}
+
+impl Default for DaemonRuntime {
+    fn default() -> Self {
+        Self {
+            instance_id: uuid::Uuid::new_v4().to_string(),
+            hosted: false,
+            capabilities: Capabilities::default(),
+            github_connect_url: None,
+            activity: Arc::new(ActivityTracker::new()),
+            supervisor: None,
+        }
+    }
+}

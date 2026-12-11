@@ -3,7 +3,7 @@
 import { enc, req } from "./client";
 
 export type SetupStatus = "ok" | "warn" | "missing";
-export interface SetupFix { label: string; command: string; runnable: boolean }
+export interface SetupFix { label: string; command: string; runnable: boolean; url?: string | null }
 export interface SetupCheck {
   id: string; title: string; status: SetupStatus; required: boolean;
   detail: string; why: string; fix?: SetupFix | null;

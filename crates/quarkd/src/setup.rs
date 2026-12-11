@@ -71,6 +71,20 @@ pub struct Fix {
     pub command: String,
     /// quarkd can run it itself (`POST /v1/setup/<id>`).
     pub runnable: bool,
+    /// Optional URL to open (e.g. the platform's GitHub connect page in hosted mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// Options that adapt setup checks for hosted workspaces (Q8).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    /// True in hosted workspace mode (skips SSH-to-GitHub, treats free disk as
+    /// unknown because gVisor reports bogus disk sizes, hides Homebrew fixes,
+    /// and points failed GitHub auth at `github_connect_url`).
+    pub hosted: bool,
+    /// Platform URL to connect GitHub when hosted.
+    pub github_connect_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -118,10 +132,19 @@ impl SetupReport {
     }
 }
 
-/// Every check, for the home at `home`.
+/// Every check, for the home at `home` (local/desktop defaults).
 pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
+    check_with(home, harnesses, &CheckOptions::default()).await
+}
+
+/// Every check, for the home at `home`, adapted according to `opts`.
+pub async fn check_with(
+    home: &Path,
+    harnesses: &HarnessRegistry,
+    opts: &CheckOptions,
+) -> SetupReport {
     let env = harnesses.env();
-    let brew = env.which("brew");
+    let brew = if opts.hosted { None } else { env.which("brew") };
     let npm = env.which("npm");
     // The native worktree pool is the default; treehouse is checked only when
     // QUARK_WORKTREE_POOL asks for it (the fallback pool or the shadow).
@@ -145,9 +168,14 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         version_of(env, "bd", &["--version"]),
         version_of(env, "dolt", &["version"]),
     );
-    let github_ssh = match env.which("ssh") {
-        Some(ssh) => Some(run(&ssh, GITHUB_SSH_PROBE).await),
-        None => None,
+    // Hosted workspaces have no SSH egress and rewrite GitHub URLs to HTTPS.
+    let github_ssh = if opts.hosted {
+        None
+    } else {
+        match env.which("ssh") {
+            Some(ssh) => Some(run(&ssh, GITHUB_SSH_PROBE).await),
+            None => None,
+        }
     };
     let gh_auth = match &gh {
         Some((path, _)) => Some(gh_auth_probe(path).await),
@@ -155,10 +183,17 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
     };
     let infos = harnesses.list(true).await;
 
-    let brew_fix = |formula: &str| Fix {
-        label: "Install with Homebrew".into(),
-        command: format!("brew install {formula}"),
-        runnable: brew.is_some(),
+    let brew_fix = |formula: &str| {
+        if opts.hosted {
+            None
+        } else {
+            Some(Fix {
+                label: "Install with Homebrew".into(),
+                command: format!("brew install {formula}"),
+                runnable: brew.is_some(),
+                url: None,
+            })
+        }
     };
     let mut checks = Vec::new();
 
@@ -169,7 +204,7 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         "Repos, worktrees, branches and merges.",
         git.as_ref(),
         None,
-        Some(brew_fix("git")),
+        brew_fix("git"),
     ));
     checks.push(tool(
         "git-lfs",
@@ -178,8 +213,25 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         "Keeps images, binaries and large files in each project's library, every version.",
         git_lfs.as_ref(),
         Some("Without it the library keeps those files in git as they are."),
-        Some(brew_fix("git-lfs")),
+        brew_fix("git-lfs"),
     ));
+    if !opts.hosted {
+        let vscodium = detect_vscodium(env).await;
+        checks.push(tool(
+            "vscodium",
+            "VSCodium",
+            false,
+            "Open project folders directly in VSCodium from Quark.",
+            vscodium.as_ref(),
+            Some("Without it Open in VSCodium is unavailable."),
+            Some(Fix {
+                label: "Install with Homebrew".into(),
+                command: "brew install --cask vscodium".into(),
+                runnable: brew.is_some(),
+                url: None,
+            }),
+        ));
+    }
     let tmux_old = tmux
         .as_ref()
         .and_then(|(_, v)| parse_version(v))
@@ -191,16 +243,21 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         "Coordinator terminals run on a private tmux server.",
         tmux.as_ref(),
         None,
-        Some(brew_fix("tmux")),
+        brew_fix("tmux"),
     );
     if tmux_old {
         tmux_check.status = CheckStatus::Missing;
         tmux_check.detail = format!("{}; 3.2 or later is needed", tmux_check.detail);
-        tmux_check.fix = Some(Fix {
-            label: "Upgrade with Homebrew".into(),
-            command: "brew upgrade tmux".into(),
-            runnable: brew.is_some(),
-        });
+        tmux_check.fix = if opts.hosted {
+            None
+        } else {
+            Some(Fix {
+                label: "Upgrade with Homebrew".into(),
+                command: "brew upgrade tmux".into(),
+                runnable: brew.is_some(),
+                url: None,
+            })
+        };
     }
     checks.push(tmux_check);
     checks.push(tool(
@@ -210,10 +267,15 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         "Cloning, the PR center and merges.",
         gh.as_ref(),
         None,
-        Some(brew_fix("gh")),
+        brew_fix("gh"),
     ));
-    checks.push(gh_auth_check(gh_auth.as_ref()));
-    checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
+    checks.push(gh_auth_check(
+        gh_auth.as_ref(),
+        opts.github_connect_url.as_deref(),
+    ));
+    if !opts.hosted {
+        checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
+    }
     checks.push(coordinator_check(&infos, npm.is_some()));
     if treehouse_needed {
         let tree_old = treehouse
@@ -226,6 +288,7 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
                 "the pinned treehouse 3.1.2 release, into ~/.local/bin (selfhost/treehouse.sh)"
                     .into(),
             runnable: true,
+            url: None,
         };
         let mut tree_check = tool(
             "treehouse",
@@ -254,6 +317,7 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
             label: "How to install".into(),
             command: "see https://beads.gascity.com".into(),
             runnable: false,
+            url: None,
         }),
     ));
     checks.push(tool(
@@ -263,9 +327,9 @@ pub async fn check(home: &Path, harnesses: &HarnessRegistry) -> SetupReport {
         "The database server Beads runs on.",
         dolt.as_ref(),
         None,
-        Some(brew_fix("dolt")),
+        brew_fix("dolt"),
     ));
-    checks.extend(home_checks(home));
+    checks.extend(home_checks(home, opts.hosted));
     SetupReport::new(checks)
 }
 
@@ -359,7 +423,7 @@ fn parse_gh_status(out: &str) -> Option<Vec<GhAccount>> {
     )
 }
 
-fn gh_auth_check(probe: Option<&GhAuth>) -> Check {
+fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
     let check = |status, detail: String, fix| Check {
         id: "gh_auth".into(),
         title: "Signed in to GitHub".into(),
@@ -370,11 +434,21 @@ fn gh_auth_check(probe: Option<&GhAuth>) -> Check {
         fix,
     };
     let login = || {
-        Some(Fix {
-            label: "Sign in".into(),
-            command: "gh auth login".into(),
-            runnable: false,
-        })
+        if let Some(url) = connect_url {
+            Some(Fix {
+                label: "Connect GitHub".into(),
+                command: String::new(),
+                runnable: false,
+                url: Some(url.to_string()),
+            })
+        } else {
+            Some(Fix {
+                label: "Sign in".into(),
+                command: "gh auth login".into(),
+                runnable: false,
+                url: None,
+            })
+        }
     };
     let accounts = match probe {
         None => {
@@ -445,6 +519,7 @@ fn gh_auth_check(probe: Option<&GhAuth>) -> Check {
                             o.login
                         ),
                         runnable: false,
+                        url: None,
                     }),
                 ),
                 None => check(CheckStatus::Missing, detail, login()),
@@ -498,17 +573,19 @@ fn github_ssh_check(probe: Option<&Ran>, gh: bool) -> Check {
                 label: "Trust GitHub's host keys".into(),
                 command: GITHUB_HOST_KEYS_FIX.into(),
                 runnable: gh,
+                url: None,
             }),
         );
     }
     if r.output.contains("Permission denied") {
         return check(
             CheckStatus::Missing,
-            "GitHub does not know this Mac's SSH key".into(),
+            "GitHub does not know this machine's SSH key".into(),
             Some(Fix {
                 label: "Add an SSH key".into(),
                 command: "gh auth login (choose SSH, and let it upload a key), or gh ssh-key add ~/.ssh/id_ed25519.pub".into(),
                 runnable: false,
+                url: None,
             }),
         );
     }
@@ -557,7 +634,7 @@ fn add_github_host_keys(known_hosts: &Path, meta_keys: &str) -> std::io::Result<
 }
 
 /// The checks on the home itself: writable, its format, free disk.
-fn home_checks(home: &Path) -> Vec<Check> {
+fn home_checks(home: &Path, hosted: bool) -> Vec<Check> {
     let mut out = Vec::new();
     let probe = home.join(format!(".setup-probe-{}", std::process::id()));
     let writable = std::fs::create_dir_all(home)
@@ -593,20 +670,25 @@ fn home_checks(home: &Path) -> Vec<Check> {
         why: "Where Quark keeps projects, their working copies and its databases.".into(),
         fix: None,
     });
-    if let Some(free) = free_bytes(home) {
-        out.push(Check {
-            id: "disk".into(),
-            title: "Free disk".into(),
-            status: if free < LOW_DISK_BYTES {
-                CheckStatus::Warn
-            } else {
-                CheckStatus::Ok
-            },
-            required: false,
-            detail: format!("{:.1} GB free", free as f64 / 1e9),
-            why: "Worktrees and agent logs need room; below 5 GB new workers may not start.".into(),
-            fix: None,
-        });
+    // In hosted gVisor workspaces `df` reports a synthetic multi-exabyte size,
+    // so treat free disk as unknown rather than showing a misleading number.
+    if !hosted {
+        if let Some(free) = free_bytes(home) {
+            out.push(Check {
+                id: "disk".into(),
+                title: "Free disk".into(),
+                status: if free < LOW_DISK_BYTES {
+                    CheckStatus::Warn
+                } else {
+                    CheckStatus::Ok
+                },
+                required: false,
+                detail: format!("{:.1} GB free", free as f64 / 1e9),
+                why: "Worktrees and agent logs need room; below 5 GB new workers may not start."
+                    .into(),
+                fix: None,
+            });
+        }
     }
     out
 }
@@ -673,6 +755,7 @@ fn coordinator_check(infos: &[quark_systems::HarnessInfo], npm: bool) -> Check {
                 label: "Sign in".into(),
                 command: cmd.into(),
                 runnable: false,
+                url: None,
             }),
         );
     }
@@ -688,6 +771,7 @@ fn coordinator_check(infos: &[quark_systems::HarnessInfo], npm: bool) -> Check {
             label: "Install Claude Code".into(),
             runnable: npm && hint.starts_with("npm install -g "),
             command: hint,
+            url: None,
         }),
     )
 }
@@ -725,6 +809,25 @@ fn tool(
             fix,
         },
     }
+}
+
+/// Detects VSCodium via `codium` on PATH or macOS `.app` bundles.
+async fn detect_vscodium(env: &HostEnv) -> Option<(PathBuf, String)> {
+    if let Some(found) = version_of(env, "codium", &["--version"]).await {
+        return Some(found);
+    }
+    if cfg!(target_os = "macos") {
+        let system_app = PathBuf::from("/Applications/VSCodium.app");
+        if system_app.is_dir() {
+            return Some((system_app, "VSCodium.app".into()));
+        }
+        if let Some(user_app) = env.home_join("Applications/VSCodium.app") {
+            if user_app.is_dir() {
+                return Some((user_app, "VSCodium.app".into()));
+            }
+        }
+    }
+    None
 }
 
 /// The binary `name` on PATH and the first line of its version output.
@@ -813,7 +916,17 @@ async fn run_with(cmd: &mut tokio::process::Command, timeout: Duration) -> Ran {
 
 /// Run check `id`'s fix, if quarkd can run it, and check again.
 pub async fn fix(home: &Path, harnesses: &HarnessRegistry, id: &str) -> Result<FixOutcome, String> {
-    let before = check(home, harnesses).await;
+    fix_with(home, harnesses, id, &CheckOptions::default()).await
+}
+
+/// Run check `id`'s fix with `opts`, if quarkd can run it, and check again.
+pub async fn fix_with(
+    home: &Path,
+    harnesses: &HarnessRegistry,
+    id: &str,
+    opts: &CheckOptions,
+) -> Result<FixOutcome, String> {
+    let before = check_with(home, harnesses, opts).await;
     let Some(c) = before.get(id) else {
         return Err(format!("no setup check {id:?}"));
     };
@@ -867,7 +980,7 @@ pub async fn fix(home: &Path, harnesses: &HarnessRegistry, id: &str) -> Result<F
         cmd.args(words).env("HOMEBREW_NO_AUTO_UPDATE", "1");
         run_with(&mut cmd, FIX_TIMEOUT).await
     };
-    let report = check(home, harnesses).await;
+    let report = check_with(home, harnesses, opts).await;
     let tail = ran.output.len().saturating_sub(8 * 1024);
     let tail = (tail..ran.output.len())
         .find(|i| ran.output.is_char_boundary(*i))
@@ -969,10 +1082,13 @@ mod tests {
     #[test]
     fn gh_auth_judges_github_com_active_account_only() {
         // Another host timing out does not fail the check.
-        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![
-            acct("github.ibm.com", "matt", true, "timeout"),
-            acct("github.com", "matt", true, "success"),
-        ])));
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![
+                acct("github.ibm.com", "matt", true, "timeout"),
+                acct("github.com", "matt", true, "success"),
+            ])),
+            None,
+        );
         assert_eq!(c.status, CheckStatus::Ok);
         assert!(c.detail.starts_with("github.com as matt"), "{}", c.detail);
         assert!(
@@ -982,17 +1098,23 @@ mod tests {
         );
 
         // Nor does a second, broken github.com account that is not active.
-        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![
-            acct("github.com", "work", false, "error"),
-            acct("github.com", "matt", true, "success"),
-        ])));
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![
+                acct("github.com", "work", false, "error"),
+                acct("github.com", "matt", true, "success"),
+            ])),
+            None,
+        );
         assert_eq!(c.status, CheckStatus::Ok);
 
         // A broken active account with a working one points at gh auth switch.
-        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![
-            acct("github.com", "work", true, "error"),
-            acct("github.com", "matt", false, "success"),
-        ])));
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![
+                acct("github.com", "work", true, "error"),
+                acct("github.com", "matt", false, "success"),
+            ])),
+            None,
+        );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(
             c.fix.unwrap().command,
@@ -1000,14 +1122,25 @@ mod tests {
         );
 
         // Only another host: not signed in to github.com.
-        let c = gh_auth_check(Some(&GhAuth::Accounts(vec![acct(
-            "github.ibm.com",
-            "matt",
-            true,
-            "success",
-        )])));
+        let c = gh_auth_check(
+            Some(&GhAuth::Accounts(vec![acct(
+                "github.ibm.com",
+                "matt",
+                true,
+                "success",
+            )])),
+            None,
+        );
         assert_eq!(c.status, CheckStatus::Missing);
         assert_eq!(c.fix.unwrap().command, "gh auth login");
+
+        // Hosted mode points failed GitHub auth at the platform connect URL.
+        let hosted = gh_auth_check(Some(&GhAuth::Accounts(vec![])), Some("/settings/github"));
+        assert_eq!(hosted.status, CheckStatus::Missing);
+        let fix = hosted.fix.unwrap();
+        assert_eq!(fix.label, "Connect GitHub");
+        assert_eq!(fix.url.as_deref(), Some("/settings/github"));
+        assert!(!fix.runnable);
     }
 
     #[test]
@@ -1016,11 +1149,46 @@ mod tests {
             ok: true,
             output: "github.com\n  ✓ Logged in to github.com as matt (keyring)\n".into(),
         };
-        let c = gh_auth_check(Some(&GhAuth::Plain(ok)));
+        let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None);
         assert_eq!(c.status, CheckStatus::Ok);
         assert_eq!(c.detail, "Logged in to github.com as matt (keyring)");
-        let c = gh_auth_check(None);
+        let c = gh_auth_check(None, None);
         assert_eq!(c.status, CheckStatus::Missing);
+    }
+
+    #[tokio::test]
+    async fn hosted_setup_skips_ssh_disk_and_brew_fixes() {
+        let dir = tempfile::tempdir().unwrap();
+        let harnesses = HarnessRegistry::new(crate::harness::builtin(), HostEnv::default());
+        let report = check_with(
+            dir.path(),
+            &harnesses,
+            &CheckOptions {
+                hosted: true,
+                github_connect_url: Some("/settings/github".into()),
+            },
+        )
+        .await;
+        assert!(report.get("github_ssh").is_none());
+        assert!(report.get("disk").is_none());
+        assert!(report.get("vscodium").is_none());
+        assert!(report
+            .checks
+            .iter()
+            .filter_map(|c| c.fix.as_ref())
+            .all(|f| !f.command.contains("brew ")));
+
+        let local = check_with(dir.path(), &harnesses, &CheckOptions::default()).await;
+        let codium = local
+            .get("vscodium")
+            .expect("local setup lists optional vscodium");
+        assert!(!codium.required);
+        if codium.status == CheckStatus::Missing {
+            assert_eq!(
+                codium.fix.as_ref().map(|f| f.command.as_str()),
+                Some("brew install --cask vscodium")
+            );
+        }
     }
 
     #[test]

@@ -229,10 +229,10 @@ worker_alive() { kill -0 "$1" 2>/dev/null; }
 
 word=steered$RANDOM
 browser click --testid task-card --has-text "$title"
-if browser wait --label "Message the worker" --timeout 15000 &&
-  browser fill --label "Message the worker" --value "QV-STATUS working: $word pid {pid}" &&
-  browser click --role button --name Send &&
-  browser wait --role status --contains "Delivered to the worker's inbox"; then
+if browser wait --in worker-composer --label "Message the worker" --timeout 15000 &&
+  browser fill --in worker-composer --label "Message the worker" --value "QV-STATUS working: $word pid {pid}" &&
+  browser click --in worker-composer --role button --name Send &&
+  browser wait --in worker-composer --role status --contains "Delivered to the worker's inbox"; then
   pass "app: the worker view sent the message (\"Delivered to the worker's inbox\")"
 else
   fail "app: steering from the worker view did not confirm delivery"
@@ -249,6 +249,16 @@ fi
 
 question="REST or gRPC for the greeting service?"
 api POST "/v1/tasks/$task/messages" "$(jq -nc --arg q "QV-STATUS needs-decision [key=api-shape]: $question" '{text: $q}')" >/dev/null
+# A worker's question routes to the coordinator first (`with_coordinator`); the
+# fake harness is not an LLM, so escalate it to the user via `ask_user` linked
+# to the worker's question (`answers`), as a coordinator agent would.
+if wait_for 30 bash -c "'$Q' api GET /v1/tasks/$task 2>/dev/null | jq -e '.state == \"needs_decision\"' >/dev/null"; then
+  task_slug=$(task_json | jq -r '.branch // empty' | sed 's|^quark/||')
+  rpc "$(jq -nc --arg q "$question" --arg t "${task_slug:-$task}" '{jsonrpc: "2.0", id: 4, method: "tools/call", params: {name: "ask_user",
+    arguments: {key: "api-shape", question: $q, context: "The greeting worker asked which transport to expose.",
+      options: ["REST", "gRPC"], recommended: "REST", recommended_why: "Simpler for this service.",
+      answers: {task: $t, key: "api-shape"}}}}')" >"$ev/ask_user.json"
+fi
 decision=""
 if wait_for 30 bash -c "'$Q' api GET /v1/decisions 2>/dev/null | jq -e --arg q '$question' 'any(.[]; .question == \$q and .state == \"open\")' >/dev/null"; then
   decision=$(api GET /v1/decisions | jq -r --arg q "$question" '.[] | select(.question == $q) | .id' | head -1)
@@ -260,16 +270,14 @@ if [ -n "$decision" ]; then
   "$Q" browser open "#/inbox" >/dev/null 2>&1
   if browser click --testid decision-log-row --has-text "REST or gRPC" &&
     browser wait --testid decision-detail --contains "$question" &&
-    browser press r &&
-    browser fill --label Answer --exact --value "REST, keep it simple." &&
-    browser press Control+Enter --label Answer --exact &&
+    browser click --in decision-detail --role button --name "REST" --exact &&
     wait_for 15 bash -c "'$Q' api GET /v1/decisions 2>/dev/null | jq -e --arg d '$decision' 'any(.[]; .id == \$d and .state == \"answered\")' >/dev/null"; then
     pass "app: answered from the decisions inbox ($(api GET /v1/decisions | jq -r --arg d "$decision" '.[] | select(.id == $d) | "answered by \(.answered_by): \(.answer)"'))"
   else
     fail "app: answering from the decisions inbox did not record an answer"
   fi
   "$Q" browser screenshot --path native/04-answered.png >/dev/null 2>&1 || true
-  if wait_for 30 bash -c "[ \"\$('$Q' api GET /v1/tasks/$task 2>/dev/null | jq -r '.state_note')\" = 'answered api-shape: REST, keep it simple.' ]"; then
+  if wait_for 30 bash -c "'$Q' api GET /v1/tasks/$task 2>/dev/null | jq -e '.state == \"running\" and ((.state_note // \"\") | startswith(\"answered api-shape:\"))' >/dev/null"; then
     pass "decision: the worker received the answer and carries on (task $(api GET "/v1/tasks/$task" | jq -r .state))"
   else
     fail "decision: the worker never acknowledged the answer (state $(api GET "/v1/tasks/$task" | jq -r .state), note: $(note))"

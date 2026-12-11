@@ -3,8 +3,10 @@
 //! archive. Each change arrives as an `artifact.published` or
 //! `artifact.updated` event too.
 
+use std::sync::Arc;
+
 use axum::body::{Body, Bytes};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -583,10 +585,15 @@ pub async fn comment_action(
     tag = "artifacts",
     responses((status = 200, body = ArtifactSandbox))
 )]
-pub async fn sandbox() -> Json<ArtifactSandbox> {
-    Json(ArtifactSandbox {
-        origin: crate::sandbox::origin().map(str::to_string),
-    })
+pub async fn sandbox(
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
+) -> Json<ArtifactSandbox> {
+    let origin = if rt.capabilities.sandbox {
+        crate::sandbox::origin().map(str::to_string)
+    } else {
+        None
+    };
+    Json(ArtifactSandbox { origin })
 }
 
 /// This module's endpoints, merged into the served document by

@@ -73,8 +73,13 @@ try {
   switch (cmd) {
     case "open": {
       const hash = positional[0] ?? "";
-      const daemon = flags.daemon ?? env("QV_DAEMON_FOR_APP");
-      await page.goto(`${env("QV_APP")}?daemon=${encodeURIComponent(daemon)}${hash}`);
+      const hosted = process.env.QV_HOSTED === "1" && !flags.daemon;
+      if (hosted) {
+        await page.goto(`${env("QV_APP")}${hash}`);
+      } else {
+        const daemon = flags.daemon ?? env("QV_DAEMON_FOR_APP");
+        await page.goto(`${env("QV_APP")}?daemon=${encodeURIComponent(daemon)}${hash}`);
+      }
       console.log(page.url());
       break;
     }

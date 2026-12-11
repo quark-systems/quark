@@ -1594,7 +1594,9 @@ async fn a_worker_that_cannot_resume_is_never_parked() {
     }
     let w = sup.task(&p, &t).unwrap().1;
     assert!(w.parked_since().is_none());
-    assert_eq!(w.current.unwrap(), g);
+    // Same generation, not relaunched; its turn bookkeeping (last_turn_at) moves on.
+    let now = w.current.unwrap();
+    assert_eq!((now.id, now.session, now.cause), (g.id, g.session, g.cause));
 }
 
 #[tokio::test]

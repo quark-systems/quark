@@ -1399,6 +1399,100 @@ async fn cors_allows_only_the_desktop_app() {
 }
 
 #[tokio::test]
+async fn loopback_guard_blocks_evil_origin_ws_and_evil_host() {
+    let h = harness().await;
+    let guarded =
+        quarkd::guard::apply_loopback_guard(h.app.clone(), vec!["http://127.0.0.1:24201".into()]);
+
+    // DNS rebinding: non-loopback Host is refused with 403.
+    let res = guarded
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/health")
+                .header("host", "evil.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    // Loopback Host on any port (e.g. tunnel) with no Origin passes.
+    let res = guarded
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/health")
+                .header("host", "127.0.0.1:9999")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Extra allowed origin (--allow-origin / verify-quark) passes.
+    let res = guarded
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/health")
+                .header("host", "localhost:7380")
+                .header("origin", "http://127.0.0.1:24201")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // Cross-origin WebSocket upgrade to /v1/events?cursor=0 gets 403 (not 101).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, guarded).await.unwrap() });
+
+    let bad_ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v1/events?cursor=0"))
+        .header("host", addr.to_string())
+        .header("origin", "https://evil.example")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let err = tokio_tungstenite::connect_async(bad_ws_req)
+        .await
+        .expect_err("evil Origin WebSocket must be rejected");
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected HTTP 403, got {other:?}"),
+    }
+
+    // Allowed app Origin WebSocket upgrade succeeds with 101.
+    let ok_ws_req = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v1/events?cursor=0"))
+        .header("host", addr.to_string())
+        .header("origin", "http://localhost:1420")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (_ws, resp) = tokio_tungstenite::connect_async(ok_ws_req)
+        .await
+        .expect("allowed Origin WebSocket should connect");
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+}
+
+#[tokio::test]
 async fn lists_forge_repositories() {
     let h = harness().await;
     let (status, body) = call(&h.app, "GET", "/v1/forge/repositories", None).await;

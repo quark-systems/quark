@@ -36,11 +36,13 @@ pub mod firstmate;
 pub mod fleet_check;
 pub mod forge;
 pub mod gates;
+pub mod guard;
 pub mod harness;
 pub mod home_format;
 pub mod host_sources;
 pub mod hosts;
 pub mod housekeeping;
+pub mod internal;
 pub mod memory;
 pub mod metrics;
 pub mod native;
@@ -60,6 +62,7 @@ pub mod provision;
 pub mod recovery;
 pub mod remote_core;
 pub mod remote_nodes;
+pub mod runtime;
 pub mod sandbox;
 pub mod secrets;
 pub mod sessions;
@@ -115,6 +118,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             config.listen
         );
     }
+    let hosted = config.is_hosted();
+    let capabilities = config.capabilities();
+    if hosted && config.remote.is_some() {
+        anyhow::bail!("--role core cannot be combined with hosted workspace mode");
+    }
     // Before anything is opened in the home: a rollback's restore, then an
     // older home is brought forward, a newer one refused.
     if let Some(b) = backup::restore_pending(&config.home)? {
@@ -131,30 +139,34 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             migrated.to
         );
     }
-    // A core keeps secrets in its data plane's Secrets Manager path; chosen
-    // before anything reads one.
-    if let Some(r) = &config.remote {
+    // Select storage before any component reads secrets.
+    let secret_store = if let Some(r) = &config.remote {
         r.check()?;
-        secrets::use_secrets_manager(secrets::SecretsManager::new(
+        secrets::DefaultStore::Aws(secrets::SecretsManager::new(
             &r.region,
             &r.data_plane,
             r.kms_key.clone(),
         ))
-        .map_err(|e| anyhow::anyhow!(e))?;
-    }
+    } else if capabilities.keychain {
+        secrets::DefaultStore::Keychain(secrets::Keychain::default())
+    } else {
+        secrets::DefaultStore::Disabled
+    };
+    secrets::set_default_store(secret_store.clone()).map_err(|e| anyhow::anyhow!(e))?;
     native_worktrees::use_home(&config.home);
     std::fs::create_dir_all(config.home.join("logs"))
         .with_context(|| format!("creating {}", config.home.display()))?;
+    let instance_id = config::load_or_create_instance_id(&config.home)
+        .with_context(|| format!("loading instance_id in {}", config.home.display()))?;
     let db_path = config.db_path();
     let store =
         Arc::new(Store::open(&db_path).with_context(|| format!("opening {}", db_path.display()))?);
-    // Account and Project credentials, kept in the Keychain. The one-for-
-    // every-host items earlier builds read move to their owners first.
     let credentials = Arc::new(credentials::Credentials::new(
         store.clone(),
-        Arc::new(crate::secrets::default_store()),
+        Arc::new(secret_store),
     ));
-    if cfg!(target_os = "macos") {
+    // Move legacy Keychain items to their owners before they are used.
+    if config.remote.is_none() && capabilities.keychain && cfg!(target_os = "macos") {
         let projects: Vec<String> = store
             .list_projects()
             .map(|ps| ps.into_iter().map(|p| p.id).collect())
@@ -165,8 +177,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     // The library index comes back from each Project repo's `library/`.
     tokio::spawn(artifacts::reindex_all(store.clone()));
-    // Library pages load from their own loopback origin.
-    sandbox::start(store.clone()).await;
+    // Library pages load from their own loopback origin (disabled in hosted mode, Q10).
+    if capabilities.sandbox {
+        sandbox::start(store.clone()).await;
+    }
     let sessions = Sessions::detect(config.tmux.as_deref(), config.run_dir(), store.clone());
     let native_engine = engine == EngineKind::Native;
     // The engine opens its windows on the shared server, so it must be up
@@ -174,6 +188,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     if native_engine {
         if let Err(e) = sessions.ensure_server().await {
             tracing::warn!(error = %e, "terminal sessions unavailable");
+        }
+    }
+    // Re-attach any workspace shell windows that survived a daemon restart (Q5).
+    if config.remote.is_none() {
+        if let Err(e) = sessions.adopt_shells().await {
+            tracing::debug!(error = %e, "workspace shells not adopted");
         }
     }
     let events_path = config.events_path();
@@ -583,6 +603,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         coordinator: native_turns,
         side_chats: Some(side_chats),
     };
+    let runtime = Arc::new(runtime::DaemonRuntime {
+        instance_id,
+        hosted,
+        capabilities,
+        github_connect_url: config.github_connect_url(),
+        activity: Arc::new(runtime::ActivityTracker::new()),
+        supervisor: native.as_ref().map(|n| n.supervisor.clone()),
+    });
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());
     let memory_triage_task = api::spawn_memory_triage(state.clone());
@@ -592,8 +620,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         if let Err(e) = auth.refresh().await {
             tracing::warn!(error = %format!("{e:#}"), "control plane keys not fetched yet; will retry on first token");
         }
-        let public =
-            remote_core::public_router(api::router(state.clone()), auth, core.info.clone());
+        let public = remote_core::public_router(
+            api::core_router(state.clone(), runtime.clone(), &[]),
+            auth,
+            core.info.clone(),
+        );
         remote_tasks.push(core.clone().spawn_heartbeats());
         remote_tasks.push(
             core.clone()
@@ -607,20 +638,62 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             }
         }));
     }
-    let mut app = api::router(state);
+    let build_loopback_api = if config.remote.is_some() {
+        api::core_router
+    } else {
+        api::router_with_runtime
+    };
+    let mut loopback_app =
+        build_loopback_api(state.clone(), runtime.clone(), &config.allow_origins);
     if let Some(n) = &native {
-        app = app.nest(native::WORKER_PREFIX, n.worker_router());
+        loopback_app = loopback_app.nest(native::WORKER_PREFIX, n.worker_router());
     }
     if let Some(routes) = coordinator_routes {
-        app = app.nest(coordinator_http::PREFIX, routes);
+        loopback_app = loopback_app.nest(coordinator_http::PREFIX, routes);
     }
+    loopback_app = loopback_app.nest(
+        internal::PREFIX,
+        internal::router(state.clone(), runtime.clone()),
+    );
+    let loopback_app = guard::apply_loopback_guard(loopback_app, config.allow_origins.clone());
     let listener = TcpListener::bind(config.listen)
         .await
         .with_context(|| format!("binding {}", config.listen))?;
     tracing::info!(addr = %listener.local_addr()?, db = %db_path.display(), "quarkd listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+
+    if let Some(hosted_addr) = config.hosted_listen {
+        let hosted_api = api::router_with_runtime(state, runtime, &[]);
+        let hosted_app = guard::hosted_router(hosted_api, config.web_dir.clone());
+        let hosted_listener = TcpListener::bind(hosted_addr)
+            .await
+            .with_context(|| format!("binding hosted listener {hosted_addr}"))?;
+        tracing::info!(
+            addr = %hosted_listener.local_addr()?,
+            web_dir = ?config.web_dir,
+            "quarkd hosted listener ready"
+        );
+        let (tx, mut rx_loopback) = tokio::sync::watch::channel(false);
+        let mut rx_hosted = tx.subscribe();
+        let sig = tokio::spawn(async move {
+            shutdown_signal().await;
+            let _ = tx.send(true);
+        });
+        let (r1, r2) = tokio::join!(
+            axum::serve(listener, loopback_app).with_graceful_shutdown(async move {
+                let _ = rx_loopback.changed().await;
+            }),
+            axum::serve(hosted_listener, hosted_app).with_graceful_shutdown(async move {
+                let _ = rx_hosted.changed().await;
+            }),
+        );
+        sig.abort();
+        r1?;
+        r2?;
+    } else {
+        axum::serve(listener, loopback_app)
+            .with_graceful_shutdown(shutdown_signal())
+            .await?;
+    }
     for t in remote_tasks {
         t.abort();
     }

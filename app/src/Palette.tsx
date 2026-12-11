@@ -4,7 +4,7 @@ import { go, useRoute } from "./nav";
 import { runCommand } from "./components/CoordinatorCommand";
 import { COMMANDS, commandLabel, HINTS } from "./commands";
 import { useLabels } from "./persona";
-import { useStore } from "./store";
+import { useCapabilities, useStore } from "./store";
 import { stateMeta } from "./util";
 import { setThemePreference, themePreference, ThemePreference } from "./theme";
 import { BeadText } from "./ui/BeadText";
@@ -12,6 +12,7 @@ import { useShowHidden } from "./shell/reveal";
 import { ProjectLabel, projectName } from "./ui";
 
 export function Palette({ onClose }: { onClose: () => void }) {
+  const caps = useCapabilities();
   const projects = useStore((s) => s.projects);
   const tasks = useStore((s) => s.tasks);
   const decisions = useStore((s) => s.decisions);
@@ -49,7 +50,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
             <Command.Group heading="Go to">
               <Command.Item value="all projects" onSelect={() => pick(() => go({ name: "projects" }))}>All projects</Command.Item>
               <Command.Item value="new project create" onSelect={() => pick(() => go({ name: "new" }))}>New project</Command.Item>
-              <Command.Item value="import projects firstmate" onSelect={() => pick(() => go({ name: "import" }))}>Import projects</Command.Item>
+              {caps.import && <Command.Item value="import projects firstmate" onSelect={() => pick(() => go({ name: "import" }))}>Import projects</Command.Item>}
               <Command.Item value="decisions inbox answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
                 Decisions inbox<span className="sub">{open.length} open</span>
               </Command.Item>

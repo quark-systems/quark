@@ -319,6 +319,41 @@ impl Engine {
         self.state.lock().await.away.held(project).to_vec()
     }
 
+    /// Earliest scheduled trigger time across all live rules, if any.
+    pub async fn next_due(&self, now: OffsetDateTime) -> Option<OffsetDateTime> {
+        let st = self.state.lock().await;
+        let mut earliest: Option<OffsetDateTime> = None;
+        for (project, d) in st.rules.live() {
+            if !d.rule.enabled {
+                continue;
+            }
+            let due = match &d.rule.when {
+                Condition::Every { secs } if *secs > 0 => {
+                    // TODO: consider ignoring Every rules shorter than 1 hour once sleep/wake policy is finalized so frequent rules cannot prevent sleep.
+                    i64::try_from(*secs).ok().and_then(|period| {
+                        let next_ts =
+                            (now.unix_timestamp().div_euclid(period) + 1).checked_mul(period)?;
+                        OffsetDateTime::from_unix_timestamp(next_ts).ok()
+                    })
+                }
+                Condition::Every { .. } => None,
+                Condition::At { at } => {
+                    if !st.rules.has_fired(&project, &d.rule.id, &d.fire_id("at")) {
+                        Some(*at)
+                    } else {
+                        None
+                    }
+                }
+                // Event and Command rules react to log events or poll externally; they have no scheduled due time.
+                Condition::Event { .. } | Condition::Command { .. } => None,
+            };
+            if let Some(due) = due {
+                earliest = Some(earliest.map_or(due, |cur| cur.min(due)));
+            }
+        }
+        earliest
+    }
+
     // ------------------------------------------------------- the passes
 
     /// Fold new events into the read models without evaluating them.
@@ -821,5 +856,198 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
             Some((occ, format!("rule {id}: {detail}")))
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    struct NoCommands;
+
+    #[async_trait]
+    impl Commands for NoCommands {
+        async fn run(&self, _: &[String], _: Duration) -> Ran {
+            Ran::default()
+        }
+    }
+
+    fn ts(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(secs).unwrap()
+    }
+
+    fn rule_event(seq: u64, project: &ProjectId, at: OffsetDateTime, ev: TriggerEvent) -> Event {
+        let mut e = NewEvent::typed(HostId::from("h"), project.clone(), None, ev.kind(), &ev)
+            .unwrap()
+            .with_seq(Seq(seq));
+        e.ts = at;
+        e
+    }
+
+    #[tokio::test]
+    async fn next_due_computes_earliest_scheduled_trigger() {
+        let dir = tempfile::tempdir().unwrap();
+        let log =
+            Arc::new(quark_eventlog::SqliteEventLog::open(dir.path().join("events.db")).unwrap());
+        let engine = Engine::open(
+            log,
+            HostId::from("h"),
+            Arc::new(NoEffects),
+            Arc::new(NoCommands),
+        )
+        .await
+        .unwrap();
+
+        let now = ts(1_000);
+        assert_eq!(engine.next_due(now).await, None);
+
+        let p1 = ProjectId::from("p1");
+        let p2 = ProjectId::from("p2");
+
+        // Event and Command rules have no scheduled due time.
+        {
+            let mut st = engine.state.lock().await;
+            st.apply(&rule_event(
+                1,
+                &p1,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: Rule::new(
+                        "ev",
+                        Condition::Event {
+                            kind: "worker.*".into(),
+                            task: None,
+                            fields: BTreeMap::new(),
+                        },
+                        Action::Wake { note: "hi".into() },
+                    ),
+                    by: "u".into(),
+                },
+            ));
+            st.apply(&rule_event(
+                2,
+                &p1,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: Rule::new(
+                        "cmd",
+                        Condition::Command {
+                            argv: vec!["true".into()],
+                            interval_secs: 60,
+                            stable: 1,
+                            timeout_secs: 10,
+                            expect: None,
+                            error_budget: 3,
+                            until: Some(ts(1_050)),
+                        },
+                        Action::Wake { note: "hi".into() },
+                    ),
+                    by: "u".into(),
+                },
+            ));
+        }
+        assert_eq!(engine.next_due(now).await, None);
+
+        // Disabled Every rule is skipped.
+        {
+            let mut disabled = Rule::new(
+                "every-disabled",
+                Condition::Every { secs: 60 },
+                Action::Wake { note: "no".into() },
+            );
+            disabled.enabled = false;
+            let mut st = engine.state.lock().await;
+            st.apply(&rule_event(
+                3,
+                &p1,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: disabled,
+                    by: "u".into(),
+                },
+            ));
+        }
+        assert_eq!(engine.next_due(now).await, None);
+
+        // Every { secs: 300 } at now=1000 -> slot = 1000 / 300 = 3 -> next = 4 * 300 = 1200.
+        {
+            let mut st = engine.state.lock().await;
+            st.apply(&rule_event(
+                4,
+                &p1,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: Rule::new(
+                        "every-300",
+                        Condition::Every { secs: 300 },
+                        Action::Wake {
+                            note: "tick".into(),
+                        },
+                    ),
+                    by: "u".into(),
+                },
+            ));
+        }
+        assert_eq!(engine.next_due(now).await, Some(ts(1_200)));
+
+        // Unfired At rule earlier than 1200 wins.
+        {
+            let mut st = engine.state.lock().await;
+            st.apply(&rule_event(
+                5,
+                &p2,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: Rule::new(
+                        "at-soon",
+                        Condition::At { at: ts(1_100) },
+                        Action::Wake {
+                            note: "soon".into(),
+                        },
+                    ),
+                    by: "u".into(),
+                },
+            ));
+            // Also a later At rule that should not beat 1100.
+            st.apply(&rule_event(
+                6,
+                &p2,
+                ts(100),
+                TriggerEvent::Defined {
+                    rule: Rule::new(
+                        "at-later",
+                        Condition::At { at: ts(1_500) },
+                        Action::Wake {
+                            note: "later".into(),
+                        },
+                    ),
+                    by: "u".into(),
+                },
+            ));
+        }
+        assert_eq!(engine.next_due(now).await, Some(ts(1_100)));
+
+        // Once "at-soon" fires, it is excluded and "every-300" (1200) becomes earliest.
+        {
+            let mut st = engine.state.lock().await;
+            let fire = st
+                .rules
+                .rule(&p2, &RuleId::new("at-soon"))
+                .unwrap()
+                .fire_id("at");
+            st.apply(&rule_event(
+                7,
+                &p2,
+                ts(1_100),
+                TriggerEvent::Fired {
+                    id: RuleId::new("at-soon"),
+                    fire,
+                    cause: None,
+                },
+            ));
+        }
+        assert_eq!(engine.next_due(now).await, Some(ts(1_200)));
     }
 }

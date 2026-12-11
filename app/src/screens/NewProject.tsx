@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Account, api, DeliveryPolicy, DispatchPreset, HarnessInfo, NotAvailable, ValidationIssue } from "../api";
 import { poolsFor } from "../accounts";
 import { href } from "../nav";
-import { addProject } from "../store";
+import { addProject, useCapabilities } from "../store";
 import { PickedRepo, RepoPicker } from "../components/RepoPicker";
 import { Button, ButtonLink, ControlRow, Disclosure, Field, FolderPicker, Form, FormActions, FormError, OptionCards, Select, TextArea, TextInput } from "../ui";
 import { errText } from "../util";
@@ -27,6 +27,7 @@ export const PRESETS: { id: DispatchPreset; label: string; description: string }
 ];
 
 export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
+  const caps = useCapabilities();
   const [name, setName] = useState("");
   const [goal, setGoal] = useState("");
   const [repos, setRepos] = useState<PickedRepo[]>([]);
@@ -126,7 +127,7 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
       <div className="header">
         <h1>New project</h1>
         <span className="spacer" />
-        <ButtonLink href={href({ name: "import" })}>Import instead</ButtonLink>
+        {caps.import && <ButtonLink href={href({ name: "import" })}>Import instead</ButtonLink>}
         <ButtonLink href={href({ name: "projects" })}>Cancel</ButtonLink>
       </div>
       <div className="screen scroll">

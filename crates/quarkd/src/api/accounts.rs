@@ -1,4 +1,6 @@
-use axum::extract::{Path, Query, State};
+use std::sync::Arc;
+
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
@@ -13,7 +15,19 @@ use utoipa::IntoParams;
 
 use super::{db, ApiError, AppState};
 use crate::account_change::{self, ProjectProfiles};
+use crate::runtime::DaemonRuntime;
 use crate::{classifier, crew_dispatch, project_repo};
+
+fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
+    if !rt.capabilities.keychain {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "keychain_disabled",
+            "local Keychain storage is disabled in this environment",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -80,8 +94,16 @@ pub async fn get(
 )]
 pub async fn create(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
+    if input
+        .api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty())
+    {
+        ensure_keychain(&rt)?;
+    }
     let account = state.accounts.create(input).await?;
     let (accounts, id) = (state.accounts.clone(), account.id.clone());
     tokio::spawn(async move {
@@ -156,8 +178,10 @@ pub async fn delete(
 )]
 pub async fn keychain_grant(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_keychain(&rt)?;
     Ok(Json(state.accounts.grant_keychain(&id).await?))
 }
 
@@ -180,9 +204,11 @@ pub async fn keychain_grant(
 )]
 pub async fn set_key(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<SetAccountKey>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_keychain(&rt)?;
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
     let accounts = state.accounts.clone();
     tokio::spawn(async move {
@@ -208,8 +234,10 @@ pub async fn set_key(
 )]
 pub async fn clear_key(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_keychain(&rt)?;
     Ok(Json(state.accounts.clear_default_key(&id).await?))
 }
 
@@ -231,9 +259,11 @@ pub async fn clear_key(
 )]
 pub async fn set_host_token(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<quark_systems::SetCredential>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_keychain(&rt)?;
     Ok(Json(
         state.accounts.set_host_token(&id, &input.token).await?,
     ))
@@ -254,8 +284,10 @@ pub async fn set_host_token(
 )]
 pub async fn clear_host_token(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_keychain(&rt)?;
     Ok(Json(state.accounts.clear_host_token(&id).await?))
 }
 

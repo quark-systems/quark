@@ -33,27 +33,31 @@ fn api_router(home: &std::path::Path) -> Router {
         quarkd::harness::builtin(),
         HostEnv::default(),
     ));
-    api::router(AppState {
-        store: store.clone(),
-        engine: Arc::new(StubEngine::new()),
-        harnesses: harnesses.clone(),
-        accounts: Arc::new(quarkd::accounts::Accounts::new(
-            store,
-            harnesses,
-            Arc::new(quarkd::accounts::StubQuota::new()),
-            &["CLAUDE_CONFIG_DIR"],
-        )),
-        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
-        layout: Layout::new(home),
-        chat: Arc::new(RecordingInput::new()),
-        forge: Arc::new(quarkd::forge::StubForge::new()),
-        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
-        triggers: None,
-        compaction: Default::default(),
-        beads: Default::default(),
-        coordinator: None,
-        side_chats: None,
-    })
+    api::core_router(
+        AppState {
+            store: store.clone(),
+            engine: Arc::new(StubEngine::new()),
+            harnesses: harnesses.clone(),
+            accounts: Arc::new(quarkd::accounts::Accounts::new(
+                store,
+                harnesses,
+                Arc::new(quarkd::accounts::StubQuota::new()),
+                &["CLAUDE_CONFIG_DIR"],
+            )),
+            sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+            layout: Layout::new(home),
+            chat: Arc::new(RecordingInput::new()),
+            forge: Arc::new(quarkd::forge::StubForge::new()),
+            events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+            triggers: None,
+            compaction: Default::default(),
+            beads: Default::default(),
+            coordinator: None,
+            side_chats: None,
+        },
+        Arc::new(Default::default()),
+        &[],
+    )
 }
 
 struct Gate {
@@ -170,6 +174,22 @@ async fn the_public_api_needs_a_token_for_this_data_plane() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(info["epoch"], 7);
     assert_eq!(info["data_plane"], DP);
+}
+
+#[tokio::test]
+async fn the_public_api_has_no_workspace_shells() {
+    let g = gate();
+    let admin = g.token(Role::Admin, DP);
+    for (method, path) in [
+        ("GET", "/v1/shells"),
+        ("POST", "/v1/shells"),
+        ("DELETE", "/v1/shells/example"),
+    ] {
+        assert_eq!(
+            g.call(method, path, Some(&admin), None).await.0,
+            StatusCode::NOT_FOUND,
+        );
+    }
 }
 
 #[tokio::test]

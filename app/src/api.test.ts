@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { api, ApiError, apiMismatch, API_VERSION, NotAvailable } from "./api";
+import {
+  api, ApiError, apiMismatch, API_VERSION, ASLEEP_HEADER, daemonUrl, DEFAULT_DAEMON,
+  isHostedPage, NotAvailable, setDaemonUrl, WAKE_HEADER, WorkspaceAsleepError, wsUrl,
+} from "./api";
 
-const respond = (status: number, body?: unknown, type = "application/json") =>
+const respond = (status: number, body?: unknown, type = "application/json", extraHeaders?: Record<string, string>) =>
   vi.stubGlobal("fetch", vi.fn(async () => new Response(body === undefined ? null : typeof body === "string" ? body : JSON.stringify(body),
-    { status, headers: body === undefined ? {} : { "content-type": type } })));
+    { status, headers: { ...(body === undefined ? {} : { "content-type": type }), ...extraHeaders } })));
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -115,5 +118,63 @@ describe("api version", () => {
   it("says which side to update", () => {
     expect(apiMismatch(API_VERSION + 1, API_VERSION + 1, "0.3.0")).toMatch(/newer than this app/);
     expect(apiMismatch(API_VERSION - 1, API_VERSION - 1, "0.0.1")).toMatch(/older than this app/);
+  });
+});
+
+describe("hosted mode, headers, and asleep responses", () => {
+  it("always sends Accept: application/json and sends X-Quark-Wake when wake is true", async () => {
+    respond(200, { status: "ok", version: "0.4.1", engine: "native", last_seq: 1 });
+    await api.health({ wake: true });
+    const [, init] = vi.mocked(fetch).mock.calls[0];
+    const headers = new Headers(init?.headers);
+    expect(headers.get("accept")).toBe("application/json");
+    expect(headers.get(WAKE_HEADER)).toBe("1");
+  });
+
+  it("locks daemonUrl to location.origin when quark-hosted meta tag is present", () => {
+    vi.stubGlobal("document", {
+      querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null),
+    });
+    vi.stubGlobal("location", {
+      origin: "https://workspace.example.com",
+      search: "?daemon=http://127.0.0.1:9999",
+    });
+    expect(isHostedPage()).toBe(true);
+    expect(daemonUrl()).toBe("https://workspace.example.com");
+    expect(wsUrl("/v1/events")).toBe("wss://workspace.example.com/v1/events");
+    setDaemonUrl("http://127.0.0.1:9999");
+    expect(daemonUrl()).toBe("https://workspace.example.com");
+
+    vi.unstubAllGlobals();
+    expect(isHostedPage()).toBe(false);
+    setDaemonUrl(DEFAULT_DAEMON);
+  });
+
+  it("throws WorkspaceAsleepError only when 503 includes ASLEEP_HEADER", async () => {
+    respond(503, { error: { code: "asleep", message: "sleeping" } }, "application/json", { [ASLEEP_HEADER]: "1" });
+    const e1 = await api.health().catch((x) => x);
+    expect(e1).toBeInstanceOf(WorkspaceAsleepError);
+    expect(e1.asleep).toBe(true);
+
+    respond(503, { error: { code: "unavailable", message: "tmux down" } });
+    const e2 = await api.health().catch((x) => x);
+    expect(e2).toBeInstanceOf(ApiError);
+    expect(e2).not.toBeInstanceOf(WorkspaceAsleepError);
+  });
+
+  it("calls shell endpoints", async () => {
+    const shell = { id: "sh-1", project_id: "", role: "shell", title: "shell", cols: 80, rows: 24 };
+    respond(200, [shell]);
+    await expect(api.shells()).resolves.toEqual([shell]);
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells$/);
+
+    respond(201, shell);
+    await expect(api.createShell({ cwd: "/tmp/ws" })).resolves.toEqual(shell);
+    expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe("POST");
+
+    respond(204);
+    await expect(api.closeShell("sh-1")).resolves.toBeUndefined();
+    expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe("DELETE");
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells\/sh-1$/);
   });
 });

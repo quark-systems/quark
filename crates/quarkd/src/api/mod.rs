@@ -239,19 +239,56 @@ const MODULES: &[Module] = &[
 ];
 
 pub fn router(state: AppState) -> Router {
+    router_with_runtime(
+        state,
+        Arc::new(crate::runtime::DaemonRuntime::default()),
+        &[],
+    )
+}
+
+/// Builds the `/v1` browser API router with runtime flags (`DaemonRuntime`)
+/// attached via `Extension` and optional extra CORS origins.
+pub fn router_with_runtime(
+    state: AppState,
+    runtime: Arc<crate::runtime::DaemonRuntime>,
+    extra_origins: &[String],
+) -> Router {
+    build_router(state, runtime, extra_origins, true)
+}
+
+/// Cores provide Project terminals. Plain shells belong to local and hosted workspaces.
+pub fn core_router(
+    state: AppState,
+    runtime: Arc<crate::runtime::DaemonRuntime>,
+    extra_origins: &[String],
+) -> Router {
+    build_router(state, runtime, extra_origins, false)
+}
+
+fn build_router(
+    state: AppState,
+    runtime: Arc<crate::runtime::DaemonRuntime>,
+    extra_origins: &[String],
+    workspace_shells: bool,
+) -> Router {
     let mut router = Router::new().route("/v1/openapi.json", get(openapi::serve));
+    if workspace_shells {
+        router = router.merge(terminals::shell_router());
+    }
     for m in MODULES {
         router = router.merge((m.router)());
     }
     router
-        .layer(cors())
+        .layer(axum::Extension(runtime))
+        .layer(cors(extra_origins))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 
 /// Origins of the desktop app: the Tauri webview (macOS/Linux and Windows) and the
 /// Vite dev server. Browsers do not send `Origin` for WebSocket upgrades through CORS,
-/// so this only governs REST calls.
+/// so [`crate::guard::apply_loopback_guard`] enforces `Origin` and `Host` across
+/// the full loopback router (including `/v1/events` WebSockets).
 pub const APP_ORIGINS: &[&str] = &[
     "tauri://localhost",
     "http://tauri.localhost",
@@ -259,14 +296,23 @@ pub const APP_ORIGINS: &[&str] = &[
     "http://127.0.0.1:1420",
 ];
 
-fn cors() -> CorsLayer {
+fn cors(extra_origins: &[String]) -> CorsLayer {
+    let mut origins: Vec<HeaderValue> = APP_ORIGINS
+        .iter()
+        .map(|o| HeaderValue::from_static(o))
+        .collect();
+    for extra in extra_origins {
+        let trimmed = extra.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            if let Ok(hv) = HeaderValue::from_str(trimmed) {
+                if !origins.contains(&hv) {
+                    origins.push(hv);
+                }
+            }
+        }
+    }
     CorsLayer::new()
-        .allow_origin(
-            APP_ORIGINS
-                .iter()
-                .map(|o| HeaderValue::from_static(o))
-                .collect::<Vec<_>>(),
-        )
+        .allow_origin(origins)
         .allow_methods([
             Method::GET,
             Method::POST,
@@ -274,7 +320,12 @@ fn cors() -> CorsLayer {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::CONTENT_TYPE, header::AUTHORIZATION])
+        .allow_headers([
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::AUTHORIZATION,
+            header::HeaderName::from_static("x-quark-wake"),
+        ])
 }
 
 /// Runs a blocking store call off the async runtime.

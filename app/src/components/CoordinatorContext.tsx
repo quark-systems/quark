@@ -7,6 +7,7 @@ import { Popover } from "radix-ui";
 import { api, CoordinatorContext as Context, NotAvailable } from "../api";
 import { agentParts, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "../coordinatorContext";
 import { href } from "../nav";
+import { isPaused, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Button, buttonClass, UsageMeter } from "../ui";
 
@@ -17,18 +18,21 @@ const COMPACTING_POLL_MS = 3_000;
 
 /** Reads the coordinator's context now, every {@link POLL_MS}, and whenever `changed` does. */
 export function useCoordinatorContext(cid: string, changed: unknown) {
+  const paused = useStore((s) => s.asleep || s.authExpired);
   const [ctx, setCtx] = useState<Context | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const load = useCallback(() => {
+    if (isPaused()) return;
     api.coordinatorContext(cid).then(setCtx).catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
   }, [cid]);
   const running = !!ctx && ctx.compacting !== "idle";
   useEffect(() => {
+    if (paused) return;
     load();
     const t = setInterval(load, running ? COMPACTING_POLL_MS : POLL_MS);
     return () => clearInterval(t);
-  }, [load, running]);
-  useEffect(() => { load(); }, [load, changed]);
+  }, [load, running, paused]);
+  useEffect(() => { if (!paused) load(); }, [load, changed, paused]);
   return { ctx: unavailable ? null : ctx, load };
 }
 

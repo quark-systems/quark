@@ -274,6 +274,7 @@ impl Sessions {
                         project_id: project_id.to_string(),
                         role: TerminalRole::Coordinator,
                         id: project_id.to_string(),
+                        title: None,
                     },
                 );
             }
@@ -308,6 +309,7 @@ impl Sessions {
                     project_id: project_id.to_string(),
                     role: TerminalRole::Worker,
                     id: t.task_id,
+                    title: None,
                 });
             }
         }
@@ -328,12 +330,131 @@ impl Sessions {
                     .lock()
                     .unwrap()
                     .values()
-                    .filter(|p| p.terminal.project_id == project_id)
+                    .filter(|p| {
+                        p.terminal.project_id == project_id
+                            && p.terminal.role != TerminalRole::Shell
+                    })
                     .map(|p| p.terminal.clone()),
             );
         }
         out.sort_by(|a, b| (a.role as u8, &a.id).cmp(&(b.role as u8, &b.id)));
         out
+    }
+
+    /// Live workspace shell terminals (`TerminalRole::Shell`), sorted by id.
+    pub fn list_shells(&self) -> Vec<Terminal> {
+        let Ok(hub) = self.hub() else {
+            return Vec::new();
+        };
+        let mut out: Vec<Terminal> = hub
+            .panes
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|p| p.terminal.role == TerminalRole::Shell)
+            .map(|p| p.terminal.clone())
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
+
+    /// Re-attaches any existing `shell-*` windows on the private tmux server
+    /// after a daemon restart so open workspace shells survive seamlessly.
+    pub async fn adopt_shells(&self) -> Result<(), SessionError> {
+        let hub = self.hub()?;
+        let panes = hub.server.list_panes().await?;
+        let mut adopted = false;
+        {
+            let mut targets = hub.targets.lock().unwrap();
+            for p in panes {
+                let Some((sess, win)) = p.target.split_once(':') else {
+                    continue;
+                };
+                if sess == server::SESSION_NAME && win.starts_with(SHELL_WINDOW_PREFIX) {
+                    targets.entry(p.target.clone()).or_insert_with(|| Owner {
+                        project_id: String::new(),
+                        role: TerminalRole::Shell,
+                        id: win.to_string(),
+                        title: None,
+                    });
+                    adopted = true;
+                }
+            }
+        }
+        if adopted {
+            hub.rescan().await;
+        }
+        Ok(())
+    }
+
+    /// Starts a plain interactive shell window on the private tmux server and
+    /// registers it for streaming through `/v1/terminals/{id}/*`.
+    pub async fn create_shell(
+        &self,
+        cwd: Option<PathBuf>,
+        title: Option<String>,
+    ) -> Result<Terminal, SessionError> {
+        let hub = self.hub()?;
+        hub.server.ensure_session().await?;
+        let short = uuid::Uuid::new_v4().simple().to_string();
+        let id = format!("{SHELL_WINDOW_PREFIX}{}", &short[..8]);
+        let shell_bin = default_shell();
+        let argv = if shell_bin.ends_with("bash") || shell_bin.ends_with("zsh") {
+            vec![shell_bin, "-l".into()]
+        } else {
+            vec![shell_bin]
+        };
+        let cwd = cwd.or_else(|| std::env::var_os("HOME").map(PathBuf::from));
+        let spec = WindowSpec {
+            name: id.clone(),
+            argv,
+            cwd,
+            env: Vec::new(),
+        };
+        let target = hub.server.start_window(&spec).await?;
+        let clean_title = title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        {
+            let mut targets = hub.targets.lock().unwrap();
+            targets.insert(
+                target,
+                Owner {
+                    project_id: String::new(),
+                    role: TerminalRole::Shell,
+                    id: id.clone(),
+                    title: clean_title,
+                },
+            );
+        }
+        hub.rescan().await;
+        self.get(&id)
+    }
+
+    /// Closes a workspace shell terminal and kills its tmux window.
+    pub async fn close_shell(&self, terminal_id: &str) -> Result<(), SessionError> {
+        let hub = self.hub()?;
+        let window_id = {
+            let pane = hub.find(terminal_id)?;
+            let panes = hub.panes.lock().unwrap();
+            let route = panes.get(&pane).ok_or(SessionError::NotFound)?;
+            if route.terminal.role != TerminalRole::Shell {
+                return Err(SessionError::Invalid(
+                    "only workspace shell terminals can be closed here".into(),
+                ));
+            }
+            route.window_id.clone()
+        };
+        {
+            let mut targets = hub.targets.lock().unwrap();
+            targets.retain(|_, o| !(o.role == TerminalRole::Shell && o.id == terminal_id));
+        }
+        let _ = hub
+            .server
+            .run(&["kill-window", "-t", window_id.as_str()])
+            .await;
+        hub.rescan().await;
+        Ok(())
     }
 
     pub fn get(&self, terminal_id: &str) -> Result<Terminal, SessionError> {
@@ -480,13 +601,33 @@ fn check_seq(
     Ok(())
 }
 
+/// Prefix for plain workspace shell tmux windows.
+const SHELL_WINDOW_PREFIX: &str = "shell-";
+
+fn default_shell() -> String {
+    if let Ok(sh) = std::env::var("SHELL") {
+        let sh = sh.trim();
+        if !sh.is_empty() && Path::new(sh).is_file() {
+            return sh.to_string();
+        }
+    }
+    for candidate in ["/bin/bash", "/usr/bin/bash", "/bin/zsh", "/bin/sh"] {
+        if Path::new(candidate).is_file() {
+            return candidate.to_string();
+        }
+    }
+    "/bin/sh".to_string()
+}
+
 /// Who a window target belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Owner {
     project_id: String,
     role: TerminalRole,
-    /// Terminal id: the task id, or the Project id for a coordinator.
+    /// Terminal id: the task id, the Project id for a coordinator, or `shell-*`.
     id: String,
+    /// Optional explicit title (used for workspace shell tabs).
+    title: Option<String>,
 }
 
 /// The shared server, its control clients and the pane map.
@@ -642,7 +783,10 @@ impl Hub {
             let Some(owner) = targets.get(&p.target) else {
                 continue;
             };
-            let title = p.target.split_once(':').map_or(p.target.as_str(), |t| t.1);
+            let title = owner
+                .title
+                .as_deref()
+                .unwrap_or_else(|| p.target.split_once(':').map_or(p.target.as_str(), |t| t.1));
             wanted.insert(
                 p.pane_id.clone(),
                 PaneRoute {
@@ -914,7 +1058,7 @@ fn write_output(
         let rows: Vec<store::TerminalOutput> = batch
             .iter()
             .map(|c| store::TerminalOutput {
-                project_id: Some(c.project_id.clone()),
+                project_id: (!c.project_id.is_empty()).then(|| c.project_id.clone()),
                 output: TerminalOutput {
                     terminal_id: c.terminal_id.clone(),
                     role: c.role,

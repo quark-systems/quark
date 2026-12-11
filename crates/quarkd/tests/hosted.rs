@@ -1,0 +1,612 @@
+//! Integration tests for hosted mode (Q2, Q3, Q5, Q7, Q9, Q10).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use quark_core::{HostId, ProjectId};
+use quark_systems::{Capabilities, CreateProject, TerminalRole};
+use quark_triggers::trigger::{Action, Condition, Rule};
+use quarkd::api::{self, AppState};
+use quarkd::chat::RecordingInput;
+use quarkd::engine::{Hold, StubEngine, WorkspaceRef};
+use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::projector::Projector;
+use quarkd::provision::Layout;
+use quarkd::runtime::{ActivityTracker, DaemonRuntime};
+use quarkd::store::Store;
+use serde_json::{json, Value};
+use time::OffsetDateTime;
+use tokio::net::TcpListener;
+use tower::ServiceExt;
+
+fn test_state(
+    home: &std::path::Path,
+    store: Arc<Store>,
+    sessions: quarkd::sessions::Sessions,
+    triggers: Option<Arc<quark_triggers::Engine>>,
+) -> AppState {
+    let harnesses = Arc::new(HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        HostEnv::default(),
+    ));
+    AppState {
+        store: store.clone(),
+        engine: Arc::new(StubEngine::new()),
+        harnesses: harnesses.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store,
+            harnesses,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions,
+        layout: Layout::new(home),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers,
+        compaction: Default::default(),
+        beads: Default::default(),
+        coordinator: None,
+        side_chats: None,
+    }
+}
+
+async fn json_body(res: axum::response::Response) -> Value {
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_routes() {
+    let home = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(web.path().join("assets")).unwrap();
+    std::fs::write(
+        web.path().join("index.html"),
+        "<!doctype html><html><head><title>Quark</title></head><body><div id=\"root\"></div></body></html>",
+    )
+    .unwrap();
+    std::fs::write(web.path().join("assets/app.js"), "console.log('ok');").unwrap();
+
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let state = test_state(
+        home.path(),
+        store,
+        quarkd::sessions::Sessions::disabled("unused"),
+        None,
+    );
+    let instance_id = quarkd::config::load_or_create_instance_id(home.path()).unwrap();
+    let runtime = Arc::new(DaemonRuntime {
+        instance_id: instance_id.clone(),
+        hosted: true,
+        capabilities: Capabilities {
+            keychain: false,
+            sandbox: false,
+            updates: false,
+            hosts: false,
+            import: false,
+            editor_url_template: Some("/code/?folder={path}".into()),
+        },
+        github_connect_url: Some("/settings/github".into()),
+        activity: Arc::new(ActivityTracker::new()),
+        supervisor: None,
+    });
+    let api_router = api::router_with_runtime(state, runtime, &[]);
+    let hosted = quarkd::guard::hosted_router(api_router, Some(web.path().to_path_buf()));
+
+    // 1. `/` serves index.html with injected hosted meta tag.
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/")
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let html =
+        String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
+    assert!(
+        html.contains(r#"<meta name="quark-hosted" content="1" />"#),
+        "{html}"
+    );
+
+    // 2. Static asset loads cleanly.
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/assets/app.js")
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // 3. `/v1/health` returns 200 with persisted instance_id, hosted=true, capabilities.
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/health")
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let health = json_body(res).await;
+    assert_eq!(health["instance_id"], instance_id);
+    assert_eq!(health["hosted"], true);
+    assert_eq!(health["capabilities"]["keychain"], false);
+    assert_eq!(health["capabilities"]["sandbox"], false);
+
+    // 4. `/v1/worker/*`, `/v1/coordinator/*`, and `/v1/internal/*` are 404 (not index.html!).
+    for private_path in [
+        "/v1/worker/report",
+        "/v1/coordinator/mcp",
+        "/v1/internal/activity",
+    ] {
+        let res = hosted
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(private_path)
+                    .header("host", "ws.quark.example")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "path {private_path}");
+    }
+
+    // 5. Cross-origin POST is 403; same-origin POST passes.
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/projects")
+                .header("host", "ws.quark.example")
+                .header("origin", "https://evil.example")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"name": "bad"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::FORBIDDEN);
+
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/projects")
+                .header("host", "ws.quark.example")
+                .header("origin", "https://ws.quark.example")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"name": "good"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+
+    // 6. Q9 & Q10: Keychain endpoints return 501; sandbox returns origin: null.
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/artifacts/sandbox")
+                .header("host", "ws.quark.example")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(json_body(res).await["origin"], Value::Null);
+
+    let res = hosted
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri("/v1/accounts/claude-code:default/key")
+                .header("host", "ws.quark.example")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"api_key": "secret"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_IMPLEMENTED);
+
+    // 7. Cross-origin WebSocket is 403; same-origin WebSocket connects (101).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, hosted).await.unwrap() });
+
+    let bad_ws = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v1/events?cursor=0"))
+        .header("host", addr.to_string())
+        .header("origin", "https://evil.example")
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let err = tokio_tungstenite::connect_async(bad_ws).await.unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(resp) => {
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+        other => panic!("expected 403, got {other:?}"),
+    }
+
+    let ok_ws = tokio_tungstenite::tungstenite::http::Request::builder()
+        .uri(format!("ws://{addr}/v1/events?cursor=0"))
+        .header("host", addr.to_string())
+        .header("origin", format!("http://{addr}"))
+        .header("connection", "Upgrade")
+        .header("upgrade", "websocket")
+        .header("sec-websocket-version", "13")
+        .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .body(())
+        .unwrap();
+    let (_ws, resp) = tokio_tungstenite::connect_async(ok_ws).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+}
+
+#[test]
+fn instance_id_is_persisted_per_home() {
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let a = quarkd::config::load_or_create_instance_id(dir1.path()).unwrap();
+    let b = quarkd::config::load_or_create_instance_id(dir1.path()).unwrap();
+    let c = quarkd::config::load_or_create_instance_id(dir2.path()).unwrap();
+    assert_eq!(a, b);
+    assert_ne!(a, c);
+}
+
+#[tokio::test]
+async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
+    let home = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let log = Arc::new(quark_eventlog::SqliteEventLog::open(":memory:").unwrap());
+    let triggers = Arc::new(
+        quark_triggers::Engine::open(
+            log.clone(),
+            HostId::from("local"),
+            Arc::new(quark_triggers::NoEffects),
+            Arc::new(quark_triggers::commands::Processes),
+        )
+        .await
+        .unwrap(),
+    );
+
+    let engine = Arc::new(StubEngine::new());
+    let mut state = test_state(
+        home.path(),
+        store.clone(),
+        quarkd::sessions::Sessions::disabled("unused"),
+        Some(triggers.clone()),
+    );
+    state.engine = engine.clone();
+    let projector =
+        Projector::new(store.clone(), engine.clone()).with_session_roots(Default::default());
+    let activity_tracker = Arc::new(ActivityTracker::new());
+    let runtime = Arc::new(DaemonRuntime {
+        instance_id: "inst-1".into(),
+        hosted: true,
+        capabilities: Capabilities::default(),
+        github_connect_url: None,
+        activity: activity_tracker.clone(),
+        supervisor: None,
+    });
+
+    let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();
+
+    // 1. Clean idle workspace.
+    let idle = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    assert_eq!(idle.version, 1);
+    assert!(!idle.busy);
+    assert!(!idle.waiting);
+    assert!(idle.last_activity.is_none());
+    assert!(idle.next_due.is_none());
+
+    // 2. Open decision sets waiting=true but keeps busy=false (sleep allowed).
+    let p = store
+        .create_project(CreateProject {
+            name: "Demo".into(),
+            workspace_path: Some(home.path().display().to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    engine.set_holds(vec![Hold {
+        id: "hold-1".into(),
+        task_id: None,
+        question: "Ship it?".into(),
+        answer: None,
+        answered_by: None,
+        brief: Default::default(),
+    }]);
+    projector
+        .refresh(&WorkspaceRef {
+            project_id: p.id.clone(),
+            root: home.path().to_path_buf(),
+        })
+        .await;
+    let waiting = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    assert!(!waiting.busy);
+    assert!(waiting.waiting);
+
+    // 3. In-flight setup/merge op marks busy=true until dropped.
+    {
+        let _op = activity_tracker.begin_op();
+        let busy = quarkd::internal::compute_activity(&state, &runtime, now)
+            .await
+            .unwrap();
+        assert!(busy.busy);
+    }
+    let after_op = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    assert!(!after_op.busy);
+
+    // 4. User activity updates last_activity.
+    activity_tracker.record_activity_at(now);
+    let with_act = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    assert!(with_act.last_activity.is_some());
+
+    // 5. Timed rules compute next_due: Every { secs: 3600 } and unfired At; Command ignored.
+    let pid = ProjectId::from(p.id.as_str());
+    triggers
+        .define(
+            &pid,
+            Rule::new(
+                "hourly",
+                Condition::Every { secs: 3600 },
+                Action::Inbox {
+                    body: "ping".into(),
+                },
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+    triggers
+        .define(
+            &pid,
+            Rule::new(
+                "poll",
+                Condition::Command {
+                    argv: vec!["true".into()],
+                    interval_secs: 60,
+                    stable: 1,
+                    timeout_secs: 5,
+                    expect: None,
+                    error_budget: 3,
+                    until: None,
+                },
+                Action::Inbox { body: "cmd".into() },
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+    let due_every = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    let expected_slot = ((now.unix_timestamp().div_euclid(3600)) + 1) * 3600;
+    let expected_rfc = OffsetDateTime::from_unix_timestamp(expected_slot)
+        .unwrap()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert_eq!(due_every.next_due.as_deref(), Some(expected_rfc.as_str()));
+
+    let earlier_at = OffsetDateTime::from_unix_timestamp(now.unix_timestamp() + 300).unwrap();
+    triggers
+        .define(
+            &pid,
+            Rule::new(
+                "once",
+                Condition::At { at: earlier_at },
+                Action::Inbox {
+                    body: "once".into(),
+                },
+            ),
+            "test",
+        )
+        .await
+        .unwrap();
+    let due_at = quarkd::internal::compute_activity(&state, &runtime, now)
+        .await
+        .unwrap();
+    let expected_at_rfc = earlier_at
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap();
+    assert_eq!(due_at.next_due.as_deref(), Some(expected_at_rfc.as_str()));
+
+    // 6. Loopback HTTP endpoint serves GET /v1/internal/activity.
+    let internal = quarkd::internal::router(state, runtime.clone());
+    let res = internal
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/activity")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = json_body(res).await;
+    assert_eq!(body["version"], 1);
+    assert_eq!(body["waiting"], true);
+
+    // 7. Failed store read returns 5xx (fail closed so platform does not suspend).
+    let broken_home = tempfile::tempdir().unwrap();
+    let broken_db = broken_home.path().join("quark.db");
+    let broken_store = Arc::new(Store::open(&broken_db).unwrap());
+    // Drop the projects table behind the store's back to force a SQLite read failure.
+    let raw_conn = rusqlite::Connection::open(&broken_db).unwrap();
+    raw_conn.execute("DROP TABLE projects", []).unwrap();
+    drop(raw_conn);
+    let broken_state = test_state(
+        broken_home.path(),
+        broken_store,
+        quarkd::sessions::Sessions::disabled("unused"),
+        None,
+    );
+    let broken_internal = quarkd::internal::router(broken_state, runtime);
+    let res = broken_internal
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/activity")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        res.status().is_server_error(),
+        "expected 5xx on failed read, got {}",
+        res.status()
+    );
+}
+
+#[tokio::test]
+async fn shell_terminal_lifecycle_over_tmux() {
+    // Skip gracefully if tmux is unavailable on this machine.
+    if std::process::Command::new("tmux")
+        .arg("-V")
+        .output()
+        .is_err()
+    {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let run_dir = tempfile::tempdir_in("/tmp").unwrap();
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let sessions =
+        quarkd::sessions::Sessions::detect(None, run_dir.path().to_path_buf(), store.clone());
+    let state = test_state(home.path(), store, sessions.clone(), None);
+    let app = api::router(state);
+
+    // Create shell.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/shells")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"title": "Login"}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
+    let shell = json_body(res).await;
+    let id = shell["id"].as_str().unwrap().to_string();
+    assert_eq!(shell["role"], "shell");
+    assert_eq!(shell["title"], "Login");
+
+    // Listed by GET /v1/shells.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/v1/shells")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let list = json_body(res).await;
+    assert!(list.as_array().unwrap().iter().any(|t| t["id"] == id));
+
+    // Type into shell and verify screen reflects output.
+    let b64 = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        b"echo QUARK_SHELL_OK\r",
+    );
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri(format!("/v1/terminals/{id}/input"))
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"data_b64": b64}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+    let mut saw = false;
+    for _ in 0..30 {
+        if let Ok(text) = sessions.screen_text(&id).await {
+            if text.contains("QUARK_SHELL_OK") {
+                saw = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(saw, "shell terminal did not echo expected marker");
+
+    // Close shell.
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("DELETE")
+                .uri(format!("/v1/shells/{id}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    assert!(sessions.list_shells().is_empty());
+
+    // Clean up private tmux server.
+    if let Ok(server) = sessions.server() {
+        let _ = server.run(&["kill-server"]).await;
+    }
+    let _ = TerminalRole::Shell;
+}

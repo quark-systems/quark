@@ -12,7 +12,7 @@ import {
   proposedDispositions, quotaCls, quotaText, usageText, whereText,
 } from "../accounts";
 import { Button, FormError, Select, Toggle } from "../ui";
-import { loadAccounts, setAccounts, useStore } from "../store";
+import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
@@ -22,24 +22,30 @@ export function Accounts() {
   const order = useStore((s) => s.accountOrder);
   const available = useStore((s) => s.accountsAvailable);
   const connected = useStore((s) => s.connected);
+  const paused = useStore((s) => s.asleep || s.authExpired);
+  const caps = useCapabilities();
   const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
   const [err, setErr] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
-  useEffect(() => { loadAccounts().catch((e) => setErr(errText(e))); }, [connected]);
   useEffect(() => {
+    if (paused) return;
+    loadAccounts().catch((e) => setErr(errText(e)));
+  }, [connected, paused]);
+  useEffect(() => {
+    if (paused) return;
     api.harnesses().then(setHarnesses).catch((e) => { if (!(e instanceof NotAvailable)) console.warn("harnesses", e); });
-  }, []);
+  }, [paused]);
 
   const accounts = useMemo(() => order.map((id) => byId[id]).filter(Boolean), [order, byId]);
   const groups = useMemo(() => groupByHarness(accounts, harnesses), [accounts, harnesses]);
   // A draining account turns disabled, and a removal finishes, when its last worker does.
   const waiting = accounts.some((a) => a.availability === "draining" || a.removing);
   useEffect(() => {
-    if (!waiting) return;
-    const t = setInterval(() => { loadAccounts().catch(() => {}); }, 5000);
+    if (!waiting || paused) return;
+    const t = setInterval(() => { if (!isPaused()) loadAccounts().catch(() => {}); }, 5000);
     return () => clearInterval(t);
-  }, [waiting]);
+  }, [waiting, paused]);
 
   const refresh = async () => {
     setRefreshing(true); setErr(null);
@@ -68,7 +74,8 @@ export function Accounts() {
                 {g.accounts.map((a) => (
                   <AccountRow key={a.id} account={a} onError={setErr}
                     keyEnv={harnesses.find((h) => h.id === a.harness)?.key_env ?? null}
-                    harness={harnesses.find((h) => h.id === a.harness)} />
+                    harness={harnesses.find((h) => h.id === a.harness)}
+                    keychainEnabled={caps.keychain} />
                 ))}
               </section>
             ))}
@@ -79,7 +86,7 @@ export function Accounts() {
                   : "No harness is installed."}
               </div>
             )}
-            <AddAccount harnesses={harnesses} accounts={accounts} />
+            <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />
           </div>
         )}
       </div>
@@ -87,11 +94,12 @@ export function Accounts() {
   );
 }
 
-function AccountRow({ account: a, onError, keyEnv, harness }: {
+function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
   account: Account; onError: (e: string | null) => void;
   /** The harness's API key variable, when it signs in with keys. */
   keyEnv: string | null;
   harness?: HarnessInfo;
+  keychainEnabled: boolean;
 }) {
   const h = healthMeta[a.health.state];
   const q = a.quota;
@@ -124,7 +132,7 @@ function AccountRow({ account: a, onError, keyEnv, harness }: {
   const [key, setKey] = useState("");
   const badKey = /[\s"\\]/.test(key.trim());
   // A default login can keep a key, so quarkd signs in without the person's shell (launchd).
-  const keyable = a.default && !!keyEnv;
+  const keyable = keychainEnabled && a.default && !!keyEnv;
   const saveKey = async () => {
     if (!key.trim() || badKey) return;
     setBusy(true); onError(null);
@@ -203,7 +211,7 @@ function AccountRow({ account: a, onError, keyEnv, harness }: {
             ))}
           </div>
         )}
-        {q.keychain_grant && (
+        {keychainEnabled && q.keychain_grant && (
           <button className="btn small" onClick={grant} disabled={busy} data-testid="keychain-grant"
             title="macOS asks once for this login's Keychain item; choose Always Allow">
             {busy ? "Waiting for macOS…" : "Allow Keychain access"}
@@ -256,7 +264,7 @@ function AccountRow({ account: a, onError, keyEnv, harness }: {
           </button>
         )}
       </div>
-      {harness?.host_token_env && (
+      {keychainEnabled && harness?.host_token_env && (
         <div className="account-host-token">
           <span className="faint">{a.token ? "Token" : "Worker hosts"}</span>
           <KeptToken kept={a.host_token} what={a.token ? "token" : "host token"} testId={`host-token-${a.id}`}
@@ -393,13 +401,16 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
   );
 }
 
-function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; accounts: Account[] }) {
+function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
   // Only harnesses that take more accounts; before /v1/harnesses answers, the ones listed.
   const options = useMemo(() => {
-    const multi = addable(harnesses).filter((h) => !remoteConnection() || !!h.host_token_command);
+    const multi = addable(harnesses)
+      .filter((h) => keychainEnabled || !(h.key_env && !h.account_env))
+      .filter((h) => !remoteConnection() || !!h.host_token_command);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
+    if (harnesses.length) return [];
     return [...new Set(accounts.map((a) => a.harness))].map((id) => ({ id, name: id, h: undefined }));
-  }, [harnesses, accounts]);
+  }, [harnesses, accounts, keychainEnabled]);
   const [harness, setHarness] = useState("");
   const [label, setLabel] = useState("");
   const [dir, setDir] = useState("");
@@ -414,12 +425,12 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const [error, setError] = useState<string | null>(null);
   const [added, setAdded] = useState<string | null>(null);
 
-  useEffect(() => { if (!harness && options[0]) setHarness(options[0].id); }, [options, harness]);
+  useEffect(() => { if (!options.some((o) => o.id === harness)) setHarness(options[0]?.id ?? ""); }, [options, harness]);
   const current = options.find((o) => o.id === harness);
   const parsed = parsePools(pools);
   const badPool = parsed.find((p) => !POOL_RE.test(p));
   // A harness that takes keys and no directories (IBM Bob) adds an API key.
-  const keyed = !!current?.h?.key_env && !current.h.account_env;
+  const keyed = keychainEnabled && !!current?.h?.key_env && !current.h.account_env;
   // A harness that signs in with a token (Claude Code's `claude setup-token`) can add a token account.
   const tokenable = !keyed && !!current?.h?.host_token_command;
   const tokened = tokenable && (byToken || cloud);
@@ -429,6 +440,7 @@ function AddAccount({ harnesses, accounts }: { harnesses: HarnessInfo[]; account
   const filled = keyed ? key.trim() !== "" : tokened ? token.trim() !== "" : dir.trim() !== "";
   const canSubmit = !!harness && filled && !badDir && !badKey && !badToken && !badPool && !busy;
   const hint = keyed || tokened ? null : loginHint(current?.h, dir.trim());
+  if (!options.length) return null;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

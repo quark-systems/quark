@@ -7770,6 +7770,124 @@
         }
       }
     },
+    "/v1/shells": {
+      "get": {
+        "tags": [
+          "terminals"
+        ],
+        "summary": "List plain workspace shell terminals (Q5).",
+        "operationId": "list_shells",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Terminal"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "terminals"
+        ],
+        "summary": "Open a new plain workspace shell terminal on the private tmux server (Q5).",
+        "operationId": "create_shell",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/CreateShell"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Terminal"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/shells/{id}": {
+      "delete": {
+        "tags": [
+          "terminals"
+        ],
+        "summary": "Close a plain workspace shell terminal.",
+        "operationId": "close_shell",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Shell terminal id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Closed"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/side-chats/{id}": {
       "get": {
         "tags": [
@@ -10890,6 +11008,39 @@
           "withdrawn"
         ]
       },
+      "Capabilities": {
+        "type": "object",
+        "description": "Which optional features and UI surfaces are enabled on this daemon.\n\nDesktop installs default to everything on (except OS-gated features like the\nmacOS Keychain). Hosted deployments turn off local-only surfaces via\n`QUARKD_HOSTED_LISTEN` or individual `QUARKD_DISABLE_*` environment\nvariables, and the web app reads these flags to hide unavailable controls.",
+        "properties": {
+          "editor_url_template": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional URL template for \"Open in VS Code / VSCodium\", with `{path}`\nreplaced by the URL-encoded project folder path.\nExample (hosted): `/code/?folder={path}`; (desktop): `vscodium://file/{path}`."
+          },
+          "hosts": {
+            "type": "boolean",
+            "description": "Whether the remote Worker Hosts surface is enabled."
+          },
+          "import": {
+            "type": "boolean",
+            "description": "Whether importing projects from another local tool is enabled."
+          },
+          "keychain": {
+            "type": "boolean",
+            "description": "Whether API keys and tokens can be stored in the local Keychain."
+          },
+          "sandbox": {
+            "type": "boolean",
+            "description": "Whether the loopback HTML artifact preview sandbox is running."
+          },
+          "updates": {
+            "type": "boolean",
+            "description": "Whether the self-updater UI and endpoints are active."
+          }
+        }
+      },
       "ChangeRule": {
         "type": "object",
         "description": "New words for a standing rule.",
@@ -11812,6 +11963,26 @@
               "null"
             ],
             "description": "Attach an existing workspace instead of provisioning one."
+          }
+        }
+      },
+      "CreateShell": {
+        "type": "object",
+        "description": "Request to open a plain workspace shell terminal.",
+        "properties": {
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional working directory. Defaults to the user's home directory."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional display title for the shell tab."
           }
         }
       },
@@ -13506,6 +13677,13 @@
           "runnable": {
             "type": "boolean",
             "description": "quarkd can run it itself (`POST /v1/setup/<id>`)."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Optional URL to open (e.g. the platform's GitHub connect page in hosted mode)."
           }
         }
       },
@@ -14041,6 +14219,10 @@
             "description": "The `/v1` contract version, [`API_CONTRACT`].",
             "minimum": 0
           },
+          "capabilities": {
+            "$ref": "#/components/schemas/Capabilities",
+            "description": "Feature toggles reported to the UI."
+          },
           "engine": {
             "type": "string",
             "description": "Name of the engine adapter in use."
@@ -14051,6 +14233,14 @@
               "type": "string"
             },
             "description": "Optional capabilities, [`FEATURES`]."
+          },
+          "hosted": {
+            "type": "boolean",
+            "description": "True when the daemon is serving in hosted mode."
+          },
+          "instance_id": {
+            "type": "string",
+            "description": "Persisted identifier for this Quark home / workspace instance.\nClients reset their state and event cursor if this changes (e.g. after\nswitching workspaces behind a shared hosted origin)."
           },
           "last_seq": {
             "type": "integer",
@@ -19301,7 +19491,8 @@
         "description": "Who a terminal belongs to.",
         "enum": [
           "coordinator",
-          "worker"
+          "worker",
+          "shell"
         ]
       },
       "TestDispatch": {

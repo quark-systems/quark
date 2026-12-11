@@ -1384,6 +1384,32 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await expect(search).toBeFocused();
 });
 
+test("settings: the GitHub token requires Keychain support", async ({ page }) => {
+  const repositories = "#/p/quark/settings/repositories";
+  const token = page.getByTestId("setting-github-token");
+  const search = page.getByTestId("settings-search-input");
+  const suggestions = page.getByTestId("settings-search-suggestion");
+
+  await open(page, repositories);
+  await expect(token).toBeVisible();
+  await search.fill("keychain");
+  await expect(token).toBeVisible();
+  await expect(suggestions).toContainText("GitHub token for worker hosts");
+
+  await page.route("**/v1/health", async (route) => {
+    const response = await route.fetch();
+    const health = await response.json();
+    await route.fulfill({ response, json: { ...health, capabilities: { keychain: false } } });
+  });
+  await open(page, `${repositories}/github-token`);
+  await page.reload();
+  await expect(page.getByTestId("settings-group-repositories")).toBeVisible();
+  await expect(token).toHaveCount(0);
+  await search.fill("keychain");
+  await expect(page.getByTestId("settings-none")).toBeVisible();
+  await expect(suggestions).toHaveCount(0);
+});
+
 test("settings: repositories and local folders are added and removed after creation", async ({ page }) => {
   await open(page, "#/");
   const p = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {

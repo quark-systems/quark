@@ -150,30 +150,29 @@ fn check_plain(s: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The store this process keeps secrets in: the Keychain unless
-/// [`use_secrets_manager`] chose Secrets Manager at start.
+/// The store this process keeps secrets in, selected by the daemon at startup.
 pub fn default_store() -> DefaultStore {
-    match DEFAULT.get() {
-        Some(sm) => DefaultStore::Aws(sm.clone()),
-        None => DefaultStore::Keychain(Keychain::default()),
-    }
+    DEFAULT
+        .get()
+        .cloned()
+        .unwrap_or_else(|| DefaultStore::Keychain(Keychain::default()))
 }
 
-static DEFAULT: OnceLock<SecretsManager> = OnceLock::new();
+static DEFAULT: OnceLock<DefaultStore> = OnceLock::new();
 
-/// Keep secrets in Secrets Manager from now on. Called once, before
-/// anything reads a secret, by a data-plane core.
-pub fn use_secrets_manager(sm: SecretsManager) -> Result<(), String> {
+/// Select the secret store before anything in the daemon reads a secret.
+pub(crate) fn set_default_store(store: DefaultStore) -> Result<(), String> {
     DEFAULT
-        .set(sm)
+        .set(store)
         .map_err(|_| "the secret store was already chosen".to_string())
 }
 
-/// Either store, so callers need no trait objects.
+/// Secret storage available to daemon components.
 #[derive(Debug, Clone)]
 pub enum DefaultStore {
     Keychain(Keychain),
     Aws(SecretsManager),
+    Disabled,
 }
 
 #[async_trait]
@@ -182,6 +181,9 @@ impl quark_supervisor::Secrets for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.get(service).await,
             DefaultStore::Aws(a) => a.get(service).await,
+            DefaultStore::Disabled => Err(format!(
+                "local Keychain storage is disabled in this environment (requested {service})"
+            )),
         }
     }
 }
@@ -192,6 +194,9 @@ impl SecretStore for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.set(service, secret).await,
             DefaultStore::Aws(a) => a.set(service, secret).await,
+            DefaultStore::Disabled => {
+                Err("local Keychain storage is disabled in this environment".into())
+            }
         }
     }
 
@@ -199,6 +204,7 @@ impl SecretStore for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.delete(service).await,
             DefaultStore::Aws(a) => a.delete(service).await,
+            DefaultStore::Disabled => Ok(()),
         }
     }
 }

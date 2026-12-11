@@ -8,7 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, NotAvailable, ProjectAutomation, ProjectSettings } from "../../api";
 import { go, href } from "../../nav";
 import { useProjectPersona } from "../../persona";
-import { useStore } from "../../store";
+import { useCapabilities, useStore } from "../../store";
 import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { Badge, Button, FilterChip, FormError, Highlight, Icon, SearchBox, SearchSuggestion, SectionNav, SettingGroup } from "../../ui";
@@ -20,6 +20,7 @@ import "../dashboard/settings.css";
 export function SettingsPage({ project: pid, group: groupParam, setting }: { project: string; group?: string; setting?: string }) {
   const project = useStore((s) => s.projects[pid]);
   const connected = useStore((s) => s.connected);
+  const { keychain } = useCapabilities();
   const persona = useProjectPersona(pid);
   const group: GroupId = isGroup(groupParam) ? groupParam : "general";
 
@@ -59,9 +60,10 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   }
 
   const results = query.trim() !== "" || filter !== "all";
-  const shown = results ? visible(query, filter, states) : SETTINGS.filter((d) => d.group === group);
+  const availableSettings = keychain ? SETTINGS : SETTINGS.filter((d) => d.id !== "github-token");
+  const shown = results ? visible(query, filter, states, availableSettings) : availableSettings.filter((d) => d.group === group);
   const byGroup = (g: GroupId) => shown.filter((d) => d.group === g);
-  const matching = visible(query, "all", states);
+  const matching = visible(query, "all", states, availableSettings);
   const count = (f: Filter) => matching.filter((d) => passes(d, states[d.id], f)).length;
 
   const ctx: SettingsCtx = {
@@ -70,13 +72,13 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   const clear = () => { setQuery(""); setFilter("all"); };
   const jump = (g: GroupId, s?: string) => { clear(); go({ name: "settings", project: pid, group: g, ...(s ? { setting: s } : {}) }); };
 
-  const suggestions: SearchSuggestion[] = suggest(query, states).map((x) => x.kind === "group"
+  const suggestions: SearchSuggestion[] = suggest(query, states, availableSettings).map((x) => x.kind === "group"
     ? { id: `group:${x.group.id}`, kind: "Section", label: <Highlight text={x.group.label} query={query} />, detail: x.group.question }
     : { id: `setting:${x.setting.id}`, kind: "Setting", label: <Highlight text={x.setting.title} query={query} />, detail: groupOf(x.setting.group).label });
   const pick = (id: string) => {
     const [kind, key] = id.split(":");
     if (kind === "group" && isGroup(key)) jump(key);
-    else { const d = settingById(key); if (d) jump(d.group, d.id); }
+    else { const d = settingById(key, availableSettings); if (d) jump(d.group, d.id); }
   };
 
   const tags = (d: SettingDef) => {
@@ -103,7 +105,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
           items={GROUPS.map((g) => ({
             id: g.id, label: g.label, icon: g.icon, href: href({ name: "settings", project: pid, group: g.id }),
             count: results ? byGroup(g.id).length : undefined,
-            marked: SETTINGS.some((d) => d.group === g.id && states[d.id]?.changed),
+            marked: availableSettings.some((d) => d.group === g.id && states[d.id]?.changed),
             markLabel: "Has changed settings",
           }))} />
       </aside>

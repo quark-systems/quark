@@ -2,9 +2,11 @@
 // the fixes quarkd can run itself (POST /v1/setup/<id>) and the commands for the rest, such
 // as sign-ins. The app opens it on its own the first time the checks fail (see firstRun.ts).
 import React, { useEffect, useState } from "react";
-import { api, NotAvailable, type SetupCheck, type SetupReport } from "../api";
+import { api, isHostedPage, NotAvailable, type SetupCheck, type SetupReport } from "../api";
 import { go } from "../nav";
-import { Button, StatusDot, type Tone } from "../ui";
+import { useStore } from "../store";
+import { openShellDrawer } from "../shell/ShellDrawer";
+import { Button, ButtonLink, StatusDot, type Tone } from "../ui";
 import { Unavailable } from "../components/Unavailable";
 import { errText } from "../util";
 import { dismissSetup } from "../firstRun";
@@ -12,6 +14,8 @@ import { dismissSetup } from "../firstRun";
 const TONE: Record<SetupCheck["status"], Tone> = { ok: "ready", warn: "needs-you", missing: "failed" };
 
 export function Setup() {
+  const health = useStore((s) => s.health);
+  const hosted = isHostedPage() || !!health?.hosted;
   const [report, setReport] = useState<SetupReport | null>(null);
   const [unavailable, setUnavailable] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -45,7 +49,7 @@ export function Setup() {
     <>
       <div className="header">
         <h1>Setup</h1>
-        <span className="faint">What this Mac needs before Quark can run a project</span>
+        <span className="faint">{hosted ? "What this workspace needs before Quark can run a project" : "What this machine needs before Quark can run a project"}</span>
         <span className="spacer" />
         <Button onClick={load} disabled={checking || !!running}>{checking ? "Checking…" : "Check again"}</Button>
         <Button kind="primary" onClick={done} data-testid="setup-done">{report?.ready ? "Continue" : "Skip for now"}</Button>
@@ -60,7 +64,7 @@ export function Setup() {
                   : "Quark needs the items marked below. Fix them here, or run the command shown in a terminal and press Check again."}
               </p>
             )}
-            {!report && !err && <div className="empty">Checking this Mac…</div>}
+            {!report && !err && <div className="empty">Checking…</div>}
             {required.length > 0 && <h2>Needed</h2>}
             {required.map((c) => <CheckRow key={c.id} c={c} running={running} out={output[c.id]} onFix={fix} />)}
             {optional.length > 0 && <h2>Optional</h2>}
@@ -84,10 +88,22 @@ function CheckRow({ c, running, out, onFix }: {
         <div className="setup-title">{c.title}</div>
         <div className="faint">{c.why}</div>
         <div className="mono setup-detail">{c.detail}</div>
-        {fix && !fix.runnable && <div className="setup-cmd">Run in a terminal: <code>{fix.command}</code></div>}
+        {fix && !fix.runnable && !fix.url && fix.command && (
+          <div className="setup-cmd">
+            Run in a terminal: <code>{fix.command}</code>{" "}
+            <button type="button" className="btn small" onClick={() => openShellDrawer()} data-testid={`setup-open-terminal-${c.id}`}>
+              Open terminal
+            </button>
+          </div>
+        )}
         {out && <pre className={out.ok ? "setup-out" : "setup-out bad"}>{out.text || (out.ok ? "Done." : "Failed.")}</pre>}
       </div>
-      {fix?.runnable && (
+      {fix?.url && (
+        <ButtonLink href={fix.url} data-testid={`setup-url-${c.id}`}>
+          {fix.label}
+        </ButtonLink>
+      )}
+      {fix?.runnable && !fix.url && (
         <Button onClick={() => onFix(c.id)} disabled={!!running} title={fix.command}>
           {running === c.id ? "Working…" : fix.label}
         </Button>

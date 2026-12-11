@@ -2,7 +2,7 @@
 # quark-verify: launch, doctor, drive and clean up an isolated Quark instance
 # for verification. See ../SKILL.md for the full recipe.
 #
-#   quark-verify launch [--daemon real|mock] [--engine stub|native] [--harness real|fake] [--env K=V]... [--run ID]
+#   quark-verify launch [--daemon real|mock] [--engine stub|native] [--harness real|fake] [--hosted] [--url URL] [--env K=V]... [--run ID]
 #   quark-verify doctor
 #   quark-verify env                         print the run's variables (eval-able)
 #   quark-verify browser <command> ...       drive the app (bin/browser.mjs)
@@ -59,7 +59,10 @@ load() {
 chromium_bin() {
   if [ -n "${PW_CHROMIUM:-}" ]; then echo "$PW_CHROMIUM"; return; fi
   if [ -x /opt/pw-browsers/chromium ]; then echo /opt/pw-browsers/chromium; return; fi
-  (cd "$repo/app" && node -e 'console.log(require("@playwright/test").chromium.executablePath())')
+  local pw
+  pw=$(cd "$repo/app" && node -e 'console.log(require("@playwright/test").chromium.executablePath())' 2>/dev/null || true)
+  if [ -n "$pw" ] && [ -x "$pw" ]; then echo "$pw"; return; fi
+  command -v chromium || command -v chromium-browser || command -v google-chrome || echo "${pw:-chromium}"
 }
 
 start_bg() { # name cmd... ; records instance/<name>.pid, appends to instance/<name>.log
@@ -69,12 +72,14 @@ start_bg() { # name cmd... ; records instance/<name>.pid, appends to instance/<n
 }
 
 cmd_launch() {
-  local daemon=real engine=stub harness=real id="" envs=()
+  local daemon=real engine=stub harness=real hosted=0 target_url="" id="" envs=()
   while [ $# -gt 0 ]; do
     case $1 in
       --daemon) daemon=$2; shift 2 ;;
       --engine) engine=$2; shift 2 ;;
       --harness) harness=$2; shift 2 ;;
+      --hosted) hosted=1; shift ;;
+      --url) target_url=${2%/}; hosted=1; shift 2 ;;
       --run) id=$2; shift 2 ;;
       --env) [[ $2 =~ ^[A-Z_][A-Z0-9_]*= ]] || die "--env takes NAME=VALUE"; envs+=("$2"); shift 2 ;;
       *) die "launch: unknown argument $1" ;;
@@ -89,13 +94,47 @@ cmd_launch() {
   [ -e "$inst" ] && die "run $id already has an instance; clean it up or pick another --run"
   mkdir -p "$inst" "$run_dir/evidence"
 
+  local dport aport cport home="" daemon_url app_url sock=""
+  cport=$(free_port)
+  if [ -n "$target_url" ]; then
+    # Attach to an already-running hosted Quark URL (no local daemon or serve.mjs).
+    daemon=hosted
+    daemon_url=$target_url
+    app_url=$target_url/
+    start_bg chromium "$(chromium_bin)" --headless=new --no-sandbox --disable-gpu --no-first-run \
+      --remote-debugging-address=127.0.0.1 --remote-debugging-port="$cport" \
+      --user-data-dir="$inst/chromium-profile" --window-size=1400,900 about:blank
+    cat >"$inst/run.env" <<EOF
+QV_RUN=$id
+QV_MODE=$daemon
+QV_ENGINE=$engine
+QV_HARNESS=$harness
+QV_HOSTED=1
+QV_DAEMON=$daemon_url
+QV_APP=$app_url
+QV_DAEMON_FOR_APP=$daemon_url
+QV_CDP=http://127.0.0.1:$cport
+QV_HOME=
+QV_TMUX_SOCKET=
+QV_EVIDENCE=$run_dir/evidence
+QV_COMMIT=$(git -C "$repo" rev-parse --short HEAD)
+EOF
+    echo "$id" >"$base/current"
+    wait_http "$daemon_url/v1/health" 60 "the hosted daemon"
+    wait_http "$app_url" 20 "the hosted app"
+    wait_http "http://127.0.0.1:$cport/json/version" 20 "chromium"
+    echo "launched run $id (hosted target $target_url)" >&2
+    cat "$inst/run.env"
+    return 0
+  fi
+
   echo "building the app (app/dist)..." >&2
   [ -d "$repo/app/node_modules" ] || (cd "$repo/app" && npm ci --no-audit --no-fund >&2)
   (cd "$repo/app" && npm run --silent build >"$inst/app-build.log" 2>&1) || die "app build failed; see $inst/app-build.log"
 
-  local dport aport cport home="" daemon_url sock=""
-  dport=$(free_port); aport=$(free_port); cport=$(free_port)
+  dport=$(free_port); aport=$(free_port)
   daemon_url=http://127.0.0.1:$dport
+  app_url=http://127.0.0.1:$aport/
   if [ "$daemon" = real ]; then
     echo "building quarkd..." >&2
     # quarkd runs the native engine's PTY supervisor itself (quarkd ptyd).
@@ -148,7 +187,13 @@ cmd_launch() {
       # --env settings are part of the script, so a restart keeps them.
       local e
       for e in ${envs[@]+"${envs[@]}"}; do printf 'export %s=%q\n' "${e%%=*}" "${e#*=}"; done
-      printf 'exec %q --home %q --listen %q --engine %q\n' "$target/debug/quarkd" "$home" "127.0.0.1:$dport" "$engine"
+      if [ "$hosted" = 1 ]; then
+        printf 'exec %q --home %q --listen %q --engine %q --hosted-listen %q --web-dir %q\n' \
+          "$target/debug/quarkd" "$home" "127.0.0.1:$dport" "$engine" "127.0.0.1:$aport" "$repo/app/dist"
+      else
+        printf 'exec %q --home %q --listen %q --engine %q --allow-origin %q\n' \
+          "$target/debug/quarkd" "$home" "127.0.0.1:$dport" "$engine" "http://127.0.0.1:$aport"
+      fi
     } >"$inst/quarkd.sh"
     chmod +x "$inst/quarkd.sh"
     start_bg quarkd "$inst/quarkd.sh"
@@ -157,7 +202,9 @@ cmd_launch() {
     engine=mock
     start_bg quarkd node "$repo/app/mock/daemon.mjs" --port "$dport" --quiet
   fi
-  start_bg serve node "$here/serve.mjs" --port "$aport" --daemon "$daemon_url" --dist "$repo/app/dist"
+  if [ "$hosted" != 1 ]; then
+    start_bg serve node "$here/serve.mjs" --port "$aport" --daemon "$daemon_url" --dist "$repo/app/dist"
+  fi
   start_bg chromium "$(chromium_bin)" --headless=new --no-sandbox --disable-gpu --no-first-run \
     --remote-debugging-address=127.0.0.1 --remote-debugging-port="$cport" \
     --user-data-dir="$inst/chromium-profile" --window-size=1400,900 about:blank
@@ -167,8 +214,9 @@ QV_RUN=$id
 QV_MODE=$daemon
 QV_ENGINE=$engine
 QV_HARNESS=$harness
+QV_HOSTED=$hosted
 QV_DAEMON=$daemon_url
-QV_APP=http://127.0.0.1:$aport/
+QV_APP=$app_url
 QV_DAEMON_FOR_APP=http://127.0.0.1:$aport
 QV_CDP=http://127.0.0.1:$cport
 QV_HOME=$home
@@ -178,7 +226,7 @@ QV_COMMIT=$(git -C "$repo" rev-parse --short HEAD)
 EOF
   echo "$id" >"$base/current"
   wait_http "$daemon_url/v1/health" 60 "the daemon"
-  wait_http "http://127.0.0.1:$aport/" 20 "the app server"
+  wait_http "$app_url" 20 "the app server"
   wait_http "http://127.0.0.1:$cport/json/version" 20 "chromium"
   echo "launched run $id" >&2
   cat "$inst/run.env"
@@ -190,7 +238,12 @@ cmd_doctor() {
   load
   inst=$run_dir/instance
   local ok=1 n h
-  for n in quarkd serve chromium; do
+  local procs=(chromium)
+  if [ "$QV_MODE" != hosted ]; then
+    procs=(quarkd chromium)
+    [ "${QV_HOSTED:-0}" = 1 ] || procs=(quarkd serve chromium)
+  fi
+  for n in "${procs[@]}"; do
     if alive "$n"; then echo "ok   $n pid $(cat "$inst/$n.pid")"; else echo "FAIL $n is not running (log: $inst/$n.log)"; ok=0; fi
   done
   if h=$(curl -sf "$QV_DAEMON/v1/health"); then
@@ -385,7 +438,7 @@ case $sub in
   launch) cmd_launch "$@" ;;
   doctor) cmd_doctor ;;
   env) load; cat "$run_dir/instance/run.env" ;;
-  browser) load; (export QV_CDP QV_APP QV_DAEMON_FOR_APP QV_EVIDENCE; node "$here/browser.mjs" "$@") ;;
+  browser) load; (export QV_CDP QV_APP QV_DAEMON_FOR_APP QV_EVIDENCE QV_HOSTED; node "$here/browser.mjs" "$@") ;;
   api) cmd_api "$@" ;;
   events) cmd_events "$@" ;;
   tmux) cmd_tmux "$@" ;;

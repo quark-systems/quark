@@ -5,7 +5,7 @@ import { DropdownMenu } from "radix-ui";
 import { cx } from "./cx";
 
 export interface MenuOption { value: string; label: string; icon?: React.ReactNode }
-export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: () => void; detail?: React.ReactNode; testid?: string }
+export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: () => void; detail?: React.ReactNode; testid?: string; muted?: boolean }
 /** A switch that stays in the menu: checked shows a tick, and picking it does not close the menu. */
 export interface MenuCheckbox { label: string; checked: boolean; onCheckedChange: (checked: boolean) => void; icon?: React.ReactNode; detail?: React.ReactNode; testid?: string }
 /** One group of the menu: a choice from a set (shown with a check), a switch with any actions under it, several switches, or a list of actions. */
@@ -37,7 +37,7 @@ function checkboxItem(c: MenuCheckbox) {
 
 function item(a: MenuAction) {
   return (
-    <DropdownMenu.Item key={a.label} className={cx(ITEM)} onSelect={a.onSelect} data-testid={a.testid}>
+    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-faint opacity-70")} onSelect={a.onSelect} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
       <span className={ICON}>{a.icon}</span>
       <span className="min-w-0 flex-1 wrap-anywhere">{a.label}</span>
       {a.detail && <span className="shrink-0 text-s text-dim">{a.detail}</span>}

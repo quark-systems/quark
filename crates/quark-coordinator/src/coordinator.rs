@@ -699,6 +699,28 @@ impl Coordinator {
             .unwrap_or_default()
     }
 
+    /// Whether any project's coordinator is currently in an open turn.
+    pub async fn any_in_turn(&self) -> bool {
+        self.state
+            .lock()
+            .await
+            .projects
+            .values()
+            .any(|p| p.open.is_some())
+    }
+
+    /// Most recent turn start or end across all projects, if any.
+    pub async fn last_turn_at(&self) -> Option<OffsetDateTime> {
+        self.state
+            .lock()
+            .await
+            .projects
+            .values()
+            .flat_map(|p| [p.open.as_ref().map(|o| o.at), p.ended_at])
+            .flatten()
+            .max()
+    }
+
     // ------------------------------------------------------------- tools
 
     /// Run one tool call for `project`'s coordinator: recorded first, then
@@ -787,5 +809,103 @@ mod tests {
         assert_eq!(margin[2], "- [answered] Matt answered your question y: yes");
         assert!(b.contains("\n  - [answered] Matt answered your question x: publish it\n"));
         assert!(b.contains("\n  Why: because\n"));
+    }
+
+    struct StubHands;
+
+    #[async_trait]
+    impl Hands for StubHands {
+        async fn run(&self, _: &ProjectId, _: &ToolCall) -> Result<String> {
+            Ok(String::new())
+        }
+    }
+
+    fn ts(secs: i64) -> OffsetDateTime {
+        OffsetDateTime::from_unix_timestamp(secs).unwrap()
+    }
+
+    fn coord_event(
+        seq: u64,
+        project: &ProjectId,
+        at: OffsetDateTime,
+        ev: CoordinatorEvent,
+    ) -> Event {
+        let mut e = NewEvent::typed(HostId::from("h"), project.clone(), None, ev.kind(), &ev)
+            .unwrap()
+            .with_seq(Seq(seq));
+        e.ts = at;
+        e
+    }
+
+    #[tokio::test]
+    async fn any_in_turn_and_last_turn_at_track_open_and_ended_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let log =
+            Arc::new(quark_eventlog::SqliteEventLog::open(dir.path().join("events.db")).unwrap());
+        let coord = Coordinator::open(
+            log,
+            HostId::from("h"),
+            Config::default(),
+            Arc::new(NoBrain),
+            Arc::new(StubHands),
+        )
+        .await
+        .unwrap();
+
+        assert!(!coord.any_in_turn().await);
+        assert_eq!(coord.last_turn_at().await, None);
+
+        let p1 = ProjectId::from("p1");
+        let p2 = ProjectId::from("p2");
+
+        {
+            let mut st = coord.state.lock().await;
+            st.apply(&coord_event(
+                10,
+                &p1,
+                ts(100),
+                CoordinatorEvent::Woken {
+                    turn: "p1#1".into(),
+                    items: Vec::new(),
+                    attempt: 1,
+                },
+            ));
+        }
+        assert!(coord.any_in_turn().await);
+        assert_eq!(coord.last_turn_at().await, Some(ts(100)));
+
+        // A second project ends an ad-hoc turn later than p1's open turn.
+        {
+            let mut st = coord.state.lock().await;
+            st.apply(&coord_event(
+                11,
+                &p2,
+                ts(150),
+                CoordinatorEvent::TurnEnded {
+                    turn: None,
+                    end: TurnEnd::Finished,
+                    usage: Usage::default(),
+                },
+            ));
+        }
+        assert!(coord.any_in_turn().await);
+        assert_eq!(coord.last_turn_at().await, Some(ts(150)));
+
+        // Closing p1's open turn clears any_in_turn and advances last_turn_at.
+        {
+            let mut st = coord.state.lock().await;
+            st.apply(&coord_event(
+                12,
+                &p1,
+                ts(200),
+                CoordinatorEvent::TurnEnded {
+                    turn: Some("p1#1".into()),
+                    end: TurnEnd::Finished,
+                    usage: Usage::default(),
+                },
+            ));
+        }
+        assert!(!coord.any_in_turn().await);
+        assert_eq!(coord.last_turn_at().await, Some(ts(200)));
     }
 }

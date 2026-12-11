@@ -3,6 +3,7 @@
 import React, { useEffect, useState } from "react";
 import { api, NotAvailable, ProjectHosts, ProjectHostSlice as Slice } from "../../api";
 import { href } from "../../nav";
+import { isPaused, useCapabilities, useStore } from "../../store";
 import { errText } from "../../util";
 import { Spark } from "./Spark";
 import { bytes, HEALTH, pct, share, SLOT, tail } from "./format";
@@ -12,18 +13,24 @@ import "./hosts.css";
 const REFRESH_MS = 30_000;
 
 export function ProjectHostSlice({ project, hours = 6, detail = false }: { project: string; hours?: number; detail?: boolean }) {
+  const paused = useStore((s) => s.asleep || s.authExpired);
+  const caps = useCapabilities();
   const [h, setH] = useState<ProjectHosts | null>(null);
   const [gone, setGone] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   useEffect(() => {
+    if (paused || !caps.hosts) return;
     let live = true;
-    const load = () => api.projectHosts(project, hours).then((r) => { if (live) { setH(r); setErr(null); } })
-      .catch((e) => { if (!live) return; if (e instanceof NotAvailable) setGone(true); else setErr(errText(e)); });
+    const load = () => {
+      if (isPaused()) return;
+      api.projectHosts(project, hours).then((r) => { if (live) { setH(r); setErr(null); } })
+        .catch((e) => { if (!live) return; if (e instanceof NotAvailable) setGone(true); else setErr(errText(e)); });
+    };
     void load();
     const t = setInterval(load, REFRESH_MS);
     return () => { live = false; clearInterval(t); };
-  }, [project, hours]);
-  if (gone) return null;
+  }, [project, hours, paused, caps.hosts]);
+  if (gone || !caps.hosts) return null;
   return (
     <div className="hs-slice" data-testid="project-hosts">
       {err && <div className="hs-error" role="alert">{err}</div>}

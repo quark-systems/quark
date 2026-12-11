@@ -3,16 +3,28 @@
 import { DaemonEvent, enc, req, utf8ToB64 } from "./client";
 import { AgentRole } from "./harnesses";
 
+export type TerminalRole = AgentRole | "shell";
+
 export interface Terminal {
-  id: string; project_id: string; role: AgentRole; task_id?: string | null; title: string; cols: number; rows: number;
+  id: string; project_id: string; role: TerminalRole; task_id?: string | null; title: string; cols: number; rows: number;
 }
 export interface TerminalOutput {
-  terminal_id: string; role: AgentRole; task_id?: string | null; kind: "output" | "snapshot";
+  terminal_id: string; role: TerminalRole; task_id?: string | null; kind: "output" | "snapshot";
   data_b64: string; cols?: number | null; rows?: number | null;
+}
+export interface CreateShell {
+  cwd?: string;
+  title?: string;
 }
 
 export const terminalsApi = {
   terminal: (id: string) => req<Terminal>("GET", `/v1/terminals/${enc(id)}`),
+  /** List plain workspace shell terminals. */
+  shells: () => req<Terminal[]>("GET", "/v1/shells"),
+  /** Open a new plain workspace shell terminal. */
+  createShell: (body?: CreateShell) => req<Terminal>("POST", "/v1/shells", body),
+  /** Close a plain workspace shell terminal. */
+  closeShell: (id: string) => req<void>("DELETE", `/v1/shells/${enc(id)}`),
   /** Appends a snapshot `worker.output` event for the terminal and returns it. */
   terminalSnapshot: (id: string) => req<DaemonEvent<TerminalOutput>>("POST", `/v1/terminals/${enc(id)}/snapshot`),
   terminalResize: (id: string, cols: number, rows: number) =>

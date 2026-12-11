@@ -5,7 +5,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, DigestItem, DigestKind, NotAvailable, ProjectOverview, PulseState, TaskPulse } from "../../api";
 import { go, href } from "../../nav";
 import { externalLink } from "../../links";
-import { useStore } from "../../store";
+import { isPaused, useCapabilities, useStore } from "../../store";
 import { ago, errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { CommandButton } from "../../components/CoordinatorCommand";
@@ -34,6 +34,8 @@ const KIND: Record<DigestKind, { label: string; color: string }> = {
 export function Overview({ project: pid }: { project: string }) {
   const project = useStore((s) => s.projects[pid]);
   const connected = useStore((s) => s.connected);
+  const paused = useStore((s) => s.asleep || s.authExpired);
+  const caps = useCapabilities();
   // First visit: digest the whole log.
   const [since, setSince] = useState(() => lastSeen(pid) ?? 0);
   const firstVisit = useRef(lastSeen(pid) === null);
@@ -43,20 +45,24 @@ export function Overview({ project: pid }: { project: string }) {
   const [loadErr, setLoadErr] = useState<string | null>(null);
 
   useEffect(() => {
+    if (paused) return;
     let live = true;
-    const load = () => api.projectOverview(pid, since).then((r) => {
-      if (!live) return;
-      setO(r); setLoadErr(null);
-      // The next visit digests from here; this one keeps its anchor.
-      if (!saved.current) { saved.current = true; saveSeen(pid, r.head); }
-    }).catch((e) => {
-      if (!live) return;
-      if (e instanceof NotAvailable) setUnavailable(true); else setLoadErr(errText(e));
-    });
+    const load = () => {
+      if (isPaused()) return;
+      api.projectOverview(pid, since).then((r) => {
+        if (!live) return;
+        setO(r); setLoadErr(null);
+        // The next visit digests from here; this one keeps its anchor.
+        if (!saved.current) { saved.current = true; saveSeen(pid, r.head); }
+      }).catch((e) => {
+        if (!live) return;
+        if (e instanceof NotAvailable) setUnavailable(true); else setLoadErr(errText(e));
+      });
+    };
     void load();
     const t = setInterval(load, REFRESH_MS);
     return () => { live = false; clearInterval(t); };
-  }, [pid, since, connected]);
+  }, [pid, since, connected, paused]);
 
   const markRead = () => {
     if (!o) return;
@@ -102,10 +108,12 @@ export function Overview({ project: pid }: { project: string }) {
             {d?.truncated && <p className="faint">Showing the newest {d.highlights.length}.</p>}
           </section>
 
-          <section className="set-section" data-testid="overview-hosts">
-            <div className="ov-head"><h2>Where it runs</h2></div>
-            <ProjectHostSlice project={pid} />
-          </section>
+          {caps.hosts && (
+            <section className="set-section" data-testid="overview-hosts">
+              <div className="ov-head"><h2>Where it runs</h2></div>
+              <ProjectHostSlice project={pid} />
+            </section>
+          )}
           </div>
 
           <section className="set-section" data-testid="overview-now">

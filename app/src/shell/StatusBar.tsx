@@ -1,7 +1,7 @@
 // The status bar along the bottom of the window: the connection, then what runs and what limits it.
 // Every item is short and fixed; a name in it (a data plane, an account) truncates with Fit.
 import React, { useEffect, useMemo, useState } from "react";
-import { Account, daemonUrl, remoteConnection, setDaemonUrl } from "../api";
+import { Account, daemonUrl, isHostedPage, remoteConnection, setDaemonUrl } from "../api";
 import { remoteAvailable } from "../remote";
 import { RemotePanel } from "./RemotePanel";
 import { loadAccounts, start, useStore } from "../store";
@@ -46,6 +46,8 @@ export function StatusBar() {
   const [url, setUrl] = useState(daemonUrl());
   const [remoteOpen, setRemoteOpen] = useState(false);
   const remote = remoteConnection();
+  // Served by a hosted quarkd, the page belongs to that daemon: its address is shown, not changed.
+  const hosted = isHostedPage() || !!health?.hosted;
 
   const save = () => {
     setDaemonUrl(url);
@@ -63,6 +65,8 @@ export function StatusBar() {
       {remote ? (
         <button className="link mono sb-item sb-name" title={`${remote.control} · ${daemonUrl()}`} onClick={() => setRemoteOpen(true)}
           data-testid="remote-connection"><Icon name="cloud" size={13} label="Cloud" /><Fit>{remote.name ?? remote.dataPlane}</Fit></button>
+      ) : hosted ? (
+        <span className="mono sb-item sb-name" data-testid="daemon-url"><Fit>{daemonUrl()}</Fit></span>
       ) : editing ? (
         <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); save(); }}>
           <input autoFocus value={url} onChange={(e) => setUrl(e.target.value)} aria-label="Daemon URL"

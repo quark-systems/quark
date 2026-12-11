@@ -43,6 +43,15 @@ pub fn auth_status(m: &HarnessManifest, env: &HostEnv, explicit: Option<&Path>) 
                 detail: format!("{var} is set"),
             };
         }
+        // Workspace actors may authenticate to AWS Bedrock via an IAM role or pod
+        // identity without static API keys; we might tighten this later to also
+        // check AWS region/credentials if needed.
+        if m.id == "claude-code" && is_truthy_env(env, "CLAUDE_CODE_USE_BEDROCK") {
+            return HarnessAuth {
+                state: AuthState::Configured,
+                detail: "CLAUDE_CODE_USE_BEDROCK is enabled".into(),
+            };
+        }
     }
     let dir = config_dir(m, env, explicit);
     if let Some(dir) = &dir {
@@ -88,6 +97,16 @@ pub fn auth_status(m: &HarnessManifest, env: &HostEnv, explicit: Option<&Path>) 
         },
         detail: format!("none of {} found", checked.join(", ")),
     }
+}
+
+fn is_truthy_env(env: &HostEnv, name: &str) -> bool {
+    let Some(val) = env.var(name) else {
+        return false;
+    };
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes"
+    )
 }
 
 #[cfg(test)]
@@ -150,5 +169,55 @@ mod tests {
         let rovo = reg.get("rovo").unwrap();
         assert_eq!(config_dir(rovo, &env, None), None);
         assert_eq!(auth_status(rovo, &env, None).state, AuthState::Unknown);
+    }
+
+    #[test]
+    fn claude_code_bedrock_recognition() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let other = home.join("work");
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+
+        let mut env = HostEnv {
+            home: Some(home),
+            ..HostEnv::default()
+        };
+
+        // CLAUDE_CODE_USE_BEDROCK truthy values -> Configured; falsy -> Unknown.
+        env.vars
+            .insert("CLAUDE_CODE_USE_BEDROCK".into(), "0".into());
+        assert_eq!(auth_status(claude, &env, None).state, AuthState::Unknown);
+
+        env.vars
+            .insert("CLAUDE_CODE_USE_BEDROCK".into(), "false".into());
+        assert_eq!(auth_status(claude, &env, None).state, AuthState::Unknown);
+
+        for truthy in ["1", "true", "TRUE", "yes", "Yes"] {
+            env.vars
+                .insert("CLAUDE_CODE_USE_BEDROCK".into(), truthy.into());
+            assert_eq!(
+                auth_status(claude, &env, None).state,
+                AuthState::Configured,
+                "expected Configured for CLAUDE_CODE_USE_BEDROCK={truthy}"
+            );
+            // Explicit config_dir does not inherit ambient Bedrock env vars.
+            assert_eq!(
+                auth_status(claude, &env, Some(&other)).state,
+                AuthState::Unknown
+            );
+        }
+
+        // AWS_BEARER_TOKEN_BEDROCK alone -> Configured, unless explicit config_dir is used.
+        env.vars.remove("CLAUDE_CODE_USE_BEDROCK");
+        env.vars
+            .insert("AWS_BEARER_TOKEN_BEDROCK".into(), "tok".into());
+        let auth = auth_status(claude, &env, None);
+        assert_eq!(auth.state, AuthState::Configured);
+        assert_eq!(auth.detail, "AWS_BEARER_TOKEN_BEDROCK is set");
+        assert_eq!(
+            auth_status(claude, &env, Some(&other)).state,
+            AuthState::Unknown
+        );
     }
 }

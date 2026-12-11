@@ -13,6 +13,19 @@ export class ApiError extends Error {
   constructor(public status: number, public code: string | null, message: string) { super(message); }
 }
 
+/** Initial contract for platform P4; adjust header name if workspace-gateway picks a different one. */
+export const ASLEEP_HEADER = "x-quark-workspace-asleep";
+export const WAKE_HEADER = "x-quark-wake";
+
+/** Returned when the workspace gateway responds 503 with ASLEEP_HEADER. */
+export class WorkspaceAsleepError extends ApiError {
+  readonly asleep = true;
+  constructor(message = "Workspace is asleep") {
+    super(503, "workspace_asleep", message);
+    this.name = "WorkspaceAsleepError";
+  }
+}
+
 export const DEFAULT_DAEMON = "http://127.0.0.1:7380";
 /** The `/v1` contract this app is built for (quark_systems::API_CONTRACT in quarkd). */
 export const API_VERSION = 1;
@@ -31,7 +44,15 @@ export function apiMismatch(apiVersion: number | undefined, apiMin: number | und
 }
 const STORAGE_KEY = "quark.daemon";
 
+/** Whether the page was served from quarkd's hosted listener (same-origin only). */
+export function isHostedPage(): boolean {
+  return typeof document !== "undefined" && !!document.querySelector('meta[name="quark-hosted"]');
+}
+
 function initialDaemon(): string {
+  if (isHostedPage()) {
+    return (typeof location !== "undefined" ? location.origin : "").replace(/\/$/, "");
+  }
   const fromQuery = typeof location !== "undefined" ? new URLSearchParams(location.search).get("daemon") : null;
   let saved: string | null = null;
   try { saved = localStorage.getItem(STORAGE_KEY); } catch { /* storage unavailable */ }
@@ -39,13 +60,25 @@ function initialDaemon(): string {
 }
 
 let daemon = initialDaemon();
-export function daemonUrl() { return daemon; }
-export function wsUrl(path: string) { return daemon.replace(/^http/, "ws") + path; }
+export function daemonUrl(): string {
+  if (isHostedPage()) {
+    return (typeof location !== "undefined" ? location.origin : "").replace(/\/$/, "");
+  }
+  return daemon;
+}
+export function wsUrl(path: string) { return daemonUrl().replace(/^http/, "ws") + path; }
 /** Point the app at another daemon and remember it for this viewer. */
 export function setDaemonUrl(url: string) {
+  if (isHostedPage()) return;
   daemon = url.trim().replace(/\/$/, "") || DEFAULT_DAEMON;
   try { localStorage.setItem(STORAGE_KEY, daemon); } catch { /* storage unavailable */ }
 }
+
+let onAuthExpired: (() => void) | null = null;
+export function setAuthExpiredHandler(fn: (() => void) | null) { onAuthExpired = fn; }
+
+let onWorkspaceAsleep: (() => void) | null = null;
+export function setWorkspaceAsleepHandler(fn: (() => void) | null) { onWorkspaceAsleep = fn; }
 
 export const enc = (s: string) => encodeURIComponent(s);
 
@@ -119,27 +152,54 @@ export async function socketUrl(path: string): Promise<string> {
  * One call to the daemon. A 202 or 204 resolves to `undefined` unless `accepted` asks
  * for a 202's body (a sent coordinator message's id and state).
  */
-export async function req<T>(method: string, path: string, body?: unknown, accepted = false): Promise<T> {
-  return reqAt<T>(daemon, method, path, body, accepted);
+export async function req<T>(
+  method: string,
+  path: string,
+  body?: unknown,
+  accepted = false,
+  headers?: Record<string, string>,
+): Promise<T> {
+  return reqAt<T>(daemonUrl(), method, path, body, accepted, headers);
 }
 
 /**
  * The daemon on this computer: the app's own updates (the app and QuarkBar) are this
  * computer's, so they go there even while the app shows a cloud data plane.
  */
-export function localDaemonUrl(): string { return remote ? DEFAULT_DAEMON : daemon; }
+export function localDaemonUrl(): string { return remote ? DEFAULT_DAEMON : daemonUrl(); }
 export function localReq<T>(method: string, path: string, body?: unknown): Promise<T> {
   return reqAt<T>(localDaemonUrl(), method, path, body);
 }
 
-async function reqAt<T>(base: string, method: string, path: string, body?: unknown, accepted = false): Promise<T> {
+async function reqAt<T>(
+  base: string,
+  method: string,
+  path: string,
+  body?: unknown,
+  accepted = false,
+  headers?: Record<string, string>,
+): Promise<T> {
   const raw = body instanceof Blob;
   const r = await daemonFetch(base + path, {
     method,
-    headers: raw ? { "content-type": body.type || "application/octet-stream" }
-      : body !== undefined ? { "content-type": "application/json" } : undefined,
+    headers: {
+      accept: "application/json",
+      ...(raw ? { "content-type": body.type || "application/octet-stream" }
+        : body !== undefined ? { "content-type": "application/json" } : {}),
+      ...headers,
+    },
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
   });
+  if (r.status === 401) {
+    onAuthExpired?.();
+  }
+  if (r.status === 503) {
+    const asleepHdr = r.headers.get(ASLEEP_HEADER)?.trim();
+    if (asleepHdr && asleepHdr !== "0" && asleepHdr.toLowerCase() !== "false") {
+      onWorkspaceAsleep?.();
+      throw new WorkspaceAsleepError();
+    }
+  }
   if (r.status === 404 || r.status === 405 || r.status === 501) {
     // A 404 with a daemon error body naming a missing entity is a real "not found", not a missing route.
     const err = await r.json().catch(() => null);

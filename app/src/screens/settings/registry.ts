@@ -71,7 +71,7 @@ export const SETTINGS: SettingDef[] = [
 ];
 
 export const groupOf = (id: GroupId) => GROUPS.find((g) => g.id === id)!;
-export const settingById = (id: string) => SETTINGS.find((s) => s.id === id);
+export const settingById = (id: string, settings = SETTINGS) => settings.find((s) => s.id === id);
 export const isGroup = (id: string | undefined): id is GroupId => !!id && GROUPS.some((g) => g.id === id);
 
 /** What the page knows about one setting's value, for the filters. */
@@ -109,26 +109,27 @@ export function passes(def: SettingDef, state: SettingState | undefined, filter:
 }
 
 /** The settings shown for a query and a filter, in group order. */
-export function visible(query: string, filter: Filter, states: Record<string, SettingState>): SettingDef[] {
-  return SETTINGS.filter((d) => matches(d, query) && passes(d, states[d.id], filter));
+export function visible(query: string, filter: Filter, states: Record<string, SettingState>, settings = SETTINGS): SettingDef[] {
+  return settings.filter((d) => matches(d, query) && passes(d, states[d.id], filter));
 }
 
 export type Suggestion = { kind: "group"; group: SettingsGroup } | { kind: "setting"; setting: SettingDef };
 
 /** What the search box offers for `query`: groups whose name or words hold it, then settings, titles
  *  first. With no query, the settings people look for most, plus any that need attention. */
-export function suggest(query: string, states: Record<string, SettingState>, limit = 6): Suggestion[] {
+export function suggest(query: string, states: Record<string, SettingState>, settings = SETTINGS, limit = 6): Suggestion[] {
   const q = norm(query);
   if (!q) {
-    const attention = SETTINGS.filter((d) => states[d.id]?.attention);
-    const common = ["merge-when-green", "agent", "away", "dispatch-rules"].map((id) => settingById(id)!);
+    const attention = settings.filter((d) => states[d.id]?.attention);
+    const common = ["merge-when-green", "agent", "away", "dispatch-rules"]
+      .map((id) => settingById(id, settings)).filter((d) => d !== undefined);
     return [...new Set([...attention, ...common])].slice(0, limit).map((setting) => ({ kind: "setting", setting }));
   }
   const groups = GROUPS.filter((g) => `${g.label} ${g.keywords}`.toLowerCase().includes(q));
   const inTitle = (d: SettingDef) => d.title.toLowerCase().includes(q);
-  const settings = SETTINGS.filter((d) => matches(d, q)).sort((a, b) => Number(inTitle(b)) - Number(inTitle(a)));
+  const matching = settings.filter((d) => matches(d, q)).sort((a, b) => Number(inTitle(b)) - Number(inTitle(a)));
   return [
     ...groups.map((group): Suggestion => ({ kind: "group", group })),
-    ...settings.map((setting): Suggestion => ({ kind: "setting", setting })),
+    ...matching.map((setting): Suggestion => ({ kind: "setting", setting })),
   ].slice(0, limit);
 }

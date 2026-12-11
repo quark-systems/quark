@@ -67,9 +67,16 @@ jobs:
 
   quarkd-linux:
     needs: version
-    runs-on: ubuntu-latest
+    # Pinned to ubuntu-24.04 for glibc 2.39 compatibility (matches the workspace image);
+    # arm64 (ubuntu-24.04-arm) can be added later before supporting local clusters on Apple silicon.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked -p quarkd
@@ -80,10 +87,16 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq musl-tools
           rustup target add x86_64-unknown-linux-musl
           cargo build --release --locked -p quark-relay --target x86_64-unknown-linux-musl
+      - name: Build web app
+        working-directory: app
+        run: |
+          npm ci
+          npm run build
       - name: Package
         run: |
           mkdir -p dist
           tar -czf dist/quarkd-x86_64-unknown-linux-gnu.tar.gz -C target/release quarkd
+          tar -czf dist/quark-web.tar.gz -C app/dist .
           cp -f target/x86_64-unknown-linux-musl/release/quark-relay dist/quark-relay-x86_64-unknown-linux-musl
           cp -f packaging/wsl/install.sh dist/install-wsl.sh
       - uses: actions/upload-artifact@v4
@@ -311,6 +324,7 @@ jobs:
           ls -l dist
           compgen -G 'dist/*.dmg' >/dev/null || { echo "::error::no dmg"; exit 1; }
           test -s dist/quarkd-x86_64-unknown-linux-gnu.tar.gz || { echo "::error::no Linux quarkd"; exit 1; }
+          test -s dist/quark-web.tar.gz || { echo "::error::no web build"; exit 1; }
           test -s dist/quark-relay-x86_64-unknown-linux-musl || { echo "::error::no quark-relay for worker hosts"; exit 1; }
           if [ -n "$UPDATER" ]; then
             # Updates need the signed bundle, and latest.json listing it for Apple silicon.

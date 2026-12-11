@@ -20,6 +20,53 @@ pub const API_CONTRACT_MIN: u32 = 1;
 /// daemon with a feature from one without it; never remove one while it's served.
 pub const FEATURES: &[&str] = &["compat", "update"];
 
+/// Which optional features and UI surfaces are enabled on this daemon.
+///
+/// Desktop installs default to everything on (except OS-gated features like the
+/// macOS Keychain). Hosted deployments turn off local-only surfaces via
+/// `QUARKD_HOSTED_LISTEN` or individual `QUARKD_DISABLE_*` environment
+/// variables, and the web app reads these flags to hide unavailable controls.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct Capabilities {
+    /// Whether API keys and tokens can be stored in the local Keychain.
+    #[serde(default = "default_true")]
+    pub keychain: bool,
+    /// Whether the loopback HTML artifact preview sandbox is running.
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+    /// Whether the self-updater UI and endpoints are active.
+    #[serde(default = "default_true")]
+    pub updates: bool,
+    /// Whether the remote Worker Hosts surface is enabled.
+    #[serde(default = "default_true")]
+    pub hosts: bool,
+    /// Whether importing projects from another local tool is enabled.
+    #[serde(default = "default_true")]
+    pub import: bool,
+    /// Optional URL template for "Open in VS Code / VSCodium", with `{path}`
+    /// replaced by the URL-encoded project folder path.
+    /// Example (hosted): `/code/?folder={path}`; (desktop): `vscodium://file/{path}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_url_template: Option<String>,
+}
+
+impl Default for Capabilities {
+    fn default() -> Self {
+        Self {
+            keychain: true,
+            sandbox: true,
+            updates: true,
+            hosts: true,
+            import: true,
+            editor_url_template: None,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Health {
     pub status: String,
@@ -36,6 +83,43 @@ pub struct Health {
     pub engine: String,
     /// Highest event `seq` in the store; 0 when empty.
     pub last_seq: i64,
+    /// Persisted identifier for this Quark home / workspace instance.
+    /// Clients reset their state and event cursor if this changes (e.g. after
+    /// switching workspaces behind a shared hosted origin).
+    #[serde(default)]
+    pub instance_id: String,
+    /// True when the daemon is serving in hosted mode.
+    #[serde(default)]
+    pub hosted: bool,
+    /// Feature toggles reported to the UI.
+    #[serde(default)]
+    pub capabilities: Capabilities,
+}
+
+/// Loopback workspace activity report for idle-suspend probes (Q7).
+///
+/// NOTE (platform contract): Served on the loopback listener only at
+/// `GET /v1/internal/activity` with `version: 1` and RFC 3339 UTC timestamps.
+/// Any HTTP error or missing field means "do not suspend". Path and field
+/// names may be adjusted once Quark8s platform probe P3 is finalized.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct WorkspaceActivity {
+    /// Contract version of this probe response.
+    pub version: u32,
+    /// True when a coordinator or worker is actively mid-turn, or a project
+    /// setup/provisioning, verification, or PR merge is running. An idle worker
+    /// sitting at its prompt does NOT count as busy.
+    pub busy: bool,
+    /// True when at least one decision is open waiting on a person. Allows sleep.
+    pub waiting: bool,
+    /// Latest RFC 3339 UTC timestamp of a user message, terminal input, or
+    /// agent turn. Does not advance for background quota/PR polling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity: Option<String>,
+    /// Earliest RFC 3339 UTC timestamp an enabled timed rule is next due.
+    /// `None` when no timed rules are enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<String>,
 }
 
 /// Daemons from before `api_min` served only contract 1.

@@ -6,6 +6,9 @@ import { useStore } from "../store";
 import { useLabels } from "../persona";
 import { CountBadge, ProjectLabel } from "../ui";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
+import { OpenInEditor } from "./OpenInEditor";
+
+export { buildEditorUrl } from "./OpenInEditor";
 
 export type ProjectTab = "conversation" | "overview" | "work" | "issues" | "pulls" | "decisions" | "memory" | "library" | "metrics" | "settings";
 
@@ -59,6 +62,7 @@ export function ProjectHeader({ project: pid, current }: { project: string; curr
             aria-current={t.tab === current ? "page" : undefined} data-testid={`nav-${t.tab}`}>{t.label}{t.count}</a>
         ))}
       </nav>
+      <OpenInEditor project={project} />
       <a href={href({ name: "settings", project: pid })} className={"ph-settings" + (current === "settings" ? " on" : "")}
         aria-current={current === "settings" ? "page" : undefined} data-testid="nav-settings">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><path d="M4 6h10M18 6h2M4 12h4M12 12h8M4 18h12" /><circle cx="16" cy="6" r="2" /><circle cx="10" cy="12" r="2" /><circle cx="18" cy="18" r="2" /></svg>

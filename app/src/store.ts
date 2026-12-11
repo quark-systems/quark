@@ -1,13 +1,16 @@
 // App state fed by REST snapshots plus the event stream. Every event is applied through
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
-import { useSyncExternalStore } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, SideChat, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, socketUrl,
+  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  COMMENT_THREAD_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
   connected: boolean;
+  asleep: boolean;
+  authExpired: boolean;
+  instanceId: string | null;
   lastSeq: number;
   error: string | null;
   health: Health | null;
@@ -72,7 +75,7 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, lastSeq: 0, error: null, health: null,
+  connected: false, asleep: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
   projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
@@ -80,6 +83,38 @@ export const initialState: AppState = {
   beads: {}, beadsActivity: {}, issueDrafts: {}, issueSeed: null, notices: [],
   sideChats: {}, sideChatsLoaded: {}, sideChatActivity: {},
 };
+
+export const DEFAULT_CAPABILITIES: Capabilities = {
+  keychain: true,
+  sandbox: true,
+  updates: true,
+  hosts: true,
+  import: true,
+  editor_url_template: null,
+};
+
+/** Effective capabilities for `health`; missing fields on older daemons default to enabled. */
+export function effectiveCapabilities(health: Health | null): Capabilities {
+  const c = health?.capabilities;
+  if (!c) return DEFAULT_CAPABILITIES;
+  return {
+    keychain: c.keychain ?? true,
+    sandbox: c.sandbox ?? true,
+    updates: c.updates ?? true,
+    hosts: c.hosts ?? true,
+    import: c.import ?? true,
+    editor_url_template: c.editor_url_template ?? null,
+  };
+}
+
+export function useCapabilities(): Capabilities {
+  const health = useStore((s) => s.health);
+  return useMemo(() => effectiveCapabilities(health), [health]);
+}
+
+export function isPaused(): boolean {
+  return state.asleep || state.authExpired;
+}
 
 /** The state without a deleted project and its workers, decisions and pull requests. */
 function withoutProject(s: AppState, id: unknown): AppState {
@@ -637,6 +672,90 @@ export function removeProject(id: string) {
 let ws: WebSocket | null = null;
 let backoff = 250;
 let generation = 0;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+function clearReconnectTimer() {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function applyHealthMetadata(health: Health) {
+  set({ health, instanceId: health.instance_id ?? state.instanceId });
+  const mismatch = apiMismatch(health.api_version, health.api_min, health.version);
+  if (mismatch) set({ error: mismatch });
+}
+
+function instanceChanged(health: Health): boolean {
+  const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
+  return Boolean(prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId);
+}
+
+/** Pause event stream and polling when auth fails (401). */
+export function markAuthExpired() {
+  generation++;
+  clearReconnectTimer();
+  const sock = ws;
+  ws = null;
+  sock?.close();
+  set({ authExpired: true, connected: false });
+}
+
+/** Pause event stream and polling when the workspace goes to sleep (503 + ASLEEP_HEADER). */
+export function markAsleep() {
+  generation++;
+  clearReconnectTimer();
+  const sock = ws;
+  ws = null;
+  sock?.close();
+  set({ asleep: true, connected: false });
+}
+
+setAuthExpiredHandler(markAuthExpired);
+setWorkspaceAsleepHandler(markAsleep);
+
+function scheduleHealthProbe(gen: number, delay: number) {
+  clearReconnectTimer();
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (gen !== generation || state.asleep || state.authExpired) return;
+    if (!state.health) { void start(); return; }
+    void probeAndReconnect(gen);
+  }, delay);
+}
+
+async function probeAndReconnect(gen: number) {
+  const delay = backoff;
+  backoff = Math.min(backoff * 2, 5000);
+  try {
+    const health = await api.health();
+    if (gen !== generation || state.asleep || state.authExpired) return;
+    if (instanceChanged(health)) {
+      void start();
+      return;
+    }
+    if (!state.health) {
+      void start();
+      return;
+    }
+    applyHealthMetadata(health);
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (gen !== generation || state.asleep || state.authExpired) return;
+      connect(state.lastSeq);
+      refreshSnapshots().catch((err) => {
+        if (gen === generation && !state.asleep && !state.authExpired) {
+          set({ error: String(err.message ?? err) });
+        }
+      });
+    }, delay);
+  } catch {
+    if (gen !== generation || state.asleep || state.authExpired) return;
+    scheduleHealthProbe(gen, delay);
+  }
+}
 
 function connect(cursor: number | null) {
   const gen = generation;
@@ -661,48 +780,71 @@ function openSocket(url: string, gen: number) {
   };
   sock.onclose = () => {
     if (ws !== sock || gen !== generation) return;
+    ws = null;
     set({ connected: false });
-    setTimeout(() => {
-      if (gen !== generation) return;
-      if (!state.health) { void start(); return; } // never reached it: start over
-      // Resume from the cursor; refetch snapshots too, since retention is bounded.
-      connect(state.lastSeq);
-      // The daemon may have restarted as another version (an upgrade).
-      api.health().then((health) => {
-        if (gen !== generation) return;
-        set({ health });
-        const mismatch = apiMismatch(health.api_version, health.api_min, health.version);
-        if (mismatch) set({ error: mismatch });
-      }).catch(() => {});
-      refreshSnapshots().catch((err) => set({ error: String(err.message ?? err) }));
-    }, backoff);
-    backoff = Math.min(backoff * 2, 5000);
+    if (state.asleep || state.authExpired) return;
+    // Probe /v1/health before scheduling a WebSocket reconnect so 503-asleep pauses immediately.
+    void probeAndReconnect(gen);
   };
-  sock.onerror = () => set({ error: "Lost the connection to the daemon" });
+  sock.onerror = () => {
+    if (ws !== sock || gen !== generation || state.asleep || state.authExpired) return;
+    set({ error: "Lost the connection to the daemon" });
+  };
+}
+
+/** Wake a sleeping workspace (`X-Quark-Wake: 1`) and resume from `lastSeq` (or restart if needed). */
+export async function resumeWorkspace(): Promise<void> {
+  generation++;
+  const gen = generation;
+  clearReconnectTimer();
+  backoff = 250;
+  const hadHealth = !!state.health;
+  const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
+  const health = await api.health({ wake: true });
+  if (gen !== generation) return;
+  if (!hadHealth || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
+    await start();
+    return;
+  }
+  set({ asleep: false, error: null });
+  applyHealthMetadata(health);
+  connect(state.lastSeq);
+  refreshSnapshots().catch((err) => {
+    if (gen === generation && !state.asleep && !state.authExpired) {
+      set({ error: String(err.message ?? err) });
+    }
+  });
 }
 
 /** (Re)connects to the current daemon: snapshot cursor first, then REST snapshots, then events. */
 export async function start() {
   generation++;
   const gen = generation;
-  ws?.close();
+  clearReconnectTimer();
+  backoff = 250;
+  const prev = ws;
   ws = null;
+  prev?.close();
   state = { ...initialState };
   set({});
   backlog.clear();
   let cursor: number | null = null;
   try {
     const health = await api.health();
-    set({ health });
+    if (gen !== generation) return;
+    applyHealthMetadata(health);
     cursor = health.last_seq;
-    const mismatch = apiMismatch(health.api_version, health.api_min, health.version);
-    if (mismatch) set({ error: mismatch });
   } catch (e) {
+    if (gen !== generation) return;
+    if (e instanceof WorkspaceAsleepError || state.asleep || state.authExpired) return;
     set({ error: `Cannot reach the daemon: ${String((e as Error).message ?? e)}` });
   }
-  if (gen !== generation) return;
+  if (gen !== generation || state.asleep || state.authExpired) return;
   state = { ...state, lastSeq: cursor ?? 0 };
-  try { await refreshSnapshots(); } catch (e) { set({ error: String((e as Error).message ?? e) }); }
-  if (gen !== generation) return;
+  try { await refreshSnapshots(); } catch (e) {
+    if (gen !== generation || state.asleep || state.authExpired) return;
+    set({ error: String((e as Error).message ?? e) });
+  }
+  if (gen !== generation || state.asleep || state.authExpired) return;
   connect(cursor);
 }

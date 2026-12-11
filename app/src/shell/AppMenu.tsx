@@ -3,6 +3,7 @@
 // every project follows until it has its own, Updates and Setup.
 import React from "react";
 import { go } from "../nav";
+import { useCapabilities } from "../store";
 import { Menu } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { useUpdateStatus } from "../appUpdate";
@@ -27,8 +28,19 @@ export function AppMenu() {
   const pref = useThemePreference();
   const showHidden = useShowHidden();
   const byCollection = useGroupByCollection();
+  const caps = useCapabilities();
   const update = useUpdateStatus();
-  const ready = update?.state === "ready" ? update.offer?.version : undefined;
+  const ready = caps.updates && update?.state === "ready" ? update.offer?.version : undefined;
+  const tailActions = [
+    ...(caps.updates ? [{
+      label: "Updates", testid: "nav-updates", detail: ready, onSelect: () => go({ name: "updates" }),
+      icon: svg(<><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>),
+    }] : []),
+    {
+      label: "Setup", testid: "nav-setup", onSelect: () => go({ name: "setup" }),
+      icon: svg(<><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>),
+    },
+  ];
   return (
     <Menu label="App menu" groups={[
       { label: "Appearance", value: pref, onChange: (v) => setThemePreference(v as ThemePreference),
@@ -38,14 +50,10 @@ export function AppMenu() {
       { checkbox: { label: "Show hidden projects", checked: showHidden, onCheckedChange: setShowHidden,
         icon: EYE, testid: "menu-show-hidden" },
         actions: [{ label: "Dispatch", testid: "nav-defaults", onSelect: () => go({ name: "defaults" }), icon: DISPATCH }] },
-      { actions: [
-        { label: "Updates", testid: "nav-updates", detail: ready, onSelect: () => go({ name: "updates" }),
-          icon: svg(<><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>) },
-        { label: "Setup", testid: "nav-setup", onSelect: () => go({ name: "setup" }),
-          icon: svg(<><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>) },
-      ] },
+      { actions: tailActions },
     ]} trigger={
-      <button type="button" className="ll-new ll-menu" aria-label={ready ? `App menu: update ${ready} ready` : "App menu"} title="Appearance, projects, dispatch, updates and setup" data-testid="app-menu">
+      <button type="button" className="ll-new ll-menu" aria-label={ready ? `App menu: update ${ready} ready` : "App menu"}
+        title={caps.updates ? "Appearance, projects, dispatch, updates and setup" : "Appearance, projects, dispatch and setup"} data-testid="app-menu">
         {GEAR}
         {ready && <span className="ll-menu-dot" data-testid="ll-update-ready" />}
       </button>

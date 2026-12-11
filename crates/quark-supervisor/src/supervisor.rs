@@ -481,6 +481,16 @@ impl Supervisor {
         &self.fleet
     }
 
+    /// Whether any non-released worker is currently inside a turn.
+    pub fn any_in_turn(&self) -> bool {
+        self.fleet.any_in_turn()
+    }
+
+    /// Most recent worker turn activity across the fleet, if any.
+    pub fn last_turn_at(&self) -> Option<SystemTime> {
+        self.fleet.last_turn_at()
+    }
+
     pub fn config(&self) -> &Config {
         &self.config
     }

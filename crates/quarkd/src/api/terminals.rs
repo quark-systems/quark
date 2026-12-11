@@ -1,13 +1,17 @@
 //! Terminal routes: list, input, resize and snapshot for session panes.
 //! Output arrives on the event stream as `worker.output`.
 
-use axum::extract::{Path, State};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use axum::extract::{Extension, Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use base64::Engine as _;
-use quark_systems::{ErrorBody, Event, Terminal, TerminalInput, TerminalResize};
+use quark_systems::{CreateShell, ErrorBody, Event, Terminal, TerminalInput, TerminalResize};
 
 use super::{db, ApiError, AppState};
+use crate::runtime::DaemonRuntime;
 use crate::sessions::{ControlError, SessionError};
 
 impl From<SessionError> for ApiError {
@@ -70,6 +74,74 @@ pub async fn get_terminal(
     Ok(Json(state.sessions.get(&id)?))
 }
 
+/// List plain workspace shell terminals (Q5).
+#[utoipa::path(
+    get,
+    path = "/v1/shells",
+    tag = "terminals",
+    responses((status = 200, body = Vec<Terminal>))
+)]
+pub async fn list_shells(State(state): State<AppState>) -> Json<Vec<Terminal>> {
+    Json(state.sessions.list_shells())
+}
+
+/// Open a new plain workspace shell terminal on the private tmux server (Q5).
+#[utoipa::path(
+    post,
+    path = "/v1/shells",
+    tag = "terminals",
+    request_body = Option<CreateShell>,
+    responses(
+        (status = 201, body = Terminal),
+        (status = 400, body = ErrorBody),
+        (status = 503, body = ErrorBody)
+    )
+)]
+pub async fn create_shell(
+    State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
+    input: Option<Json<CreateShell>>,
+) -> Result<(StatusCode, Json<Terminal>), ApiError> {
+    let req = input.map(|j| j.0).unwrap_or_default();
+    let cwd = req
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    if let Some(dir) = &cwd {
+        if !dir.is_dir() {
+            return Err(ApiError::invalid(format!(
+                "working directory does not exist: {}",
+                dir.display()
+            )));
+        }
+    }
+    rt.activity.record_activity();
+    let term = state.sessions.create_shell(cwd, req.title).await?;
+    Ok((StatusCode::CREATED, Json(term)))
+}
+
+/// Close a plain workspace shell terminal.
+#[utoipa::path(
+    delete,
+    path = "/v1/shells/{id}",
+    tag = "terminals",
+    params(("id" = String, Path, description = "Shell terminal id")),
+    responses(
+        (status = 204, description = "Closed"),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn close_shell(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    state.sessions.close_shell(&id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Type raw bytes into a terminal.
 ///
 /// Requests for one terminal are applied in the order they arrive, and HTTP
@@ -91,12 +163,14 @@ pub async fn get_terminal(
 )]
 pub async fn input(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<TerminalInput>,
 ) -> Result<StatusCode, ApiError> {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(input.data_b64.as_bytes())
         .map_err(|e| ApiError::invalid(format!("data_b64 is not base64: {e}")))?;
+    rt.activity.record_activity();
     state.sessions.input(&id, &bytes, input.seq).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -151,11 +225,21 @@ pub async fn snapshot(
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
 #[openapi(
-    paths(list_terminals, get_terminal, input, resize, snapshot),
+    paths(
+        list_terminals,
+        get_terminal,
+        list_shells,
+        create_shell,
+        close_shell,
+        input,
+        resize,
+        snapshot
+    ),
     components(schemas(
         quark_systems::TerminalRole,
         quark_systems::TerminalChunkKind,
         quark_systems::TerminalOutput,
+        quark_systems::CreateShell,
     ))
 )]
 pub(super) struct Api;
@@ -169,4 +253,12 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/terminals/{id}/input", post(input))
         .route("/v1/terminals/{id}/resize", post(resize))
         .route("/v1/terminals/{id}/snapshot", post(snapshot))
+}
+
+/// Plain workspace shells are available on local and hosted workspace daemons.
+pub(super) fn shell_router() -> axum::Router<AppState> {
+    use axum::routing::{delete, get};
+    axum::Router::new()
+        .route("/v1/shells", get(list_shells).post(create_shell))
+        .route("/v1/shells/{id}", delete(close_shell))
 }

@@ -5,6 +5,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Account, AgentConfig, api, CoordinatorSwitch, HarnessInfo, NotAvailable } from "../api";
 import { poolsFor } from "../accounts";
 import { switching, switchLine } from "../coordinatorContext";
+import { isPaused, useStore } from "../store";
 import { Button, ControlRow, Field, Form, FormActions, FormError, Select, TextInput } from "../ui";
 import { errText } from "../util";
 
@@ -14,18 +15,22 @@ const NATIVE_COORDINATOR = ["claude-code", "codex", "pi", "pi-signed", "bob", "k
 const POLL_MS = 2_000;
 
 export function ChangeAgent({ pid, agent, onChanged }: { pid: string; agent?: AgentConfig | null; onChanged: () => void }) {
+  const paused = useStore((s) => s.asleep || s.authExpired);
   const [sw, setSw] = useState<CoordinatorSwitch | null>(null);
   const [open, setOpen] = useState(false);
   const [unavailable, setUnavailable] = useState(false);
-  const read = () => api.coordinatorContext(pid).then((c) => setSw(c.switch ?? null))
-    .catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
-  useEffect(() => { void read(); }, [pid]);
+  const read = () => {
+    if (isPaused()) return Promise.resolve();
+    return api.coordinatorContext(pid).then((c) => setSw(c.switch ?? null))
+      .catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); });
+  };
+  useEffect(() => { if (!paused) void read(); }, [pid, paused]);
   const under = switching(sw);
   useEffect(() => {
-    if (!under) return;
+    if (!under || paused) return;
     const t = setInterval(() => void read(), POLL_MS);
     return () => clearInterval(t);
-  }, [under, pid]);
+  }, [under, pid, paused]);
   // The new agent shows once the switch commits it.
   const state = sw?.state;
   useEffect(() => { if (state && state !== "requested" && state !== "wrapping_up") onChanged(); }, [state]);
