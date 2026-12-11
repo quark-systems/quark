@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project can keep its issues in one Linear team (Settings › Issue tracking: team key and a
+  Linear API key, kept in the Keychain via `PUT`/`DELETE /v1/projects/{id}/linear-token`, else
+  `LINEAR_API_KEY`). Ids are Linear identifiers (`ENG-12`); status follows workflow state types
+  with an optional per-status mapping; Urgent…Low priorities; types as labels (Bug, Feature,
+  epic, chore); waits-for and related as issue relations; parents as Linear parents. Writes go as
+  the key's owner with the co-author footer for agents. Issues move to and from Linear with the
+  same one-time migration.
+
 - A Project can keep its issues in one Jira Cloud project (Settings › Issue tracking: site,
   project key, Atlassian account email, and its API token, kept in the Keychain via
   `PUT`/`DELETE /v1/projects/{id}/jira-token`). Ids are Jira keys (`QRK-12`); status follows

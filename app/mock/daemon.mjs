@@ -918,6 +918,7 @@ const beadsIssues = new Map(); // project id -> Map(issue id -> stored issue: Is
 const beadsMemories = new Map(); // project id -> BeadsMemory[]
 const issueTracking = new Map();
 const projectJiraTokens = new Map();
+const projectLinearTokens = new Map();
 const issueDrafts = new Map(); // draft id -> IssueDraft
 
 function beadsOf(pid) {
@@ -2509,19 +2510,22 @@ const server = http.createServer(async (req, res) => {
     if (!proj) return notFound(res);
     const pid = proj.id, op = r[2] ?? "";
     const current = issueTracking.get(pid) ?? { provider: "builtin" };
-    const health = (t) => ({ ok: true, checked_at: now(), message: t.provider === "github" ? `Issues are kept in ${t.github.repository}.` : t.provider === "jira" ? `Quark can read and write the issues in ${t.jira.project} as ${t.jira.email}.` : "Issues are kept in the Project's Beads database." });
-    const place = (t) => JSON.stringify([t.provider, t.github?.repository ?? null, t.jira?.site ?? null, t.jira?.project ?? null]);
+    const health = (t) => ({ ok: true, checked_at: now(), message: t.provider === "github" ? `Issues are kept in ${t.github.repository}.` : t.provider === "jira" ? `Quark can read and write the issues in ${t.jira.project} as ${t.jira.email}.` : t.provider === "linear" ? `Quark can read and write the issues in ${t.linear.team} as Matt.` : "Issues are kept in the Project's Beads database." });
+    const place = (t) => JSON.stringify([t.provider, t.github?.repository ?? null, t.jira?.site ?? null, t.jira?.project ?? null, t.linear?.team ?? null]);
     const parse = (b) => {
       if (b?.provider === "github") return { provider: "github", github: { repository: String(b.github?.repository ?? "").trim().replace(/\.git$/, "") } };
       if (b?.provider === "jira") {
         const j = b.jira ?? {};
         return { provider: "jira", jira: { site: String(j.site ?? "").trim().replace(/\/+$/, ""), project: String(j.project ?? "").trim().toUpperCase(), email: String(j.email ?? "").trim(), statuses: j.statuses ?? {} } };
       }
+      if (b?.provider === "linear") return { provider: "linear", linear: { team: String(b.linear?.team ?? "").trim().toUpperCase(), statuses: b.linear?.statuses ?? {} } };
       return { provider: "builtin" };
     };
     const bad = (t) => t.provider === "github" && !/^[\w.-]+\/[\w.-]+$/.test(t.github.repository) ? `"${t.github.repository}" is not a GitHub repository as owner/repo`
       : t.provider === "jira" && (!/^https:\/\/[^/\s]+$/.test(t.jira.site) || !/^[A-Z][A-Z0-9_]*$/.test(t.jira.project) || !t.jira.email.includes("@")) ? "Jira needs an https site, a project key and an account email"
-      : t.provider === "jira" && !projectJiraTokens.has(pid) ? "no Jira token: add the Project's Jira API token in its Settings" : null;
+      : t.provider === "jira" && !projectJiraTokens.has(pid) ? "no Jira token: add the Project's Jira API token in its Settings"
+      : t.provider === "linear" && !/^[A-Z][A-Z0-9]{0,6}$/.test(t.linear.team) ? `"${t.linear.team}" is not a Linear team key, as ENG`
+      : t.provider === "linear" && !projectLinearTokens.has(pid) ? "no Linear API key: add the Project's Linear key in its Settings" : null;
     if (!op && req.method === "PUT") {
       const t = parse(await readJson(req));
       if (bad(t)) return invalid(res, bad(t));
@@ -2540,7 +2544,7 @@ const server = http.createServer(async (req, res) => {
       if (to.provider !== "builtin" && current.provider !== "builtin") return invalid(res, "move the issues to built-in tracking first, then to the other tracker");
       const open = beadsOf(pid).state === "ready" ? [...issuesOf(pid).values()].filter((i) => i.status !== "closed" && i.issue_type !== "decision" && i.issue_type !== "gate") : [];
       let n = 1;
-      const moved = open.map((i) => ({ from: i.id, to: body.dry_run ? null : to.provider === "jira" ? `${to.jira.project}-${n++}` : `${(to.github?.repository ?? "").split("/")[1] ?? "issue"}#${n++}`, title: i.title, linked: false }));
+      const moved = open.map((i) => ({ from: i.id, to: body.dry_run ? null : to.provider === "jira" ? `${to.jira.project}-${n++}` : to.provider === "linear" ? `${to.linear.team}-${n++}` : `${(to.github?.repository ?? "").split("/")[1] ?? "issue"}#${n++}`, title: i.title, linked: false }));
       if (!body.dry_run) {
         for (const i of open) i.status = "closed";
         issueTracking.set(pid, to);
@@ -2845,10 +2849,20 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, accountList().find((x) => x.id === a.id));
     }
   }
-  if ((r = m(/^\/v1\/projects\/([^/]+)\/(credentials|github-token|jira-token)$/))) {
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/(credentials|github-token|jira-token|linear-token)$/))) {
     const pid = decodeURIComponent(r[1]);
     if (!projects.has(pid)) return notFound(res);
-    const creds = () => ({ github_token: projectGithubTokens.get(pid) ?? null, jira_token: projectJiraTokens.get(pid) ?? null });
+    const creds = () => ({ github_token: projectGithubTokens.get(pid) ?? null, jira_token: projectJiraTokens.get(pid) ?? null, linear_token: projectLinearTokens.get(pid) ?? null });
+    if (r[2] === "linear-token" && req.method === "PUT") {
+      const token = String((await readJson(req))?.token ?? "").trim();
+      if (!token || /[\s"\\]/.test(token)) return invalid(res, "the token must be one word: no spaces, quotes or backslashes");
+      projectLinearTokens.set(pid, kept(token));
+      return send(res, 200, creds());
+    }
+    if (r[2] === "linear-token" && req.method === "DELETE") {
+      projectLinearTokens.delete(pid);
+      return send(res, 200, creds());
+    }
     if (r[2] === "jira-token" && req.method === "PUT") {
       const token = String((await readJson(req))?.token ?? "").trim();
       if (!token || /[\s"\\]/.test(token)) return invalid(res, "the token must be one word: no spaces, quotes or backslashes");

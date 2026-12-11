@@ -28,6 +28,8 @@ pub const HOST_TOKEN: &str = "host-token";
 pub const GITHUB_TOKEN: &str = "github-token";
 /// A Project's Jira API token, for its Jira issue tracker.
 pub const JIRA_TOKEN: &str = "jira-token";
+/// A Project's Linear API key, for its Linear issue tracker.
+pub const LINEAR_TOKEN: &str = "linear-token";
 
 /// The prefix of a launch variable whose secret reference applies only on
 /// a worker host: `QUARK_HOST_SECRET_<VAR>=keychain:<service>` becomes
@@ -255,23 +257,16 @@ impl Credentials {
         }
     }
 
-    /// A Project's Jira API token from the Keychain; `None` when none is
-    /// kept or it cannot be read.
-    pub async fn jira_token(&self, project: &str) -> Option<String> {
-        if !matches!(
-            self.store.credential(PROJECT, project, JIRA_TOKEN),
-            Ok(Some(_))
-        ) {
+    /// A Project's `kind` token (its Jira or Linear one) from the
+    /// Keychain; `None` when none is kept or it cannot be read.
+    pub async fn project_token(&self, project: &str, kind: &str) -> Option<String> {
+        if !matches!(self.store.credential(PROJECT, project, kind), Ok(Some(_))) {
             return None;
         }
-        match self
-            .secrets
-            .get(&service(PROJECT, project, JIRA_TOKEN))
-            .await
-        {
+        match self.secrets.get(&service(PROJECT, project, kind)).await {
             Ok(t) => Some(t),
             Err(e) => {
-                tracing::warn!(%project, error = %e, "could not read the Project's Jira token");
+                tracing::warn!(%project, %kind, error = %e, "could not read the Project's token");
                 None
             }
         }

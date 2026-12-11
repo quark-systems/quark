@@ -5922,6 +5922,104 @@
         }
       }
     },
+    "/v1/projects/{id}/linear-token": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Keep the Linear API key Quark uses for the Project's Linear issues,\nreplacing any earlier one. Quark's writes go as its owner.",
+        "operationId": "set_linear_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetCredential"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not one word, or the Keychain refused it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Forget the Project's Linear API key, from the Keychain too.",
+        "operationId": "clear_linear_token",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory": {
       "get": {
         "tags": [
@@ -16137,7 +16235,8 @@
         "enum": [
           "builtin",
           "github",
-          "jira"
+          "jira",
+          "linear"
         ]
       },
       "IssueRef": {
@@ -16185,6 +16284,17 @@
               {
                 "$ref": "#/components/schemas/JiraTracker",
                 "description": "The Jira site and project, when `provider` is `jira`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "linear": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LinearTracker",
+                "description": "The Linear team, when `provider` is `linear`."
               },
               {
                 "type": "null"
@@ -16367,6 +16477,29 @@
           "data",
           "file"
         ]
+      },
+      "LinearTracker": {
+        "type": "object",
+        "description": "A Linear team whose issues are the Project's issues. Quark signs in with\nthe Project's Linear API key; writes go as its owner.",
+        "required": [
+          "team"
+        ],
+        "properties": {
+          "statuses": {
+            "type": "object",
+            "description": "Linear workflow state names for Quark's statuses (`open`,\n`in_progress`, `closed`), where the team has several of a kind.\nWithout one, a state is found by its type (unstarted, started,\ncompleted).",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "team": {
+            "type": "string",
+            "description": "The team key, as `ENG`."
+          }
+        }
       },
       "LiveStatus": {
         "type": "object",
@@ -17831,6 +17964,17 @@
               {
                 "$ref": "#/components/schemas/KeptCredential",
                 "description": "The Jira API token Quark reads and writes the Project's Jira issues\nwith, when it tracks them in Jira."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "linear_token": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/KeptCredential",
+                "description": "The Linear API key Quark reads and writes the Project's Linear\nissues with, when it tracks them in Linear."
               },
               {
                 "type": "null"
