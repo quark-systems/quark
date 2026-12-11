@@ -71,6 +71,18 @@ final class ConnectionsTests: XCTestCase {
         XCTAssertFalse(try store.setState("nope", ConnectionState()))
     }
 
+    #if os(macOS)
+    /// The desktop app posts the same notification after its writes.
+    func testAWatchHearsAWrite() throws {
+        let heard = expectation(description: "change heard")
+        heard.assertForOverFulfill = false
+        let watch = ConnectionStore.watch { heard.fulfill() }
+        try ConnectionStore(dir: dir).upsert(Connection(id: "local", kind: .local, name: "This Mac", address: "x"))
+        wait(for: [heard], timeout: 5)
+        withExtendedLifetime(watch) {}
+    }
+    #endif
+
     func testDevFileSecretsRoundTrip() throws {
         let s = FileSecrets(dir: dir)
         XCTAssertNil(try s.get("cloud:https://cp"))

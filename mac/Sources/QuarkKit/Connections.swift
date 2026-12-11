@@ -213,22 +213,10 @@ public struct ConnectionStore: Sendable {
         return try body()
     }
 
-    /// Calls `onChange` on the main queue whenever any app changes the list. Keep the
-    /// returned token; `stopWatching` ends it.
-    public static func watch(_ onChange: @escaping @Sendable () -> Void) -> Int32 {
-        #if canImport(Darwin)
-        var token: Int32 = 0
-        notify_register_dispatch(notifyName, &token, DispatchQueue.main) { _ in onChange() }
-        return token
-        #else
-        return 0
-        #endif
-    }
-
-    public static func stopWatching(_ token: Int32) {
-        #if canImport(Darwin)
-        notify_cancel(token)
-        #endif
+    /// Calls `onChange` whenever any app changes the list (the Darwin notification
+    /// `notifyName`). Keep the returned watch; dropping it stops watching.
+    public static func watch(_ onChange: @escaping @Sendable () -> Void) -> ConnectionWatch {
+        ConnectionWatch(onChange)
     }
 
     // ---- raw read and write, keeping unknown fields ----
@@ -264,14 +252,42 @@ public struct ConnectionStore: Sendable {
     }
 
     static func notifyChanged() {
-        #if canImport(Darwin)
-        notify_post(notifyName)
+        #if os(macOS)
+        CFNotificationCenterPostNotification(
+            CFNotificationCenterGetDarwinNotifyCenter(),
+            CFNotificationName(notifyName as CFString), nil, nil, true)
         #endif
     }
 
     static func object<T: Encodable>(_ v: T) throws -> [String: Any] {
         let data = try JSONEncoder().encode(v)
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
+    }
+}
+
+/// A live watch on the connection list; it ends when released.
+public final class ConnectionWatch: @unchecked Sendable {
+    let onChange: @Sendable () -> Void
+
+    init(_ onChange: @escaping @Sendable () -> Void) {
+        self.onChange = onChange
+        #if os(macOS)
+        let observer = Unmanaged.passUnretained(self).toOpaque()
+        CFNotificationCenterAddObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), observer,
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                Unmanaged<ConnectionWatch>.fromOpaque(observer).takeUnretainedValue().onChange()
+            },
+            ConnectionStore.notifyName as CFString, nil, .deliverImmediately)
+        #endif
+    }
+
+    deinit {
+        #if os(macOS)
+        CFNotificationCenterRemoveEveryObserver(
+            CFNotificationCenterGetDarwinNotifyCenter(), Unmanaged.passUnretained(self).toOpaque())
+        #endif
     }
 }
 
