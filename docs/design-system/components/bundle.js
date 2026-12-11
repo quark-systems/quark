@@ -970,10 +970,14 @@
     var src = sources.length ? h('span', { className: 'qs-brief-sources' }, sources.map(function (s, i) {
       return h('span', { key: i, className: 'qs-source qs-source-sm' }, h('span', { className: 'qs-cite', 'aria-hidden': 'true' }, s.n || i + 1), h('span', { className: 'qs-source-title' }, s.title));
     })) : null;
+    if (p.pending) {
+      return h('section', { className: cx('qs-brief', 'qs-brief-draft', p.className), 'aria-label': p.heading || 'Brief for the coordinator', 'aria-busy': 'true' },
+        h('div', { className: 'qs-brief-head' }, h('strong', null, p.heading || 'Brief for the coordinator'), h('span', { style: { marginLeft: 'auto' } }, h(StatePill, { state: 'busy', label: 'Drafting' }))),
+        h('span', { className: 'qs-brief-note' }, p.note || 'Writing the brief from this chat. You edit it before it goes.'));
+    }
     if (p.draft) {
       return h('section', { className: cx('qs-brief', 'qs-brief-draft', p.className), 'aria-label': 'Brief for the coordinator' },
         h('div', { className: 'qs-brief-head' }, h('strong', null, p.heading || 'Brief for the coordinator'), h('span', { className: 'qs-brief-note' }, p.note || 'Drafted from this chat. Edit before sending.')),
-        h(SegmentedControl, { label: 'What the brief is for', segments: INTENTS, value: p.onIntent ? intent : undefined, defaultValue: intent, onChange: p.onIntent }),
         h(BriefField, { label: 'Ask' }, p.ask),
         list || p.becauseField ? h(BriefField, { label: 'Because' }, p.becauseField || list) : null,
         p.open ? h(BriefField, { label: 'Still open' }, p.open) : null,

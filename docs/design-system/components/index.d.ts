@@ -562,10 +562,11 @@ export interface SuggestionCardProps { label?: string; children: ReactNode; /** 
 
 export type BriefIntent = 'do' | 'context' | 'remember' | 'decide';
 export interface BriefCardProps {
-  /** Drafting in the side chat (editable fields, intent switch) or sent (read-only, in the main conversation). */
+  /** Drafting in the side chat (editable fields; how it is sent is a Select beside Send in actions, never tabs) or sent (read-only, in the main conversation). */
   draft?: boolean;
+  /** The side chat is still writing the draft: the card shows a Drafting pill at once. */
+  pending?: boolean;
   intent?: BriefIntent;
-  onIntent?: (i: BriefIntent) => void;
   /** One line: what the coordinator should do. A field node while drafting. */
   ask: ReactNode;
   because?: ReactNode[];

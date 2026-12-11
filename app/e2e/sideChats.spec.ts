@@ -19,7 +19,17 @@ test("side chat: discuss a decision, get a cited answer, send a brief and see th
 
   // Send to coordinator drafts an editable brief; sending queues it and the main reports back.
   await view.getByTestId("send-to-coordinator").click();
+  // The card shows at once that the brief is being written.
+  await expect(view.getByTestId("brief-pending")).toContainText("Drafting");
   await expect(view.getByTestId("brief-ask")).toBeVisible();
+  await expect(view.getByTestId("brief-pending")).toHaveCount(0);
+  // How it goes is one choice beside Send, not tabs; the button says what it does.
+  await expect(view.getByTestId("brief-send")).toHaveText(/^Send to /);
+  await view.getByTestId("brief-intent").click();
+  await page.getByRole("option", { name: "For context" }).click();
+  await expect(view.getByTestId("brief-send")).toHaveText("Send as a note");
+  await view.getByTestId("brief-intent").click();
+  await page.getByRole("option", { name: "Do this" }).click();
   await view.getByTestId("brief-ask").fill("Fix the Safari regression with a worker.");
   await view.getByTestId("brief-send").click();
   const brief = view.getByTestId("side-chat-brief").last();

@@ -2607,6 +2607,8 @@ const server = http.createServer(async (req, res) => {
       ask: b.ask ?? `Look into: ${firstAsk.split("\n")[0]}`, because: b.ask ? [] : ["The side chat found the cause in the worker's last run [1]"],
       still_open: [], options: [], sources: b.ask ? [] : [{ kind: "worker", id: null, title: "Last run" }], state: "draft", update,
       outbox_id: null, decision_id: null, error: null, sent_at: null, created_at: now() };
+    // Drafting is a harness turn: it takes a moment.
+    if (!b.ask) await new Promise((ok) => setTimeout(ok, 800));
     c.briefs.push(brief);
     sideChanged(c);
     return send(res, 201, brief);

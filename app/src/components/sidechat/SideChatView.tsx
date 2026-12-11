@@ -1,7 +1,7 @@
 // One side chat, open as a project panel tab beside the coordinator: what it is about, the
 // conversation (cited answers, suggestions the person presses), and its briefs to the coordinator
 // with the trail of what the coordinator did about each. It reads and suggests only.
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import {
   api, ApiError, followSideChatAnswer, INTENT_WORD, type BriefIntent, type DecisionOption, type SideChat, type SideChatBrief, type SideChatDetail,
   type SideChatMessage, type SideChatSuggestion,
@@ -11,7 +11,7 @@ import { putSideChat, setIssueSeed, useStore } from "../../store";
 import { ago } from "../../util";
 import { useLabels } from "../../persona";
 import {
-  BeadMarkdown, BriefCard, Button, CitedAnswer, StatePill, StepRow, SuggestionCard, TextArea, TextInput, Trail, type CiteSource,
+  BeadMarkdown, BRIEF_INTENTS, BriefCard, Button, Select, CitedAnswer, StatePill, StepRow, SuggestionCard, TextArea, TextInput, Trail, type CiteSource,
 } from "../../ui";
 import { Composer } from "../Composer";
 import { briefPill, briefTrail, chatPill, markChatRead } from "../../sideChat";
@@ -21,6 +21,9 @@ import { WriteOn } from "./WriteOn";
 function errText(e: unknown): string {
   return e instanceof ApiError || e instanceof Error ? e.message : String(e);
 }
+
+/** Where the chat's brief is: being drafted, waiting for the person's edits, or neither. */
+const Briefing = createContext<{ drafting: boolean; draft: boolean }>({ drafting: false, draft: false });
 
 /** Loads a side chat and keeps it current: its events, and the coordinator outbox its queued briefs wait in. */
 function useSideChat(id: string) {
@@ -68,7 +71,7 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
   const chat = detail?.chat;
   useEffect(() => { if (chat) markChatRead(chat); }, [chat]);
   const count = (detail?.messages.length ?? 0) + (detail?.briefs.length ?? 0);
-  useEffect(() => { end.current?.scrollIntoView?.({ block: "end" }); }, [count, chat?.state, live]);
+  useEffect(() => { end.current?.scrollIntoView?.({ block: "end" }); }, [count, chat?.state, live, drafting]);
 
   if (missing) return <div className="empty">This side chat does not exist on the daemon.</div>;
   if (!detail || !chat) return <div className="empty">Loading…</div>;
@@ -104,8 +107,11 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
             something done, send the {l.role("coordinator")} a brief.
           </p>
         )}
-        <Timeline detail={detail} pid={pid} onFollowUp={(q) => void ask(q)} onDraft={(b) => void draftBrief(b)} onError={setErr} />
-        {draft && <BriefDraft key={draft.id} chatId={id} brief={draft} onDone={() => void reload()} />}
+        <Briefing.Provider value={{ drafting, draft: !!draft }}>
+          <Timeline detail={detail} pid={pid} onFollowUp={(q) => void ask(q)} onDraft={(b) => void draftBrief(b)} onError={setErr} />
+        </Briefing.Provider>
+        {drafting && !draft && <BriefCard pending intent="do" ask="" heading={`Brief for the ${l.role("coordinator")}`} testid="brief-pending" />}
+        {draft && <BriefDraft key={draft.id} pid={pid} chatId={id} brief={draft} onDone={() => void reload()} />}
         {busy && (live
           ? <CitedAnswer author="Side chat" when="writing…" testid="side-chat-live">
               <div className="cursor-blink-last" aria-live="polite" aria-busy="true"><BeadMarkdown text={live} project={pid} /></div>
@@ -123,10 +129,11 @@ export function SideChatView({ pid, id }: { pid: string; id: string }) {
             {sent ? `Sent to the ${l.role("coordinator")}. Send an update when something changes.` : `Only you see this chat; the ${l.role("coordinator")} sees what you send it.`}
           </span>
           <span className="ml-auto" />
-          <Button kind="secondary" disabled={!asked || busy || drafting || !!draft} onClick={() => void draftBrief()} data-testid="send-to-coordinator"
+          {/* While a brief is being drafted or edited, its card holds the state and the Send button. */}
+          {!drafting && !draft && <Button kind="secondary" disabled={!asked || busy} onClick={() => void draftBrief()} data-testid="send-to-coordinator"
             title={`Draft a brief for the ${l.role("coordinator")} from this chat; you edit it before it goes`}>
-            {drafting ? "Drafting…" : sent ? "Send update" : `Send to ${l.role("coordinator")}`}
-          </Button>
+            {sent ? "Send update" : `Send to ${l.role("coordinator")}`}
+          </Button>}
         </div>
         <Composer value={text} onChange={setText} onSend={() => void ask(text)} sending={busy}
           label="Message the side chat" placeholder={busy ? "Answering…" : "Ask about this on the side"} />
@@ -222,6 +229,9 @@ function Suggestion({ s, pid, chat, onDraft, onError }: {
   const decision = useStore((st) => s.decision != null
     ? Object.values(st.decisions).find((d) => d.project_id === pid && d.number === s.decision) : undefined);
   const [done, setDone] = useState<string | null>(null);
+  const [pressed, setPressed] = useState(false);
+  const briefing = useContext(Briefing);
+  const draftIt = (b?: { intent?: BriefIntent; ask?: string }) => { setPressed(true); onDraft(b); };
   const answer = async () => {
     if (!decision || !s.option) return;
     try {
@@ -239,13 +249,17 @@ function Suggestion({ s, pid, chat, onDraft, onError }: {
         return <Button kind="secondary" data-testid="suggestion-file-issue"
           onClick={() => { setIssueSeed({ project_id: pid, text: [s.title, s.text].filter(Boolean).join("\n\n") }); go({ name: "issues", project: pid }); }}>File issue</Button>;
       case "remember":
-        return <Button kind="secondary" onClick={() => onDraft({ intent: "remember", ask: s.text })} data-testid="suggestion-remember">Remember</Button>;
+        return <Button kind="secondary" onClick={() => draftIt({ intent: "remember", ask: s.text })} data-testid="suggestion-remember">Remember</Button>;
       case "send_to_coordinator":
-        return <Button kind="primary" onClick={() => onDraft()} data-testid="suggestion-send">Send to {l.role("coordinator")}</Button>;
+        return <Button kind="primary" onClick={() => draftIt()} data-testid="suggestion-send">Send to {l.role("coordinator")}</Button>;
     }
   })();
   return (
-    <SuggestionCard actions={done ? <StatePill state="done" label={done} /> : action}>{s.text}</SuggestionCard>
+    // Once pressed, the card says where its brief is instead of offering the button again.
+    <SuggestionCard actions={done ? <StatePill state="done" label={done} />
+      : pressed && briefing.drafting ? <StatePill state="busy" label="Drafting the brief…" testid="suggestion-state" />
+      : pressed && briefing.draft ? <StatePill state="done" label="Brief ready below: edit and send" testid="suggestion-state" />
+      : action}>{s.text}</SuggestionCard>
   );
 }
 
@@ -270,7 +284,9 @@ function SentBrief({ chat, brief, messages }: { chat: SideChat; brief: SideChatB
 const lines = (s: string) => s.split("\n").map((x) => x.replace(/^\s*[-*]\s*/, "").trim()).filter(Boolean);
 
 /** The brief the side chat drafted, editable, then sent with its intent. */
-function BriefDraft({ chatId, brief, onDone }: { chatId: string; brief: SideChatBrief; onDone: () => void }) {
+function BriefDraft({ pid, chatId, brief, onDone }: { pid: string; chatId: string; brief: SideChatBrief; onDone: () => void }) {
+  const l = useLabels(pid);
+  const who = l.role("coordinator");
   const [intent, setIntent] = useState<BriefIntent>(brief.intent);
   const [ask, setAsk] = useState(brief.ask);
   const [because, setBecause] = useState(brief.because.join("\n"));
@@ -294,12 +310,14 @@ function BriefDraft({ chatId, brief, onDone }: { chatId: string; brief: SideChat
     setBusy(true);
     try { await api.withdrawBrief(chatId, brief.id); onDone(); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
+  // One brief, sent one of four ways: the fields are the same; only where it lands differs.
   const where: Record<BriefIntent, string> = {
-    do: "Waits for the coordinator's next turn.", context: "Goes to the coordinator's inbox; starts no turn.",
-    remember: "Proposed for Project memory; you review it in Memory.", decide: "Opens a decision in Needs you.",
+    do: `The ${who} acts on it at its next turn.`, context: `A note in the ${who}'s inbox; it starts no turn.`,
+    remember: "Proposed for Project memory; you review it in Memory.", decide: "Opens a decision for you in Needs you.",
   };
+  const sendWord: Record<BriefIntent, string> = { do: `Send to ${who}`, context: "Send as a note", remember: "Propose memory", decide: "Open decision" };
   return (
-    <BriefCard draft intent={intent} onIntent={setIntent} heading={brief.update ? "Update for the coordinator" : undefined}
+    <BriefCard draft intent={intent} heading={brief.update ? `Update for the ${who}` : `Brief for the ${who}`}
       note={brief.update ? "Only what changed since the last brief." : undefined}
       ask={<TextInput value={ask} onChange={(e) => setAsk(e.target.value)} aria-label="Ask" data-testid="brief-ask" />}
       because={<TextArea value={because} onChange={(e) => setBecause(e.target.value)} aria-label="Because, one fact per line" rows={3} data-testid="brief-because" />}
@@ -308,7 +326,10 @@ function BriefDraft({ chatId, brief, onDone }: { chatId: string; brief: SideChat
       footnote={err ? <span className="text-danger-fg" role="alert">{err}</span> : where[intent]}
       actions={<>
         <Button kind="quiet" disabled={busy} onClick={() => void discard()}>Discard</Button>
-        <Button kind="primary" disabled={busy || !ask.trim()} onClick={() => void send()} data-testid="brief-send">{INTENT_WORD[intent] === "Remember" ? "Propose" : "Send"}</Button>
+        <Select value={intent} onValueChange={(v) => setIntent(v as BriefIntent)} disabled={busy} aria-label="How to send it" testid="brief-intent" className="w-auto">
+          {BRIEF_INTENTS.map((i) => <option key={i.value} value={i.value}>{i.label}</option>)}
+        </Select>
+        <Button kind="primary" disabled={busy || !ask.trim()} onClick={() => void send()} data-testid="brief-send">{busy ? "Sending…" : sendWord[intent]}</Button>
       </>}>
       {intent === "decide" && (
         <div className="grid grid-cols-[84px_minmax(0,1fr)] items-start gap-2">
