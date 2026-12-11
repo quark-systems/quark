@@ -195,8 +195,16 @@ async fn repos_are_added_and_removed_after_creation() {
     assert!(clone.is_dir());
     assert_eq!(sources(&bare), ["app", "notes"]);
 
-    // Pushed, it is set aside and leaves project.yaml and the Project.
+    // Pushed, it is set aside and leaves project.yaml and the Project,
+    // even with a linked worktree that is no longer a git checkout.
     git(&clone, &["push", "-q", "origin", "HEAD:main"]);
+    let stale = dir.path().join("mg-upstream");
+    git(
+        &clone,
+        &["worktree", "add", "-q", "--detach", stale.to_str().unwrap()],
+    );
+    std::fs::remove_file(stale.join(".git")).unwrap();
+    std::fs::write(stale.join("leftover"), "x").unwrap();
     let (status, p) = call(&app, "DELETE", &format!("{uri}/notes"), None).await;
     assert_eq!(status, 200, "{p}");
     assert_eq!(
@@ -214,6 +222,15 @@ async fn repos_are_added_and_removed_after_creation() {
     // The coordinator's instructions no longer list it.
     assert!(!listed().contains("notes"), "{}", listed());
     assert!(listed().contains("- `app`: https://github.com/acme/app\n"));
+
+    // A clone that is not a git repo at all is set aside too.
+    let app_dir = workspace.join("repos/app");
+    std::fs::create_dir_all(&app_dir).unwrap();
+    std::fs::write(app_dir.join("README"), "x").unwrap();
+    let (status, p) = call(&app, "DELETE", &format!("{uri}/app"), None).await;
+    assert_eq!(status, 200, "{p}");
+    assert_eq!(p["repos"], json!([]));
+    assert!(!app_dir.exists());
 
     // A repo the Project does not have.
     let (status, _) = call(&app, "DELETE", &format!("{uri}/notes"), None).await;

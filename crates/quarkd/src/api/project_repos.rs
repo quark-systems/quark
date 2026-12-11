@@ -392,6 +392,13 @@ async fn unlanded(clone: &FsPath) -> Result<Vec<String>, ApiError> {
     }
     let mut found = Vec::new();
     for p in paths {
+        // A path git no longer treats as a checkout (a linked worktree whose
+        // `.git` was deleted, or a clone that is not a repo) holds no git
+        // work to lose, and the clone is set aside rather than deleted.
+        if !is_checkout(&p).await {
+            tracing::warn!(path = %p.display(), "not a git checkout; skipping its unlanded-work check");
+            continue;
+        }
         let mut work = quark_worktree::checks::landed_work(&p)
             .await
             .map_err(|e| ApiError::internal(format!("checking {}: {e}", p.display())))?;
@@ -440,6 +447,20 @@ async fn local_branch_commits(clone: &FsPath) -> Result<u32, ApiError> {
         .trim()
         .parse()
         .unwrap_or_default())
+}
+
+/// Whether `p` is the top of a git checkout (not merely inside one).
+async fn is_checkout(p: &FsPath) -> bool {
+    let Ok(out) = tokio::process::Command::new("git")
+        .arg("-C")
+        .arg(p)
+        .args(["rev-parse", "--show-toplevel"])
+        .output()
+        .await
+    else {
+        return false;
+    };
+    out.status.success() && same(FsPath::new(String::from_utf8_lossy(&out.stdout).trim()), p)
 }
 
 fn same(a: &FsPath, b: &FsPath) -> bool {
