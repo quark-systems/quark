@@ -6,6 +6,15 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Added
+
+- A hosted quarkd (`--hosted-listen`) can check an OIDC ID token on every request
+  (`--hosted-oidc-issuer`, `--hosted-oidc-audience`, optional `--hosted-oidc-email`), or be told
+  with `--hosted-trust-gateway` that the gateway in front does. With neither it now warns; a later
+  release refuses to start. See [Hosted listener](docs/engine/hosted-listener.md).
+
 ## 0.4.1
 
 ### Fixed
