@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { RouteView } from "./routes";
 import { resumeWorkspace, useCapabilities, useStore } from "./store";
-import { StatusBar } from "./shell/StatusBar";
+import { openRemotePanel, StatusBar } from "./shell/StatusBar";
 import { LeftList } from "./shell/LeftList";
 import { Dock, MOD } from "./shell/Dock";
 import { ShellDrawer, ShellToggle, toggleShellDrawer } from "./shell/ShellDrawer";
@@ -9,7 +9,7 @@ import { goNextAttention, useAttention } from "./shell/NextAttention";
 import { parseRoute, useRoute } from "./nav";
 import { Palette } from "./Palette";
 import { checkFirstRun } from "./firstRun";
-import { api, remoteConnection } from "./api";
+import { api, connectionKind, remoteConnection } from "./api";
 import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateStatus } from "./appUpdate";
 import { UpdateBannerView } from "./screens/Updates";
 import { Button } from "./ui";
@@ -77,19 +77,21 @@ export function App() {
 function AuthExpiredBar() {
   const authExpired = useStore((s) => s.authExpired);
   if (!authExpired) return null;
+  // A 401 is about this connection's credential: a Quark Cluster signs in again through
+  // Quark Cloud (no reload, which would not sign in); a hosted page through its gateway,
+  // whose sign-in runs on page load.
+  const cloud = connectionKind() === "cloud";
+  const name = remoteConnection()?.name ?? "this Quark Cluster";
   return (
     <div className="session-banner auth-expired" role="alert" data-testid="auth-expired-banner">
-      <span>You were signed out. Sign in again to reconnect.</span>
+      <span>{cloud ? `Signed out of Quark Cloud. Sign in to reach ${name}.` : "You were signed out. Sign in again to reconnect."}</span>
       <span className="spacer" />
       <Button
         kind="primary"
         data-testid="sign-in-again"
-        onClick={() => {
-          // Platform SSO triggers on page load; point to an explicit sign-in path if needed.
-          location.reload();
-        }}
+        onClick={() => { if (cloud) openRemotePanel(); else location.reload(); }}
       >
-        Sign in again
+        {cloud ? "Sign in to Quark Cloud" : "Sign in again"}
       </Button>
     </div>
   );

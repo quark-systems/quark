@@ -155,11 +155,26 @@ export function setRemoteConnection(conn: RemoteConnection | null, address?: str
   });
 }
 
+const SIGNED_OUT = /not signed in|signed out|sign in again/i;
+function signedOut(message: string): ApiError {
+  onAuthExpired?.();
+  return new ApiError(401, "not_signed_in", message);
+}
+
 /** A token for the current data plane, or null on a local daemon. */
 export async function remoteToken(fresh = false): Promise<string | null> {
   if (!remote) return null;
-  if (!tokenSource) throw new ApiError(401, "not_signed_in", "Sign in again to reach this data plane");
-  const t = await tokenSource(remote, fresh);
+  if (!tokenSource) throw signedOut("Sign in again to reach this data plane");
+  let t: DataPlaneToken;
+  try {
+    t = await tokenSource(remote, fresh);
+  } catch (e) {
+    // Quark Cloud refused the sign-in (revoked or expired refresh token): the connection's
+    // credential is gone, not the app's. Anything else (Quark Cloud unreachable) is passed on.
+    const msg = String((e as Error)?.message ?? e);
+    if (SIGNED_OUT.test(msg)) throw signedOut(msg);
+    throw e;
+  }
   if (t.address && t.address.replace(/\/$/, "") !== daemon) setDaemonUrl(t.address);
   return t.token;
 }
