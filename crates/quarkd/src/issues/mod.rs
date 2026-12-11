@@ -24,6 +24,7 @@ use quark_systems::{
 };
 
 pub mod github;
+pub mod migrate;
 
 use crate::beads::{Beads, BeadsError};
 use crate::credentials::Credentials;
@@ -45,6 +46,12 @@ pub enum IssueError {
     NotFound(String),
     #[error("{0}")]
     Invalid(String),
+}
+
+impl From<crate::store::StoreError> for IssueError {
+    fn from(e: crate::store::StoreError) -> Self {
+        IssueError::Failed(e.to_string())
+    }
 }
 
 impl From<BeadsError> for IssueError {

@@ -916,6 +916,7 @@ function addMemoryEntry(e) {
 const beadsStatus = new Map(); // project id -> BeadsStatus
 const beadsIssues = new Map(); // project id -> Map(issue id -> stored issue: Issue fields minus the computed ones, plus `related`, `comments`)
 const beadsMemories = new Map(); // project id -> BeadsMemory[]
+const issueTracking = new Map();
 const issueDrafts = new Map(); // draft id -> IssueDraft
 
 function beadsOf(pid) {
@@ -2499,6 +2500,34 @@ const server = http.createServer(async (req, res) => {
       b.last_sync = { at: now(), ok: true, message: on.map((x) => `${x.repository}: nothing to sync`).join("; ") };
       emit("beads.status", { ...b }, proj.id);
       return send(res, 200, b);
+    }
+  }
+  // Where each Project keeps its issues; built in unless it moved them.
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/issue-tracking(:check|:migrate)?$/))) {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    const pid = proj.id, op = r[2] ?? "";
+    const current = issueTracking.get(pid) ?? { provider: "builtin" };
+    const health = (t) => ({ ok: true, checked_at: now(), message: t.provider === "github" ? `Issues are kept in ${t.github.repository}.` : "Issues are kept in the Project's Beads database." });
+    if (!op && req.method === "GET") return send(res, 200, current);
+    if (op === ":check" && req.method === "POST") return send(res, 200, { ...current, health: health(current) });
+    if (op === ":migrate" && req.method === "POST") {
+      const body = await readJson(req);
+      const to = body?.to?.provider === "github"
+        ? { provider: "github", github: { repository: String(body.to.github?.repository ?? "").trim().replace(/\.git$/, "") } }
+        : { provider: "builtin" };
+      if (to.provider === "github" && !/^[\w.-]+\/[\w.-]+$/.test(to.github.repository)) return invalid(res, `"${to.github.repository}" is not a GitHub repository as owner/repo`);
+      if (JSON.stringify(to) === JSON.stringify(current)) return invalid(res, "the Project already keeps its issues there");
+      if (to.provider !== "builtin" && current.provider !== "builtin") return invalid(res, "move the issues to built-in tracking first, then to the other tracker");
+      const open = beadsOf(pid).state === "ready" ? [...issuesOf(pid).values()].filter((i) => i.status !== "closed" && i.issue_type !== "decision" && i.issue_type !== "gate") : [];
+      let n = 1;
+      const moved = open.map((i) => ({ from: i.id, to: body.dry_run ? null : `${(to.github?.repository ?? "").split("/")[1] ?? "issue"}#${n++}`, title: i.title, linked: false }));
+      if (!body.dry_run) {
+        for (const i of open) i.status = "closed";
+        issueTracking.set(pid, to);
+        beadsChanged(pid, "tracking");
+      }
+      return send(res, 200, { dry_run: !!body.dry_run, from: current.provider, to: to.provider, moved, links: 0, tasks: 0, switched: !body.dry_run });
     }
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/beads\/sync-rules$/)) && req.method === "PUT") {

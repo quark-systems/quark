@@ -122,6 +122,20 @@ impl IssueTracking {
         self.provider == IssueProviderKind::Builtin
     }
 
+    /// The settings as stored: only the chosen provider's, trimmed.
+    pub fn normalized(self) -> Self {
+        Self {
+            github: if self.provider == IssueProviderKind::Github {
+                self.github.map(|g| GithubTracker {
+                    repository: g.repository.trim().trim_end_matches(".git").to_string(),
+                })
+            } else {
+                None
+            },
+            ..self
+        }
+    }
+
     /// Checks that the settings name what the provider needs.
     pub fn validate(&self) -> Result<(), String> {
         match self.provider {
@@ -175,6 +189,49 @@ pub struct IssueTrackingStatus {
     /// Set by `:check`; absent until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<TrackerHealth>,
+}
+
+/// Move a Project's open issues to another tracker, once, and switch to
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueMigration {
+    /// Where the issues go.
+    pub to: IssueTracking,
+    /// Only say what would happen.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Also close the issues in an external tracker they leave. Issues
+    /// leaving the built-in Beads database are always closed there.
+    #[serde(default)]
+    pub close_source: bool,
+}
+
+/// One issue a migration moves.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MovedIssue {
+    /// Its id where it was.
+    pub from: String,
+    /// Its id where it went; absent in a dry run for one still to create.
+    pub to: Option<String>,
+    pub title: String,
+    /// It was already in the target (linked earlier), so nothing was
+    /// created.
+    pub linked: bool,
+}
+
+/// What a migration did, or would do in a dry run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueMigrationReport {
+    pub dry_run: bool,
+    pub from: IssueProviderKind,
+    pub to: IssueProviderKind,
+    pub moved: Vec<MovedIssue>,
+    /// "Waits for" links recreated in the target.
+    pub links: usize,
+    /// Tasks now pointing at the moved issues.
+    pub tasks: usize,
+    /// Whether the Project now keeps its issues in the target.
+    pub switched: bool,
 }
 
 #[cfg(test)]

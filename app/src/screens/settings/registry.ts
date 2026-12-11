@@ -49,7 +49,8 @@ export const SETTINGS: SettingDef[] = [
   { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
-  { id: "issue-sync", group: "repositories", title: "Issue sync", help: "Which GitHub repositories trade issues with the project's Beads database, and which way.", keywords: "github issues beads tracker sync" },
+  { id: "issue-tracking", group: "repositories", title: "Issue tracking", help: "Where the project's issues live: built in, or one GitHub repository. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
+  { id: "issue-sync", group: "repositories", title: "Issue sync (being retired)", help: "Older per-repository sync rules between Beads and GitHub. Issue tracking above replaces them.", keywords: "github issues beads tracker sync legacy rules" },
   { id: "github-token", group: "repositories", title: "GitHub token for worker hosts", help: "Workers on worker hosts clone, push and open pull requests with it. Kept in the Keychain, used by no other project.", keywords: "pat credential secret keychain auth push token" },
 
   { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },

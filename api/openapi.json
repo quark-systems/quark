@@ -5279,6 +5279,85 @@
         }
       }
     },
+    "/v1/projects/{id}/issue-tracking:migrate": {
+      "post": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Move the Project's open issues to another tracker, once, and switch to\nit. Built in → GitHub closes each bead with \"Moved to <url>\"; GitHub →\nbuilt in leaves the GitHub issues open unless `close_source`. Tasks\nlinked to a moved issue follow it. Decisions stay in Beads. Safe to run\nagain after a failure; `dry_run` only reports.",
+        "operationId": "migrate_issue_tracking",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueMigration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueMigrationReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`issues_failed`: the tracker refused a write; run it again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`issues_unavailable`: the tracker cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/issues": {
       "get": {
         "tags": [
@@ -15830,6 +15909,71 @@
           "related"
         ]
       },
+      "IssueMigration": {
+        "type": "object",
+        "description": "Move a Project's open issues to another tracker, once, and switch to\nit.",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "close_source": {
+            "type": "boolean",
+            "description": "Also close the issues in an external tracker they leave. Issues\nleaving the built-in Beads database are always closed there."
+          },
+          "dry_run": {
+            "type": "boolean",
+            "description": "Only say what would happen."
+          },
+          "to": {
+            "$ref": "#/components/schemas/IssueTracking",
+            "description": "Where the issues go."
+          }
+        }
+      },
+      "IssueMigrationReport": {
+        "type": "object",
+        "description": "What a migration did, or would do in a dry run.",
+        "required": [
+          "dry_run",
+          "from",
+          "to",
+          "moved",
+          "links",
+          "tasks",
+          "switched"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "from": {
+            "$ref": "#/components/schemas/IssueProviderKind"
+          },
+          "links": {
+            "type": "integer",
+            "description": "\"Waits for\" links recreated in the target.",
+            "minimum": 0
+          },
+          "moved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovedIssue"
+            }
+          },
+          "switched": {
+            "type": "boolean",
+            "description": "Whether the Project now keeps its issues in the target."
+          },
+          "tasks": {
+            "type": "integer",
+            "description": "Tasks now pointing at the moved issues.",
+            "minimum": 0
+          },
+          "to": {
+            "$ref": "#/components/schemas/IssueProviderKind"
+          }
+        }
+      },
       "IssuePatch": {
         "type": "object",
         "description": "A change to an issue. Absent fields stay as they are.",
@@ -16494,6 +16638,35 @@
               "null"
             ],
             "format": "double"
+          }
+        }
+      },
+      "MovedIssue": {
+        "type": "object",
+        "description": "One issue a migration moves.",
+        "required": [
+          "from",
+          "title",
+          "linked"
+        ],
+        "properties": {
+          "from": {
+            "type": "string",
+            "description": "Its id where it was."
+          },
+          "linked": {
+            "type": "boolean",
+            "description": "It was already in the target (linked earlier), so nothing was\ncreated."
+          },
+          "title": {
+            "type": "string"
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its id where it went; absent in a dry run for one still to create."
           }
         }
       },

@@ -1874,6 +1874,31 @@ test("issue sync: a new project has its own Beads with no sync, until a rule tur
   await expect(sync).toContainText("It is not synced with any issue tracker");
 });
 
+test("issue tracking: a project switches to GitHub Issues after a preview", async ({ page }) => {
+  await open(page, "#/");
+  const proj = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Tracker check", repos: [{ url: "git@github.com:acme/web.git" }], agent_config: { harness: "claude-code" } }),
+  })).json());
+  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  const row = page.getByTestId("setting-issue-tracking");
+  await expect(row.getByTestId("issue-tracking-current")).toContainText("Built in (Beads)");
+  await expect(page.getByTestId("issue-sync-retiring")).toBeVisible();
+
+  await row.getByRole("radio", { name: /GitHub Issues/ }).click();
+  await expect(row.getByLabel("GitHub repository")).toHaveValue("acme/web");
+  await row.getByTestId("issue-tracking-preview-button").click();
+  await expect(row.getByTestId("issue-tracking-preview")).toContainText("No open issues to move; the project switches to GitHub Issues.");
+  await expect(row.getByTestId("issue-tracking-move")).toHaveText("Switch");
+  await row.getByTestId("issue-tracking-move").click();
+  await expect(row.getByTestId("issue-tracking-current")).toContainText("GitHub Issues in acme/web");
+  await expect(row.getByTestId("issue-tracking-health")).toContainText("Issues are kept in acme/web");
+  await expect(page.getByTestId("issue-sync-off")).toBeVisible();
+
+  await open(page, `#/p/${proj.id}/issues`);
+  await expect(page.getByTestId("beads-strip")).toContainText("Issues in GitHub Issues · acme/web");
+});
+
 test("worker view: the project panel's edge drags wider, is remembered, and resets on double-click", async ({ page }) => {
   await open(page, "#/p/quark/work");
   await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();

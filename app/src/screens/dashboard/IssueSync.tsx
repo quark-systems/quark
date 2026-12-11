@@ -25,8 +25,15 @@ const comparable = (rules: Draft[]) => JSON.stringify(rules.map(({ id, repositor
 export function IssueSync({ project }: { project: Project }) {
   const pid = project.id;
   const beads = useStore((s) => s.beads[pid]);
+  const activity = useStore((s) => s.beadsActivity[pid] ?? 0);
+  const [external, setExternal] = useState<string | null>(null);
   useEffect(() => { void loadBeads(pid).catch(() => undefined); }, [pid]);
+  // Sync rules only run for built-in tracking; an external tracker is the issues' only home.
+  useEffect(() => {
+    void api.issueTracking(pid).then((t) => setExternal(t.provider === "github" ? `GitHub Issues in ${t.github?.repository ?? "?"}` : null), () => undefined);
+  }, [pid, activity]);
   if (!beads) return <p className="faint">Loading…</p>;
+  if (external) return <p className="faint" data-testid="issue-sync-off">Sync rules do not run while this project keeps its issues in {external}.</p>;
   if (beads.state !== "ready") return <NotReady b={beads} />;
   return <Rules key={pid} project={project} beads={beads} />;
 }
@@ -83,6 +90,10 @@ function Rules({ project, beads }: { project: Project; beads: BeadsStatus }) {
       <p className="faint">
         Issues and memory live in this project's own Beads database, outside its repos, and every agent works in it.{" "}
         {rules.length === 0 && "It is not synced with any issue tracker; nothing leaves Beads unless a rule below says so."}
+      </p>
+      <p className="faint" data-testid="issue-sync-retiring">
+        Sync rules are being retired in the next release. To work in GitHub Issues, switch Issue tracking above: the open
+        issues move there once and the project keeps them there, with no sync.
       </p>
       {rules.map((r) => (
         <div key={r.key} className="sync-rule" data-testid="sync-rule">
