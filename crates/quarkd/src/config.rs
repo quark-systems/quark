@@ -48,6 +48,8 @@ pub struct Config {
     pub web_dir: Option<PathBuf>,
     /// Run in hosted workspace mode (auto-enabled when `hosted_listen` is set).
     pub hosted: bool,
+    /// How the hosted listener checks its callers.
+    pub hosted_auth: crate::hosted_auth::HostedAuth,
     /// Individual feature overrides (`Some(true)` disables, `Some(false)` forces on,
     /// `None` follows the default for hosted vs desktop mode).
     pub disable_keychain: Option<bool>,
@@ -213,6 +215,7 @@ mod tests {
             hosted_listen: None,
             web_dir: None,
             hosted: false,
+            hosted_auth: Default::default(),
             disable_keychain: None,
             disable_sandbox: None,
             disable_updates: None,

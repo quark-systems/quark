@@ -326,6 +326,22 @@ struct ServeArgs {
     /// Run in hosted workspace mode (auto-enabled when `--hosted-listen` is set).
     #[arg(long, env = "QUARKD_HOSTED", default_value_t = false)]
     hosted: bool,
+    /// The gateway in front of `--hosted-listen` checks every caller, and
+    /// nothing else can reach the listener (docs/engine/hosted-listener.md).
+    #[arg(long, env = "QUARKD_HOSTED_TRUST_GATEWAY", default_value_t = false)]
+    hosted_trust_gateway: bool,
+    /// OIDC issuer whose ID tokens the hosted listener requires.
+    #[arg(long, env = "QUARKD_HOSTED_OIDC_ISSUER")]
+    hosted_oidc_issuer: Option<String>,
+    /// Accepted ID token audiences (the sign-in proxy's client id).
+    #[arg(long, env = "QUARKD_HOSTED_OIDC_AUDIENCE", value_delimiter = ',')]
+    hosted_oidc_audience: Vec<String>,
+    /// Header carrying the ID token [default: authorization, as `Bearer <token>`].
+    #[arg(long, env = "QUARKD_HOSTED_OIDC_HEADER")]
+    hosted_oidc_header: Option<String>,
+    /// Only these people (ID token `email`) may use the hosted listener.
+    #[arg(long, env = "QUARKD_HOSTED_OIDC_EMAIL", value_delimiter = ',')]
+    hosted_oidc_email: Vec<String>,
     /// Disable local Keychain secret storage (default: true when hosted or off macOS).
     #[arg(long, env = "QUARKD_DISABLE_KEYCHAIN")]
     disable_keychain: Option<bool>,
@@ -576,6 +592,13 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
         Command::Serve(args) => {
             let args = *args;
             let remote = args.remote()?;
+            let hosted_auth = quarkd::hosted_auth::HostedAuth::from_args(
+                args.hosted_trust_gateway,
+                args.hosted_oidc_issuer.clone(),
+                args.hosted_oidc_audience.clone(),
+                args.hosted_oidc_header.clone(),
+                args.hosted_oidc_email.clone(),
+            )?;
             let config = Config {
                 home: args.home.unwrap_or_else(config::default_home),
                 listen: args.listen,
@@ -588,6 +611,7 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                 hosted_listen: args.hosted_listen,
                 web_dir: args.web_dir,
                 hosted: args.hosted,
+                hosted_auth,
                 disable_keychain: args.disable_keychain,
                 disable_sandbox: args.disable_sandbox,
                 disable_updates: args.disable_updates,
