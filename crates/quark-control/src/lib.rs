@@ -27,6 +27,10 @@ pub const ACCESS_TTL: Duration = Duration::from_secs(15 * 60);
 pub const LOGIN_STATE_TTL: Duration = Duration::from_secs(10 * 60);
 /// From the callback to the app trading its code.
 pub const LOGIN_CODE_TTL: Duration = Duration::from_secs(2 * 60);
+/// From a device asking to sign in to a person approving it.
+pub const DEVICE_CODE_TTL: Duration = Duration::from_secs(10 * 60);
+/// How often a device polls, in seconds.
+pub const DEVICE_POLL_INTERVAL: u64 = 5;
 pub const INVITATION_TTL: Duration = Duration::from_secs(7 * 24 * 3600);
 
 /// Everything a request handler needs.

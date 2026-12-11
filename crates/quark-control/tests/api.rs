@@ -802,3 +802,126 @@ async fn an_org_links_its_github_installation_and_its_core_takes_tokens() {
         StatusCode::CONFLICT
     );
 }
+
+#[tokio::test]
+async fn a_device_signs_in_when_someone_signed_in_approves_its_code() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let me = sign_in(&r, &person()).await;
+    let session = me["access_token"].as_str().unwrap();
+
+    // The CLI asks; it shows the user code and polls with the device code.
+    let (s, start, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device",
+        None,
+        Some(json!({"device": "Quark CLI on build-box"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{start}");
+    let device_code = start["device_code"].as_str().unwrap().to_string();
+    let user_code = start["user_code"].as_str().unwrap().to_string();
+    assert_eq!(user_code.len(), 9);
+    assert_eq!(start["interval"], 5);
+    assert!(start["verification_uri_complete"]
+        .as_str()
+        .unwrap()
+        .starts_with("quark://device?control=https%3A%2F%2Fcp.test&code="));
+    let poll = || {
+        call(
+            &r,
+            "POST",
+            "/v1/auth/device/token",
+            None,
+            Some(json!({"device_code": device_code})),
+        )
+    };
+    let (s, v, _) = poll().await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "authorization_pending");
+
+    // Looking up and approving need a signed-in person.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/approve",
+        None,
+        Some(json!({"user_code": user_code})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    // The person sees which device they are signing in, however they typed the code.
+    let typed = user_code.to_lowercase().replace('-', " ");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/lookup",
+        Some(session),
+        Some(json!({"user_code": typed})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["device"], "Quark CLI on build-box");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/approve",
+        Some(session),
+        Some(json!({"user_code": user_code})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    // A code is approved once.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/approve",
+        Some(session),
+        Some(json!({"user_code": user_code})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // The device gets its own sign-in, as the approver, once.
+    let (s, t, _) = poll().await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["user"]["id"], me["user"]["id"]);
+    assert_ne!(t["refresh_token"], me["refresh_token"]);
+    let (s, v, _) = poll().await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(v["error"]["code"], "expired_token");
+
+    // Its sign-in is separate: signing it out leaves the approver's working.
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/logout",
+        None,
+        Some(json!({"refresh_token": t["refresh_token"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": me["refresh_token"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A bad code is refused plainly.
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/lookup",
+        Some(session),
+        Some(json!({"user_code": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+}

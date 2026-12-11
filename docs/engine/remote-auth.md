@@ -69,6 +69,16 @@ Every core route names the action it needs. A route that names none is refused.
 3. Refreshing returns a 15-minute `session` token for the control plane's own API (orgs, members, data planes). The app trades it for a 15-minute `user` token for one data plane (`POST /v1/tokens`) and calls that core with it.
 4. A core that is down or asleep does not affect sign-in; the app reports it and the control plane can wake it.
 
+### A device signs in from another client
+
+A client that cannot run the browser sign-in itself (the CLI on a build box, the iOS app) uses the device grant (RFC 8628):
+
+1. It calls `POST /v1/auth/device` with its name and gets a long `device_code`, a short `user_code` (`BCDF-GHJK`, 10 minutes) and `verification_uri_complete` (`quark://device?control=…&code=…`, for a QR code).
+2. A person signed in on another client types or scans the code. That client calls `POST /v1/auth/device/lookup` to show which device is asking, then `POST /v1/auth/device/approve`. Both need their session token.
+3. The new client polls `POST /v1/auth/device/token` every `interval` seconds. It gets `authorization_pending` until the code is approved, then its own token pair once, as the approver, in a new token family (signing it out leaves the approver's sign-in alone), then `expired_token`.
+
+Both codes are stored only as hashes. A user code only names a pending sign-in, and approving it needs a signed-in person.
+
 ### A core registers and heartbeats
 
 1. The control plane creates a data plane with a one-time **registration code**, written once to the data plane's secret path and then forgotten by the control plane (it stores only a hash).

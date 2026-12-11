@@ -14,9 +14,23 @@ use crate::secret;
 const MIGRATIONS: &[(&str, &str)] = &[
     ("001_initial", include_str!("../migrations/001_initial.sql")),
     ("002_github", include_str!("../migrations/002_github.sql")),
+    (
+        "003_device_codes",
+        include_str!("../migrations/003_device_codes.sql"),
+    ),
 ];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
+
+/// What polling a device code finds.
+pub enum DevicePoll {
+    /// Not approved yet.
+    Pending,
+    /// Approved: the device gets a sign-in for this person.
+    Approved { user_id: String, device: String },
+    /// Expired, spent or never issued.
+    Unknown,
+}
 
 #[derive(Clone)]
 pub struct Db {
@@ -332,6 +346,95 @@ impl Db {
             )
             .await?;
         Ok(row.map(|r| (r.get(0), r.get(1), r.get(2))))
+    }
+
+    // ---- device sign-in (RFC 8628) -------------------------------------
+
+    pub async fn put_device_code(
+        &self,
+        device_hash: &str,
+        user_hash: &str,
+        device: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<()> {
+        let c = self.conn().await?;
+        c.execute("DELETE FROM device_codes WHERE expires_at < now()", &[])
+            .await?;
+        c.execute(
+            "INSERT INTO device_codes (device_hash, user_hash, device, expires_at)
+             VALUES ($1, $2, $3, $4)",
+            &[&device_hash, &user_hash, &device, &expires_at],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// The device waiting on an unexpired, unapproved user code, and how
+    /// long it has left.
+    pub async fn pending_device(
+        &self,
+        user_hash: &str,
+    ) -> anyhow::Result<Option<(String, OffsetDateTime)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT device, expires_at FROM device_codes
+                 WHERE user_hash = $1 AND user_id IS NULL AND expires_at > now()",
+                &[&user_hash],
+            )
+            .await?;
+        Ok(row.map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// Approves a pending user code for `user_id`; returns the device's name.
+    pub async fn approve_device(
+        &self,
+        user_hash: &str,
+        user_id: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "UPDATE device_codes SET user_id = $2, approved_at = now()
+                 WHERE user_hash = $1 AND user_id IS NULL AND expires_at > now()
+                 RETURNING device",
+                &[&user_hash, &user_id],
+            )
+            .await?;
+        Ok(row.map(|r| r.get(0)))
+    }
+
+    /// Where a device code stands; an approved one is spent by this call.
+    pub async fn take_device_code(&self, device_hash: &str) -> anyhow::Result<DevicePoll> {
+        let c = self.conn().await?;
+        if let Some(r) = c
+            .query_opt(
+                "DELETE FROM device_codes
+                 WHERE device_hash = $1 AND user_id IS NOT NULL AND expires_at > now()
+                 RETURNING user_id, device",
+                &[&device_hash],
+            )
+            .await?
+        {
+            return Ok(DevicePoll::Approved {
+                user_id: r.get(0),
+                device: r.get(1),
+            });
+        }
+        let pending = c
+            .query_opt(
+                "SELECT 1 FROM device_codes WHERE device_hash = $1 AND expires_at > now()",
+                &[&device_hash],
+            )
+            .await?
+            .is_some();
+        Ok(if pending {
+            DevicePoll::Pending
+        } else {
+            DevicePoll::Unknown
+        })
     }
 
     // ---- refresh tokens -------------------------------------------------
