@@ -6,7 +6,7 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.5.0-beta.1
 
 ### Added
 
@@ -68,6 +68,50 @@ page lists every merged pull request.
   with `--hosted-trust-gateway` that the gateway in front does. With neither it now warns; a later
   release refuses to start. See [Hosted listener](docs/engine/hosted-listener.md).
 
+- **Client connections.** Each window can work against this computer's quarkd, a hosted
+  quarkd or a Quark Cluster through Quark Cloud. The status bar holds one connection switcher
+  (this computer's daemons, then each Quark Cloud's Clusters, asleep or signed out shown), and
+  New window opens a second window on its own connection. The desktop app, QuarkBar and the CLI
+  share one connection list (new `quark-client` crate and QuarkKit store, secrets in the login
+  Keychain). Drafts, panels and other client state are kept per connection, and a Cluster's
+  expired sign-in asks again on a 401. QuarkBar lists signed-in Clusters with what waits on you;
+  clicking one opens it in its own window.
+- Device sign-in for clients with no browser (RFC 8628): `quarkd connections sign-in` shows a
+  code to approve in the app's Quark Cloud panel (Sign in another device, or a `quark://device`
+  link). `quarkd connections list`, `sign-out` and `check` round out the CLI.
+- Every backend advertises its capabilities on `/v1/health` (`shells`, `local_paths`,
+  `secrets`), and the app hides what a connection does not serve: a Quark Cluster has no
+  terminal drawer, local Open in apps or updates. A hosted workspace mode handles sign-in
+  expiry (401) and sleeping workspaces (503, woken with `X-Quark-Wake`). The project header gets
+  an Open button for VSCodium or Finder.
+- Project shells (the terminal drawer, Ctrl+\`) run in the PTY supervisor, belong to a Project
+  (`/v1/projects/{id}/shells`) and stream on their own WebSocket outside the event log.
+- Side chats can run read-only `git` and `gh` commands (log, show, diff, `gh pr view/diff/checks`
+  and similar) in the project workspace, so they can read PR diffs and history. Writing stays
+  denied.
+- Issue drafting in the New issue drawer runs in a hidden side chat instead of the coordinator's
+  main conversation.
+- Dispatch rules editor: each rule is one row, with ordered candidates as a chain of chips or
+  quota-balanced ones as a pool; a chip opens a popover with harness, model picker, effort,
+  account and quota floor. `GET /v1/harnesses/{id}/models` lists each harness's models from
+  every enabled account.
+- Quark Cluster groundwork: token accounts (a harness account that signs in with a kept token),
+  installation tokens from the Quark GitHub App, cloud commits authored as the Project's
+  accountable owner (`PUT /v1/projects/{id}/owner`, else the App's bot), a data volume that
+  outlives the core, workers placed only on worker hosts, and Hosts showing each worker on the
+  host it runs on.
+- The status bar shows workers running and queued, the account with the least quota left, and
+  the quarkd version; "engine native" is gone.
+- CONTRIBUTING.md, Developer Certificate of Origin sign-off check on pull requests, code of
+  conduct and security policy.
+
+### Changed
+
+- The app says Quark Cloud and Quark Cluster for the remote deployment. In the cloud, the update
+  banner says the update is this computer's.
+- Side chat briefs show a Drafting card at once, and how a brief is sent is one choice beside
+  Send.
+
 ### Deprecated
 
 - Per-repository issue sync rules (Settings › Issue sync) are being retired in the next release
@@ -91,6 +135,14 @@ page lists every merged pull request.
   rebuild. It moves the old one aside, starts a fresh one of its own build for every new
   worker and shell, keeps the old one's running sessions reachable, and stops it once nothing
   runs in it.
+
+- A done task's issue closes even when an open issue still blocks it, and one refused close no
+  longer stops the Project's other task issues.
+- Removing a repository skips checkouts git no longer knows instead of failing with a 500.
+- New project lists repositories on a Quark Cluster, where the GitHub App token cannot call
+  `user/repos`.
+- Effort choices in the candidate editor read whole instead of cutting off.
+- Status bar icons keep their size instead of squeezing into dots in WebKit.
 
 ## 0.4.1
 
