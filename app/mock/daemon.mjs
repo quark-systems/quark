@@ -2505,7 +2505,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   // Where each Project keeps its issues; built in unless it moved them.
-  if ((r = m(/^\/v1\/projects\/([^/]+)\/issue-tracking(:check|:migrate)?$/))) {
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/issue-tracking(:check|:migrate|:hook)?$/))) {
     const proj = projects.get(decodeURIComponent(r[1]));
     if (!proj) return notFound(res);
     const pid = proj.id, op = r[2] ?? "";
@@ -2536,6 +2536,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (!op && req.method === "GET") return send(res, 200, current);
     if (op === ":check" && req.method === "POST") return send(res, 200, { ...current, health: health(current) });
+    if (op === ":hook" && req.method === "POST") {
+      if (current.provider === "builtin") return send(res, 409, { error: { code: "builtin", message: "the Project keeps its issues in Beads; webhooks are for an external tracker" } });
+      const path = `/v1/hooks/issues/${pid}`;
+      const secret = [...Array(64)].map(() => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+      const how = current.provider === "github" ? `In ${current.github.repository} › Settings › Webhooks, add a webhook to <this Cluster's address>${path} with content type application/json, this secret, and the Issues, Issue comments and Sub-issues events.`
+        : current.provider === "jira" ? `In Jira › Settings › System › WebHooks, create a webhook to <this Cluster's address>${path} with this secret, the JQL \`project = ${current.jira.project}\`, and the Issue, Comment and Issue link events.`
+        : `In Linear › Settings › API › Webhooks, add a webhook to <this Cluster's address>${path} for the ${current.linear.team} team with the Issues and Comments resource types, then set its signing secret to this one.`;
+      return send(res, 200, { path, secret, how });
+    }
     if (op === ":migrate" && req.method === "POST") {
       const body = await readJson(req);
       const to = parse(body?.to);

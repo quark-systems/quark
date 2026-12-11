@@ -1952,6 +1952,11 @@ test("issue tracking: a project moves to a Linear team with its API key", async 
   await expect(row.getByTestId("issue-tracking-preview")).toContainText("the project switches to Linear");
   await row.getByTestId("issue-tracking-move").click();
   await expect(row.getByTestId("issue-tracking-current")).toContainText("Linear team ENG");
+  await row.getByText("Webhook", { exact: true }).click();
+  await row.getByTestId("issue-tracking-webhook-make").click();
+  await expect(row.getByTestId("issue-tracking-webhook-path")).toHaveValue(`/v1/hooks/issues/${proj.id}`);
+  await expect(row.getByTestId("issue-tracking-webhook-secret")).toHaveValue(/^[0-9a-f]{64}$/);
+  await expect(row.getByTestId("issue-tracking-webhook-how")).toContainText("ENG team");
 
   await open(page, `#/p/${proj.id}/issues`);
   await expect(page.getByTestId("beads-strip")).toContainText("Issues in Linear team ENG");

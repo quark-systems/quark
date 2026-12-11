@@ -19,6 +19,7 @@ mod events;
 mod firstmate_import;
 mod harnesses;
 mod hosts;
+mod issue_hooks;
 mod lifecycle;
 mod memory;
 mod memory_triage;
@@ -57,6 +58,8 @@ use crate::store::Store;
 
 pub use decision_beads::{reconcile as reconcile_decision_beads, spawn as spawn_decision_beads};
 pub use error::ApiError;
+pub use issue_hooks::spawn_poller as spawn_issue_poller;
+pub use issue_hooks::HOOK_PATH as ISSUE_HOOK_PATH;
 pub use memory_triage::spawn as spawn_memory_triage;
 pub use openapi::ApiDoc;
 pub use task_issues::spawn as spawn_task_issues;
@@ -227,6 +230,10 @@ const MODULES: &[Module] = &[
     Module {
         router: credentials::router,
         openapi: <credentials::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: issue_hooks::router,
+        openapi: <issue_hooks::Api as OpenApi>::openapi,
     },
     Module {
         router: side_chats::router,

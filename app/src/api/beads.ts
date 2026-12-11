@@ -138,6 +138,8 @@ export interface MovedIssue {
   /** Already in the target from an earlier move or sync; nothing is created. */
   linked: boolean;
 }
+/** A tracker webhook: its path on this quarkd's public address, its signing secret, and setup steps. */
+export interface IssueHook { path: string; secret: string; how: string }
 export interface IssueMigrationReport {
   dry_run: boolean; from: IssueProviderKind; to: IssueProviderKind;
   moved: MovedIssue[];
@@ -205,6 +207,8 @@ export const beadsApi = {
     req<IssueTrackingStatus>("PUT", `/v1/projects/${enc(pid)}/issue-tracking`, tracking),
   checkIssueTracking: (pid: string) =>
     req<IssueTrackingStatus>("POST", `/v1/projects/${enc(pid)}/issue-tracking:check`),
+  /** A new webhook secret for the Project's tracker (replaces the old one) and how to set it up. */
+  makeIssueHook: (pid: string) => req<IssueHook>("POST", `/v1/projects/${enc(pid)}/issue-tracking:hook`),
   /** Moves the open issues to `to` and switches to it; safe to run again after a failure. */
   migrateIssueTracking: (pid: string, m: IssueMigration) =>
     req<IssueMigrationReport>("POST", `/v1/projects/${enc(pid)}/issue-tracking:migrate`, m),

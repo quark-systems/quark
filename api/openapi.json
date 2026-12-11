@@ -2449,6 +2449,57 @@
         }
       }
     },
+    "/v1/hooks/issues/{project}": {
+      "post": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "A webhook from the Project's tracker: something changed there. Signed\nwith the Project's hook secret; needs no sign-in.",
+        "operationId": "tracker_hook",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "description": "The tracker's own event",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Heard: clients read the issues again"
+          },
+          "404": {
+            "description": "No hook here, or the signature is not the Project's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/hosts": {
       "get": {
         "tags": [
@@ -5268,6 +5319,56 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/issue-tracking:hook": {
+      "post": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Make a new webhook secret for the Project's tracker (replacing any\nearlier one) and say where the tracker should send its webhooks.",
+        "operationId": "make_hook",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueHook"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`builtin`: the Project keeps its issues in Beads",
             "content": {
               "application/json": {
                 "schema": {
@@ -16079,6 +16180,28 @@
           "accepted",
           "discarded"
         ]
+      },
+      "IssueHook": {
+        "type": "object",
+        "description": "Where the Project's tracker sends its webhooks, and the secret that\nsigns them. The secret shows only here, once; making a new one replaces\nthe old.",
+        "required": [
+          "path",
+          "secret",
+          "how"
+        ],
+        "properties": {
+          "how": {
+            "type": "string",
+            "description": "What to set up in the tracker."
+          },
+          "path": {
+            "type": "string",
+            "description": "The path on this quarkd's public address, as\n`/v1/hooks/issues/{project}`."
+          },
+          "secret": {
+            "type": "string"
+          }
+        }
       },
       "IssueLink": {
         "type": "object",

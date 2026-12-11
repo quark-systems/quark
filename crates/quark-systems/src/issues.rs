@@ -359,6 +359,19 @@ pub struct TrackerHealth {
     pub checked_at: String,
 }
 
+/// Where the Project's tracker sends its webhooks, and the secret that
+/// signs them. The secret shows only here, once; making a new one replaces
+/// the old.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueHook {
+    /// The path on this quarkd's public address, as
+    /// `/v1/hooks/issues/{project}`.
+    pub path: String,
+    pub secret: String,
+    /// What to set up in the tracker.
+    pub how: String,
+}
+
 /// A Project's issue tracking with whether its tracker works.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct IssueTrackingStatus {

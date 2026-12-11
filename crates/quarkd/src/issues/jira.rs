@@ -669,6 +669,10 @@ pub fn text_of(doc: &Value) -> String {
 
 #[async_trait]
 impl IssueProvider for JiraIssues {
+    fn forget(&self) {
+        self.forget_listing();
+    }
+
     fn kind(&self) -> IssueProviderKind {
         IssueProviderKind::Jira
     }

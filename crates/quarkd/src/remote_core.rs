@@ -333,6 +333,7 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
     let path = req.uri().path().to_string();
     if req.method() == Method::OPTIONS
         || (req.method() == Method::GET && OPEN.contains(&path.as_str()))
+        || (req.method() == Method::POST && path.starts_with(crate::api::ISSUE_HOOK_PATH))
     {
         return next.run(req).await;
     }

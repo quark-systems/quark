@@ -478,6 +478,10 @@ struct GhComment {
 
 #[async_trait]
 impl IssueProvider for GithubIssues {
+    fn forget(&self) {
+        forget_listing(&self.api, &self.repository);
+    }
+
     fn kind(&self) -> IssueProviderKind {
         IssueProviderKind::Github
     }
