@@ -19,15 +19,26 @@ export function hasEffort(harness: string | undefined): boolean {
   return !harness || !PICKS_ITS_OWN.has(harness);
 }
 
-/** The agent in one line: "Claude Code · opus · high". Blanks say the harness picks; `effort`
- * is null for a harness with no effort to choose. */
+/** The agent in one line: "Claude Code · opus · high". The model is the one the session log
+ * shows running, when that is not the one chosen (Kiro falls back to another model for the rest
+ * of a session after a refusal); blanks say the harness picks; `effort` is null for a harness
+ * with no effort to choose. */
 export function agentLine(c: CoordinatorContext): { harness: string; model: string; effort: string | null } {
   const a = c.agent_config;
   return {
     harness: a ? harnessMark(a.harness).name : "Unknown harness",
-    model: a?.model ?? c.model_seen ?? "default model",
+    model: c.model_seen ?? a?.model ?? "default model",
     effort: !hasEffort(a?.harness) ? null : a?.effort ? `${a.effort} effort` : "default effort",
   };
+}
+
+/** "Running claude-opus-4.8, not the chosen claude-opus-5.5: …" when the session runs a model other than the chosen one; null when
+ * it runs the chosen one, or only spells it out (`opus` running as `claude-opus-5-5`). */
+export function modelNote(c: CoordinatorContext): string | null {
+  const chosen = c.agent_config?.model;
+  const seen = c.model_seen;
+  if (!chosen || !seen || seen.includes(chosen)) return null;
+  return `Running ${seen}, not the chosen ${chosen}: the harness switched models in this conversation (Kiro does after a refusal). Kiro coordinators go back to the chosen model when they next start.`;
 }
 
 /** The agent's parts that apply, joined with `sep`. */

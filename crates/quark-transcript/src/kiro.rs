@@ -199,11 +199,65 @@ pub(crate) fn session_model(log: &std::path::Path) -> Option<String> {
     })
 }
 
+/// Drop the `modelFallback` records from a Kiro session log, returning how
+/// many there were. After a refusal Kiro moves the conversation to another
+/// model for the rest of its session and records that as
+/// `{"payload":{"type":"session_metadata","key":"modelFallback",…}}`; an
+/// interactive `kiro-cli chat --resume --model X` replays the record and runs
+/// on the fallback model, not X (Kiro 3.10.2). Without the record, `--model`
+/// wins. Call it only while no Kiro process has the session open.
+pub fn drop_model_fallbacks(log: &std::path::Path) -> std::io::Result<usize> {
+    let text = std::fs::read_to_string(log)?;
+    let mut kept = String::with_capacity(text.len());
+    let mut dropped = 0;
+    for line in text.split_inclusive('\n') {
+        if is_model_fallback(line) {
+            dropped += 1;
+        } else {
+            kept.push_str(line);
+        }
+    }
+    if dropped > 0 {
+        let tmp = log.with_extension("jsonl.quark-tmp");
+        std::fs::write(&tmp, kept)?;
+        std::fs::rename(&tmp, log)?;
+    }
+    Ok(dropped)
+}
+
+fn is_model_fallback(line: &str) -> bool {
+    // Cheap test first: the log runs to megabytes of other records.
+    if !line.contains("modelFallback") {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line) else {
+        return false;
+    };
+    let p = &v["payload"];
+    p["type"] == "session_metadata" && p["key"] == "modelFallback"
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn drops_only_the_model_fallback_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("messages.jsonl");
+        let fallback = r#"{"id":"f","payload":{"type":"session_metadata","key":"modelFallback","value":{"from":"claude-opus-5.5","to":"claude-opus-4.8","scope":"session","trigger":"refusal"}}}"#;
+        let said = r#"{"id":"a","payload":{"type":"assistant","content":"the modelFallback key"}}"#;
+        let usage = r#"{"id":"u","payload":{"type":"session_metadata","key":"contextUsage","value":{"usagePercentage":4}}}"#;
+        std::fs::write(&log, format!("{said}\n{fallback}\n{usage}\n")).unwrap();
+        assert_eq!(drop_model_fallbacks(&log).unwrap(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&log).unwrap(),
+            format!("{said}\n{usage}\n")
+        );
+        assert_eq!(drop_model_fallbacks(&log).unwrap(), 0);
+    }
 
     #[test]
     fn reads_a_steering_message_as_the_message_and_drops_its_report() {

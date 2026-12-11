@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { CoordinatorContext, CoordinatorSwitch } from "./api";
-import { agentLine, agentParts, compactingNow, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "./coordinatorContext";
+import { agentLine, agentParts, compactingNow, modelNote, compactionLine, contextLine, fullness, switching, switchLine, tokens } from "./coordinatorContext";
 
 const ctx = (c: Partial<CoordinatorContext> = {}): CoordinatorContext => ({
   coordinator_id: "p",
@@ -22,6 +22,13 @@ describe("coordinator context", () => {
     const a = agentLine(ctx({ agent_config: { harness: "claude-code" }, model_seen: "claude-opus-5-5" }));
     expect(a.model).toBe("claude-opus-5-5");
     expect(a.effort).toBe("default effort");
+  });
+  it("names the model the session runs when the harness switched away from the chosen one", () => {
+    const kiro = ctx({ agent_config: { harness: "kiro", model: "claude-opus-5.5", effort: "medium" }, model_seen: "claude-opus-4.8" });
+    expect(agentParts(kiro, " · ")).toBe("Kiro CLI · claude-opus-4.8 · medium effort");
+    expect(modelNote(kiro)).toMatch(/^Running claude-opus-4.8, not the chosen claude-opus-5.5/);
+    expect(modelNote(ctx({ model_seen: "claude-opus-5-5" }))).toBeNull();
+    expect(modelNote(ctx())).toBeNull();
   });
   it("names a harness that picks its own model by what it used, with no effort", () => {
     const bob = ctx({ agent_config: { harness: "bob" }, model_seen: "premium-ide", window_tokens: 270_000 });
