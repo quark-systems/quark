@@ -24,6 +24,7 @@ use quark_systems::{
 };
 
 pub mod github;
+pub mod jira;
 pub mod migrate;
 
 use crate::beads::{Beads, BeadsError};
@@ -178,8 +179,8 @@ impl Issues {
         project_id: &str,
         tracking: &IssueTracking,
     ) -> Box<dyn IssueProvider> {
-        match (tracking.provider, &tracking.github) {
-            (IssueProviderKind::Github, Some(g)) => Box::new(github::GithubIssues::new(
+        match (tracking.provider, &tracking.github, &tracking.jira) {
+            (IssueProviderKind::Github, Some(g), _) => Box::new(github::GithubIssues::new(
                 github::api_base(),
                 g.repository.clone(),
                 Arc::new(ProjectGithubToken {
@@ -187,6 +188,7 @@ impl Issues {
                     project_id: project_id.to_string(),
                 }),
             )),
+            (IssueProviderKind::Jira, _, Some(j)) => Box::new(self.jira(project_id, j)),
             _ => Box::new(Builtin {
                 beads: self.beads.clone(),
                 store: self.store.clone(),
@@ -208,8 +210,9 @@ impl Issues {
         project_id: &str,
         tracking: &IssueTracking,
     ) -> Result<String, IssueError> {
-        match (tracking.provider, &tracking.github) {
-            (IssueProviderKind::Github, Some(g)) => {
+        match (tracking.provider, &tracking.github, &tracking.jira) {
+            (IssueProviderKind::Jira, _, Some(j)) => self.jira(project_id, j).check().await,
+            (IssueProviderKind::Github, Some(g), _) => {
                 github::GithubIssues::new(
                     github::api_base(),
                     g.repository.clone(),
@@ -233,6 +236,16 @@ impl Issues {
                 }
             }
         }
+    }
+
+    fn jira(&self, project_id: &str, j: &quark_systems::JiraTracker) -> jira::JiraIssues {
+        jira::JiraIssues::new(
+            j,
+            Arc::new(ProjectJiraToken {
+                credentials: self.credentials.clone(),
+                project_id: project_id.to_string(),
+            }),
+        )
     }
 
     /// Authorship for a write the Project's coordinator makes: the
@@ -287,6 +300,28 @@ impl github::TokenSource for ProjectGithubToken {
             }
         }
         crate::beads::github_token().await
+    }
+}
+
+/// A Project's Jira API token: its own kept one (Keychain), else
+/// `JIRA_API_TOKEN`.
+struct ProjectJiraToken {
+    credentials: Option<Arc<Credentials>>,
+    project_id: String,
+}
+
+#[async_trait]
+impl github::TokenSource for ProjectJiraToken {
+    async fn token(&self) -> Option<String> {
+        if let Some(c) = &self.credentials {
+            if let Some(t) = c.jira_token(&self.project_id).await {
+                return Some(t);
+            }
+        }
+        std::env::var("JIRA_API_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
     }
 }
 

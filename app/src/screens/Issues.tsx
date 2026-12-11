@@ -14,6 +14,7 @@ import {
 } from "../issues";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
+import { describe } from "./dashboard/IssueTracking";
 import { CoordinatorChat } from "./ProjectBoard";
 import { IssueDraftDrawer } from "./IssueDraftDrawer";
 import "./issues.css";
@@ -184,13 +185,13 @@ function BeadsStrip({ b, onNew }: { b: BeadsStatus; onNew: () => void }) {
   const activity = useStore((s) => s.beadsActivity[b.project_id] ?? 0);
   const [tracker, setTracker] = useState<string | null>(null);
   useEffect(() => {
-    void api.issueTracking(b.project_id).then((t) => setTracker(t.provider === "github" ? (t.github?.repository ?? null) : null), () => undefined);
+    void api.issueTracking(b.project_id).then((t) => setTracker(t.provider === "builtin" ? null : describe(t)), () => undefined);
   }, [b.project_id, activity]);
   if (tracker) {
     return (
       <div className="beads-strip" data-testid="beads-strip">
         <span className="beads-dot ok" aria-hidden="true" />
-        <span className="grow">Issues in GitHub Issues · {tracker} · decisions stay in Beads</span>
+        <span className="grow">Issues in {tracker} · decisions stay in Beads</span>
         <a className="btn" href={href({ name: "settings", project: b.project_id, group: "repositories", setting: "issue-tracking" })} data-testid="issue-tracking-settings">Tracker settings</a>
         <button type="button" className="btn primary" onClick={onNew} title="New issue (n)">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>

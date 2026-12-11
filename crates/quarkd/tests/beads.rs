@@ -1249,3 +1249,69 @@ async fn a_project_tracks_its_issues_in_github() {
     let (status, e) = call(&h.app, "POST", &migrate, Some(to_github)).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{e}");
 }
+
+/// A tiny Jira Cloud: project QRK with no issues.
+async fn jira() -> String {
+    use axum::routing::get;
+    let have = json!({"havePermission": true});
+    let perms = json!({"permissions": {
+        "CREATE_ISSUES": have, "EDIT_ISSUES": have, "TRANSITION_ISSUES": have,
+        "LINK_ISSUES": have, "ADD_COMMENTS": have
+    }});
+    let app = Router::new()
+        .route(
+            "/rest/api/3/myself",
+            get(|| async { axum::Json(json!({"accountId": "a1"})) }),
+        )
+        .route(
+            "/rest/api/3/project/QRK",
+            get(|| async { axum::Json(json!({"key": "QRK", "name": "Quark"})) }),
+        )
+        .route(
+            "/rest/api/3/mypermissions",
+            get(move || {
+                let perms = perms.clone();
+                async move { axum::Json(perms) }
+            }),
+        )
+        .route(
+            "/rest/api/3/search/jql",
+            get(|| async { axum::Json(json!({"issues": [], "isLast": true})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+/// A Project keeps its issues in a Jira project: the site, key and account
+/// are checked, and a status mapping can change later without a move.
+#[tokio::test]
+async fn a_project_tracks_its_issues_in_jira() {
+    let site = jira().await;
+    // SAFETY: the only test in this binary that reads it.
+    unsafe { std::env::set_var("JIRA_API_TOKEN", "tok") };
+    let h = harness_with(false);
+    let pid = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/issue-tracking");
+    let to = |key: &str, statuses: Value| json!({"provider": "jira", "jira": {"site": format!("{site}/"), "project": key, "email": "m@acme.io", "statuses": statuses}});
+    let (status, e) = call(&h.app, "PUT", &uri, Some(to("NOPE", json!({})))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{e}");
+    let (status, t) = call(&h.app, "PUT", &uri, Some(to("qrk", json!({})))).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["jira"]["project"], "QRK");
+    assert_eq!(t["jira"]["site"], site);
+    assert_eq!(t["health"]["ok"], true, "{t}");
+    let (status, list) = call(&h.app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+    assert_eq!(status, StatusCode::OK, "{list}");
+    assert_eq!(list, json!([]));
+    let (status, t) = call(
+        &h.app,
+        "PUT",
+        &uri,
+        Some(to("QRK", json!({"in_progress": "In Review"}))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(t["jira"]["statuses"]["in_progress"], "In Review");
+}

@@ -1896,7 +1896,42 @@ test("issue tracking: a project switches to GitHub Issues after a preview", asyn
   await expect(page.getByTestId("issue-sync-off")).toBeVisible();
 
   await open(page, `#/p/${proj.id}/issues`);
-  await expect(page.getByTestId("beads-strip")).toContainText("Issues in GitHub Issues · acme/web");
+  await expect(page.getByTestId("beads-strip")).toContainText("Issues in GitHub Issues in acme/web");
+});
+
+test("issue tracking: a project moves to a Jira project with its API token, then maps a status", async ({ page }) => {
+  await open(page, "#/");
+  const proj = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Jira check", repos: [{ url: "git@github.com:acme/jira.git" }], agent_config: { harness: "claude-code" } }),
+  })).json());
+  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  const row = page.getByTestId("setting-issue-tracking");
+  await row.getByRole("radio", { name: /Jira/ }).click();
+  await row.getByLabel("Jira site").fill("https://acme.atlassian.net");
+  await row.getByLabel("Project key").fill("qrk");
+  await row.getByLabel("Atlassian account email").fill("matt@acme.io");
+  // Without a token the preview says what is missing.
+  await row.getByTestId("issue-tracking-preview-button").click();
+  await expect(row).toContainText("no Jira token");
+  await row.getByTestId("issue-tracking-jira-token-set").click();
+  await row.getByTestId("issue-tracking-jira-token-input").fill("ATATT3xFfGF0abcd");
+  await row.getByTestId("issue-tracking-jira-token-save").click();
+  await expect(row.getByTestId("issue-tracking-jira-token-state")).toContainText("ends in abcd");
+  await row.getByTestId("issue-tracking-preview-button").click();
+  await expect(row.getByTestId("issue-tracking-preview")).toContainText("the project switches to Jira");
+  await row.getByTestId("issue-tracking-move").click();
+  await expect(row.getByTestId("issue-tracking-current")).toContainText("Jira project QRK on acme.atlassian.net");
+  await expect(row.getByTestId("issue-tracking-health")).toContainText("as matt@acme.io");
+
+  // A status mapping for the same project saves without a move.
+  await row.getByRole("button", { name: "Status mapping" }).click();
+  await row.getByLabel("In progress").fill("In Review");
+  if (process.env.SHOT) await row.screenshot({ path: process.env.SHOT });
+  await row.getByTestId("issue-tracking-save").click();
+  await expect(row.getByTestId("issue-tracking-save")).toHaveCount(0);
+  const saved = await page.evaluate(async (id) => (await fetch(`http://127.0.0.1:7392/v1/projects/${id}/issue-tracking`)).json(), proj.id);
+  expect(saved.jira).toMatchObject({ project: "QRK", statuses: { in_progress: "In Review" } });
 });
 
 test("worker view: the project panel's edge drags wider, is remembered, and resets on double-click", async ({ page }) => {

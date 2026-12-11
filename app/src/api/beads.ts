@@ -94,11 +94,24 @@ export type IssueLinkKind = "blocked_by" | "parent" | "related";
 
 /** Where a Project keeps its issues: built in (its Beads database) or one external tracker.
  *  Decisions and memories stay in Beads either way. */
-export type IssueProviderKind = "builtin" | "github";
+export type IssueProviderKind = "builtin" | "github" | "jira";
+/** Jira statuses Quark maps: its own `open`, `in_progress` and `closed`. */
+export type JiraMappedStatus = "open" | "in_progress" | "closed";
+export interface JiraTracker {
+  /** `https://acme.atlassian.net`. */
+  site: string;
+  /** Project key, as `QRK`. */
+  project: string;
+  /** The Atlassian account the Project's Jira token belongs to; writes go as this person. */
+  email: string;
+  /** Jira status names where the workflow differs from its categories (To Do, In Progress, Done). */
+  statuses?: Partial<Record<JiraMappedStatus, string>>;
+}
 export interface IssueTracking {
   provider: IssueProviderKind;
   /** `owner/repo`, when `provider` is `github`. */
   github?: { repository: string } | null;
+  jira?: JiraTracker | null;
 }
 export interface TrackerHealth { ok: boolean; message: string; checked_at: string }
 export interface IssueTrackingStatus extends IssueTracking { health?: TrackerHealth | null }

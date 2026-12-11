@@ -10,6 +10,15 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project can keep its issues in one Jira Cloud project (Settings › Issue tracking: site,
+  project key, Atlassian account email, and its API token, kept in the Keychain via
+  `PUT`/`DELETE /v1/projects/{id}/jira-token`). Ids are Jira keys (`QRK-12`); status follows
+  status categories through workflow transitions, with an optional per-status mapping;
+  priority uses Highest…Lowest; waits-for is a Blocks link, related a Relates link, and the
+  parent the issue's parent. Writes go as the token's account, and an agent's writes carry the
+  co-author footer and a `quark.authorship` issue property. Issues move to and from Jira with
+  the same one-time migration as GitHub Issues.
+
 - Settings › Issue tracking moves a Project's open issues to GitHub Issues, or back to built in,
   once (`POST /v1/projects/{id}/issue-tracking:migrate`, with a `dry_run` preview). Each issue
   is created in the new place with its status, labels, waits-for and parent links, tasks working
