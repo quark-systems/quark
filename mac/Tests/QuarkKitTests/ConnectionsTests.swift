@@ -83,6 +83,14 @@ final class ConnectionsTests: XCTestCase {
     }
     #endif
 
+    func testALinkCanNameAnotherConnection() {
+        let url = DeskLink.project("prj_1").url(on: "cloud:https://cp|dp1")
+        XCTAssertEqual(url.scheme, "quark")
+        XCTAssertEqual(url.path, "/p/prj_1")
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems
+        XCTAssertEqual(items?.first { $0.name == "connection" }?.value, "cloud:https://cp|dp1")
+    }
+
     func testDevFileSecretsRoundTrip() throws {
         let s = FileSecrets(dir: dir)
         XCTAssertNil(try s.get("cloud:https://cp"))

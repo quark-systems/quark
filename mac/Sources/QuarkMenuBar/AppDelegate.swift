@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var daemon: Daemon!
     private var notifier: Notifier!
     private var statusItem: StatusItemController!
+    private var remotes: RemoteConnections!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Before anything else, so a copy that quits never shows an icon, notifies, or
@@ -15,9 +16,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store = Store()
         daemon = Daemon(store: store)
         notifier = Notifier(store: store)
-        statusItem = StatusItemController(store: store, daemon: daemon)
+        remotes = RemoteConnections()
+        statusItem = StatusItemController(store: store, daemon: daemon, remotes: remotes)
         daemon.startIfFirstRun()
         store.start()
+        remotes.start()
     }
 
     /// `quarkbar://open/<route>` links, from the widgets.

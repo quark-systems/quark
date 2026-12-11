@@ -28,6 +28,13 @@ public enum DeskLink {
 
     public var url: URL { URL(string: "quark://open/\(path)")! }
 
+    /// The same place on another connection: the desktop app opens a window on it.
+    public func url(on connection: String) -> URL {
+        var c = URLComponents(string: "quark://open/\(path)")!
+        c.queryItems = [URLQueryItem(name: "connection", value: connection)]
+        return c.url!
+    }
+
     /// The same place as a `quarkbar://open/<path>` link, which QuarkBar opens. Widgets
     /// use it, so a click reaches a desktop app that macOS cannot hand `quark://` to.
     public var barURL: URL { URL(string: "quarkbar://open/\(path)")! }

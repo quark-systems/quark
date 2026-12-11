@@ -149,6 +149,16 @@ fn link_hash(url: &str) -> Option<String> {
     ok.then(|| format!("#/{route}"))
 }
 
+/// The connection a `quark://open/<route>?connection=<id>` link names (QuarkBar's
+/// Quark Cloud items): it opens in a window of its own.
+fn link_connection(url: &str) -> Option<String> {
+    let u = url::Url::parse(url).ok()?;
+    u.query_pairs()
+        .find(|(k, _)| k == "connection")
+        .map(|(_, v)| v.into_owned())
+        .filter(|v| !v.is_empty())
+}
+
 /// Shows the main window on the route `url` names.
 fn open_link(app: &AppHandle, url: &str) {
     let Some(window) = app.get_webview_window("main") else {
@@ -156,6 +166,11 @@ fn open_link(app: &AppHandle, url: &str) {
     };
     if let Some(script) = remote::device_link_script(url) {
         let _ = window.eval(script);
+    } else if let (Some(id), Some(hash)) = (link_connection(url), link_hash(url)) {
+        if let Err(e) = new_window(app, Some(&id), Some(&hash)) {
+            eprintln!("open {url}: {e}");
+        }
+        return;
     } else if let Some(hash) = link_hash(url) {
         // `link_hash` only lets through characters that need no escaping in a JS string.
         let _ = window.eval(format!("location.hash = '{hash}'"));
@@ -348,12 +363,19 @@ fn open_workspace_in_app(path: String, app: String) -> Result<(), String> {
 
 /// A Quark window. `connection` opens it on that connection (`?connection=<id>`),
 /// kept for that window only; without it the window follows the app's last one.
-fn build_window(app: &AppHandle, label: &str, connection: Option<&str>) -> tauri::Result<()> {
+fn build_window(
+    app: &AppHandle,
+    label: &str,
+    connection: Option<&str>,
+    hash: Option<&str>,
+) -> tauri::Result<()> {
     let mut flags = shell_flags();
     if let Some(id) = connection {
         flags.push(format!("connection={}", encode(id)));
     }
-    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page_path(flags).into()))
+    // `hash` comes from `link_hash`, which lets through only route characters.
+    let page = format!("{}{}", page_path(flags), hash.unwrap_or(""));
+    let builder = WebviewWindowBuilder::new(app, label, WebviewUrl::App(page.into()))
         .title("Quark")
         .inner_size(1440.0, 900.0)
         .min_inner_size(960.0, 600.0)
@@ -381,12 +403,16 @@ fn build_window(app: &AppHandle, label: &str, connection: Option<&str>) -> tauri
     Ok(())
 }
 
+fn new_window(app: &AppHandle, connection: Option<&str>, hash: Option<&str>) -> tauri::Result<()> {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    build_window(app, &format!("window-{n}"), connection, hash)
+}
+
 /// Opens another window, on `connection` when given (one connection per window).
 #[tauri::command]
 fn open_window(app: AppHandle, connection: Option<String>) -> Result<(), String> {
-    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
-    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    build_window(&app, &format!("window-{n}"), connection.as_deref()).map_err(|e| e.to_string())
+    new_window(&app, connection.as_deref(), None).map_err(|e| e.to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -440,7 +466,7 @@ pub fn run() {
                 let handle = app.handle().clone();
                 let _ = serve_links(link_socket(&home), move |url| open_link(&handle, url));
             }
-            build_window(app.handle(), "main", None)?;
+            build_window(app.handle(), "main", None, None)?;
             // Launched by a link: open its route once the window exists.
             if let Ok(Some(urls)) = app.deep_link().get_current() {
                 for url in urls {
@@ -455,7 +481,18 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::{encode, file_name, link_hash, page_path};
+    use super::{encode, file_name, link_connection, link_hash, page_path};
+
+    #[test]
+    fn a_link_may_name_the_connection_to_open_in_a_window_of_its_own() {
+        let url = "quark://open/p/prj_1?connection=cloud%3Ahttps%3A%2F%2Fcp%7Cdp1";
+        assert_eq!(
+            link_connection(url).as_deref(),
+            Some("cloud:https://cp|dp1")
+        );
+        assert_eq!(link_hash(url).as_deref(), Some("#/p/prj_1"));
+        assert_eq!(link_connection("quark://open/p/prj_1"), None);
+    }
 
     #[cfg(unix)]
     #[test]
