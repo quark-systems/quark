@@ -2,9 +2,9 @@
 //!
 //! `start_task` with an `issue` links the task to it. While the task runs
 //! its issue is claimed (`in_progress`); when the task is done its issue is
-//! closed with where the work landed; when the task is cancelled the issue
-//! goes back to `open`. A failed task keeps its claim, since it may be
-//! relaunched. [`reconcile`] is idempotent and runs after task changes and
+//! closed with where the work landed, even if an open issue still blocks
+//! it; when the task is cancelled the issue goes back to `open`. A failed
+//! task keeps its claim, since it may be relaunched. [`reconcile`] is idempotent and runs after task changes and
 //! on a timer.
 
 use std::collections::HashSet;
@@ -142,23 +142,49 @@ pub async fn reconcile(state: &AppState, project_id: &str) -> Result<(), BeadsEr
             Step::Wait => continue,
             Step::Record(s) => s,
             Step::Status(to, s) => {
-                state
+                let r = state
                     .beads
                     .set_issue_status(&state.store, &home, project_id, &link.issue_id, to)
-                    .await?;
+                    .await;
+                if !applied(project_id, &link.issue_id, r)? {
+                    continue;
+                }
                 s
             }
             Step::Close(reason) => {
-                state
+                // The task is done (its PR landed), so the issue closes even
+                // if another open issue still blocks it.
+                let r = state
                     .beads
                     .close_issue(&state.store, &home, project_id, &link.issue_id, &reason)
-                    .await?;
+                    .await;
+                if !applied(project_id, &link.issue_id, r)? {
+                    continue;
+                }
                 "closed"
             }
         };
         record(state, project_id, &link.engine_id, new_state).await;
     }
     Ok(())
+}
+
+/// Whether a change to one issue went through. A refusal from `bd` about
+/// that issue is logged and skipped, so it does not hold up the Project's
+/// other issues; it is tried again on the next reconcile.
+fn applied(
+    project_id: &str,
+    issue_id: &str,
+    r: Result<(), BeadsError>,
+) -> Result<bool, BeadsError> {
+    match r {
+        Ok(()) => Ok(true),
+        Err(e @ BeadsError::Bd { .. }) => {
+            tracing::info!(project = %project_id, issue = %issue_id, error = %e, "keeping a task issue in step failed");
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 async fn record(state: &AppState, project_id: &str, engine_id: &str, to: &'static str) {

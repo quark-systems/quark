@@ -869,7 +869,9 @@ impl Beads {
         Ok(())
     }
 
-    /// Closes the issue with `reason`.
+    /// Closes the issue with `reason`, because its work is done: an issue
+    /// that open issues still block is closed too, since the blocker no
+    /// longer holds the work back.
     pub async fn close_issue(
         &self,
         store: &Store,
@@ -880,8 +882,16 @@ impl Beads {
     ) -> Result<(), BeadsError> {
         valid_id(id)?;
         let dir = Self::ready_dir(home, project_id)?;
-        self.bd(&dir, &["close", id, "--reason", reason], &[])
-            .await?;
+        match self.bd(&dir, &["close", id, "--reason", reason], &[]).await {
+            Err(BeadsError::Bd { message, .. }) if is_blocked(&message) => {
+                tracing::info!(project = %project_id, issue = %id, "closing a blocked issue whose work is done");
+                self.bd(&dir, &["close", id, "--force", "--reason", reason], &[])
+                    .await?;
+            }
+            r => {
+                r?;
+            }
+        }
         changed(store, project_id, Some(id.to_string()), "close");
         Ok(())
     }
@@ -1490,6 +1500,11 @@ fn last_line(s: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `bd close` refused because open issues block the issue.
+fn is_blocked(message: &str) -> bool {
+    message.contains("cannot close blocked issue")
+}
+
 /// The last `max` bytes of `s`, trimmed, on a character boundary.
 fn tail(s: &str, max: usize) -> String {
     let s = s.trim();
@@ -1532,6 +1547,52 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m["gates"], "Run the gates.");
         assert!(parse_memories(b"  \n").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closing_done_work_overrides_an_open_blocker() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("calls");
+        let bd = home.path().join("bd");
+        std::fs::write(
+            &bd,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                 *--force*) exit 0;;\n\
+                 'close qk-1 '*) echo 'Error: cannot close blocked issue: qk-1 is blocked by [qk-2] (use --force to override)' >&2; exit 1;;\n\
+                 *) echo 'Error: no issue found' >&2; exit 1;;\n\
+                 esac\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = dir_of(home.path(), "p1").join(".beads");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("metadata.json"), "{}").unwrap();
+        let store = Store::open_in_memory().unwrap();
+        let beads = Beads::new(Some(bd), String::new());
+        beads
+            .close_issue(&store, home.path(), "p1", "qk-1", "Landed in x")
+            .await
+            .unwrap();
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            calls.lines().collect::<Vec<_>>(),
+            [
+                "close qk-1 --reason Landed in x",
+                "close qk-1 --force --reason Landed in x"
+            ]
+        );
+        // Any other refusal is not overridden.
+        let e = beads
+            .close_issue(&store, home.path(), "p1", "qk-3", "Landed in x")
+            .await
+            .unwrap_err();
+        assert!(matches!(e, BeadsError::Bd { .. }), "{e}");
+        assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 3);
     }
 
     fn bd(id: &str, status: &str, deps: &[(&str, &str)]) -> BdIssue {
