@@ -1,5 +1,6 @@
-// Collapsible bottom terminal drawer (Q5): VSCodium/tmux-style tabs backed by
-// /v1/shells and mounted via xterm (`mountTerminal`).
+// Collapsible bottom terminal drawer (Q5): VSCodium-style tabs of the current
+// Project's shells. Shells run in quark-ptyd; their output streams over
+// /v1/shells/{id}/stream and never enters the event log.
 import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { api, NotAvailable, Terminal } from "../api";
 import { useRoute } from "../nav";
@@ -72,24 +73,25 @@ export function ShellDrawer() {
       : route.name === "task"
         ? tasks[route.id]?.project_id ?? null
         : null;
-  const cwd = projectId ? projects[projectId]?.workspace_path?.trim() || undefined : undefined;
-  const cwdRef = useRef(cwd);
-  cwdRef.current = cwd;
+  const projectName = projectId ? projects[projectId]?.name ?? null : null;
+  const projectRef = useRef(projectId);
+  projectRef.current = projectId;
 
-  // Reset local shell tabs when switching to another daemon instance.
+  // Shells belong to a Project: switching Project or daemon shows that one's tabs.
   useEffect(() => {
     setShells([]);
     setActiveId(null);
     setErr(null);
     setUnavailable(false);
-  }, [instanceId]);
+  }, [instanceId, projectId]);
 
   const createOne = useCallback(async () => {
-    if (isPaused()) return;
+    const project = projectRef.current;
+    if (isPaused() || !project) return;
     setCreating(true);
     setErr(null);
     try {
-      const term = await api.createShell(cwdRef.current ? { cwd: cwdRef.current } : undefined);
+      const term = await api.createShell(project);
       setShells((prev) => (prev.some((s) => s.id === term.id) ? prev : [...prev, term]));
       setActiveId(term.id);
     } catch (e) {
@@ -101,16 +103,16 @@ export function ShellDrawer() {
   }, []);
 
   useEffect(() => {
-    if (!open || paused) return;
+    if (!open || paused || !projectId) return;
     let live = true;
     setLoading(true);
     setErr(null);
-    api.shells()
+    api.shells(projectId)
       .then(async (list) => {
         if (!live) return;
         setUnavailable(false);
         if (list.length === 0) {
-          const created = await api.createShell(cwdRef.current ? { cwd: cwdRef.current } : undefined);
+          const created = await api.createShell(projectId);
           if (!live) return;
           setShells([created]);
           setActiveId(created.id);
@@ -128,7 +130,7 @@ export function ShellDrawer() {
         if (live) setLoading(false);
       });
     return () => { live = false; };
-  }, [open, paused, instanceId]);
+  }, [open, paused, instanceId, projectId]);
 
   const closeTab = async (id: string) => {
     const idx = shells.findIndex((s) => s.id === id);
@@ -205,7 +207,7 @@ export function ShellDrawer() {
           <IconButton
             className="shell-add"
             label="New terminal"
-            disabled={creating || unavailable || paused}
+            disabled={creating || unavailable || paused || !projectId}
             onClick={() => void createOne()}
             data-testid="shell-new"
           >
@@ -226,7 +228,11 @@ export function ShellDrawer() {
         </div>
       </div>
       <div className="shell-body">
-        {unavailable ? (
+        {!projectId ? (
+          <div className="shell-empty faint" data-testid="shell-no-project">
+            <span>Open a Project to use its terminals.</span>
+          </div>
+        ) : unavailable ? (
           <div className="unavailable">
             <div className="u-title">Shell terminals are not available from this daemon yet</div>
           </div>
@@ -238,7 +244,7 @@ export function ShellDrawer() {
           />
         ) : !loading && !err ? (
           <div className="shell-empty faint">
-            <span>No terminals open.</span>
+            <span>{projectName ? `No terminals open in ${projectName}.` : "No terminals open."}</span>
             <Button onClick={() => void createOne()}>New terminal</Button>
           </div>
         ) : null}
@@ -266,7 +272,7 @@ function ShellTerminalBody({ id, onRetry }: { id: string; onRetry: () => void })
   useEffect(() => {
     const el = container.current;
     if (!el) return;
-    const mounted = mountTerminal(id, el, { typing: true });
+    const mounted = mountTerminal(id, el, { typing: true, source: "shell" });
     setHandle(mounted.handle);
     return () => mounted.unmount();
   }, [id]);

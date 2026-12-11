@@ -163,18 +163,19 @@ describe("hosted mode, headers, and asleep responses", () => {
   });
 
   it("calls shell endpoints", async () => {
-    const shell = { id: "sh-1", project_id: "", role: "shell", title: "shell", cols: 80, rows: 24 };
+    const shell = { id: "shell-1", project_id: "p1", role: "shell", title: "shell", cols: 80, rows: 24 };
     respond(200, [shell]);
-    await expect(api.shells()).resolves.toEqual([shell]);
-    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells$/);
+    await expect(api.shells("p1")).resolves.toEqual([shell]);
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/projects\/p1\/shells$/);
 
     respond(201, shell);
-    await expect(api.createShell({ cwd: "/tmp/ws" })).resolves.toEqual(shell);
+    await expect(api.createShell("p1")).resolves.toEqual(shell);
     expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe("POST");
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/projects\/p1\/shells$/);
 
     respond(204);
-    await expect(api.closeShell("sh-1")).resolves.toBeUndefined();
+    await expect(api.closeShell("shell-1")).resolves.toBeUndefined();
     expect(vi.mocked(fetch).mock.calls[0][1]?.method).toBe("DELETE");
-    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells\/sh-1$/);
+    expect(String(vi.mocked(fetch).mock.calls[0][0])).toMatch(/\/v1\/shells\/shell-1$/);
   });
 });

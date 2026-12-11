@@ -7,7 +7,11 @@
 // only that terminal's events with a greater `seq`. A snapshot arriving later (a resync, or a
 // repaint after quarkd pruned old output) resizes the emulator and redraws the screen, keeping the
 // scrollback the view already has.
-import { api, ApiError, b64ToBytes, NotAvailable, Terminal, TerminalOutput } from "./api";
+//
+// A Project's plain shell (the terminal drawer) is different: its output is never in the event
+// log. It opens its own WebSocket (`/v1/shells/{id}/stream`), which starts with a repaint, then
+// carries output one way and keys and sizes the other.
+import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketUrl, Terminal, TerminalOutput, utf8ToB64 } from "./api";
 import { onOutput } from "./store";
 import { keepScrollback } from "./term/repaint";
 import { AdapterOptions, TermAdapter, TERM_FONT } from "./term/types";
@@ -36,19 +40,75 @@ export interface TermHandle {
   /** Whether keys typed into it reach the agent. Off by default: the worker view's message box is
    * where you write to a worker, and Take over turns this on for a dialog that needs real keys. */
   typing: boolean;
+  /** A shell's live stream, open while the terminal is. */
+  socket?: WebSocket | null;
 }
+
+/** Where a terminal's output comes from: the event log (workers, coordinators) or a shell's own stream. */
+export type TermSource = "events" | "shell";
 
 const terms = new Map<string, TermHandle>();
 
-export function getTerm(id: string): TermHandle {
+export function getTerm(id: string, source: TermSource = "events"): TermHandle {
   let h = terms.get(id);
   if (h) return h;
   const host = document.createElement("div");
   host.className = "term-host";
-  h = { id, host, adapter: null, status: "connecting", info: null, error: null, onStatus: new Set(), unsub: null, typing: false };
+  h = { id, host, adapter: null, status: "connecting", info: null, error: null, onStatus: new Set(), unsub: null, typing: source === "shell" };
   terms.set(id, h);
-  void open(h);
+  void (source === "shell" ? openShell(h) : open(h));
   return h;
+}
+
+/** A shell: xterm fed by the shell's own stream; keys and sizes go back on it. */
+async function openShell(h: TermHandle) {
+  const { createXterm } = await import("./term/xterm");
+  const send = (frame: object) => { if (h.socket?.readyState === WebSocket.OPEN) h.socket.send(JSON.stringify(frame)); };
+  let resizeTimer = 0;
+  const adapter = createXterm({
+    cols: 120, rows: 30, fontFamily: cssVar("--font-terminal") || TERM_FONT, fontSize: 13, lineHeight: 1.15,
+    renderer: defaultRenderer(),
+  }, {
+    onData: (d) => { if (h.typing) send({ type: "input", data_b64: utf8ToB64(d) }); },
+    onResize: (cols, rows) => {
+      clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => send({ type: "resize", cols, rows }), 100);
+    },
+  });
+  await whenAttached(h.host);
+  await adapter.open(h.host);
+  if (!terms.has(h.id)) return; // dropped while opening
+  let socket: WebSocket;
+  try {
+    socket = new WebSocket(await socketUrl(shellStreamPath(h.id)));
+  } catch (e) {
+    setStatus(h, "error", String((e as Error).message ?? e));
+    return;
+  }
+  h.socket = socket;
+  let ended = false;
+  socket.onmessage = (m) => {
+    let f: ShellFrame;
+    try { f = JSON.parse(String(m.data)); } catch { return; }
+    if (f.type === "snapshot") {
+      applyChunk(adapter, { terminal_id: h.id, role: "shell", kind: "snapshot", data_b64: f.data_b64, cols: f.cols, rows: f.rows });
+      h.adapter = adapter;
+      adapter.setInput(h.typing);
+      // Fitting resizes to this view, and onResize tells the shell its new size.
+      adapter.fit();
+      if (h.typing) adapter.focus();
+      setStatus(h, "live");
+    } else if (f.type === "output") {
+      adapter.write(b64ToBytes(f.data_b64));
+    } else if (f.type === "exited") {
+      ended = true;
+      setStatus(h, "none", "This shell has ended.");
+    }
+  };
+  socket.onclose = () => {
+    if (h.socket !== socket || ended || !terms.has(h.id)) return;
+    setStatus(h, "error", "The connection to this shell closed.");
+  };
 }
 
 /** Lets keys through to the agent (Take over), or makes the terminal view only again. */
@@ -143,6 +203,9 @@ export function resetTerm(id: string) {
   if (!h) return;
   terms.delete(id);
   h.unsub?.();
+  const socket = h.socket;
+  h.socket = null;
+  socket?.close();
   h.host.remove();
   (h.adapter?.raw() as { dispose?: () => void } | undefined)?.dispose?.();
 }
@@ -158,8 +221,8 @@ export function attach(h: TermHandle, container: HTMLElement) {
 }
 
 /** Mounts terminal `id` into `container` with resize tracking and returns handle + unmount cleanup. */
-export function mountTerminal(id: string, container: HTMLElement, opts?: { typing?: boolean }): { handle: TermHandle; unmount: () => void } {
-  const handle = getTerm(id);
+export function mountTerminal(id: string, container: HTMLElement, opts?: { typing?: boolean; source?: TermSource }): { handle: TermHandle; unmount: () => void } {
+  const handle = getTerm(id, opts?.source);
   if (opts?.typing !== undefined) setTyping(handle, opts.typing);
   attach(handle, container);
   const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => handle.adapter?.fit()) : null;

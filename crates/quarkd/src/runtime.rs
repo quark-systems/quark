@@ -76,6 +76,8 @@ pub struct DaemonRuntime {
     pub github_connect_url: Option<String>,
     pub activity: Arc<ActivityTracker>,
     pub supervisor: Option<Arc<quark_supervisor::Supervisor>>,
+    /// The terminal drawer's shells ([`crate::shells`]).
+    pub shells: Arc<crate::shells::Shells>,
 }
 
 impl Default for DaemonRuntime {
@@ -87,6 +89,7 @@ impl Default for DaemonRuntime {
             github_connect_url: None,
             activity: Arc::new(ActivityTracker::new()),
             supervisor: None,
+            shells: crate::shells::Shells::new(None),
         }
     }
 }
