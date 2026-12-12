@@ -44,3 +44,26 @@ spec:
               app.kubernetes.io/name: quark-control
       ports:
         - { port: 8080, protocol: TCP }
+---
+# With Quark Cloud's GitHub App in .env, github-credential-provider takes Clusters' installation tokens from Quark Cloud
+# (services/github-credential-provider/cluster.go). Its own policy allows only public HTTPS; this adds Quark Cloud.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: github-credential-provider-quark-cloud
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: github-credential-provider
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: quark-cloud
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: quark-control
+      ports:
+        - { port: 8080, protocol: TCP }

@@ -1,0 +1,21 @@
+# GitHub rules of a Quark Cluster's core (template-quark-core.yaml), added by workspace-gateway when
+# CLUSTER_GITHUB_EGRESS is set (services/workspace-gateway/clusters.go). The core signs gh and git in with a placeholder
+# that Quark Cloud hands it (QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS); atenet-egress swaps the placeholder for the org's
+# GitHub App installation token, which github-credential-provider takes from Quark Cloud for the actor's Cluster
+# (atespace dp-<id>). Same URIs as a workspace's rules in egress-policy.yaml: the provider tells the two apart by the
+# actor's atespace, so a core never needs both. No installation linked: 403 from the egress gateway on github.com.
+rules:
+- https:
+    hostnames: [github.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Basic "
+        credentialUri: ate-secret://github.quark8s.internal/user-token/git-basic
+- https:
+    hostnames: [api.github.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "token "
+        credentialUri: ate-secret://github.quark8s.internal/user-token/api

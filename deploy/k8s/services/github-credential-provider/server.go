@@ -42,8 +42,9 @@ const actorTrustDomain = "substrate-actor.local"
 
 type server struct {
 	credprovider.UnimplementedCredentialProviderServer
-	tokens accessTokens
-	keys   apiKeys
+	tokens   accessTokens
+	keys     apiKeys
+	clusters clusterTokens // a Quark Cluster's actors (cluster.go)
 }
 
 type apiKeys interface {
@@ -71,7 +72,27 @@ func userFromActorSPIFFEID(id string) (string, error) {
 	return user, nil
 }
 
+// clusterFromActorSPIFFEID maps a Quark Cluster's actor to its data plane: atespace dp-<hex> -> dp_<hex>.
+func clusterFromActorSPIFFEID(id string) (string, bool) {
+	u, err := url.Parse(id)
+	if err != nil || u.Scheme != "spiffe" || u.Host != actorTrustDomain {
+		return "", false
+	}
+	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
+	if len(parts) != 3 || parts[0] != "actor" || parts[2] == "" {
+		return "", false
+	}
+	m := clusterAtespace.FindStringSubmatch(parts[1])
+	if m == nil {
+		return "", false
+	}
+	return "dp_" + m[1], true
+}
+
 func (s *server) FetchSecret(ctx context.Context, req *credprovider.FetchSecretRequest) (*credprovider.FetchSecretResponse, error) {
+	if dp, ok := clusterFromActorSPIFFEID(req.GetActorSpiffeId()); ok {
+		return s.fetchForCluster(ctx, dp, req.GetUri())
+	}
 	user, err := userFromActorSPIFFEID(req.GetActorSpiffeId())
 	if err != nil {
 		slog.Warn("fetch denied", "actor", req.GetActorSpiffeId(), "err", err)
@@ -96,9 +117,33 @@ func (s *server) FetchSecret(ctx context.Context, req *credprovider.FetchSecretR
 		return nil, status.Error(codes.Unavailable, "token unavailable") // egress answers 503 (retryable)
 	}
 	slog.Debug("fetch", "user", user, "uri", uri)
+	return githubSecret(uri, tok), nil
+}
+
+// fetchForCluster serves a Quark Cluster's actor its org's installation token. Bob and Kiro keys aren't a Cluster's
+// to take here: a Cluster's agent accounts live in the Cluster for now.
+func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprovider.FetchSecretResponse, error) {
+	if uri != uriGitBasic && uri != uriAPI {
+		slog.Warn("fetch denied: not for a Cluster", "dp", dp, "uri", uri)
+		return nil, status.Error(codes.NotFound, "no such credential for a Cluster")
+	}
+	tok, err := s.clusters.Access(ctx, dp)
+	switch {
+	case errors.Is(err, errNotConnected):
+		slog.Info("fetch denied", "dp", dp, "uri", uri, "reason", "no GitHub installation linked")
+		return nil, status.Error(codes.NotFound, "the Cluster's org has no GitHub installation linked")
+	case err != nil:
+		slog.Error("fetch failed", "dp", dp, "uri", uri, "err", err)
+		return nil, status.Error(codes.Unavailable, "token unavailable")
+	}
+	slog.Debug("fetch", "dp", dp, "uri", uri)
+	return githubSecret(uri, tok), nil
+}
+
+func githubSecret(uri, tok string) *credprovider.FetchSecretResponse {
 	if uri == uriGitBasic {
-		// git sends HTTP Basic; GitHub takes the user token as the password with any username.
+		// git sends HTTP Basic; GitHub takes the token as the password with any username.
 		tok = base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 	}
-	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(tok)}, nil
+	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(tok)}
 }

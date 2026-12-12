@@ -300,6 +300,7 @@ func main() {
 		}
 		keys := &awsClusterKeys{ddb: dynamodb.NewFromConfig(cfg), kms: kms.NewFromConfig(cfg), table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
+		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

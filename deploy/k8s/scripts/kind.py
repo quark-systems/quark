@@ -875,12 +875,8 @@ def serve_ssh() -> None:
         pass
 
 
-def kind_manifests(
-    github: bool, images: dict[str, str], templates: dict[str, dict], ssh: tuple[str, str] | None = None
-) -> list[dict]:
-    """Renders k8s/kind/<base|github> and fills in what kind.py owns, as gateway-deploy's sed fills in the ECR names: the
-    service images, the persona templates and any egress rules of their own, and the persona rules."""
-    overlay = ROOT / "k8s/kind" / ("github" if github else "base")
+def render(overlay: Path, images: dict[str, str]) -> list[dict]:
+    """kustomize's documents for overlay, with the service images filled in."""
     text = run(
         ["kubectl", "kustomize", "--load-restrictor", "LoadRestrictionsNone", str(overlay)], capture=True
     )
@@ -893,7 +889,35 @@ def kind_manifests(
         raise SystemExit(
             f"placeholders left in the kind manifests (set them in k8s/kind/base/gateway-patch.yaml): {left}"
         )
-    docs = [d for d in yaml.safe_load_all(text) if d]
+    return [d for d in yaml.safe_load_all(text) if d]
+
+
+def put_env(docs: list[dict], deployment: str, name: str, value: str | None = None, **source) -> None:
+    """Sets (or adds) an env var on deployment's first container: a value, or a valueFrom (source)."""
+    for d in docs:
+        if d["kind"] == "Deployment" and d["metadata"]["name"] == deployment:
+            env = d["spec"]["template"]["spec"]["containers"][0].setdefault("env", [])
+            env[:] = [e for e in env if e["name"] != name]
+            env.append(
+                {"name": name, "value": value} if value is not None else {"name": name, "valueFrom": source}
+            )
+            return
+    raise SystemExit(f"no deployment {deployment} in the kind manifests")
+
+
+def cloud_github_app() -> bool:
+    """Quark Cloud's GitHub App id and key are in .env (cloud_secret): Clusters' cores get GitHub tokens at egress."""
+    return bool(
+        os.environ.get("QUARK_CLOUD_GITHUB_APP_ID") and os.environ.get("QUARK_CLOUD_GITHUB_APP_KEY_FILE")
+    )
+
+
+def kind_manifests(
+    github: bool, images: dict[str, str], templates: dict[str, dict], ssh: tuple[str, str] | None = None
+) -> list[dict]:
+    """Renders k8s/kind/<base|github> and fills in what kind.py owns, as gateway-deploy's sed fills in the ECR names: the
+    service images, the persona templates and any egress rules of their own, and the persona rules."""
+    docs = render(ROOT / "k8s/kind" / ("github" if github else "base"), images)
     if ssh:
         docs += ssh_manifests(images["platform/workspace-gateway"], *ssh)
     manifests = next(
@@ -1120,9 +1144,19 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     needed = {name for name in map(image_of, found.values()) if name}
     copies = {name: workspace_image(env, name, version) for name in sorted(needed)}
     templates = {p: kind_template(p, t, copies, version) for p, t in found.items()}
-    names = list(SERVICES) if github_app else ["platform/workspace-gateway"]
+    # The provider serves workspaces' user tokens (quark8s's App) and Clusters' installation tokens (Quark Cloud's).
+    cloud_github = cloud_github_app()
+    provider = github_app is not None or cloud_github
+    names = list(SERVICES) if provider else ["platform/workspace-gateway"]
     images = {n: push_service(env, n) for n in names}
     docs = kind_manifests(github_app is not None, images, templates, ssh)
+    if cloud_github:
+        if github_app is None:
+            docs += render(ROOT / "k8s/kind/provider", images)
+        put_env(docs, "github-credential-provider", "QUARK_CLOUD_INTERNAL_URL", CLOUD_INTERNAL_URL)
+        put_env(docs, "github-credential-provider", "CLUSTER_API_TOKEN",
+                secretKeyRef={"name": "quark-cluster-api", "key": "token"})  # fmt: skip
+        put_env(docs, "workspace-gateway", "CLUSTER_GITHUB_EGRESS", "1")
     if github_app:
         # The addresses registered on the app as OAuth callbacks.
         set_gateway_env(docs, "PUBLIC_URL", ",".join(github_app["public_urls"]))
@@ -1152,7 +1186,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     gateway_ate_owner()
     sync_egress_policies(github_app is not None)
     for ns, dep in [("agent-system", "workspace-gateway"), ("oauth2-proxy", "dev-sso")] + (
-        [("agent-system", "github-credential-provider")] if github_app else []
+        [("agent-system", "github-credential-provider")] if provider else []
     ):
         run(kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=300s"), capture=True)
     # A re-run with the same images doesn't restart the gateway; it must re-read a secret seeded into a new moto.
@@ -1167,7 +1201,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
             capture=True,
         )
         console.print(f"SSH is {ssh[0]}: `just kind-ssh` serves it at {ssh[1]}:{SSH_PORT}")
-    if not github_app:
+    if not provider:
         # A provider left from an earlier run with a GitHub App: no secret in moto any more, so it would crash-loop.
         gcp = "github-credential-provider"
         out(kc("-n", "agent-system", "delete", "--ignore-not-found", f"deployment/{gcp}", f"service/{gcp}",
@@ -1187,6 +1221,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
 
 CLOUD_PORT = os.environ.get("QUARK_CLOUD_PORT") or "8091"
 CLOUD_URL = f"http://quark.localhost:{CLOUD_PORT}"  # *.localhost stays on this machine (RFC 6761)
+CLOUD_INTERNAL_URL = "http://quark-control.quark-cloud.svc.cluster.local:8080"  # k8s/cloud/quark-cloud.yaml
 CLOUD_MANIFEST = ROOT / "k8s/cloud/quark-cloud.yaml"
 POSTGRES_IMAGE = "postgres:17.6-alpine"
 
@@ -1282,6 +1317,9 @@ def deploy_cloud(env: dict) -> None:
         .replace("QUARK_CLOUD_URL", CLOUD_URL)
     )
     docs = [d for d in yaml.safe_load_all(text) if d]
+    if "github-app-id" in data:
+        # Cores get a placeholder token; this cluster's credential provider adds the real one at egress (deploy_quark8s).
+        put_env(docs, "quark-control", "QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS", "true")
     apply([d for d in docs if d["kind"] == "Namespace"])
     secret = {
         "apiVersion": "v1",

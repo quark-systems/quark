@@ -86,7 +86,7 @@ impl GithubIssues {
             api,
             repository,
             tokens,
-            http: reqwest::Client::builder()
+            http: super::trust::with_extra_roots(reqwest::Client::builder())
                 .timeout(TIMEOUT)
                 .user_agent("quarkd")
                 .build()

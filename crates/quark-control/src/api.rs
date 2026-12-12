@@ -14,7 +14,7 @@ use serde_json::json;
 use time::OffsetDateTime;
 
 use crate::db::{Accept, DataPlane, DevicePoll, Heartbeat, LoginState, MemberChange, Spend, User};
-use crate::github::GitHubPerson;
+use crate::github::{self, GitHubPerson};
 use crate::{
     secret, App, ACCESS_TTL, DEVICE_CODE_TTL, DEVICE_POLL_INTERVAL, INVITATION_TTL, LOGIN_CODE_TTL,
     LOGIN_STATE_TTL, REFRESH_TTL,
@@ -1084,7 +1084,13 @@ async fn github_token(
     headers: HeaderMap,
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
-    let d = core_caller(&app, &headers, &dp).await?;
+    // The Quark Cluster's credential provider takes the real token for one of
+    // its Clusters; such a Cluster's own core gets a placeholder that the
+    // Cluster's egress swaps for it, so no token is ever inside the Cluster.
+    let (d, from_cluster) = match cluster_caller(&app, &headers, &dp).await? {
+        Some(d) => (d, true),
+        None => (core_caller(&app, &headers, &dp).await?, false),
+    };
     if !app.github.ready() {
         return Err(github_off());
     }
@@ -1095,7 +1101,17 @@ async fn github_token(
             "the org has no GitHub installation linked",
         ));
     };
-    let t = app.github.token(installation).await?;
+    let at_egress = !from_cluster
+        && d.region == "cluster"
+        && app.clusters.as_ref().is_some_and(|c| c.github_at_egress());
+    let t = if at_egress {
+        github::InstallationToken {
+            token: EGRESS_GITHUB_TOKEN.into(),
+            expires_at: OffsetDateTime::now_utc() + std::time::Duration::from_secs(3600),
+        }
+    } else {
+        app.github.token(installation).await?
+    };
     // Commits go out as the App's bot; without it they still work, as
     // whoever the host's git names.
     let bot = app.github.bot().await.unwrap_or_else(|e| {
@@ -1108,6 +1124,31 @@ async fn github_token(
         "expires_at": t.expires_at.format(&time::format_description::well_known::Rfc3339).map_err(anyhow::Error::from)?,
         "account": account,
     })))
+}
+
+/// What a Cluster's core is given in place of a GitHub token when its Quark
+/// Cluster adds the token at egress. Shaped like an installation token, so
+/// `gh` takes it; worthless anywhere else.
+pub const EGRESS_GITHUB_TOKEN: &str = "ghs_QuarkAddsTheTokenAtEgress";
+
+/// The Quark Cluster itself, presenting its cluster API token for one of its
+/// own Clusters; `None` when the bearer is someone else's.
+async fn cluster_caller(app: &App, headers: &HeaderMap, dp: &str) -> ApiResult<Option<DataPlane>> {
+    let Some(c) = &app.clusters else {
+        return Ok(None);
+    };
+    let Ok(t) = bearer(headers) else {
+        return Ok(None);
+    };
+    if !c.is_cluster(t) {
+        return Ok(None);
+    }
+    app.db
+        .data_plane(dp)
+        .await?
+        .filter(|d| d.status == "active" && d.region == "cluster")
+        .map(Some)
+        .ok_or_else(|| ApiError::not_found("no such Cluster"))
 }
 
 // ---- helpers ------------------------------------------------------------------

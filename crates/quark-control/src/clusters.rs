@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use anyhow::Context;
+use sha2::{Digest, Sha256};
 
 #[async_trait::async_trait]
 pub trait Clusters: Send + Sync {
@@ -12,19 +13,27 @@ pub trait Clusters: Send + Sync {
     async fn provision(&self, data_plane: &str, registration_code: &str) -> anyhow::Result<()>;
     /// Takes the Cluster away; gone already is fine.
     async fn delete(&self, data_plane: &str) -> anyhow::Result<()>;
+    /// Whether `token` is the Quark Cluster's own (the cluster API token, which
+    /// its credential provider also presents to take GitHub tokens).
+    fn is_cluster(&self, token: &str) -> bool;
+    /// Whether the Quark Cluster adds GitHub tokens to its Clusters' requests
+    /// at its egress, so their cores are given only a placeholder.
+    fn github_at_egress(&self) -> bool;
 }
 
 pub struct Gateway {
     url: String,
     token: String,
+    github_egress: bool,
     http: reqwest::Client,
 }
 
 impl Gateway {
-    pub fn new(url: &str, token: &str) -> anyhow::Result<Self> {
+    pub fn new(url: &str, token: &str, github_egress: bool) -> anyhow::Result<Self> {
         Ok(Self {
             url: url.trim_end_matches('/').to_string(),
             token: token.to_string(),
+            github_egress,
             // A cold boot, sqlite migrations and the first resume can take minutes.
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(300))
@@ -71,5 +80,14 @@ impl Clusters for Gateway {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())
+    }
+
+    fn is_cluster(&self, token: &str) -> bool {
+        // Compared as digests, so the time taken says nothing about the token.
+        Sha256::digest(token.as_bytes()) == Sha256::digest(self.token.as_bytes())
+    }
+
+    fn github_at_egress(&self) -> bool {
+        self.github_egress
     }
 }

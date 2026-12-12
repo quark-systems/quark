@@ -138,9 +138,17 @@ func main() {
 		slog.Error("aws config", "err", err)
 		os.Exit(1)
 	}
+	// Quark Clusters (cluster.go): their actors' tokens come from Quark Cloud.
+	var clusters clusterTokens = noClusterTokens{}
+	cloud := os.Getenv("QUARK_CLOUD_INTERNAL_URL")
+	if cloud != "" {
+		clusters = newQuarkCloudTokens(cloud, mustEnv("CLUSTER_API_TOKEN"))
+	}
+	// quark8s's own GitHub App, for workspaces' user tokens. Without it a Quark Cloud-only provider still serves
+	// Clusters (and Bob and Kiro keys), and a workspace's GitHub requests get 403.
 	app, err := loadAppSecret(ctx, secretsmanager.NewFromConfig(cfg),
 		env("GITHUB_APP_SECRET_ID", "agent-platform/github-app"), os.Getenv("GITHUB_APP_SECRET_FILE"))
-	if err != nil {
+	if err != nil && cloud == "" {
 		slog.Error("github app secret", "err", err)
 		os.Exit(1)
 	}
@@ -155,12 +163,18 @@ func main() {
 	_, _ = rand.Read(owner)
 	st := &awsStore{ddb: dynamodb.NewFromConfig(cfg), table: mustEnv("USERS_TABLE"), plain: map[string]cachedPair{}, keys: map[string]cachedPair{},
 		seal: &sealer{kms: kms.NewFromConfig(cfg), keyID: mustEnv("KMS_KEY_ID")}}
-	gh := &githubOAuth{tokenURL: env("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
-		clientID: app.ClientID, clientSecret: app.ClientSecret, client: &http.Client{Timeout: 20 * time.Second}}
-
-	tok := newTokens(st, gh, hex.EncodeToString(owner))
+	var users accessTokens = noUserTokens{}
+	wait := func() {}
+	if err != nil {
+		slog.Warn("no quark8s GitHub App: serving Quark Clusters only for GitHub", "err", err)
+	} else {
+		gh := &githubOAuth{tokenURL: env("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
+			clientID: app.ClientID, clientSecret: app.ClientSecret, client: &http.Client{Timeout: 20 * time.Second}}
+		tok := newTokens(st, gh, hex.EncodeToString(owner))
+		users, wait = tok, tok.Wait
+	}
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
-	credprovider.RegisterCredentialProviderServer(srv, &server{tokens: tok, keys: st})
+	credprovider.RegisterCredentialProviderServer(srv, &server{tokens: users, keys: st, clusters: clusters})
 	lis, err := net.Listen("tcp", env("LISTEN_ADDR", ":50051"))
 	if err != nil {
 		slog.Error("listen", "err", err)
@@ -179,12 +193,12 @@ func main() {
 		t := time.AfterFunc(10*time.Second, srv.Stop)
 		srv.GracefulStop()
 		t.Stop()
-		tok.Wait() // bounded by leaseFor; terminationGracePeriodSeconds covers it
+		wait() // bounded by leaseFor; terminationGracePeriodSeconds covers it
 	}()
 	slog.Info("listening", "addr", lis.Addr().String(), "provider", providerName)
 	if err := srv.Serve(lis); err != nil {
 		slog.Error("serve", "err", err)
 		os.Exit(1)
 	}
-	tok.Wait()
+	wait()
 }

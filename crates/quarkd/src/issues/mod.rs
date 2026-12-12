@@ -29,6 +29,7 @@ pub mod jira;
 pub mod labels;
 pub mod linear;
 pub mod migrate;
+pub mod trust;
 
 use crate::beads::{Beads, BeadsError};
 use crate::credentials::Credentials;

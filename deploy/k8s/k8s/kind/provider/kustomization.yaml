@@ -1,0 +1,10 @@
+# github-credential-provider on kind for Quark Cloud alone (scripts/kind.py, when .env has Quark Cloud's GitHub App id
+# and key but `just kind-github-app` hasn't registered quark8s's own): the managed deployment with kind's moto settings,
+# serving Quark Clusters' installation tokens from Quark Cloud. k8s/kind/github includes the same provider; kind.py adds
+# the Quark Cloud settings to either.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../platform/github-credential-provider
+patches:
+  - path: ../github/provider-patch.yaml
