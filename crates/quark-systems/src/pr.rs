@@ -464,7 +464,7 @@ impl MergeMethod {
 /// Request body for `POST /v1/pull-requests/{id}:merge`; may be empty.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct MergePullRequest {
-    /// Default `squash` on GitHub; GitLab uses the project's own setting.
+    /// The first method the repository allows, preferring squash, then a merge commit, then rebase; GitLab uses the project's own setting. A method the repository disallows is refused.
     pub method: Option<MergeMethod>,
 }
 

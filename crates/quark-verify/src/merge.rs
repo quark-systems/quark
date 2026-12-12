@@ -50,7 +50,9 @@ pub struct LandRequest {
     pub task: Option<TaskId>,
     /// The GitHub pull request URL.
     pub pull_request: String,
-    pub method: MergeMethod,
+    /// `None` picks the first method the repository allows, preferring
+    /// squash (see [`MergeMethod::pick`]).
+    pub method: Option<MergeMethod>,
     /// A clone of the repo; never changed.
     pub checkout: PathBuf,
     /// The repo name the gates config is keyed by.
@@ -260,6 +262,19 @@ impl GuardedMerge {
                 return Ok(Landing::refused(None, "it was closed without merging"))
             }
         }
+        // Pick the method before rebasing, so a merge the repository would
+        // refuse pushes nothing. If its settings cannot be read, the request
+        // (or squash) is tried and the forge has the last word.
+        let method = match self.forge.merge_methods(&repo).await {
+            Ok(allowed) => match MergeMethod::pick(req.method, &allowed) {
+                Ok(m) => m,
+                Err(reason) => return Ok(Landing::refused(None, reason)),
+            },
+            Err(e) => {
+                tracing::warn!(error = %e, repo, "could not read allowed merge methods");
+                req.method.unwrap_or_default()
+            }
+        };
         let mut change = Change {
             project: req.project.clone(),
             // A pull request no task owns is verified under the
@@ -388,13 +403,13 @@ impl GuardedMerge {
             });
         }
         self.forge
-            .merge(&repo, number, &change.head, req.method)
+            .merge(&repo, number, &change.head, method)
             .await?;
         let merged = Merged {
             pull_request: req.pull_request.clone(),
             repo,
             head: change.head.clone(),
-            method: req.method,
+            method,
             outside: false,
             base: Some(pull.base.clone()),
         };
@@ -672,7 +687,7 @@ mod tests {
                 project: "p".into(),
                 task: Some("t1".into()),
                 pull_request: URL.into(),
-                method: MergeMethod::Squash,
+                method: None,
                 checkout: self.checkout.clone(),
                 repo_name: "app".into(),
                 gates: RepoGates {
@@ -709,6 +724,59 @@ mod tests {
             Outcome::Refused { retry, .. } => *retry,
             other => panic!("expected a refusal, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn merges_with_the_method_the_repository_allows() {
+        // A rebase-only repository: squash and merge commits are off.
+        let r = Repo::new();
+        r.forge
+            .set_merge_methods("acme/app", &[MergeMethod::Rebase]);
+        let head = r.origin_sha("b");
+        let l = r.land("test -f feature").await;
+        assert_eq!(l.outcome, Outcome::Merged { head: head.clone() });
+        assert_eq!(
+            r.forge.merges(),
+            vec![("acme/app".into(), 1, head, MergeMethod::Rebase)]
+        );
+        let events = r.log.read(Seq::ZERO, 100).await.unwrap();
+        let merged: Merged = events
+            .iter()
+            .find(|e| e.kind.as_str() == kinds::MERGED)
+            .unwrap()
+            .decode()
+            .unwrap();
+        assert_eq!(merged.method, MergeMethod::Rebase);
+    }
+
+    #[tokio::test]
+    async fn refuses_a_requested_method_the_repository_disallows() {
+        let r = Repo::new();
+        r.forge
+            .set_merge_methods("acme/app", &[MergeMethod::Merge, MergeMethod::Rebase]);
+        let mut req = r.request("test -f feature");
+        req.method = Some(MergeMethod::Squash);
+        let l = r.merge.land(&req).await.unwrap();
+        let reason = refusal(&l);
+        assert!(reason.contains("does not allow squash"), "{reason}");
+        assert!(reason.contains("merge, rebase"), "{reason}");
+        assert!(!retried(&l));
+        // Refused before the gates ran, and nothing merged.
+        assert!(l.verdict.is_none());
+        assert!(r.forge.merges().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unreadable_settings_fall_back_to_squash() {
+        let r = Repo::new();
+        r.forge.fail_merge_methods(true);
+        let head = r.origin_sha("b");
+        let l = r.land("test -f feature").await;
+        assert_eq!(l.outcome, Outcome::Merged { head: head.clone() });
+        assert_eq!(
+            r.forge.merges(),
+            vec![("acme/app".into(), 1, head, MergeMethod::Squash)]
+        );
     }
 
     #[tokio::test]
