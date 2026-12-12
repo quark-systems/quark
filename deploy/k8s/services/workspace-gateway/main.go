@@ -266,12 +266,19 @@ func main() {
 	defer stop()
 	// The controller always runs: with idle suspend off it still suspends evicted workspaces (idle.go).
 	rt := os.Getenv("REALTIME_TABLE")
+	// Quark Clusters sleep sooner than workspaces: nobody types in them, and a wake takes seconds.
+	clusterIdle, err := time.ParseDuration(env("CLUSTER_IDLE_TIMEOUT", "10m"))
+	if err != nil || clusterIdle < 0 {
+		slog.Error("bad CLUSTER_IDLE_TIMEOUT")
+		os.Exit(2)
+	}
 	if idle.def > 0 {
 		g.idle = &idle
 	}
 	host, _ := os.Hostname()
-	ctl := &idleController{cfg: idle, actors: prov, log: g.log, holder: host, now: time.Now,
-		store: &ddbIdleStore{ddb: dynamodb.NewFromConfig(cfg), users: users, realtime: rt, now: time.Now}}
+	ctl := &idleController{cfg: idle, actors: forgetOnSuspend{prov, g}, log: g.log, holder: host, now: time.Now,
+		store: &ddbIdleStore{ddb: dynamodb.NewFromConfig(cfg), users: users, realtime: rt, now: time.Now,
+			clusterTimeout: clusterIdle}}
 	if g.sshKeys != nil && g.sshMode != sshDisabled {
 		ctl.onAwake = g.pushSSHKeysOnWake
 	}

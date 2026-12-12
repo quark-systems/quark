@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -343,6 +344,10 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
 	}
+	if r.Method == http.MethodPost && strings.HasPrefix(rest, issueHookPath) {
+		c.serveHook(w, r, dp, rest)
+		return
+	}
 	token := requestToken(r)
 	if token == "" {
 		if ck, err := r.Cookie(sessionCookie); err == nil && ck.Value != "" {
@@ -358,11 +363,26 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := clusterRef(dp)
-	if ok, wk := c.g.awake(r.Context(), ref); !ok {
-		w.Header().Set("Retry-After", "2")
-		msg := "The Cluster is waking up."
+	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
+	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
+	page := wantsPage(r)
+	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	if asleep {
+		w.Header().Set(asleepHeader, "1")
+		w.Header().Set("Cache-Control", "no-store")
+		clusterError(w, http.StatusServiceUnavailable, "asleep", "Quark is asleep. Resume to wake it.")
+		return
+	}
+	if !ok {
+		w.Header().Set("Retry-After", wakeRetry)
+		w.Header().Set("Cache-Control", "no-store")
+		if page {
+			wakingPage(w, wk)
+			return
+		}
+		msg := "Quark is waking up."
 		if wk.err != nil {
-			msg = "The Cluster couldn't wake: " + wk.err.Error()
+			msg = "Quark couldn't wake: " + shortErr(wk.err)
 		}
 		clusterError(w, http.StatusServiceUnavailable, "waking", msg)
 		return
@@ -375,6 +395,63 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// issueHookPath is quarkd's tracker webhook (api::ISSUE_HOOK_PATH): it carries the tracker's signature, which the core
+// checks, not a Quark Cloud token.
+const issueHookPath = "/v1/hooks/issues/"
+
+// hookWait bounds how long a webhook is held while the core wakes: trackers don't retry a failed delivery.
+var hookWait = 90 * time.Second
+
+// serveHook forwards a tracker's webhook, waking the core first and holding the delivery until it is up.
+func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest string) {
+	ref := clusterRef(dp)
+	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
+	defer cancel()
+	for {
+		ok, wk := c.g.awake(ctx, ref)
+		if ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			msg := "Quark didn't wake in time"
+			if wk.err != nil {
+				msg += ": " + shortErr(wk.err)
+			}
+			w.Header().Set("Retry-After", wakeRetry)
+			clusterError(w, http.StatusServiceUnavailable, "waking", msg)
+			return
+		case <-time.After(time.Second):
+		}
+	}
+	rctx := context.WithValue(r.Context(), actorKey{}, ref)
+	rctx = context.WithValue(rctx, dataPlaneKey{}, dp)
+	rctx = context.WithValue(rctx, prefixKey{}, "/dp/"+dp)
+	r2 := r.Clone(rctx)
+	r2.URL.Path = rest
+	r2.URL.RawPath = ""
+	r2.Header.Del("Authorization")
+	c.proxy.ServeHTTP(w, r2)
+}
+
+// The app's sleep protocol (app/src/api/client.ts): a 503 with asleepHeader pauses its polling until the person
+// resumes, which sends wakeHeader.
+const (
+	asleepHeader = "X-Quark-Workspace-Asleep"
+	wakeHeader   = "X-Quark-Wake"
+)
+
+// wakingPage is a page load while the core resumes: it reloads itself until Quark is up.
+func wakingPage(w http.ResponseWriter, wk wake) {
+	note := "This usually takes a few seconds. Nothing is lost while Quark sleeps."
+	if wk.err != nil {
+		note = "The last try failed (" + html.EscapeString(shortErr(wk.err)) + "). Trying again."
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="%s"><title>Waking Quark</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#131418;color:#e4e5e8;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:24px}h1{font-size:20px;font-weight:600;margin:0 0 8px}p{margin:0;color:#a1a2a8}</style><main><h1>Waking Quark</h1><p role="status">%s This page opens Quark by itself when it is up.</p></main></html>`, wakeRetry, note)
 }
 
 // ---- a browser's session --------------------------------------------------------------------------------------------

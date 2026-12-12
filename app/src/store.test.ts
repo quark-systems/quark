@@ -318,6 +318,40 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(FakeWebSocket.instances[1].url).toMatch(/\/v1\/events\?cursor=12$/);
   });
 
+  it("keeps asking while the gateway is still waking the workspace", async () => {
+    vi.useFakeTimers();
+    let asleep = false;
+    let wakeAsks = 0;
+    stubDaemon((path, init) => {
+      if (path === "/v1/health") {
+        if (new Headers(init?.headers).get(WAKE_HEADER) === "1") {
+          wakeAsks++;
+          // The first two asks start and wait on the resume: 503 without the asleep header.
+          if (wakeAsks <= 2) return jsonResponse({ error: { code: "waking", message: "Quark is waking up." } }, 503);
+          asleep = false;
+        }
+        if (asleep) return jsonResponse({ error: { message: "asleep" } }, 503, { [ASLEEP_HEADER]: "1" });
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+      }
+      return jsonResponse([]);
+    });
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    asleep = true;
+    FakeWebSocket.instances[0].emitClose();
+    await vi.runAllTicks();
+    await socketOpened();
+    expect(getState().asleep).toBe(true);
+
+    const resumed = resumeWorkspace();
+    await vi.advanceTimersByTimeAsync(5_000);
+    await resumed;
+    await socketOpened();
+    expect(wakeAsks).toBe(3);
+    expect(getState().asleep).toBe(false);
+  });
+
   it("resets store state and runs fresh start() when health.instance_id changes", async () => {
     vi.useFakeTimers();
     let instanceId = "inst-1";

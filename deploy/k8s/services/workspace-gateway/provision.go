@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
@@ -62,6 +63,10 @@ type ateProvisioner struct {
 	pair             *http.Client // DialContext through atenet-router
 	pollEvery        time.Duration
 	control          func() (ateapi.ControlClient, func(), error) // tests; nil: dial ate-api
+
+	connMu sync.Mutex
+	conn   *grpc.ClientConn // shared by every call; replaced when the CA bundle changes
+	connCA []byte
 }
 
 // Substrate gives each actor a single egress policy named "default".
@@ -80,7 +85,12 @@ func (f bearerFile) GetRequestMetadata(context.Context, ...string) (map[string]s
 
 func (bearerFile) RequireTransportSecurity() bool { return true }
 
-// client dials per operation (they are rare), so a rotated trust bundle is always picked up.
+// oldConnGrace is how long a connection replaced by a rotated CA bundle stays open for the calls still using it.
+const oldConnGrace = 2 * time.Minute
+
+// client shares one connection: the gateway checks an actor's state on most requests to a Cluster, and a dial per
+// call (a TLS handshake each) piles up under an open tab's polling. The CA bundle is re-read on every call, and a
+// rotated one gets a new connection, so rotation is still picked up.
 func (p *ateProvisioner) client() (ateapi.ControlClient, func(), error) {
 	if p.control != nil {
 		return p.control()
@@ -89,17 +99,30 @@ func (p *ateProvisioner) client() (ateapi.ControlClient, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, nil, errors.New("ate-api CA bundle has no certificates")
+	p.connMu.Lock()
+	defer p.connMu.Unlock()
+	if p.conn != nil && bytes.Equal(ca, p.connCA) {
+		return ateapi.NewControlClient(p.conn), func() {}, nil
 	}
-	cc, err := grpc.NewClient(p.addr,
-		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: p.serverName, RootCAs: pool, MinVersion: tls.VersionTLS13})),
-		grpc.WithPerRPCCredentials(bearerFile(p.tokenFile)))
+	cc, err := p.dial(ca)
 	if err != nil {
 		return nil, nil, err
 	}
-	return ateapi.NewControlClient(cc), func() { _ = cc.Close() }, nil
+	if old := p.conn; old != nil {
+		time.AfterFunc(oldConnGrace, func() { _ = old.Close() })
+	}
+	p.conn, p.connCA = cc, ca
+	return ateapi.NewControlClient(cc), func() {}, nil
+}
+
+func (p *ateProvisioner) dial(ca []byte) (*grpc.ClientConn, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(ca) {
+		return nil, errors.New("ate-api CA bundle has no certificates")
+	}
+	return grpc.NewClient(p.addr,
+		grpc.WithTransportCredentials(credentials.NewTLS(&tls.Config{ServerName: p.serverName, RootCAs: pool, MinVersion: tls.VersionTLS13})),
+		grpc.WithPerRPCCredentials(bearerFile(p.tokenFile)))
 }
 
 // loadProto parses a protojson YAML file the way kubectl-ate -f does.

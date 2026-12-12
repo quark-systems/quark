@@ -117,7 +117,7 @@ function WorkspaceAsleepBar() {
   };
   return (
     <div className="session-banner workspace-asleep" role="status" data-testid="workspace-asleep-banner">
-      <span>Workspace asleep</span>
+      <span>{waking ? "Waking Quark…" : "Quark is asleep"}</span>
       {err && <span className="bad ellipsis">{err}</span>}
       <span className="spacer" />
       <Button kind="primary" disabled={waking} onClick={() => void resume()} data-testid="resume-workspace">

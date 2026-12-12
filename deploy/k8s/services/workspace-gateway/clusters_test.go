@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
 type memClusterKeys struct {
@@ -318,5 +320,116 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	c.ServeHTTP(w, r)
 	if w.Code != 404 {
 		t.Fatalf("session trade through the front door: %d", w.Code)
+	}
+}
+
+func TestClusterAsleepStaysAsleepForAnOpenTab(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	tok := f.token(t, nil)
+	req := func(path string, h map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		for k, v := range h {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	// The tab's own polling: told it's asleep, and nothing wakes.
+	w := req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json"})
+	if w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("background request: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("background request woke it: %d", resumes)
+	}
+	// Resume in the app asks to wake: a resume starts, and the app is told to retry.
+	w = req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json", "X-Quark-Wake": "1"})
+	if w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || !strings.Contains(w.Body.String(), "waking") {
+		t.Fatalf("wake request: %d %s", w.Code, w.Body)
+	}
+	<-wk.done
+	// Once it runs, requests go through.
+	w = req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json"})
+	if w.Code != 200 {
+		t.Fatalf("after waking: %d %s", w.Code, w.Body)
+	}
+	<-f.seen
+
+	// A page load wakes it too, and shows a page that reloads.
+	wk.mu.Lock()
+	wk.state = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	wk.mu.Unlock()
+	f.c.g.forgetRunning(clusterRef("dp_abc"))
+	wk.release = make(chan struct{})
+	w = req("/dp/dp_abc/", map[string]string{"Sec-Fetch-Mode": "navigate"})
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "Waking Quark") || !strings.Contains(w.Body.String(), `http-equiv="refresh"`) {
+		t.Fatalf("page load: %d %s", w.Code, w.Body)
+	}
+	close(wk.release)
+	<-wk.done
+}
+
+func TestClusterHookWakesTheCoreAndWaits(t *testing.T) {
+	f := newClusterFixture(t, 202)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	// No Quark Cloud token: the core checks the tracker's signature. The delivery waits for the wake, then goes through.
+	r := httptest.NewRequest("POST", "/dp/dp_abc/v1/hooks/issues/p1", strings.NewReader(`{"action":"opened"}`))
+	r.Header.Set("Authorization", "Bearer not-for-the-core")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("hook: %d %s", w.Code, w.Body)
+	}
+	got := <-f.seen
+	if got.URL.Path != "/v1/hooks/issues/p1" || got.Header.Get("Authorization") != "" {
+		t.Fatalf("core saw %s auth %q", got.URL.Path, got.Header.Get("Authorization"))
+	}
+	if _, resumes := wk.counts(); resumes != 1 {
+		t.Fatalf("resumes %d", resumes)
+	}
+	// Anything else without a token is still refused.
+	w = httptest.NewRecorder()
+	f.c.ServeHTTP(w, httptest.NewRequest("POST", "/dp/dp_abc/v1/projects", nil))
+	if w.Code != 401 {
+		t.Fatalf("no token: %d", w.Code)
+	}
+}
+
+// The idle controller suspends a Cluster the gateway saw running a moment ago: the open tab's next poll is told it is
+// asleep, not proxied (which the router would answer by resuming it).
+func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	f.c.g.waker = wk
+	tok := f.token(t, nil)
+	poll := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/dp/dp_abc/v1/health", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Accept", "application/json")
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	if w := poll(); w.Code != 200 {
+		t.Fatalf("running: %d", w.Code)
+	}
+	<-f.seen
+	actors := forgetOnSuspend{&fakeIdleActors{}, f.c.g}
+	wk.mu.Lock()
+	wk.state = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	wk.mu.Unlock()
+	if err := actors.Suspend(context.Background(), clusterRef("dp_abc")); err != nil {
+		t.Fatal(err)
+	}
+	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("after the idle suspend: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("woke it: %d", resumes)
 	}
 }
