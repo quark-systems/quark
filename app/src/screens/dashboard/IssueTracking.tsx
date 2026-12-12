@@ -2,7 +2,7 @@
 // Beads database) or one external tracker; decisions and memory stay in Beads either way. Changing
 // it moves the open issues once (preview first), then the Project keeps them in the new place.
 import React, { useEffect, useState } from "react";
-import { api, IssueHook, IssueMigrationReport, IssueProviderKind, IssueTracking as Tracking, IssueTrackingStatus, JiraMappedStatus, NotAvailable, Project, ProjectCredentials } from "../../api";
+import { api, IssueHook, IssueMigrationReport, IssueRelabelReport, IssueProviderKind, IssueTracking as Tracking, IssueTrackingStatus, JiraMappedStatus, NotAvailable, Project, ProjectCredentials } from "../../api";
 import { KeptToken } from "../../components/KeptToken";
 import { githubRepo } from "../../issues";
 import { ago, errText } from "../../util";
@@ -115,6 +115,7 @@ function Editor({ project, status, onChanged }: { project: Project; status: Issu
           <span className={status.health.ok ? "" : "bad"} data-testid="issue-tracking-health">Checked {ago(status.health.checked_at)}: {status.health.message}</span>
         </FieldHint>
       )}
+      {current.provider === "github" && <Relabel pid={pid} />}
       {current.provider !== "builtin" && <Webhook pid={pid} />}
       {done && (
         <FieldHint>
@@ -251,6 +252,52 @@ const TOKENS = {
     hint: "Create a personal API key in Linear's security settings. Quark's writes go as the key's owner.",
   },
 };
+
+/** Old-form labels (`type::feature`, `priority::high`, `status:in-progress`) on GitHub issues, made GitHub's own. */
+function Relabel({ pid }: { pid: string }) {
+  const [report, setReport] = useState<IssueRelabelReport | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (dryRun: boolean) => {
+    setBusy(true); setErr(null);
+    try { setReport(await api.relabelIssueTracking(pid, dryRun)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  const pending = report?.dry_run && (report.issues.length > 0 || report.labels_removed.length > 0);
+  return (
+    <Disclosure summary="Labels">
+      <div className="flex flex-col gap-2" data-testid="issue-tracking-relabel">
+        <FieldHint>
+          Quark uses GitHub's own labels: bug, enhancement (feature), and single names for the rest: epic, chore, in progress, blocked,
+          deferred, P0, P1, P3, P4. A task and P2 have no label. Issues from an earlier sync may carry labels such as type::feature or
+          priority::high; fixing replaces them and deletes the old labels from the repository.
+        </FieldHint>
+        {report && (
+          <div className="flex flex-col gap-1" data-testid="issue-tracking-relabel-report">
+            <span>
+              {report.issues.length === 0 && report.labels_removed.length === 0
+                ? "Every label is already in this scheme."
+                : `${report.dry_run ? "Would change" : "Changed"} the labels on ${report.issues.length} issue${report.issues.length === 1 ? "" : "s"}${report.labels_removed.length ? ` and ${report.dry_run ? "delete" : "deleted"} ${report.labels_removed.join(", ")}` : ""}.`}
+            </span>
+            {report.issues.length > 0 && (
+              <ul className="faint">
+                {report.issues.slice(0, 20).map((i) => (
+                  <li key={i.id}>{i.title} <span className="mono">({i.id}: {i.from.join(", ") || "none"} → {i.to.join(", ") || "none"})</span></li>
+                ))}
+                {report.issues.length > 20 && <li>and {report.issues.length - 20} more</li>}
+              </ul>
+            )}
+          </div>
+        )}
+        {err && <FormError>{err}</FormError>}
+        <div>
+          {pending
+            ? <Button kind="primary" onClick={() => void run(false)} disabled={busy} data-testid="issue-tracking-relabel-fix">{busy ? "Fixing…" : "Fix labels"}</Button>
+            : <Button kind="quiet" onClick={() => void run(true)} disabled={busy} data-testid="issue-tracking-relabel-preview">{busy ? "Checking…" : "Check labels"}</Button>}
+        </div>
+      </div>
+    </Disclosure>
+  );
+}
 
 /** Quark reads an external tracker every two minutes; on a Quark Cluster a webhook shows changes at once. */
 function Webhook({ pid }: { pid: string }) {

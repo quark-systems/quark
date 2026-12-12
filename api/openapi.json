@@ -5459,6 +5459,86 @@
         }
       }
     },
+    "/v1/projects/{id}/issue-tracking:relabel": {
+      "post": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Puts the issue labels in the Project's GitHub repository in Quark's\ncurrent scheme: GitHub's own `bug` and `enhancement`, single-name\nlabels for the rest; old-form labels (`type::feature`,\n`status:in-progress`…) are replaced and then deleted.",
+        "operationId": "relabel_issue_tracking",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/IssueRelabel"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IssueRelabelReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The Project doesn't keep its issues in GitHub Issues",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "`issues_failed`: GitHub refused a write; run it again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "`issues_unavailable`: GitHub cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/issues": {
       "get": {
         "tags": [
@@ -16395,6 +16475,43 @@
           }
         }
       },
+      "IssueRelabel": {
+        "type": "object",
+        "description": "A request to put the tracker's issue labels in Quark's current scheme.",
+        "properties": {
+          "dry_run": {
+            "type": "boolean",
+            "description": "Say what would change without changing it."
+          }
+        }
+      },
+      "IssueRelabelReport": {
+        "type": "object",
+        "description": "What relabeling did, or would do in a dry run.",
+        "required": [
+          "dry_run",
+          "issues",
+          "labels_removed"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/RelabeledIssue"
+            }
+          },
+          "labels_removed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Old-form repository labels no issue uses any more, deleted (or to\ndelete)."
+          }
+        }
+      },
       "IssueTracking": {
         "type": "object",
         "description": "Where a Project keeps its issues: built in (its Beads database) or one\nexternal tracker. At most one tracker per Project. Decisions and\nmemories stay in Beads either way.",
@@ -19180,6 +19297,36 @@
               "null"
             ],
             "description": "Who is rejecting, as for [`AcceptMemoryProposal::decided_by`]."
+          }
+        }
+      },
+      "RelabeledIssue": {
+        "type": "object",
+        "description": "One issue whose labels change.",
+        "required": [
+          "id",
+          "title",
+          "from",
+          "to"
+        ],
+        "properties": {
+          "from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "to": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },

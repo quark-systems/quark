@@ -3,10 +3,11 @@
 //!
 //! - Ids are `<repo>#<number>` (`quark#42`), as people write them.
 //! - GitHub has open and closed only, so Quark's other statuses are labels:
-//!   `status:in-progress`, `status:blocked`, `status:deferred`. Priority is
-//!   a `P0`…`P4` label (none reads as P2). The type is the issue's GitHub
-//!   issue type when the organization has them, else a `bug`,
-//!   `enhancement` (feature), `epic`, `chore` or `task` label.
+//!   `in progress`, `blocked`, `deferred`. Priority is a `P0`…`P4` label
+//!   (none reads as P2). The type is the issue's GitHub issue type when the
+//!   organization has them, else GitHub's `bug` or `enhancement` (feature),
+//!   or `epic` or `chore`; a task has no label. See [`super::labels`],
+//!   which also reads the forms earlier builds wrote.
 //! - "Waits for" is GitHub's issue dependencies (blocked by); a parent is
 //!   GitHub's sub-issues. GitHub has no plain "related" link, so relating
 //!   two issues comments on the issue.
@@ -25,12 +26,15 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use quark_systems::{
     DraftIssue, Issue, IssueComment, IssueDetail, IssueLinkKind, IssuePatch, IssueProviderKind,
-    IssueRef, RelatedIssue,
+    IssueRef, IssueRelabelReport, RelabeledIssue, RelatedIssue,
 };
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use super::labels::{
+    self, github_type_label, priority_label, priority_of, status_label, status_of, type_of,
+};
 use super::{Authorship, IssueError, IssueProvider};
 
 /// How long a listed repository's issues are served from memory.
@@ -40,20 +44,6 @@ const CLOSED_DAYS: i64 = 30;
 /// Most pages of 100 read per list.
 const MAX_PAGES: u32 = 10;
 const TIMEOUT: Duration = Duration::from_secs(30);
-
-pub const STATUS_PREFIX: &str = "status:";
-const STATUSES: &[(&str, &str)] = &[
-    ("in_progress", "status:in-progress"),
-    ("blocked", "status:blocked"),
-    ("deferred", "status:deferred"),
-];
-const TYPES: &[(&str, &str)] = &[
-    ("bug", "bug"),
-    ("feature", "enhancement"),
-    ("epic", "epic"),
-    ("chore", "chore"),
-    ("task", "task"),
-];
 
 /// Each repository's last listing, by `owner/repo`.
 type Listings = HashMap<String, (Instant, Vec<Issue>)>;
@@ -252,10 +242,10 @@ impl GithubIssues {
         let status = if closed {
             "closed".to_string()
         } else {
-            STATUSES
+            names
                 .iter()
-                .find(|(_, l)| names.iter().any(|n| n.eq_ignore_ascii_case(l)))
-                .map_or("open", |(s, _)| s)
+                .find_map(|n| status_of(n))
+                .unwrap_or("open")
                 .to_string()
         };
         let priority = names.iter().find_map(|n| priority_of(n)).unwrap_or(2);
@@ -263,16 +253,11 @@ impl GithubIssues {
             .issue_type
             .as_ref()
             .map(|t| t.name.to_lowercase())
-            .or_else(|| {
-                TYPES
-                    .iter()
-                    .find(|(_, l)| names.iter().any(|n| n.eq_ignore_ascii_case(l)))
-                    .map(|(t, _)| t.to_string())
-            })
+            .or_else(|| names.iter().find_map(|n| type_of(n)).map(str::to_string))
             .unwrap_or_else(|| "task".into());
         let labels: Vec<String> = names
             .iter()
-            .filter(|n| !is_quark_label(n))
+            .filter(|n| !labels::is_quark(n))
             .map(|n| n.to_string())
             .collect();
         let open_blockers = i
@@ -317,11 +302,11 @@ impl GithubIssues {
     /// Labels for a new issue: its own, its type's and its priority's.
     fn new_labels(d: &DraftIssue) -> Vec<String> {
         let mut out: Vec<String> = d.labels.iter().map(|l| l.trim().to_string()).collect();
-        if let Some((_, l)) = TYPES.iter().find(|(t, _)| *t == d.issue_type) {
+        if let Some(l) = github_type_label(&d.issue_type) {
             out.push(l.to_string());
         }
-        if d.priority != 2 {
-            out.push(format!("P{}", d.priority));
+        if let Some(l) = priority_label(d.priority) {
+            out.push(l);
         }
         out.sort();
         out.dedup();
@@ -337,6 +322,79 @@ impl GithubIssues {
         )
         .await?;
         Ok(())
+    }
+
+    /// Puts every issue's labels, open and closed, in Quark's current
+    /// scheme ([`labels::github_relabel`]): GitHub's `bug` and
+    /// `enhancement`, single-name status labels, `P0`…`P4`. Then deletes
+    /// old-form labels (`type::feature`, `status:in-progress`, `task`…)
+    /// from the repository, as no issue uses them any more.
+    pub async fn relabel(&self, dry_run: bool) -> Result<IssueRelabelReport, IssueError> {
+        let mut report = IssueRelabelReport {
+            dry_run,
+            issues: Vec::new(),
+            labels_removed: Vec::new(),
+        };
+        let all = self.pages("state=all").await?;
+        for i in &all {
+            let from: Vec<String> = i.labels.iter().map(|l| l.name.clone()).collect();
+            let Some(to) = labels::github_relabel(&from) else {
+                continue;
+            };
+            if !dry_run {
+                self.call(
+                    Method::PATCH,
+                    &self.repo_path(&format!("/issues/{}", i.number)),
+                    Some(json!({ "labels": to })),
+                )
+                .await?;
+            }
+            report.issues.push(RelabeledIssue {
+                id: self.key(i.number),
+                title: i.title.clone(),
+                from,
+                to,
+            });
+        }
+        let mut repo_labels: Vec<GhLabel> = Vec::new();
+        for page in 1..=MAX_PAGES {
+            let v = self
+                .call(
+                    Method::GET,
+                    &self.repo_path(&format!("/labels?per_page=100&page={page}")),
+                    None,
+                )
+                .await?;
+            let batch: Vec<GhLabel> = from(v)?;
+            let n = batch.len();
+            repo_labels.extend(batch);
+            if n < 100 {
+                break;
+            }
+        }
+        for l in repo_labels
+            .iter()
+            .filter(|l| labels::github_retired(&l.name))
+        {
+            if !dry_run {
+                match self
+                    .call(
+                        Method::DELETE,
+                        &self.repo_path(&format!("/labels/{}", path_segment(&l.name))),
+                        None,
+                    )
+                    .await
+                {
+                    Ok(_) | Err(IssueError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            report.labels_removed.push(l.name.clone());
+        }
+        if !dry_run {
+            self.forget();
+        }
+        Ok(report)
     }
 
     /// The repository can be reached with the token and has issues on.
@@ -365,21 +423,6 @@ impl GithubIssues {
     }
 }
 
-/// `P0`…`P4` as a priority.
-fn priority_of(label: &str) -> Option<u8> {
-    let n = label
-        .strip_prefix('P')
-        .or_else(|| label.strip_prefix('p'))?;
-    n.parse::<u8>().ok().filter(|n| *n <= 4)
-}
-
-/// Labels Quark reads as status, priority or type rather than showing.
-fn is_quark_label(n: &str) -> bool {
-    priority_of(n).is_some()
-        || n.to_ascii_lowercase().starts_with(STATUS_PREFIX)
-        || TYPES.iter().any(|(_, l)| n.eq_ignore_ascii_case(l))
-}
-
 /// The issue's labels after the patch: its own adds and removes, and the
 /// status and priority labels it sets.
 pub fn patched_labels(current: &[String], patch: &IssuePatch) -> Vec<String> {
@@ -391,21 +434,33 @@ pub fn patched_labels(current: &[String], patch: &IssuePatch) -> Vec<String> {
         set.insert(l.trim().to_string());
     }
     if let Some(s) = &patch.status {
-        set.retain(|x| !x.to_ascii_lowercase().starts_with(STATUS_PREFIX));
-        if let Some((_, l)) = STATUSES.iter().find(|(k, _)| k == s) {
+        set.retain(|x| status_of(x).is_none());
+        if let Some(l) = status_label(s) {
             set.insert(l.to_string());
         }
     }
     if patch.close.is_some() {
-        set.retain(|x| !x.to_ascii_lowercase().starts_with(STATUS_PREFIX));
+        set.retain(|x| status_of(x).is_none());
     }
     if let Some(p) = patch.priority {
         set.retain(|x| priority_of(x).is_none());
-        if p != 2 {
-            set.insert(format!("P{p}"));
+        if let Some(l) = priority_label(p) {
+            set.insert(l);
         }
     }
     set.into_iter().collect()
+}
+
+/// `s` as one URL path segment.
+fn path_segment(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 fn from<T: serde::de::DeserializeOwned>(v: Value) -> Result<T, IssueError> {

@@ -917,6 +917,7 @@ const beadsStatus = new Map(); // project id -> BeadsStatus
 const beadsIssues = new Map(); // project id -> Map(issue id -> stored issue: Issue fields minus the computed ones, plus `related`, `comments`)
 const beadsMemories = new Map(); // project id -> BeadsMemory[]
 const issueTracking = new Map();
+const relabeled = new Set(); // Projects whose GitHub labels were fixed
 const projectJiraTokens = new Map();
 const projectLinearTokens = new Map();
 const issueDrafts = new Map(); // draft id -> IssueDraft
@@ -2505,7 +2506,7 @@ const server = http.createServer(async (req, res) => {
     }
   }
   // Where each Project keeps its issues; built in unless it moved them.
-  if ((r = m(/^\/v1\/projects\/([^/]+)\/issue-tracking(:check|:migrate|:hook)?$/))) {
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/issue-tracking(:check|:migrate|:hook|:relabel)?$/))) {
     const proj = projects.get(decodeURIComponent(r[1]));
     if (!proj) return notFound(res);
     const pid = proj.id, op = r[2] ?? "";
@@ -2537,6 +2538,18 @@ const server = http.createServer(async (req, res) => {
     }
     if (!op && req.method === "GET") return send(res, 200, current);
     if (op === ":check" && req.method === "POST") return send(res, 200, { ...current, health: health(current) });
+    if (op === ":relabel" && req.method === "POST") {
+      if (current.provider !== "github") return invalid(res, "only a Project that keeps its issues in GitHub Issues has labels to fix");
+      const body = await readJson(req);
+      const done = relabeled.has(pid);
+      if (!body?.dry_run) relabeled.add(pid);
+      const n = current.github.repository.split("/")[1];
+      const issues = done ? [] : [
+        { id: `${n}#3`, title: "Search", from: ["type::feature", "priority::high", "mvp"], to: ["enhancement", "P1", "mvp"] },
+        { id: `${n}#4`, title: "Fix typo", from: ["type::task", "priority::medium"], to: [] },
+      ];
+      return send(res, 200, { dry_run: !!body?.dry_run, issues, labels_removed: done ? [] : ["type::feature", "type::task", "priority::high", "priority::medium"] });
+    }
     if (op === ":hook" && req.method === "POST") {
       if (current.provider === "builtin") return send(res, 409, { error: { code: "builtin", message: "the Project keeps its issues in Beads; webhooks are for an external tracker" } });
       const path = `/v1/hooks/issues/${pid}`;

@@ -11,9 +11,9 @@ use axum::Json;
 use quark_systems::{
     AcceptIssueDraft, BeadsMemory, BeadsState, BeadsStatus, DraftMessage, DraftRole, DraftText,
     ErrorBody, Issue, IssueDetail, IssueDraft, IssueDraftState, IssueLink, IssueMigration,
-    IssueMigrationReport, IssuePatch, IssueProviderKind, IssueTracking, IssueTrackingStatus,
-    NewIssue, NewIssueComment, SyncDirection, SyncRule, TrackerHealth, WriteIssueDraft,
-    WriteSyncRules,
+    IssueMigrationReport, IssuePatch, IssueProviderKind, IssueRelabel, IssueRelabelReport,
+    IssueTracking, IssueTrackingStatus, NewIssue, NewIssueComment, SyncDirection, SyncRule,
+    TrackerHealth, WriteIssueDraft, WriteSyncRules,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -421,6 +421,37 @@ pub async fn migrate_issue_tracking(
     project(&state, &id).await?;
     let report = issues(&state).migrate(&id, &m).await?;
     if !report.dry_run {
+        changed_issues(&state, &id);
+    }
+    Ok(Json(report))
+}
+
+/// Puts the issue labels in the Project's GitHub repository in Quark's
+/// current scheme: GitHub's own `bug` and `enhancement`, single-name
+/// labels for the rest; old-form labels (`type::feature`,
+/// `status:in-progress`…) are replaced and then deleted.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/issue-tracking:relabel",
+    tag = "beads",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = IssueRelabel,
+    responses(
+        (status = 200, body = IssueRelabelReport),
+        (status = 400, body = ErrorBody, description = "The Project doesn't keep its issues in GitHub Issues"),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody, description = "`issues_failed`: GitHub refused a write; run it again"),
+        (status = 503, body = ErrorBody, description = "`issues_unavailable`: GitHub cannot be used")
+    )
+)]
+pub async fn relabel_issue_tracking(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(r): Json<IssueRelabel>,
+) -> Result<Json<IssueRelabelReport>, ApiError> {
+    project(&state, &id).await?;
+    let report = issues(&state).relabel(&id, r.dry_run).await?;
+    if !report.dry_run && !report.issues.is_empty() {
         changed_issues(&state, &id);
     }
     Ok(Json(report))
@@ -1097,6 +1128,7 @@ pub(super) async fn ready(state: &AppState, project_id: &str) -> bool {
         put_issue_tracking,
         check_issue_tracking,
         migrate_issue_tracking,
+        relabel_issue_tracking,
         create_issue,
         update_issue,
         comment_issue,
@@ -1143,6 +1175,10 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/issue-tracking:migrate",
             post(migrate_issue_tracking),
+        )
+        .route(
+            "/v1/projects/{id}/issue-tracking:relabel",
+            post(relabel_issue_tracking),
         )
         .route(
             "/v1/projects/{id}/issues/{issue_id}",

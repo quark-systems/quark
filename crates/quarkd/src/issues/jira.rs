@@ -6,7 +6,7 @@
 //!   Progress is `in_progress`, Done is `closed`. Moving an issue picks a
 //!   workflow transition into that category, or into the status the
 //!   Project's mapping names. Quark's `blocked` and `deferred` have no
-//!   category, so they are `status:blocked` and `status:deferred` labels.
+//!   category, so they are `blocked` and `deferred` labels.
 //! - Priority is Jira's default scheme: Highest, High, Medium, Low, Lowest
 //!   for P0…P4. Type: Bug, Story (feature), Epic, Task.
 //! - "Waits for" is a Blocks link; a parent is the issue's parent; related
@@ -41,12 +41,6 @@ const MAX_PAGES: u32 = 10;
 const TIMEOUT: Duration = Duration::from_secs(30);
 const FIELDS: &str = "summary,status,priority,issuetype,labels,assignee,creator,reporter,created,updated,resolutiondate,issuelinks,description,parent";
 
-const STATUS_PREFIX: &str = "status:";
-/// Quark statuses kept as labels: Jira has no category for them.
-const LABEL_STATUSES: &[(&str, &str)] = &[
-    ("blocked", "status:blocked"),
-    ("deferred", "status:deferred"),
-];
 /// Jira's default priority names, P0 first.
 const PRIORITIES: [&str; 5] = ["Highest", "High", "Medium", "Low", "Lowest"];
 const BLOCKS: &str = "Blocks";
@@ -215,10 +209,7 @@ impl JiraIssues {
             return "closed".into();
         }
         let labels = labels_of(f);
-        if let Some((s, _)) = LABEL_STATUSES
-            .iter()
-            .find(|(_, l)| labels.iter().any(|n| n.eq_ignore_ascii_case(l)))
-        {
+        if let Some(s) = labels.iter().find_map(|n| super::labels::held_status(n)) {
             return s.to_string();
         }
         let name = f["status"]["name"].as_str().unwrap_or_default();
@@ -275,7 +266,7 @@ impl JiraIssues {
             issue_type: type_of(f),
             labels: labels_of(f)
                 .into_iter()
-                .filter(|l| !l.to_ascii_lowercase().starts_with(STATUS_PREFIX))
+                .filter(|l| super::labels::status_of(l).is_none())
                 .collect(),
             assignee: f["assignee"]["displayName"].as_str().map(str::to_string),
             owner: None,
@@ -576,10 +567,10 @@ fn patched_labels(current: &[String], patch: &IssuePatch) -> Vec<String> {
         set.insert(l);
     }
     if patch.status.is_some() || patch.close.is_some() {
-        set.retain(|x| !x.to_ascii_lowercase().starts_with(STATUS_PREFIX));
+        set.retain(|x| super::labels::status_of(x).is_none());
     }
     if let Some(s) = &patch.status {
-        if let Some((_, l)) = LABEL_STATUSES.iter().find(|(k, _)| k == s) {
+        if let Some(l) = super::labels::held_status_label(s) {
             set.insert(l.to_string());
         }
     }

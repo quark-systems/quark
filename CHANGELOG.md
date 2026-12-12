@@ -124,6 +124,13 @@ page lists every merged pull request.
 
 ### Changed
 
+- Issue labels in GitHub use GitHub's own `bug` and `enhancement` and single names for the rest:
+  `epic`, `chore`, `in progress`, `blocked`, `deferred`, `P0`, `P1`, `P3`, `P4` (a task and P2
+  have none); Jira and Linear use `blocked` and `deferred`. Labels from earlier builds and the old
+  sync (`status:in-progress`, `type::feature`, `priority::high`, `task`) still read right.
+  Settings › Issue tracking › Labels (`POST /v1/projects/{id}/issue-tracking:relabel`, dry run
+  first) replaces them on every issue and deletes them from the repository.
+
 - The app says Quark Cloud and Quark Cluster for the remote deployment. In the cloud, the update
   banner says the update is this computer's.
 - Side chat briefs show a Drafting card at once, and how a brief is sent is one choice beside

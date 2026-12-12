@@ -26,6 +26,7 @@ use quark_systems::{
 pub mod decided;
 pub mod github;
 pub mod jira;
+pub mod labels;
 pub mod linear;
 pub mod migrate;
 
@@ -218,6 +219,32 @@ impl Issues {
                 project_id: project_id.to_string(),
             }),
         }
+    }
+
+    /// Puts the Project's GitHub issue labels in Quark's current scheme
+    /// (see [`github::GithubIssues::relabel`]). Only GitHub Issues has
+    /// labels from earlier schemes to fix.
+    pub async fn relabel(
+        &self,
+        project_id: &str,
+        dry_run: bool,
+    ) -> Result<quark_systems::IssueRelabelReport, IssueError> {
+        let t = self.tracking(project_id);
+        let (IssueProviderKind::Github, Some(g)) = (t.provider, &t.github) else {
+            return Err(IssueError::Invalid(
+                "only a Project that keeps its issues in GitHub Issues has labels to fix".into(),
+            ));
+        };
+        github::GithubIssues::new(
+            github::api_base(),
+            g.repository.clone(),
+            Arc::new(ProjectGithubToken {
+                credentials: self.credentials.clone(),
+                project_id: project_id.to_string(),
+            }),
+        )
+        .relabel(dry_run)
+        .await
     }
 
     /// The built-in provider, whatever the Project's tracking: its Beads
