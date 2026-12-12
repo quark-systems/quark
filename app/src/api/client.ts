@@ -88,11 +88,20 @@ export function isHostedPage(): boolean {
   return typeof document !== "undefined" && !!document.querySelector('meta[name="quark-hosted"]');
 }
 
+/**
+ * A hosted page's daemon: the origin plus the page's own directory, so the app also works
+ * under a base path (a Quark Cluster behind Quark Cloud at `/dp/<id>/`). The app has no URL
+ * routes, so the page is always at its base.
+ */
+export function hostedDaemon(): string {
+  if (typeof location === "undefined") return "";
+  const dir = (location.pathname ?? "/").replace(/[^/]*$/, "");
+  return (location.origin + dir).replace(/\/$/, "");
+}
+
 function initialDaemon(): string {
   if (fromWindow && !isHostedPage()) return fromWindow.daemon;
-  if (isHostedPage()) {
-    return (typeof location !== "undefined" ? location.origin : "").replace(/\/$/, "");
-  }
+  if (isHostedPage()) return hostedDaemon();
   const fromQuery = typeof location !== "undefined" ? new URLSearchParams(location.search).get("daemon") : null;
   let saved: string | null = null;
   try { saved = localStorage.getItem(STORAGE_KEY); } catch { /* storage unavailable */ }
@@ -101,9 +110,7 @@ function initialDaemon(): string {
 
 let daemon = initialDaemon();
 export function daemonUrl(): string {
-  if (isHostedPage()) {
-    return (typeof location !== "undefined" ? location.origin : "").replace(/\/$/, "");
-  }
+  if (isHostedPage()) return hostedDaemon();
   return daemon;
 }
 export function wsUrl(path: string) { return daemonUrl().replace(/^http/, "ws") + path; }
@@ -163,7 +170,7 @@ export function connectionKind(): ConnectionKind {
  */
 export function connectionId(): string {
   if (remote) return `cloud:${remote.control.replace(/\/$/, "")}|${remote.dataPlane}`;
-  if (isHostedPage()) return `hosted:${typeof location !== "undefined" ? location.origin : ""}`;
+  if (isHostedPage()) return `hosted:${hostedDaemon()}`;
   return daemon === DEFAULT_DAEMON ? "local" : `daemon:${daemon}`;
 }
 
