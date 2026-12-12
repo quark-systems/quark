@@ -374,15 +374,28 @@ struct ServeArgs {
     /// Core: this data plane's id (`dp_…`).
     #[arg(long, env = "QUARKD_DATA_PLANE")]
     data_plane: Option<String>,
-    /// Core: the control plane's https URL.
+    /// Core: the control plane's https URL (plain http only on this
+    /// machine); also the issuer of people's tokens.
     #[arg(long, env = "QUARKD_CONTROL_PLANE")]
     control_plane: Option<String>,
-    /// Core: the https URL clients reach this core at.
+    /// Core: where to reach the control plane when not at its public URL,
+    /// such as its Kubernetes service.
+    #[arg(long, env = "QUARKD_CONTROL_PLANE_INTERNAL")]
+    control_plane_internal: Option<String>,
+    /// Core: the URL clients reach this core at.
     #[arg(long, env = "QUARKD_ADDRESS")]
     address: Option<String>,
-    /// Core: the AWS region of its secrets.
+    /// Core: the AWS region of its secrets (Secrets Manager only).
     #[arg(long, env = "AWS_REGION")]
     region: Option<String>,
+    /// Core: keep secrets sealed in a file on the home, with the key in
+    /// this file, instead of in Secrets Manager.
+    #[arg(long, env = "QUARKD_SECRETS_KEY_FILE")]
+    secrets_key_file: Option<std::path::PathBuf>,
+    /// Core: the registration code in a file, read on first start when the
+    /// secret store has none.
+    #[arg(long, env = "QUARKD_REGISTRATION_CODE_FILE")]
+    registration_code_file: Option<std::path::PathBuf>,
     /// Core: the KMS key new secrets are encrypted with.
     #[arg(long, env = "QUARKD_KMS_KEY")]
     kms_key: Option<String>,
@@ -417,8 +430,14 @@ impl ServeArgs {
             public_listen: self.public_listen,
             data_plane: need(&self.data_plane, "--data-plane")?,
             control_plane: need(&self.control_plane, "--control-plane")?,
+            control_plane_internal: self.control_plane_internal.clone(),
             address: need(&self.address, "--address")?,
-            region: need(&self.region, "--region")?,
+            region: match &self.secrets_key_file {
+                Some(_) => self.region.clone().unwrap_or_default(),
+                None => need(&self.region, "--region")?,
+            },
+            secrets_key_file: self.secrets_key_file.clone(),
+            registration_code_file: self.registration_code_file.clone(),
             kms_key: self.kms_key.clone(),
             node_listen: self.node_listen,
             node_address: self.node_address.clone(),

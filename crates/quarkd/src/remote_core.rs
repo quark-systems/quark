@@ -50,9 +50,21 @@ pub struct RemoteConfig {
     pub data_plane: String,
     /// The control plane's URL; also the issuer of people's tokens.
     pub control_plane: String,
-    /// The https URL clients reach this core at, given to the control plane.
+    /// Where this core reaches the control plane, when not at its public
+    /// URL: in a Kubernetes cluster, its in-cluster service. Tokens are
+    /// still checked against `control_plane` as their issuer.
+    pub control_plane_internal: Option<String>,
+    /// The URL clients reach this core at, given to the control plane.
     pub address: String,
+    /// The AWS region of its secrets (Secrets Manager only).
     pub region: String,
+    /// Keep secrets in a sealed file on the home, opened with the key in
+    /// this file (handed in from outside the actor), instead of in Secrets
+    /// Manager.
+    pub secrets_key_file: Option<PathBuf>,
+    /// The registration code in a file, for a core whose secret store the
+    /// deployer can't write to (the sealed file): read once, on first start.
+    pub registration_code_file: Option<PathBuf>,
     /// The data plane's KMS key for new secrets.
     pub kms_key: Option<String>,
     /// Where cloud nodes' relays dial in.
@@ -61,21 +73,61 @@ pub struct RemoteConfig {
     pub node_address: String,
 }
 
+/// Whether a URL's host is this machine: `localhost`, a name under
+/// `.localhost` (RFC 6761) or a loopback address.
+fn on_this_machine(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Whether a URL's host is a Kubernetes service name, reached only inside
+/// the cluster.
+fn in_cluster(url: &url::Url) -> bool {
+    matches!(url.host(), Some(url::Host::Domain(d))
+        if d.ends_with(".svc") || d.ends_with(".svc.cluster.local"))
+}
+
 impl RemoteConfig {
+    /// URLs are https, except plain http on this machine (a Quark Cloud on
+    /// a laptop) and, for the internal control plane address, inside the
+    /// cluster.
     pub fn check(&self) -> anyhow::Result<()> {
-        for (what, u) in [
-            ("control plane", &self.control_plane),
-            ("address", &self.address),
-        ] {
+        let mut urls = vec![
+            ("control plane", &self.control_plane, false),
+            ("address", &self.address, false),
+        ];
+        if let Some(i) = &self.control_plane_internal {
+            urls.push(("internal control plane", i, true));
+        }
+        for (what, u, internal) in urls {
             let url = url::Url::parse(u).with_context(|| format!("{what} URL {u}"))?;
-            if url.scheme() != "https" {
+            let plain_ok = on_this_machine(&url) || (internal && in_cluster(&url));
+            if url.scheme() != "https" && !(url.scheme() == "http" && plain_ok) {
                 anyhow::bail!("the {what} URL must be https: {u}");
             }
         }
-        if self.data_plane.is_empty() || self.region.is_empty() {
-            anyhow::bail!("a core needs its data plane id and region");
+        if self.data_plane.is_empty() {
+            anyhow::bail!("a core needs its data plane id");
+        }
+        if self.secrets_key_file.is_none() && self.region.is_empty() {
+            anyhow::bail!("a core keeping secrets in Secrets Manager needs its region");
         }
         Ok(())
+    }
+
+    /// Where requests to the control plane go, without a trailing slash.
+    pub fn reach(&self) -> &str {
+        self.control_plane_internal
+            .as_deref()
+            .unwrap_or(&self.control_plane)
+            .trim_end_matches('/')
     }
 
     pub fn core_issuer(&self) -> String {
@@ -197,6 +249,10 @@ fn path_matches(pattern: &str, path: &str) -> bool {
 
 /// The action a request needs.
 pub fn action_for(method: &Method, path: &str) -> Action {
+    // A shell is the whole machine: watching one is as much as typing in it.
+    if path == "/v1/shells" || path.starts_with("/v1/shells/") {
+        return Action::Admin;
+    }
     if method == Method::GET || method == Method::HEAD {
         return Action::View;
     }
@@ -212,6 +268,8 @@ pub fn action_for(method: &Method, path: &str) -> Action {
 /// Checks people's tokens against the control plane's keys.
 pub struct Auth {
     control_plane: String,
+    /// Where the keys are fetched from ([`RemoteConfig::reach`]).
+    reach: String,
     data_plane: String,
     jwks: RwLock<Jwks>,
     fetched: Mutex<Option<Instant>>,
@@ -222,6 +280,7 @@ impl Auth {
     pub fn new(cfg: &RemoteConfig, http: reqwest::Client) -> Self {
         Self {
             control_plane: cfg.control_plane.trim_end_matches('/').into(),
+            reach: cfg.reach().into(),
             data_plane: cfg.data_plane.clone(),
             jwks: RwLock::new(Jwks::default()),
             fetched: Mutex::new(None),
@@ -233,6 +292,7 @@ impl Auth {
     pub fn with_keys(control_plane: &str, data_plane: &str, jwks: Jwks) -> Self {
         Self {
             control_plane: control_plane.into(),
+            reach: control_plane.into(),
             data_plane: data_plane.into(),
             jwks: RwLock::new(jwks),
             fetched: Mutex::new(Some(Instant::now() + Duration::from_secs(1 << 30))),
@@ -275,7 +335,7 @@ impl Auth {
     pub async fn refresh(&self) -> anyhow::Result<()> {
         let jwks: Jwks = self
             .http
-            .get(format!("{}/.well-known/jwks.json", self.control_plane))
+            .get(format!("{}/.well-known/jwks.json", self.reach))
             .send()
             .await?
             .error_for_status()?
@@ -377,6 +437,19 @@ pub fn public_router(api: axum::Router, auth: Arc<Auth>, info: CoreInfo) -> axum
         }),
     )
     .layer(axum::middleware::from_fn_with_state(auth, require))
+}
+
+/// A hosted core's app (a Quark Cluster in a Kubernetes actor): the web app
+/// and the full API on the hosted listener, every request behind the token
+/// gate and route policy. `api` is `api::router_with_runtime`, without the
+/// worker and coordinator callbacks, which stay on loopback.
+pub fn hosted_core_router(
+    api: axum::Router,
+    web_dir: Option<PathBuf>,
+    auth: Arc<Auth>,
+    info: CoreInfo,
+) -> axum::Router {
+    public_router(crate::guard::hosted_router(api, web_dir), auth, info)
 }
 
 // ---- the core's identity -------------------------------------------------------
@@ -498,7 +571,7 @@ impl Core {
         self.http
             .post(format!(
                 "{}/v1/data-planes/{}/heartbeat",
-                self.cfg.control_plane.trim_end_matches('/'),
+                self.cfg.reach(),
                 self.cfg.data_plane
             ))
             .bearer_auth(token)
@@ -564,7 +637,7 @@ impl Core {
             .http
             .post(format!(
                 "{}/v1/data-planes/{}/github-token",
-                self.cfg.control_plane.trim_end_matches('/'),
+                self.cfg.reach(),
                 self.cfg.data_plane
             ))
             .bearer_auth(self.core_token()?)
@@ -714,9 +787,24 @@ async fn register(
     secrets: &impl SecretStore,
     http: &reqwest::Client,
 ) -> anyhow::Result<Registered> {
-    let code = secrets.get(REGISTRATION_SERVICE).await.map_err(|e| {
-        anyhow::anyhow!("this core has not registered and has no registration code ({e})")
-    })?;
+    let code = match secrets.get(REGISTRATION_SERVICE).await {
+        Ok(c) => c,
+        Err(e) => match &cfg.registration_code_file {
+            Some(f) => std::fs::read_to_string(f)
+                .map(|c| c.trim().to_string())
+                .ok()
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "this core has not registered and has no registration code ({} is missing or empty)",
+                        f.display()
+                    )
+                })?,
+            None => anyhow::bail!(
+                "this core has not registered and has no registration code ({e})"
+            ),
+        },
+    };
     #[derive(Deserialize)]
     struct Answer {
         data_plane: String,
@@ -725,7 +813,7 @@ async fn register(
     let res = http
         .post(format!(
             "{}/v1/data-planes/{}/register",
-            cfg.control_plane.trim_end_matches('/'),
+            cfg.reach(),
             cfg.data_plane
         ))
         .json(&json!({

@@ -1,6 +1,7 @@
-//! Secrets quarkd keeps for accounts: API keys, in the macOS Keychain, or in
+//! Secrets quarkd keeps for accounts: API keys, in the macOS Keychain, in
 //! AWS Secrets Manager when quarkd runs as a data-plane core
-//! (`docs/engine/remote-core.md`).
+//! (`docs/engine/remote-core.md`), or in a sealed file on the home when the
+//! core runs in a Kubernetes actor and its key is handed in from outside.
 //!
 //! A key never reaches the database or the event log. An account records
 //! only its service name (`quark/accounts/<id>`), and a worker's environment
@@ -172,6 +173,7 @@ pub(crate) fn set_default_store(store: DefaultStore) -> Result<(), String> {
 pub enum DefaultStore {
     Keychain(Keychain),
     Aws(SecretsManager),
+    File(std::sync::Arc<FileSecrets>),
     Disabled,
 }
 
@@ -181,6 +183,7 @@ impl quark_supervisor::Secrets for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.get(service).await,
             DefaultStore::Aws(a) => a.get(service).await,
+            DefaultStore::File(f) => f.get(service).await,
             DefaultStore::Disabled => Err(format!(
                 "local Keychain storage is disabled in this environment (requested {service})"
             )),
@@ -194,6 +197,7 @@ impl SecretStore for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.set(service, secret).await,
             DefaultStore::Aws(a) => a.set(service, secret).await,
+            DefaultStore::File(f) => f.set(service, secret).await,
             DefaultStore::Disabled => {
                 Err("local Keychain storage is disabled in this environment".into())
             }
@@ -204,6 +208,7 @@ impl SecretStore for DefaultStore {
         match self {
             DefaultStore::Keychain(k) => k.delete(service).await,
             DefaultStore::Aws(a) => a.delete(service).await,
+            DefaultStore::File(f) => f.delete(service).await,
             DefaultStore::Disabled => Ok(()),
         }
     }
@@ -401,6 +406,134 @@ impl SecretStore for SecretsManager {
     }
 }
 
+/// Secrets sealed in one file, for a core in a Kubernetes actor
+/// (`docs/engine/remote-core.md`). Each value is sealed with
+/// ChaCha20-Poly1305 under a 32-byte key that lives outside the actor and is
+/// handed in on every boot (a file on tmpfs), with its service name as
+/// associated data, so a value can't be moved to another name. The file sits
+/// on the durable home; without the key it is unreadable.
+#[derive(Debug)]
+pub struct FileSecrets {
+    path: std::path::PathBuf,
+    key: ring::aead::LessSafeKey,
+    lock: Mutex<()>,
+}
+
+impl FileSecrets {
+    /// `path`: the sealed file (made on first write). `key`: 32 bytes.
+    pub fn new(path: std::path::PathBuf, key: &[u8]) -> Result<Self, String> {
+        let unbound = ring::aead::UnboundKey::new(&ring::aead::CHACHA20_POLY1305, key)
+            .map_err(|_| "the secrets key must be 32 bytes".to_string())?;
+        Ok(Self {
+            path,
+            key: ring::aead::LessSafeKey::new(unbound),
+            lock: Mutex::new(()),
+        })
+    }
+
+    /// The key from a file holding 32 raw bytes or their base64.
+    pub fn read_key(path: &std::path::Path) -> Result<Vec<u8>, String> {
+        use base64::Engine as _;
+        let raw = std::fs::read(path).map_err(|e| format!("reading {}: {e}", path.display()))?;
+        if raw.len() == 32 {
+            return Ok(raw);
+        }
+        let text =
+            String::from_utf8(raw).map_err(|_| "the secrets key is not 32 bytes or base64")?;
+        base64::engine::general_purpose::STANDARD
+            .decode(text.trim())
+            .map_err(|_| "the secrets key is not 32 bytes or base64".to_string())
+    }
+
+    fn load(&self) -> Result<HashMap<String, String>, String> {
+        match std::fs::read(&self.path) {
+            Ok(b) => {
+                serde_json::from_slice(&b).map_err(|e| format!("{}: {e}", self.path.display()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(HashMap::new()),
+            Err(e) => Err(format!("reading {}: {e}", self.path.display())),
+        }
+    }
+
+    fn save(&self, items: &HashMap<String, String>) -> Result<(), String> {
+        use std::io::Write as _;
+        let dir = self.path.parent().unwrap_or(std::path::Path::new("."));
+        let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+        tmp.write_all(&serde_json::to_vec(items).map_err(|e| e.to_string())?)
+            .and_then(|_| tmp.as_file().sync_all())
+            .map_err(|e| e.to_string())?;
+        tmp.persist(&self.path).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    fn seal(&self, service: &str, secret: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        let mut nonce = [0u8; 12];
+        ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+            .map_err(|_| "no randomness".to_string())?;
+        let mut buf = secret.as_bytes().to_vec();
+        self.key
+            .seal_in_place_append_tag(
+                ring::aead::Nonce::assume_unique_for_key(nonce),
+                ring::aead::Aad::from(service.as_bytes()),
+                &mut buf,
+            )
+            .map_err(|_| "sealing failed".to_string())?;
+        let mut out = nonce.to_vec();
+        out.extend(buf);
+        Ok(base64::engine::general_purpose::STANDARD.encode(out))
+    }
+
+    fn open(&self, service: &str, sealed: &str) -> Result<String, String> {
+        use base64::Engine as _;
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(sealed)
+            .map_err(|_| format!("{service}: not sealed"))?;
+        if raw.len() < 12 {
+            return Err(format!("{service}: not sealed"));
+        }
+        let (nonce, rest) = raw.split_at(12);
+        let mut buf = rest.to_vec();
+        let nonce = ring::aead::Nonce::try_assume_unique_for_key(nonce).map_err(|_| "nonce")?;
+        let plain = self
+            .key
+            .open_in_place(nonce, ring::aead::Aad::from(service.as_bytes()), &mut buf)
+            .map_err(|_| format!("{service}: can't be opened with this key"))?;
+        String::from_utf8(plain.to_vec()).map_err(|_| format!("{service}: not text"))
+    }
+}
+
+#[async_trait]
+impl quark_supervisor::Secrets for FileSecrets {
+    async fn get(&self, service: &str) -> Result<String, String> {
+        let _held = self.lock.lock().unwrap();
+        let items = self.load()?;
+        let sealed = items
+            .get(service)
+            .ok_or_else(|| format!("no secret for {service}"))?;
+        self.open(service, sealed)
+    }
+}
+
+#[async_trait]
+impl SecretStore for FileSecrets {
+    async fn set(&self, service: &str, secret: &str) -> Result<(), String> {
+        let _held = self.lock.lock().unwrap();
+        let mut items = self.load()?;
+        items.insert(service.into(), self.seal(service, secret)?);
+        self.save(&items)
+    }
+
+    async fn delete(&self, service: &str) -> Result<(), String> {
+        let _held = self.lock.lock().unwrap();
+        let mut items = self.load()?;
+        if items.remove(service).is_some() {
+            self.save(&items)?;
+        }
+        Ok(())
+    }
+}
+
 /// Secrets in memory, for tests.
 #[derive(Debug, Default)]
 pub struct MemorySecrets {
@@ -452,6 +585,31 @@ impl SecretStore for MemorySecrets {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_secrets_are_sealed_per_name_and_key() {
+        use quark_supervisor::Secrets as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.sealed");
+        let f = FileSecrets::new(path.clone(), &[7u8; 32]).unwrap();
+        f.set("quark/accounts/a/key", "sk-123").await.unwrap();
+        f.set("quark/accounts/b/key", "sk-456").await.unwrap();
+        assert_eq!(f.get("quark/accounts/a/key").await.unwrap(), "sk-123");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("sk-123"));
+        // A value moved to another name doesn't open.
+        let mut items: HashMap<String, String> = serde_json::from_str(&on_disk).unwrap();
+        let a = items["quark/accounts/a/key"].clone();
+        items.insert("quark/accounts/b/key".into(), a);
+        std::fs::write(&path, serde_json::to_vec(&items).unwrap()).unwrap();
+        assert!(f.get("quark/accounts/b/key").await.is_err());
+        // Another key opens nothing.
+        let other = FileSecrets::new(path.clone(), &[8u8; 32]).unwrap();
+        assert!(other.get("quark/accounts/a/key").await.is_err());
+        f.delete("quark/accounts/a/key").await.unwrap();
+        assert!(f.get("quark/accounts/a/key").await.is_err());
+        assert!(FileSecrets::new(path, &[1u8; 16]).is_err());
+    }
 
     #[test]
     fn secrets_manager_names_stay_under_the_data_plane() {

@@ -126,8 +126,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     let hosted = config.is_hosted();
     let capabilities = config.capabilities();
-    if hosted && config.remote.is_some() {
-        anyhow::bail!("--role core cannot be combined with hosted workspace mode");
+    // A hosted core (a Quark Cluster in a Kubernetes actor) serves its
+    // token-gated API and the web app on the hosted listener.
+    if config.remote.is_some() && hosted && config.hosted_listen.is_none() {
+        anyhow::bail!("a hosted core needs --hosted-listen");
     }
     // Before anything is opened in the home: a rollback's restore, then an
     // older home is brought forward, a newer one refused.
@@ -148,11 +150,22 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // Select storage before any component reads secrets.
     let secret_store = if let Some(r) = &config.remote {
         r.check()?;
-        secrets::DefaultStore::Aws(secrets::SecretsManager::new(
-            &r.region,
-            &r.data_plane,
-            r.kms_key.clone(),
-        ))
+        match &r.secrets_key_file {
+            Some(key_file) => {
+                let key =
+                    secrets::FileSecrets::read_key(key_file).map_err(|e| anyhow::anyhow!(e))?;
+                std::fs::create_dir_all(config.home.join("remote"))?;
+                secrets::DefaultStore::File(Arc::new(
+                    secrets::FileSecrets::new(config.home.join("remote/secrets.sealed"), &key)
+                        .map_err(|e| anyhow::anyhow!(e))?,
+                ))
+            }
+            None => secrets::DefaultStore::Aws(secrets::SecretsManager::new(
+                &r.region,
+                &r.data_plane,
+                r.kms_key.clone(),
+            )),
+        }
     } else if capabilities.keychain {
         secrets::DefaultStore::Keychain(secrets::Keychain::default())
     } else {
@@ -609,8 +622,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     };
     // Drawer shells run in quark-ptyd beside the workers, so only with the
     // native engine; a core serves none (`api::core_router`).
+    // A hosted core keeps them: its people have no other shell, and the
+    // route policy makes them admin-only.
     let shells = shells::Shells::new(match (&native, &config.remote) {
         (Some(n), None) => Some(n.supervisor.sessions().clone()),
+        (Some(n), Some(_)) if hosted => Some(n.supervisor.sessions().clone()),
         _ => None,
     });
     let mut capabilities = capabilities;
@@ -629,28 +645,43 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let issue_poller_task = api::spawn_issue_poller(state.clone());
     let memory_triage_task = api::spawn_memory_triage(state.clone());
     let mut remote_tasks = Vec::new();
+    // A hosted core's token-gated app, served on the hosted listener below.
+    let mut hosted_core_app = None;
     if let (Some(r), Some((core, http))) = (config.remote.clone(), core.clone()) {
         let auth = Arc::new(remote_core::Auth::new(&r, http));
         if let Err(e) = auth.refresh().await {
             tracing::warn!(error = %format!("{e:#}"), "control plane keys not fetched yet; will retry on first token");
         }
-        let public = remote_core::public_router(
-            api::core_router(state.clone(), runtime.clone(), &[]),
-            auth,
-            core.info.clone(),
-        );
+        let public = if hosted {
+            remote_core::hosted_core_router(
+                api::router_with_runtime(state.clone(), runtime.clone(), &[]),
+                config.web_dir.clone(),
+                auth,
+                core.info.clone(),
+            )
+        } else {
+            remote_core::public_router(
+                api::core_router(state.clone(), runtime.clone(), &[]),
+                auth,
+                core.info.clone(),
+            )
+        };
         remote_tasks.push(core.clone().spawn_heartbeats());
         remote_tasks.push(
             core.clone()
                 .spawn_github(Arc::new(secrets::default_store())),
         );
-        remote_tasks.push(tokio::spawn(async move {
-            if let Err(e) =
-                remote_core::serve_public(r.public_listen, public, shutdown_signal()).await
-            {
-                tracing::error!(error = %format!("{e:#}"), "core API stopped");
-            }
-        }));
+        if hosted {
+            hosted_core_app = Some(public);
+        } else {
+            remote_tasks.push(tokio::spawn(async move {
+                if let Err(e) =
+                    remote_core::serve_public(r.public_listen, public, shutdown_signal()).await
+                {
+                    tracing::error!(error = %format!("{e:#}"), "core API stopped");
+                }
+            }));
+        }
     }
     let build_loopback_api = if config.remote.is_some() {
         api::core_router
@@ -676,10 +707,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, db = %db_path.display(), "quarkd listening");
 
     if let Some(hosted_addr) = config.hosted_listen {
-        let hosted_api = api::router_with_runtime(state, runtime, &[]);
-        let hosted_app = config
-            .hosted_auth
-            .apply(guard::hosted_router(hosted_api, config.web_dir.clone()));
+        let hosted_app = match hosted_core_app {
+            Some(app) => app,
+            None => config.hosted_auth.apply(guard::hosted_router(
+                api::router_with_runtime(state, runtime, &[]),
+                config.web_dir.clone(),
+            )),
+        };
         let hosted_listener = TcpListener::bind(hosted_addr)
             .await
             .with_context(|| format!("binding hosted listener {hosted_addr}"))?;

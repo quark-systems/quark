@@ -28,12 +28,18 @@ const CP: &str = "https://cp.test";
 const DP: &str = "dp_1";
 
 fn api_router(home: &std::path::Path) -> Router {
+    build_api(home, api::core_router)
+}
+
+type BuildApi = fn(AppState, Arc<quarkd::runtime::DaemonRuntime>, &[String]) -> Router;
+
+fn build_api(home: &std::path::Path, build: BuildApi) -> Router {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
         HostEnv::default(),
     ));
-    api::core_router(
+    build(
         AppState {
             store: store.clone(),
             engine: Arc::new(StubEngine::new()),
@@ -109,7 +115,10 @@ impl Gate {
         token: Option<&str>,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
-        let mut b = Request::builder().method(method).uri(path);
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "core.test");
         if let Some(t) = token {
             b = b.header("authorization", format!("Bearer {t}"));
         }
@@ -365,8 +374,11 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         public_listen: "127.0.0.1:0".parse().unwrap(),
         data_plane: DP.into(),
         control_plane: url.clone(),
+        control_plane_internal: None,
         address: "https://core.test/dp_1".into(),
         region: "us-west-2".into(),
+        secrets_key_file: None,
+        registration_code_file: None,
         kms_key: None,
         node_listen: "127.0.0.1:0".parse().unwrap(),
         node_address: "127.0.0.1:0".into(),
@@ -407,4 +419,228 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         format!("{err:#}").contains("no registration code"),
         "{err:#}"
     );
+}
+
+fn cfg_with(control_plane: &str, internal: Option<&str>, address: &str) -> RemoteConfig {
+    RemoteConfig {
+        public_listen: "127.0.0.1:0".parse().unwrap(),
+        data_plane: DP.into(),
+        control_plane: control_plane.into(),
+        control_plane_internal: internal.map(Into::into),
+        address: address.into(),
+        region: String::new(),
+        secrets_key_file: Some("/run/quark/secrets-key".into()),
+        registration_code_file: None,
+        kms_key: None,
+        node_listen: "127.0.0.1:0".parse().unwrap(),
+        node_address: "127.0.0.1:0".into(),
+    }
+}
+
+#[test]
+fn a_core_in_a_cluster_may_use_plain_http_only_where_it_stays_private() {
+    let ok = [
+        cfg_with(
+            "http://quark.localhost:8091",
+            Some("http://quark-control.quark-cloud.svc.cluster.local:8080"),
+            "http://localhost:8090/dp/dp_1",
+        ),
+        cfg_with(
+            "https://cloud.example",
+            Some("http://quark-control.quark-cloud.svc:8080"),
+            "https://cloud.example/dp/dp_1",
+        ),
+        cfg_with(
+            "https://cloud.example",
+            None,
+            "https://cloud.example/dp/dp_1",
+        ),
+    ];
+    for c in ok {
+        c.check().unwrap();
+    }
+    let refused = [
+        // Only the internal address may be a cluster service over http.
+        cfg_with(
+            "http://quark-control.quark-cloud.svc:8080",
+            None,
+            "https://cloud.example/dp/dp_1",
+        ),
+        cfg_with(
+            "http://cloud.example",
+            None,
+            "https://cloud.example/dp/dp_1",
+        ),
+        cfg_with(
+            "https://cloud.example",
+            Some("http://cloud.example"),
+            "https://cloud.example/dp/dp_1",
+        ),
+        cfg_with(
+            "https://cloud.example",
+            None,
+            "http://cloud.example/dp/dp_1",
+        ),
+    ];
+    for c in refused {
+        assert!(c.check().is_err(), "{c:?}");
+    }
+    // Secrets Manager needs its region; the sealed file doesn't.
+    let mut aws = cfg_with(
+        "https://cloud.example",
+        None,
+        "https://cloud.example/dp/dp_1",
+    );
+    aws.secrets_key_file = None;
+    assert!(aws.check().is_err());
+}
+
+#[tokio::test]
+async fn a_core_registers_at_its_internal_address_but_keeps_the_public_issuer() {
+    let (internal, cp) = fake_cp().await;
+    let home = tempfile::tempdir().unwrap();
+    let secrets = MemorySecrets::new();
+    secrets
+        .set(remote_core::REGISTRATION_SERVICE, "reg_secret")
+        .await
+        .unwrap();
+    let cfg = cfg_with(
+        "http://quark.localhost:1",
+        Some(&internal),
+        "http://localhost:8090/dp/dp_1",
+    );
+    assert_eq!(cfg.reach(), internal);
+    let core = Core::start(cfg, home.path(), &secrets, reqwest::Client::new())
+        .await
+        .unwrap();
+    assert_eq!(core.info.org, "org_9");
+    assert_eq!(core.info.control_plane, "http://quark.localhost:1");
+    assert!(cp.jwk.lock().unwrap().is_some());
+}
+
+#[test]
+fn shells_are_admin_only_even_to_watch() {
+    use axum::http::Method;
+    use quark_auth::Action;
+    use remote_core::action_for;
+    assert_eq!(
+        action_for(&Method::GET, "/v1/shells/sh_1/stream"),
+        Action::Admin
+    );
+    assert_eq!(action_for(&Method::POST, "/v1/shells"), Action::Admin);
+    assert_eq!(action_for(&Method::GET, "/v1/projects"), Action::View);
+}
+
+#[tokio::test]
+async fn a_hosted_core_serves_the_app_and_api_only_with_a_token() {
+    let home = tempfile::tempdir().unwrap();
+    let web = tempfile::tempdir().unwrap();
+    std::fs::write(
+        web.path().join("index.html"),
+        "<html><head></head><body>app</body></html>",
+    )
+    .unwrap();
+    let key = KeyPair::generate().unwrap();
+    let auth = Arc::new(Auth::with_keys(CP, DP, Jwks::of(&[&key])));
+    let info = CoreInfo {
+        data_plane: DP.into(),
+        org: "org_1".into(),
+        control_plane: CP.into(),
+        epoch: 1,
+        version: "test".into(),
+    };
+    let g = Gate {
+        app: remote_core::hosted_core_router(
+            build_api(home.path(), api::router_with_runtime),
+            Some(web.path().to_path_buf()),
+            auth,
+            info,
+        ),
+        _home: home,
+        cp: Issuer::new(CP, key),
+    };
+    let viewer = g.token(Role::Viewer, DP);
+    let admin = g.token(Role::Admin, DP);
+    let page = |token: Option<String>| {
+        let app = g.app.clone();
+        async move {
+            let mut b = Request::builder()
+                .uri("/projects/p_1")
+                .header("host", "core.test");
+            if let Some(t) = token {
+                b = b.header("authorization", format!("Bearer {t}"));
+            }
+            let res = app.oneshot(b.body(Body::empty()).unwrap()).await.unwrap();
+            let status = res.status();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&body).to_string())
+        }
+    };
+    // The app's pages need a token too, and come with the hosted marker.
+    assert_eq!(page(None).await.0, StatusCode::UNAUTHORIZED);
+    let (s, html) = page(Some(viewer.clone())).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("quark-hosted"), "{html}");
+    // The API is behind the same gate and roles.
+    assert_eq!(
+        g.call("GET", "/v1/projects", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        g.call("GET", "/v1/projects", Some(&viewer), None).await.0,
+        StatusCode::OK
+    );
+    // Shells: admin only, even to watch.
+    let watch = g
+        .call("GET", "/v1/shells/sh_1/stream", Some(&viewer), None)
+        .await
+        .0;
+    assert_eq!(watch, StatusCode::FORBIDDEN);
+    let open = g
+        .call("POST", "/v1/shells", Some(&viewer), Some(json!({})))
+        .await
+        .0;
+    assert_eq!(open, StatusCode::FORBIDDEN);
+    assert_ne!(
+        g.call("POST", "/v1/shells", Some(&admin), Some(json!({})))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // Agent callbacks are never on this listener.
+    let worker = g
+        .call("POST", "/v1/worker/hello", Some(&admin), Some(json!({})))
+        .await
+        .0;
+    assert_eq!(worker, StatusCode::NOT_FOUND);
+    let coord = g
+        .call("GET", "/v1/coordinator/state", Some(&admin), None)
+        .await
+        .0;
+    assert_eq!(coord, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_core_takes_its_registration_code_from_a_file_once() {
+    let (internal, cp) = fake_cp().await;
+    let home = tempfile::tempdir().unwrap();
+    let code = home.path().join("registration-code");
+    std::fs::write(&code, "reg_secret\n").unwrap();
+    let mut cfg = cfg_with(
+        "http://quark.localhost:1",
+        Some(&internal),
+        "http://localhost:8090/dp/dp_1",
+    );
+    cfg.registration_code_file = Some(code.clone());
+    let secrets = MemorySecrets::new();
+    let core = Core::start(cfg.clone(), home.path(), &secrets, reqwest::Client::new())
+        .await
+        .unwrap();
+    assert_eq!(core.info.org, "org_9");
+    assert!(cp.jwk.lock().unwrap().is_some());
+    // Registered: a restart needs no code.
+    std::fs::remove_file(&code).unwrap();
+    Core::start(cfg, home.path(), &secrets, reqwest::Client::new())
+        .await
+        .unwrap();
 }
