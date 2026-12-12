@@ -37,6 +37,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -92,6 +93,10 @@ type clusters struct {
 
 	mu     sync.Mutex
 	pushed map[string]time.Time // dp -> last settings push after a 502, so a down core isn't pushed every request
+	// githubEgress: Quark Cloud gives cores a placeholder GitHub token and the egress adds the real one
+	// (CLUSTER_GITHUB_EGRESS), so cores get egress-rules-cluster-github.yaml.
+	githubEgress bool
+	egressSynced map[string]bool // dp -> its egress policy was put since this gateway started
 }
 
 // clusterRepushEvery spaces settings pushes to a core that keeps answering 502.
@@ -100,7 +105,7 @@ const clusterRepushEvery = 20 * time.Second
 func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloudInternal string, keys clusterKeyStore, push corePusher) *clusters {
 	c := &clusters{g: g, token: token, keys: keys, push: push,
 		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
-		pushed: map[string]time.Time{}}
+		pushed: map[string]time.Time{}, egressSynced: map[string]bool{}}
 	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
 	c.sessions = &sessionTokens{url: c.cloudInternal + sessionTokenPath, http: &http.Client{Timeout: 10 * time.Second},
 		now: time.Now, cache: map[[32]byte]sessionToken{}}
@@ -179,6 +184,10 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Only the gateway trades sessions for tokens, straight at Quark Cloud: a page on this origin (any
 		// Cluster's app) must not mint itself a bearer token from the cookie.
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
+	case isGitHubTokenPath(r.URL.Path):
+		// Installation tokens are for cores and this Quark Cluster's credential provider, which reach Quark Cloud
+		// inside the cluster; the front door never hands one out.
+		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 	case c.cloud != nil:
 		c.cloud.ServeHTTP(w, r)
 	default:
@@ -244,13 +253,40 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// coreEgress is what a core's egress policy is made from (provision.go egressPolicy).
+func (c *clusters) coreEgress() egressOptions {
+	return egressOptions{ClusterGitHub: c.githubEgress}
+}
+
+// syncEgress gives a running core the egress policy this gateway makes, once per Cluster per gateway start: a core
+// made before CLUSTER_GITHUB_EGRESS changed (or the rules did) gets the current one at its first request.
+func (c *clusters) syncEgress(dp string) {
+	c.mu.Lock()
+	if c.egressSynced[dp] {
+		c.mu.Unlock()
+		return
+	}
+	c.egressSynced[dp] = true
+	c.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.g.prov.EgressPolicy(ctx, clusterRef(dp), coreTemplate, c.coreEgress()); err != nil {
+			slog.Warn("cluster egress policy", "dp", dp, "err", err)
+			c.mu.Lock()
+			delete(c.egressSynced, dp) // try again at its next request
+			c.mu.Unlock()
+		}
+	}()
+}
+
 // provision makes the Cluster's actor (or finds it), then hands it its settings with the registration code.
 func (c *clusters) provision(ctx context.Context, dp, code string) error {
 	if _, err := c.ensureKey(ctx, dp); err != nil {
 		return fmt.Errorf("the Cluster's secrets key: %w", err)
 	}
 	ref := clusterRef(dp)
-	if err := c.g.prov.Provision(ctx, ref, coreTemplate, egressOptions{}); err != nil {
+	if err := c.g.prov.Provision(ctx, ref, coreTemplate, c.coreEgress()); err != nil {
 		return err
 	}
 	return c.pushSettings(ctx, dp, code)
@@ -387,6 +423,7 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusServiceUnavailable, "waking", msg)
 		return
 	}
+	c.syncEgress(dp)
 	ctx := context.WithValue(r.Context(), actorKey{}, ref)
 	ctx = context.WithValue(ctx, dataPlaneKey{}, dp)
 	ctx = context.WithValue(ctx, prefixKey{}, "/dp/"+dp)
@@ -458,6 +495,13 @@ func wakingPage(w http.ResponseWriter, wk wake) {
 
 // sessionCookie is Quark Cloud's browser session (crates/quark-control web.rs): httpOnly, SameSite=Lax.
 const sessionCookie = "quark_cloud_session"
+
+// isGitHubTokenPath: Quark Cloud's /v1/data-planes/<dp>/github-token, however the path is spelled.
+func isGitHubTokenPath(p string) bool {
+	p = path.Clean("/" + p)
+	rest, ok := strings.CutPrefix(p, "/v1/data-planes/")
+	return ok && strings.HasSuffix(rest, "/github-token")
+}
 
 // sessionTokenPath is Quark Cloud's cookie-for-token trade, which the front door doesn't pass on.
 const sessionTokenPath = "/v1/auth/web/token"

@@ -156,7 +156,12 @@ func ignoreExists(err error) error {
 type egressOptions struct {
 	// KiroAPIKey: the user saved a Kiro API key (kiro.go), so Kiro's hosts get it at egress.
 	KiroAPIKey bool
+	// ClusterGitHub: a Quark Cluster's core whose GitHub tokens are added at egress (clusters.go).
+	ClusterGitHub bool
 }
+
+// clusterGitHubRulesFile holds a Cluster core's GitHub rules, beside egress-policy.yaml.
+const clusterGitHubRulesFile = "egress-rules-cluster-github.yaml"
 
 // kiroRulesFile holds the Kiro API key rules, beside egress-policy.yaml.
 const kiroRulesFile = "egress-rules-kiro-api-key.yaml"
@@ -183,6 +188,24 @@ func (p *ateProvisioner) egressPolicy(ref actorRef, persona string, opts egressO
 	pol, err := loadProto[ateapi.EgressPolicy](p.egressFile)
 	if err != nil {
 		return nil, err
+	}
+	if persona == coreTemplate {
+		// A workspace's credential rules (its user's GitHub token, Bob and Kiro keys) are for u-<id> actors: a Cluster's
+		// core keeps only the open internet from them, and has GitHub rules of its own.
+		open := pol.Rules[:0]
+		for _, r := range pol.Rules {
+			if r.GetHttps() == nil {
+				open = append(open, r)
+			}
+		}
+		pol.Rules = open
+		if opts.ClusterGitHub {
+			gh, err := loadProto[ateapi.EgressPolicy](filepath.Join(filepath.Dir(p.egressFile), clusterGitHubRulesFile))
+			if err != nil {
+				return nil, err
+			}
+			pol.Rules = append(pol.Rules, gh.Rules...)
+		}
 	}
 	switch extra, err := loadProto[ateapi.EgressPolicy](strings.TrimSuffix(p.egressFile, ".yaml") + "-" + persona + ".yaml"); {
 	case err == nil:

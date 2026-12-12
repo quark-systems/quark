@@ -16,6 +16,8 @@ import (
 	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/protobuf/proto"
+	"slices"
 )
 
 type memClusterKeys struct {
@@ -321,6 +323,13 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatalf("session trade through the front door: %d", w.Code)
 	}
+	for _, p := range []string{"/v1/data-planes/dp_abc/github-token", "/v1//data-planes/dp_abc/./github-token"} {
+		w = httptest.NewRecorder()
+		c.ServeHTTP(w, httptest.NewRequest("POST", p, nil))
+		if w.Code != 404 {
+			t.Fatalf("installation token through the front door (%s): %d", p, w.Code)
+		}
+	}
 }
 
 func TestClusterAsleepStaysAsleepForAnOpenTab(t *testing.T) {
@@ -431,5 +440,78 @@ func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
 	}
 	if _, resumes := wk.counts(); resumes != 0 {
 		t.Fatalf("woke it: %d", resumes)
+	}
+}
+
+// A core keeps only the open internet from a workspace's policy (no user token, Bob or Kiro rules, which are for u-<id>
+// actors), plus its own rules, and GitHub's only when Quark Cloud adds tokens at egress.
+func TestCoreEgressPolicy(t *testing.T) {
+	p, ref := realManifests(), clusterRef("dp_abc")
+	credHosts := func(pol *ateapi.EgressPolicy) []string {
+		var hs []string
+		for _, r := range pol.GetRules() {
+			if r.GetHttps().GetEffects().GetReplaceHeaders() != nil {
+				hs = append(hs, r.GetHttps().GetHostnames()...)
+			}
+		}
+		slices.Sort(hs)
+		return hs
+	}
+	without, err := p.egressPolicy(ref, coreTemplate, egressOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs := credHosts(without); len(hs) != 0 {
+		t.Fatalf("credential rules without GitHub at egress: %v", hs)
+	}
+	internal := false
+	for _, r := range without.GetRules() {
+		internal = internal || slices.Contains(r.GetHttp().GetHostnames(), "quark-control.quark-cloud.svc.cluster.local")
+	}
+	if !internal || without.GetRules()[0].GetTlsPassthrough() == nil {
+		t.Fatalf("core rules %v", without.GetRules())
+	}
+	with, err := p.egressPolicy(ref, coreTemplate, egressOptions{ClusterGitHub: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs := credHosts(with); !slices.Equal(hs, []string{"api.github.com", "github.com"}) {
+		t.Fatalf("credential rules with GitHub at egress: %v", hs)
+	}
+	if m := with.GetMetadata(); m.GetAtespace() != ref.atespace || m.GetName() != actorEgressPolicyName {
+		t.Fatalf("metadata %v", m)
+	}
+	// A workspace's policy is unchanged by the option.
+	ws, _ := p.egressPolicy(actorRef{"u-jane", "workspace"}, "base", egressOptions{})
+	ws2, _ := p.egressPolicy(actorRef{"u-jane", "workspace"}, "base", egressOptions{ClusterGitHub: true})
+	if !proto.Equal(ws, ws2) {
+		t.Fatal("ClusterGitHub changed a workspace's policy")
+	}
+}
+
+// A core's first request after the gateway starts puts its egress policy once.
+func TestClusterSyncsItsEgressPolicyOnce(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.c.githubEgress = true
+	tok := f.token(t, nil)
+	for range 2 {
+		r := httptest.NewRequest("GET", "/dp/dp_abc/v1/health", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		f.c.ServeHTTP(httptest.NewRecorder(), r)
+		<-f.seen
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		f.prov.mu.Lock()
+		n := len(f.prov.egress)
+		got := slices.Clone(f.prov.egress)
+		f.prov.mu.Unlock()
+		if n > 0 || time.Now().After(deadline) {
+			if !slices.Equal(got, []string{"dp-abc/core quark-core kiro=false"}) {
+				t.Fatalf("egress puts %v", got)
+			}
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
