@@ -10,6 +10,17 @@ page lists every merged pull request.
 
 ### Added
 
+- A Cluster's GitHub token stays outside its sandbox. On the local Quark Cluster with Quark Cloud's
+  GitHub App in `deploy/k8s/.env`, Quark Cloud gives a Cluster's core only a placeholder token, and
+  the cluster's egress gateway puts the org's installation token on requests to github.com and
+  api.github.com, taking it from Quark Cloud through github-credential-provider. git, gh and issue
+  tracking work as before; nothing in the core can read the real token. Quark Cloud's front door
+  never hands out installation tokens.
+
+- Idle Quark Clusters go to sleep after `CLUSTER_IDLE_TIMEOUT` (10 minutes) and wake on demand: a
+  page load or Resume wakes the Cluster, an open tab doesn't keep it awake, and an issue tracker's
+  webhook waits up to 90 seconds for the Cluster to wake.
+
 - New project in Quark Cloud takes GitHub repositories and clone URLs only, with no local folder or
   workspace folder, and names the project after its first repository until you type a name. On a
   person's first visit, Quark Cloud links the GitHub App's installation on their own account to

@@ -22,5 +22,6 @@ configMapGenerator:
     behavior: replace
     files:
       - egress-policy.yaml=egress-policy-passthrough.yaml
+      - ../../workspaces/egress-rules-cluster-github.yaml # a Cluster core's, with Quark Cloud's GitHub App (clusters.go)
       - ../../workspaces/changelog.yaml # the dashboard's "what's new" (changelog.go)
       - ../../workspaces/image-versions.yaml
