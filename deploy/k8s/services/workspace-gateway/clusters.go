@@ -344,6 +344,10 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
 	}
+	if r.Method == http.MethodPost && strings.HasPrefix(rest, issueHookPath) {
+		c.serveHook(w, r, dp, rest)
+		return
+	}
 	token := requestToken(r)
 	if token == "" {
 		if ck, err := r.Cookie(sessionCookie); err == nil && ck.Value != "" {
@@ -389,6 +393,45 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2.URL.Path = rest
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
+	c.proxy.ServeHTTP(w, r2)
+}
+
+// issueHookPath is quarkd's tracker webhook (api::ISSUE_HOOK_PATH): it carries the tracker's signature, which the core
+// checks, not a Quark Cloud token.
+const issueHookPath = "/v1/hooks/issues/"
+
+// hookWait bounds how long a webhook is held while the core wakes: trackers don't retry a failed delivery.
+var hookWait = 90 * time.Second
+
+// serveHook forwards a tracker's webhook, waking the core first and holding the delivery until it is up.
+func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest string) {
+	ref := clusterRef(dp)
+	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
+	defer cancel()
+	for {
+		ok, wk := c.g.awake(ctx, ref)
+		if ok {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			msg := "Quark didn't wake in time"
+			if wk.err != nil {
+				msg += ": " + shortErr(wk.err)
+			}
+			w.Header().Set("Retry-After", wakeRetry)
+			clusterError(w, http.StatusServiceUnavailable, "waking", msg)
+			return
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+	rctx := context.WithValue(r.Context(), actorKey{}, ref)
+	rctx = context.WithValue(rctx, dataPlaneKey{}, dp)
+	rctx = context.WithValue(rctx, prefixKey{}, "/dp/"+dp)
+	r2 := r.Clone(rctx)
+	r2.URL.Path = rest
+	r2.URL.RawPath = ""
+	r2.Header.Del("Authorization")
 	c.proxy.ServeHTTP(w, r2)
 }
 

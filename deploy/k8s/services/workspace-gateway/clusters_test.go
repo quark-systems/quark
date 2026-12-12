@@ -372,3 +372,30 @@ func TestClusterAsleepStaysAsleepForAnOpenTab(t *testing.T) {
 	close(wk.release)
 	<-wk.done
 }
+
+func TestClusterHookWakesTheCoreAndWaits(t *testing.T) {
+	f := newClusterFixture(t, 202)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	// No Quark Cloud token: the core checks the tracker's signature. The delivery waits for the wake, then goes through.
+	r := httptest.NewRequest("POST", "/dp/dp_abc/v1/hooks/issues/p1", strings.NewReader(`{"action":"opened"}`))
+	r.Header.Set("Authorization", "Bearer not-for-the-core")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("hook: %d %s", w.Code, w.Body)
+	}
+	got := <-f.seen
+	if got.URL.Path != "/v1/hooks/issues/p1" || got.Header.Get("Authorization") != "" {
+		t.Fatalf("core saw %s auth %q", got.URL.Path, got.Header.Get("Authorization"))
+	}
+	if _, resumes := wk.counts(); resumes != 1 {
+		t.Fatalf("resumes %d", resumes)
+	}
+	// Anything else without a token is still refused.
+	w = httptest.NewRecorder()
+	f.c.ServeHTTP(w, httptest.NewRequest("POST", "/dp/dp_abc/v1/projects", nil))
+	if w.Code != 401 {
+		t.Fatalf("no token: %d", w.Code)
+	}
+}
