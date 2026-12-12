@@ -173,6 +173,13 @@ spec:
             - name: QUARK_CONTROL_DEV_IDENTITY # used only while no GitHub OAuth app is set
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: dev-identity, optional: true}
+            # The Quark Cluster's cluster API (workspace-gateway, k8s/kind/base/clusters.yaml): Quark Cloud has
+            # Clusters made there, a personal one on each person's first visit.
+            - name: QUARK_CONTROL_CLUSTERS_URL
+              value: http://workspace-gateway-clusters.agent-system.svc.cluster.local:8090
+            - name: QUARK_CONTROL_CLUSTERS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: quark-cluster-api, key: token, optional: true}
           ports:
             - containerPort: 8080
           readinessProbe:

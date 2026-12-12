@@ -238,3 +238,79 @@ func TestClusterPath(t *testing.T) {
 		}
 	}
 }
+
+func TestClusterBrowserSessionIsTradedForAToken(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	var trades int
+	var mu sync.Mutex
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/auth/web/token" {
+			_, _ = io.WriteString(w, "cloud "+r.URL.Path+" "+r.Host)
+			return
+		}
+		ck, err := r.Cookie("quark_cloud_session")
+		var body struct {
+			DataPlane string `json:"data_plane"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if err != nil || ck.Value != "rt_good" || body.DataPlane != "dp_abc" {
+			w.WriteHeader(401)
+			return
+		}
+		mu.Lock()
+		trades++
+		mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": tok, "expires_in": 900})
+	}))
+	t.Cleanup(cloud.Close)
+	f.c.sessions.url = cloud.URL + "/v1/auth/web/token"
+
+	get := func(path, cookie, accept string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		if cookie != "" {
+			r.AddCookie(&http.Cookie{Name: "quark_cloud_session", Value: cookie})
+		}
+		if accept != "" {
+			r.Header.Set("Accept", accept)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	for i := 0; i < 2; i++ {
+		if w := get("/dp/dp_abc/", "rt_good", "text/html"); w.Code != 200 {
+			t.Fatalf("signed in: %d %s", w.Code, w.Body)
+		}
+		got := <-f.seen
+		if got.Header.Get("Authorization") != "Bearer "+tok || strings.Contains(got.Header.Get("Cookie"), "quark_cloud_session") {
+			t.Fatalf("core saw %q %q", got.Header.Get("Authorization"), got.Header.Get("Cookie"))
+		}
+	}
+	if trades != 1 {
+		t.Fatalf("trades: %d, want one (cached)", trades)
+	}
+	if w := get("/dp/dp_abc/", "rt_bad", "text/html"); w.Code != 303 || w.Header().Get("Location") != "/" {
+		t.Fatalf("bad session, page: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	if w := get("/dp/dp_abc/v1/projects", "rt_bad", "application/json"); w.Code != 401 {
+		t.Fatalf("bad session, api: %d", w.Code)
+	}
+}
+
+func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
+	cloud := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "cloud "+r.URL.Path+" "+r.Host)
+	}))
+	t.Cleanup(cloud.Close)
+	g := newGateway("X-Forwarded-Email", newMemRegistry(nil), &fakeProv{}, 8080, &routerDialer{})
+	c := newClusters(g, http.DefaultTransport, "svc-token", testCloud, cloud.URL, &memClusterKeys{keys: map[string][]byte{}}, &recPusher{})
+	r := httptest.NewRequest("GET", "/auth/web/start", nil)
+	r.Host = "quark.localhost:8091"
+	w := httptest.NewRecorder()
+	c.ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != "cloud /auth/web/start quark.localhost:8091" {
+		t.Fatalf("front door: %d %q", w.Code, w.Body)
+	}
+}

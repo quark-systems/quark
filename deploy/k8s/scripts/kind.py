@@ -1325,14 +1325,15 @@ def open_browser_port(port: int) -> None:
             console.print(
                 "[dim]Other devices need an HTTPS address: set QUARK8S_URL, then `just kind-up`.[/]"
             )
-    # Quark Cloud on its own port, in the background, restarted the same way. With the dev identity anyone who reaches
-    # it is signed in as you, so it stays on this machine until a GitHub OAuth app is set.
+    # Quark Cloud on its own port, in the background, restarted the same way: its front door, workspace-gateway's
+    # cluster listener, which serves Quark Cloud and every Cluster's app at /dp/<id>/ (clusters.go). With the dev
+    # identity anyone who reaches it is signed in as you, so it stays on this machine until a GitHub OAuth app is set.
     cloud_addresses = (
         addresses if os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_ID") else LISTEN_ADDRESSES["localhost"]
     )
     cloud = subprocess.Popen(
-        ["sh", "-c", "while :; do " + " ".join(map(shlex.quote, kc("-n", "quark-cloud", "port-forward",
-         f"--address={cloud_addresses}", "svc/quark-control", f"{CLOUD_PORT}:8080"))) + "; sleep 2; done"],
+        ["sh", "-c", "while :; do " + " ".join(map(shlex.quote, kc("-n", "agent-system", "port-forward",
+         f"--address={cloud_addresses}", "svc/workspace-gateway-clusters", f"{CLOUD_PORT}:8090"))) + "; sleep 2; done"],
         stdout=subprocess.DEVNULL,
         start_new_session=True,  # its own process group, so the loop and its kubectl stop together
     )  # fmt: skip

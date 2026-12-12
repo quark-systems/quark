@@ -10,8 +10,11 @@ package main
 //	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ...}
 //	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
-//	       access_token on a WebSocket upgrade): checked, prefix stripped, proxied to the core, token included. The
-//	       core checks it again with its route policy, so this check only keeps junk from waking actors.
+//	       access_token on a WebSocket upgrade), or a browser's Quark Cloud session cookie, which is traded with
+//	       Quark Cloud for such a token: checked, prefix stripped, proxied to the core, token included. The core
+//	       checks it again with its route policy, so this check only keeps junk from waking actors.
+//	ANY    anything else    Quark Cloud itself (QUARK_CLOUD_INTERNAL_URL): this listener is the front door at
+//	       Quark Cloud's URL, so one origin serves Quark Cloud's pages and API and every Cluster's app.
 //
 // The core's sealed-secrets key is made here, kept KMS-encrypted on CLUSTER#<dp> in the users table, and pushed on
 // provisioning and again whenever the core answers 502 (a cold boot drops it with /tmp): it never reaches the actor's
@@ -22,6 +25,7 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
@@ -31,6 +35,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -81,6 +86,8 @@ type clusters struct {
 	cloudInternal string // QUARK_CLOUD_INTERNAL_URL: where cores and this gateway reach Quark Cloud
 	verify        *cloudVerifier
 	proxy         *httputil.ReverseProxy
+	cloud         *httputil.ReverseProxy // the front door's other paths: Quark Cloud
+	sessions      *sessionTokens
 
 	mu     sync.Mutex
 	pushed map[string]time.Time // dp -> last settings push after a 502, so a down core isn't pushed every request
@@ -94,6 +101,21 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
 		pushed: map[string]time.Time{}}
 	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
+	c.sessions = &sessionTokens{url: c.cloudInternal + "/v1/auth/web/token", http: &http.Client{Timeout: 10 * time.Second},
+		now: time.Now, cache: map[[32]byte]sessionToken{}}
+	if internal, err := url.Parse(c.cloudInternal); err == nil {
+		c.cloud = &httputil.ReverseProxy{
+			Rewrite: func(r *httputil.ProxyRequest) {
+				r.SetURL(internal)
+				r.Out.Host = r.In.Host // Quark Cloud's pages and redirects are for the address the browser used
+				r.SetXForwarded()
+			},
+			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+				slog.Warn("quark cloud upstream", "err", err, "path", r.URL.Path)
+				clusterError(w, http.StatusBadGateway, "unreachable", "Quark Cloud didn't answer. Try again in a moment.")
+			},
+		}
+	}
 	c.proxy = &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			a := r.In.Context().Value(actorKey{}).(actorRef)
@@ -152,6 +174,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
 		c.serveCluster(w, r)
+	case c.cloud != nil:
+		c.cloud.ServeHTTP(w, r)
 	default:
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 	}
@@ -315,7 +339,17 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
 	}
-	if _, err := c.verify.check(r.Context(), requestToken(r), dp); err != nil {
+	token := requestToken(r)
+	if token == "" {
+		if ck, err := r.Cookie(sessionCookie); err == nil && ck.Value != "" {
+			token, _ = c.sessions.token(r.Context(), ck.Value, dp)
+		}
+	}
+	if _, err := c.verify.check(r.Context(), token, dp); err != nil {
+		if r.Method == http.MethodGet && wantsPage(r) { // a browser that isn't signed in: Quark Cloud signs it in
+			http.Redirect(w, r, "/", http.StatusSeeOther)
+			return
+		}
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "a Quark Cloud token for this Cluster is required")
 		return
 	}
@@ -335,7 +369,78 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2 := r.Clone(ctx)
 	r2.URL.Path = rest
 	r2.URL.RawPath = ""
+	r2.Header.Set("Authorization", "Bearer "+token)
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// ---- a browser's session --------------------------------------------------------------------------------------------
+
+// sessionCookie is Quark Cloud's browser session (crates/quark-control web.rs): httpOnly, SameSite=Lax.
+const sessionCookie = "quark_cloud_session"
+
+// sessionTokens trades a browser's session cookie for a user token for one Cluster at Quark Cloud's
+// /v1/auth/web/token, and keeps each until a minute before it expires, so a page's many requests make one trade.
+type sessionTokens struct {
+	url  string
+	http *http.Client
+	now  func() time.Time
+
+	mu    sync.Mutex
+	cache map[[32]byte]sessionToken // sha256(cookie, dp)
+}
+
+type sessionToken struct {
+	token string
+	until time.Time
+}
+
+const maxSessionTokens = 10000
+
+func (s *sessionTokens) token(ctx context.Context, cookie, dp string) (string, error) {
+	key := sha256.Sum256([]byte(cookie + "\x00" + dp))
+	now := s.now()
+	s.mu.Lock()
+	if t, ok := s.cache[key]; ok && now.Before(t.until) {
+		s.mu.Unlock()
+		return t.token, nil
+	}
+	s.mu.Unlock()
+	body, _ := json.Marshal(map[string]string{"data_plane": dp})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.url, bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.AddCookie(&http.Cookie{Name: sessionCookie, Value: cookie})
+	resp, err := s.http.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("quark cloud: HTTP %d", resp.StatusCode)
+	}
+	var out struct {
+		Token     string `json:"token"`
+		ExpiresIn int64  `json:"expires_in"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<10)).Decode(&out); err != nil || out.Token == "" {
+		return "", errors.New("quark cloud: no token")
+	}
+	s.mu.Lock()
+	if len(s.cache) >= maxSessionTokens {
+		for k, t := range s.cache {
+			if !now.Before(t.until) {
+				delete(s.cache, k)
+			}
+		}
+		if len(s.cache) >= maxSessionTokens {
+			s.cache = map[[32]byte]sessionToken{}
+		}
+	}
+	s.cache[key] = sessionToken{token: out.Token, until: now.Add(time.Duration(out.ExpiresIn)*time.Second - time.Minute)}
+	s.mu.Unlock()
+	return out.Token, nil
 }
 
 // ---- Quark Cloud's tokens -----------------------------------------------------------------------------------------
