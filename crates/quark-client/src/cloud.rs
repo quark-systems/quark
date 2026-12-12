@@ -96,10 +96,20 @@ fn id_segment(id: &str) -> Result<&str, String> {
     }
 }
 
-/// `https://…`, or a loopback `http://…` for a control plane run locally.
+/// `https://…`, or a loopback `http://…` for a control plane run locally:
+/// `localhost`, a name under `.localhost` (RFC 6761 keeps those on this
+/// machine, such as `quark.localhost`) or a loopback address.
 fn control_url(raw: &str) -> Result<String, String> {
     let u = url::Url::parse(raw.trim()).map_err(|_| format!("{raw} is not a URL"))?;
-    let loopback = matches!(u.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    let loopback = match u.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    };
     if u.scheme() != "https" && !(u.scheme() == "http" && loopback) {
         return Err("the control plane's address must start with https://".into());
     }
@@ -592,6 +602,8 @@ mod tests {
             "https://cp.example.com"
         );
         assert!(control_url("http://127.0.0.1:8080").is_ok());
+        assert!(control_url("http://quark.localhost:8091").is_ok());
+        assert!(control_url("http://localhost.example.com").is_err());
         assert!(control_url("http://cp.example.com").is_err());
         assert!(control_url("cp.example.com").is_err());
     }
