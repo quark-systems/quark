@@ -399,3 +399,37 @@ func TestClusterHookWakesTheCoreAndWaits(t *testing.T) {
 		t.Fatalf("no token: %d", w.Code)
 	}
 }
+
+// The idle controller suspends a Cluster the gateway saw running a moment ago: the open tab's next poll is told it is
+// asleep, not proxied (which the router would answer by resuming it).
+func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_RUNNING)
+	f.c.g.waker = wk
+	tok := f.token(t, nil)
+	poll := func() *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", "/dp/dp_abc/v1/health", nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		r.Header.Set("Accept", "application/json")
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	if w := poll(); w.Code != 200 {
+		t.Fatalf("running: %d", w.Code)
+	}
+	<-f.seen
+	actors := forgetOnSuspend{&fakeIdleActors{}, f.c.g}
+	wk.mu.Lock()
+	wk.state = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	wk.mu.Unlock()
+	if err := actors.Suspend(context.Background(), clusterRef("dp_abc")); err != nil {
+		t.Fatal(err)
+	}
+	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("after the idle suspend: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("woke it: %d", resumes)
+	}
+}

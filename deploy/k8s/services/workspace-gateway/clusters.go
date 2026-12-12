@@ -366,13 +366,14 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
-	if !page && r.Header.Get(wakeHeader) != "1" && c.g.sleeping(r.Context(), ref) {
+	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
 		clusterError(w, http.StatusServiceUnavailable, "asleep", "Quark is asleep. Resume to wake it.")
 		return
 	}
-	if ok, wk := c.g.awake(r.Context(), ref); !ok {
+	if !ok {
 		w.Header().Set("Retry-After", wakeRetry)
 		w.Header().Set("Cache-Control", "no-store")
 		if page {
@@ -422,7 +423,7 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 			w.Header().Set("Retry-After", wakeRetry)
 			clusterError(w, http.StatusServiceUnavailable, "waking", msg)
 			return
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(time.Second):
 		}
 	}
 	rctx := context.WithValue(r.Context(), actorKey{}, ref)

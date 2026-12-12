@@ -49,22 +49,29 @@ func (e *bareUpstream) Error() string {
 // awake reports whether ref can be proxied now. When it can't, it has started a resume (one per actor at a time)
 // and returns the attempt in progress, or the last one that failed. A failed state check proxies as before.
 func (g *gateway) awake(ctx context.Context, ref actorRef) (bool, wake) {
+	ok, _, w := g.check(ctx, ref, true)
+	return ok, w
+}
+
+// check is awake with a choice: mayWake false leaves a suspended actor asleep and reports asleep instead (a Cluster's
+// open tab, clusters.go). One state lookup either way.
+func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, asleep bool, w wake) {
 	if g.waker == nil {
-		return true, wake{}
+		return true, false, wake{}
 	}
 	now := time.Now()
 	g.mu.Lock()
-	until, ok := g.running[ref]
+	until, cached := g.running[ref]
 	g.mu.Unlock()
-	if ok && now.Before(until) {
-		return true, wake{}
+	if cached && now.Before(until) {
+		return true, false, wake{}
 	}
 	sctx, cancel := context.WithTimeout(ctx, stateWait)
 	state, err := g.waker.ActorState(sctx, ref)
 	cancel()
 	if err != nil {
 		slog.Warn("actor state; proxying", "actor", ref.atespace+"/"+ref.name, "err", err)
-		return true, wake{}
+		return true, false, wake{}
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -72,22 +79,27 @@ func (g *gateway) awake(ctx context.Context, ref actorRef) (bool, wake) {
 	case ateapi.ActorState_ACTOR_STATE_RUNNING:
 		g.running[ref] = now.Add(runningTTL)
 		delete(g.wakes, ref)
-		return true, wake{}
+		return true, false, wake{}
 	case ateapi.ActorState_ACTOR_STATE_CRASHED:
-		return true, wake{} // the dialer reverts it to its last snapshot, then the router resumes it
-	case ateapi.ActorState_ACTOR_STATE_SUSPENDED:
+		return true, false, wake{} // the dialer reverts it to its last snapshot, then the router resumes it
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDED, ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		if _, waking := g.wakes[ref]; !mayWake && !waking {
+			return false, true, wake{}
+		}
 		// None yet, or the last one failed a while ago: start one. Its error stays on the page until it ends.
-		if w, ok := g.wakes[ref]; !ok || (!w.ended.IsZero() && now.Sub(w.ended) >= wakeBackoff) {
-			g.wakes[ref] = wake{started: now, err: w.err}
-			go g.resume(ref)
+		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+			if w, ok := g.wakes[ref]; !ok || (!w.ended.IsZero() && now.Sub(w.ended) >= wakeBackoff) {
+				g.wakes[ref] = wake{started: now, err: w.err}
+				go g.resume(ref)
+			}
 		}
 	}
 	// SUSPENDED, or in between (RESUMING, SUSPENDING): wait for it.
-	w, ok := g.wakes[ref]
-	if !ok {
+	w, found := g.wakes[ref]
+	if !found {
 		w = wake{started: now}
 	}
-	return false, w
+	return false, false, w
 }
 
 func (g *gateway) resume(ref actorRef) {
@@ -107,24 +119,17 @@ func (g *gateway) resume(ref actorRef) {
 	g.running[ref] = time.Now().Add(runningTTL)
 }
 
-// sleeping reports whether ref is suspended (or suspending), without waking it. A failed state check isn't asleep.
-func (g *gateway) sleeping(ctx context.Context, ref actorRef) bool {
-	if g.waker == nil {
-		return false
-	}
-	g.mu.Lock()
-	until, ok := g.running[ref]
-	g.mu.Unlock()
-	if ok && time.Now().Before(until) {
-		return false
-	}
-	sctx, cancel := context.WithTimeout(ctx, stateWait)
-	defer cancel()
-	state, err := g.waker.ActorState(sctx, ref)
-	if err != nil {
-		return false
-	}
-	return state == ateapi.ActorState_ACTOR_STATE_SUSPENDED || state == ateapi.ActorState_ACTOR_STATE_SUSPENDING
+// forgetOnSuspend is the idle controller's actors: after it suspends one, the next request checks the state again
+// rather than trusting a RUNNING cached a moment before (and proxying, which the router answers by resuming it).
+type forgetOnSuspend struct {
+	idleActors
+	g *gateway
+}
+
+func (f forgetOnSuspend) Suspend(ctx context.Context, ref actorRef) error {
+	err := f.idleActors.Suspend(ctx, ref)
+	f.g.forgetRunning(ref)
+	return err
 }
 
 // forgetRunning makes the next request re-check ref's state, after the proxy failed to reach it.

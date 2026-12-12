@@ -276,7 +276,7 @@ func main() {
 		g.idle = &idle
 	}
 	host, _ := os.Hostname()
-	ctl := &idleController{cfg: idle, actors: prov, log: g.log, holder: host, now: time.Now,
+	ctl := &idleController{cfg: idle, actors: forgetOnSuspend{prov, g}, log: g.log, holder: host, now: time.Now,
 		store: &ddbIdleStore{ddb: dynamodb.NewFromConfig(cfg), users: users, realtime: rt, now: time.Now,
 			clusterTimeout: clusterIdle}}
 	if g.sshKeys != nil && g.sshMode != sshDisabled {
