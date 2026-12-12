@@ -140,6 +140,8 @@ export interface MovedIssue {
   /** Already in the target from an earlier move or sync; nothing is created. */
   linked: boolean;
 }
+export interface RelabeledIssue { id: string; title: string; from: string[]; to: string[] }
+export interface IssueRelabelReport { dry_run: boolean; issues: RelabeledIssue[]; labels_removed: string[] }
 /** A tracker webhook: its path on this quarkd's public address, its signing secret, and setup steps. */
 export interface IssueHook { path: string; secret: string; how: string }
 export interface IssueMigrationReport {
@@ -209,6 +211,9 @@ export const beadsApi = {
     req<IssueTrackingStatus>("PUT", `/v1/projects/${enc(pid)}/issue-tracking`, tracking),
   checkIssueTracking: (pid: string) =>
     req<IssueTrackingStatus>("POST", `/v1/projects/${enc(pid)}/issue-tracking:check`),
+  /** Puts the GitHub repository's issue labels in Quark's scheme (GitHub's own `bug`/`enhancement`, single names). */
+  relabelIssueTracking: (pid: string, dryRun: boolean) =>
+    req<IssueRelabelReport>("POST", `/v1/projects/${enc(pid)}/issue-tracking:relabel`, { dry_run: dryRun }),
   /** A new webhook secret for the Project's tracker (replaces the old one) and how to set it up. */
   makeIssueHook: (pid: string) => req<IssueHook>("POST", `/v1/projects/${enc(pid)}/issue-tracking:hook`),
   /** Moves the open issues to `to` and switches to it; safe to run again after a failure. */

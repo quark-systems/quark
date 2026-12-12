@@ -375,7 +375,7 @@ async fn issues_are_filed_moved_linked_and_closed_in_linear() {
     assert_eq!(p.status("ENG-1").await.unwrap(), "closed");
     let one = p.get("ENG-1").await.unwrap();
     assert!(one.comments[0].text.starts_with("Closed: Landed in PR 9"));
-    assert!(one.issue.labels.iter().all(|l| !l.starts_with("status:")));
+    assert!(one.issue.labels.iter().all(|l| crate::issues::labels::status_of(l).is_none()));
     let two = p
         .list()
         .await

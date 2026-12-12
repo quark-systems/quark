@@ -1902,6 +1902,17 @@ test("issue tracking: a project switches to GitHub Issues after a preview", asyn
   await page.reload();
   await expect(page.getByTestId("setting-issue-tracking").getByTestId("issue-tracking-record-decisions")).toBeChecked();
 
+  // Labels from an earlier sync become GitHub's own after a check.
+  const again = page.getByTestId("setting-issue-tracking");
+  await again.getByText("Labels", { exact: true }).click();
+  await again.getByTestId("issue-tracking-relabel-preview").click();
+  await expect(again.getByTestId("issue-tracking-relabel-report")).toContainText("Would change the labels on 2 issues and delete type::feature");
+  await expect(again.getByTestId("issue-tracking-relabel-report")).toContainText("type::feature, priority::high, mvp → enhancement, P1, mvp");
+  await again.getByTestId("issue-tracking-relabel-fix").click();
+  await expect(again.getByTestId("issue-tracking-relabel-report")).toContainText("Changed the labels on 2 issues");
+  await again.getByTestId("issue-tracking-relabel-preview").click();
+  await expect(again.getByTestId("issue-tracking-relabel-report")).toContainText("Every label is already in this scheme.");
+
   await open(page, `#/p/${proj.id}/issues`);
   await expect(page.getByTestId("beads-strip")).toContainText("Issues in GitHub Issues in acme/web");
 });

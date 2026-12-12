@@ -454,6 +454,33 @@ pub struct IssueMigrationReport {
     pub switched: bool,
 }
 
+/// A request to put the tracker's issue labels in Quark's current scheme.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueRelabel {
+    /// Say what would change without changing it.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+/// One issue whose labels change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RelabeledIssue {
+    pub id: String,
+    pub title: String,
+    pub from: Vec<String>,
+    pub to: Vec<String>,
+}
+
+/// What relabeling did, or would do in a dry run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct IssueRelabelReport {
+    pub dry_run: bool,
+    pub issues: Vec<RelabeledIssue>,
+    /// Old-form repository labels no issue uses any more, deleted (or to
+    /// delete).
+    pub labels_removed: Vec<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -398,7 +398,7 @@ fn labels_carry_status_and_priority() {
         add_labels: vec!["web".into()],
         ..Default::default()
     };
-    assert_eq!(patched_labels(&cur, &p), ["status:in-progress", "web"]);
+    assert_eq!(patched_labels(&cur, &p), ["in progress", "web"]);
     let open = IssuePatch {
         status: Some("open".into()),
         priority: Some(4),

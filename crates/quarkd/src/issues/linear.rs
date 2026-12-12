@@ -6,7 +6,7 @@
 //!   unstarted are `open`, started is `in_progress`, completed and canceled
 //!   are `closed`. Moving an issue picks the team's first state of that
 //!   type, or the state the Project's mapping names. `blocked` and
-//!   `deferred` are `status:blocked` and `status:deferred` labels.
+//!   `deferred` are `blocked` and `deferred` labels.
 //! - Priority: Urgent, High, Medium, Low for P0…P3; P4 is No priority.
 //! - Linear has no issue types, so the type is a label: Bug, Feature,
 //!   epic, chore; none reads as a task.
@@ -38,11 +38,6 @@ const CLOSED_DAYS: i64 = 30;
 const MAX_PAGES: u32 = 10;
 const TIMEOUT: Duration = Duration::from_secs(30);
 
-const STATUS_PREFIX: &str = "status:";
-const LABEL_STATUSES: &[(&str, &str)] = &[
-    ("blocked", "status:blocked"),
-    ("deferred", "status:deferred"),
-];
 /// Quark types as labels; a task has none.
 const TYPES: &[(&str, &str)] = &[
     ("bug", "Bug"),
@@ -233,10 +228,7 @@ impl LinearIssues {
             return "closed".into();
         }
         let labels = labels_of(i);
-        if let Some((s, _)) = LABEL_STATUSES
-            .iter()
-            .find(|(_, l)| labels.iter().any(|n| n.eq_ignore_ascii_case(l)))
-        {
+        if let Some(s) = labels.iter().find_map(|n| super::labels::held_status(n)) {
             return s.to_string();
         }
         let name = i["state"]["name"].as_str().unwrap_or_default();
@@ -459,8 +451,7 @@ fn labels_of(i: &Value) -> Vec<String> {
 }
 
 fn is_quark_label(n: &str) -> bool {
-    n.to_ascii_lowercase().starts_with(STATUS_PREFIX)
-        || TYPES.iter().any(|(_, l)| n.eq_ignore_ascii_case(l))
+    super::labels::status_of(n).is_some() || TYPES.iter().any(|(_, l)| n.eq_ignore_ascii_case(l))
 }
 
 fn type_of(labels: &[String]) -> String {
@@ -509,10 +500,10 @@ fn wanted_labels(current: &[String], patch: &IssuePatch, issue_type: Option<&str
         }
     }
     if patch.status.is_some() || patch.close.is_some() {
-        set.retain(|x| !x.to_ascii_lowercase().starts_with(STATUS_PREFIX));
+        set.retain(|x| super::labels::status_of(x).is_none());
     }
     if let Some(s) = &patch.status {
-        if let Some((_, l)) = LABEL_STATUSES.iter().find(|(k, _)| k == s) {
+        if let Some(l) = super::labels::held_status_label(s) {
             set.insert(l.to_string());
         }
     }

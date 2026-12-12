@@ -992,7 +992,7 @@ async fn github() -> (String, Shared, Shared) {
                         let page = q.get("page").cloned().unwrap_or_default();
                         let out: Vec<Value> = if page == "1" {
                             all.into_iter()
-                                .filter(|i| i["state"] == state.as_str())
+                                .filter(|i| state == "all" || i["state"] == state.as_str())
                                 .collect()
                         } else {
                             vec![]
@@ -1050,6 +1050,29 @@ async fn github() -> (String, Shared, Shared) {
                     }
                 },
             ),
+        )
+        .route(
+            "/repos/acme/app/labels",
+            get(|| async {
+                axum::Json(json!([
+                    {"name": "bug"}, {"name": "enhancement"}, {"name": "mvp"},
+                    {"name": "type::feature"}, {"name": "priority::high"},
+                    {"name": "status::in_progress"}, {"name": "task"}
+                ]))
+            }),
+        )
+        .route(
+            "/repos/acme/app/labels/{name}",
+            axum::routing::delete({
+                let posts = posted.clone();
+                move |axum::extract::Path(name): axum::extract::Path<String>| {
+                    let posts = posts.clone();
+                    async move {
+                        posts.lock().unwrap().push(json!({"deleted": name}));
+                        StatusCode::NO_CONTENT
+                    }
+                }
+            }),
         )
         .route(
             "/repos/acme/app/issues/{n}/{*rest}",
@@ -1203,6 +1226,58 @@ async fn a_project_tracks_its_issues_in_github() {
         .iter()
         .any(|p| p["n"] == 2 && p["to"] == "comments"));
 
+    // Labels the old per-repo sync wrote read as Quark's, and relabeling
+    // turns them into GitHub's own and single names.
+    gh.lock().unwrap().push(json!({
+        "id": 1003, "number": 3, "title": "Search", "body": "", "state": "closed",
+        "labels": [{"name": "type::feature"}, {"name": "priority::high"}, {"name": "mvp"}],
+        "assignees": [], "created_at": "2026-12-01T00:00:00Z", "updated_at": "2026-12-01T00:00:00Z",
+        "closed_at": "2026-12-11T00:00:00Z",
+        "html_url": "https://github.com/acme/app/issues/3"
+    }));
+    let relabel = format!("{uri}:relabel");
+    let (status, r) = call(&h.app, "POST", &relabel, Some(json!({"dry_run": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let fix = r["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["id"] == "app#3")
+        .unwrap()
+        .clone();
+    assert_eq!(fix["to"], json!(["enhancement", "P1", "mvp"]));
+    assert_eq!(
+        r["labels_removed"],
+        json!([
+            "type::feature",
+            "priority::high",
+            "status::in_progress",
+            "task"
+        ])
+    );
+    assert_eq!(gh.lock().unwrap()[2]["labels"][0]["name"], "type::feature");
+    let (status, r) = call(&h.app, "POST", &relabel, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(
+        gh.lock().unwrap()[2]["labels"],
+        json!([{"name": "enhancement"}, {"name": "P1"}, {"name": "mvp"}])
+    );
+    assert!(posted
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|p| p["deleted"] == "status::in_progress"));
+    let (status, r) = call(&h.app, "POST", &relabel, Some(json!({"dry_run": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert!(
+        r["issues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["id"] != "app#3"),
+        "{r}"
+    );
+
     let (status, e) = call(&h.app, "PUT", &uri, Some(json!({"provider": "builtin"}))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{e}");
     assert_eq!(e["error"]["code"], "issues_to_move");
@@ -1323,10 +1398,7 @@ async fn a_project_tracks_its_issues_in_github() {
             .as_str()
             .unwrap()
             .contains(&format!("Moved from {a}.")));
-        assert_eq!(
-            all[a_gh - 1]["labels"],
-            json!([{"name": "status:in-progress"}, {"name": "task"}])
-        );
+        assert_eq!(all[a_gh - 1]["labels"], json!([{"name": "in progress"}]));
     }
     assert!(posted
         .lock()
