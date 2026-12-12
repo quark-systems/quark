@@ -8,17 +8,18 @@ If it is down, running data planes keep working, and clients holding a valid tok
 
 ## Running it
 
-`quark-control` is one stateless binary over Postgres. On AWS it runs on Fargate behind CloudFront and an internal load balancer, with RDS Postgres ([Quark on AWS](remote-aws.md), `deploy/aws/control/Dockerfile`).
+`quark-control` is one stateless binary over Postgres. On AWS it runs on Fargate behind CloudFront and an internal load balancer, with RDS Postgres ([Quark on AWS](remote-aws.md), `deploy/aws/control/Dockerfile`). On the local Quark Cluster it runs in namespace `quark-cloud` beside a Postgres StatefulSet (`deploy/k8s/k8s/cloud/quark-cloud.yaml`): `just kind-up` builds it from the checkout and keeps its signing key and database password in a Secret, and `just kind-open` serves it at `http://quark.localhost:8091`. Put `QUARK_CLOUD_GITHUB_CLIENT_ID` and `QUARK_CLOUD_GITHUB_CLIENT_SECRET` in `deploy/k8s/.env` (an OAuth app whose callback is `http://quark.localhost:8091/v1/auth/github/callback`) for GitHub sign-in; without them it uses the dev identity, and the port stays on localhost.
 
 | Setting | Meaning |
 |---|---|
-| `QUARK_CONTROL_URL` | Public https URL; also the token issuer (`iss`) |
+| `QUARK_CONTROL_URL` | Public https URL; also the token issuer (`iss`). Plain http only for a URL on this machine: `localhost`, `*.localhost` (such as `http://quark.localhost:8091` on the local Quark Cluster) or loopback |
 | `QUARK_CONTROL_DATABASE_URL` | Postgres URL, injected as a secret |
 | `QUARK_CONTROL_DATABASE_HOST`, `_PORT`, `_NAME`, `_USER`, `_PASSWORD` | Instead of the URL: its parts, as RDS hands them out (user and password from its managed secret) |
 | `QUARK_CONTROL_DATABASE_CA` | Extra CA roots (the image sets the RDS bundle) |
 | `QUARK_CONTROL_SIGNING_KEY` | `<kid>.<seed>` from `quark-control keygen`, injected as a secret |
 | `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with. Without them sign-in answers 503 and everything else (keys, registration, heartbeats) works |
 | `QUARK_CONTROL_GITHUB_APP_ID`, `_KEY` | The Quark GitHub App and its private key (PEM), for cores' installation tokens ([GitHub on a data plane](remote-github.md)). Without them cores get no GitHub tokens |
+| `QUARK_CONTROL_DEV_IDENTITY` | A login. While no GitHub OAuth app is set, sign-in skips GitHub and signs in this one person (subject `dev-<login>`). Refused unless `QUARK_CONTROL_URL` is on this machine. For the local Quark Cluster and tests |
 | `QUARK_CONTROL_LISTEN` | Default `0.0.0.0:8080` |
 
 Migrations run at start under an advisory lock, so tasks starting together don't race.

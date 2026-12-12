@@ -11,7 +11,7 @@ use clap::Parser;
 use quark_auth::{Issuer, KeyPair};
 use quark_control::db::{Db, DbConfig};
 use quark_control::github::{self, GitHubApp};
-use quark_control::idp::{GitHub, IdentityProvider, NotConfigured};
+use quark_control::idp::{Dev, GitHub, IdentityProvider, NotConfigured};
 use quark_control::App;
 
 #[derive(Parser)]
@@ -46,6 +46,11 @@ struct Args {
     /// The App's private key (PEM), injected as a secret.
     #[arg(long, env = "QUARK_CONTROL_GITHUB_APP_KEY", hide_env_values = true)]
     github_app_key: Option<String>,
+    /// Sign everyone in as this one person, without GitHub. Only for a
+    /// control plane on this machine (its URL on localhost or `*.localhost`),
+    /// such as the kind cluster before its GitHub OAuth app exists.
+    #[arg(long, env = "QUARK_CONTROL_DEV_IDENTITY")]
+    dev_identity: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -222,11 +227,8 @@ async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     let url = url::Url::parse(&args.url).context("QUARK_CONTROL_URL")?;
-    if url.scheme() != "https"
-        && !url
-            .host_str()
-            .is_some_and(|h| h == "127.0.0.1" || h == "localhost")
-    {
+    let on_this_machine = quark_control::on_this_machine(&url);
+    if url.scheme() != "https" && !on_this_machine {
         anyhow::bail!("QUARK_CONTROL_URL must be https");
     }
     let key = KeyPair::from_secret(
@@ -236,11 +238,21 @@ async fn main() -> anyhow::Result<()> {
     )?;
     // Sign-in waits for the GitHub OAuth app; keys, registration and
     // heartbeats work without it.
+    let dev = args.dev_identity.filter(|s| !s.is_empty());
     let idp: Arc<dyn IdentityProvider> = match (
         args.github_client_id.filter(|s| !s.is_empty()),
         args.github_client_secret.filter(|s| !s.is_empty()),
     ) {
         (Some(id), Some(secret)) => Arc::new(GitHub::new(id, secret)?),
+        _ if dev.is_some() => {
+            anyhow::ensure!(
+                on_this_machine,
+                "QUARK_CONTROL_DEV_IDENTITY needs QUARK_CONTROL_URL on localhost or *.localhost"
+            );
+            let login = dev.as_deref().unwrap_or_default();
+            tracing::warn!(login, "dev identity: everyone who signs in is this person");
+            Arc::new(Dev::new(login)?)
+        }
         _ => {
             tracing::warn!("no GitHub OAuth app configured; sign-in is off");
             Arc::new(NotConfigured("github"))

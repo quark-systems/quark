@@ -1,0 +1,187 @@
+# Quark Cloud (quark-control) and its Postgres, in namespace quark-cloud. scripts/kind.py applies this after quark8s:
+# it builds QUARK_CONTROL_IMAGE from this checkout, and creates the Secret quark-cloud (signing key, database
+# password, optional GitHub OAuth app) before applying.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: quark-cloud
+---
+# Default deny in, then exactly what may reach each pod.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: quark-cloud
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres
+  namespace: quark-cloud
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: quark-control
+      ports:
+        - port: 5432
+---
+# quark-control is what people and Clusters talk to: anyone in the cluster may reach it (Clusters register and
+# heartbeat), and kubectl port-forward reaches it from this machine.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: quark-control
+  policyTypes: [Ingress]
+  ingress:
+    - ports:
+        - port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres
+  namespace: quark-cloud
+spec:
+  selector:
+    app.kubernetes.io/name: postgres
+  ports:
+    - port: 5432
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: postgres
+  namespace: quark-cloud
+spec:
+  serviceName: postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: postgres
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: postgres
+    spec:
+      securityContext:
+        fsGroup: 70
+      containers:
+        - name: postgres
+          image: POSTGRES_IMAGE
+          env:
+            - name: POSTGRES_DB
+              value: quark
+            - name: POSTGRES_USER
+              value: quark
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: quark-cloud
+                  key: database-password
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - containerPort: 5432
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "quark", "-d", "quark"]
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 128Mi}
+            limits: {memory: 512Mi}
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources:
+          requests:
+            storage: 2Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  selector:
+    app.kubernetes.io/name: quark-control
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quark-control
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quark-control
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+      containers:
+        - name: quark-control
+          image: QUARK_CONTROL_IMAGE
+          env:
+            - name: QUARK_CONTROL_URL # where people reach it: the port-forward `just kind-open` makes
+              value: QUARK_CLOUD_URL
+            - name: QUARK_CONTROL_DATABASE_HOST
+              value: postgres.quark-cloud.svc.cluster.local
+            - name: QUARK_CONTROL_DATABASE_NAME
+              value: quark
+            - name: QUARK_CONTROL_DATABASE_USER
+              value: quark
+            - name: QUARK_CONTROL_DATABASE_INSECURE # inside the cluster, behind the NetworkPolicy above
+              value: "true"
+            - name: QUARK_CONTROL_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: database-password}
+            - name: QUARK_CONTROL_SIGNING_KEY
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: signing-key}
+            - name: QUARK_CONTROL_GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-client-id, optional: true}
+            - name: QUARK_CONTROL_GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-client-secret, optional: true}
+            - name: QUARK_CONTROL_DEV_IDENTITY # used only while no GitHub OAuth app is set
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: dev-identity, optional: true}
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 20m, memory: 32Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}

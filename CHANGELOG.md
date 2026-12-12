@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud runs on the local Quark Cluster: `just kind-up` in `deploy/k8s` deploys quark-control
+  and Postgres, and `just kind-open` serves it at `http://quark.localhost:8091`. Without a GitHub
+  OAuth app it signs in one dev identity (`QUARK_CONTROL_DEV_IDENTITY`), allowed only for a Quark
+  Cloud on this machine. Clients accept `http://*.localhost` Quark Cloud addresses.
+
 - `deploy/k8s`: a local Quark Cluster on Kubernetes (kind, with gVisor actors), from a copy of
   quark8s. `just kind-up` builds Quark from the checkout and runs it in a workspace actor, beside
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).

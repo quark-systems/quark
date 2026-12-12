@@ -149,3 +149,80 @@ impl IdentityProvider for GitHub {
         })
     }
 }
+
+/// A fixed person, signed in without asking anyone: for a Quark Cloud on
+/// this machine (a kind cluster, tests) before a GitHub OAuth app exists.
+/// It answers to the `github` provider name so clients need no change, and
+/// its subjects start with `dev-` so they never collide with a GitHub id.
+/// `quark-control` refuses it unless its URL is on this machine.
+pub struct Dev {
+    pub login: String,
+}
+
+impl Dev {
+    /// `login`: letters, digits and `-`, as a GitHub login.
+    pub fn new(login: &str) -> anyhow::Result<Self> {
+        let ok = !login.is_empty()
+            && login.len() <= 39
+            && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        anyhow::ensure!(ok, "the dev identity must look like a GitHub login");
+        Ok(Self {
+            login: login.to_string(),
+        })
+    }
+}
+
+#[async_trait]
+impl IdentityProvider for Dev {
+    fn name(&self) -> &'static str {
+        "github"
+    }
+
+    /// Straight back to the control plane's own callback, as GitHub would.
+    fn authorize_url(&self, state: &str, callback: &str) -> String {
+        let mut u = url::Url::parse(callback).expect("the callback is a URL");
+        u.query_pairs_mut()
+            .append_pair("state", state)
+            .append_pair("code", "dev");
+        u.into()
+    }
+
+    async fn identify(&self, code: &str, _callback: &str) -> anyhow::Result<Identity> {
+        anyhow::ensure!(code == "dev", "not a dev sign-in");
+        Ok(Identity {
+            subject: format!("dev-{}", self.login),
+            login: Some(self.login.clone()),
+            name: self.login.clone(),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dev_signs_in_one_fixed_person() {
+        let d = Dev::new("matt").unwrap();
+        let u = url::Url::parse(&d.authorize_url(
+            "st_1",
+            "http://quark.localhost:8091/v1/auth/github/callback",
+        ))
+        .unwrap();
+        assert_eq!(u.host_str(), Some("quark.localhost"));
+        let q: std::collections::HashMap<_, _> = u.query_pairs().into_owned().collect();
+        assert_eq!(q["state"], "st_1");
+        let who = d.identify(&q["code"], "").await.unwrap();
+        assert_eq!(who.subject, "dev-matt");
+        assert_eq!(who.login.as_deref(), Some("matt"));
+        assert!(d.identify("gh-code", "").await.is_err());
+    }
+
+    #[test]
+    fn dev_login_is_checked() {
+        assert!(Dev::new("matt-s").is_ok());
+        assert!(Dev::new("").is_err());
+        assert!(Dev::new("a b").is_err());
+        assert!(Dev::new("x/../y").is_err());
+    }
+}
