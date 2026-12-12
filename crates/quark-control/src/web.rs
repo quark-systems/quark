@@ -212,9 +212,9 @@ pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<D
         .db
         .create_data_plane(org, name, "cluster", &secret::hash(&code))
         .await?;
-    let (app, id) = (app.clone(), dp.id.clone());
+    let (app, id, org) = (app.clone(), dp.id.clone(), org.to_string());
     tokio::spawn(async move {
-        if let Err(e) = clusters.provision(&id, &code).await {
+        if let Err(e) = clusters.provision(&id, &org, &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
             if let Err(e) = app.db.delete_data_plane(&id).await {
                 tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "forgetting the failed Cluster");

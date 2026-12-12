@@ -18,6 +18,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "003_device_codes",
         include_str!("../migrations/003_device_codes.sql"),
     ),
+    (
+        "004_org_agents",
+        include_str!("../migrations/004_org_agents.sql"),
+    ),
 ];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
@@ -296,6 +300,49 @@ impl Db {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// The agents `org` provides: (kind, hint), by kind.
+    pub async fn org_agents(&self, org_id: &str) -> anyhow::Result<Vec<(String, String)>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT kind, hint FROM org_agents WHERE org_id = $1 ORDER BY kind",
+                &[&org_id],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    pub async fn set_org_agent(
+        &self,
+        org_id: &str,
+        kind: &str,
+        hint: &str,
+        set_by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_agents (org_id, kind, hint, set_by) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (org_id, kind) DO UPDATE
+                    SET hint = EXCLUDED.hint, set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &kind, &hint, &set_by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_org_agent(&self, org_id: &str, kind: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM org_agents WHERE org_id = $1 AND kind = $2",
+                &[&org_id, &kind],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn user(&self, id: &str) -> anyhow::Result<Option<User>> {

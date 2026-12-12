@@ -6,7 +6,7 @@ use std::sync::Arc;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Redirect, Response};
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::{Json, Router};
 use quark_auth::{Claims, Jwk, Jwks, Person, Role, TokenKind, Verifier};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,13 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/github",
             get(org_github).put(link_github).delete(unlink_github),
         )
+        .route("/v1/orgs/{org}/agents", get(org_agents))
+        .route(
+            "/v1/orgs/{org}/agents/{kind}",
+            put(set_org_agent).delete(remove_org_agent),
+        )
         .route("/v1/data-planes/{dp}/github-token", post(github_token))
+        .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
         // A data-plane core.
         .route("/v1/data-planes/{dp}/register", post(register))
         .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
@@ -1075,6 +1081,129 @@ async fn unlink_github(
     require_role(&app, &org, &who.sub, Role::Admin).await?;
     app.db.set_org_github(&org, None).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The agents an org can provide its members (keep in step with
+/// workspace-gateway's orgAgentKinds and quarkd's org agents).
+pub const ORG_AGENT_KINDS: &[&str] = &["anthropic", "bob", "kiro"];
+
+fn org_agent_list(agents: Vec<(String, String)>) -> serde_json::Value {
+    json!({"agents": agents.into_iter().map(|(kind, hint)| json!({"kind": kind, "hint": hint})).collect::<Vec<_>>()})
+}
+
+/// The agents an org provides: kinds and hints, never keys. Any member.
+async fn org_agents(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(org_agent_list(app.db.org_agents(&org).await?)))
+}
+
+#[derive(Deserialize)]
+struct OrgAgentRequest {
+    key: String,
+}
+
+/// The org's Clusters on the Quark Cluster, which use its agents at their edge.
+async fn org_clusters(app: &App, org: &str) -> anyhow::Result<Vec<String>> {
+    Ok(app
+        .db
+        .data_planes_of(org)
+        .await?
+        .into_iter()
+        .filter(|d| d.region == "cluster")
+        .map(|d| d.id)
+        .collect())
+}
+
+fn org_agent_kind(kind: &str) -> ApiResult<()> {
+    if ORG_AGENT_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("agent kind"))
+    }
+}
+
+/// Gives the org an agent key. Admin. The key goes to the Quark Cluster's
+/// edge and nowhere else: Quark Cloud keeps its last four characters.
+async fn set_org_agent(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, kind)): Path<(String, String)>,
+    Json(r): Json<OrgAgentRequest>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    org_agent_kind(&kind)?;
+    let key = r.key.trim();
+    if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
+        return Err(ApiError::bad(
+            "the key must be one word of 8 to 4096 characters",
+        ));
+    }
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep agent keys"))?;
+    clusters
+        .set_org_agent(&org, &kind, Some(key), &org_clusters(&app, &org).await?)
+        .await
+        .map_err(|e| {
+            tracing::warn!(org = %org, kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the org's agent");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep the key; try again")
+        })?;
+    let hint: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    app.db.set_org_agent(&org, &kind, &hint, &who.sub).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes an org's agent away. Admin.
+async fn remove_org_agent(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, kind)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    org_agent_kind(&kind)?;
+    // Forgotten here first, so cores stop offering it even if the Quark
+    // Cluster can't be reached; its key then goes on the retry.
+    app.db.delete_org_agent(&org, &kind).await?;
+    if let Some(clusters) = &app.clusters {
+        clusters
+            .set_org_agent(&org, &kind, None, &org_clusters(&app, &org).await?)
+            .await
+            .map_err(|e| {
+                tracing::warn!(org = %org, kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't remove the org's agent");
+                ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't remove the key; try again")
+            })?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The agents a core's org provides, which its harnesses use with a
+/// placeholder key that the Quark Cluster's edge replaces. Only a Cluster on
+/// the Quark Cluster gets any: elsewhere there is no edge to add the key.
+async fn core_org_agents(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    if d.region != "cluster" || app.clusters.is_none() {
+        return Ok(Json(org_agent_list(Vec::new())));
+    }
+    Ok(Json(org_agent_list(app.db.org_agents(&d.org_id).await?)))
 }
 
 /// A core's token for its org's installation. Minted per call, never
