@@ -152,6 +152,9 @@ type idleWorkspace struct {
 	WakeAt      time.Time
 	Evicted     time.Time // when the last eviction suspend finished
 	SSOSeen     time.Time // last corporate SSO visit through oauth2-proxy (USER#, shared by their extra workspaces)
+	// Cluster: a Quark Cluster's core (CLUSTER#<dp>, clusters.go; User is the data plane id). Quark Cloud signs its
+	// people in, so the SSO freshness gate and the SSH key push don't apply.
+	Cluster bool
 }
 
 type idleActors interface {
@@ -258,13 +261,13 @@ func (c *idleController) tick(ctx context.Context) {
 func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockActivity, now time.Time) {
 	// Rollout safety: a workspace with no sso_seen yet gets now on first sight so enabling SSO_STALE_AFTER
 	// never suspends every active user immediately.
-	if c.cfg.ssoStaleAfter > 0 && w.SSOSeen.IsZero() {
+	if !w.Cluster && c.cfg.ssoStaleAfter > 0 && w.SSOSeen.IsZero() {
 		if err := c.store.SeedSSOSeen(ctx, "USER#"+w.User, now); err != nil {
 			slog.Warn("idle seed sso_seen", "user", w.User, "err", err)
 		}
 		w.SSOSeen = now
 	}
-	ssoStale := isSSOStale(w.SSOSeen, now, c.cfg.ssoStaleAfter)
+	ssoStale := !w.Cluster && isSSOStale(w.SSOSeen, now, c.cfg.ssoStaleAfter)
 
 	st, err := c.actors.ActorState(ctx, w.Ref)
 	if err != nil {
@@ -288,7 +291,7 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 			if err := c.store.MarkAwake(ctx, w.Key, now); err != nil {
 				slog.Warn("idle mark awake", "user", w.User, "err", err)
 			}
-			if c.onAwake != nil {
+			if c.onAwake != nil && !w.Cluster {
 				c.onAwake(ctx, w.User)
 			}
 			return
@@ -494,6 +497,8 @@ type idleDDB interface {
 }
 
 type ddbIdleStore struct {
+	// clusterTimeout is every Quark Cluster's idle timeout (CLUSTER_IDLE_TIMEOUT); 0: IDLE_TIMEOUT.
+	clusterTimeout  time.Duration
 	ddb             idleDDB
 	users, realtime string
 	now             func() time.Time
@@ -539,6 +544,14 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 		}
 		for _, it := range page.Items {
 			pk := str(it, "pk")
+			if dp, ok := strings.CutPrefix(pk, "CLUSTER#"); ok {
+				if dataPlaneID.MatchString(dp) {
+					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
+						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
+						Evicted: unix(it, "evict_suspended"), Cluster: true})
+				}
+				continue
+			}
 			ref := actorRef{str(it, "ws_atespace"), str(it, "ws_actor")}
 			extra := strings.HasPrefix(pk, "WS#")
 			if !(strings.HasPrefix(pk, "USER#") || extra) || str(it, "email") == "" || !dnsLabel.MatchString(ref.atespace) || !dnsLabel.MatchString(ref.name) {

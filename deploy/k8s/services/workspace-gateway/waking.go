@@ -107,6 +107,26 @@ func (g *gateway) resume(ref actorRef) {
 	g.running[ref] = time.Now().Add(runningTTL)
 }
 
+// sleeping reports whether ref is suspended (or suspending), without waking it. A failed state check isn't asleep.
+func (g *gateway) sleeping(ctx context.Context, ref actorRef) bool {
+	if g.waker == nil {
+		return false
+	}
+	g.mu.Lock()
+	until, ok := g.running[ref]
+	g.mu.Unlock()
+	if ok && time.Now().Before(until) {
+		return false
+	}
+	sctx, cancel := context.WithTimeout(ctx, stateWait)
+	defer cancel()
+	state, err := g.waker.ActorState(sctx, ref)
+	if err != nil {
+		return false
+	}
+	return state == ateapi.ActorState_ACTOR_STATE_SUSPENDED || state == ateapi.ActorState_ACTOR_STATE_SUSPENDING
+}
+
 // forgetRunning makes the next request re-check ref's state, after the proxy failed to reach it.
 func (g *gateway) forgetRunning(ref actorRef) {
 	g.mu.Lock()

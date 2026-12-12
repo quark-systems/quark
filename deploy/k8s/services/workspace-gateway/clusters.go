@@ -31,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
@@ -358,11 +359,25 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ref := clusterRef(dp)
+	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
+	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
+	page := wantsPage(r)
+	if !page && r.Header.Get(wakeHeader) != "1" && c.g.sleeping(r.Context(), ref) {
+		w.Header().Set(asleepHeader, "1")
+		w.Header().Set("Cache-Control", "no-store")
+		clusterError(w, http.StatusServiceUnavailable, "asleep", "Quark is asleep. Resume to wake it.")
+		return
+	}
 	if ok, wk := c.g.awake(r.Context(), ref); !ok {
-		w.Header().Set("Retry-After", "2")
-		msg := "The Cluster is waking up."
+		w.Header().Set("Retry-After", wakeRetry)
+		w.Header().Set("Cache-Control", "no-store")
+		if page {
+			wakingPage(w, wk)
+			return
+		}
+		msg := "Quark is waking up."
 		if wk.err != nil {
-			msg = "The Cluster couldn't wake: " + wk.err.Error()
+			msg = "Quark couldn't wake: " + shortErr(wk.err)
 		}
 		clusterError(w, http.StatusServiceUnavailable, "waking", msg)
 		return
@@ -375,6 +390,24 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// The app's sleep protocol (app/src/api/client.ts): a 503 with asleepHeader pauses its polling until the person
+// resumes, which sends wakeHeader.
+const (
+	asleepHeader = "X-Quark-Workspace-Asleep"
+	wakeHeader   = "X-Quark-Wake"
+)
+
+// wakingPage is a page load while the core resumes: it reloads itself until Quark is up.
+func wakingPage(w http.ResponseWriter, wk wake) {
+	note := "This usually takes a few seconds. Nothing is lost while Quark sleeps."
+	if wk.err != nil {
+		note = "The last try failed (" + html.EscapeString(shortErr(wk.err)) + "). Trying again."
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusServiceUnavailable)
+	fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="%s"><title>Waking Quark</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#131418;color:#e4e5e8;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:24px}h1{font-size:20px;font-weight:600;margin:0 0 8px}p{margin:0;color:#a1a2a8}</style><main><h1>Waking Quark</h1><p role="status">%s This page opens Quark by itself when it is up.</p></main></html>`, wakeRetry, note)
 }
 
 // ---- a browser's session --------------------------------------------------------------------------------------------

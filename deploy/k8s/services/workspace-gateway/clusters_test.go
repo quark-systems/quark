@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
 type memClusterKeys struct {
@@ -319,4 +321,54 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	if w.Code != 404 {
 		t.Fatalf("session trade through the front door: %d", w.Code)
 	}
+}
+
+func TestClusterAsleepStaysAsleepForAnOpenTab(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	tok := f.token(t, nil)
+	req := func(path string, h map[string]string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest("GET", path, nil)
+		r.Header.Set("Authorization", "Bearer "+tok)
+		for k, v := range h {
+			r.Header.Set(k, v)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	// The tab's own polling: told it's asleep, and nothing wakes.
+	w := req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json"})
+	if w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
+		t.Fatalf("background request: %d %v", w.Code, w.Header())
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("background request woke it: %d", resumes)
+	}
+	// Resume in the app asks to wake: a resume starts, and the app is told to retry.
+	w = req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json", "X-Quark-Wake": "1"})
+	if w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || !strings.Contains(w.Body.String(), "waking") {
+		t.Fatalf("wake request: %d %s", w.Code, w.Body)
+	}
+	<-wk.done
+	// Once it runs, requests go through.
+	w = req("/dp/dp_abc/v1/health", map[string]string{"Accept": "application/json"})
+	if w.Code != 200 {
+		t.Fatalf("after waking: %d %s", w.Code, w.Body)
+	}
+	<-f.seen
+
+	// A page load wakes it too, and shows a page that reloads.
+	wk.mu.Lock()
+	wk.state = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	wk.mu.Unlock()
+	f.c.g.forgetRunning(clusterRef("dp_abc"))
+	wk.release = make(chan struct{})
+	w = req("/dp/dp_abc/", map[string]string{"Sec-Fetch-Mode": "navigate"})
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "Waking Quark") || !strings.Contains(w.Body.String(), `http-equiv="refresh"`) {
+		t.Fatalf("page load: %d %s", w.Code, w.Body)
+	}
+	close(wk.release)
+	<-wk.done
 }

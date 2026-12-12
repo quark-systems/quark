@@ -528,3 +528,38 @@ func TestProvisionerEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestIdleSuspendsAQuarkCluster(t *testing.T) {
+	w := idleWorkspace{Key: "CLUSTER#dp_abc", User: "dp_abc", Ref: clusterRef("dp_abc"), Status: statusReady,
+		Timeout: 10 * time.Minute, Cluster: true}
+	c, ac, st, logs := idleSetup(w, ateapi.ActorState_ACTOR_STATE_RUNNING, quarkActivity{LastActivity: ago(15 * time.Minute).Unix()}, nil)
+	c.cfg.ssoStaleAfter = 24 * time.Hour
+	woke := false
+	c.onAwake = func(context.Context, string) { woke = true }
+	c.tick(context.Background()) // first sight: the clock starts; no SSO seed, no SSH key push
+	if !slices.Equal(st.calls, []string{"awake"}) || woke {
+		t.Fatalf("first sight: store %v, onAwake %v", st.calls, woke)
+	}
+	st.calls = nil
+	st.ws[0].AwakeSince = ago(20 * time.Minute)
+	c.tick(context.Background())
+	if !slices.Equal(ac.calls, []string{"probe", "suspend"}) || !slices.Equal(st.calls, []string{"suspended"}) || len(*logs) != 1 {
+		t.Fatalf("quiet for its 10 minutes: actors %v store %v logs %+v", ac.calls, st.calls, *logs)
+	}
+}
+
+func TestDDBIdleStoreFindsQuarkClusters(t *testing.T) {
+	f := &fakeIdleDDB{scan: []map[string]types.AttributeValue{
+		{"pk": s("CLUSTER#dp_abc"), "key_ct": s("x"), "idle_awake_since": n(idleNow.Unix()), "idle_wake_at": n(idleNow.Add(time.Hour).Unix())},
+		{"pk": s("CLUSTER#not-a-dp"), "key_ct": s("x")},
+	}}
+	d := &ddbIdleStore{ddb: f, users: "users", now: func() time.Time { return idleNow }, clusterTimeout: 10 * time.Minute}
+	ws, err := d.Workspaces(context.Background())
+	if err != nil || len(ws) != 1 {
+		t.Fatalf("workspaces %+v %v", ws, err)
+	}
+	if x := ws[0]; x.Key != "CLUSTER#dp_abc" || !x.Cluster || x.Ref != clusterRef("dp_abc") || x.Status != statusReady ||
+		x.Timeout != 10*time.Minute || !x.AwakeSince.Equal(idleNow) || !x.WakeAt.Equal(idleNow.Add(time.Hour)) {
+		t.Fatalf("cluster %+v", x)
+	}
+}
