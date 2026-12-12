@@ -1,0 +1,454 @@
+# syntax=docker/dockerfile:1.7
+#
+# Workspace images, two targets:
+#   base    Quark, VSCodium Web, Claude Code, Codex, Kiro CLI, Chrome and development tools.
+#   sre     base + cloud CLIs for opt-in SRE workspaces.
+# Build:  docker buildx build --platform linux/amd64 --target base -f images/base/Containerfile -t workspace-base images/base
+#         linux/arm64 builds too (local kind clusters on arm64 Macs); EKS runs amd64. Downloads name their asset through
+#         scripts/arch.sh, which fails the build on any other architecture.
+#
+# Rules: /home/dev is a Substrate durableDir that is mounted over
+# the image at runtime, so NOTHING user-specific is installed into it at build
+# time. System tools live in /usr/local and /opt.
+
+# ubuntu:24.04, pinned by digest (resolve with: crane digest ubuntu:24.04).
+ARG UBUNTU_IMAGE=ubuntu:24.04@sha256:73b999393d07f2bf65a40373778a44dc9a6d54ad7718d29247d8ff9413c4d6a8
+# Published tag of both images (semver). scripts/image-bump-versions.py raises the patch on every run; minor/major by
+# hand. ECR is immutable: a rebuilt image needs a new value, or image-push.py pins the old digest. Each stage takes it
+# in only before its last layer, so a bump rebuilds just that layer (and the SRE stage).
+ARG IMAGE_VERSION=0.4.9
+# Quark, built from source by scripts/build-quark.sh in the quark-build stage below. QUARK_REF is a branch or tag.
+# The checkout below resolves it at build time, so a moved branch rebuilds this stage. The revision lands in
+# /opt/quark/COMMIT; it is not pinned in this file. A published image still needs a new IMAGE_VERSION (ECR tags
+# are immutable).
+ARG QUARK_REPO=https://github.com/quark-systems/quark.git
+ARG QUARK_REF=main
+
+# ---- quark-src: the Quark source tree ---------------------------------------------------------------------------
+# By default QUARK_REPO at QUARK_REF. Inside the Quark repo (deploy/k8s) scripts/kind.py replaces this stage with the
+# checkout itself (`--build-context quark-src=<checkout>`), so the image runs the Quark being worked on.
+# hadolint ignore=DL3020
+FROM scratch AS quark-src
+ARG QUARK_REPO
+ARG QUARK_REF
+ADD --keep-git-dir=true ${QUARK_REPO}#${QUARK_REF} /
+
+# ---- quark-build: quarkd + its web app, from quark-src ------------------------------------------------------------
+# A stage of its own so the Rust and npm build trees stay out of the image; only /opt/quark is copied into base.
+FROM ${UBUNTU_IMAGE} AS quark-build
+ARG TARGETARCH
+ARG QUARK_REPO
+ARG QUARK_REF
+
+# Same Node line as base. Rust: the toolchain is the stable one rustup picks, Quark's rust-version is the floor.
+ARG NODE_VERSION=26.15.0
+ARG RUST_VERSION=1.100.1
+ARG RUSTUP_VERSION=1.29.3
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates curl git xz-utils build-essential pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+# Downloads are checked against scripts/sha256sums.txt (committed; scripts/image-checksums.py maintains it).
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    d=$(mktemp -d) && node=$(/scripts/arch.sh node) && gnu=$(/scripts/arch.sh gnu) \
+ && /scripts/fetch-verified.sh "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node}.tar.xz" "$d/node.tar.xz" \
+ && tar -xJf "$d/node.tar.xz" -C /usr/local --strip-components=1 --exclude='*.md' --exclude=LICENSE \
+ && /scripts/fetch-verified.sh "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${gnu}-unknown-linux-gnu/rustup-init" "$d/rustup-init" \
+ && chmod +x "$d/rustup-init" \
+ && RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo "$d/rustup-init" -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" \
+ && rm -rf "$d"
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo PATH=/opt/cargo/bin:${PATH}
+# BuildKit keys this layer by the source's content, so the next build follows the branch or the checkout.
+COPY --from=quark-src / /src/quark
+# Set when quark-src is a checkout without a usable .git (a worktree's .git is a file pointing outside it).
+ARG QUARK_COMMIT=
+# Cache mounts keep the cargo registry, the target dir and npm's cache between builds of new commits.
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    --mount=type=cache,id=quark-cargo-registry,target=/opt/cargo/registry \
+    --mount=type=cache,id=quark-target-${TARGETARCH},target=/cache/target \
+    --mount=type=cache,id=quark-npm,target=/root/.npm \
+    QUARK_COMMIT="${QUARK_COMMIT}" CARGO_TARGET_DIR=/cache/target /scripts/build-quark.sh /src/quark "${QUARK_REF}" /opt/quark
+
+FROM ${UBUNTU_IMAGE} AS base
+# Set by BuildKit from --platform (amd64 or arm64); scripts/arch.sh maps it to each upstream's asset names.
+ARG TARGETARCH
+
+# ---- Pinned versions (single place to bump; see images/README.md) ----------
+# Node.js: the newest release at least 2 days old (scripts/image-bump-tools.py). Required by Claude Code tooling and chrome-devtools-mcp.
+ARG NODE_VERSION=26.15.0
+ARG UV_VERSION=0.13.14
+ARG RUFF_VERSION=0.17.7
+ARG PRE_COMMIT_VERSION=4.7.0
+ARG JUST_VERSION=1.59.0
+ARG YQ_VERSION=4.54.3
+ARG GH_VERSION=2.106.1
+ARG MISE_VERSION=2026.12.6
+# Rust toolchain (rustup). The other toolchains (Go, kubectl, helm, terraform, ...) are pinned in mise.toml.
+ARG RUST_VERSION=1.100.1
+# rustup-init, from its versioned archive URL so the committed sha256 names one build (the dist/ URL moves).
+ARG RUSTUP_VERSION=1.29.3
+# Chrome for Testing (full Chrome, new headless). Linux x64 and arm64.
+ARG CHROME_VERSION=157.0.8103.78
+ARG CHROME_DEVTOOLS_MCP_VERSION=1.16.0
+# Egress trust bundle file. Substrate has no fixed path: the ActorTemplate mounts
+# a systemInfo volume (trustBundle names egress-mitm.ate.dev + system-roots.ate.dev,
+# so the one file holds the MITM CA AND public roots) wherever it likes. This is
+# upstream's documented path (docs/guides/egress-trust-bundle.md @ v1.0.0); the
+# templates in k8s/workspaces/ mount it here.
+ARG TRUST_BUNDLE_PATH=/run/ate/egress-trust-bundle/trust-bundle.pem
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
+
+# ---- OS packages ------------------------------------------------------------
+# Includes the shared libraries Chrome for Testing needs, plus libnss3-tools
+# (certutil) for importing the MITM CA into Chrome's NSS store.
+# The upgrade takes Ubuntu's security fixes for what UBUNTU_IMAGE ships (its digest only moves with Dependabot), so a
+# rebuild alone clears fixable OS CVEs; update-workspace-images forces one when the scan finds a CRITICAL there.
+# Always-Include-Phased-Updates: a container has no machine-id, so phased fixes would otherwise be held back.
+RUN apt-get update \
+ && apt-get upgrade -y --no-install-recommends -o APT::Get::Always-Include-Phased-Updates=true \
+ && apt-get install -y --no-install-recommends \
+      ca-certificates curl wget gnupg git git-lfs jq ripgrep fd-find fzf tree \
+      make build-essential pkg-config openssl libssl-dev sqlite3 openssh-server \
+      zip unzip xz-utils zstd procps lsof strace tmux vim nano zsh zsh-autosuggestions zsh-syntax-highlighting \
+      less file \
+      python3 python3-venv python3-pip \
+      libnss3-tools libnss3 libnspr4 libatk1.0-0t64 libatk-bridge2.0-0t64 libcups2t64 \
+      libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+      libgbm1 libpango-1.0-0 libcairo2 libasound2t64 libx11-6 libxcb1 libxext6 \
+      libdbus-1-3 libglib2.0-0t64 fonts-liberation fonts-noto-color-emoji \
+ && ln -s "$(command -v fdfind)" /usr/local/bin/fd \
+ && rm -rf /var/lib/apt/lists/*
+
+# ---- Verified downloads: Node, uv, ruff, just, yq, gh, mise ----------------
+# Each sha256 is committed in scripts/sha256sums.txt (scripts/image-checksums.py records it at bump time, cross-checked
+# against the upstream checksum file), not fetched from the same server as the file at build time.
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    set -eu; f=/scripts/fetch-verified.sh; d=$(mktemp -d); cd "$d"; \
+    gnu=$(/scripts/arch.sh gnu); node=$(/scripts/arch.sh node); go=$(/scripts/arch.sh go); \
+    # Node.js -> /usr/local (npm, corepack included)
+    $f "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node}.tar.xz" node.tar.xz; \
+    tar -xJf node.tar.xz -C /usr/local --strip-components=1 --exclude='*.md' --exclude=LICENSE; \
+    # uv / uvx
+    $f "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${gnu}-unknown-linux-gnu.tar.gz" uv.tgz; \
+    tar -xzf uv.tgz -C /usr/local/bin --strip-components=1; \
+    # ruff
+    $f "https://github.com/astral-sh/ruff/releases/download/${RUFF_VERSION}/ruff-${gnu}-unknown-linux-gnu.tar.gz" ruff.tgz; \
+    tar -xzf ruff.tgz -C /usr/local/bin --strip-components=1; \
+    # just
+    $f "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-${gnu}-unknown-linux-musl.tar.gz" just.tgz; \
+    tar -xzf just.tgz -C /usr/local/bin just; \
+    # yq (mikefarah)
+    $f "https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}/yq_linux_${go}.tar.gz" yq.tgz; \
+    tar -xzf yq.tgz "./yq_linux_${go}" && install -m 0755 "yq_linux_${go}" /usr/local/bin/yq; \
+    # GitHub CLI
+    $f "https://github.com/cli/cli/releases/download/v${GH_VERSION}/gh_${GH_VERSION}_linux_${go}.tar.gz" gh.tgz; \
+    tar -xzf gh.tgz -C /usr/local --strip-components=1 "gh_${GH_VERSION}_linux_${go}/bin/gh"; \
+    # mise
+    $f "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-${node}.tar.gz" mise.tgz; \
+    tar -xzf mise.tgz -C /usr/local --strip-components=1 mise/bin/mise; \
+    cd /; rm -rf "$d"
+
+# ---- Vendored npm dependencies with a fix upstream has not shipped yet --------
+# Each replaces a package bundled inside npm or VSCodium with a newer release from the npm registry
+# (scripts/patch-npm-package.sh; sums in sha256sums.txt). scripts/image-bump-tools.py moves these ARGs like any tool
+# pin; a patch whose upstream has caught up is skipped at build time and can be deleted.
+# npm's own tar (Node's npm). tar 8 breaks npm (`tar.c(...).on is not a function`), so this one stays on 7.x.
+ARG NPM_TAR_VERSION=7.5.24
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    /scripts/patch-npm-package.sh /usr/local/lib/node_modules/npm/node_modules tar "${NPM_TAR_VERSION}"
+
+# pre-commit as a uv tool: venv in /opt/uv-tools, shim in /usr/local/bin.
+RUN UV_TOOL_DIR=/opt/uv-tools UV_TOOL_BIN_DIR=/usr/local/bin UV_CACHE_DIR=/tmp/uv-cache \
+    uv tool install "pre-commit==${PRE_COMMIT_VERSION}" \
+ && rm -rf /tmp/uv-cache
+
+# ---- Chrome for Testing + chrome-devtools-mcp ------------------------------
+# Google publishes no checksums for Chrome for Testing downloads, so scripts/image-checksums.py hashes each zip when
+# CHROME_VERSION changes and commits the sum (trust on first use, then pinned). The arm64 zip unpacks to
+# chrome-linux-arm64/; it is renamed so both architectures keep the one path (/opt/chrome/chrome-linux64) that
+# CHROME_PATH, workspace-versions and the claude MCP seed use.
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    cft=$(/scripts/arch.sh cft) && d=$(mktemp -d) \
+ && /scripts/fetch-verified.sh \
+      "https://storage.googleapis.com/chrome-for-testing-public/${CHROME_VERSION}/${cft}/chrome-${cft}.zip" "$d/chrome.zip" \
+ && mkdir -p /opt/chrome && unzip -q "$d/chrome.zip" -d /opt/chrome \
+ && if [ "$cft" != linux64 ]; then mv "/opt/chrome/chrome-${cft}" /opt/chrome/chrome-linux64; fi \
+ && ln -s /opt/chrome/chrome-linux64/chrome /usr/local/bin/chrome \
+ && rm -rf "$d" \
+ && ! ldd /opt/chrome/chrome-linux64/chrome | grep 'not found'
+
+# ---- Chrome DevTools MCP ---------------------------------------------------
+RUN PUPPETEER_SKIP_DOWNLOAD=1 npm install -g --no-fund --no-audit \
+      --registry=https://registry.npmjs.org/ "chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}" \
+ && npm cache clean --force
+
+# ---- Quark: quarkd and its web app, from the quark-build stage -------------------------------------------------
+# workspace-entrypoint runs `quarkd serve` with its API on loopback :7380 and its hosted UI and browser API on :8082.
+COPY --from=quark-build /opt/quark /opt/quark
+RUN ln -s /opt/quark/bin/quarkd /usr/local/bin/quarkd
+
+# ---- User, config files -----------------------------------------------------
+# Ubuntu 24.04 ships an `ubuntu` user at uid 1000: replace it. /home/dev is
+# created EMPTY (no skel); workspace-entrypoint seeds it on first boot because the
+# durableDir mount hides whatever is here.
+# No `tty` group: unprivileged sshd (UID 1000) would chown each PTY to gid 5, which
+# fails with EPERM and kills interactive sessions; without it sshd keeps dev:dev 0600.
+# zsh is every user's login shell (passwd, like chsh): sshd and Quark terminals start it (Quark reads $SHELL, unset here,
+# then passwd). /etc/default/useradd makes it the default for users added later.
+RUN userdel -r ubuntu \
+ && groupdel tty \
+ && sed -i 's|^#\? *SHELL=.*|SHELL=/usr/bin/zsh|' /etc/default/useradd \
+ && usermod -s /usr/bin/zsh root \
+ && useradd -u 1000 -U -M -d /home/dev -s /usr/bin/zsh dev \
+ && install -d -o dev -g dev -m 0755 /home/dev \
+ && install -d -m 0755 /opt/mise
+
+COPY rootfs/ /
+RUN git lfs install --system --skip-repo \
+ && echo '. /etc/profile.d/10-workspace.sh' | tee -a /etc/bash.bashrc /etc/zsh/zshrc >/dev/null \
+ && echo '. /etc/zsh/workspace.zsh' >>/etc/zsh/zshrc \
+ && ln -s /home/dev/.local/state/workspace/machine-info /etc/machine-info \
+ && chmod 0644 /etc/gitconfig /etc/ssh/sshd_config.workspace \
+      /etc/zsh/workspace.zsh /etc/starship.toml \
+      /etc/codex/config.toml \
+      /etc/kiro/default-settings.json /etc/t3code/policy.json \
+      /usr/share/workspace/seed/claude-mcp.json \
+      /usr/share/workspace/seed/kiro-cli.json /usr/share/workspace/seed/kiro-agent-quark8s.json \
+      /usr/share/workspace/seed/t3-settings.json \
+ && chmod 0755 /usr/local/bin/workspace-entrypoint /usr/local/bin/workspace-pairing /usr/local/bin/workspace-versions \
+      /usr/local/bin/workspace-motd /usr/local/bin/kiro-cli
+
+# ---- Runtime environment ----------------------------------------------------
+# mise: tools baked at build time live in /opt/mise/installs and are exposed to
+# the runtime as *shared* installs; MISE_DATA_DIR is deliberately NOT set at
+# runtime so user-added tools land in ~/.local/share/mise (durableDir).
+# Personas generate shims into /opt/mise/shims at build time.
+# PI_SKIP_VERSION_CHECK/PI_TELEMETRY: no pi.dev update check or install telemetry (the version is pinned here).
+# Tool telemetry controls also live in /etc/codex/config.toml. Quark sends none.
+# DO_NOT_TRACK is the cross-tool convention (Bun and others); the *_TELEMETRY_DISABLED ones cover frontend repos' tools.
+# GH_TOKEN=placeholder makes gh send `Authorization: token placeholder`; the egress gateway replaces it with the
+# user's GitHub token on api.github.com (see /etc/gitconfig for git).
+ENV MISE_SHARED_INSTALL_DIRS=/opt/mise/installs \
+    MISE_YES=1 \
+    MISE_TRUSTED_CONFIG_PATHS=/etc/mise \
+    PATH=/home/dev/.local/bin:/home/dev/.local/share/mise/shims:/opt/mise/shims:/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin \
+    UV_PYTHON_PREFERENCE=system \
+    DISABLE_AUTOUPDATER=1 \
+    DISABLE_TELEMETRY=1 \
+    DISABLE_ERROR_REPORTING=1 \
+    CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY=1 \
+    DISABLE_FEEDBACK_COMMAND=1 \
+    GIT_TERMINAL_PROMPT=0 \
+    GH_TOKEN=placeholder \
+    GH_PROMPT_DISABLED=1 \
+    GH_NO_UPDATE_NOTIFIER=1 \
+    CHROME_PATH=/opt/chrome/chrome-linux64/chrome \
+    PUPPETEER_EXECUTABLE_PATH=/opt/chrome/chrome-linux64/chrome \
+    CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS=1 \
+    PI_SKIP_VERSION_CHECK=1 \
+    PI_TELEMETRY=0 \
+    KIRO_DEFAULT_SETTINGS=/etc/kiro/default-settings.json \
+    DO_NOT_TRACK=1 \
+    T3CODE_TELEMETRY_ENABLED=false \
+    CHECKPOINT_DISABLE=1 \
+    TRIVY_DISABLE_TELEMETRY=true \
+    TRIVY_SKIP_VERSION_CHECK=true \
+    NPM_CONFIG_UPDATE_NOTIFIER=false \
+    NEXT_TELEMETRY_DISABLED=1 \
+    TURBO_TELEMETRY_DISABLED=1 \
+    ASTRO_TELEMETRY_DISABLED=1 \
+    STORYBOOK_DISABLE_TELEMETRY=1
+
+# Egress MITM trust bundle. The ActorTemplate's systemInfo volume
+# puts the bundle at this path (see the ARG above). If the file is absent, every client below
+# fails TLS verification, so do not run networked commands in this image
+# without either mounting a bundle or overriding these variables.
+ENV TRUST_BUNDLE_PATH=${TRUST_BUNDLE_PATH} \
+    SSL_CERT_FILE=${TRUST_BUNDLE_PATH} \
+    NODE_EXTRA_CA_CERTS=${TRUST_BUNDLE_PATH} \
+    GIT_SSL_CAINFO=${TRUST_BUNDLE_PATH} \
+    REQUESTS_CA_BUNDLE=${TRUST_BUNDLE_PATH} \
+    CURL_CA_BUNDLE=${TRUST_BUNDLE_PATH} \
+    AWS_CA_BUNDLE=${TRUST_BUNDLE_PATH}
+
+# ---- Toolchains (mise.toml) + Rust (rustup), for every profile ------------------
+# mise installs into /opt/mise (shared installs, shims in /opt/mise/shims). Persona images add /etc/mise/conf.d/*.toml.
+# Optional build secret `github_token` avoids GitHub API rate limits: --secret id=github_token,env=GITHUB_TOKEN
+# `mise install` is retried up to 3 times: a flaky GitHub release download fails one tool in under a second ("lockfile
+# entry for <tool> ... locks <url>"; seen for starship and cargo-zigbuild), and a rerun skips the tools already installed.
+COPY mise.toml /etc/mise/config.toml
+RUN --mount=type=secret,id=github_token,required=false \
+    if [ -s /run/secrets/github_token ]; then GITHUB_TOKEN=$(cat /run/secrets/github_token); export GITHUB_TOKEN; fi; \
+    for i in 1 2 3; do \
+      MISE_DATA_DIR=/opt/mise without-trust-env mise install && break; \
+      [ "$i" -lt 3 ] || exit 1; echo "mise install failed (attempt $i), retrying"; sleep 5; \
+    done \
+ && MISE_DATA_DIR=/opt/mise without-trust-env mise reshim \
+ && rm -rf /opt/mise/downloads /root/.cache/mise
+
+# Rust: toolchain in /opt/rustup (read-only at runtime), proxies (cargo, rustc, ...) in /opt/cargo/bin. CARGO_HOME is
+# in the durable home so registries, `cargo install` binaries and caches persist.
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    gnu=$(/scripts/arch.sh gnu) && d=$(mktemp -d) \
+ && without-trust-env /scripts/fetch-verified.sh \
+      "https://static.rust-lang.org/rustup/archive/${RUSTUP_VERSION}/${gnu}-unknown-linux-gnu/rustup-init" "$d/rustup-init" \
+ && chmod +x "$d/rustup-init" \
+ && RUSTUP_HOME=/opt/rustup CARGO_HOME=/opt/cargo without-trust-env "$d/rustup-init" -y --no-modify-path --profile minimal \
+      --default-toolchain "${RUST_VERSION}" -c clippy -c rustfmt \
+ && rm -rf "$d" /opt/cargo/registry
+
+ENV RUSTUP_HOME=/opt/rustup \
+    CARGO_HOME=/home/dev/.cargo \
+    GOPATH=/home/dev/go \
+    JAVA_HOME=/opt/mise/installs/java/temurin-21 \
+    PATH=/home/dev/.cargo/bin:/home/dev/go/bin:/opt/cargo/bin:${PATH}
+
+# ---- Claude Code, Codex ------------------------------------------------------
+# Late, so bumping them (often) doesn't rebuild the toolchains above. No credentials: each user signs in with their own
+# account (`claude`, `codex login --device-auth`) and the tokens stay in /home/dev; the open tls_passthrough rule
+# carries their traffic. The bedrock-users persona's template points Claude Code at Bedrock instead.
+# Claude Code via the official npm package (the supported npm install path; the
+# package pulls a native binary through an optional platform dependency).
+ARG CLAUDE_CODE_VERSION=2.1.341
+# OpenAI Codex CLI (`codex`): npm package; the native binary comes from a per-platform optional dependency, no
+# install script.
+ARG CODEX_VERSION=0.177.1
+RUN without-trust-env npm install -g --no-fund --no-audit --registry=https://registry.npmjs.org/ \
+      "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}" \
+      "@openai/codex@${CODEX_VERSION}" \
+ && npm cache clean --force
+
+# ---- Kiro CLI ----------------------------------------------------------------
+# Kiro CLI (`kiro-cli`): the release zip holds one self-contained binary. The host publishes per-version sha256s only
+# in https://prod.download.cli.kiro.dev/stable/index.json, so the checksums are pinned here (x86_64 and aarch64 zips);
+# scripts/image-bump-versions.py bumps all three together. Users sign in themselves (`kiro-cli login`) or save a Kiro
+# API key on /quark8s/settings; either way it is billed to their Kiro subscription, not Bedrock. The binary goes in
+# /usr/local/libexec/kiro-cli: /usr/local/bin/kiro-cli (rootfs) is a wrapper that sets
+# KIRO_API_KEY=ksk_placeholder when egress puts the saved key in (k8s/workspaces/egress-rules-kiro-api-key.yaml).
+ARG KIRO_VERSION=3.10.2
+ARG KIRO_SHA256=5247f4bbef326c63afdb97f333f46477f49cb3e746df85cf331c1aae741a5d59
+ARG KIRO_SHA256_ARM64=54c3a538059e73e6cc0edffb5f7fe9cd6e73392ff47864c820a31ce03af79784
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    gnu=$(/scripts/arch.sh gnu) && d=$(mktemp -d) \
+ && if [ "$gnu" = aarch64 ]; then sha=${KIRO_SHA256_ARM64}; else sha=${KIRO_SHA256}; fi \
+ && without-trust-env curl -fsSL --retry 3 -o "$d/kiro.zip" \
+      "https://prod.download.cli.kiro.dev/stable/${KIRO_VERSION}/kirocli-${gnu}-linux.zip" \
+ && echo "${sha}  $d/kiro.zip" | sha256sum -c - \
+ && install -d -m 0755 /usr/local/libexec/kiro-cli \
+ && unzip -q -j "$d/kiro.zip" kirocli/bin/kiro-cli -d /usr/local/libexec/kiro-cli \
+ && chmod 0755 /usr/local/libexec/kiro-cli/kiro-cli \
+ && grep -q 'kiro-cli wrapper' /usr/local/bin/kiro-cli \
+ && rm -rf "$d"
+
+# ---- T3 Code -----------------------------------------------------------------
+# Upstream T3 Code (github.com/pingdotgg/t3code): its release's Linux CLI archive (a bundled Node runtime, node-pty
+# and the web app), checked against scripts/sha256sums.txt. workspace-entrypoint runs `t3 serve` on loopback :8083;
+# workspace-web serves it when the gateway marks a request for the T3 hostname. /etc/t3code/policy.json (rootfs) is
+# T3's managed policy, which users cannot override:
+#   telemetry false          no product analytics and no T3 Connect relay traces (T3CODE_TELEMETRY_ENABLED=false and
+#                            DO_NOT_TRACK=1 in ENV say the same)
+#   connect false            no T3 Connect: nothing reaches the workspace through T3's cloud relay
+#   clients [local-browser]  only browsers through workspace-web; no desktop or phone app pairing (ROADMAP.md)
+#   previewTunnel false      browsers can't reach the workspace's other loopback ports (quarkd's full API on :7380)
+#   worktreeLayoutCommands   a cloned repo's T3 project config can't run setup commands
+#   webhookTasks false       no inbound webhook-triggered tasks
+#   browserCookieImport      no importing cookies from a local browser profile
+#   updates off              no self-update or update check; T3 changes only with a new image (T3_VERSION)
+#   enableProviderUpdateChecks  setting, locked false: no `npm outdated` checks for the agent CLIs (pinned here)
+# T3 refuses to start on a policy it cannot enforce, so the build checks it here.
+ARG T3_VERSION=0.1.15
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    node=$(/scripts/arch.sh node) && d=$(mktemp -d) \
+ && without-trust-env /scripts/fetch-verified.sh \
+      "https://github.com/pingdotgg/t3code/releases/download/v${T3_VERSION}/t3-${T3_VERSION}-linux-${node}.tar.gz" \
+      "$d/t3.tgz" \
+ && mkdir -p /opt/t3 && tar -xzf "$d/t3.tgz" -C /opt/t3 --strip-components=1 \
+ && ln -s /opt/t3/t3 /usr/local/bin/t3 \
+ && rm -rf "$d" \
+ && t3 policy check /etc/t3code/policy.json
+
+# ---- VSCodium Web and the workspace HTTP entry point ------------------------
+ARG VSCODIUM_VERSION=1.143.17232
+ARG GOOD_BRANCH_MANAGER_VERSION=0.3.13
+# Packages bundled in VSCodium's node_modules, patched to releases with their CVE fixes (see the npm tar note above).
+ARG VSCODIUM_TAR_VERSION=8.1.5
+ARG VSCODIUM_SHELL_QUOTE_VERSION=1.12.0
+ARG VSCODIUM_UNDICI_VERSION=8.14.1
+ARG VSCODIUM_WS_VERSION=8.23.1
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    arch=$(/scripts/arch.sh node) && d=$(mktemp -d) \
+ && without-trust-env /scripts/fetch-verified.sh \
+      "https://github.com/VSCodium/vscodium/releases/download/${VSCODIUM_VERSION}/vscodium-reh-web-linux-${arch}-${VSCODIUM_VERSION}.tar.gz" \
+      "$d/codium.tgz" \
+ && mkdir -p /opt/vscodium && tar -xzf "$d/codium.tgz" -C /opt/vscodium \
+ && patch="without-trust-env /scripts/patch-npm-package.sh /opt/vscodium/node_modules" \
+ && $patch tar "${VSCODIUM_TAR_VERSION}" \
+ && $patch shell-quote "${VSCODIUM_SHELL_QUOTE_VERSION}" \
+ && $patch undici "${VSCODIUM_UNDICI_VERSION}" \
+ && $patch ws "${VSCODIUM_WS_VERSION}" \
+ && without-trust-env curl -fsSL --retry 5 --retry-all-errors -o "$d/good-branch-manager.vsix" \
+      "https://github.com/JesseGoodier/good-branch-manager-extension/releases/download/v${GOOD_BRANCH_MANAGER_VERSION}/good-branch-manager-${GOOD_BRANCH_MANAGER_VERSION}.vsix" \
+ && printf '%s  %s\n' 3c26b0c035c876b15f198993ce9075da71e2f132ab266d27a2bfbfd1f2c33c82 "$d/good-branch-manager.vsix" | sha256sum -c - \
+ && unzip -q "$d/good-branch-manager.vsix" 'extension/*' -d "$d" \
+ && mv "$d/extension" /opt/vscodium/extensions/good-branch-manager \
+ && rm -rf "$d"
+COPY editor/activity /opt/vscodium/extensions/quark8s-editor-activity
+COPY editor/defaults /opt/vscodium/extensions/quark8s-editor-defaults
+RUN --mount=type=bind,source=editor/proxy,target=/src/workspace-web \
+    CGO_ENABLED=0 MISE_DATA_DIR=/opt/mise mise exec -- go build -trimpath -o /usr/local/bin/workspace-web /src/workspace-web/main.go
+
+# Bob's optional OfficeCLI downloads an unverified binary; exclude it from the image.
+ARG BOB_VERSION=2.1.0
+# Bob sends a placeholder API key that the credential provider replaces at egress.
+ENV BOB_API_KEY=placeholder
+RUN without-trust-env env OFFICECLI_SKIP_BINARY_DOWNLOAD=1 npm install -g --no-fund --no-audit \
+      --registry=https://registry.npmjs.org/ "@ibm/bob@${BOB_VERSION}" \
+ && bob=$(npm root -g)/@ibm/bob \
+ && rm -rf "$bob/node_modules/@officecli" "$bob/node_modules/.bin/officecli" \
+ && ! find "$(npm root -g)" -path '*@officecli*' -print -quit | grep -q . \
+ && npm cache clean --force
+
+# ---- /versions.txt (last layer: what is actually installed) ----------------
+ARG IMAGE_VERSION
+ARG UBUNTU_IMAGE
+RUN IMAGE_VERSION="${IMAGE_VERSION}" UBUNTU_IMAGE="${UBUNTU_IMAGE}" workspace-versions
+
+USER 1000:1000
+# Non-login processes (quarkd serve, workspace-entrypoint) need USER/LOGNAME set for workspace-motd and the prompt.
+ENV USER=dev LOGNAME=dev
+WORKDIR /home/dev
+EXPOSE 8080 8081
+
+# PID1 entrypoint: seeds user-scope config on first boot and starts pairing, SSH, Quark and VSCodium Web.
+# and traps SIGTERM so workspace-gateway can sync-suspend evicted actors.
+ENTRYPOINT ["/usr/local/bin/workspace-entrypoint"]
+
+# ---- SRE: opt-in cloud tooling --------------------------------------------
+FROM base AS sre
+ENV AZURE_CORE_COLLECT_TELEMETRY=no \
+    CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true \
+    CLOUDSDK_PYTHON=/usr/bin/python3
+USER 0:0
+COPY sre/mise.toml /etc/mise/conf.d/sre.toml
+RUN MISE_DATA_DIR=/opt/mise without-trust-env mise install \
+ && MISE_DATA_DIR=/opt/mise without-trust-env mise reshim \
+ && rm -rf /opt/mise/downloads /root/.cache/mise
+
+COPY sre-rootfs/ /
+
+# Pi coding agent (`pi`): npm package, installed with --ignore-scripts. No credentials: users sign in with their own
+# account (`/login` in pi). workspace-entrypoint seeds its settings only where it is installed.
+ARG PI_VERSION=1.9.1
+RUN without-trust-env npm install -g --ignore-scripts --no-fund --no-audit --registry=https://registry.npmjs.org/ \
+      "@earendil-works/pi-coding-agent@${PI_VERSION}" \
+ && npm cache clean --force
+
+ARG IMAGE_VERSION
+ARG UBUNTU_IMAGE
+RUN IMAGE_VERSION="${IMAGE_VERSION}" UBUNTU_IMAGE="${UBUNTU_IMAGE}" workspace-versions
+USER 1000:1000

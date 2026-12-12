@@ -1,0 +1,62 @@
+# Vendored upstream files must stay byte-identical (k8s/substrate/vendor/SHA256SUMS).
+exclude: ^k8s/substrate/vendor/|^services/[^/]+/static/vendor/|\.patch$
+repos:
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: 9026c9127e153371d7a78dfcb0c45ae2046a3d10  # frozen: v0.17.6
+    hooks:
+      - id: ruff-check
+        args: [--fix]
+      - id: ruff-format
+  - repo: https://github.com/antonbabenko/pre-commit-terraform
+    rev: dffa0ea7d094c199ffff7baa428deaf423d1a700  # frozen: v1.109.6
+    hooks:
+      - id: terraform_fmt
+      - id: terraform_validate
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # frozen: v6.0.0
+    hooks:
+      - id: check-yaml
+        args: [--allow-multiple-documents]
+      # Malformed tool config (Quark/Bob/Kiro policy, Codex config.toml) otherwise only fails the slow image build.
+      - id: check-json
+      - id: check-toml
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+      - id: detect-private-key
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: 83d9cd684c87d95d656c1458ef04895a7f1cbd8e  # frozen: v8.30.1
+    hooks:
+      - id: gitleaks
+        always_run: true
+        stages: [pre-commit]
+      # Scans the checked-out commit's history only, not --all: CI fetches every branch, and another branch's commits
+      # judged by this branch's .gitleaks.toml miss that branch's own allowlist entries. Each branch gets scanned
+      # by its own PR run with its own config.
+      - id: gitleaks
+        alias: gitleaks-history
+        name: Scan Git history for secrets
+        entry: gitleaks git --redact --log-opts=HEAD
+        always_run: true
+        stages: [manual]
+  - repo: local
+    hooks:
+      - id: python-selftests
+        name: Python setup self-tests
+        entry: bash -ec 'scripts/install.py selftest && scripts/kind.py selftest && scripts/github_app_setup.py selftest'
+        language: system
+        pass_filenames: false
+        files: ^(scripts/|\.env-template$|\.pre-commit-config\.yaml$)
+      # Pins are only as good as their agreement: the Substrate release (k8s/substrate/release.json) with the worker
+      # pools, the Terraform tag and the vendored files, and images/base/scripts/sha256sums.txt with every pinned download.
+      - id: pinned-artifacts
+        name: Substrate release and download checksums agree with their pins
+        entry: bash -ec 'scripts/substrate-bump.py selftest && scripts/image-checksums.py selftest && scripts/image-bump-tools.py selftest'
+        language: system
+        pass_filenames: false
+        files: ^(scripts/(substrate|image-checksums|image-bump)|k8s/substrate/|k8s/(workspaces|kind/base)/workerpool\.yaml$|infra/terraform/envs/[^/]+/variables\.tf$|images/[^/]+/mise\.toml$|images/base/(Containerfile|scripts/)|services/github-credential-provider/credprovider/|\.github/workflows/ci\.yml$|\.pre-commit-config\.yaml$)
+      - id: python-workspace-tests
+        name: Python workspace tests
+        entry: python3 -m unittest discover -s images/base/tests -v
+        language: system
+        pass_filenames: false
+        files: ^(images/base/|\.pre-commit-config\.yaml$)

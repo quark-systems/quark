@@ -8,6 +8,12 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- `deploy/k8s`: a local Quark Cluster on Kubernetes (kind, with gVisor actors), from a copy of
+  quark8s. `just kind-up` builds Quark from the checkout and runs it in a workspace actor, beside
+  any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
+
 ### Fixed
 
 - Quark merges pull requests on GitHub repositories that disallow squash merges (for example a
