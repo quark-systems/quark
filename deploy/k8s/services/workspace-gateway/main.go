@@ -278,6 +278,31 @@ func main() {
 	ctlDone := make(chan struct{})
 	go func() { defer close(ctlDone); ctl.run(ctx) }()
 
+	// Quark Clusters (clusters.go): Quark Cloud's API and people's /dp/<id>/ requests, on a listener of its own that
+	// oauth2-proxy's headers never reach.
+	var clusterSrv *http.Server
+	if tok := os.Getenv("CLUSTER_API_TOKEN"); tok != "" {
+		k := os.Getenv("CLUSTER_KMS_KEY")
+		if k == "" {
+			k = os.Getenv("GITHUB_TOKEN_KMS_KEY")
+		}
+		cloud, internal := os.Getenv("QUARK_CLOUD_URL"), os.Getenv("QUARK_CLOUD_INTERNAL_URL")
+		if k == "" || cloud == "" || internal == "" {
+			slog.Error("CLUSTER_API_TOKEN needs CLUSTER_KMS_KEY (or GITHUB_TOKEN_KMS_KEY), QUARK_CLOUD_URL and QUARK_CLOUD_INTERNAL_URL")
+			os.Exit(2)
+		}
+		keys := &awsClusterKeys{ddb: dynamodb.NewFromConfig(cfg), kms: kms.NewFromConfig(cfg), table: users, keyID: k}
+		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
+		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
+		go func() {
+			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+				slog.Error("cluster serve", "err", err)
+				os.Exit(1)
+			}
+		}()
+		slog.Info("clusters", "addr", clusterSrv.Addr, "cloud", cloud)
+	}
+
 	// No WriteTimeout/ReadTimeout: WebSockets and streamed turns are long-lived.
 	srv := &http.Server{Addr: env("LISTEN_ADDR", ":8080"), Handler: g, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 	drained := make(chan struct{})
@@ -294,6 +319,9 @@ func main() {
 		// Shutdown does not wait for upgraded (WebSocket) connections; clients reconnect to the other replica.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		if clusterSrv != nil {
+			_ = clusterSrv.Shutdown(ctx)
+		}
 		_ = srv.Shutdown(ctx)
 	}()
 	slog.Info("listening", "addr", srv.Addr, "router", d.addr, "workspace_cap", limit, "email_header", g.emailHeader,

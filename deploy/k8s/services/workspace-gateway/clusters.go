@@ -1,0 +1,530 @@
+package main
+
+// Quark Clusters: Quark Cloud's data planes on Kubernetes (Quark on Kubernetes, phase 2). Each Cluster is atespace
+// dp-<id> with one actor, core, from template quark-core: quarkd as the Cluster's core (workspace-entrypoint), reached
+// only through this API. Quark Cloud (quark-control) calls it on its own listener (CLUSTER_LISTEN_ADDR, :8090), which
+// the NetworkPolicy opens to namespace quark-cloud only; nothing here trusts oauth2-proxy's headers.
+//
+//	PUT    /_clusters/<dp>  {"registration_code": "..."}  Bearer CLUSTER_API_TOKEN
+//	       Create (or find) the core actor and hand it its settings (workspace-pairing /core-config).
+//	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ...}
+//	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN
+//	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
+//	       access_token on a WebSocket upgrade): checked, prefix stripped, proxied to the core, token included. The
+//	       core checks it again with its route policy, so this check only keeps junk from waking actors.
+//
+// The core's sealed-secrets key is made here, kept KMS-encrypted on CLUSTER#<dp> in the users table, and pushed on
+// provisioning and again whenever the core answers 502 (a cold boot drops it with /tmp): it never reaches the actor's
+// durable home.
+
+import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httputil"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
+)
+
+// coreTemplate is the persona name of the core's template (template-quark-core.yaml). loadPersonas leaves it out, so
+// nobody can pick it for a workspace.
+const coreTemplate = "quark-core"
+
+// coreActor is the core's actor name in its Cluster's atespace.
+const coreActor = "core"
+
+// dataPlaneID is quark-control's data plane id: dp_ and lowercase hex or base32.
+var dataPlaneID = regexp.MustCompile(`^dp_[a-z0-9]{1,58}$`)
+
+func clusterRef(dp string) actorRef {
+	return actorRef{atespace: "dp-" + strings.TrimPrefix(dp, "dp_"), name: coreActor}
+}
+
+// clusterKeyStore keeps each Cluster's 32-byte sealed-secrets key outside its actor.
+type clusterKeyStore interface {
+	Key(ctx context.Context, dp string) ([]byte, error) // nil, nil: none yet
+	SaveKey(ctx context.Context, dp string, key []byte) error
+	DeleteKey(ctx context.Context, dp string) error
+}
+
+// corePusher hands a core its settings over workspace-pairing (ateProvisioner.post).
+type corePusher interface {
+	CoreConfig(ctx context.Context, ref actorRef, body []byte) error
+}
+
+func (p *ateProvisioner) CoreConfig(ctx context.Context, ref actorRef, body []byte) error {
+	return p.post(ctx, ref, "/core-config", body)
+}
+
+type clusters struct {
+	g             *gateway
+	token         string // CLUSTER_API_TOKEN
+	keys          clusterKeyStore
+	push          corePusher
+	cloudURL      string // QUARK_CLOUD_URL: the issuer of people's tokens, and where clients reach /dp/<id>
+	cloudInternal string // QUARK_CLOUD_INTERNAL_URL: where cores and this gateway reach Quark Cloud
+	verify        *cloudVerifier
+	proxy         *httputil.ReverseProxy
+
+	mu     sync.Mutex
+	pushed map[string]time.Time // dp -> last settings push after a 502, so a down core isn't pushed every request
+}
+
+// clusterRepushEvery spaces settings pushes to a core that keeps answering 502.
+const clusterRepushEvery = 20 * time.Second
+
+func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloudInternal string, keys clusterKeyStore, push corePusher) *clusters {
+	c := &clusters{g: g, token: token, keys: keys, push: push,
+		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
+		pushed: map[string]time.Time{}}
+	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
+	c.proxy = &httputil.ReverseProxy{
+		Rewrite: func(r *httputil.ProxyRequest) {
+			a := r.In.Context().Value(actorKey{}).(actorRef)
+			r.Out.URL.Scheme = "http"
+			r.Out.URL.Host = upstreamHost(a.atespace, a.name, g.actorPort)
+			r.Out.Host = r.In.Host
+			r.SetXForwarded()
+			r.Out.Header.Set("X-Forwarded-Prefix", r.In.Context().Value(prefixKey{}).(string))
+			// Quark Cloud's own session cookie stays with Quark Cloud.
+			var keep []string
+			for _, ck := range r.In.Cookies() {
+				if !strings.HasPrefix(ck.Name, "quark_cloud") {
+					keep = append(keep, ck.String())
+				}
+			}
+			r.Out.Header.Del("Cookie")
+			if len(keep) > 0 {
+				r.Out.Header.Set("Cookie", strings.Join(keep, "; "))
+			}
+		},
+		Transport: transport,
+		ModifyResponse: func(resp *http.Response) error {
+			// workspace-web answers 502 while quarkd isn't up: after a cold boot it waits for its settings.
+			if resp.StatusCode == http.StatusBadGateway {
+				dp := resp.Request.Context().Value(dataPlaneKey{}).(string)
+				go c.repush(dp)
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if r.Context().Err() != nil {
+				return
+			}
+			slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
+			g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
+			clusterError(w, http.StatusBadGateway, "unreachable", "The Cluster didn't answer. Try again in a moment.")
+		},
+	}
+	return c
+}
+
+type prefixKey struct{}
+type dataPlaneKey struct{}
+
+func clusterError(w http.ResponseWriter, status int, code, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]string{"code": code, "message": message}})
+}
+
+func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == healthPath:
+		w.WriteHeader(http.StatusOK)
+	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
+		c.manage(w, r)
+	case strings.HasPrefix(r.URL.Path, "/dp/"):
+		c.serveCluster(w, r)
+	default:
+		clusterError(w, http.StatusNotFound, "not_found", "no such path")
+	}
+}
+
+func (c *clusters) authorized(r *http.Request) bool {
+	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && c.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(c.token)) == 1
+}
+
+func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
+	if !c.authorized(r) {
+		clusterError(w, http.StatusUnauthorized, "unauthorized", "Quark Cloud's token is required")
+		return
+	}
+	dp := strings.TrimPrefix(r.URL.Path, "/_clusters/")
+	if !dataPlaneID.MatchString(dp) {
+		clusterError(w, http.StatusBadRequest, "bad_request", "not a data plane id")
+		return
+	}
+	ref := clusterRef(dp)
+	switch r.Method {
+	case http.MethodPut:
+		var body struct {
+			RegistrationCode string `json:"registration_code"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
+			clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"registration_code\": ...}")
+			return
+		}
+		if err := c.provision(r.Context(), dp, body.RegistrationCode); err != nil {
+			slog.Error("cluster provision", "dp", dp, "err", err)
+			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"state": "running", "address": c.cloudURL + "/dp/" + dp})
+	case http.MethodGet:
+		state := "unknown"
+		if c.g.waker != nil {
+			s, err := c.g.waker.ActorState(r.Context(), ref)
+			if err != nil {
+				clusterError(w, http.StatusNotFound, "not_found", "no such Cluster")
+				return
+			}
+			state = strings.ToLower(strings.TrimPrefix(s.String(), "ACTOR_STATE_"))
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]string{"state": state})
+	case http.MethodDelete:
+		if err := c.g.prov.Delete(r.Context(), ref); err != nil {
+			clusterError(w, http.StatusBadGateway, "delete_failed", err.Error())
+			return
+		}
+		if err := c.keys.DeleteKey(r.Context(), dp); err != nil {
+			slog.Warn("cluster key delete", "dp", dp, "err", err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
+	}
+}
+
+// provision makes the Cluster's actor (or finds it), then hands it its settings with the registration code.
+func (c *clusters) provision(ctx context.Context, dp, code string) error {
+	if _, err := c.ensureKey(ctx, dp); err != nil {
+		return fmt.Errorf("the Cluster's secrets key: %w", err)
+	}
+	ref := clusterRef(dp)
+	if err := c.g.prov.Provision(ctx, ref, coreTemplate, egressOptions{}); err != nil {
+		return err
+	}
+	return c.pushSettings(ctx, dp, code)
+}
+
+func (c *clusters) ensureKey(ctx context.Context, dp string) ([]byte, error) {
+	key, err := c.keys.Key(ctx, dp)
+	if err != nil || key != nil {
+		return key, err
+	}
+	key = make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return nil, err
+	}
+	return key, c.keys.SaveKey(ctx, dp, key)
+}
+
+func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
+	key, err := c.keys.Key(ctx, dp)
+	if err != nil {
+		return err
+	}
+	if key == nil {
+		return errors.New("no secrets key for this Cluster")
+	}
+	body := map[string]any{
+		"data_plane":             dp,
+		"control_plane":          c.cloudURL,
+		"control_plane_internal": c.cloudInternal,
+		"address":                c.cloudURL + "/dp/" + dp,
+		"secrets_key":            base64.StdEncoding.EncodeToString(key),
+	}
+	if code != "" {
+		body["registration_code"] = code
+	}
+	b, _ := json.Marshal(body)
+	return c.push.CoreConfig(ctx, clusterRef(dp), b)
+}
+
+// repush hands a core that answered 502 its settings again, at most every clusterRepushEvery.
+func (c *clusters) repush(dp string) {
+	now := time.Now()
+	c.mu.Lock()
+	if last, ok := c.pushed[dp]; ok && now.Sub(last) < clusterRepushEvery {
+		c.mu.Unlock()
+		return
+	}
+	c.pushed[dp] = now
+	c.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := c.pushSettings(ctx, dp, ""); err != nil {
+		slog.Warn("cluster settings push", "dp", dp, "err", err)
+	}
+}
+
+// clusterPath splits /dp/<dp>/<rest> into the data plane and the core's path; ok is false for anything else.
+func clusterPath(p string) (dp, rest string, ok bool) {
+	tail, found := strings.CutPrefix(p, "/dp/")
+	if !found {
+		return "", "", false
+	}
+	dp, rest, _ = strings.Cut(tail, "/")
+	if !dataPlaneID.MatchString(dp) {
+		return "", "", false
+	}
+	return dp, "/" + rest, true
+}
+
+func requestToken(r *http.Request) string {
+	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
+		return strings.TrimSpace(t)
+	}
+	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return r.URL.Query().Get("access_token")
+	}
+	return ""
+}
+
+func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
+	dp, rest, ok := clusterPath(r.URL.Path)
+	if !ok {
+		clusterError(w, http.StatusNotFound, "not_found", "no such Cluster")
+		return
+	}
+	if rest == "/" && !strings.HasSuffix(r.URL.Path, "/") { // /dp/<dp>: the app's relative URLs need the slash
+		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
+		return
+	}
+	if _, err := c.verify.check(r.Context(), requestToken(r), dp); err != nil {
+		clusterError(w, http.StatusUnauthorized, "unauthorized", "a Quark Cloud token for this Cluster is required")
+		return
+	}
+	ref := clusterRef(dp)
+	if ok, wk := c.g.awake(r.Context(), ref); !ok {
+		w.Header().Set("Retry-After", "2")
+		msg := "The Cluster is waking up."
+		if wk.err != nil {
+			msg = "The Cluster couldn't wake: " + wk.err.Error()
+		}
+		clusterError(w, http.StatusServiceUnavailable, "waking", msg)
+		return
+	}
+	ctx := context.WithValue(r.Context(), actorKey{}, ref)
+	ctx = context.WithValue(ctx, dataPlaneKey{}, dp)
+	ctx = context.WithValue(ctx, prefixKey{}, "/dp/"+dp)
+	r2 := r.Clone(ctx)
+	r2.URL.Path = rest
+	r2.URL.RawPath = ""
+	c.proxy.ServeHTTP(w, r2)
+}
+
+// ---- Quark Cloud's tokens -----------------------------------------------------------------------------------------
+
+// cloudVerifier checks Quark Cloud's EdDSA user tokens (crates/quark-auth: iss, aud = the data plane, kind "user"),
+// with keys from Quark Cloud's JWKS, fetched again for an unknown kid at most once a minute.
+type cloudVerifier struct {
+	issuer, jwksURL string
+	http            *http.Client
+	now             func() time.Time
+
+	mu      sync.Mutex
+	keys    map[string]ed25519.PublicKey
+	fetched time.Time
+}
+
+func newCloudVerifier(issuer, jwksURL string, client *http.Client) *cloudVerifier {
+	return &cloudVerifier{issuer: issuer, jwksURL: jwksURL, http: client, now: time.Now, keys: map[string]ed25519.PublicKey{}}
+}
+
+type cloudClaims struct {
+	Iss  string `json:"iss"`
+	Sub  string `json:"sub"`
+	Aud  string `json:"aud"`
+	Exp  int64  `json:"exp"`
+	Nbf  int64  `json:"nbf"`
+	Kind string `json:"kind"`
+	Org  string `json:"org"`
+	Role string `json:"role"`
+}
+
+const cloudLeeway = 30 // seconds, as quark-auth's LEEWAY
+
+func (v *cloudVerifier) key(ctx context.Context, kid string) (ed25519.PublicKey, error) {
+	v.mu.Lock()
+	k, ok := v.keys[kid]
+	stale := v.now().Sub(v.fetched) >= time.Minute
+	v.mu.Unlock()
+	if ok {
+		return k, nil
+	}
+	if !stale {
+		return nil, errors.New("unknown key")
+	}
+	if err := v.refresh(ctx); err != nil {
+		return nil, err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if k, ok := v.keys[kid]; ok {
+		return k, nil
+	}
+	return nil, errors.New("unknown key")
+}
+
+func (v *cloudVerifier) refresh(ctx context.Context) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, v.jwksURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := v.http.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("JWKS: HTTP %d", resp.StatusCode)
+	}
+	var set struct {
+		Keys []struct {
+			Kty, Crv, Kid, X string
+		} `json:"keys"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&set); err != nil {
+		return err
+	}
+	keys := map[string]ed25519.PublicKey{}
+	for _, k := range set.Keys {
+		raw, err := base64.RawURLEncoding.DecodeString(k.X)
+		if k.Kty == "OKP" && k.Crv == "Ed25519" && err == nil && len(raw) == ed25519.PublicKeySize {
+			keys[k.Kid] = ed25519.PublicKey(raw)
+		}
+	}
+	v.mu.Lock()
+	v.keys, v.fetched = keys, v.now()
+	v.mu.Unlock()
+	return nil
+}
+
+func (v *cloudVerifier) check(ctx context.Context, token, dataPlane string) (*cloudClaims, error) {
+	parts := strings.Split(token, ".")
+	if len(parts) != 3 {
+		return nil, errors.New("malformed")
+	}
+	var head struct{ Alg, Kid string }
+	if err := decodeSegment(parts[0], &head); err != nil || head.Alg != "EdDSA" {
+		return nil, errors.New("algorithm")
+	}
+	key, err := v.key(ctx, head.Kid)
+	if err != nil {
+		return nil, err
+	}
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	if err != nil || !ed25519.Verify(key, []byte(parts[0]+"."+parts[1]), sig) {
+		return nil, errors.New("signature")
+	}
+	var c cloudClaims
+	if err := decodeSegment(parts[1], &c); err != nil {
+		return nil, err
+	}
+	now := v.now().Unix()
+	switch {
+	case c.Iss != v.issuer:
+		return nil, errors.New("issuer")
+	case c.Aud != dataPlane:
+		return nil, errors.New("audience")
+	case c.Kind != "user" || c.Sub == "" || c.Org == "" || c.Role == "":
+		return nil, errors.New("kind")
+	case now >= c.Exp+cloudLeeway:
+		return nil, errors.New("expired")
+	case now+cloudLeeway < c.Nbf:
+		return nil, errors.New("not yet valid")
+	}
+	return &c, nil
+}
+
+func decodeSegment(seg string, into any) error {
+	raw, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		return err
+	}
+	return json.NewDecoder(bytes.NewReader(raw)).Decode(into)
+}
+
+// ---- keys in DynamoDB, sealed with KMS ------------------------------------------------------------------------------
+
+type clusterDDB interface {
+	GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error)
+	PutItem(context.Context, *dynamodb.PutItemInput, ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error)
+	DeleteItem(context.Context, *dynamodb.DeleteItemInput, ...func(*dynamodb.Options)) (*dynamodb.DeleteItemOutput, error)
+}
+
+type clusterKMS interface {
+	Encrypt(context.Context, *kms.EncryptInput, ...func(*kms.Options)) (*kms.EncryptOutput, error)
+	Decrypt(context.Context, *kms.DecryptInput, ...func(*kms.Options)) (*kms.DecryptOutput, error)
+}
+
+// awsClusterKeys keeps CLUSTER#<dp> {key_ct} in the users table. The encryption context names the purpose and the
+// data plane, so a ciphertext copied to another Cluster does not decrypt.
+type awsClusterKeys struct {
+	ddb          clusterDDB
+	kms          clusterKMS
+	table, keyID string
+}
+
+func (a *awsClusterKeys) context(dp string) map[string]string {
+	return map[string]string{"purpose": "cluster-secrets-key", "data_plane": dp}
+}
+
+func (a *awsClusterKeys) pk(dp string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "CLUSTER#" + dp}}
+}
+
+func (a *awsClusterKeys) Key(ctx context.Context, dp string) ([]byte, error) {
+	out, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.table, Key: a.pk(dp), ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		return nil, err
+	}
+	ct, ok := out.Item["key_ct"].(*types.AttributeValueMemberB)
+	if !ok {
+		return nil, nil
+	}
+	plain, err := a.kms.Decrypt(ctx, &kms.DecryptInput{CiphertextBlob: ct.Value, KeyId: &a.keyID, EncryptionContext: a.context(dp)})
+	if err != nil {
+		return nil, err
+	}
+	return plain.Plaintext, nil
+}
+
+func (a *awsClusterKeys) SaveKey(ctx context.Context, dp string, key []byte) error {
+	out, err := a.kms.Encrypt(ctx, &kms.EncryptInput{KeyId: &a.keyID, Plaintext: key, EncryptionContext: a.context(dp)})
+	if err != nil {
+		return err
+	}
+	item := a.pk(dp)
+	item["key_ct"] = &types.AttributeValueMemberB{Value: out.CiphertextBlob}
+	// Never replace a key: a second one would lock the core out of its own secrets.
+	_, err = a.ddb.PutItem(ctx, &dynamodb.PutItemInput{TableName: &a.table, Item: item,
+		ConditionExpression: aws.String("attribute_not_exists(pk)")})
+	return err
+}
+
+func (a *awsClusterKeys) DeleteKey(ctx context.Context, dp string) error {
+	_, err := a.ddb.DeleteItem(ctx, &dynamodb.DeleteItemInput{TableName: &a.table, Key: a.pk(dp)})
+	return err
+}

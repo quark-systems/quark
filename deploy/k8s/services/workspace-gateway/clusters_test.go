@@ -1,0 +1,240 @@
+package main
+
+import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+type memClusterKeys struct {
+	mu   sync.Mutex
+	keys map[string][]byte
+}
+
+func (m *memClusterKeys) Key(_ context.Context, dp string) ([]byte, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.keys[dp], nil
+}
+func (m *memClusterKeys) SaveKey(_ context.Context, dp string, key []byte) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.keys[dp] = key
+	return nil
+}
+func (m *memClusterKeys) DeleteKey(_ context.Context, dp string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.keys, dp)
+	return nil
+}
+
+type recPusher struct {
+	mu     sync.Mutex
+	bodies []map[string]any
+	refs   []actorRef
+}
+
+func (p *recPusher) CoreConfig(_ context.Context, ref actorRef, body []byte) error {
+	var m map[string]any
+	_ = json.Unmarshal(body, &m)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.bodies, p.refs = append(p.bodies, m), append(p.refs, ref)
+	return nil
+}
+
+func (p *recPusher) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return len(p.bodies)
+}
+
+const testCloud = "http://quark.localhost:8091"
+
+type clusterFixture struct {
+	c    *clusters
+	prov *fakeProv
+	push *recPusher
+	keys *memClusterKeys
+	priv ed25519.PrivateKey
+	core *httptest.Server // stands in for every core actor
+	seen chan *http.Request
+}
+
+func newClusterFixture(t *testing.T, coreStatus int) *clusterFixture {
+	t.Helper()
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	jwks := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"keys": []map[string]string{
+			{"kty": "OKP", "crv": "Ed25519", "kid": "k1", "x": base64.RawURLEncoding.EncodeToString(pub)}}})
+	}))
+	t.Cleanup(jwks.Close)
+	f := &clusterFixture{prov: &fakeProv{}, push: &recPusher{}, keys: &memClusterKeys{keys: map[string][]byte{}}, priv: priv,
+		seen: make(chan *http.Request, 4)}
+	f.core = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f.seen <- r
+		w.WriteHeader(coreStatus)
+		_, _ = io.WriteString(w, "core "+r.URL.Path)
+	}))
+	t.Cleanup(f.core.Close)
+	g := newGateway("X-Forwarded-Email", newMemRegistry(nil), f.prov, 8080, &routerDialer{})
+	toCore := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "tcp", f.core.Listener.Addr().String())
+	}}
+	f.c = newClusters(g, toCore, "svc-token", testCloud, "http://quark-control.quark-cloud.svc.cluster.local:8080", f.keys, f.push)
+	f.c.verify.jwksURL = jwks.URL
+	return f
+}
+
+func (f *clusterFixture) token(t *testing.T, claims map[string]any) string {
+	t.Helper()
+	now := time.Now().Unix()
+	base := map[string]any{"iss": testCloud, "sub": "usr_1", "aud": "dp_abc", "iat": now, "nbf": now, "exp": now + 600,
+		"jti": "j", "kind": "user", "org": "org_1", "role": "admin"}
+	for k, v := range claims {
+		if v == nil {
+			delete(base, k)
+		} else {
+			base[k] = v
+		}
+	}
+	enc := func(v any) string { b, _ := json.Marshal(v); return base64.RawURLEncoding.EncodeToString(b) }
+	input := enc(map[string]string{"alg": "EdDSA", "typ": "JWT", "kid": "k1"}) + "." + enc(base)
+	return input + "." + base64.RawURLEncoding.EncodeToString(ed25519.Sign(f.priv, []byte(input)))
+}
+
+func (f *clusterFixture) do(method, path, auth, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
+	if auth != "" {
+		r.Header.Set("Authorization", "Bearer "+auth)
+	}
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	return w
+}
+
+func TestClusterProvisionMakesCoreAndPushesSettings(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	if w := f.do("PUT", "/_clusters/dp_abc", "", `{}`); w.Code != 401 {
+		t.Fatalf("no token: %d", w.Code)
+	}
+	if w := f.do("PUT", "/_clusters/dp_abc", "wrong", `{}`); w.Code != 401 {
+		t.Fatalf("wrong token: %d", w.Code)
+	}
+	if w := f.do("PUT", "/_clusters/../x", "svc-token", `{}`); w.Code != 400 {
+		t.Fatalf("bad id: %d", w.Code)
+	}
+	w := f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"registration_code":"reg_aaaaaaaaaaaaaaaaaaaa"}`)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"address":"http://quark.localhost:8091/dp/dp_abc"`) {
+		t.Fatalf("provision: %d %s", w.Code, w.Body)
+	}
+	if got := f.prov.provision; len(got) != 1 || got[0] != (actorRef{"dp-abc", "core"}) || f.prov.personas[0] != coreTemplate {
+		t.Fatalf("provisioned %v %v", got, f.prov.personas)
+	}
+	b := f.push.bodies[0]
+	key, _ := base64.StdEncoding.DecodeString(b["secrets_key"].(string))
+	if len(key) != 32 || b["registration_code"] != "reg_aaaaaaaaaaaaaaaaaaaa" || b["data_plane"] != "dp_abc" ||
+		b["control_plane_internal"] != "http://quark-control.quark-cloud.svc.cluster.local:8080" {
+		t.Fatalf("pushed %v", b)
+	}
+	// Again (a retry): the same key, never a second one.
+	f.do("PUT", "/_clusters/dp_abc", "svc-token", `{}`)
+	if f.push.bodies[1]["secrets_key"] != b["secrets_key"] || f.push.bodies[1]["registration_code"] != nil {
+		t.Fatalf("second push %v", f.push.bodies[1])
+	}
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 || len(f.prov.deleted) != 1 {
+		t.Fatalf("delete: %d %v", w.Code, f.prov.deleted)
+	}
+	if k, _ := f.keys.Key(context.Background(), "dp_abc"); k != nil {
+		t.Fatal("key kept after delete")
+	}
+}
+
+func TestClusterRequestsNeedATokenForThatCluster(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	for name, tok := range map[string]string{
+		"none":         "",
+		"other dp":     f.token(t, map[string]any{"aud": "dp_other"}),
+		"other issuer": f.token(t, map[string]any{"iss": "https://evil.example"}),
+		"core token":   f.token(t, map[string]any{"kind": "core"}),
+		"no role":      f.token(t, map[string]any{"role": nil}),
+		"expired":      f.token(t, map[string]any{"exp": time.Now().Add(-time.Hour).Unix()}),
+		"tampered":     f.token(t, nil)[:40] + "x" + f.token(t, nil)[41:],
+	} {
+		if w := f.do("GET", "/dp/dp_abc/v1/health", tok, ""); w.Code != 401 {
+			t.Errorf("%s: %d", name, w.Code)
+		}
+	}
+	select {
+	case r := <-f.seen:
+		t.Fatalf("reached the core: %s", r.URL.Path)
+	default:
+	}
+}
+
+func TestClusterRequestReachesCoreWithoutPrefix(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	if w := f.do("GET", "/dp/dp_abc", tok, ""); w.Code != 301 || w.Header().Get("Location") != "/dp/dp_abc/" {
+		t.Fatalf("no slash: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	r := httptest.NewRequest("GET", "/dp/dp_abc/v1/projects?x=1", nil)
+	r.Header.Set("Authorization", "Bearer "+tok)
+	r.AddCookie(&http.Cookie{Name: "quark_cloud_session", Value: "s"})
+	r.AddCookie(&http.Cookie{Name: "keep", Value: "k"})
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != "core /v1/projects" {
+		t.Fatalf("proxied: %d %s", w.Code, w.Body)
+	}
+	got := <-f.seen
+	if got.URL.RawQuery != "x=1" || got.Header.Get("Authorization") != "Bearer "+tok ||
+		got.Header.Get("X-Forwarded-Prefix") != "/dp/dp_abc" || got.Header.Get("Cookie") != "keep=k" {
+		t.Fatalf("core saw %q %q %q %q", got.URL.RawQuery, got.Header.Get("Authorization"), got.Header.Get("X-Forwarded-Prefix"), got.Header.Get("Cookie"))
+	}
+}
+
+func TestClusterCoreWithoutSettingsGetsThemAgain(t *testing.T) {
+	f := newClusterFixture(t, http.StatusBadGateway) // workspace-web: quarkd not up, waiting for core.env
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	f.do("GET", "/dp/dp_abc/", tok, "")
+	f.do("GET", "/dp/dp_abc/", tok, "")
+	deadline := time.Now().Add(2 * time.Second)
+	for f.push.count() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(50 * time.Millisecond)
+	if n := f.push.count(); n != 1 {
+		t.Fatalf("pushes after two 502s: %d", n)
+	}
+	if f.push.bodies[0]["registration_code"] != nil {
+		t.Fatal("a repush must not carry a registration code")
+	}
+}
+
+func TestClusterPath(t *testing.T) {
+	for in, want := range map[string]string{"/dp/dp_a1/x/y": "dp_a1 /x/y", "/dp/dp_a1": "dp_a1 /", "/dp/dp_a1/": "dp_a1 /"} {
+		dp, rest, ok := clusterPath(in)
+		if !ok || dp+" "+rest != want {
+			t.Errorf("%s: %s %s %v", in, dp, rest, ok)
+		}
+	}
+	for _, in := range []string{"/dp/", "/dp/DP_A", "/dp/x", "/dpx/dp_a"} {
+		if _, _, ok := clusterPath(in); ok {
+			t.Errorf("%s accepted", in)
+		}
+	}
+}
