@@ -58,6 +58,10 @@ struct Args {
     /// The token for the cluster API.
     #[arg(long, env = "QUARK_CONTROL_CLUSTERS_TOKEN", hide_env_values = true)]
     clusters_token: Option<String>,
+    /// The Quark Cluster adds GitHub tokens at its egress (its credential
+    /// provider takes them from here), so its cores get only a placeholder.
+    #[arg(long, env = "QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS")]
+    clusters_github_egress: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -282,7 +286,8 @@ async fn main() -> anyhow::Result<()> {
         args.clusters_token.filter(|s| !s.is_empty()),
     ) {
         (Some(url), Some(token)) => Some(Arc::new(
-            quark_control::clusters::Gateway::new(&url, &token).context("the Quark Cluster")?,
+            quark_control::clusters::Gateway::new(&url, &token, args.clusters_github_egress)
+                .context("the Quark Cluster")?,
         )),
         _ => None,
     };

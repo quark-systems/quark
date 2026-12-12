@@ -1046,3 +1046,140 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     let (_, _, _, after) = browse(&r, "/", &[session]).await;
     assert!(after.contains("Sign in with GitHub"), "{after}");
 }
+
+/// A Quark Cluster that adds GitHub tokens at its egress: it records the
+/// registration codes it is handed and answers to its own token.
+#[derive(Default)]
+struct EgressCluster {
+    codes: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+#[async_trait]
+impl quark_control::clusters::Clusters for EgressCluster {
+    async fn provision(&self, data_plane: &str, code: &str) -> anyhow::Result<()> {
+        self.codes
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), code.into()));
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn is_cluster(&self, token: &str) -> bool {
+        token == "cluster-api-token"
+    }
+    fn github_at_egress(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+    }));
+    let who = person();
+    let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(&r, "POST", "/v1/orgs", Some(at), Some(json!({"name": "Eg"}))).await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/github"),
+        Some(at),
+        Some(json!({"installation_id": mine})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "Personal", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let mut code = None;
+    for _ in 0..100 {
+        code = cluster
+            .codes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(d, _)| *d == dp)
+            .map(|(_, c)| c.clone());
+        if code.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let core_key = KeyPair::generate().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(json!({"code": code.expect("the Cluster was made"), "jwk": core_key.public(),
+                    "address": "https://core.test/eg", "version": "0.4.1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ct = Issuer::new(v["core_issuer"].as_str().unwrap(), core_key)
+        .core(&dp, URL, &org, Duration::from_secs(300), OffsetDateTime::now_utc())
+        .unwrap();
+    let mint = format!("/v1/data-planes/{dp}/github-token");
+
+    // The core: a placeholder, with the account it stands for.
+    let (s, t, _) = call(&r, "POST", &mint, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["token"], quark_control::api::EGRESS_GITHUB_TOKEN);
+    assert_eq!(t["account"], who.split(':').nth(1).unwrap());
+
+    // The Quark Cluster: the real one.
+    let (s, t, _) = call(&r, "POST", &mint, Some("cluster-api-token"), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["token"], format!("ghs_{mine}"));
+
+    // Not for a data plane it didn't make, and not for anyone else.
+    let (_, other, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "aws", "region": "us-west-2"})),
+    )
+    .await;
+    let other = other["data_plane"]["id"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{other}/github-token"),
+        Some("cluster-api-token"),
+        None,
+    )
+    .await;
+    assert_ne!(s, StatusCode::OK);
+    let (s, _, _) = call(&r, "POST", &mint, Some("not-the-token"), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
