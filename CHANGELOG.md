@@ -6,6 +6,14 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## 0.5.0-beta.2
+
+### Fixed
+
+- Moving issues to an external tracker no longer stops at an epic with open children ("cannot
+  close …: open child issue(s)"): beads are closed children first. A move that stopped there can
+  be run again; it finds the issues it already made and creates no duplicates.
+
 ## 0.5.0-beta.1
 
 ### Added
@@ -119,10 +127,6 @@ page lists every merged pull request.
   tracker.
 
 ### Fixed
-
-- Moving issues to an external tracker no longer stops at an epic with open children ("cannot
-  close …: open child issue(s)"): beads are closed children first. A move that stopped there can
-  be run again; it finds the issues it already made and creates no duplicates.
 
 - A Kiro coordinator that Kiro had moved to a fallback model after a refusal now resumes on its
   chosen model: before relaunching, quarkd clears the fallback record and sets the session's own
