@@ -91,6 +91,7 @@ async fn app() -> Option<axum::Router> {
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
+        clusters: None,
     });
     Some(quark_control::router(app))
 }
@@ -656,6 +657,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         db,
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
+        clusters: None,
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
     let res = app

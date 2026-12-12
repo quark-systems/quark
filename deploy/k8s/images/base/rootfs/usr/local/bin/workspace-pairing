@@ -41,6 +41,69 @@ EMAIL = re.compile(r"[^\s<>@-][^\s<>@]{0,63}@[^\s<>@]{1,189}")
 LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,62}@[A-Za-z0-9][A-Za-z0-9.-]{0,62}")
 GITHUB = re.compile(r"[A-Za-z0-9-]{0,39}")  # GitHub login rules; "" = not connected
 MACHINE_INFO = os.path.expanduser("~/.local/state/workspace/machine-info")
+# A Quark Cluster's core (template quark-core): the settings workspace-gateway pushes on provisioning and on every cold
+# boot. On tmpfs, so a cold boot drops them (the secrets key never reaches the durable home); workspace-entrypoint
+# waits for core.env, which is written last, before it starts quarkd as a core.
+CORE_DIR = os.environ.get("QUARK_CORE_DIR", "/tmp/quark-core")
+DATA_PLANE = re.compile(r"dp_[a-z0-9]{1,64}")
+REGISTRATION_CODE = re.compile(r"[A-Za-z0-9_-]{16,200}")
+MAX_CORE_CONFIG_BYTES = 8192
+
+
+def core_url_problem(value: object, *, internal: bool = False) -> str | None:
+    """Why value can't be one of a core's URLs, or None. https, or plain http on this machine (localhost, *.localhost,
+    loopback) or, for the internal address, a cluster service. The same rule quarkd checks (RemoteConfig::check)."""
+    if not isinstance(value, str) or len(value) > 300 or any(c.isspace() or c in "'\"\\$`" for c in value):
+        return "not a URL"
+    m = re.fullmatch(r"(https?)://([A-Za-z0-9.-]+|\[::1\])(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?", value)
+    if not m:
+        return "not a URL"
+    scheme, host = m.group(1), m.group(2).lower()
+    local = host in ("localhost", "127.0.0.1", "[::1]") or host.endswith(".localhost")
+    cluster = internal and (host.endswith(".svc") or host.endswith(".svc.cluster.local"))
+    if scheme == "http" and not (local or cluster):
+        return "must be https"
+    return None
+
+
+def write_core_config(body: object, core_dir: str = CORE_DIR) -> None:
+    """Validate a core's settings and write them to core_dir: secrets-key, registration-code (first time only) and
+    core.env last. Raises ValueError on anything malformed."""
+    if not isinstance(body, dict):
+        raise ValueError("not an object")
+    dp = body.get("data_plane")
+    if not isinstance(dp, str) or not DATA_PLANE.fullmatch(dp):
+        raise ValueError("data_plane")
+    for field, internal in (("control_plane", False), ("control_plane_internal", True), ("address", False)):
+        if problem := core_url_problem(body.get(field), internal=internal):
+            raise ValueError(f"{field}: {problem}")
+    try:
+        key = base64.b64decode(body.get("secrets_key", ""), validate=True)
+    except (binascii.Error, TypeError) as e:
+        raise ValueError("secrets_key") from e
+    if len(key) != 32:
+        raise ValueError("secrets_key")
+    code = body.get("registration_code")
+    if code is not None and (not isinstance(code, str) or not REGISTRATION_CODE.fullmatch(code)):
+        raise ValueError("registration_code")
+    os.makedirs(core_dir, mode=0o700, exist_ok=True)
+
+    def put(name: str, data: bytes) -> None:
+        fd, tmp = tempfile.mkstemp(dir=core_dir)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, os.path.join(core_dir, name))
+
+    put("secrets-key", base64.b64encode(key))
+    if code:
+        put("registration-code", code.encode())
+    env = {
+        "QUARKD_DATA_PLANE": dp,
+        "QUARKD_CONTROL_PLANE": body["control_plane"],
+        "QUARKD_CONTROL_PLANE_INTERNAL": body["control_plane_internal"],
+        "QUARKD_ADDRESS": body["address"],
+    }
+    put("core.env", "".join(f"{k}='{v}'\n" for k, v in env.items()).encode())
 # quarkd's loopback API (the hosted UI does not serve /v1/internal). It needs a loopback Host header and
 # rejects requests with a disallowed Origin; http.client sends the first and no Origin.
 QUARKD_HOST = "127.0.0.1"
@@ -643,7 +706,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if self.path == "/authorized-keys":
             self.authorized_keys()
             return
+        if self.path == "/core-config":
+            self.core_config()
+            return
         self.send_error(404)
+
+    def core_config(self) -> None:
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size > MAX_CORE_CONFIG_BYTES:
+                raise ValueError("too large")
+            write_core_config(json.loads(self.rfile.read(size)))
+        except (ValueError, KeyError, TypeError) as e:
+            self.send_error(400, str(e) if isinstance(e, ValueError) else type(e).__name__)
+            return
+        except OSError as e:
+            self.send_error(500, type(e).__name__)
+            return
+        self.send_response(204)
+        self.end_headers()
 
     def git_identity(self) -> None:
         try:

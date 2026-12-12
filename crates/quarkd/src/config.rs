@@ -128,8 +128,9 @@ impl Config {
             hosts: !hosts_disabled,
             import: !import_disabled,
             editor_url_template,
-            // `api::core_router` leaves /v1/shells off a core.
-            shells: !core,
+            // `api::core_router` leaves /v1/shells off a core; a hosted
+            // core (in an actor) keeps them, admin-only.
+            shells: !core || hosted,
             local_paths: !hosted && !core,
             secrets,
         }
@@ -232,8 +233,11 @@ mod tests {
             public_listen: SocketAddr::from(([0, 0, 0, 0], 8443)),
             data_plane: "dp".into(),
             control_plane: "https://cloud.example".into(),
+            control_plane_internal: None,
             address: "https://cluster.example".into(),
             region: "us-west-2".into(),
+            secrets_key_file: None,
+            registration_code_file: None,
             kms_key: None,
             node_listen: SocketAddr::from(([0, 0, 0, 0], 47312)),
             node_address: "cluster.example:47312".into(),
@@ -268,6 +272,20 @@ mod tests {
         assert!(c.keychain);
         assert_eq!(c.secrets, SecretsKind::Managed);
         assert_eq!(c.editor_url_template, None);
+    }
+
+    #[test]
+    fn a_hosted_core_keeps_shells_and_platform_secrets() {
+        let c = Config {
+            hosted: true,
+            remote: Some(remote()),
+            ..config()
+        }
+        .capabilities();
+        assert!(c.shells);
+        assert!(!c.local_paths);
+        assert!(!c.updates);
+        assert_eq!(c.secrets, SecretsKind::Managed);
     }
 
     #[test]

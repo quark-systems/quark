@@ -12,6 +12,9 @@ spec:
     spec:
       containers:
         - name: gateway
+          ports:
+            - name: clusters # Quark Clusters (clusters.go, clusters.yaml)
+              containerPort: 8090
           env:
             # moto (moto.yaml). Static dummy credentials: moto accepts any; they open nothing real.
             - name: AWS_ENDPOINT_URL
@@ -45,3 +48,13 @@ spec:
               value: "2"
             - name: PERSONA_GROUPS # kind.py replaces it with .env's QUARK8S_PERSONAS
               value: quark8s_profile_engineering=engineering
+            # Quark Clusters (services/workspace-gateway/clusters.go): Quark Cloud's cluster API and people's /dp/<id>/
+            # requests on :8090. kind.py makes the token (Secret quark-cluster-api, shared with quark-control) and
+            # sets QUARK_CLOUD_URL to its address; the Clusters' keys use GITHUB_TOKEN_KMS_KEY's key.
+            - name: CLUSTER_API_TOKEN
+              valueFrom:
+                secretKeyRef: { name: quark-cluster-api, key: token, optional: true }
+            - name: QUARK_CLOUD_URL
+              value: http://quark.localhost:8091
+            - name: QUARK_CLOUD_INTERNAL_URL
+              value: http://quark-control.quark-cloud.svc.cluster.local:8080

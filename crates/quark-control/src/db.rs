@@ -460,6 +460,22 @@ impl Db {
 
     /// Spend a refresh token. A token already spent means it was stolen or
     /// replayed: its whole family is revoked and the call refused.
+    /// The person a refresh token signs in, without spending it: a browser
+    /// session (web.rs) keeps one token for its life.
+    pub async fn peek_refresh(&self, token_hash: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT user_id FROM refresh_tokens
+                  WHERE token_hash = $1 AND revoked_at IS NULL AND spent_at IS NULL
+                    AND expires_at > now()",
+                &[&token_hash],
+            )
+            .await?
+            .map(|r| r.get(0)))
+    }
+
     pub async fn spend_refresh(&self, token_hash: &str) -> anyhow::Result<Spend> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;

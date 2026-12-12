@@ -64,7 +64,7 @@ func loadPersonas(dir, def string) (*personaSet, error) {
 	p := &personaSet{def: def}
 	for _, f := range files {
 		name := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(f), "template-"), ".yaml")
-		if personaName.MatchString(name) {
+		if personaName.MatchString(name) && name != coreTemplate { // a Cluster's core, not a workspace (clusters.go)
 			p.names = append(p.names, name)
 		}
 	}

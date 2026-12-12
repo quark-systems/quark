@@ -117,18 +117,32 @@ WORKSPACE_EDITOR_ACTIVITY="$(mktemp -d /tmp/workspace-editor.XXXXXX)/activity"
 export WORKSPACE_EDITOR_ACTIVITY
 # Pairing endpoint for workspace-gateway on :8081, including the activity probe.
 /usr/local/bin/workspace-pairing &
-# Workspace gateway authenticates requests before forwarding to :8080.
-# VSCodium and Quark's hosted listener only accept connections on loopback.
-/opt/vscodium/bin/codium-server --host 127.0.0.1 --port 8787 --server-base-path /code \
-  --without-connection-token --telemetry-level off &
 /usr/local/bin/workspace-web &
-# T3 Code on loopback only, for the T3 hostname (workspace-web). Its state is in ~/.t3. If it exits, Quark keeps
-# running: T3 is the second UI, not what keeps the actor alive.
-t3 serve --host 127.0.0.1 --port 8083 --no-browser "$HOME" &
-# Quark's worker API stays on loopback :7380. {path} is the project folder.
-quarkd serve --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
-  --github-connect-url '/quark8s/settings#github' \
-  --editor-url '/code/?folder={path}' "$@" &
+if [ "${QUARK_ROLE:-}" = core ]; then
+  # A Quark Cluster's core (template quark-core). Only Quark runs: VSCodium and T3 would bypass the core's role
+  # checks. It waits for the settings workspace-gateway pushes over workspace-pairing (/core-config) on provisioning
+  # and on every cold boot; core.env is written last.
+  core_dir=${QUARK_CORE_DIR:-/tmp/quark-core}
+  until [ -s "$core_dir/core.env" ]; do sleep 1; done
+  set -a
+  . "$core_dir/core.env"
+  set +a
+  # Quark's worker API stays on loopback :7380; people reach the core through the gateway with Quark Cloud tokens.
+  quarkd serve --role core --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
+    --secrets-key-file "$core_dir/secrets-key" --registration-code-file "$core_dir/registration-code" "$@" &
+else
+  # Workspace gateway authenticates requests before forwarding to :8080.
+  # VSCodium and Quark's hosted listener only accept connections on loopback.
+  /opt/vscodium/bin/codium-server --host 127.0.0.1 --port 8787 --server-base-path /code \
+    --without-connection-token --telemetry-level off &
+  # T3 Code on loopback only, for the T3 hostname (workspace-web). Its state is in ~/.t3. If it exits, Quark keeps
+  # running: T3 is the second UI, not what keeps the actor alive.
+  t3 serve --host 127.0.0.1 --port 8083 --no-browser "$HOME" &
+  # Quark's worker API stays on loopback :7380. {path} is the project folder.
+  quarkd serve --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
+    --github-connect-url '/quark8s/settings#github' \
+    --editor-url '/code/?folder={path}' "$@" &
+fi
 quark=$!
 set +e
 while :; do

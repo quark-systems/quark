@@ -20,6 +20,11 @@ pub fn hash(token: &str) -> String {
 
 /// PKCE S256 (RFC 7636): whether `verifier` is the one `challenge` was made
 /// from.
+/// The S256 challenge of a PKCE verifier.
+pub fn pkce_challenge(verifier: &str) -> String {
+    B64.encode(Sha256::digest(verifier.as_bytes()))
+}
+
 pub fn pkce_matches(verifier: &str, challenge: &str) -> bool {
     if !(43..=128).contains(&verifier.len()) {
         return false;

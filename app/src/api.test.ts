@@ -150,6 +150,19 @@ describe("hosted mode, headers, and asleep responses", () => {
     setDaemonUrl(DEFAULT_DAEMON);
   });
 
+  it("uses the page's own directory as the daemon under a base path", () => {
+    vi.stubGlobal("document", {
+      querySelector: (sel: string) => (sel === 'meta[name="quark-hosted"]' ? {} : null),
+    });
+    vi.stubGlobal("location", { origin: "http://quark.localhost:8091", pathname: "/dp/dp_1/", search: "" });
+    expect(daemonUrl()).toBe("http://quark.localhost:8091/dp/dp_1");
+    expect(wsUrl("/v1/events")).toBe("ws://quark.localhost:8091/dp/dp_1/v1/events");
+    vi.stubGlobal("location", { origin: "https://w.example.com", pathname: "/", search: "" });
+    expect(daemonUrl()).toBe("https://w.example.com");
+    vi.unstubAllGlobals();
+    setDaemonUrl(DEFAULT_DAEMON);
+  });
+
   it("throws WorkspaceAsleepError only when 503 includes ASLEEP_HEADER", async () => {
     respond(503, { error: { code: "asleep", message: "sleeping" } }, "application/json", { [ASLEEP_HEADER]: "1" });
     const e1 = await api.health().catch((x) => x);

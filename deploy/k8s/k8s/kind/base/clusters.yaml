@@ -1,0 +1,46 @@
+# Quark Clusters on kind (services/workspace-gateway/clusters.go): the gateway's cluster listener, :8090, for Quark
+# Cloud (namespace quark-cloud, k8s/cloud/quark-cloud.yaml), and the gateway's way back to Quark Cloud (its signing
+# keys, and the front door's other paths).
+apiVersion: v1
+kind: Service
+metadata:
+  name: workspace-gateway-clusters
+  namespace: agent-system
+spec:
+  selector:
+    app: workspace-gateway
+  ports:
+    - name: clusters
+      port: 8090
+      targetPort: clusters
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-gateway-clusters
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: workspace-gateway
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: quark-cloud
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: quark-control
+      ports:
+        - { port: 8090, protocol: TCP }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: quark-cloud
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: quark-control
+      ports:
+        - { port: 8080, protocol: TCP }

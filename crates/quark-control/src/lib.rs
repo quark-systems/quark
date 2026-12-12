@@ -7,10 +7,12 @@
 //! those (CRED-1).
 
 pub mod api;
+pub mod clusters;
 pub mod db;
 pub mod github;
 pub mod idp;
 pub mod secret;
+pub mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -43,6 +45,9 @@ pub struct App {
     /// The Quark GitHub App, whose installation tokens cores clone and
     /// push with.
     pub github: Arc<dyn github::GitHubApp>,
+    /// The Quark Cluster that makes Clusters for Quark Cloud (workspace-gateway's
+    /// cluster API); none: Clusters are deployed by hand and register with a code.
+    pub clusters: Option<Arc<dyn clusters::Clusters>>,
 }
 
 impl App {

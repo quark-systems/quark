@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud makes each person a personal Cluster on the local Quark Cluster. Sign in at
+  `http://quark.localhost:8091` in a browser, and Quark Cloud has workspace-gateway start a core in
+  its own actor, which registers by itself; the Cluster's app then opens at `/dp/<id>/`.
+  workspace-gateway's cluster listener is the front door: it routes `/dp/<id>/` to that Cluster's
+  core, trading the browser's session cookie for a short user token, and sends everything else to
+  Quark Cloud. quarkd's hosted app runs under a base path, and quark-control accepts http core
+  addresses on this machine.
+
 - Quark Cloud runs on the local Quark Cluster: `just kind-up` in `deploy/k8s` deploys quark-control
   and Postgres, and `just kind-open` serves it at `http://quark.localhost:8091`. Without a GitHub
   OAuth app it signs in one dev identity (`QUARK_CONTROL_DEV_IDENTITY`), allowed only for a Quark

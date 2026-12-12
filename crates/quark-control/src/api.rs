@@ -25,6 +25,12 @@ type St = State<Arc<App>>;
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
+        // A browser: Quark Cloud's own pages (web.rs).
+        .route("/", get(crate::web::home))
+        .route("/auth/web/start", get(crate::web::start))
+        .route("/auth/web/done", get(crate::web::done))
+        .route("/auth/web/logout", post(crate::web::logout))
+        .route("/v1/auth/web/token", post(crate::web::token))
         .route("/.well-known/jwks.json", get(jwks))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))
@@ -84,7 +90,7 @@ impl ApiError {
             message: message.into(),
         }
     }
-    fn unauthorized(m: impl Into<String>) -> Self {
+    pub(crate) fn unauthorized(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m)
     }
     fn forbidden() -> Self {
@@ -94,14 +100,14 @@ impl ApiError {
             "not allowed for your role",
         )
     }
-    fn not_found(what: &str) -> Self {
+    pub(crate) fn not_found(what: &str) -> Self {
         Self::new(
             StatusCode::NOT_FOUND,
             "not_found",
             format!("no such {what}"),
         )
     }
-    fn bad(m: impl Into<String>) -> Self {
+    pub(crate) fn bad(m: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "bad_request", m)
     }
 }
@@ -132,7 +138,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-type ApiResult<T> = Result<T, ApiError>;
+pub type ApiResult<T> = Result<T, ApiError>;
 
 // ---- who is calling -------------------------------------------------------
 
@@ -250,21 +256,48 @@ async fn auth_start(
     {
         return Err(ApiError::bad("code_challenge must be S256"));
     }
+    Ok(Redirect::to(
+        &begin_login(
+            &app,
+            &q.redirect_uri,
+            q.state,
+            &q.code_challenge,
+            q.device.as_deref().unwrap_or("unknown device"),
+        )
+        .await?,
+    ))
+}
+
+/// Starts a sign-in that comes back to `redirect_uri` (already checked) with
+/// a one-time code, and returns the identity provider's address to send the
+/// person to.
+pub(crate) async fn begin_login(
+    app: &App,
+    redirect_uri: &str,
+    app_state: Option<String>,
+    code_challenge: &str,
+    device: &str,
+) -> ApiResult<String> {
+    if !app.idp.ready() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "not_configured",
+            "sign-in is not set up on this control plane yet",
+        ));
+    }
     let state = secret::token("st");
     app.db
         .put_login_state(&LoginState {
             state_hash: secret::hash(&state),
-            provider: provider.clone(),
-            redirect_uri: q.redirect_uri,
-            app_state: q.state,
-            code_challenge: q.code_challenge,
-            device: clamp(q.device.as_deref().unwrap_or("unknown device"), 100),
+            provider: app.idp.name().to_string(),
+            redirect_uri: redirect_uri.to_string(),
+            app_state,
+            code_challenge: code_challenge.to_string(),
+            device: clamp(device, 100),
             expires_at: OffsetDateTime::now_utc() + LOGIN_STATE_TTL,
         })
         .await?;
-    Ok(Redirect::to(
-        &app.idp.authorize_url(&state, &callback_url(&app)),
-    ))
+    Ok(app.idp.authorize_url(&state, &callback_url(app)))
 }
 
 #[derive(Deserialize)]
@@ -329,8 +362,8 @@ async fn auth_callback(
 }
 
 #[derive(Serialize)]
-struct Tokens {
-    refresh_token: String,
+pub(crate) struct Tokens {
+    pub(crate) refresh_token: String,
     access_token: String,
     expires_in: u64,
     user: User,
@@ -376,16 +409,22 @@ struct TokenRequest {
 }
 
 async fn auth_token(State(app): St, Json(r): Json<TokenRequest>) -> ApiResult<Json<Tokens>> {
+    Ok(Json(finish_login(&app, &r.code, &r.code_verifier).await?))
+}
+
+/// Trades a sign-in's one-time code, with the PKCE verifier it was started
+/// with, for a new token pair.
+pub(crate) async fn finish_login(app: &App, code: &str, verifier: &str) -> ApiResult<Tokens> {
     let (user_id, challenge, device) = app
         .db
-        .take_login_code(&secret::hash(&r.code))
+        .take_login_code(&secret::hash(code))
         .await?
         .ok_or_else(|| ApiError::unauthorized("unknown or expired code"))?;
-    if !secret::pkce_matches(&r.code_verifier, &challenge) {
+    if !secret::pkce_matches(verifier, &challenge) {
         return Err(ApiError::unauthorized("code_verifier does not match"));
     }
     let family = secret::id("fam");
-    Ok(Json(new_tokens(&app, &user_id, &family, &device).await?))
+    new_tokens(app, &user_id, &family, &device).await
 }
 
 #[derive(Deserialize)]
@@ -717,6 +756,12 @@ async fn create_data_plane(
     let who = session(&app, &headers)?;
     require_role(&app, &org, &who.sub, Role::Admin).await?;
     let name = name_of(&r.name)?;
+    // "cluster": the Quark Cluster makes it (web::start_cluster); its core
+    // registers by itself, so no code is shown.
+    if r.region == "cluster" {
+        let dp = crate::web::start_cluster(&app, &org, &name).await?;
+        return Ok((StatusCode::CREATED, Json(json!({"data_plane": dp}))));
+    }
     if !r
         .region
         .chars()
@@ -751,6 +796,11 @@ async fn delete_data_plane(
         return Err(ApiError::not_found("data plane"));
     }
     app.db.delete_data_plane(&dp).await?;
+    if let (Some(c), Some("cluster")) = (&app.clusters, found.as_ref().map(|d| d.region.as_str())) {
+        if let Err(e) = c.delete(&dp).await {
+            tracing::warn!(data_plane = %dp, error = %format!("{e:#}"), "the Quark Cluster didn't take the Cluster away");
+        }
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -766,19 +816,31 @@ async fn issue_token(
     Json(r): Json<IssueRequest>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
+    Ok(Json(
+        user_token(&app, &who.sub, who.name.as_deref(), &r.data_plane).await?,
+    ))
+}
+
+/// A `user` token for one of the person's data planes, with their role there.
+pub(crate) async fn user_token(
+    app: &App,
+    user_id: &str,
+    name: Option<&str>,
+    data_plane: &str,
+) -> ApiResult<serde_json::Value> {
     let dp = app
         .db
-        .data_plane(&r.data_plane)
+        .data_plane(data_plane)
         .await?
         .filter(|d| d.status == "active")
         .ok_or_else(|| ApiError::not_found("data plane"))?;
     let role = app
         .db
-        .role_in(&dp.org_id, &who.sub)
+        .role_in(&dp.org_id, user_id)
         .await?
         .ok_or_else(|| ApiError::not_found("data plane"))?;
     // Their GitHub account, so the cluster stamps their commits with it.
-    let github = match app.db.identity_of(&who.sub, "github").await? {
+    let github = match app.db.identity_of(user_id, "github").await? {
         Some((id, Some(login))) => Some((id, login)),
         _ => None,
     };
@@ -786,10 +848,10 @@ async fn issue_token(
         .issuer
         .user(
             &Person {
-                sub: &who.sub,
+                sub: user_id,
                 org: &dp.org_id,
                 role,
-                name: who.name.as_deref(),
+                name,
                 github: github.as_ref().map(|(i, l)| (i.as_str(), l.as_str())),
             },
             &dp.id,
@@ -797,12 +859,12 @@ async fn issue_token(
             OffsetDateTime::now_utc(),
         )
         .map_err(|e| anyhow::anyhow!(e))?;
-    Ok(Json(json!({
+    Ok(json!({
         "token": token,
         "expires_in": ACCESS_TTL.as_secs(),
         "role": role,
         "address": dp.address,
-    })))
+    }))
 }
 
 #[derive(Deserialize)]
@@ -1058,15 +1120,17 @@ fn name_of(s: &str) -> ApiResult<String> {
     Ok(s.to_string())
 }
 
-/// A core's address is an https URL; nothing else is handed to clients.
+/// A core's address is an https URL, or plain http on this machine (a
+/// local Quark Cluster); nothing else is handed to clients.
 fn address_ok(a: &str) -> ApiResult<()> {
     match url::Url::parse(a) {
         Ok(u) if u.scheme() == "https" && u.host().is_some() => Ok(()),
+        Ok(u) if u.scheme() == "http" && crate::on_this_machine(&u) => Ok(()),
         _ => Err(ApiError::bad("address must be an https URL")),
     }
 }
 
-fn clamp(s: &str, n: usize) -> String {
+pub(crate) fn clamp(s: &str, n: usize) -> String {
     s.chars().filter(|c| !c.is_control()).take(n).collect()
 }
 
@@ -1098,6 +1162,7 @@ mod tests {
     fn addresses_must_be_https() {
         assert!(address_ok("https://core.example/dp_1").is_ok());
         assert!(address_ok("http://core.example").is_err());
+        assert!(address_ok("http://quark.localhost:8091/dp/dp_1").is_ok());
         assert!(address_ok("file:///etc/passwd").is_err());
     }
 }

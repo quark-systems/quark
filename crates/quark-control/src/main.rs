@@ -51,6 +51,13 @@ struct Args {
     /// such as the kind cluster before its GitHub OAuth app exists.
     #[arg(long, env = "QUARK_CONTROL_DEV_IDENTITY")]
     dev_identity: Option<String>,
+    /// The Quark Cluster's cluster API (workspace-gateway's cluster
+    /// listener), where Quark Cloud has Clusters made.
+    #[arg(long, env = "QUARK_CONTROL_CLUSTERS_URL")]
+    clusters_url: Option<String>,
+    /// The token for the cluster API.
+    #[arg(long, env = "QUARK_CONTROL_CLUSTERS_TOKEN", hide_env_values = true)]
+    clusters_token: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -270,6 +277,15 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(github::NotConfigured)
         }
     };
+    let clusters: Option<Arc<dyn quark_control::clusters::Clusters>> = match (
+        args.clusters_url.filter(|s| !s.is_empty()),
+        args.clusters_token.filter(|s| !s.is_empty()),
+    ) {
+        (Some(url), Some(token)) => Some(Arc::new(
+            quark_control::clusters::Gateway::new(&url, &token).context("the Quark Cluster")?,
+        )),
+        _ => None,
+    };
     let db = args.db.connect().await?;
 
     let app = Arc::new(App {
@@ -277,6 +293,7 @@ async fn main() -> anyhow::Result<()> {
         issuer: Issuer::new(args.url.trim_end_matches('/'), key),
         idp,
         github,
+        clusters,
     });
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

@@ -1,0 +1,7 @@
+# Egress rules of a Quark Cluster's core (template-quark-core.yaml), on top of egress-policy.yaml: cleartext HTTP to
+# Quark Cloud inside the cluster, for registration, heartbeats and its signing keys (crates/quarkd remote_core.rs,
+# --control-plane-internal). The core authenticates with its own tokens; nothing is added to its requests.
+rules:
+- http:
+    hostnames: ["quark-control.quark-cloud.svc.cluster.local"]
+    ports: {numbers: [8080]}
