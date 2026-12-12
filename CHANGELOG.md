@@ -120,6 +120,10 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Moving issues to an external tracker no longer stops at an epic with open children ("cannot
+  close …: open child issue(s)"): beads are closed children first. A move that stopped there can
+  be run again; it finds the issues it already made and creates no duplicates.
+
 - A Kiro coordinator that Kiro had moved to a fallback model after a refusal now resumes on its
   chosen model: before relaunching, quarkd clears the fallback record and sets the session's own
   model (`session.json`) back to the chosen one, since Kiro resumes on those over `--model`. The coordinator header shows the model actually running when it differs from the

@@ -12,6 +12,9 @@
 //!
 //! Decisions and gates never move: they stay in Beads in every mode.
 //!
+//! Sources close children before parents, since Beads refuses to close a
+//! parent whose children are open.
+//!
 //! A move can be run again after a failure. The URL is recorded right
 //! after each issue is created, so a second run finds the issues it made
 //! (equal `external_ref` on both sides) and only links them. Issues the
@@ -187,9 +190,18 @@ impl Issues {
             report.tasks += self.store.move_task_issue(project_id, f, t)?;
         }
 
-        // Close what was left behind.
+        // Close what was left behind, children before their parents: Beads
+        // refuses to close an issue whose children are still open.
         if from.is_builtin() || m.close_source {
-            for (f, t) in &ids {
+            let mut parents: HashMap<String, String> = HashMap::new();
+            for f in ids.keys() {
+                if let Ok(d) = source.get(f).await {
+                    if let Some(p) = d.related_issues.iter().find(|r| r.kind == "parent") {
+                        parents.insert(f.clone(), p.issue.id.clone());
+                    }
+                }
+            }
+            for (f, t) in close_order(&ids, &parents) {
                 let url = target
                     .get(t)
                     .await
@@ -239,6 +251,30 @@ impl Issues {
             .await?;
         Ok(())
     }
+}
+
+/// The moved issues, deepest first, so every child comes before its
+/// parent (and its parent's parent).
+fn close_order<'a>(
+    ids: &'a BTreeMap<String, String>,
+    parents: &HashMap<String, String>,
+) -> Vec<(&'a String, &'a String)> {
+    let depth = |id: &str| {
+        let mut d = 0usize;
+        let mut at = id;
+        // Bounded, in case the tracker reports a cycle.
+        while let Some(p) = parents.get(at) {
+            d += 1;
+            at = p;
+            if d > 64 {
+                break;
+            }
+        }
+        d
+    };
+    let mut order: Vec<(&String, &String)> = ids.iter().collect();
+    order.sort_by_key(|(f, _)| std::cmp::Reverse(depth(f)));
+    order
 }
 
 /// The status a moved issue keeps in its new tracker.
@@ -292,6 +328,27 @@ fn moved_draft(i: &Issue) -> DraftIssue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn children_close_before_their_parents() {
+        // Ids sort parents first, as Selah's did.
+        let ids: BTreeMap<String, String> = ["s-1", "s-2", "s-3", "s-4", "s-5"]
+            .iter()
+            .map(|i| (i.to_string(), format!("app#{i}")))
+            .collect();
+        let parents: HashMap<String, String> = [("s-2", "s-1"), ("s-3", "s-2"), ("s-4", "s-1")]
+            .iter()
+            .map(|(c, p)| (c.to_string(), p.to_string()))
+            .collect();
+        let order: Vec<&str> = close_order(&ids, &parents)
+            .into_iter()
+            .map(|(f, _)| f.as_str())
+            .collect();
+        let at = |id: &str| order.iter().position(|o| *o == id).unwrap();
+        assert!(at("s-3") < at("s-2") && at("s-2") < at("s-1"), "{order:?}");
+        assert!(at("s-4") < at("s-1"), "{order:?}");
+        assert_eq!(order.len(), 5);
+    }
 
     fn issue(id: &str, status: &str, kind: &str) -> Issue {
         serde_json::from_value(serde_json::json!({
