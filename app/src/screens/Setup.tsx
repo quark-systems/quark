@@ -49,7 +49,7 @@ export function Setup() {
     <>
       <div className="header">
         <h1>Setup</h1>
-        <span className="faint">{hosted ? "What this workspace needs before Quark can run a project" : "What this machine needs before Quark can run a project"}</span>
+        <span className="faint">{hosted ? "What Quark still needs before it can run a project" : "What this machine needs before Quark can run a project"}</span>
         <span className="spacer" />
         <Button onClick={load} disabled={checking || !!running}>{checking ? "Checking…" : "Check again"}</Button>
         <Button kind="primary" onClick={done} data-testid="setup-done">{report?.ready ? "Continue" : "Skip for now"}</Button>

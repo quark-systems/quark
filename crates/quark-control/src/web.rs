@@ -123,6 +123,39 @@ pub async fn logout(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
         .into_response())
 }
 
+/// Links the GitHub App's installation on the person's own GitHub account to
+/// their org, when the org has none: their projects' repos then work without a
+/// trip to settings. Best effort: an org of someone else's, an installation
+/// another org has, or no installation at all leaves it for settings.
+async fn link_own_github(app: &App, org: &str, user_id: &str) {
+    if !app.github.ready() {
+        return;
+    }
+    let linked = async {
+        if app.db.org_github(org).await?.is_some() {
+            return anyhow::Ok(());
+        }
+        let Some((id, Some(login))) = app.db.identity_of(user_id, "github").await? else {
+            return Ok(());
+        };
+        let person = crate::github::GitHubPerson { id, login };
+        let own = app
+            .github
+            .linkable(&person)
+            .await?
+            .into_iter()
+            .find(|i| i.kind == "User" && i.account.eq_ignore_ascii_case(&person.login));
+        if let Some(i) = own {
+            app.db.set_org_github(org, Some((i.id, &i.account))).await?;
+        }
+        Ok(())
+    }
+    .await;
+    if let Err(e) = linked {
+        tracing::warn!(org, error = %format!("{e:#}"), "linking the person's GitHub installation");
+    }
+}
+
 /// `/`: the sign-in page, or the person's Cluster, made on their first visit.
 pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     let Some(user_id) = session_user(&app, &headers).await? else {
@@ -146,6 +179,9 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
                 .ok_or_else(|| ApiError::not_found("org"))?
         }
     };
+    if org.role == quark_auth::Role::Admin {
+        link_own_github(&app, &org.id, &user_id).await;
+    }
     let planes = app.db.data_planes_of(&org.id).await?;
     if let Some(dp) = planes.iter().find(|d| d.status == "active") {
         return Ok(Redirect::to(&format!("/dp/{}/", dp.id)).into_response());
