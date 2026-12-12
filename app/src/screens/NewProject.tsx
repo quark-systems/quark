@@ -6,7 +6,7 @@ import { Account, api, DeliveryPolicy, DispatchPreset, HarnessInfo, NotAvailable
 import { poolsFor } from "../accounts";
 import { href } from "../nav";
 import { addProject, useCapabilities } from "../store";
-import { PickedRepo, RepoPicker } from "../components/RepoPicker";
+import { PickedRepo, RepoPicker, repoName } from "../components/RepoPicker";
 import { Button, ButtonLink, ControlRow, Disclosure, Field, FolderPicker, Form, FormActions, FormError, OptionCards, Select, TextArea, TextInput } from "../ui";
 import { errText } from "../util";
 
@@ -29,6 +29,7 @@ export const PRESETS: { id: DispatchPreset; label: string; description: string }
 export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
   const caps = useCapabilities();
   const [name, setName] = useState("");
+  const [nameTyped, setNameTyped] = useState(false);
   const [goal, setGoal] = useState("");
   const [repos, setRepos] = useState<PickedRepo[]>([]);
   const [harnesses, setHarnesses] = useState<HarnessInfo[] | null>(null);
@@ -133,7 +134,7 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
       <div className="screen scroll">
         <Form className="new-project" onSubmit={submit} data-testid="new-project-form">
           <Field label="Name">
-            <TextInput autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder="Parser rewrite" name="name" />
+            <TextInput autoFocus required value={name} onChange={(e) => { setName(e.target.value); setNameTyped(e.target.value !== ""); }} placeholder="Parser rewrite" name="name" />
           </Field>
           <Field label="Goal" hint="The coordinator plans against it.">
             <TextArea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} name="goal"
@@ -141,7 +142,11 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
           </Field>
 
           <Field group label="Repositories">
-            <RepoPicker value={repos} onChange={setRepos} />
+            <RepoPicker value={repos} localFolders={!!caps.local_paths} onChange={(v) => {
+              setRepos(v);
+              // Until a name is typed, the project takes its first repository's name.
+              if (!nameTyped) setName(v[0] ? repoName(v[0]) : "");
+            }} />
           </Field>
 
           <Field group label="Agent" hint={["Runs the coordinator, and every worker unless a dispatch rule says otherwise.", ...agentHints].filter(Boolean)} error={agentErrors.filter(Boolean)}>
@@ -184,9 +189,11 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
                 <option value="direct">Direct: workers open PRs directly; CI is the only check</option>
               </Select>
             </Field>
-            <Field group label="Workspace folder" hint="Leave empty and Quark creates a new workspace for this project.">
-              <FolderPicker value={workspace} onChange={setWorkspace} title="Use an existing workspace folder" label="Workspace path" />
-            </Field>
+            {caps.local_paths && (
+              <Field group label="Workspace folder" hint="Leave empty and Quark creates a new workspace for this project.">
+                <FolderPicker value={workspace} onChange={setWorkspace} title="Use an existing workspace folder" label="Workspace path" />
+              </Field>
+            )}
           </Disclosure>
 
           {error && <FormError>{error}</FormError>}

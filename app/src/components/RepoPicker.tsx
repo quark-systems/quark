@@ -16,13 +16,20 @@ const URL_RE = /^(https?:\/\/\S+|ssh:\/\/\S+|git@\S+:\S+)$/;
 const SHORT_RE = /^[\w.-]+\/[\w.-]+$/;
 const PATH_RE = /^(\/|~\/)\S*/;
 
-/** What typed text can be added as, when it matches no listed repository. */
-export function typedRepo(text: string): PickedRepo | null {
+/** What typed text can be added as, when it matches no listed repository. A path is a folder only where
+ *  the daemon can reach this computer's files. */
+export function typedRepo(text: string, localFolders = true): PickedRepo | null {
   const t = text.trim();
   if (URL_RE.test(t)) return { url: t, label: t, kind: "url" };
   if (SHORT_RE.test(t)) return { url: `git@github.com:${t}.git`, label: t, kind: "github" };
-  if (PATH_RE.test(t)) return { url: t, label: t, kind: "folder" };
+  if (localFolders && PATH_RE.test(t)) return { url: t, label: t, kind: "folder" };
   return null;
+}
+
+/** A name for a project made from this repository: its last path segment, without .git. */
+export function repoName(r: PickedRepo): string {
+  const last = r.label.replace(/\/+$/, "").split(/[/:]/).pop() ?? "";
+  return last.replace(/\.git$/, "");
 }
 
 /** Repositories matching every word typed, live ones before archived, then most recently pushed. */
@@ -50,7 +57,12 @@ const SUB = "truncate font-sans text-s text-faint";
 const TAG = "shrink-0 rounded-full border border-line-2 px-[7px] font-sans text-xs font-medium leading-[18px] text-dim";
 const KIND_DOT: Record<PickedRepo["kind"], string> = { github: "bg-accent", folder: "bg-yellow", url: "bg-faint" };
 
-export function RepoPicker({ value, onChange }: { value: PickedRepo[]; onChange: (v: PickedRepo[]) => void }) {
+export function RepoPicker({ value, onChange, localFolders = true }: {
+  value: PickedRepo[];
+  onChange: (v: PickedRepo[]) => void;
+  /** False where the daemon runs elsewhere (Quark Cloud): no local folders. */
+  localFolders?: boolean;
+}) {
   const [query, setQuery] = useState("");
   const [open, setOpen] = useState(false);
   const [repos, setRepos] = useState<ForgeRepository[] | null>(null);
@@ -62,8 +74,8 @@ export function RepoPicker({ value, onChange }: { value: PickedRepo[]; onChange:
     setLoadError(null);
     loadRepos(refresh).then(setRepos).catch((e) => {
       setRepos([]);
-      setLoadError(e instanceof NotAvailable ? "this daemon does not list GitHub repositories yet"
-        : e instanceof ApiError && e.code === "forge_unavailable" ? "gh is not installed where the daemon runs"
+      setLoadError(e instanceof NotAvailable ? (localFolders ? "this daemon does not list GitHub repositories yet" : "Quark can't list them here yet")
+        : e instanceof ApiError && e.code === "forge_unavailable" ? (localFolders ? "gh is not installed where the daemon runs" : "GitHub isn't connected yet")
         : e instanceof Error ? e.message : String(e));
     });
   };
@@ -78,12 +90,12 @@ export function RepoPicker({ value, onChange }: { value: PickedRepo[]; onChange:
       sub: [r.description, r.pushed_at && `pushed ${ago(r.pushed_at)}`].filter(Boolean).join(" · "),
       tag: r.archived ? "archived" : r.private ? "private" : undefined,
     }));
-    const typed = typedRepo(query);
+    const typed = typedRepo(query, localFolders);
     if (typed && !chosen.has(typed.url) && !listed.some((o) => o.repo.url === typed.url)) {
       listed.push({ key: "typed", repo: typed, title: `Use ${typed.label}`, sub: typed.kind === "folder" ? "Local folder" : typed.kind === "url" ? "Clone URL" : "GitHub repository" });
     }
     return listed;
-  }, [repos, query, value]);
+  }, [repos, query, value, localFolders]);
 
   const close = () => { setOpen(false); setQuery(""); };
   const add = (r: PickedRepo) => {
@@ -92,7 +104,8 @@ export function RepoPicker({ value, onChange }: { value: PickedRepo[]; onChange:
     setOpen(false);
     input.current?.focus();
   };
-  const folders = folderPicking();
+  const picking = folderPicking();
+  const folders = { ...picking, ok: picking.ok && localFolders };
   const addFolder = async () => {
     const p = await pickFolder("Add a local repository");
     if (p) add({ url: p, label: p, kind: "folder" });
@@ -159,7 +172,9 @@ export function RepoPicker({ value, onChange }: { value: PickedRepo[]; onChange:
       </Command>
       {loadError
         ? <FieldHint>Can't list GitHub repositories: {loadError}. <button type="button" className="cursor-pointer border-0 bg-transparent p-0 font-[inherit] text-link underline" onClick={() => load(true)}>Try again</button></FieldHint>
-        : <FieldHint>Your GitHub repositories, as the daemon's gh login sees them. Anything else: paste a clone URL{folders.ok ? " or add a local folder" : " or a path"}.</FieldHint>}
+        : localFolders
+          ? <FieldHint>Your GitHub repositories, as the daemon's gh login sees them. Anything else: paste a clone URL{folders.ok ? " or add a local folder" : " or a path"}.</FieldHint>
+          : <FieldHint>Your GitHub repositories. Anything else: paste a clone URL.</FieldHint>}
     </div>
   );
 }

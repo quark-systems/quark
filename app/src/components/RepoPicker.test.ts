@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ForgeRepository } from "../api";
-import { matchRepos, typedRepo } from "./RepoPicker";
+import { matchRepos, repoName, typedRepo } from "./RepoPicker";
 
 const repo = (full_name: string, extra: Partial<ForgeRepository> = {}): ForgeRepository => ({
   full_name, private: false, archived: false, description: null, pushed_at: null,
@@ -32,5 +32,22 @@ describe("matchRepos", () => {
     expect(matchRepos(repos, "agent quark").map((r) => r.full_name)).toEqual(["quark-systems/quark"]);
     expect(matchRepos(repos, "nothing")).toEqual([]);
     expect(matchRepos(repos, "", 1)).toHaveLength(1);
+  });
+});
+
+describe("typedRepo without local folders", () => {
+  it("takes no paths where the daemon can't reach this computer's files", () => {
+    expect(typedRepo("/srv/repo", false)).toBeNull();
+    expect(typedRepo("~/code/repo", false)).toBeNull();
+    expect(typedRepo("https://gitlab.com/a/b.git", false)?.kind).toBe("url");
+  });
+});
+
+describe("repoName", () => {
+  it("is the last path segment without .git", () => {
+    expect(repoName({ url: "git@github.com:a/parser.git", label: "a/parser", kind: "github" })).toBe("parser");
+    expect(repoName({ url: "x", label: "https://gitlab.com/a/b.git", kind: "url" })).toBe("b");
+    expect(repoName({ url: "x", label: "git@host:team/svc.git", kind: "url" })).toBe("svc");
+    expect(repoName({ url: "/srv/repo/", label: "/srv/repo/", kind: "folder" })).toBe("repo");
   });
 });
