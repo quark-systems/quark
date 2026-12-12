@@ -101,7 +101,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
 		pushed: map[string]time.Time{}}
 	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
-	c.sessions = &sessionTokens{url: c.cloudInternal + "/v1/auth/web/token", http: &http.Client{Timeout: 10 * time.Second},
+	c.sessions = &sessionTokens{url: c.cloudInternal + sessionTokenPath, http: &http.Client{Timeout: 10 * time.Second},
 		now: time.Now, cache: map[[32]byte]sessionToken{}}
 	if internal, err := url.Parse(c.cloudInternal); err == nil {
 		c.cloud = &httputil.ReverseProxy{
@@ -174,6 +174,10 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
 		c.serveCluster(w, r)
+	case r.URL.Path == sessionTokenPath:
+		// Only the gateway trades sessions for tokens, straight at Quark Cloud: a page on this origin (any
+		// Cluster's app) must not mint itself a bearer token from the cookie.
+		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 	case c.cloud != nil:
 		c.cloud.ServeHTTP(w, r)
 	default:
@@ -377,6 +381,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 
 // sessionCookie is Quark Cloud's browser session (crates/quark-control web.rs): httpOnly, SameSite=Lax.
 const sessionCookie = "quark_cloud_session"
+
+// sessionTokenPath is Quark Cloud's cookie-for-token trade, which the front door doesn't pass on.
+const sessionTokenPath = "/v1/auth/web/token"
 
 // sessionTokens trades a browser's session cookie for a user token for one Cluster at Quark Cloud's
 // /v1/auth/web/token, and keeps each until a minute before it expires, so a page's many requests make one trade.

@@ -313,4 +313,10 @@ func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {
 	if w.Code != 200 || w.Body.String() != "cloud /auth/web/start quark.localhost:8091" {
 		t.Fatalf("front door: %d %q", w.Code, w.Body)
 	}
+	r = httptest.NewRequest("POST", "/v1/auth/web/token", strings.NewReader(`{"data_plane":"dp_abc"}`))
+	w = httptest.NewRecorder()
+	c.ServeHTTP(w, r)
+	if w.Code != 404 {
+		t.Fatalf("session trade through the front door: %d", w.Code)
+	}
 }

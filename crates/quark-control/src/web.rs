@@ -155,8 +155,8 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     }
     if app.clusters.is_none() {
         return Ok(page(
-            "No Cluster yet",
-            "<p>This Quark Cloud has nowhere to run a Cluster. Ask whoever runs it to connect a Quark Cluster.</p>",
+            "Quark isn't ready yet",
+            "<p>This Quark Cloud has nowhere to run your projects yet. Ask whoever runs it to finish setting it up.</p>",
         )
         .into_response());
     }
@@ -218,8 +218,8 @@ fn starting() -> impl IntoResponse {
         StatusCode::OK,
         [(header::REFRESH, "3")],
         page(
-            "Starting your Cluster",
-            "<p>Quark is getting your Cluster ready. This page moves on by itself in a minute or two.</p>",
+            "Getting Quark ready",
+            "<p>Quark is getting ready for your first project. This page moves on by itself in a minute or two.</p>",
         ),
     )
 }
