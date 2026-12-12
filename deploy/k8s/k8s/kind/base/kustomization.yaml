@@ -23,5 +23,9 @@ configMapGenerator:
     files:
       - egress-policy.yaml=egress-policy-passthrough.yaml
       - ../../workspaces/egress-rules-cluster-github.yaml # a Cluster core's, with Quark Cloud's GitHub App (clusters.go)
+      # a Cluster core's org-provided agents (org_agents.go)
+      - ../../workspaces/egress-rules-org-agent-anthropic.yaml
+      - ../../workspaces/egress-rules-org-agent-bob.yaml
+      - ../../workspaces/egress-rules-org-agent-kiro.yaml
       - ../../workspaces/changelog.yaml # the dashboard's "what's new" (changelog.go)
       - ../../workspaces/image-versions.yaml

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -11,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
@@ -121,5 +124,87 @@ func TestFetchSecretForACluster(t *testing.T) {
 	s.clusters = noClusterTokens{}
 	if _, c := fetch(core, uriAPI); c != codes.NotFound {
 		t.Fatalf("no Quark Cloud: %v", c)
+	}
+}
+
+func TestOrgAgentKeys(t *testing.T) {
+	k := newFakeKMS()
+	seal := func(org, kind, key string) []byte {
+		out, _ := k.Encrypt(context.Background(), &kms.EncryptInput{Plaintext: []byte(key),
+			EncryptionContext: map[string]string{"purpose": "org-agent-key", "org": org, "kind": kind}})
+		return out.CiphertextBlob
+	}
+	db := &itemDDB{items: map[string]map[string]types.AttributeValue{
+		"CLUSTER#dp_a":   {"org": &types.AttributeValueMemberS{Value: "org_1"}},
+		"CLUSTER#dp_b":   {"org": &types.AttributeValueMemberS{Value: "org_2"}},
+		"CLUSTER#dp_new": {},
+		"ORG#org_1": {
+			"agent_anthropic": &types.AttributeValueMemberB{Value: seal("org_1", "anthropic", "sk-ant-org1")},
+			// Copied from another org's item: its context doesn't match, so it doesn't open.
+			"agent_bob": &types.AttributeValueMemberB{Value: seal("org_2", "bob", "bob-org2")},
+		},
+	}}
+	now := time.Now()
+	a := &ddbOrgAgents{ddb: db, kms: k, table: "t", keyID: "k", now: func() time.Time { return now }}
+	ctx := context.Background()
+	if key, err := a.Key(ctx, "dp_a", "anthropic"); err != nil || key != "sk-ant-org1" {
+		t.Fatalf("anthropic: %q %v", key, err)
+	}
+	if _, err := a.Key(ctx, "dp_a", "bob"); err == nil || errors.Is(err, errNoOrgAgent) {
+		t.Fatalf("another org's ciphertext: %v", err)
+	}
+	for _, c := range [][2]string{{"dp_a", "kiro"}, {"dp_b", "anthropic"}, {"dp_new", "anthropic"}, {"dp_gone", "anthropic"}} {
+		if _, err := a.Key(ctx, c[0], c[1]); !errors.Is(err, errNoOrgAgent) {
+			t.Errorf("%v: %v", c, err)
+		}
+	}
+	// Cached for a minute: a removal reaches the egress after that.
+	delete(db.items["ORG#org_1"], "agent_anthropic")
+	if key, _ := a.Key(ctx, "dp_a", "anthropic"); key != "sk-ant-org1" {
+		t.Fatalf("cached: %q", key)
+	}
+	now = now.Add(orgAgentTTL)
+	if _, err := a.Key(ctx, "dp_a", "anthropic"); !errors.Is(err, errNoOrgAgent) {
+		t.Fatalf("after the TTL: %v", err)
+	}
+}
+
+type fakeOrgAgents map[string]string // dp/kind -> key
+
+func (f fakeOrgAgents) Key(_ context.Context, dp, kind string) (string, error) {
+	if k, ok := f[dp+"/"+kind]; ok {
+		return k, nil
+	}
+	return "", errNoOrgAgent
+}
+
+func TestFetchSecretOrgAgent(t *testing.T) {
+	s := &server{tokens: fakeTokens{}, keys: fakeKeys{"bob#jesse": "bob_jesse"}, clusters: fakeClusters{},
+		agents: fakeOrgAgents{"dp_" + dpHex + "/anthropic": "sk-ant-org"}}
+	fetch := func(actor, uri string) (string, codes.Code) {
+		r, err := s.FetchSecret(context.Background(), &credprovider.FetchSecretRequest{Uri: uri, ActorSpiffeId: actor})
+		return string(r.GetOpaqueBytes()), status.Code(err)
+	}
+	core := "spiffe://substrate-actor.local/actor/dp-" + dpHex + "/core"
+	if got, c := fetch(core, orgAgentURIPrefix+"anthropic"); c != codes.OK || got != "sk-ant-org" {
+		t.Fatalf("anthropic: %q %v", got, c)
+	}
+	for _, tc := range []struct {
+		actor, uri string
+		want       codes.Code
+	}{
+		{core, orgAgentURIPrefix + "bob", codes.NotFound},
+		{core, orgAgentURIPrefix + "nope", codes.NotFound},
+		// A workspace user never gets an org's key, nor a Cluster a user's.
+		{"spiffe://substrate-actor.local/actor/u-jesse/workspace", orgAgentURIPrefix + "anthropic", codes.NotFound},
+		{core, uriBob, codes.NotFound},
+	} {
+		if got, c := fetch(tc.actor, tc.uri); c != tc.want || got != "" {
+			t.Errorf("%s %s: %q %v, want %v", tc.actor, tc.uri, got, c, tc.want)
+		}
+	}
+	s.agents = nil
+	if _, c := fetch(core, orgAgentURIPrefix+"anthropic"); c != codes.NotFound {
+		t.Fatalf("no store: %v", c)
 	}
 }

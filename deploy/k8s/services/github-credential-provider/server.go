@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/url"
+	"slices"
 	"strings"
 
 	"google.golang.org/grpc/codes"
@@ -45,6 +46,7 @@ type server struct {
 	tokens   accessTokens
 	keys     apiKeys
 	clusters clusterTokens // a Quark Cluster's actors (cluster.go)
+	agents   orgAgents     // their org-provided agents (cluster.go); nil serves none
 }
 
 type apiKeys interface {
@@ -120,9 +122,12 @@ func (s *server) FetchSecret(ctx context.Context, req *credprovider.FetchSecretR
 	return githubSecret(uri, tok), nil
 }
 
-// fetchForCluster serves a Quark Cluster's actor its org's installation token. Bob and Kiro keys aren't a Cluster's
-// to take here: a Cluster's agent accounts live in the Cluster for now.
+// fetchForCluster serves a Quark Cluster's actor its org's installation token and its org-provided agent keys. A
+// workspace user's own Bob and Kiro keys aren't a Cluster's.
 func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprovider.FetchSecretResponse, error) {
+	if kind, ok := strings.CutPrefix(uri, orgAgentURIPrefix); ok && slices.Contains(orgAgentKinds, kind) {
+		return s.fetchOrgAgent(ctx, dp, kind)
+	}
 	if uri != uriGitBasic && uri != uriAPI {
 		slog.Warn("fetch denied: not for a Cluster", "dp", dp, "uri", uri)
 		return nil, status.Error(codes.NotFound, "no such credential for a Cluster")
@@ -138,6 +143,23 @@ func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprov
 	}
 	slog.Debug("fetch", "dp", dp, "uri", uri)
 	return githubSecret(uri, tok), nil
+}
+
+func (s *server) fetchOrgAgent(ctx context.Context, dp, kind string) (*credprovider.FetchSecretResponse, error) {
+	if s.agents == nil {
+		return nil, status.Error(codes.NotFound, "no org agents here")
+	}
+	key, err := s.agents.Key(ctx, dp, kind)
+	switch {
+	case errors.Is(err, errNoOrgAgent):
+		slog.Info("fetch denied", "dp", dp, "agent", kind, "reason", "the org provides none")
+		return nil, status.Error(codes.NotFound, "the Cluster's org provides no such agent")
+	case err != nil:
+		slog.Error("fetch failed", "dp", dp, "agent", kind, "err", err)
+		return nil, status.Error(codes.Unavailable, "key unavailable")
+	}
+	slog.Debug("fetch", "dp", dp, "agent", kind)
+	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(key)}, nil
 }
 
 func githubSecret(uri, tok string) *credprovider.FetchSecretResponse {

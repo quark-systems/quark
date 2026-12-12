@@ -1,0 +1,11 @@
+# An org-provided IBM Bob API key for a Quark Cluster's core (services/workspace-gateway/org_agents.go): Bob sends
+# `Authorization: apikey <placeholder>`, and atenet-egress puts the org's key there, as egress-policy.yaml does with a
+# workspace user's own key.
+rules:
+- https:
+    hostnames: [api.us-east.bob.ibm.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "apikey "
+        credentialUri: ate-secret://github.quark8s.internal/org-agent/bob

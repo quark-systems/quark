@@ -1,0 +1,10 @@
+# An org-provided Anthropic API key for a Quark Cluster's core (services/workspace-gateway/org_agents.go): Claude Code
+# runs with ANTHROPIC_API_KEY set to a placeholder, and atenet-egress puts the org's key in x-api-key on
+# api.anthropic.com. github-credential-provider unseals it for the actor's Cluster (cluster.go).
+rules:
+- https:
+    hostnames: [api.anthropic.com]
+    effects:
+      replaceHeaders:
+      - header: x-api-key
+        credentialUri: ate-secret://github.quark8s.internal/org-agent/anthropic

@@ -298,8 +298,10 @@ func main() {
 			slog.Error("CLUSTER_API_TOKEN needs CLUSTER_KMS_KEY (or GITHUB_TOKEN_KMS_KEY), QUARK_CLOUD_URL and QUARK_CLOUD_INTERNAL_URL")
 			os.Exit(2)
 		}
-		keys := &awsClusterKeys{ddb: dynamodb.NewFromConfig(cfg), kms: kms.NewFromConfig(cfg), table: users, keyID: k}
+		ddb, kmsc := dynamodb.NewFromConfig(cfg), kms.NewFromConfig(cfg)
+		keys := &awsClusterKeys{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
+		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {

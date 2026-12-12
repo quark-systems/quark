@@ -158,6 +158,8 @@ type egressOptions struct {
 	KiroAPIKey bool
 	// ClusterGitHub: a Quark Cluster's core whose GitHub tokens are added at egress (clusters.go).
 	ClusterGitHub bool
+	// OrgAgents: the agent kinds a Cluster's org provides, whose keys are added at egress (org_agents.go).
+	OrgAgents []string
 }
 
 // clusterGitHubRulesFile holds a Cluster core's GitHub rules, beside egress-policy.yaml.
@@ -206,6 +208,11 @@ func (p *ateProvisioner) egressPolicy(ref actorRef, persona string, opts egressO
 			}
 			pol.Rules = append(pol.Rules, gh.Rules...)
 		}
+		agents, err := p.orgAgentRules(opts.OrgAgents)
+		if err != nil {
+			return nil, err
+		}
+		pol.Rules = append(pol.Rules, agents...)
 	}
 	switch extra, err := loadProto[ateapi.EgressPolicy](strings.TrimSuffix(p.egressFile, ".yaml") + "-" + persona + ".yaml"); {
 	case err == nil:
