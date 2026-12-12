@@ -39,6 +39,11 @@ pub trait Forge: Send + Sync {
     /// Merge pull request `number` only if its head is still `sha`; the
     /// forge refuses a head that moved since it was verified.
     async fn merge(&self, repo: &str, number: u64, sha: &str, method: MergeMethod) -> Result<()>;
+
+    /// The merge methods `repo` allows, in [`MergeMethod::PREFERENCE`]
+    /// order. A method the forge does not report on (the account cannot
+    /// read the repository's settings) counts as allowed.
+    async fn merge_methods(&self, repo: &str) -> Result<Vec<MergeMethod>>;
 }
 
 /// Where a pull request stands.
@@ -79,6 +84,43 @@ impl MergeMethod {
             MergeMethod::Squash => "squash",
             MergeMethod::Merge => "merge",
             MergeMethod::Rebase => "rebase",
+        }
+    }
+
+    /// The order an unrequested method is picked in: squash, then a merge
+    /// commit, then rebase.
+    pub const PREFERENCE: [MergeMethod; 3] =
+        [MergeMethod::Squash, MergeMethod::Merge, MergeMethod::Rebase];
+
+    /// The method to merge with: `requested` if the repository allows it,
+    /// else the first allowed one in [`Self::PREFERENCE`] order. `Err`
+    /// says why none fits: the requested method is not allowed, or none is.
+    pub fn pick(
+        requested: Option<MergeMethod>,
+        allowed: &[MergeMethod],
+    ) -> std::result::Result<MergeMethod, String> {
+        let names = || {
+            allowed
+                .iter()
+                .map(|m| m.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        match requested {
+            Some(m) if allowed.contains(&m) => Ok(m),
+            Some(m) if allowed.is_empty() => Err(format!(
+                "the repository allows no merge method, so it cannot merge with {}",
+                m.as_str()
+            )),
+            Some(m) => Err(format!(
+                "the repository does not allow {} merges; it allows {}",
+                m.as_str(),
+                names()
+            )),
+            None => Self::PREFERENCE
+                .into_iter()
+                .find(|m| allowed.contains(m))
+                .ok_or_else(|| "the repository allows no merge method".to_string()),
         }
     }
 }
@@ -172,6 +214,31 @@ struct CompareJson {
 }
 
 #[derive(Deserialize)]
+struct RepoJson {
+    allow_squash_merge: Option<bool>,
+    allow_merge_commit: Option<bool>,
+    allow_rebase_merge: Option<bool>,
+}
+
+impl RepoJson {
+    /// The allowed methods; GitHub leaves the settings out for an account
+    /// without push access, and those count as allowed.
+    fn allowed(&self) -> Vec<MergeMethod> {
+        MergeMethod::PREFERENCE
+            .into_iter()
+            .filter(|m| {
+                match m {
+                    MergeMethod::Squash => self.allow_squash_merge,
+                    MergeMethod::Merge => self.allow_merge_commit,
+                    MergeMethod::Rebase => self.allow_rebase_merge,
+                }
+                .unwrap_or(true)
+            })
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
 struct PullJson {
     state: String,
     #[serde(default)]
@@ -250,6 +317,12 @@ impl Forge for GhForge {
         let args = ["api", "-X", "PUT", &path, "-f", &sha, "-f", &method];
         self.gh(&args, &path).await.map(drop)
     }
+
+    async fn merge_methods(&self, repo: &str) -> Result<Vec<MergeMethod>> {
+        check_repo(repo)?;
+        let r: RepoJson = self.api(&format!("repos/{repo}")).await?;
+        Ok(r.allowed())
+    }
 }
 
 /// `owner/repo` with GitHub's safe characters only.
@@ -299,6 +372,10 @@ pub struct FakeForge {
     merges: Mutex<Vec<(String, u64, String, MergeMethod)>>,
     reads: Mutex<usize>,
     failing: Mutex<usize>,
+    /// Allowed merge methods by repo; a repo not set allows all three.
+    methods: Mutex<HashMap<String, Vec<MergeMethod>>>,
+    /// Whether reading a repo's merge methods fails.
+    methods_fail: Mutex<bool>,
 }
 
 impl FakeForge {
@@ -334,6 +411,19 @@ impl FakeForge {
             .insert((repo.into(), number), pull);
     }
 
+    /// Allow only `methods` on `repo`.
+    pub fn set_merge_methods(&self, repo: &str, methods: &[MergeMethod]) {
+        self.methods
+            .lock()
+            .unwrap()
+            .insert(repo.into(), methods.to_vec());
+    }
+
+    /// Make reading any repo's merge methods fail.
+    pub fn fail_merge_methods(&self, fail: bool) {
+        *self.methods_fail.lock().unwrap() = fail;
+    }
+
     /// Merges made, oldest first: repo, number, head and method.
     pub fn merges(&self) -> Vec<(String, u64, String, MergeMethod)> {
         self.merges.lock().unwrap().clone()
@@ -360,6 +450,17 @@ impl FakeForge {
             ));
         }
         Ok(())
+    }
+}
+
+impl FakeForge {
+    fn allowed(&self, repo: &str) -> Vec<MergeMethod> {
+        self.methods
+            .lock()
+            .unwrap()
+            .get(repo)
+            .cloned()
+            .unwrap_or_else(|| MergeMethod::PREFERENCE.to_vec())
     }
 }
 
@@ -423,12 +524,29 @@ impl Forge for FakeForge {
                 "{repo}#{number} is not open at {sha}"
             )));
         }
+        let allowed = self.allowed(repo);
+        if !allowed.contains(&method) {
+            return Err(CoreError::Backend(format!(
+                "{repo}: {} merges are not allowed on this repository",
+                method.as_str()
+            )));
+        }
         pull.state = PullState::Merged;
         self.merges
             .lock()
             .unwrap()
             .push((repo.into(), number, sha.into(), method));
         Ok(())
+    }
+
+    /// Not counted as a read, so it leaves [`FakeForge::fail_reads`] alone.
+    async fn merge_methods(&self, repo: &str) -> Result<Vec<MergeMethod>> {
+        if *self.methods_fail.lock().unwrap() {
+            return Err(CoreError::Backend(
+                "fake forge: HTTP 502: Bad Gateway".into(),
+            ));
+        }
+        Ok(self.allowed(repo))
     }
 }
 
@@ -466,5 +584,32 @@ mod tests {
         ] {
             assert!(parse_pull_url(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn picks_an_allowed_merge_method() {
+        use MergeMethod::*;
+        let all = MergeMethod::PREFERENCE;
+        assert_eq!(MergeMethod::pick(None, &all), Ok(Squash));
+        assert_eq!(MergeMethod::pick(None, &[Merge, Rebase]), Ok(Merge));
+        // A rebase-only repository.
+        assert_eq!(MergeMethod::pick(None, &[Rebase]), Ok(Rebase));
+        assert_eq!(MergeMethod::pick(Some(Rebase), &all), Ok(Rebase));
+        let err = MergeMethod::pick(Some(Squash), &[Rebase]).unwrap_err();
+        assert!(err.contains("does not allow squash"), "{err}");
+        assert!(err.contains("allows rebase"), "{err}");
+        assert!(MergeMethod::pick(None, &[]).is_err());
+    }
+
+    #[test]
+    fn reads_allowed_methods_from_repo_settings() {
+        let r: RepoJson = serde_json::from_str(
+            r#"{"allow_squash_merge":false,"allow_merge_commit":false,"allow_rebase_merge":true}"#,
+        )
+        .unwrap();
+        assert_eq!(r.allowed(), vec![MergeMethod::Rebase]);
+        // Without push access GitHub leaves the settings out.
+        let r: RepoJson = serde_json::from_str("{}").unwrap();
+        assert_eq!(r.allowed(), MergeMethod::PREFERENCE.to_vec());
     }
 }

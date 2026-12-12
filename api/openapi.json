@@ -16971,7 +16971,7 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/MergeMethod",
-                "description": "Default `squash` on GitHub; GitLab uses the project's own setting."
+                "description": "The first method the repository allows, preferring squash, then a merge commit, then rebase; GitLab uses the project's own setting. A method the repository disallows is refused."
               },
               {
                 "type": "null"

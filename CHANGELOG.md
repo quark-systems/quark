@@ -6,6 +6,15 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- Quark merges pull requests on GitHub repositories that disallow squash merges (for example a
+  rebase-only repository). The guarded merge reads the repository's allowed merge methods and
+  picks squash, then a merge commit, then rebase; a `method` on `POST
+  /v1/pull-requests/{id}:merge` that the repository disallows is refused before anything runs.
+
 ## 0.5.0-beta.2
 
 ### Fixed

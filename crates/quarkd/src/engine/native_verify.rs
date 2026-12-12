@@ -158,7 +158,7 @@ impl NativeVerify {
                 project,
                 task: task.cloned(),
                 pull_request: url.to_string(),
-                method: method.map(verify_method).unwrap_or_default(),
+                method: method.map(verify_method),
                 checkout,
                 repo_name,
                 gates: gates.clone(),
