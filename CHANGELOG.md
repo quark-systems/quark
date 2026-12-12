@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- New project in Quark Cloud takes GitHub repositories and clone URLs only, with no local folder or
+  workspace folder, and names the project after its first repository until you type a name. On a
+  person's first visit, Quark Cloud links the GitHub App's installation on their own account to
+  their org. On the local Quark Cluster, `QUARK_CLOUD_GITHUB_APP_ID` and
+  `QUARK_CLOUD_GITHUB_APP_KEY_FILE` in `deploy/k8s/.env` give Quark Cloud the App's id and key for
+  repo tokens.
+
 - Quark Cloud makes each person a personal Cluster on the local Quark Cluster. Sign in at
   `http://quark.localhost:8091` in a browser, and Quark Cloud has workspace-gateway start a core in
   its own actor, which registers by itself; the Cluster's app then opens at `/dp/<id>/`.
