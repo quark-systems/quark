@@ -2,7 +2,7 @@
 // `applyEvent`, a pure function, so replays after a reconnect are idempotent.
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  Account, AccountQuotaChanged, api, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
+  Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
   COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
@@ -805,6 +805,24 @@ function openSocket(url: string, gen: number) {
   };
 }
 
+/** How long Resume keeps asking while the workspace wakes (a cold boot from a snapshot can take a minute). */
+const WAKE_FOR_MS = 180_000;
+const WAKE_EVERY_MS = 2_000;
+
+/** `/v1/health` with `X-Quark-Wake: 1`, asked again while the gateway answers 503 because it is still waking. */
+async function wakeHealth(gen: number) {
+  const until = Date.now() + WAKE_FOR_MS;
+  for (;;) {
+    try {
+      return await api.health({ wake: true });
+    } catch (e) {
+      const waking = e instanceof ApiError && e.status === 503 && !(e instanceof WorkspaceAsleepError);
+      if (!waking || gen !== generation || Date.now() >= until) throw e;
+      await new Promise((r) => setTimeout(r, WAKE_EVERY_MS));
+    }
+  }
+}
+
 /** Wake a sleeping workspace (`X-Quark-Wake: 1`) and resume from `lastSeq` (or restart if needed). */
 export async function resumeWorkspace(): Promise<void> {
   generation++;
@@ -813,7 +831,7 @@ export async function resumeWorkspace(): Promise<void> {
   backoff = 250;
   const hadHealth = !!state.health;
   const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
-  const health = await api.health({ wake: true });
+  const health = await wakeHealth(gen);
   if (gen !== generation) return;
   if (!hadHealth || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
     await start();
