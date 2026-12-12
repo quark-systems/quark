@@ -51,6 +51,7 @@ Needs docker, go, kubectl and curl, and on macOS colima.
 """
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import importlib.util
@@ -58,7 +59,10 @@ import ipaddress
 import json
 import os
 import re
+import secrets
+import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -1175,6 +1179,101 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
         )
 
 
+# ---- Quark Cloud (quark-control and Postgres, k8s/cloud/quark-cloud.yaml), served at http://quark.localhost:<port>.
+
+CLOUD_PORT = os.environ.get("QUARK_CLOUD_PORT") or "8091"
+CLOUD_URL = f"http://quark.localhost:{CLOUD_PORT}"  # *.localhost stays on this machine (RFC 6761)
+CLOUD_MANIFEST = ROOT / "k8s/cloud/quark-cloud.yaml"
+POSTGRES_IMAGE = "postgres:17.6-alpine"
+
+
+def push_quark_control(env: dict) -> str:
+    """quark-control built from this checkout (deploy/aws/control/Dockerfile), once per Quark source state."""
+    _, quark_tag = quark_source()
+    image = f"{REGISTRY}/quark-cloud/quark-control:{quark_tag}"
+    if registry_digest("quark-cloud/quark-control", quark_tag):
+        return image
+    arch = run(["docker", "version", "--format", "{{.Server.Arch}}"], env=env, capture=True).strip()
+    console.print(f"building quark-control from this checkout ({quark_tag})")
+    with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
+        stage_quark_source(Path(staged))
+        run(
+            ["docker", "buildx", "build", "--platform", f"linux/{arch}", "--load",
+             "-f", str(Path(staged) / "deploy/aws/control/Dockerfile"), "-t", image, staged],
+            env=env,
+        )  # fmt: skip
+    run(["docker", "push", "-q", image], env=env)
+    return image
+
+
+def dev_login() -> str:
+    """The person the dev identity signs in: QUARK_CLOUD_DEV_LOGIN, else the local part of QUARK8S_EMAIL."""
+    raw = (
+        os.environ.get("QUARK_CLOUD_DEV_LOGIN")
+        or (os.environ.get("QUARK8S_EMAIL") or default_email()).split("@")[0]
+    )
+    login = re.sub(r"[^A-Za-z0-9-]", "-", raw).strip("-")[:39]
+    return login or "dev"
+
+
+def cloud_secret() -> dict:
+    """The Secret quark-cloud: keeps the signing key and database password it already has, so a re-run changes no
+    tokens or data; the GitHub OAuth app comes from .env each run."""
+    code, raw = out(kc("-n", "quark-cloud", "get", "secret", "quark-cloud", "-o", "json"))
+    have = {}
+    if code == 0:
+        have = {k: base64.b64decode(v).decode() for k, v in json.loads(raw).get("data", {}).items()}
+    data = {
+        "signing-key": have.get("signing-key") or "",
+        "database-password": have.get("database-password") or secrets.token_urlsafe(24),
+    }
+    gh_id = os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_ID") or ""
+    gh_secret = os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_SECRET") or ""
+    if gh_id and gh_secret:
+        data |= {"github-client-id": gh_id, "github-client-secret": gh_secret}
+    else:
+        data["dev-identity"] = dev_login()
+    return data
+
+
+def deploy_cloud(env: dict) -> None:
+    image = push_quark_control(env)
+    data = cloud_secret()
+    if not data["signing-key"]:
+        data["signing-key"] = run(["docker", "run", "--rm", image, "keygen"], env=env, capture=True).strip()
+    text = (
+        CLOUD_MANIFEST.read_text()
+        .replace("QUARK_CONTROL_IMAGE", image)
+        .replace("POSTGRES_IMAGE", POSTGRES_IMAGE)
+        .replace("QUARK_CLOUD_URL", CLOUD_URL)
+    )
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    apply([d for d in docs if d["kind"] == "Namespace"])
+    secret = {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "quark-cloud", "namespace": "quark-cloud"},
+        "type": "Opaque",
+        "stringData": data,
+    }
+    # Replaced whole, so a GitHub app removed from .env (or the dev identity, once one is set) goes too.
+    out(kc("-n", "quark-cloud", "delete", "secret", "quark-cloud", "--ignore-not-found"))
+    apply([secret])
+    apply([d for d in docs if d["kind"] != "Namespace"])
+    run(kc("-n", "quark-cloud", "rollout", "status", "statefulset/postgres", "--timeout=300s"), capture=True)
+    run(kc("-n", "quark-cloud", "rollout", "restart", "deployment/quark-control"), capture=True)
+    run(
+        kc("-n", "quark-cloud", "rollout", "status", "deployment/quark-control", "--timeout=300s"),
+        capture=True,
+    )
+    who = (
+        "GitHub"
+        if "github-client-id" in data
+        else f"the dev identity {data['dev-identity']!r} (no GitHub OAuth app in .env)"
+    )
+    console.print(f"[green]Quark Cloud is up[/]: `just kind-open` serves it at {CLOUD_URL}; sign-in is {who}")
+
+
 def switch_identity(email: str, groups: str) -> None:
     apply_identity(email, groups)
     run(kc("-n", "oauth2-proxy", "rollout", "restart", "deployment/dev-sso"), capture=True)
@@ -1204,6 +1303,18 @@ def open_browser_port(port: int) -> None:
             console.print(
                 "[dim]Other devices need an HTTPS address: set QUARK8S_URL, then `just kind-up`.[/]"
             )
+    # Quark Cloud on its own port, in the background, restarted the same way. With the dev identity anyone who reaches
+    # it is signed in as you, so it stays on this machine until a GitHub OAuth app is set.
+    cloud_addresses = (
+        addresses if os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_ID") else LISTEN_ADDRESSES["localhost"]
+    )
+    cloud = subprocess.Popen(
+        ["sh", "-c", "while :; do " + " ".join(map(shlex.quote, kc("-n", "quark-cloud", "port-forward",
+         f"--address={cloud_addresses}", "svc/quark-control", f"{CLOUD_PORT}:8080"))) + "; sleep 2; done"],
+        stdout=subprocess.DEVNULL,
+        start_new_session=True,  # its own process group, so the loop and its kubectl stop together
+    )  # fmt: skip
+    console.print(f"[green]Quark Cloud: {CLOUD_URL}[/]")
     # A port-forward ends when its pod goes (kind-as and kind-up restart dev-sso), so it is started again.
     try:
         while True:
@@ -1215,6 +1326,8 @@ def open_browser_port(port: int) -> None:
             time.sleep(2)
     except KeyboardInterrupt:
         pass
+    finally:
+        os.killpg(cloud.pid, signal.SIGTERM)
 
 
 def selftest() -> None:
@@ -1468,6 +1581,7 @@ def main() -> int:
             console.print(f"[green]Substrate is up on {CONTEXT}[/]; `just kind-demo` checks it")
             return 0
         deploy_quark8s(env, a.email, a.groups)
+        deploy_cloud(env)
         console.print(
             f"[green]quark8s is up on {CONTEXT}[/]; `just kind-open` serves it at http://localhost:{OPEN_PORT}"
         )

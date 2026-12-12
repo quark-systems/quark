@@ -56,3 +56,43 @@ impl App {
         format!("quark-core:{data_plane}")
     }
 }
+
+/// Whether a control plane URL is on this machine: `localhost`, a name under
+/// `.localhost` (RFC 6761 keeps those on loopback, such as `quark.localhost`)
+/// or a loopback address. Only such a URL may be plain http or use the dev
+/// identity.
+pub fn on_this_machine(url: &url::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => {
+            let d = d.to_ascii_lowercase();
+            d == "localhost" || d.ends_with(".localhost")
+        }
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn on_this_machine_is_loopback_only() {
+        let yes = [
+            "http://localhost:8091",
+            "http://quark.localhost:8091",
+            "http://127.0.0.1",
+            "http://[::1]:1",
+        ];
+        let no = [
+            "https://quark.example.com",
+            "http://localhost.example.com",
+            "http://10.0.0.1",
+        ];
+        for u in yes {
+            assert!(super::on_this_machine(&url::Url::parse(u).unwrap()), "{u}");
+        }
+        for u in no {
+            assert!(!super::on_this_machine(&url::Url::parse(u).unwrap()), "{u}");
+        }
+    }
+}
