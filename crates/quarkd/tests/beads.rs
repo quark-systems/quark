@@ -1255,6 +1255,28 @@ async fn a_project_tracks_its_issues_in_github() {
     )
     .await;
     let b = b["id"].as_str().unwrap().to_string();
+    // An epic with open children: the move closes the children first, as
+    // Beads won't close a parent whose children are open.
+    let (_, epic) = call(
+        &h.app,
+        "POST",
+        &issues,
+        Some(json!({"title": "Log page", "issue_type": "epic"})),
+    )
+    .await;
+    let epic = epic["id"].as_str().unwrap().to_string();
+    let mut children = Vec::new();
+    for t in ["Rows", "Filters", "Export"] {
+        let (status, c) = call(
+            &h.app,
+            "POST",
+            &issues,
+            Some(json!({"title": t, "parent": epic})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{c}");
+        children.push(c["id"].as_str().unwrap().to_string());
+    }
     let (status, e) = call(
         &h.app,
         "PATCH",
@@ -1278,8 +1300,8 @@ async fn a_project_tracks_its_issues_in_github() {
         })
         .collect();
     assert_eq!(moved[&bead_id], (json!("app#1"), json!(true)));
-    assert_eq!(moved.len(), 3, "{r}");
-    assert_eq!(r["links"], 1);
+    assert_eq!(moved.len(), 7, "{r}");
+    assert_eq!(r["links"], 4, "one waits-for, three parents");
     let a_gh = moved[&a]
         .0
         .as_str()
@@ -1311,7 +1333,7 @@ async fn a_project_tracks_its_issues_in_github() {
         .unwrap()
         .iter()
         .any(|p| p["n"] == b_gh && p["to"] == "dependencies/blocked_by"));
-    for id in [&bead_id, &a, &b] {
+    for id in [&bead_id, &a, &b, &epic].into_iter().chain(&children) {
         assert_eq!(bead(&h, &pid, id)["status"], "closed", "{id}");
     }
     assert_eq!(
