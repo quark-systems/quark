@@ -443,6 +443,7 @@ var hookWait = 90 * time.Second
 
 // serveHook forwards a tracker's webhook, waking the core first and holding the delivery until it is up.
 func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest string) {
+	c.syncEgress(dp) // a webhook may be the first request a core gets since this gateway started
 	ref := clusterRef(dp)
 	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
 	defer cancel()
