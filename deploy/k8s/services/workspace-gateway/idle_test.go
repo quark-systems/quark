@@ -562,4 +562,9 @@ func TestDDBIdleStoreFindsQuarkClusters(t *testing.T) {
 		x.Timeout != 10*time.Minute || !x.AwakeSince.Equal(idleNow) || !x.WakeAt.Equal(idleNow.Add(time.Hour)) {
 		t.Fatalf("cluster %+v", x)
 	}
+	// A Cluster's item has no email: its writes are conditioned on the item existing instead.
+	_ = d.MarkAwake(context.Background(), "CLUSTER#dp_abc", idleNow)
+	if u := f.updates[len(f.updates)-1]; aws.ToString(u.ConditionExpression) != "attribute_exists(pk)" || str(u.Key, "pk") != "CLUSTER#dp_abc" {
+		t.Fatalf("mark awake %+v", u)
+	}
 }

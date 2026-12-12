@@ -620,10 +620,15 @@ func (d *ddbIdleStore) Bedrock(ctx context.Context, refs []actorRef) (map[actorR
 	return out, nil
 }
 
-// update applies expr to the workspace item pk: USER#<id>, or WS#<id>#<name> for an extra workspace.
+// update applies expr to the workspace item pk: USER#<id>, WS#<id>#<name> for an extra workspace, or CLUSTER#<dp>
+// for a Quark Cluster's core. The condition keeps it from bringing back an item that was deleted meanwhile.
 func (d *ddbIdleStore) update(ctx context.Context, pk, expr string, vals map[string]types.AttributeValue) error {
+	cond := "attribute_exists(email)"
+	if strings.HasPrefix(pk, "CLUSTER#") { // no email: the Cluster's sealed key is what it always has
+		cond = "attribute_exists(pk)"
+	}
 	in := &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(pk), UpdateExpression: &expr,
-		ConditionExpression: aws.String("attribute_exists(email)")}
+		ConditionExpression: aws.String(cond)}
 	if len(vals) > 0 {
 		in.ExpressionAttributeValues = vals
 	}
