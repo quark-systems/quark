@@ -1,0 +1,55 @@
+# A Quark Cluster's core: one per Cluster, actor `core` in atespace dp-<id>, made by workspace-gateway's cluster API
+# (services/workspace-gateway/clusters.go) when Quark Cloud creates the Cluster. Not a persona: nobody can pick it for
+# a workspace (loadPersonas leaves it out). Same image and volumes as template-base.yaml; scripts/image-push.py pins it.
+# The core keeps its state (database, sealed secrets) in ~/.quark on the durable home; its secrets key is only in
+# /tmp, pushed again by the gateway after each cold boot.
+metadata:
+  atespace: u-jesse
+  name: workspace-quark-core-v1
+workerSelector:
+  matchLabels:
+    workload: workspace
+containers:
+- name: workspace
+  # Pinned by scripts/image-push.py; the trailing comment is the image tag.
+  image: QUARK8S_ECR_REGISTRY/workspace/base@sha256:46548be8ffd66b8cdfc62bcb6fbe29dad5a557890d095abbcc0e5b6f41389704  # workspace/base:0.3.10
+  # Image ENTRYPOINT: workspace-entrypoint -> workspace-web on :8080. QUARK_ROLE=core runs only quarkd, as the
+  # Cluster's core, once workspace-gateway has pushed its settings (clusters.go).
+  env:
+  - name: QUARK_ROLE
+    value: core
+  # No Bedrock: this persona's egress policy has no bedrock-proxy rule (egress-policy.yaml); see template-bedrock-users.yaml.
+  wakeupProbe:
+    httpGet:
+      path: /
+      port: 8080
+    # Cold boot in gVisor (sqlite migrations, quark startup); the default 30 s is tight.
+    timeoutSeconds: 120
+  volumeMounts:
+  - name: home
+    mountPath: /home/dev
+  - name: system-info
+    # The image's TRUST_BUNDLE_PATH (SSL_CERT_FILE, NODE_EXTRA_CA_CERTS, GIT_SSL_CAINFO, ...) is
+    # /run/ate/egress-trust-bundle/trust-bundle.pem.
+    mountPath: /run/ate/egress-trust-bundle
+resources:
+  limits:
+    cpuMillicores: 4000
+    memoryBytes: 6442450944 # 6 GiB
+snapshotConfig:
+  preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
+  goldenSnapshotConfig:
+    mode: GOLDEN_SNAPSHOT_MODE_DISABLED
+volumes:
+- name: home
+  durableDir: {}
+- name: system-info
+  systemInfo:
+    dataSources:
+    # One PEM with the egress gateway's MITM CA and Substrate's public roots (Mozilla, as shipped on Debian),
+    # so it works as the whole trust store for https (MITM) and tls_passthrough rules alike.
+    - trustBundle:
+        names:
+        - egress-mitm.ate.dev
+        - system-roots.ate.dev
+        path: trust-bundle.pem

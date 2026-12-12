@@ -759,3 +759,48 @@ class TcpBridgeEndpointTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CoreConfigTest(unittest.TestCase):
+    def good(self, **over):
+        body = {
+            "data_plane": "dp_abc123",
+            "control_plane": "http://quark.localhost:8091",
+            "control_plane_internal": "http://quark-control.quark-cloud.svc.cluster.local:8080",
+            "address": "http://quark.localhost:8091/dp/dp_abc123",
+            "secrets_key": base64.b64encode(b"k" * 32).decode(),
+            "registration_code": "reg_" + "a" * 40,
+        }
+        body.update(over)
+        return body
+
+    def test_writes_key_code_and_env_last(self):
+        with tempfile.TemporaryDirectory() as d:
+            wp.write_core_config(self.good(), d)
+            self.assertEqual(base64.b64decode(Path(d, "secrets-key").read_bytes()), b"k" * 32)
+            self.assertEqual(Path(d, "registration-code").read_text(), "reg_" + "a" * 40)
+            env = Path(d, "core.env").read_text()
+            self.assertIn("QUARKD_DATA_PLANE='dp_abc123'\n", env)
+            self.assertIn("QUARKD_CONTROL_PLANE_INTERNAL='http://quark-control.quark-cloud.svc.cluster.local:8080'", env)
+            self.assertEqual(stat.S_IMODE(os.stat(d).st_mode) & 0o077, 0)
+            # A later push without a code keeps the first one.
+            wp.write_core_config(self.good(registration_code=None), d)
+            self.assertTrue(Path(d, "registration-code").exists())
+
+    def test_refuses_anything_malformed(self):
+        bad = [
+            {"data_plane": "dp_X; rm -rf /"},
+            {"data_plane": "../etc"},
+            {"control_plane": "http://evil.example"},
+            {"control_plane": "http://quark-control.quark-cloud.svc:8080"},  # cluster names only for the internal URL
+            {"control_plane_internal": "http://evil.example"},
+            {"address": "https://x.example/'$(id)'"},
+            {"secrets_key": base64.b64encode(b"short").decode()},
+            {"secrets_key": "not base64!"},
+            {"registration_code": "has spaces in it ok?"},
+        ]
+        for over in bad:
+            with self.subTest(over=over), tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(ValueError):
+                    wp.write_core_config(self.good(**over), d)
+                self.assertFalse(Path(d, "core.env").exists())
