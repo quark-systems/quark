@@ -1099,7 +1099,14 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
     let ada = sign_in(&r, &who).await;
     let at = ada["access_token"].as_str().unwrap();
-    let (_, org, _) = call(&r, "POST", "/v1/orgs", Some(at), Some(json!({"name": "Eg"}))).await;
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Eg"})),
+    )
+    .await;
     let org = org["id"].as_str().unwrap().to_string();
     let (s, _, _) = call(
         &r,
@@ -1140,13 +1147,21 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         "POST",
         &format!("/v1/data-planes/{dp}/register"),
         None,
-        Some(json!({"code": code.expect("the Cluster was made"), "jwk": core_key.public(),
-                    "address": "https://core.test/eg", "version": "0.4.1"})),
+        Some(
+            json!({"code": code.expect("the Cluster was made"), "jwk": core_key.public(),
+                    "address": "https://core.test/eg", "version": "0.4.1"}),
+        ),
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let ct = Issuer::new(v["core_issuer"].as_str().unwrap(), core_key)
-        .core(&dp, URL, &org, Duration::from_secs(300), OffsetDateTime::now_utc())
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
         .unwrap();
     let mint = format!("/v1/data-planes/{dp}/github-token");
 
