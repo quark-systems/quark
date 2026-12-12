@@ -927,3 +927,122 @@ async fn a_device_signs_in_when_someone_signed_in_approves_its_code() {
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
 }
+
+/// A raw request with cookies; returns the status, the Set-Cookie values, the
+/// Location and the body text.
+async fn browse(
+    r: &axum::Router,
+    path: &str,
+    cookies: &[String],
+) -> (StatusCode, Vec<String>, Option<String>, String) {
+    let mut b = Request::builder().method("GET").uri(path);
+    if !cookies.is_empty() {
+        b = b.header("cookie", cookies.join("; "));
+    }
+    let res = r
+        .clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let set = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+        .collect();
+    let location = res
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        set,
+        location,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
+}
+
+#[tokio::test]
+async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (s, _, _, body) = browse(&r, "/", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Sign in with GitHub"), "{body}");
+
+    let who = person();
+    let (s, set, loc, _) = browse(&r, "/auth/web/start", &[]).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let pkce = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_pkce="))
+        .unwrap()
+        .clone();
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let (_, _, back, _) = browse(
+        &r,
+        &format!("/v1/auth/github/callback?code={who}&state={state}"),
+        &[],
+    )
+    .await;
+    let back = back.unwrap();
+    assert!(back.starts_with(&format!("{URL}/auth/web/done?")), "{back}");
+    let code = query(&back, "code").unwrap();
+
+    // Without the browser's verifier the code is no use.
+    let (s, set, _, body) = browse(&r, &format!("/auth/web/done?code={code}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Sign-in didn't finish"), "{body}");
+    assert!(!set
+        .iter()
+        .any(|c| c.starts_with("quark_cloud_session=") && c.len() > 20));
+
+    let (s, set, loc, _) = browse(
+        &r,
+        &format!("/auth/web/done?code={code}"),
+        std::slice::from_ref(&pkce),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(loc.as_deref(), Some("/"));
+    let session = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_session=") && c.len() > 20)
+        .unwrap()
+        .clone();
+
+    // The first visit makes their org and links the App on their own account;
+    // with no Quark Cluster to make Clusters in, it says Quark isn't ready.
+    let (s, _, _, body) = browse(&r, "/", std::slice::from_ref(&session)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Quark isn"), "{body}");
+    let t = sign_in(&r, &who).await;
+    let at = t["access_token"].as_str().unwrap();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let (s, gh, _) = call(&r, "GET", &format!("/v1/orgs/{org}/github"), Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{gh}");
+    let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
+    assert_eq!(gh["installation"]["id"], json!(mine), "{gh}");
+
+    // The session cookie works again (it isn't spent), until sign-out.
+    let (_, _, _, again) = browse(&r, "/", std::slice::from_ref(&session)).await;
+    assert!(again.contains("Quark isn"), "{again}");
+    let res = r
+        .clone()
+        .oneshot(
+            Request::post("/auth/web/logout")
+                .header("cookie", session.clone())
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SEE_OTHER);
+    let (_, _, _, after) = browse(&r, "/", &[session]).await;
+    assert!(after.contains("Sign in with GitHub"), "{after}");
+}
