@@ -425,7 +425,11 @@ async fn issues_are_filed_moved_linked_and_closed_in_jira() {
     assert_eq!(p.status("QRK-1").await.unwrap(), "closed");
     let one = p.get("QRK-1").await.unwrap();
     assert!(one.comments[0].text.starts_with("Closed: Landed in PR 12"));
-    assert!(one.issue.labels.iter().all(|l| crate::issues::labels::status_of(l).is_none()));
+    assert!(one
+        .issue
+        .labels
+        .iter()
+        .all(|l| crate::issues::labels::status_of(l).is_none()));
     assert_eq!(s.lock().unwrap().moved, vec!["21", "31"]);
     let two = p
         .list()
