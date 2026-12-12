@@ -74,7 +74,9 @@ func pkValue(pk string) map[string]types.AttributeValue {
 }
 
 func (a *awsOrgAgents) SetClusterOrg(ctx context.Context, dp, org string) error {
+	// Only a Cluster this gateway made (its secrets key makes the item): an item made here first would block SaveKey.
 	_, err := a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
+		ConditionExpression:       aws.String("attribute_exists(pk)"),
 		UpdateExpression:          aws.String("SET #o = :o"),
 		ExpressionAttributeNames:  map[string]string{"#o": "org"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":o": &types.AttributeValueMemberS{Value: org}}})
@@ -140,8 +142,8 @@ func (c *clusters) clusterAgents(ctx context.Context, dp string) ([]string, erro
 
 // manageOrgAgent serves Quark Cloud's /_orgs/<org>/agents[/<kind>]:
 //   - GET .../agents: {"agents": [kinds]}
-//   - PUT .../agents/<kind> {"key", "clusters": [dp]}: seals the key, then gives each listed Cluster of the org the
-//     kind's egress rules
+//   - PUT .../agents/<kind> {"key", "clusters": [dp]}: seals the key, then records each listed Cluster as the org's
+//     and gives it the kind's egress rules
 //   - DELETE .../agents/<kind> {"clusters": [dp]}: removes it, likewise
 func (c *clusters) manageOrgAgent(w http.ResponseWriter, r *http.Request) {
 	if !c.authorized(r) {
@@ -213,11 +215,13 @@ func (c *clusters) manageOrgAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	slog.Info("org agent", "org", org, "kind", kind, "method", r.Method, "clusters", len(body.Clusters))
-	// The Clusters pick it up now; one that's asleep or not this org's is left for its next request.
+	// Quark Cloud lists the org's Clusters: each is recorded as the org's (a Cluster made before Quark Cloud named
+	// orgs has none yet) and gets the rules now.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 	defer cancel()
 	for _, dp := range body.Clusters {
-		if o, err := c.agents.ClusterOrg(ctx, dp); err != nil || o != org {
+		if err := c.agents.SetClusterOrg(ctx, dp, org); err != nil {
+			slog.Warn("cluster org", "dp", dp, "err", err)
 			continue
 		}
 		c.resyncCore(ctx, dp)

@@ -46,8 +46,8 @@ func (m *memOrgAgents) Agents(_ context.Context, org string) ([]string, error) {
 	return ks, nil
 }
 
-// Quark Cloud records a Cluster's org when it makes it; an org agent saved later gives the org's listed Clusters
-// the kind's egress rules, and only those.
+// Quark Cloud records a Cluster's org when it makes it; an org agent saved later records the org's listed Clusters
+// as its own (older ones included) and gives them the kind's egress rules.
 func TestOrgAgentsReachTheOrgsClusters(t *testing.T) {
 	f := newClusterFixture(t, 200)
 	store := newMemOrgAgents()
@@ -61,7 +61,7 @@ func TestOrgAgentsReachTheOrgsClusters(t *testing.T) {
 	if store.orgs["dp_abc"] != "org_1" || f.keys.keys["dp_abc"] == nil {
 		t.Fatalf("org %q, key %v", store.orgs["dp_abc"], f.keys.keys["dp_abc"] != nil)
 	}
-	store.orgs["dp_other"] = "org_2"
+	store.orgs["dp_old"] = "" // made before Quark Cloud named orgs
 
 	for _, c := range []struct{ method, path, token, body string }{
 		{"PUT", "/_orgs/org_1/agents/anthropic", "", `{"key":"k"}`},
@@ -87,16 +87,16 @@ func TestOrgAgentsReachTheOrgsClusters(t *testing.T) {
 		}
 	}
 	f.prov.egress = nil
-	w := f.do("PUT", "/_orgs/org_1/agents/anthropic", "svc-token", `{"key":" sk-ant-1 ","clusters":["dp_abc","dp_other"]}`)
+	w := f.do("PUT", "/_orgs/org_1/agents/anthropic", "svc-token", `{"key":" sk-ant-1 ","clusters":["dp_abc","dp_old"]}`)
 	if w.Code != 204 {
 		t.Fatalf("save: %d %s", w.Code, w.Body)
 	}
 	if store.agents["org_1"]["anthropic"] != "sk-ant-1" {
 		t.Fatalf("stored %v", store.agents)
 	}
-	// dp_other is org_2's: left alone.
-	if !slices.Equal(f.prov.egress, []string{"dp-abc/core quark-core kiro=false agents=anthropic"}) {
-		t.Fatalf("egress puts %v", f.prov.egress)
+	if !slices.Equal(f.prov.egress, []string{"dp-abc/core quark-core kiro=false agents=anthropic",
+		"dp-old/core quark-core kiro=false agents=anthropic"}) || store.orgs["dp_old"] != "org_1" {
+		t.Fatalf("egress puts %v, orgs %v", f.prov.egress, store.orgs)
 	}
 	if w := f.do("GET", "/_orgs/org_1/agents", "svc-token", ""); w.Code != 200 || w.Body.String() != "{\"agents\":[\"anthropic\"]}\n" {
 		t.Fatalf("list: %d %s", w.Code, w.Body)
