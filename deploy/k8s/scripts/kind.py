@@ -1240,7 +1240,8 @@ def dev_login() -> str:
 
 def cloud_secret() -> dict:
     """The Secret quark-cloud: keeps the signing key and database password it already has, so a re-run changes no
-    tokens or data; the GitHub OAuth app comes from .env each run."""
+    tokens or data; the GitHub App (its OAuth client for sign-in, and its id and key for cores' repo tokens) comes from
+    .env each run."""
     code, raw = out(kc("-n", "quark-cloud", "get", "secret", "quark-cloud", "-o", "json"))
     have = {}
     if code == 0:
@@ -1255,6 +1256,17 @@ def cloud_secret() -> dict:
         data |= {"github-client-id": gh_id, "github-client-secret": gh_secret}
     else:
         data["dev-identity"] = dev_login()
+    app_id = os.environ.get("QUARK_CLOUD_GITHUB_APP_ID") or ""
+    key_file = os.environ.get("QUARK_CLOUD_GITHUB_APP_KEY_FILE") or ""
+    if app_id and key_file:
+        key = Path(key_file).expanduser()
+        if not key.is_absolute():
+            key = ROOT / key
+        if not key.is_file():
+            raise SystemExit(f"QUARK_CLOUD_GITHUB_APP_KEY_FILE: no file at {key}")
+        data |= {"github-app-id": app_id, "github-app-key": key.read_text()}
+    elif app_id or key_file:
+        raise SystemExit("set both QUARK_CLOUD_GITHUB_APP_ID and QUARK_CLOUD_GITHUB_APP_KEY_FILE, or neither")
     return data
 
 
@@ -1291,9 +1303,16 @@ def deploy_cloud(env: dict) -> None:
     who = (
         "GitHub"
         if "github-client-id" in data
-        else f"the dev identity {data['dev-identity']!r} (no GitHub OAuth app in .env)"
+        else f"the dev identity {data['dev-identity']!r} (no GitHub App client in .env)"
     )
-    console.print(f"[green]Quark Cloud is up[/]: `just kind-open` serves it at {CLOUD_URL}; sign-in is {who}")
+    repos = (
+        ""
+        if "github-app-id" in data
+        else "; Clusters get no GitHub tokens (no GitHub App id and key in .env)"
+    )
+    console.print(
+        f"[green]Quark Cloud is up[/]: `just kind-open` serves it at {CLOUD_URL}; sign-in is {who}{repos}"
+    )
 
 
 def switch_identity(email: str, groups: str) -> None:

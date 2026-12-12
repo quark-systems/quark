@@ -170,6 +170,12 @@ spec:
             - name: QUARK_CONTROL_GITHUB_CLIENT_SECRET
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: github-client-secret, optional: true}
+            - name: QUARK_CONTROL_GITHUB_APP_ID # the same App: cores' installation tokens
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-app-id, optional: true}
+            - name: QUARK_CONTROL_GITHUB_APP_KEY
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-app-key, optional: true}
             - name: QUARK_CONTROL_DEV_IDENTITY # used only while no GitHub OAuth app is set
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: dev-identity, optional: true}
