@@ -19,11 +19,12 @@ containers:
   - name: QUARK_ROLE
     value: core
   # No Bedrock: this persona's egress policy has no bedrock-proxy rule (egress-policy.yaml); see template-bedrock-users.yaml.
+  # workspace-pairing, not Quark: quarkd starts only once the gateway has pushed its settings over pairing, which it
+  # does after the resume returns, and the core's own pages need a Quark Cloud token.
   wakeupProbe:
     httpGet:
-      path: /
-      port: 8080
-    # Cold boot in gVisor (sqlite migrations, quark startup); the default 30 s is tight.
+      path: /eviction
+      port: 8081
     timeoutSeconds: 120
   volumeMounts:
   - name: home

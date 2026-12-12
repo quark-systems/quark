@@ -686,11 +686,13 @@ TEMPLATES = ROOT / "k8s/workspaces"
 DEFAULT_PERSONA = "base"  # workspace-gateway's, for anyone no rule matches
 DEFAULT_PERSONAS = "quark8s_profile_engineering=engineering"  # QUARK8S_PERSONAS when it is empty
 NOT_ON_KIND = {"bedrock-users"}  # needs bedrock-finops-proxy, which kind doesn't run
+# A Quark Cluster's core (services/workspace-gateway/clusters.go): a template the gateway runs, never a persona.
+CORE_TEMPLATE = "quark-core"
 
 
 def personas() -> list[str]:
     found = (m[1] for f in TEMPLATES.iterdir() if (m := re.fullmatch(r"template-([a-z0-9-]+)\.yaml", f.name)))
-    return sorted((set(found) | {"sre"}) - NOT_ON_KIND)
+    return sorted((set(found) | {"sre"}) - NOT_ON_KIND - {CORE_TEMPLATE})
 
 
 def persona_rules_problem(rules: str, known: list[str]) -> str | None:
@@ -736,7 +738,7 @@ def kind_template(persona: str, template: dict, images: dict[str, str], version:
 
 def load_templates() -> dict[str, dict]:
     templates = {}
-    for persona in personas():
+    for persona in [*personas(), CORE_TEMPLATE]:
         path = TEMPLATES / f"template-{persona}.yaml"
         if persona == "sre" and not path.exists():
             # The first ECR push writes the real digest. Kind substitutes its own digest below.
@@ -1126,6 +1128,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
         set_gateway_env(docs, "PUBLIC_URL", ",".join(github_app["public_urls"]))
     else:
         set_gateway_env(docs, "PUBLIC_URL", f"http://localhost:{OPEN_PORT}")  # the port-forward `open` makes
+    set_gateway_env(docs, "QUARK_CLOUD_URL", CLOUD_URL)
 
     # 1. Namespaces, NetworkPolicies and moto first: the gateway reads the GitHub App secret from moto at startup.
     first = [
@@ -1144,6 +1147,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     else:  # left from an earlier run with SSH on
         out(kc("-n", "agent-system", "delete", "--ignore-not-found", "deployment/ssh-gateway", "configmap/ssh-access",
                "networkpolicy/ssh-gateway", "serviceaccount/ssh-gateway"))  # fmt: skip
+    apply([cluster_api_secret("agent-system")])
     apply(docs)
     gateway_ate_owner()
     sync_egress_policies(github_app is not None)
@@ -1206,6 +1210,24 @@ def push_quark_control(env: dict) -> str:
     return image
 
 
+def cluster_api_token() -> str:
+    """The token Quark Cloud calls workspace-gateway's cluster API with (clusters.go): the one the gateway has, else new."""
+    code, raw = out(
+        kc("-n", "agent-system", "get", "secret", "quark-cluster-api", "-o", "jsonpath={.data.token}")
+    )
+    return base64.b64decode(raw).decode() if code == 0 and raw else secrets.token_urlsafe(32)
+
+
+def cluster_api_secret(namespace: str) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {"name": "quark-cluster-api", "namespace": namespace},
+        "type": "Opaque",
+        "stringData": {"token": cluster_api_token()},
+    }
+
+
 def dev_login() -> str:
     """The person the dev identity signs in: QUARK_CLOUD_DEV_LOGIN, else the local part of QUARK8S_EMAIL."""
     raw = (
@@ -1258,7 +1280,7 @@ def deploy_cloud(env: dict) -> None:
     }
     # Replaced whole, so a GitHub app removed from .env (or the dev identity, once one is set) goes too.
     out(kc("-n", "quark-cloud", "delete", "secret", "quark-cloud", "--ignore-not-found"))
-    apply([secret])
+    apply([secret, cluster_api_secret("quark-cloud")])
     apply([d for d in docs if d["kind"] != "Namespace"])
     run(kc("-n", "quark-cloud", "rollout", "status", "statefulset/postgres", "--timeout=300s"), capture=True)
     run(kc("-n", "quark-cloud", "rollout", "restart", "deployment/quark-control"), capture=True)

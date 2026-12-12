@@ -311,6 +311,10 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
 		return
 	}
+	if rest == "/code" || strings.HasPrefix(rest, "/code/") { // a core runs no editor (workspace-entrypoint)
+		clusterError(w, http.StatusNotFound, "not_found", "no such path")
+		return
+	}
 	if _, err := c.verify.check(r.Context(), requestToken(r), dp); err != nil {
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "a Quark Cloud token for this Cluster is required")
 		return

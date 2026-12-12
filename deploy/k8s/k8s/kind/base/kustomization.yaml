@@ -10,6 +10,7 @@ resources:
   - moto.yaml
   - dev-sso.yaml
   - networkpolicy.yaml
+  - clusters.yaml
   - workerpool.yaml
 patches:
   - path: gateway-patch.yaml
