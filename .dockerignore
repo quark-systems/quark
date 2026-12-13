@@ -1,6 +1,7 @@
 target
 app/node_modules
 app/dist
+app/dist-console
 mac
 **/.DS_Store
 .beads

@@ -62,6 +62,7 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - run: npm ci
       - run: npm run build
+      - run: npm run build:console
       - run: npm test
       - name: Release packaging scripts
         run: node --test ../packaging/*.test.mjs

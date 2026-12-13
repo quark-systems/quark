@@ -22,6 +22,8 @@ export interface CloudCluster {
   nodes: number | null;
   last_seen: string | null;
   created_at: string;
+  /** The user who made it, when known. */
+  created_by?: string | null;
 }
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
@@ -91,6 +93,11 @@ export const cloud = {
   createCluster: (o: string, name: string) => call<{ data_plane: CloudCluster }>("POST", `${org(o)}/data-planes`, { name, region: "cluster" }),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
 };
+
+/** Quark Cloud's admin console, a web app of its own at `/console/`. */
+export function consoleUrl(control: string): string {
+  return `${control.replace(/\/$/, "")}/console/`;
+}
 
 /** The link an invited person opens to accept. */
 export function invitationLink(control: string, code: string): string {

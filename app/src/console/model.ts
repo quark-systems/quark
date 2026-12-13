@@ -1,0 +1,92 @@
+// What the console shows about a Cluster, from Quark Cloud's record and what the Quark Cluster
+// reports right now. Kept apart from the screens so it is tested on its own (model.test.ts).
+import type { CloudCluster, LiveCluster, OrgMember } from "./api";
+
+export type PillState = "busy" | "needs" | "done" | "queued" | "failed" | "idle";
+export type Filter = "all" | "running" | "asleep" | "attention";
+
+/** A core heartbeats every 30 s; longer than this and it isn't reporting. */
+const REPORTING_WITHIN_MS = 2 * 60_000;
+
+export interface ClusterRow {
+  id: string;
+  name: string;
+  kind: string;
+  state: PillState;
+  stateLabel: string;
+  filter: Exclude<Filter, "all">;
+  owner: string;
+  hosts: string;
+  used: string;
+  version: string;
+  /** Why it needs attention, for the banner under the table. */
+  problem?: string;
+}
+
+export function when(ts: string | null | undefined, now: number): string {
+  const t = ts ? Date.parse(ts) : NaN;
+  if (!isFinite(t)) return "—";
+  const m = Math.round((now - t) / 60_000);
+  if (m < 1) return "Now";
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h} h ago`;
+  const d = Math.round(h / 24);
+  return d === 1 ? "Yesterday" : `${d} days ago`;
+}
+
+function hostsText(live: LiveCluster | undefined): string {
+  const hosts = live?.worker_hosts;
+  if (!hosts) return "Coordinator host";
+  if (hosts.length === 0) return "Coordinator host";
+  const awake = hosts.filter((h) => h.state === "running").length;
+  const n = hosts.length;
+  return `Coordinator host · ${awake} of ${n} worker host${n === 1 ? "" : "s"} awake`;
+}
+
+export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, members: OrgMember[], now = Date.now()): ClusterRow {
+  const people = members.length;
+  const owner = members.find((m) => m.user.id === c.created_by)?.user;
+  const base = {
+    id: c.id,
+    name: c.name,
+    kind: people <= 1 ? "Personal" : `Team · ${people} people`,
+    owner: owner ? owner.name : "—",
+    hosts: hostsText(live),
+    version: c.version ?? "—",
+  };
+  if (c.status === "pending") {
+    return { ...base, state: "queued", stateLabel: "Starting", filter: "running", used: "—", hosts: "Coordinator host" };
+  }
+  if (c.status === "failed") {
+    return { ...base, state: "failed", stateLabel: "Couldn't start", filter: "attention", used: "—", hosts: "—",
+      problem: "The Quark Cluster couldn't make it. Delete it and make it again." };
+  }
+  const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
+  const reporting = isFinite(seen) && now - seen < REPORTING_WITHIN_MS;
+  const state = live?.state ?? null;
+  if (state === "suspended") {
+    return { ...base, state: "idle", stateLabel: "Asleep", filter: "asleep", used: when(c.last_seen, now) };
+  }
+  if (state === "running" || (state === null && reporting)) {
+    if (reporting) return { ...base, state: "busy", stateLabel: "Running", filter: "running", used: "Now" };
+    return { ...base, state: "needs", stateLabel: "Waking", filter: "running", used: when(c.last_seen, now) };
+  }
+  return { ...base, state: "failed", stateLabel: "Not reporting", filter: "attention", used: when(c.last_seen, now),
+    problem: c.last_seen
+      ? `Its core last reported ${when(c.last_seen, now).toLowerCase()} and the Quark Cluster doesn't say it's asleep.`
+      : "Its core has never reported to Quark Cloud." };
+}
+
+export function summary(rows: ClusterRow[]): string {
+  const n = (f: ClusterRow["filter"]) => rows.filter((r) => r.filter === f).length;
+  const parts = [`${rows.length} Cluster${rows.length === 1 ? "" : "s"}`, `${n("running")} running`, `${n("asleep")} asleep`];
+  if (n("attention")) parts.push(`${n("attention")} need${n("attention") === 1 ? "s" : ""} attention`);
+  return parts.join(" · ");
+}
+
+export function matches(r: ClusterRow, filter: Filter, query: string): boolean {
+  if (filter !== "all" && r.filter !== filter) return false;
+  const q = query.trim().toLowerCase();
+  return !q || [r.name, r.owner, r.kind, r.id].some((s) => s.toLowerCase().includes(q));
+}

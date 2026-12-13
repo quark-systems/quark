@@ -41,6 +41,9 @@ pub fn router(app: Arc<App>) -> Router {
             "/device",
             get(crate::web::device).post(crate::web::approve_device),
         )
+        .route("/console", get(crate::web::console_root))
+        .route("/console/", get(crate::web::console))
+        .route("/console/{*path}", get(crate::web::console))
         .route("/.well-known/jwks.json", get(jwks))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))
@@ -75,6 +78,7 @@ pub fn router(app: Arc<App>) -> Router {
             get(list_data_planes).post(create_data_plane),
         )
         .route("/v1/orgs/{org}/data-planes/{dp}", delete(delete_data_plane))
+        .route("/v1/orgs/{org}/fleet", get(org_fleet))
         .route(
             "/v1/orgs/{org}/github",
             get(org_github).put(link_github).delete(unlink_github),
@@ -796,6 +800,55 @@ async fn list_data_planes(
     ))
 }
 
+/// What the Quark Cluster says about each of the org's Clusters right now:
+/// whether its core is awake, and its worker hosts. Best effort and quick: a
+/// Cluster the Quark Cluster doesn't answer for in time has `state: null`, and
+/// `reachable` is false when it answered for none.
+async fn org_fleet(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    let Some(clusters) = app.clusters.clone() else {
+        return Ok(Json(json!({"reachable": false, "clusters": {}})));
+    };
+    let mut asks = tokio::task::JoinSet::new();
+    for dp in app.db.data_planes_of(&org).await? {
+        if dp.status != "active" {
+            continue;
+        }
+        let clusters = clusters.clone();
+        asks.spawn(async move {
+            let ask = async {
+                let state = clusters.state(&dp.id).await.ok();
+                let hosts = match clusters.machines(&dp.id, "GET", "", None).await {
+                    Ok((200, v)) => v,
+                    _ => serde_json::Value::Null,
+                };
+                (state, hosts)
+            };
+            let got = tokio::time::timeout(std::time::Duration::from_secs(6), ask).await;
+            (dp.id, got.ok())
+        });
+    }
+    let mut out = serde_json::Map::new();
+    let mut reachable = false;
+    while let Some(Ok((id, got))) = asks.join_next().await {
+        let (state, hosts) = match got {
+            Some((Some(state), hosts)) => {
+                reachable = true;
+                (json!(state), hosts)
+            }
+            Some((None, hosts)) => (serde_json::Value::Null, hosts),
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+        };
+        out.insert(id, json!({"state": state, "worker_hosts": hosts}));
+    }
+    Ok(Json(json!({"reachable": reachable, "clusters": out})))
+}
+
 #[derive(Deserialize)]
 struct NewDataPlane {
     name: String,
@@ -814,7 +867,7 @@ async fn create_data_plane(
     // "cluster": the Quark Cluster makes it (web::start_cluster); its core
     // registers by itself, so no code is shown.
     if r.region == "cluster" {
-        let dp = crate::web::start_cluster(&app, &org, &name).await?;
+        let dp = crate::web::start_cluster(&app, &org, &name, &who.sub).await?;
         return Ok((StatusCode::CREATED, Json(json!({"data_plane": dp}))));
     }
     if !r
@@ -828,7 +881,7 @@ async fn create_data_plane(
     let code = secret::token("reg");
     let dp = app
         .db
-        .create_data_plane(&org, &name, &r.region, &secret::hash(&code))
+        .create_data_plane(&org, &name, &r.region, &secret::hash(&code), Some(&who.sub))
         .await?;
     // The registration code is shown this once; the deployer writes it to
     // the data plane's own secret path and the core spends it on first

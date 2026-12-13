@@ -618,7 +618,7 @@ async fn bootstrap_makes_an_admin_and_renews_a_pending_code() {
             .collect::<String>()
     };
     let dp = db
-        .create_data_plane(&org.id, "pilot", "us-west-2", &hash("first"))
+        .create_data_plane(&org.id, "pilot", "us-west-2", &hash("first"), None)
         .await
         .unwrap();
     assert!(db
@@ -1831,4 +1831,100 @@ async fn the_device_page_signs_another_device_in_from_a_browser() {
     .await;
     assert_eq!(s, StatusCode::OK, "{v}");
     assert!(v["refresh_token"].is_string());
+}
+
+#[tokio::test]
+async fn the_console_is_served_at_slash_console_after_signing_in() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    // The only test that serves the console, so setting its directory here races with no other.
+    let dir = std::env::temp_dir().join(format!("quark-console-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("assets")).unwrap();
+    std::fs::write(
+        dir.join("console.html"),
+        "<!doctype html><title>Console</title>",
+    )
+    .unwrap();
+    std::fs::write(dir.join("assets/app.js"), "console.log(1)").unwrap();
+    std::env::set_var("QUARK_CONTROL_CONSOLE_DIR", &dir);
+
+    let (s, _, loc, _) = browse(&r, "/console", &[]).await;
+    assert_eq!(s, StatusCode::PERMANENT_REDIRECT);
+    assert_eq!(loc.as_deref(), Some("/console/"));
+
+    // Its files need no sign-in; its pages do, and sign-in comes back to them.
+    let (s, _, _, body) = browse(&r, "/console/assets/app.js", &[]).await;
+    assert_eq!((s, body.as_str()), (StatusCode::OK, "console.log(1)"));
+    let (s, _, _, _) = browse(&r, "/console/assets/missing.js", &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, _, _, body) = browse(&r, "/console/../Cargo.toml", &[]).await;
+    assert!(!body.contains("[package]"), "{body}");
+    let (s, set, _, body) = browse(&r, "/console/people", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Continue with GitHub"), "{body}");
+    let next = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_next="))
+        .unwrap()
+        .clone();
+    let (session, to) = browser_sign_in(&r, &person(), std::slice::from_ref(&next)).await;
+    assert_eq!(to.as_deref(), Some("/console/people"));
+
+    let cookies = [session];
+    let (s, _, _, body) = browse(&r, "/console/people", &cookies).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("<title>Console</title>"), "{body}");
+
+    // A Quark Cloud built without the console says so.
+    std::env::set_var("QUARK_CONTROL_CONSOLE_DIR", dir.join("nowhere"));
+    let (_, _, _, body) = browse(&r, "/console/", &cookies).await;
+    assert!(
+        body.contains("isn&#39;t installed") || body.contains("isn't installed"),
+        "{body}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[tokio::test]
+async fn the_fleet_says_which_clusters_are_awake() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let me = sign_in(&r, &person()).await;
+    let token = me["access_token"].as_str().unwrap();
+    let (s, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(token),
+        Some(json!({"name": "Fleet"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let org = o["id"].as_str().unwrap().to_string();
+    // This Quark Cloud has no Quark Cluster: nothing to ask, and it says so.
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/fleet"),
+        Some(token),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["reachable"], false);
+    // A Cluster records who made it.
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(token),
+        Some(json!({"name": "team", "region": "us-east-1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    assert_eq!(made["data_plane"]["created_by"], me["user"]["id"]);
 }

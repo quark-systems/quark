@@ -46,6 +46,11 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<(u16, serde_json::Value)> {
         anyhow::bail!("this Quark Cluster runs no worker hosts")
     }
+    /// The Cluster's core as the Quark Cluster sees it: `running`,
+    /// `suspended` (asleep), …, or `None` when it has no such Cluster.
+    async fn state(&self, _data_plane: &str) -> anyhow::Result<Option<String>> {
+        anyhow::bail!("this Quark Cluster reports no state")
+    }
 }
 
 pub struct Gateway {
@@ -112,6 +117,26 @@ impl Clusters for Gateway {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())
+    }
+
+    async fn state(&self, data_plane: &str) -> anyhow::Result<Option<String>> {
+        let res = self
+            .http
+            .get(self.at(data_plane))
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        let v: serde_json::Value = res.json().await.context("reading the Cluster's state")?;
+        Ok(v["state"].as_str().map(str::to_string))
     }
 
     fn is_cluster(&self, token: &str) -> bool {

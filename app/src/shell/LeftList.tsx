@@ -16,7 +16,8 @@ import { NextAttention } from "./NextAttention";
 import "./shell.css";
 import { BeadText } from "../ui/BeadText";
 import { AppMenu } from "./AppMenu";
-import { cloudControl } from "../cloud";
+import { cloudControl, consoleUrl } from "../cloud";
+import { openExternal } from "../links";
 
 export function LeftList({ mod }: { mod: string }) {
   const route = useRoute();
@@ -77,8 +78,9 @@ export function LeftList({ mod }: { mod: string }) {
         <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title="Accounts"
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" /></svg>} />
         {cloudControl() && (
-          <Row href={href({ name: "admin" })} current={route.name === "admin"} testid="nav-admin" title="Admin"
-            lead={<Icon name="shield-check" />} />
+          // The admin console is Quark Cloud's own web app, across all of an org's Clusters.
+          <Row testid="nav-console" title="Console" lead={<Icon name="shield-check" />}
+            onClick={() => void openExternal(consoleUrl(cloudControl()!))} />
         )}
         {caps.hosts && (
           <Row href={href({ name: "hosts" })} current={route.name === "hosts"} testid="nav-hosts" title="Hosts"
