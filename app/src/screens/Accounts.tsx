@@ -17,6 +17,7 @@ import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
 import { ConnectAgent } from "./ConnectAgent";
+import { onCluster } from "../cloud";
 
 /** On a Quark Cluster, Connect an agent with the org's agent policies. */
 function ClusterConnect({ harnesses, accounts, keychain }: { harnesses: HarnessInfo[]; accounts: Account[]; keychain: boolean }) {
@@ -79,7 +80,7 @@ export function Accounts() {
           <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
         ) : (
           <div className="accounts">
-            {remoteConnection() && <ClusterConnect harnesses={harnesses} accounts={accounts} keychain={caps.keychain} />}
+            {onCluster() && <ClusterConnect harnesses={harnesses} accounts={accounts} keychain={caps.keychain} />}
             {err && <div className="form-error">{err}</div>}
             {groups.map((g) => (
               <section key={g.harness} className="account-group" data-testid={`accounts-${g.harness}`}>
@@ -95,11 +96,11 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
-                  : remoteConnection() ? "No one has connected an agent in this Quark Cluster yet."
+                  : onCluster() ? "No one has connected an agent in this Quark Cluster yet."
                   : "No harness is installed."}
               </div>
             )}
-            {!remoteConnection() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
+            {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
           </div>
         )}
       </div>
@@ -419,7 +420,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   // Only harnesses that take more accounts on this machine; before /v1/harnesses answers, the ones listed.
   // (On a Quark Cluster, Connect an agent adds them, with the org's policies.)
   const options = useMemo(() => {
-    const ways = { cloud: !!remoteConnection(), keychain: keychainEnabled, policies: [] };
+    const ways = { cloud: !!onCluster(), keychain: keychainEnabled, policies: [] };
     const multi = harnesses.filter((h) => waysFor(h, ways).length);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
     if (harnesses.length) return [];
@@ -431,7 +432,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   const [key, setKey] = useState("");
   const [token, setToken] = useState("");
   // Connected to the cloud no one logs in on the core: accounts there are tokens.
-  const cloud = !!remoteConnection();
+  const cloud = !!onCluster();
   const [byToken, setByToken] = useState(cloud);
   const [team, setTeam] = useState("");
   const [pools, setPools] = useState("");
@@ -499,7 +500,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
           <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
           {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
-          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {remoteConnection() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
+          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {onCluster() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
         </>
       ) : keyed ? (
         <>
