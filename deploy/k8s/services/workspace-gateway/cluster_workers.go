@@ -73,6 +73,9 @@ type bridgeDialer func(ctx context.Context, ref actorRef, port int) (io.ReadWrit
 type clusterWorkers struct {
 	actors workerActors
 	bridge bridgeDialer
+	// hosts is how many worker hosts each core gets (CLUSTER_WORKER_HOSTS), told it with its settings; idleMinutes how
+	// long one sits idle before the core puts it to sleep (CLUSTER_WORKER_IDLE_MINUTES), 0 for quarkd's default.
+	hosts, idleMinutes int
 
 	mu    sync.Mutex
 	links map[actorRef]*workerLink

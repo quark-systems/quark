@@ -786,6 +786,15 @@ class CoreConfigTest(unittest.TestCase):
             # A later push without a code keeps the first one.
             wp.write_core_config(self.good(registration_code=None), d)
             self.assertTrue(Path(d, "registration-code").exists())
+            self.assertNotIn("QUARK_LOCAL_WORKERS", env)
+
+    def test_worker_hosts_take_the_cores_work(self):
+        with tempfile.TemporaryDirectory() as d:
+            wp.write_core_config(self.good(worker_hosts=2, worker_idle_minutes=5), d)
+            env = Path(d, "core.env").read_text()
+            self.assertIn("QUARK_CLUSTER_WORKER_HOSTS='2'\n", env)
+            self.assertIn("QUARK_LOCAL_WORKERS='off'\n", env)
+            self.assertIn("QUARK_CLUSTER_WORKER_IDLE_MINUTES='5'\n", env)
 
     def test_refuses_anything_malformed(self):
         bad = [
@@ -798,6 +807,10 @@ class CoreConfigTest(unittest.TestCase):
             {"secrets_key": base64.b64encode(b"short").decode()},
             {"secrets_key": "not base64!"},
             {"registration_code": "has spaces in it ok?"},
+            {"worker_hosts": 9},
+            {"worker_hosts": "1"},
+            {"worker_hosts": True},
+            {"worker_idle_minutes": -1},
         ]
         for over in bad:
             with self.subTest(over=over), tempfile.TemporaryDirectory() as d:

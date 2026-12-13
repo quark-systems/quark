@@ -21,6 +21,12 @@ use crate::config::Config;
 /// Most workers admission control will place on this host; unset or `0`
 /// for no cap.
 pub const MAX_WORKERS_ENV: &str = "QUARK_MAX_WORKERS";
+/// `off`: this host runs coordinators but no workers, as a Quark Cluster's
+/// core whose worker hosts do the work (`workspace-pairing` sets it).
+pub const LOCAL_WORKERS_ENV: &str = "QUARK_LOCAL_WORKERS";
+/// The only Project a host that runs no workers takes: no Project has this
+/// id, so admission places nothing there.
+pub const NO_PROJECT: &str = "none";
 /// How often this host is sampled.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
 /// How often directory sizes are walked again.
@@ -145,7 +151,11 @@ impl HostTelemetry {
                     max_workers,
                 },
                 health: Health::Healthy,
-                projects: Vec::new(),
+                projects: if std::env::var(LOCAL_WORKERS_ENV).is_ok_and(|v| v == "off") {
+                    vec![quark_core::ProjectId::from(NO_PROJECT)]
+                } else {
+                    Vec::new()
+                },
                 tasks: Vec::new(),
             })
             .await?;

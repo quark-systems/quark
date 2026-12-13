@@ -34,6 +34,18 @@ pub trait Clusters: Send + Sync {
         key: Option<&str>,
         clusters: &[String],
     ) -> anyhow::Result<()>;
+    /// Passes a core's call about its Cluster's worker hosts to the Quark
+    /// Cluster: `method` on `/_clusters/<dp>/machines<path>`. Returns the
+    /// Quark Cluster's status and JSON body (`null` for none).
+    async fn machines(
+        &self,
+        _data_plane: &str,
+        _method: &str,
+        _path: &str,
+        _body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster runs no worker hosts")
+    }
 }
 
 pub struct Gateway {
@@ -140,5 +152,31 @@ impl Clusters for Gateway {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())
+    }
+
+    async fn machines(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())?;
+        let mut req = self
+            .http
+            .request(method, format!("{}/machines{path}", self.at(data_plane)))
+            .bearer_auth(&self.token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().await.context("reaching the Quark Cluster")?;
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        let body = if text.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+        };
+        Ok((status, body))
     }
 }

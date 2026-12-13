@@ -158,6 +158,14 @@ pub trait Backend: Send + Sync {
     /// first; absent is fine.
     async fn destroy(&self, name: &str) -> Result<()>;
 
+    /// For a backend whose machines dial in ([`Capabilities::dials_in`]) but
+    /// can't dial on their own: have the machine's relay connected to the
+    /// core now. quarkd asks each time it waits for a machine's link. Others
+    /// need nothing.
+    async fn link(&self, _name: &str) -> Result<()> {
+        Ok(())
+    }
+
     /// A command that runs `command` on machine `name` with its stdin and
     /// stdout joined to the caller's, for as long as it runs: the carrier
     /// `quark-relay` is started over.

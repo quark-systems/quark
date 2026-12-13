@@ -304,7 +304,13 @@ func main() {
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
-		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{},
+		hosts, err1 := strconv.Atoi(env("CLUSTER_WORKER_HOSTS", "1"))
+		idle, err2 := strconv.Atoi(env("CLUSTER_WORKER_IDLE_MINUTES", "0"))
+		if err := errors.Join(err1, err2); err != nil || hosts < 0 || hosts > 8 || idle < 0 {
+			slog.Error("CLUSTER_WORKER_HOSTS is 0 to 8 and CLUSTER_WORKER_IDLE_MINUTES a number of minutes", "err", err)
+			os.Exit(2)
+		}
+		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{}, hosts: hosts, idleMinutes: idle,
 			bridge: func(ctx context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
 				return dialBridgePort(ctx, d, ref, pairPort, port)
 			}}

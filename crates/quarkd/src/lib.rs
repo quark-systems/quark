@@ -15,6 +15,7 @@ pub mod chat;
 pub mod classifier;
 pub mod clear;
 pub mod clone_sync;
+pub mod cluster_machines;
 pub mod comment_threads;
 pub mod compaction;
 pub mod compat;
@@ -300,6 +301,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 },
                 nodes: match (&config.remote, &core) {
                     (Some(r), Some((c, _))) => Some(worker_hosts::NodeWiring {
+                        cluster: Some(c.clone() as Arc<dyn cluster_machines::ClusterApi>),
                         issuer: c.issuer().clone(),
                         data_plane: r.data_plane.clone(),
                         region: r.region.clone(),

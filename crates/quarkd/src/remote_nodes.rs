@@ -153,6 +153,14 @@ impl Enrol for Enrolments {
 #[async_trait]
 pub trait Instances: Send + Sync {
     async fn instance(&self, id: &str) -> quark_core::Result<Option<Instance>>;
+
+    /// Whether a knock must come from the instance's private address. A
+    /// Quark Cluster's worker hosts reach the core only through its gateway,
+    /// which connects on the core's loopback ([`crate::cluster_machines`]),
+    /// so there is no address to check: the nonce or token is the check.
+    fn checks_address(&self) -> bool {
+        true
+    }
 }
 
 #[async_trait]
@@ -408,7 +416,7 @@ impl Gate {
             return Err(format!("the instance is {:?}", i.state));
         }
         let ip = peer.to_canonical().to_string();
-        if i.private_ip.as_deref() != Some(ip.as_str()) {
+        if self.instances.checks_address() && i.private_ip.as_deref() != Some(ip.as_str()) {
             return Err("the knock did not come from the instance's address".into());
         }
         Ok(())

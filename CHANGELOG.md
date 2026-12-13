@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- A Quark Cluster's core runs its workers on worker hosts of its own: actors it makes, wakes and
+  puts to sleep through Quark Cloud (`/v1/data-planes/{dp}/machines/{name}`, backend `cluster`),
+  which passes the calls to the Quark Cluster. Each core gets `CLUSTER_WORKER_HOSTS` of them
+  (default one) and then takes no workers itself. A worker host is joined to its core when the
+  core waits for it, with a knock carrying a one-time nonce, and sleeps after its idle minutes.
 - The Quark Cluster can run a Cluster's worker hosts as actors of their own (template
   `quark-worker`), each made, woken, put to sleep and deleted through the cluster API
   (`/_clusters/<dp>/machines/<name>`). Actors can't dial out, so the gateway joins a worker host's

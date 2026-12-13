@@ -1052,11 +1052,15 @@ type AgentCall = (String, String, Option<String>, Vec<String>);
 
 /// A Quark Cluster that adds GitHub tokens at its egress: it records the
 /// registration codes it is handed and answers to its own token.
+/// (data plane, method, path, body) of a core's worker host call.
+type MachineCall = (String, String, String, Option<serde_json::Value>);
+
 #[derive(Default)]
 struct EgressCluster {
     codes: std::sync::Mutex<Vec<(String, String)>>,
     orgs: std::sync::Mutex<Vec<(String, String)>>, // (data plane, org)
     agents: std::sync::Mutex<Vec<AgentCall>>,
+    machines: std::sync::Mutex<Vec<MachineCall>>,
 }
 
 #[async_trait]
@@ -1095,6 +1099,25 @@ impl quark_control::clusters::Clusters for EgressCluster {
     }
     fn github_at_egress(&self) -> bool {
         true
+    }
+    async fn machines(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        self.machines
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), method.into(), path.into(), body));
+        Ok(match (method, path) {
+            (_, "/gone") => (404, json!({"error": {"message": "no such machine"}})),
+            ("GET", "") => (200, json!([{"name": "w1", "id": "u", "state": "running"}])),
+            ("POST", p) if p.ends_with("/link") => (202, serde_json::Value::Null),
+            ("POST", _) | ("DELETE", _) => (204, serde_json::Value::Null),
+            _ => (200, json!({"name": "w1", "id": "u", "state": "running"})),
+        })
     }
 }
 
@@ -1289,4 +1312,64 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     assert_eq!(cluster.agents.lock().unwrap().last().unwrap().2, None);
     let (_, v, _) = call(&r, "GET", &agents, Some(at), None).await;
     assert_eq!(v, json!({"agents": []}));
+
+    // Worker hosts: the core's calls go to the Quark Cluster for its own data
+    // plane only, and only with its core token.
+    let machines = format!("/v1/data-planes/{dp}/machines");
+    let (s, v, _) = call(&r, "GET", &machines, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v[0]["name"], "w1");
+    let (s, _, _) = call(&r, "GET", &machines, Some(at), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, v, _) = call(&r, "PUT", &format!("{machines}/w1"), Some(&ct), None).await;
+    assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("running")));
+    let (s, _, _) = call(&r, "GET", &format!("{machines}/gone"), Some(&ct), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, _, _) = call(&r, "GET", &format!("{machines}/Bad_Name"), Some(&ct), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{machines}/w1/link"),
+        Some(&ct),
+        Some(json!({"knock": "{\"nonce\":\"n\"}"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::ACCEPTED);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{machines}/w1/link"),
+        Some(&ct),
+        Some(json!({"knock": "two\nlines"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{machines}/w1/suspend"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{machines}/w1/explode"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let calls = cluster.machines.lock().unwrap().clone();
+    assert!(calls.iter().all(|(d, ..)| *d == dp), "{calls:?}");
+    assert!(calls.contains(&(
+        dp.clone(),
+        "POST".into(),
+        "/w1/link".into(),
+        Some(json!({"knock": "{\"nonce\":\"n\"}"}))
+    )));
+    assert_eq!(calls.len(), 5, "{calls:?}");
 }
