@@ -179,6 +179,9 @@ spec:
             - name: QUARK_CONTROL_DEV_IDENTITY # used only while no GitHub OAuth app is set
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: dev-identity, optional: true}
+            # The sign-in page also offers made-up test people, to try invitations and a second developer here.
+            - name: QUARK_CONTROL_TEST_PEOPLE
+              value: "true"
             # The Quark Cluster's cluster API (workspace-gateway, k8s/kind/base/clusters.yaml): Quark Cloud has
             # Clusters made there, a personal one on each person's first visit.
             - name: QUARK_CONTROL_CLUSTERS_URL

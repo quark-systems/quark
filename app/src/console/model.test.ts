@@ -49,4 +49,10 @@ describe("summary and filters", () => {
     expect(when("2026-12-10T12:00:00Z", now)).toBe("3 days ago");
     expect(when(null, now)).toBe("—");
   });
+  it("can be upgraded when the Quark Cluster says it's on an older image", () => {
+    const c = { id: "dp_1", name: "a", region: "cluster", status: "active", address: null, version: "0.5.0", nodes: null, last_seen: null, created_at: "2026-12-01T00:00:00Z" };
+    expect(clusterRow(c, { state: "suspended", current: false, worker_hosts: [] }, []).outdated).toBe(true);
+    expect(clusterRow(c, { state: "suspended", current: true, worker_hosts: [] }, []).outdated).toBe(false);
+    expect(clusterRow(c, { state: "suspended", worker_hosts: [] }, []).outdated).toBe(false);
+  });
 });

@@ -19,6 +19,7 @@ If it is down, running data planes keep working, and clients holding a valid tok
 | `QUARK_CONTROL_SIGNING_KEY` | `<kid>.<seed>` from `quark-control keygen`, injected as a secret |
 | `QUARK_CONTROL_GITHUB_CLIENT_ID`, `_SECRET` | The GitHub OAuth app people sign in with. Without them sign-in answers 503 and everything else (keys, registration, heartbeats) works |
 | `QUARK_CONTROL_GITHUB_APP_ID`, `_KEY` | The Quark GitHub App and its private key (PEM), for cores' installation tokens ([GitHub on a data plane](remote-github.md)). Without them cores get no GitHub tokens |
+| `QUARK_CONTROL_TEST_PEOPLE` | `true`: the sign-in page also offers made-up test people (subject `test-<login>`), beside GitHub, to try invitations and a second developer. Refused unless `QUARK_CONTROL_URL` is on this machine. On in the local Quark Cluster |
 | `QUARK_CONTROL_DEV_IDENTITY` | A login. While no GitHub OAuth app is set, sign-in skips GitHub and signs in this one person (subject `dev-<login>`). Refused unless `QUARK_CONTROL_URL` is on this machine. For the local Quark Cluster and tests |
 | `QUARK_CONTROL_CLUSTERS_URL`, `QUARK_CONTROL_CLUSTERS_TOKEN` | The Quark Cluster's cluster API (workspace-gateway's cluster listener, `deploy/k8s/services/workspace-gateway/clusters.go`) and its token. Set, a data plane created with region `cluster` is made there, and a person's first visit to `/` in a browser makes their personal Cluster |
 | `QUARK_CONTROL_LISTEN` | Default `0.0.0.0:8080` |
@@ -59,7 +60,10 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `POST /v1/invitations/accept {code}` | signed in; the named GitHub login when the invitation names one |
 | `POST /v1/tokens {data_plane}` | a member of that data plane's org: a `user` token with their role, and the core's address |
 | `GET /v1/orgs/{org}/members`, `GET …/data-planes` | any member; a data plane carries `created_by`, who made it |
-| `GET /v1/orgs/{org}/fleet` | any member: what the Quark Cluster says about each active Cluster now (`state`, such as `running` or `suspended`, and its `worker_hosts`); `reachable` is false when it answered for none |
+| `GET /v1/orgs/{org}/fleet` | any member: what the Quark Cluster says about each active Cluster now (`state`, such as `running` or `suspended`, `current`, whether it runs the newest image, and its `worker_hosts`); `reachable` is false when it answered for none |
+| `POST /v1/orgs/{org}/data-planes/{dp}/suspend`, `…/upgrade` | the Cluster's owner or an admin: put it to sleep, or move its core and worker hosts to the newest image (each goes to sleep first and cold-boots on its next use, files kept) |
+| `GET /v1/orgs/{org}/agent-policies` | any member: which agents the org allows and how its people may sign in to each (`subscription`, `api_key`); an agent not listed is allowed either way |
+| `PUT /v1/orgs/{org}/agent-policies/{harness} {allowed, subscription, api_key}` | admin; an allowed agent keeps at least one way to sign in. Everyone signs in to an agent as themselves: the org approves agents and ways of signing in, and never holds the credential |
 | `PATCH /v1/orgs/{org}/members/{user} {role}`, `DELETE …` | admin (anyone may leave); never leaves an org with no admin |
 | `POST /v1/orgs/{org}/invitations {role, login?}` | admin; the code is shown once, valid 7 days |
 | `GET /v1/orgs/{org}/invitations`, `DELETE …/{id}` | admin: the invitations nobody has used yet (never their codes), and withdrawing one |

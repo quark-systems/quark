@@ -136,11 +136,20 @@ impl Config {
         }
     }
 
-    /// Platform GitHub connect URL when hosted.
+    /// Where failed GitHub auth points: the configured URL; on a Quark Cloud
+    /// Cluster's core, Quark Cloud's console settings, where an admin links the
+    /// org's GitHub (its agents use that, not a person's own sign-in); else the
+    /// hosted platform's page when hosted.
     pub fn github_connect_url(&self) -> Option<String> {
         if let Some(u) = self.github_connect_url.as_deref() {
             let trimmed = u.trim();
             return (!trimmed.is_empty()).then(|| trimmed.to_string());
+        }
+        if let Some(r) = &self.remote {
+            return Some(format!(
+                "{}/console/settings",
+                r.control_plane.trim_end_matches('/')
+            ));
         }
         self.is_hosted()
             .then(|| DEFAULT_HOSTED_GITHUB_CONNECT_URL.to_string())
@@ -302,5 +311,27 @@ mod tests {
             c.editor_url_template.as_deref(),
             Some(DEFAULT_HOSTED_EDITOR_URL)
         );
+    }
+
+    #[test]
+    fn a_clusters_core_sends_github_sign_in_to_quark_clouds_console() {
+        let core = Config {
+            hosted: true,
+            remote: Some(remote()),
+            ..config()
+        };
+        assert_eq!(
+            core.github_connect_url().as_deref(),
+            Some("https://cloud.example/console/settings")
+        );
+        let hosted = Config {
+            hosted: true,
+            ..config()
+        };
+        assert_eq!(
+            hosted.github_connect_url().as_deref(),
+            Some(DEFAULT_HOSTED_GITHUB_CONNECT_URL)
+        );
+        assert_eq!(config().github_connect_url(), None);
     }
 }

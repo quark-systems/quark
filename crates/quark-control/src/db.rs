@@ -30,6 +30,14 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "006_cluster_owner",
         include_str!("../migrations/006_cluster_owner.sql"),
     ),
+    (
+        "007_agent_policies",
+        include_str!("../migrations/007_agent_policies.sql"),
+    ),
+    (
+        "008_cluster_owner_backfill",
+        include_str!("../migrations/008_cluster_owner_backfill.sql"),
+    ),
 ];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
@@ -321,6 +329,48 @@ impl Db {
             )
             .await?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// The org's agent policies that differ from the default (allowed, either way).
+    pub async fn agent_policies(&self, org_id: &str) -> anyhow::Result<Vec<AgentPolicy>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT harness, allowed, subscription, api_key FROM org_agent_policies
+                 WHERE org_id = $1 ORDER BY harness",
+                &[&org_id],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| AgentPolicy {
+                harness: r.get(0),
+                allowed: r.get(1),
+                subscription: r.get(2),
+                api_key: r.get(3),
+            })
+            .collect())
+    }
+
+    pub async fn set_agent_policy(
+        &self,
+        org_id: &str,
+        p: &AgentPolicy,
+        set_by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_agent_policies (org_id, harness, allowed, subscription, api_key, set_by)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (org_id, harness) DO UPDATE
+                    SET allowed = EXCLUDED.allowed, subscription = EXCLUDED.subscription,
+                        api_key = EXCLUDED.api_key, set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &p.harness, &p.allowed, &p.subscription, &p.api_key, &set_by],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn set_org_agent(
@@ -1093,6 +1143,15 @@ pub enum Spend {
     },
     Unknown,
     Replayed,
+}
+
+/// Whether an org allows an agent, and the ways its people may sign in to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct AgentPolicy {
+    pub harness: String,
+    pub allowed: bool,
+    pub subscription: bool,
+    pub api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]

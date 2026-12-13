@@ -9,6 +9,7 @@ import { openShellDrawer } from "../shell/ShellDrawer";
 import { Button, ButtonLink, StatusDot, type Tone } from "../ui";
 import { Unavailable } from "../components/Unavailable";
 import { errText } from "../util";
+import { externalLink, webUrl } from "../links";
 import { dismissSetup } from "../firstRun";
 
 const TONE: Record<SetupCheck["status"], Tone> = { ok: "ready", warn: "needs-you", missing: "failed" };
@@ -99,7 +100,8 @@ function CheckRow({ c, running, out, onFix }: {
         {out && <pre className={out.ok ? "setup-out" : "setup-out bad"}>{out.text || (out.ok ? "Done." : "Failed.")}</pre>}
       </div>
       {fix?.url && (
-        <ButtonLink href={fix.url} data-testid={`setup-url-${c.id}`}>
+        // A full address (Quark Cloud's console) leaves the app; a path stays in it.
+        <ButtonLink {...(webUrl(fix.url) ? externalLink(fix.url) : { href: fix.url })} data-testid={`setup-url-${c.id}`}>
           {fix.label}
         </ButtonLink>
       )}

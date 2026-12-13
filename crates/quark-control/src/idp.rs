@@ -33,6 +33,62 @@ pub trait IdentityProvider: Send + Sync {
     fn ready(&self) -> bool {
         true
     }
+
+    /// Whether anyone may also sign in as a made-up test person ([`TestPeople`]).
+    fn test_people(&self) -> bool {
+        false
+    }
+}
+
+/// The code a test person signs in with.
+pub fn test_code(login: &str) -> String {
+    format!("test:{login}")
+}
+
+/// Whether `login` may name a test person: letters, digits and `-`, as a GitHub login.
+pub fn test_login_ok(login: &str) -> bool {
+    !login.is_empty()
+        && login.len() <= 39
+        && login.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// Another provider, plus made-up test people, so one person can try
+/// invitations and a second developer on a Quark Cloud on this machine.
+/// A test person's subject starts with `test-`, so it never collides with a
+/// GitHub id. `quark-control` refuses it unless its URL is on this machine.
+pub struct TestPeople(pub std::sync::Arc<dyn IdentityProvider>);
+
+#[async_trait]
+impl IdentityProvider for TestPeople {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+
+    fn authorize_url(&self, state: &str, callback: &str) -> String {
+        self.0.authorize_url(state, callback)
+    }
+
+    async fn identify(&self, code: &str, callback: &str) -> anyhow::Result<Identity> {
+        match code.strip_prefix("test:") {
+            Some(login) => {
+                anyhow::ensure!(test_login_ok(login), "not a test person's name");
+                Ok(Identity {
+                    subject: format!("test-{login}"),
+                    login: Some(login.to_string()),
+                    name: format!("{login} (test)"),
+                })
+            }
+            None => self.0.identify(code, callback).await,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        true
+    }
+
+    fn test_people(&self) -> bool {
+        true
+    }
 }
 
 /// A provider whose app is not set up yet: the control plane serves
@@ -223,6 +279,18 @@ mod tests {
         assert!(Dev::new("matt-s").is_ok());
         assert!(Dev::new("").is_err());
         assert!(Dev::new("a b").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_people_sign_in_beside_the_real_provider() {
+        let t = TestPeople(std::sync::Arc::new(NotConfigured("github")));
+        assert!(t.ready() && t.test_people());
+        let who = t.identify(&test_code("dana"), "").await.unwrap();
+        assert_eq!(who.subject, "test-dana");
+        assert_eq!(who.login.as_deref(), Some("dana"));
+        assert!(t.identify("test:a b", "").await.is_err());
+        // Anything else is the real provider's.
+        assert!(t.identify("gh-code", "").await.is_err());
         assert!(Dev::new("x/../y").is_err());
     }
 }

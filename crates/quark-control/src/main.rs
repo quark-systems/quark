@@ -11,7 +11,7 @@ use clap::Parser;
 use quark_auth::{Issuer, KeyPair};
 use quark_control::db::{Db, DbConfig};
 use quark_control::github::{self, GitHubApp};
-use quark_control::idp::{Dev, GitHub, IdentityProvider, NotConfigured};
+use quark_control::idp::{Dev, GitHub, IdentityProvider, NotConfigured, TestPeople};
 use quark_control::App;
 
 #[derive(Parser)]
@@ -51,6 +51,10 @@ struct Args {
     /// such as the kind cluster before its GitHub OAuth app exists.
     #[arg(long, env = "QUARK_CONTROL_DEV_IDENTITY")]
     dev_identity: Option<String>,
+    /// Let anyone also sign in as a made-up test person, to try invitations
+    /// and a second developer. Only for a control plane on this machine.
+    #[arg(long, env = "QUARK_CONTROL_TEST_PEOPLE")]
+    test_people: bool,
     /// The Quark Cluster's cluster API (workspace-gateway's cluster
     /// listener), where Quark Cloud has Clusters made.
     #[arg(long, env = "QUARK_CONTROL_CLUSTERS_URL")]
@@ -268,6 +272,16 @@ async fn main() -> anyhow::Result<()> {
             tracing::warn!("no GitHub OAuth app configured; sign-in is off");
             Arc::new(NotConfigured("github"))
         }
+    };
+    let idp: Arc<dyn IdentityProvider> = if args.test_people {
+        anyhow::ensure!(
+            on_this_machine,
+            "QUARK_CONTROL_TEST_PEOPLE needs QUARK_CONTROL_URL on localhost or *.localhost"
+        );
+        tracing::warn!("test people: anyone may sign in as a made-up person");
+        Arc::new(TestPeople(idp))
+    } else {
+        idp
     };
     // Cores clone and push with the App's installation tokens; without it
     // they have no GitHub access from here.

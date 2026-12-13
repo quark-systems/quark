@@ -7,8 +7,11 @@ package main
 //
 //	PUT    /_clusters/<dp>  {"registration_code": "..."}  Bearer CLUSTER_API_TOKEN
 //	       Create (or find) the core actor and hand it its settings (workspace-pairing /core-config).
-//	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ...}
+//	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ..., "current": bool}
+//	       current: whether the core runs its template's newest image (absent when that can't be told)
 //	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too
+//	POST   /_clusters/<dp>/suspend  put its worker hosts and core to sleep; it wakes on its next use
+//	POST   /_clusters/<dp>/upgrade  move its core and worker hosts to the newest image (each cold-boots next)
 //	ANY    /_clusters/<dp>/machines/...  its worker hosts (cluster_workers.go)
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
 //	       access_token on a WebSocket upgrade), or a browser's Quark Cloud session cookie, which is traded with
@@ -48,6 +51,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // coreTemplate is the persona name of the core's template (template-quark-core.yaml). loadPersonas leaves it out, so
@@ -218,6 +223,17 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	if sub == "machines" || strings.HasPrefix(sub, "machines/") {
 		c.serveMachines(w, r, dp, strings.TrimPrefix(sub, "machines"))
 		return
+	} else if sub == "suspend" || sub == "upgrade" {
+		if r.Method != http.MethodPost {
+			clusterError(w, http.StatusMethodNotAllowed, "method", "POST")
+			return
+		}
+		if sub == "suspend" {
+			c.suspend(w, r, dp)
+		} else {
+			c.upgrade(w, r, dp)
+		}
+		return
 	} else if sub != "" {
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
@@ -254,8 +270,12 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 			}
 			state = strings.ToLower(strings.TrimPrefix(s.String(), "ACTOR_STATE_"))
 		}
+		out := map[string]any{"state": state}
+		if current, ok := c.onCurrentTemplate(r.Context(), ref, coreTemplate); ok {
+			out["current"] = current
+		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]string{"state": state})
+		_ = json.NewEncoder(w).Encode(out)
 	case http.MethodDelete:
 		if err := c.deleteWorkers(r.Context(), dp); err != nil {
 			clusterError(w, http.StatusBadGateway, "delete_failed", "its worker hosts: "+err.Error())
@@ -272,6 +292,103 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	default:
 		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
 	}
+}
+
+// templateNamer says which template a persona's actors belong on (provision.go).
+type templateNamer interface {
+	TemplateName(persona string) (string, error)
+}
+
+// onCurrentTemplate says whether the actor runs its persona's current template, the newest image; ok is false when
+// that can't be told.
+func (c *clusters) onCurrentTemplate(ctx context.Context, ref actorRef, persona string) (current, ok bool) {
+	namer, isNamer := c.g.upgrader.(templateNamer)
+	if c.workers == nil || !isNamer {
+		return false, false
+	}
+	want, err := namer.TemplateName(persona)
+	if err != nil {
+		return false, false
+	}
+	a, err := c.workers.actors.Actor(ctx, ref)
+	if err != nil {
+		return false, false
+	}
+	return a.GetActorTemplate().GetName() == want, true
+}
+
+// suspend puts a Cluster to sleep: its worker hosts, then its core. Asleep already is fine; it wakes on its next use.
+func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
+	if c.workers == nil {
+		clusterError(w, http.StatusNotImplemented, "not_supported", "this Quark Cluster can't put Clusters to sleep")
+		return
+	}
+	refs, err := c.clusterActors(r.Context(), dp)
+	if err != nil {
+		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+		return
+	}
+	for _, ref := range refs {
+		if ref.name != clusterRef(dp).name {
+			c.workers.drop(ref)
+		}
+		err := c.workers.actors.Suspend(r.Context(), ref)
+		if code := status.Code(err); err != nil && code != codes.FailedPrecondition && code != codes.NotFound {
+			clusterError(w, http.StatusBadGateway, "suspend_failed", err.Error())
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// upgrade moves a Cluster's core and worker hosts to their templates' newest image, as `kind-migrate` does: each is
+// suspended (a snapshot first), repointed and cold-boots on its next use; their files are kept.
+func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
+	if c.workers == nil || c.g.upgrader == nil {
+		clusterError(w, http.StatusNotImplemented, "not_supported", "this Quark Cluster can't upgrade Clusters")
+		return
+	}
+	opts, err := c.coreEgress(r.Context(), dp)
+	if err != nil {
+		clusterError(w, http.StatusBadGateway, "upgrade_failed", "the org's agents: "+err.Error())
+		return
+	}
+	refs, err := c.clusterActors(r.Context(), dp)
+	if err != nil {
+		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
+		return
+	}
+	for _, ref := range refs {
+		persona := workerTemplate
+		if ref.name == clusterRef(dp).name {
+			persona = coreTemplate
+		} else {
+			c.workers.drop(ref)
+		}
+		if err := c.g.upgrader.Upgrade(r.Context(), ref, persona, opts, func(string) {}); err != nil {
+			slog.Error("cluster upgrade", "dp", dp, "actor", ref.name, "err", err)
+			clusterError(w, http.StatusBadGateway, "upgrade_failed", ref.name+": "+err.Error())
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// clusterActors is a Cluster's worker hosts, then its core.
+func (c *clusters) clusterActors(ctx context.Context, dp string) ([]actorRef, error) {
+	actors, err := c.workers.actors.ListActors(ctx, clusterRef(dp).atespace)
+	if status.Code(err) == codes.NotFound {
+		return nil, nil
+	} else if err != nil {
+		return nil, err
+	}
+	var refs []actorRef
+	for _, a := range actors {
+		if name := a.GetMetadata().GetName(); strings.HasPrefix(name, workerPrefix) {
+			refs = append(refs, workerRef(dp, strings.TrimPrefix(name, workerPrefix)))
+		}
+	}
+	return append(refs, clusterRef(dp)), nil
 }
 
 // coreEgress is what a core's egress policy is made from (provision.go egressPolicy).

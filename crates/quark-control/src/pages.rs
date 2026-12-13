@@ -99,8 +99,14 @@ fn continue_with_github(full: bool) -> String {
     )
 }
 
-/// `/` signed out.
-pub fn sign_in() -> Html<String> {
+/// `/` signed out. `test_people`: also offer signing in as a made-up test
+/// person (a Quark Cloud on this machine).
+pub fn sign_in(test_people: bool) -> Html<String> {
+    let test = if test_people {
+        test_person_form(None)
+    } else {
+        String::new()
+    };
     page(
         "Sign in",
         &format!(
@@ -108,9 +114,21 @@ pub fn sign_in() -> Html<String> {
 <p class="muted">Agents for your projects, in the cloud. Your GitHub account is your Quark account.</p>
 {}
 <p class="small muted">New here? Continuing creates your account. Quark sees the repositories you choose to share with it, and nothing else.</p>
-<div class="divider"><a class="small" href="/device">Signing in another device? Enter its code</a></div>"#,
+<div class="divider"><a class="small" href="/device">Signing in another device? Enter its code</a></div>{test}"#,
             continue_with_github(false)
         ),
+    )
+}
+
+/// Signing in as a made-up test person (a Quark Cloud on this machine);
+/// `login` fills the name in, such as the login an invitation is for.
+fn test_person_form(login: Option<&str>) -> String {
+    format!(
+        r#"<form class="divider" method="get" action="/auth/web/test" data-testid="test-person">
+<p class="small muted">Testing on this machine: sign in as a made-up person, such as someone you invited.</p>
+<div class="row"><input class="field" name="login" placeholder="dana" value="{}" pattern="[A-Za-z0-9-]{{1,39}}" spellcheck="false" aria-label="Test person's name" required>
+<button class="button" type="submit">Sign in as a test person</button></div></form>"#,
+        escape(login.unwrap_or(""))
     )
 }
 
@@ -183,6 +201,8 @@ pub struct InviteView<'a> {
     pub people: usize,
     pub github: bool,
     pub agents: &'a [String],
+    /// Signed out, also offer signing in as a test person (this machine only).
+    pub test_people: bool,
 }
 
 pub fn invitation(v: &InviteView) -> Html<String> {
@@ -215,8 +235,13 @@ pub fn invitation(v: &InviteView) -> Html<String> {
     ));
     let actions = match v.signed_in_as {
         None => format!(
-            r#"<div class="row">{}<span class="small muted end">Sign in first; you come back here to join.</span></div>"#,
-            continue_with_github(false)
+            r#"<div class="row">{}<span class="small muted end">Sign in first; you come back here to join.</span></div>{}"#,
+            continue_with_github(false),
+            if v.test_people {
+                test_person_form(v.for_login)
+            } else {
+                String::new()
+            }
         ),
         Some(login) => format!(
             r#"<div class="row"><form method="post" action="/invite/{code}" style="width:auto"><button class="button primary" type="submit">Join {org}</button></form>
@@ -347,6 +372,7 @@ mod tests {
             people: 3,
             github: true,
             agents: &agents,
+            test_people: false,
         })
         .0;
         assert!(html.contains("A&amp;B &lt;Co&gt;"));

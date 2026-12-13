@@ -29,6 +29,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/", get(crate::web::home))
         .route("/auth/web/start", get(crate::web::start))
         .route("/auth/web/done", get(crate::web::done))
+        .route("/auth/web/test", get(crate::web::test_person))
         .route("/auth/web/logout", post(crate::web::logout))
         .route(
             "/invite/{code}",
@@ -78,10 +79,19 @@ pub fn router(app: Arc<App>) -> Router {
             get(list_data_planes).post(create_data_plane),
         )
         .route("/v1/orgs/{org}/data-planes/{dp}", delete(delete_data_plane))
+        .route(
+            "/v1/orgs/{org}/data-planes/{dp}/{action}",
+            post(data_plane_action),
+        )
         .route("/v1/orgs/{org}/fleet", get(org_fleet))
         .route(
             "/v1/orgs/{org}/github",
             get(org_github).put(link_github).delete(unlink_github),
+        )
+        .route("/v1/orgs/{org}/agent-policies", get(agent_policies))
+        .route(
+            "/v1/orgs/{org}/agent-policies/{harness}",
+            axum::routing::put(set_agent_policy),
         )
         .route("/v1/orgs/{org}/agents", get(org_agents))
         .route(
@@ -264,7 +274,7 @@ fn provider_matches(app: &App, provider: &str) -> ApiResult<()> {
     }
 }
 
-fn callback_url(app: &App) -> String {
+pub(crate) fn callback_url(app: &App) -> String {
     format!("{}/v1/auth/{}/callback", app.url(), app.idp.name())
 }
 
@@ -311,6 +321,19 @@ pub(crate) async fn begin_login(
     code_challenge: &str,
     device: &str,
 ) -> ApiResult<String> {
+    let state = begin_login_state(app, redirect_uri, app_state, code_challenge, device).await?;
+    Ok(app.idp.authorize_url(&state, &callback_url(app)))
+}
+
+/// Starts a sign-in and returns its state, for a caller that sends the browser
+/// to the callback itself (a test person).
+pub(crate) async fn begin_login_state(
+    app: &App,
+    redirect_uri: &str,
+    app_state: Option<String>,
+    code_challenge: &str,
+    device: &str,
+) -> ApiResult<String> {
     if !app.idp.ready() {
         return Err(ApiError::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -330,7 +353,7 @@ pub(crate) async fn begin_login(
             expires_at: OffsetDateTime::now_utc() + LOGIN_STATE_TTL,
         })
         .await?;
-    Ok(app.idp.authorize_url(&state, &callback_url(app)))
+    Ok(state)
 }
 
 #[derive(Deserialize)]
@@ -839,12 +862,18 @@ async fn org_fleet(
         let (state, hosts) = match got {
             Some((Some(state), hosts)) => {
                 reachable = true;
-                (json!(state), hosts)
+                (Some(state), hosts)
             }
-            Some((None, hosts)) => (serde_json::Value::Null, hosts),
-            None => (serde_json::Value::Null, serde_json::Value::Null),
+            Some((None, hosts)) => (None, hosts),
+            None => (None, serde_json::Value::Null),
         };
-        out.insert(id, json!({"state": state, "worker_hosts": hosts}));
+        let state = state.flatten();
+        let current = state.as_ref().and_then(|s| s.current);
+        let state = state.map(|s| s.state);
+        out.insert(
+            id,
+            json!({"state": state, "current": current, "worker_hosts": hosts}),
+        );
     }
     Ok(Json(json!({"reachable": reachable, "clusters": out})))
 }
@@ -909,6 +938,52 @@ async fn delete_data_plane(
             tracing::warn!(data_plane = %dp, error = %format!("{e:#}"), "the Quark Cluster didn't take the Cluster away");
         }
     }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Puts a Cluster to sleep (`suspend`) or moves it to the newest image
+/// (`upgrade`). Its owner or an admin. It wakes on its next use either way.
+async fn data_plane_action(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, dp, action)): Path<(String, String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    let action = match action.as_str() {
+        "suspend" => crate::clusters::ClusterAction::Suspend,
+        "upgrade" => crate::clusters::ClusterAction::Upgrade,
+        _ => return Err(ApiError::not_found("action")),
+    };
+    let found = app
+        .db
+        .data_plane(&dp)
+        .await?
+        .filter(|d| d.org_id == org)
+        .ok_or_else(|| ApiError::not_found("data plane"))?;
+    if role != Role::Admin && found.created_by.as_deref() != Some(who.sub.as_str()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only the Cluster's owner or an admin can do that",
+        ));
+    }
+    let clusters = match (&app.clusters, found.region.as_str()) {
+        (Some(c), "cluster") => c,
+        _ => {
+            return Err(ApiError::bad(
+                "this Cluster isn't on a Quark Cluster that Quark Cloud runs",
+            ))
+        }
+    };
+    clusters.act(&dp, action).await.map_err(|e| {
+        tracing::warn!(data_plane = %dp, ?action, error = %format!("{e:#}"), "the Quark Cluster didn't do it");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "the Quark Cluster didn't do it; try again",
+        )
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1183,6 +1258,59 @@ async fn unlink_github(
     require_role(&app, &org, &who.sub, Role::Admin).await?;
     app.db.set_org_github(&org, None).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Which agents the org allows and how its people may sign in to each. Only
+/// the ones set; any other agent is allowed, either way. Any member.
+async fn agent_policies(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(
+        json!({"policies": app.db.agent_policies(&org).await?}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct AgentPolicyRequest {
+    allowed: bool,
+    subscription: bool,
+    api_key: bool,
+}
+
+/// Allows or disallows an agent, and which ways of signing in it permits. Admin.
+async fn set_agent_policy(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, harness)): Path<(String, String)>,
+    Json(r): Json<AgentPolicyRequest>,
+) -> ApiResult<Json<crate::db::AgentPolicy>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let ok = !harness.is_empty()
+        && harness.len() <= 40
+        && harness
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    if !ok {
+        return Err(ApiError::not_found("agent"));
+    }
+    if r.allowed && !r.subscription && !r.api_key {
+        return Err(ApiError::bad(
+            "an allowed agent needs at least one way to sign in",
+        ));
+    }
+    let p = crate::db::AgentPolicy {
+        harness,
+        allowed: r.allowed,
+        subscription: r.subscription,
+        api_key: r.api_key,
+    };
+    app.db.set_agent_policy(&org, &p, &who.sub).await?;
+    Ok(Json(p))
 }
 
 /// The agents an org can provide its members (keep in step with
