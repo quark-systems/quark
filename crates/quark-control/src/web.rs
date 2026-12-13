@@ -263,11 +263,20 @@ pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<D
     tokio::spawn(async move {
         if let Err(e) = clusters.provision(&id, &org, &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
-            if let Err(e) = clusters.delete(&id).await {
-                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
-            }
-            if let Err(e) = app.db.fail_data_plane(&id).await {
-                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed");
+            // Marked first: a make that timed out while its core was
+            // registering left an active Cluster, which must not be undone.
+            match app.db.fail_data_plane(&id).await {
+                Ok(true) => {
+                    if let Err(e) = clusters.delete(&id).await {
+                        tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
+                    }
+                }
+                Ok(false) => {
+                    tracing::info!(data_plane = %id, "the Cluster registered after all; kept")
+                }
+                Err(e) => {
+                    tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed")
+                }
             }
         }
     });

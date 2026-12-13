@@ -923,8 +923,10 @@ impl Db {
 
     /// A pending data plane the Quark Cluster couldn't make. It keeps its row
     /// so the welcome page can say so, and stops counting as starting.
-    pub async fn fail_data_plane(&self, id: &str) -> anyhow::Result<()> {
-        self.conn()
+    /// `false` when it wasn't pending any more: its core registered after all.
+    pub async fn fail_data_plane(&self, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
             .await?
             .execute(
                 "UPDATE data_planes SET status = 'failed', registration_hash = NULL
@@ -932,7 +934,7 @@ impl Db {
                 &[&id],
             )
             .await?;
-        Ok(())
+        Ok(n == 1)
     }
 
     pub async fn delete_data_plane(&self, id: &str) -> anyhow::Result<()> {
