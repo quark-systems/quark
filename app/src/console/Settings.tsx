@@ -7,11 +7,17 @@ import { api, type AgentPolicy, type CloudOrg, type OrgGitHub } from "./api";
 import { Button, StatePill } from "./parts";
 
 /** The agents a Cluster can run, and what each way of signing in is called for it. */
-export const AGENTS: { harness: string; name: string; subscription: string; apiKey: string }[] = [
-  { harness: "claude-code", name: "Claude Code", subscription: "Claude subscription", apiKey: "Anthropic API key" },
+/**
+ * The agents an org chooses among, with the names of their two ways in. `onCluster` is how each signs
+ * in on a Quark Cluster today, from the harness manifests: Claude Code takes a token from a subscription
+ * (`host_token_command`), IBM Bob and Kiro take an API key (`key_env`); the rest can't add an account
+ * there yet. A policy can still be set ahead of that.
+ */
+export const AGENTS: { harness: string; name: string; subscription: string; apiKey: string; onCluster?: { subscription?: boolean; api_key?: boolean } }[] = [
+  { harness: "claude-code", name: "Claude Code", subscription: "Claude subscription", apiKey: "Anthropic API key", onCluster: { subscription: true } },
   { harness: "codex", name: "Codex", subscription: "ChatGPT sign-in", apiKey: "OpenAI API key" },
-  { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key" },
-  { harness: "bob", name: "IBM Bob", subscription: "IBMid", apiKey: "Bob API key" },
+  { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key", onCluster: { api_key: true } },
+  { harness: "bob", name: "IBM Bob", subscription: "IBMid", apiKey: "Bob API key", onCluster: { api_key: true } },
   { harness: "gemini", name: "Gemini CLI", subscription: "Google sign-in", apiKey: "Gemini API key" },
   { harness: "cursor-agent", name: "Cursor", subscription: "Cursor sign-in", apiKey: "Cursor API key" },
   { harness: "opencode", name: "OpenCode", subscription: "Provider sign-in", apiKey: "Provider API key" },
@@ -97,6 +103,7 @@ export function Settings({ org }: { org: CloudOrg }) {
                     <input type="checkbox" checked={p.allowed && p[field]} disabled={!admin || busy || !p.allowed || !policies}
                       onChange={(e) => setPolicy({ ...p, [field]: e.target.checked })} />
                     <span>{label}</span>
+                    {!a.onCluster?.[field] && <span className="ink-3 small" title="People can't sign in this way on a Cluster yet">not on Clusters yet</span>}
                   </label>
                 );
                 return (
@@ -120,7 +127,7 @@ export function Settings({ org }: { org: CloudOrg }) {
             </tbody>
           </table>
         </div>
-        {admin && <span className="small ink-3">An allowed agent keeps at least one way to sign in. Changes reach each Cluster the next time someone connects an agent.</span>}
+        {admin && <span className="small ink-3">An allowed agent keeps at least one way to sign in. Each Cluster picks up a change within five minutes and refuses what it no longer allows.</span>}
       </Section>
 
       <Section title="Sign-in" sub="How people sign in and how long a session lasts.">

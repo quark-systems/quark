@@ -71,6 +71,7 @@ form{margin:0;width:100%}
 .field{width:100%;height:38px;padding:0 12px;border:1px solid var(--line-control);border-radius:8px;background:var(--bg-field);
 color:var(--ink);font:500 15px/1 var(--font-mono);letter-spacing:.12em;text-align:center;text-transform:uppercase}
 .field:focus{outline:2px solid var(--action);outline-offset:1px}
+.field.text{font:400 14px/1 var(--font-sans);letter-spacing:0;text-align:left;text-transform:none}
 .linkish{background:none;border:0;padding:0;font:inherit;color:var(--link);cursor:pointer;text-decoration:underline}
 "#;
 
@@ -126,7 +127,7 @@ fn test_person_form(login: Option<&str>) -> String {
     format!(
         r#"<form class="divider" method="get" action="/auth/web/test" data-testid="test-person">
 <p class="small muted">Testing on this machine: sign in as a made-up person, such as someone you invited.</p>
-<div class="row"><input class="field" name="login" placeholder="dana" value="{}" pattern="[A-Za-z0-9-]{{1,39}}" spellcheck="false" aria-label="Test person's name" required>
+<div class="row"><input class="field text" name="login" placeholder="dana" value="{}" pattern="[A-Za-z0-9\-]{{1,39}}" spellcheck="false" aria-label="Test person's name" required>
 <button class="button" type="submit">Sign in as a test person</button></div></form>"#,
         escape(login.unwrap_or(""))
     )

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { waysFor } from "./accounts";
 import { addable, availabilityMeta, dispositionText, placeText, proposedDispositions, usageText, groupByHarness, loginHint, parsePools, poolsFor, POOL_RE, quotaCls, quotaText, whereText } from "./accounts";
 import type { Account, AccountQuota, AccountReference, HarnessInfo } from "./api";
 
@@ -67,6 +68,29 @@ describe("single-account and key harnesses", () => {
     const kiro = harness("kiro", "Kiro CLI", null);
     expect(addable([harness("claude-code", "Claude Code", "CLAUDE_CONFIG_DIR"), bob, kiro]).map((h) => h.id))
       .toEqual(["claude-code", "bob"]);
+  });
+  it("offers each agent the ways it signs in here, less what the org leaves out", () => {
+    const claude = { ...harness("claude-code", "Claude Code", "CLAUDE_CONFIG_DIR"), host_token_command: "claude setup-token" };
+    const bob = { ...harness("bob", "IBM Bob", null), key_env: "BOB_API_KEY" };
+    const codex = harness("codex", "Codex", null);
+    const here = { cloud: false, keychain: true, policies: [] };
+    const cluster = { ...here, cloud: true };
+    expect(waysFor(claude, here)).toEqual(["subscription"]);
+    expect(waysFor(bob, here)).toEqual(["api_key"]);
+    expect(waysFor(codex, cluster)).toEqual([]);
+    // On a Cluster a directory is no way in, a token is.
+    expect(waysFor({ ...claude, host_token_command: null }, cluster)).toEqual([]);
+    expect(waysFor(claude, cluster)).toEqual(["subscription"]);
+    // Keys need somewhere to keep them.
+    expect(waysFor(bob, { ...cluster, keychain: false })).toEqual([]);
+    // The org's choices.
+    const policies = [
+      { harness: "claude-code", allowed: true, subscription: false, api_key: true },
+      { harness: "bob", allowed: false, subscription: true, api_key: true },
+    ];
+    expect(waysFor(claude, { ...cluster, policies })).toEqual([]);
+    expect(waysFor(bob, { ...cluster, policies })).toEqual([]);
+    expect(waysFor(bob, { ...cluster, policies: [{ ...policies[1], allowed: true, api_key: true }] })).toEqual(["api_key"]);
   });
   it("says where each login is", () => {
     expect(whereText({ ...account("acc_1", "bob"), config_dir: null, api_key: true, team_id: "t-7" }))

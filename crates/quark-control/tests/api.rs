@@ -1512,6 +1512,38 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     let core_agents = format!("/v1/data-planes/{dp}/org-agents");
     let (s, v, _) = call(&r, "GET", &core_agents, Some(&ct), None).await;
     assert_eq!((s, v), (StatusCode::OK, json!({"agents": []})));
+    // The org's agent policies reach its core, and no other core.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/codex"),
+        Some(at),
+        Some(json!({"allowed": false, "subscription": false, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{dp}/agent-policies"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["policies"],
+        json!([{"harness": "codex", "allowed": false, "subscription": false, "api_key": false}])
+    );
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{dp}/agent-policies"),
+        Some("not-the-token"),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
     for (kind, key, want) in [
         ("openai", "sk-long-enough", StatusCode::NOT_FOUND),
         ("anthropic", "short", StatusCode::BAD_REQUEST),

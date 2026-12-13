@@ -8,15 +8,42 @@ use quark_systems::{
     AccountDisposition, ApplyAccountChange, CreateAccount, ErrorBody, PlanAccountChange,
     SetAccountKey, UpdateAccount,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use utoipa::IntoParams;
+use utoipa::{IntoParams, ToSchema};
 
 use super::{db, ApiError, AppState};
 use crate::account_change::{self, ProjectProfiles};
 use crate::runtime::DaemonRuntime;
 use crate::{classifier, crew_dispatch, project_repo};
+
+/// Refuse what the org's agent policies don't allow ([`crate::agent_policies`]).
+fn ensure_allowed(harness: &str, way: crate::agent_policies::Way) -> Result<(), ApiError> {
+    crate::agent_policies::check(&crate::agent_policies::all(), harness, way)
+        .map_err(|m| ApiError::new(StatusCode::FORBIDDEN, "not_allowed_by_org", m))
+}
+
+/// The org's agent policies: which agents its people may use and the ways
+/// they may sign in to each. None off a Quark Cluster, where every agent is
+/// allowed either way.
+#[utoipa::path(
+    get,
+    path = "/v1/agent-policies",
+    tag = "accounts",
+    responses((status = 200, body = AgentPolicies))
+)]
+pub async fn agent_policies() -> Json<AgentPolicies> {
+    Json(AgentPolicies {
+        policies: crate::agent_policies::all(),
+    })
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub struct AgentPolicies {
+    /// Agents not listed are allowed either way.
+    pub policies: Vec<crate::agent_policies::AgentPolicy>,
+}
 
 fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
     if !rt.capabilities.keychain {
@@ -97,11 +124,20 @@ pub async fn create(
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
-    if input
+    let keyed = input
         .api_key
         .as_deref()
-        .is_some_and(|k| !k.trim().is_empty())
-    {
+        .is_some_and(|k| !k.trim().is_empty());
+    use crate::agent_policies::Way;
+    ensure_allowed(
+        &input.harness,
+        if keyed {
+            Way::ApiKey
+        } else {
+            Way::Subscription
+        },
+    )?;
+    if keyed {
         ensure_keychain(&rt)?;
     }
     let account = state.accounts.create(input).await?;
@@ -209,6 +245,8 @@ pub async fn set_key(
     Json(input): Json<SetAccountKey>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_keychain(&rt)?;
+    let harness = state.accounts.get(&id).await?.harness;
+    ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
     let accounts = state.accounts.clone();
     tokio::spawn(async move {
@@ -264,6 +302,8 @@ pub async fn set_host_token(
     Json(input): Json<quark_systems::SetCredential>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_keychain(&rt)?;
+    let harness = state.accounts.get(&id).await?.harness;
+    ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
     Ok(Json(
         state.accounts.set_host_token(&id, &input.token).await?,
     ))
@@ -583,6 +623,7 @@ async fn settle(
         list,
         get,
         create,
+        agent_policies,
         update,
         delete,
         keychain_grant,
@@ -596,6 +637,8 @@ async fn settle(
         enable
     ),
     components(schemas(
+        AgentPolicies,
+        crate::agent_policies::AgentPolicy,
         quark_systems::QuotaState,
         quark_systems::AccountQuotaChanged,
         quark_systems::AccountChanged,
@@ -611,6 +654,7 @@ pub(super) fn router() -> axum::Router<AppState> {
     use axum::routing::{get, post, put};
     axum::Router::new()
         .route("/v1/accounts", get(list).post(create))
+        .route("/v1/agent-policies", get(agent_policies))
         .route(
             "/v1/accounts/{id}",
             get(self::get).patch(update).delete(self::delete),
