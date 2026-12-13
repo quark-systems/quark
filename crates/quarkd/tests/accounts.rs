@@ -1496,17 +1496,49 @@ async fn org_agents_become_placeholder_key_accounts() {
     let service = format!("quark/accounts/{}", ours[0].id);
     assert!(s.secrets.services().contains(&service));
 
+    // No one is signed in to Bob here, so a Bob coordinator with no pool runs
+    // under the org's agent, with its placeholder key.
+    let p = project(&s, "org").await;
+    let lease = s
+        .accounts
+        .lease(
+            &Holder::Coordinator(p),
+            &AgentConfig {
+                harness: "bob".into(),
+                ..agent(None)
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lease.account_id, ours[0].id);
+    assert!(
+        lease
+            .env
+            .iter()
+            .any(|(k, v)| k == "QUARK_SECRET_BOB_API_KEY" && v.contains(&service)),
+        "{:?}",
+        lease.env
+    );
+
     // Asking again changes nothing.
     let changes = quarkd::org_agents::reconcile(&s.accounts, &kinds(&["bob"]))
         .await
         .unwrap();
     assert!(changes.is_empty(), "{changes:?}");
 
-    // The org stops providing Bob: its account goes, the person's stays.
-    quarkd::org_agents::reconcile(&s.accounts, &[])
+    // The org stops providing Bob: the coordinator keeps its account until
+    // its work ends, and asking again neither adds another nor removes it twice.
+    let changes = quarkd::org_agents::reconcile(&s.accounts, &[])
         .await
         .unwrap();
-    assert!(org(&s).await.is_empty());
-    assert!(!s.secrets.services().contains(&service));
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    assert!(changes[0].contains("once idle"), "{changes:?}");
+    let ours = org(&s).await;
+    assert!(ours.len() == 1 && ours[0].removing, "{ours:?}");
+    let changes = quarkd::org_agents::reconcile(&s.accounts, &[])
+        .await
+        .unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
     assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
 }

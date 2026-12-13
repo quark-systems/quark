@@ -23,6 +23,11 @@ pub const LABEL: &str = "Provided by your org";
 /// replaces it with the org's key; anywhere else it signs in to nothing.
 pub const PLACEHOLDER: &str = "quark-org-agent-key-added-at-egress";
 
+/// Whether `a` is an account this module keeps for the org's agent.
+pub fn provided(a: &quark_systems::Account) -> bool {
+    a.label == LABEL && a.api_key && !a.default
+}
+
 /// The harness that uses an org agent of `kind`, for the kinds Quark Cloud
 /// names (quark-control `ORG_AGENT_KINDS`).
 pub fn harness_of(kind: &str) -> Option<&'static str> {
@@ -48,7 +53,7 @@ pub async fn reconcile(accounts: &Accounts, kinds: &[String]) -> anyhow::Result<
     let mut changes = Vec::new();
     let ours = |harness: &str| {
         have.iter()
-            .find(|a| a.label == LABEL && a.api_key && !a.removing && a.harness == harness)
+            .find(|a| provided(a) && !a.removing && a.harness == harness)
     };
     for harness in &wanted {
         if ours(harness).is_some() {
@@ -71,9 +76,10 @@ pub async fn reconcile(accounts: &Accounts, kinds: &[String]) -> anyhow::Result<
             Err(e) => return Err(e.into()),
         }
     }
-    for a in have.iter().filter(|a| {
-        a.label == LABEL && a.api_key && !a.removing && !wanted.contains(&a.harness.as_str())
-    }) {
+    for a in have
+        .iter()
+        .filter(|a| provided(a) && !a.removing && !wanted.contains(&a.harness.as_str()))
+    {
         // Running work keeps it until it finishes.
         if accounts.remove_when_idle(&a.id).await? {
             changes.push(format!("removed {} for {}", a.id, a.harness));
