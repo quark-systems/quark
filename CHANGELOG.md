@@ -10,6 +10,19 @@ page lists every merged pull request.
 
 ### Added
 
+- The console's Settings page: the org's GitHub (link or unlink the Quark GitHub App installation)
+  and which agents people may use, with the ways they may sign in to each (subscription, their own
+  API key). Every developer signs in to an agent as themselves; the org never holds the credential
+  (`GET`/`PUT /v1/orgs/{org}/agent-policies`).
+- A page for each Cluster in the console, with Fleet (its coordinator and worker hosts, awake or
+  asleep), Health (its checks) and Settings, and Put to sleep, Upgrade and Delete for its owner and
+  admins. The Clusters list flags a Cluster on an older image and offers Upgrade all. Quark Cloud
+  asks the Quark Cluster to do it (`POST /v1/orgs/{org}/data-planes/{dp}/suspend`, `…/upgrade`;
+  workspace-gateway `POST /_clusters/<dp>/suspend`, `…/upgrade`, and `current` on `GET`).
+- Test people on a Quark Cloud on this machine (`QUARK_CONTROL_TEST_PEOPLE`, on in kind): sign in as
+  a made-up person beside GitHub, to try invitations and a second developer.
+- In a Cluster, the setup check's Connect GitHub opens Quark Cloud's console settings, where an admin
+  links the org's GitHub.
 - The admin console is Quark Cloud's own web app at `/console/`, across all of an org's Clusters: a
   Clusters page with system health, state from the Quark Cluster (running, asleep, needs
   attention), owner, worker hosts awake, version and last used, with search and filters, new and

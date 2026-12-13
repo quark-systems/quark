@@ -19,6 +19,8 @@ export interface ClusterRow {
   hosts: string;
   used: string;
   version: string;
+  /** On an older image than the Quark Cluster now runs: it can be upgraded. */
+  outdated: boolean;
   /** Why it needs attention, for the banner under the table. */
   problem?: string;
 }
@@ -54,6 +56,7 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
     owner: owner ? owner.name : "—",
     hosts: hostsText(live),
     version: c.version ?? "—",
+    outdated: live?.current === false,
   };
   if (c.status === "pending") {
     return { ...base, state: "queued", stateLabel: "Starting", filter: "running", used: "—", hosts: "Coordinator host" };

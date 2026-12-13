@@ -78,6 +78,10 @@ impl GitHubApp for FakeGitHub {
 }
 
 async fn app() -> Option<axum::Router> {
+    app_with(Arc::new(FakeIdp)).await
+}
+
+async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<axum::Router> {
     let url = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").ok()?;
     let db = Db::connect(&DbConfig {
         url,
@@ -89,7 +93,7 @@ async fn app() -> Option<axum::Router> {
     let app = Arc::new(App {
         db,
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
-        idp: Arc::new(FakeIdp),
+        idp,
         github: Arc::new(FakeGitHub),
         clusters: None,
     });
@@ -1927,4 +1931,177 @@ async fn the_fleet_says_which_clusters_are_awake() {
     .await;
     assert_eq!(s, StatusCode::CREATED, "{made}");
     assert_eq!(made["data_plane"]["created_by"], me["user"]["id"]);
+}
+
+#[tokio::test]
+async fn admins_choose_which_agents_people_sign_in_to_and_how() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let me = sign_in(&r, &person()).await;
+    let token = me["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(token),
+        Some(json!({"name": "Policies"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/agent-policies");
+    // Nothing set: every agent is allowed, either way.
+    let (s, v, _) = call(&r, "GET", &path, Some(token), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["policies"], json!([]));
+    // Subscription only for Claude Code; Codex not allowed.
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("{path}/claude-code"),
+        Some(token),
+        Some(json!({"allowed": true, "subscription": true, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{path}/codex"),
+        Some(token),
+        Some(json!({"allowed": false, "subscription": false, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    // Allowed with no way to sign in is refused, as is a name that isn't an agent's.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{path}/kiro"),
+        Some(token),
+        Some(json!({"allowed": true, "subscription": false, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{path}/Not%20One"),
+        Some(token),
+        Some(json!({"allowed": false, "subscription": false, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, v, _) = call(&r, "GET", &path, Some(token), None).await;
+    assert_eq!(
+        v["policies"],
+        json!([
+            {"harness": "claude-code", "allowed": true, "subscription": true, "api_key": false},
+            {"harness": "codex", "allowed": false, "subscription": false, "api_key": false},
+        ])
+    );
+    // Someone outside the org sees nothing.
+    let other = sign_in(&r, &person()).await;
+    let (s, _, _) = call(&r, "GET", &path, other["access_token"].as_str(), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_test_person_signs_in_beside_github_on_this_machine() {
+    let Some(r) = app_with(Arc::new(quark_control::idp::TestPeople(Arc::new(FakeIdp)))).await
+    else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (_, _, _, page) = browse(&r, "/", &[]).await;
+    assert!(
+        page.contains("Continue with GitHub") && page.contains("Sign in as a test person"),
+        "{page}"
+    );
+    let login = format!("dana-{}", N.fetch_add(1, Ordering::SeqCst));
+    let (s, set, loc, _) = browse(&r, &format!("/auth/web/test?login={login}"), &[]).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let pkce = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_pkce="))
+        .unwrap()
+        .clone();
+    let to = loc.unwrap();
+    assert!(
+        to.starts_with(&format!("{URL}/v1/auth/github/callback?")),
+        "{to}"
+    );
+    let path = to.strip_prefix(URL).unwrap().to_string();
+    let (_, _, back, _) = browse(&r, &path, &[]).await;
+    let code = query(&back.unwrap(), "code").unwrap();
+    let (s, set, _, _) = browse(&r, &format!("/auth/web/done?code={code}"), &[pkce]).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert!(set
+        .iter()
+        .any(|c| c.starts_with("quark_cloud_session=") && c.len() > 20));
+    // A name that can't be a login is refused; without test people there is no such page.
+    let (s, _, _, _) = browse(&r, "/auth/web/test?login=a%20b", &[]).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let plain = app().await.unwrap();
+    let (s, _, _, page) = browse(&plain, "/auth/web/test?login=dana", &[]).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, _, _, page2) = browse(&plain, "/", &[]).await;
+    assert!(!page2.contains("test person"), "{page} {page2}");
+}
+
+#[tokio::test]
+async fn only_a_clusters_owner_or_an_admin_puts_it_to_sleep_or_upgrades_it() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let me = sign_in(&r, &person()).await;
+    let token = me["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(token),
+        Some(json!({"name": "Sleepers"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (_, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(token),
+        Some(json!({"name": "team", "region": "us-east-1"})),
+    )
+    .await;
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let base = format!("/v1/orgs/{org}/data-planes/{dp}");
+    let (s, _, _) = call(&r, "POST", &format!("{base}/explode"), Some(token), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    // Deployed by hand, not on a Quark Cluster Quark Cloud runs: nothing to ask.
+    let (s, v, _) = call(&r, "POST", &format!("{base}/upgrade"), Some(token), None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    // A member who doesn't own it may not.
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(token),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    let other = sign_in(&r, &person()).await;
+    let ot = other["access_token"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(ot),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = call(&r, "POST", &format!("{base}/suspend"), Some(ot), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }

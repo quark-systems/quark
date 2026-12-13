@@ -13,7 +13,7 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" }, { id: "running", label: "Running" }, { id: "asleep", label: "Asleep" }, { id: "attention", label: "Needs attention" },
 ];
 
-export function Clusters({ org }: { org: CloudOrg }) {
+export function Clusters({ org, href, open }: { org: CloudOrg; href: (id: string) => string; open: (id: string) => void }) {
   const [list, setList] = useState<CloudCluster[] | null>(null);
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [fleet, setFleet] = useState<Fleet | null>(null);
@@ -76,7 +76,18 @@ export function Clusters({ org }: { org: CloudOrg }) {
       <header className="c-head">
         <h1 className="title">Clusters</h1>
         {list && <span className="ink-3" data-testid="cluster-summary">{summary(rows)}</span>}
-        {admin && <div className="actions"><Button variant="primary" onClick={() => setMaking(true)} disabled={busy}>New Cluster</Button></div>}
+        {admin && (
+          <div className="actions">
+            {rows.some((r) => r.outdated) && (
+              <Button disabled={busy} onClick={() => {
+                const old = rows.filter((r) => r.outdated);
+                if (window.confirm(`Upgrade ${old.length} Cluster${old.length === 1 ? "" : "s"} to the newest image? Each goes to sleep (anything running stops) and wakes on its next use with its files and projects.`))
+                  void act(() => Promise.all(old.map((r) => api.upgradeCluster(org.id, r.id))));
+              }}>Upgrade all</Button>
+            )}
+            <Button variant="primary" onClick={() => setMaking(true)} disabled={busy}>New Cluster</Button>
+          </div>
+        )}
       </header>
       {making && (
         <form className="c-card" onSubmit={create} aria-label="New Cluster">
@@ -113,13 +124,16 @@ export function Clusters({ org }: { org: CloudOrg }) {
           <tbody>
             {shown.map((r, i) => (
               <tr key={r.id} className={i === 0 && r.state === "busy" ? "on" : undefined} data-testid="cluster">
-                <td title={r.id}><span className="name">{r.name}</span><div className="small ink-4">{r.kind}</div></td>
+                <td title={r.id}>
+                  <a className="name" href={href(r.id)} onClick={(e) => { if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return; e.preventDefault(); open(r.id); }}>{r.name}</a>
+                  <div className="small ink-4">{r.kind}</div>
+                </td>
                 <td><StatePill state={r.state} label={r.stateLabel} /></td>
                 <td className="ink-2">{r.owner}</td>
                 <td className="ink-2" title={r.hosts}>{r.hosts}</td>
                 <td className="ink-2">—</td>
                 <td className="ink-3">{r.used}</td>
-                <td><span className="mono-id ink-2">{r.version}</span></td>
+                <td><span className="mono-id ink-2">{r.version}</span>{r.outdated && <div className="small" style={{ color: "var(--warn)" }}>Upgrade ready</div>}</td>
                 <td className="ink-3">—</td>
                 {admin && <td className="actions"><Button variant="ghost" small disabled={busy} onClick={() => remove(r.id, r.name)}>Delete</Button></td>}
               </tr>

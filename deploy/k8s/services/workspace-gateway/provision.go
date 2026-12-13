@@ -446,6 +446,15 @@ func (p *ateProvisioner) Upgrade(ctx context.Context, ref actorRef, persona stri
 	return nil
 }
 
+// TemplateName is the template a persona's actors belong on: the one Provision and Upgrade use.
+func (p *ateProvisioner) TemplateName(persona string) (string, error) {
+	tmpl, err := loadProto[ateapi.ActorTemplate](templatePath(p.templateDir, persona))
+	if err != nil {
+		return "", err
+	}
+	return tmpl.GetMetadata().GetName(), nil
+}
+
 func (p *ateProvisioner) Delete(ctx context.Context, ref actorRef) error {
 	c, done, err := p.client()
 	if err != nil {

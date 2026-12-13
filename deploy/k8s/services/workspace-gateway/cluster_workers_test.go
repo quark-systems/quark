@@ -210,3 +210,34 @@ func recv(t *testing.T, ch chan net.Conn) net.Conn {
 }
 
 func quote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"` }
+
+func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	core, w1 := actorRef{"dp-abc", "core"}, actorRef{"dp-abc", "w-w1"}
+	actors.actors[core] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.actors[w1] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	if w := f.do("GET", "/_clusters/dp_abc/suspend", "svc-token", ""); w.Code != 405 {
+		t.Fatalf("GET suspend: %d", w.Code)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/suspend", "", ""); w.Code != 401 {
+		t.Fatalf("no token: %d", w.Code)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/suspend", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("suspend: %d %s", w.Code, w.Body)
+	}
+	if got := actors.suspended; len(got) != 2 || got[0] != w1 || got[1] != core {
+		t.Fatalf("suspended %v, want the worker host then the core", got)
+	}
+	// No upgrader: this Quark Cluster can't upgrade.
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 501 {
+		t.Fatalf("upgrade without an upgrader: %d", w.Code)
+	}
+	up := &fakeUpgrader{done: make(chan struct{}, 4)}
+	f.c.g.upgrader = up
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
+	}
+	if got := strings.Join(up.calls, ","); got != "dp-abc/w-w1 "+workerTemplate+",dp-abc/core "+coreTemplate {
+		t.Fatalf("upgraded %s", got)
+	}
+}

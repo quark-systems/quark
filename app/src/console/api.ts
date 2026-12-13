@@ -8,10 +8,15 @@ export type { CloudCluster, CloudOrg, CloudUser, NewInvitation, OrgInvitation, O
 /** A worker host as the Quark Cluster reports it. */
 export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says about one Cluster right now; `state` null when it didn't answer. */
-export interface LiveCluster { state: string | null; worker_hosts: WorkerHost[] | null }
+/** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
+export interface LiveCluster { state: string | null; current?: boolean | null; worker_hosts: WorkerHost[] | null }
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
+export interface GitHubInstallation { id: number; account: string; kind?: string }
+export interface OrgGitHub { ready: boolean; install_url?: string; installation: GitHubInstallation | null; linkable: GitHubInstallation[] }
+/** Whether the org allows an agent, and how its people may sign in to it. No entry: allowed, either way. */
+export interface AgentPolicy { harness: string; allowed: boolean; subscription: boolean; api_key: boolean }
 
-type Method = "GET" | "POST" | "PATCH" | "DELETE";
+type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
 /** Signed out (the session lapsed): the console sends the browser to sign in again. */
 export class SignedOut extends Error {}
@@ -61,6 +66,14 @@ export const api = {
   clusters: (o: string) => call<{ data_planes: CloudCluster[] }>("GET", `${org(o)}/data-planes`).then((r) => r.data_planes),
   fleet: (o: string) => call<Fleet>("GET", `${org(o)}/fleet`),
   createCluster: (o: string, name: string) => call<{ data_plane: CloudCluster }>("POST", `${org(o)}/data-planes`, { name, region: "cluster" }),
+  github: (o: string) => call<OrgGitHub>("GET", `${org(o)}/github`),
+  linkGitHub: (o: string, installation_id: number) => call<unknown>("PUT", `${org(o)}/github`, { installation_id }),
+  unlinkGitHub: (o: string) => call<null>("DELETE", `${org(o)}/github`),
+  agentPolicies: (o: string) => call<{ policies: AgentPolicy[] }>("GET", `${org(o)}/agent-policies`).then((r) => r.policies),
+  setAgentPolicy: (o: string, p: AgentPolicy) =>
+    call<AgentPolicy>("PUT", `${org(o)}/agent-policies/${encodeURIComponent(p.harness)}`, { allowed: p.allowed, subscription: p.subscription, api_key: p.api_key }),
+  suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),
+  upgradeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/upgrade`),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
 };
 

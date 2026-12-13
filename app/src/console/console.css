@@ -51,6 +51,7 @@ h1, h2, h3, p { margin: 0; }
 
 .c-banner { display: flex; align-items: flex-start; gap: 10px; border: 1px solid var(--danger-line); background: var(--bg-nav); border-radius: var(--radius-lg); padding: 12px 14px; }
 .c-banner .actions { margin-left: auto; display: flex; gap: 8px; flex: none; }
+.c-banner.calm { border-color: var(--line-row); }
 .c-error { border: 1px solid var(--danger-line); border-radius: var(--radius-md); padding: 8px 12px; color: var(--danger-ink); }
 
 .c-card { background: var(--bg-nav); border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 18px; display: flex; flex-direction: column; gap: 12px; }
@@ -92,3 +93,18 @@ select.c-field { padding-right: 6px; }
 .qs-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
 .qs-dot-ok { background: var(--ok); } .qs-dot-warn { background: var(--warn); } .qs-dot-danger { background: var(--danger); }
 .qs-dot-idle { background: var(--idle); } .qs-dot-busy { background: var(--busy); }
+
+.c-check { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--ink-2); cursor: pointer; }
+.c-check input { accent-color: var(--action); width: 14px; height: 14px; margin: 0; }
+.c-check input:disabled + span { color: var(--ink-4); cursor: default; }
+.c-table tr.dim .name { color: var(--ink-3); }
+
+/* One Cluster: tabs, host cards (board "Console: a Cluster's fleet"). */
+.c-tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: -4px 0 4px; }
+.c-tabs button { background: none; border: 0; border-bottom: 2px solid transparent; color: var(--ink-3); font: inherit; font-size: 13px; padding: 8px 12px; cursor: pointer; }
+.c-tabs button[aria-current="page"] { color: var(--ink); border-bottom-color: var(--action); font-weight: 600; }
+.c-hosts { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
+.c-host { display: flex; flex-direction: column; gap: 6px; padding: 14px; border: 1px solid var(--line-row); border-radius: var(--radius-lg); background: var(--bg-raised); min-height: 120px; }
+.c-host.asleep { border-style: dashed; background: transparent; }
+.c-tag { font-size: 11px; padding: 1px 8px; border-radius: var(--radius-pill); border: 1px solid var(--line-control); color: var(--ink-3); }
+.c-tag.ok { color: var(--ok); border-color: var(--ok-line); }

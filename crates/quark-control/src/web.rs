@@ -80,6 +80,42 @@ pub async fn start(State(app): St) -> ApiResult<Response> {
 }
 
 #[derive(Deserialize)]
+pub struct TestPersonQuery {
+    login: String,
+}
+
+/// Signs the browser in as a made-up test person, when this Quark Cloud
+/// allows them (on this machine only): the same sign-in as GitHub's, with
+/// the test person's code in place of GitHub's.
+pub async fn test_person(State(app): St, Query(q): Query<TestPersonQuery>) -> ApiResult<Response> {
+    if !app.idp.test_people() {
+        return Err(ApiError::not_found("page"));
+    }
+    let login = q.login.trim();
+    if !crate::idp::test_login_ok(login) {
+        return Err(ApiError::bad(
+            "a test person's name is letters, digits and -",
+        ));
+    }
+    let verifier = secret::token("pv");
+    let challenge = secret::pkce_challenge(&verifier);
+    let state = api::begin_login_state(&app, &done_url(&app), None, &challenge, "browser").await?;
+    let mut to =
+        url::Url::parse(&api::callback_url(&app)).map_err(|_| ApiError::bad("callback"))?;
+    to.query_pairs_mut()
+        .append_pair("state", &state)
+        .append_pair("code", &crate::idp::test_code(login));
+    Ok((
+        [(
+            header::SET_COOKIE,
+            set_cookie(&app, PKCE_COOKIE, &verifier, "/auth/web", PKCE_TTL_SECS),
+        )],
+        Redirect::to(to.as_str()),
+    )
+        .into_response())
+}
+
+#[derive(Deserialize)]
 pub struct DoneQuery {
     code: Option<String>,
     error: Option<String>,
@@ -218,7 +254,11 @@ pub async fn console(
             "/console/".into()
         };
         let next = set_cookie(&app, NEXT_COOKIE, &back, "/", PKCE_TTL_SECS);
-        return Ok(([(header::SET_COOKIE, next)], pages::sign_in()).into_response());
+        return Ok((
+            [(header::SET_COOKIE, next)],
+            pages::sign_in(app.idp.test_people()),
+        )
+            .into_response());
     }
     match tokio::fs::read(dir.join("console.html")).await {
         Ok(index) => Ok((
@@ -284,7 +324,7 @@ async fn link_own_github(app: &App, org: &str, user_id: &str) {
 /// `/`: the sign-in page, or the person's Cluster, made on their first visit.
 pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     let Some(user_id) = session_user(&app, &headers).await? else {
-        return Ok(pages::sign_in().into_response());
+        return Ok(pages::sign_in(app.idp.test_people()).into_response());
     };
     let user = app
         .db
@@ -514,6 +554,7 @@ pub async fn invitation(
         people,
         github,
         agents: &agents,
+        test_people: app.idp.test_people(),
     });
     if me.is_none() {
         let back = set_cookie(

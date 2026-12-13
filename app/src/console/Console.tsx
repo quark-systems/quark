@@ -5,9 +5,11 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Icon, type IconName } from "../ui/Icon";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
 import { Mark } from "./parts";
-import { pageHref, readRoute, type Page } from "./route";
+import { ClusterPage } from "./ClusterPage";
+import { clusterHref, pageHref, readRoute, type Page } from "./route";
 import { Clusters } from "./Clusters";
 import { People } from "./People";
+import { Settings } from "./Settings";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "projects", label: "Projects", icon: "repository" },
@@ -17,10 +19,9 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "settings", label: "Settings", icon: "shield-check" },
 ];
 
-const LATER: Record<"projects" | "tools" | "settings", string> = {
+const LATER: Record<"projects" | "tools", string> = {
   projects: "Every project in the org's Clusters, with who works on it. Coming next.",
   tools: "The tools catalog: what agents in the org's Clusters may use. Coming with phase 7.",
-  settings: "The org's rules (Clusters per person, sizes, sleep), sign-in, agents for everyone, and usage. Coming next.",
 };
 
 export function Console() {
@@ -42,7 +43,11 @@ export function Console() {
 
   const go = useCallback((page: Page, org: string | null) => {
     history.pushState(null, "", pageHref(page, org));
-    setRoute({ page, org });
+    setRoute({ page, org, cluster: null });
+  }, []);
+  const openCluster = useCallback((id: string, org: string | null) => {
+    history.pushState(null, "", clusterHref(id, org));
+    setRoute(readRoute());
   }, []);
   const link = (page: Page, org: string | null) => ({
     href: pageHref(page, org),
@@ -55,7 +60,9 @@ export function Console() {
 
   const orgs = me?.orgs ?? [];
   const org = orgs.find((o) => o.id === route.org) ?? orgs.find((o) => o.role === "admin") ?? orgs[0];
-  useEffect(() => { document.title = `${NAV.find((n) => n.page === route.page)?.label ?? "Console"} · Quark Cloud`; }, [route.page]);
+  useEffect(() => {
+    if (!route.cluster) document.title = `${NAV.find((n) => n.page === route.page)?.label ?? "Console"} · Quark Cloud`;
+  }, [route.page, route.cluster]);
 
   return (
     <div className="c-shell">
@@ -79,9 +86,15 @@ export function Console() {
         {err && <div className="c-error" role="alert">{err}</div>}
         {!me && !err && <p className="ink-3">Loading…</p>}
         {me && !org && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
-        {me && org && route.page === "clusters" && <Clusters key={org.id} org={org} />}
+        {me && org && route.page === "clusters" && !route.cluster && (
+          <Clusters key={org.id} org={org} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+        )}
+        {me && org && route.page === "clusters" && route.cluster && (
+          <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
+        )}
         {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
-        {me && org && (route.page === "projects" || route.page === "tools" || route.page === "settings") && (
+        {me && org && route.page === "settings" && <Settings key={org.id} org={org} />}
+        {me && org && (route.page === "projects" || route.page === "tools") && (
           <>
             <header className="c-head"><h1 className="title">{NAV.find((n) => n.page === route.page)!.label}</h1></header>
             <p className="ink-3" style={{ maxWidth: 640 }}>{LATER[route.page]}</p>

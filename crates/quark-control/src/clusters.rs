@@ -46,10 +46,39 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<(u16, serde_json::Value)> {
         anyhow::bail!("this Quark Cluster runs no worker hosts")
     }
-    /// The Cluster's core as the Quark Cluster sees it: `running`,
-    /// `suspended` (asleep), …, or `None` when it has no such Cluster.
-    async fn state(&self, _data_plane: &str) -> anyhow::Result<Option<String>> {
+    /// The Cluster's core as the Quark Cluster sees it, or `None` when it has
+    /// no such Cluster.
+    async fn state(&self, _data_plane: &str) -> anyhow::Result<Option<ClusterState>> {
         anyhow::bail!("this Quark Cluster reports no state")
+    }
+    /// Asks the Quark Cluster to do `action` to the Cluster: `suspend` (put it
+    /// to sleep) or `upgrade` (move it to the newest image).
+    async fn act(&self, _data_plane: &str, _action: ClusterAction) -> anyhow::Result<()> {
+        anyhow::bail!("this Quark Cluster can't do that")
+    }
+}
+
+/// What the Quark Cluster says about a Cluster's core.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ClusterState {
+    /// `running`, `suspended` (asleep), …
+    pub state: String,
+    /// Whether it runs the newest image; `None` when that can't be told.
+    pub current: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterAction {
+    Suspend,
+    Upgrade,
+}
+
+impl ClusterAction {
+    fn path(self) -> &'static str {
+        match self {
+            ClusterAction::Suspend => "suspend",
+            ClusterAction::Upgrade => "upgrade",
+        }
     }
 }
 
@@ -119,7 +148,7 @@ impl Clusters for Gateway {
         Ok(())
     }
 
-    async fn state(&self, data_plane: &str) -> anyhow::Result<Option<String>> {
+    async fn state(&self, data_plane: &str) -> anyhow::Result<Option<ClusterState>> {
         let res = self
             .http
             .get(self.at(data_plane))
@@ -136,7 +165,27 @@ impl Clusters for Gateway {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         let v: serde_json::Value = res.json().await.context("reading the Cluster's state")?;
-        Ok(v["state"].as_str().map(str::to_string))
+        Ok(v["state"].as_str().map(|s| ClusterState {
+            state: s.to_string(),
+            current: v["current"].as_bool(),
+        }))
+    }
+
+    async fn act(&self, data_plane: &str, action: ClusterAction) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .post(format!("{}/{}", self.at(data_plane), action.path()))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
+            let v: serde_json::Value = res.json().await.unwrap_or_default();
+            let why = v["error"]["message"].as_str().unwrap_or("");
+            anyhow::bail!("the Quark Cluster answered {status}: {why}");
+        }
+        Ok(())
     }
 
     fn is_cluster(&self, token: &str) -> bool {
