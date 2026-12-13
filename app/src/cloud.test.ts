@@ -18,6 +18,7 @@ describe("clusterState", () => {
   const now = Date.parse("2026-12-13T12:00:00Z");
   it("is Starting until the core registers", () => {
     expect(clusterState({ status: "pending", last_seen: null }, now).word).toBe("Starting");
+    expect(clusterState({ status: "failed", last_seen: null }, now).word).toBe("Couldn't start");
   });
   it("is Running with a recent heartbeat", () => {
     expect(clusterState({ status: "active", last_seen: "2026-12-13T11:59:30Z" }, now).word).toBe("Running");

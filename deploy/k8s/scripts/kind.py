@@ -537,6 +537,66 @@ def registry_digest(repo: str, tag: str) -> str | None:
         return None
 
 
+# Repos whose images every kind-up builds afresh: workspace images are 10-12 GB a build, so their old copies are removed
+# once nothing uses them (prune_images), or a few deploys fill the VM's disk.
+BUILT_REPOS = ("workspace/", "quark-cloud/", "platform/")
+BUILD_CACHE_LIMIT = os.environ.get("QUARK_K8S_BUILD_CACHE") or "30gb"
+
+
+def images_in_use() -> set[str]:
+    """Every local-registry image a pod, actor template or the gateway's own templates names, as repo:tag or
+    repo@digest: an actor on any template, even one `migrate` hasn't moved yet, keeps its image."""
+    texts = [run(kc("get", "pods", "-A", "-o", "json"), capture=True)]
+    texts.append(run(kc("-n", "agent-system", "get", "configmaps", "-o", "json"), capture=True))
+    texts.append(
+        run([str(ATE), "--context", CONTEXT, "get", "actor-templates", "-A", "-o", "json"], capture=True)
+    )
+    pattern = re.compile(
+        rf"(?:{re.escape(REGISTRY)}|kind-registry:5000)/([a-z0-9._/-]+(?:@sha256:[0-9a-f]{{64}}|:[\w.-]+))"
+    )
+    return {m for t in texts for m in pattern.findall(t)}
+
+
+def prune_images(env: dict) -> None:
+    """Removes the images earlier kind-ups built that nothing uses any more: their tags in the local registry (then
+    its garbage collection), their copies in Docker, and build cache past BUILD_CACHE_LIMIT."""
+    used = images_in_use()
+    used_digests = {u.split("@", 1)[1] for u in used if "@" in u}
+    gone = []
+    with urllib.request.urlopen(f"http://{REGISTRY}/v2/_catalog?n=1000", timeout=10) as r:
+        repos = [x for x in json.load(r).get("repositories", []) if x.startswith(BUILT_REPOS)]
+    for repo in repos:
+        with urllib.request.urlopen(f"http://{REGISTRY}/v2/{repo}/tags/list", timeout=10) as r:
+            tags = json.load(r).get("tags") or []
+        for tag in tags:
+            if f"{repo}:{tag}" in used or registry_digest(repo, tag) in used_digests:
+                continue
+            gone.append((repo, tag))
+    if gone:
+        root = "/var/lib/registry/docker/registry/v2/repositories"
+        paths = [f"{root}/{repo}/_manifests/tags/{tag}" for repo, tag in gone]
+        run(["docker", "exec", "kind-registry", "rm", "-rf", *paths], env=env, capture=True)
+        run(["docker", "exec", "kind-registry", "registry", "garbage-collect", "--delete-untagged",
+             "/etc/distribution/config.yml"], env=env, capture=True)  # fmt: skip
+        run(["docker", "restart", "kind-registry"], env=env, capture=True)  # it caches what it collected
+    local = run(
+        ["docker", "images", "--format", "{{.Repository}}:{{.Tag}}", f"{REGISTRY}/*/*"], env=env, capture=True
+    )
+    stale = [
+        ref
+        for ref in local.split()
+        if ref.removeprefix(f"{REGISTRY}/").startswith(BUILT_REPOS)
+        and ref.removeprefix(f"{REGISTRY}/") not in used
+    ]
+    if stale:
+        out(["docker", "image", "rm", *stale], env=env)
+    out(["docker", "builder", "prune", "--force", "--max-used-space", BUILD_CACHE_LIMIT], env=env)
+    if gone or stale:
+        console.print(
+            f"removed {len(gone)} old image(s) from the local registry and {len(stale)} from Docker"
+        )
+
+
 def source_tag(src: str) -> str:
     """Content hash for a build context (12 hex chars, Go tests excluded)."""
     h = hashlib.sha256()
@@ -1722,6 +1782,7 @@ def main() -> int:
             return 0
         deploy_quark8s(env, a.email, a.groups)
         deploy_cloud(env)
+        prune_images(env)
         console.print(
             f"[green]quark8s is up on {CONTEXT}[/]; `just kind-open` serves it at http://localhost:{OPEN_PORT}"
         )
