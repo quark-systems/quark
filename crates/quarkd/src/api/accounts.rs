@@ -17,7 +17,7 @@ use super::{db, ApiError, AppState};
 use crate::account_change::{self, ProjectProfiles};
 use crate::runtime::DaemonRuntime;
 use crate::{classifier, crew_dispatch, project_repo};
-use quark_auth::{Claims, Role};
+use quark_auth::Claims;
 
 /// The person a signed-in caller is, as an account's owner.
 fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
@@ -32,17 +32,16 @@ fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
     }
 }
 
-/// On a Quark Cluster a member changes only the accounts they added; an
-/// admin, or anyone off a Cluster (no token), changes any.
+/// On a Quark Cluster an agent sign-in is only ever its owner's: they
+/// alone change it. Admins choose which agents are available (the org's
+/// agent policies); they don't add or change anyone's sign-in. Off a
+/// Cluster (no token) the person changes any on their own machine.
 async fn ensure_may_change(
     state: &AppState,
     claims: Option<&Claims>,
     id: &str,
 ) -> Result<(), ApiError> {
     let Some(c) = claims else { return Ok(()) };
-    if c.role == Some(Role::Admin) {
-        return Ok(());
-    }
     let account = state.accounts.get(id).await?;
     if account.owner.as_ref().is_some_and(|o| o.user_id == c.sub) {
         return Ok(());
@@ -50,7 +49,7 @@ async fn ensure_may_change(
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "not_your_account",
-        "only its owner or an admin can change this account",
+        "only the person who added this sign-in can change it",
     ))
 }
 

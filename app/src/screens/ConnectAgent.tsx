@@ -23,7 +23,7 @@ export function ConnectAgent({ harnesses, accounts, policies, keychain }: {
       <h2 className="connect-title">Connect an agent</h2>
       <p className="faint">
         Every agent signs in as you. Your org's admins choose which agents are allowed, and which ways of signing in
-        each one may use. A sign-in you add is yours: only your Projects run under it.
+        each one may use; they never add or change your sign-in. A sign-in you add is yours: only your Projects run under it.
       </p>
       {c.ready.length > 0 && <div className="connect-label">Approved · ready to use</div>}
       {c.ready.map((a) => (

@@ -159,7 +159,8 @@ const RULES: &[Rule] = &[
     // Reads that are POSTs.
     rule(POST, "/v1/terminals/{id}/snapshot", Action::View),
     // Who and what the data plane trusts, and how it runs: admin.
-    // Members add their own agent sign-ins and change only those
+    // Every member adds their own agent sign-ins and changes only those;
+    // admins choose agents in Quark Cloud, not sign-ins
     // (api/accounts.rs `ensure_may_change`).
     rule(W, "/v1/accounts*", Action::Steer),
     rule(W, "/v1/projects/{id}/github-token", Action::Admin),
