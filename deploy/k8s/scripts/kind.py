@@ -707,13 +707,15 @@ TEMPLATES = ROOT / "k8s/workspaces"
 DEFAULT_PERSONA = "base"  # workspace-gateway's, for anyone no rule matches
 DEFAULT_PERSONAS = "quark8s_profile_engineering=engineering"  # QUARK8S_PERSONAS when it is empty
 NOT_ON_KIND = {"bedrock-users"}  # needs bedrock-finops-proxy, which kind doesn't run
-# A Quark Cluster's core (services/workspace-gateway/clusters.go): a template the gateway runs, never a persona.
+# A Quark Cluster's core and worker hosts (services/workspace-gateway/clusters.go, cluster_workers.go): templates the
+# gateway runs, never personas.
 CORE_TEMPLATE = "quark-core"
+CLUSTER_TEMPLATES = (CORE_TEMPLATE, "quark-worker")
 
 
 def personas() -> list[str]:
     found = (m[1] for f in TEMPLATES.iterdir() if (m := re.fullmatch(r"template-([a-z0-9-]+)\.yaml", f.name)))
-    return sorted((set(found) | {"sre"}) - NOT_ON_KIND - {CORE_TEMPLATE})
+    return sorted((set(found) | {"sre"}) - NOT_ON_KIND - set(CLUSTER_TEMPLATES))
 
 
 def persona_rules_problem(rules: str, known: list[str]) -> str | None:
@@ -759,7 +761,7 @@ def kind_template(persona: str, template: dict, images: dict[str, str], version:
 
 def load_templates() -> dict[str, dict]:
     templates = {}
-    for persona in [*personas(), CORE_TEMPLATE]:
+    for persona in [*personas(), *CLUSTER_TEMPLATES]:
         path = TEMPLATES / f"template-{persona}.yaml"
         if persona == "sre" and not path.exists():
             # The first ECR push writes the real digest. Kind substitutes its own digest below.
@@ -1031,15 +1033,19 @@ def gateway_ate_owner() -> None:
 
 
 def workspaces(cores: bool = False) -> list[dict]:
-    """Every user's workspace actors (not the counter demo), and with `cores` each Quark Cluster's core too. A core's
-    egress policy is workspace-gateway's to keep (clusters.go), so only `migrate` asks for them."""
+    """Every user's workspace actors (not the counter demo), and with `cores` each Quark Cluster's core and worker hosts
+    too. Their egress policies are workspace-gateway's to keep (clusters.go), so only `migrate` asks for them."""
     kate = [str(ATE), "--context", CONTEXT]
     actors = json.loads(run([*kate, "get", "actors", "-A", "-o", "json"], capture=True)).get("actors", [])
     return [
         a
         for a in actors
         if a["metadata"]["atespace"].startswith("u-")
-        or (cores and a["metadata"]["atespace"].startswith("dp-") and a["metadata"]["name"] == "core")
+        or (
+            cores
+            and a["metadata"]["atespace"].startswith("dp-")
+            and (a["metadata"]["name"] == "core" or a["metadata"]["name"].startswith("w-"))
+        )
     ]
 
 
@@ -1066,14 +1072,14 @@ def persona_of(actor: dict) -> str | None:
 
 
 def outdated_workspaces() -> list[tuple[dict, dict, str]]:
-    """(actor, the template it should be on, that template's persona) for each workspace or Quark Cluster core on
-    another template: an older image, an edited persona, or a persona that is gone, which becomes the default one."""
+    """(actor, the template it should be on, that template's persona) for each workspace, Quark Cluster core or worker
+    host on another template: an older image, an edited persona, or a persona that is gone, which becomes the default one."""
     templates = deployed_templates()
     found = []
     for a in workspaces(cores=True):
         if not (old := persona_of(a)):
             continue
-        if old == CORE_TEMPLATE and old not in templates:
+        if old in CLUSTER_TEMPLATES and old not in templates:
             continue
         persona = old if old in templates else DEFAULT_PERSONA
         if templates[persona]["metadata"]["name"] != a["actorTemplate"]["name"]:
@@ -1111,7 +1117,7 @@ def migrate() -> None:
     todo = outdated_workspaces()
     for actor, template, persona in todo:
         move_workspace(actor, template)
-        if persona != CORE_TEMPLATE and persona != persona_of(actor):
+        if persona not in CLUSTER_TEMPLATES and persona != persona_of(actor):
             record_persona(actor, persona)
     if not todo:
         console.print("every workspace is up to date")

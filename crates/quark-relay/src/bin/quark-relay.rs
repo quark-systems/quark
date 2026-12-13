@@ -6,11 +6,15 @@
 //! `quark-relay dial [--core HOST:PORT] [--listen-port N] [--token-file P]`:
 //! a cloud node dials its core and serves the relay over that connection
 //! (see `quark_relay::dial`).
+//! `quark-relay accept [--listen ADDR] [--listen-port N]`: a Quark Cluster's
+//! worker host serves the relay over each connection its gateway makes to
+//! ADDR on loopback (see `quark_relay::accept`).
 //! `quark-relay version`: print the version.
 
 const USAGE: &str =
     "usage: quark-relay serve [--listen-port N] | quark-relay dial [--core HOST:PORT] \
-                     [--listen-port N] [--token-file PATH] | quark-relay prepare | \
+                     [--listen-port N] [--token-file PATH] | quark-relay accept [--listen ADDR] \
+                     [--listen-port N] | quark-relay prepare | \
                      quark-relay conversation | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
@@ -79,11 +83,33 @@ async fn main() {
             tracing_subscriber_init();
             quark_relay::dial::run(cfg).await
         }
+        Some("accept") => {
+            let mut listen: std::net::SocketAddr = ([127, 0, 0, 1], 8445).into();
+            let mut port = quark_relay::dial::DEFAULT_LISTEN_PORT;
+            let mut it = args[1..].iter();
+            while let Some(flag) = it.next() {
+                let v = it.next().unwrap_or_else(|| fail());
+                match flag.as_str() {
+                    "--listen" => listen = v.parse().unwrap_or_else(|_| fail()),
+                    "--listen-port" => port = v.parse().unwrap_or_else(|_| fail()),
+                    _ => fail(),
+                }
+            }
+            if !listen.ip().is_loopback() {
+                eprintln!("quark-relay accept: --listen must be a loopback address");
+                std::process::exit(2);
+            }
+            tracing_subscriber_init();
+            if let Err(e) = quark_relay::accept::run(listen, port).await {
+                eprintln!("quark-relay accept: {e}");
+                std::process::exit(1);
+            }
+        }
         _ => fail(),
     }
 }
 
-/// Log to stderr; `dial` runs as a service whose journal keeps it.
+/// Log to stderr; `dial` and `accept` run as services whose logs keep it.
 fn tracing_subscriber_init() {
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)

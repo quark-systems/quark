@@ -8,7 +8,8 @@ package main
 //	PUT    /_clusters/<dp>  {"registration_code": "..."}  Bearer CLUSTER_API_TOKEN
 //	       Create (or find) the core actor and hand it its settings (workspace-pairing /core-config).
 //	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ...}
-//	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN
+//	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too
+//	ANY    /_clusters/<dp>/machines/...  its worker hosts (cluster_workers.go)
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
 //	       access_token on a WebSocket upgrade), or a browser's Quark Cloud session cookie, which is traded with
 //	       Quark Cloud for such a token: checked, prefix stripped, proxied to the core, token included. The core
@@ -97,6 +98,7 @@ type clusters struct {
 	// (CLUSTER_GITHUB_EGRESS), so cores get egress-rules-cluster-github.yaml.
 	githubEgress bool
 	agents       orgAgentStore   // org-provided agents (org_agents.go); nil keeps none
+	workers      *clusterWorkers // worker hosts (cluster_workers.go); nil runs none
 	egressSynced map[string]bool // dp -> its egress policy was put since this gateway started
 }
 
@@ -208,9 +210,16 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "Quark Cloud's token is required")
 		return
 	}
-	dp := strings.TrimPrefix(r.URL.Path, "/_clusters/")
+	dp, sub, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/_clusters/"), "/")
 	if !dataPlaneID.MatchString(dp) {
 		clusterError(w, http.StatusBadRequest, "bad_request", "not a data plane id")
+		return
+	}
+	if sub == "machines" || strings.HasPrefix(sub, "machines/") {
+		c.serveMachines(w, r, dp, strings.TrimPrefix(sub, "machines"))
+		return
+	} else if sub != "" {
+		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
 	}
 	ref := clusterRef(dp)
@@ -248,6 +257,10 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]string{"state": state})
 	case http.MethodDelete:
+		if err := c.deleteWorkers(r.Context(), dp); err != nil {
+			clusterError(w, http.StatusBadGateway, "delete_failed", "its worker hosts: "+err.Error())
+			return
+		}
 		if err := c.g.prov.Delete(r.Context(), ref); err != nil {
 			clusterError(w, http.StatusBadGateway, "delete_failed", err.Error())
 			return

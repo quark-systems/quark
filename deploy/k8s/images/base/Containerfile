@@ -190,7 +190,8 @@ RUN PUPPETEER_SKIP_DOWNLOAD=1 npm install -g --no-fund --no-audit \
 # ---- Quark: quarkd and its web app, from the quark-build stage -------------------------------------------------
 # workspace-entrypoint runs `quarkd serve` with its API on loopback :7380 and its hosted UI and browser API on :8082.
 COPY --from=quark-build /opt/quark /opt/quark
-RUN ln -s /opt/quark/bin/quarkd /usr/local/bin/quarkd
+RUN ln -s /opt/quark/bin/quarkd /usr/local/bin/quarkd \
+ && ln -s /opt/quark/bin/quark-relay /usr/local/bin/quark-relay
 
 # ---- User, config files -----------------------------------------------------
 # Ubuntu 24.04 ships an `ubuntu` user at uid 1000: replace it. /home/dev is

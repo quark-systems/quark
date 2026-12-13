@@ -191,9 +191,9 @@ func (p *ateProvisioner) egressPolicy(ref actorRef, persona string, opts egressO
 	if err != nil {
 		return nil, err
 	}
-	if persona == coreTemplate {
+	if persona == coreTemplate || persona == workerTemplate {
 		// A workspace's credential rules (its user's GitHub token, Bob and Kiro keys) are for u-<id> actors: a Cluster's
-		// core keeps only the open internet from them, and has GitHub rules of its own.
+		// core and worker hosts keep only the open internet from them, and have GitHub and org agent rules of their own.
 		open := pol.Rules[:0]
 		for _, r := range pol.Rules {
 			if r.GetHttps() == nil {

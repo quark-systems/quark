@@ -130,6 +130,11 @@ if [ "${QUARK_ROLE:-}" = core ]; then
   # Quark's worker API stays on loopback :7380; people reach the core through the gateway with Quark Cloud tokens.
   quarkd serve --role core --hosted-listen 127.0.0.1:8082 --web-dir /opt/quark/web \
     --secrets-key-file "$core_dir/secrets-key" --registration-code-file "$core_dir/registration-code" "$@" &
+elif [ "${QUARK_ROLE:-}" = worker ]; then
+  # A Quark Cluster's worker host (template quark-worker). Only the relay runs: the core starts its workers through
+  # it. Actors can't dial out, so workspace-gateway joins it to the core (cluster_workers.go) through workspace-pairing,
+  # whose bridge reaches it on loopback :8445. Workers reach Quark through the relay's port, QUARK_RELAY_PORT.
+  quark-relay accept --listen 127.0.0.1:8445 --listen-port "${QUARK_RELAY_PORT:-47311}" &
 else
   # Workspace gateway authenticates requests before forwarding to :8080.
   # VSCodium and Quark's hosted listener only accept connections on loopback.

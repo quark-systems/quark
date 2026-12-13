@@ -42,6 +42,7 @@ TEMPLATES = {
         "template-bedrock-users.yaml",
         "template-engineering.yaml",
         "template-quark-core.yaml",
+        "template-quark-worker.yaml",
     ],
     "workspace/sre": ["template-sre.yaml"],
 }

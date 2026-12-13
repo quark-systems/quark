@@ -13,6 +13,7 @@
 //! [`client::PING_DEAD`] is over, and quarkd starts a new one. Sessions on
 //! the machine live in tmux and outlast any link.
 
+pub mod accept;
 pub mod client;
 pub mod conversation;
 pub mod dial;

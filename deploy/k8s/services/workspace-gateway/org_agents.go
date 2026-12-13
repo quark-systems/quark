@@ -229,8 +229,8 @@ func (c *clusters) manageOrgAgent(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// resyncCore puts a core's egress policy again after its org's agents changed. quarkd learns the kinds from Quark
-// Cloud, which keeps which kinds an org provides (never the keys).
+// resyncCore puts the egress policies of a core and its worker hosts again after its org's agents changed. quarkd
+// learns the kinds from Quark Cloud, which keeps which kinds an org provides (never the keys).
 func (c *clusters) resyncCore(ctx context.Context, dp string) {
 	opts, err := c.coreEgress(ctx, dp)
 	if err == nil {
@@ -238,6 +238,23 @@ func (c *clusters) resyncCore(ctx context.Context, dp string) {
 	}
 	if err != nil {
 		slog.Warn("cluster egress policy", "dp", dp, "err", err)
+		return
+	}
+	if c.workers == nil {
+		return
+	}
+	actors, err := c.workers.actors.ListActors(ctx, clusterRef(dp).atespace)
+	if err != nil {
+		slog.Warn("cluster worker hosts", "dp", dp, "err", err)
+		return
+	}
+	for _, a := range actors {
+		if name := a.GetMetadata().GetName(); strings.HasPrefix(name, workerPrefix) {
+			ref := actorRef{atespace: clusterRef(dp).atespace, name: name}
+			if err := c.g.prov.EgressPolicy(ctx, ref, workerTemplate, opts); err != nil {
+				slog.Warn("worker egress policy", "dp", dp, "machine", name, "err", err)
+			}
+		}
 	}
 }
 

@@ -1,0 +1,212 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+)
+
+type fakeWorkerActors struct {
+	mu        sync.Mutex
+	actors    map[actorRef]ateapi.ActorState
+	suspended []actorRef
+}
+
+func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	st, ok := f.actors[ref]
+	if !ok {
+		return nil, status.Error(codes.NotFound, "no actor")
+	}
+	return &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name, Uid: "uid-" + ref.name},
+		Status: &ateapi.ActorStatus{State: st}}, nil
+}
+
+func (f *fakeWorkerActors) Suspend(_ context.Context, ref actorRef) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.suspended = append(f.suspended, ref)
+	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	return nil
+}
+
+func (f *fakeWorkerActors) ListActors(_ context.Context, atespace string) ([]*ateapi.Actor, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []*ateapi.Actor
+	for ref, st := range f.actors {
+		if ref.atespace == atespace {
+			out = append(out, &ateapi.Actor{Metadata: &ateapi.ResourceMetadata{Atespace: ref.atespace, Name: ref.name},
+				Status: &ateapi.ActorStatus{State: st}})
+		}
+	}
+	return out, nil
+}
+
+// pipes stands in for workspace-pairing's bridges: each dial hands the test the other end.
+type pipes struct {
+	mu     sync.Mutex
+	worker chan net.Conn
+	core   chan net.Conn
+	dials  map[actorRef]int
+	ports  map[actorRef]int
+	refuse int // worker dials to refuse first (a worker still booting)
+}
+
+func newPipes() *pipes {
+	return &pipes{worker: make(chan net.Conn, 4), core: make(chan net.Conn, 4), dials: map[actorRef]int{}, ports: map[actorRef]int{}}
+}
+
+func (p *pipes) dial(_ context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
+	p.mu.Lock()
+	p.dials[ref]++
+	p.ports[ref] = port
+	if ref.name != coreActor && p.refuse > 0 {
+		p.refuse--
+		p.mu.Unlock()
+		return nil, errors.New("connection refused")
+	}
+	p.mu.Unlock()
+	a, b := net.Pipe()
+	if ref.name == coreActor {
+		p.core <- b
+	} else {
+		p.worker <- b
+	}
+	return a, nil
+}
+
+func newWorkerFixture(t *testing.T) (*clusterFixture, *fakeWorkerActors, *pipes) {
+	t.Helper()
+	f := newClusterFixture(t, 200)
+	actors := &fakeWorkerActors{actors: map[actorRef]ateapi.ActorState{}}
+	p := newPipes()
+	f.c.workers = &clusterWorkers{actors: actors, bridge: p.dial, links: map[actorRef]*workerLink{}}
+	return f, actors, p
+}
+
+func TestClusterMachinesNeedTheClusterToken(t *testing.T) {
+	f, _, _ := newWorkerFixture(t)
+	if w := f.do("GET", "/_clusters/dp_abc/machines", "", ""); w.Code != 401 {
+		t.Fatalf("no token: %d", w.Code)
+	}
+	if w := f.do("GET", "/_clusters/dp_abc/machines", "svc-token", ""); w.Code != 200 || strings.TrimSpace(w.Body.String()) != "[]" {
+		t.Fatalf("empty list: %d %s", w.Code, w.Body)
+	}
+	for _, bad := range []string{"core/x", "-a", "A", "a_b", strings.Repeat("a", 41), "a/link/x"} {
+		if w := f.do("GET", "/_clusters/dp_abc/machines/"+bad, "svc-token", ""); w.Code != 400 && w.Code != 405 {
+			t.Errorf("machine %q: %d", bad, w.Code)
+		}
+	}
+	if w := f.do("GET", "/_clusters/dp_abc/other", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("other path: %d", w.Code)
+	}
+}
+
+func TestClusterMachineLifecycle(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	if w := f.do("GET", "/_clusters/dp_abc/machines/w1", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("absent: %d", w.Code)
+	}
+	actors.actors[actorRef{"dp-abc", "w-w1"}] = ateapi.ActorState_ACTOR_STATE_RUNNING // what Provision leaves
+	w := f.do("PUT", "/_clusters/dp_abc/machines/w1", "svc-token", "")
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"state":"running"`) || !strings.Contains(w.Body.String(), `"id":"uid-w-w1"`) {
+		t.Fatalf("create: %d %s", w.Code, w.Body)
+	}
+	if got := f.prov.provision; len(got) != 1 || got[0] != (actorRef{"dp-abc", "w-w1"}) || f.prov.personas[0] != workerTemplate {
+		t.Fatalf("provisioned %v %v", got, f.prov.personas)
+	}
+	actors.actors[actorRef{"dp-abc", "core"}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	if w := f.do("GET", "/_clusters/dp_abc/machines", "svc-token", ""); w.Code != 200 || strings.Contains(w.Body.String(), `"core"`) ||
+		!strings.Contains(w.Body.String(), `"name":"w1"`) {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", ""); w.Code != 204 || len(actors.suspended) != 1 {
+		t.Fatalf("suspend: %d %v", w.Code, actors.suspended)
+	}
+	// Deleting the Cluster takes its worker hosts too.
+	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if got := f.prov.deleted; len(got) != 2 || got[0] != (actorRef{"dp-abc", "w-w1"}) || got[1] != (actorRef{"dp-abc", "core"}) {
+		t.Fatalf("deleted %v", got)
+	}
+}
+
+func TestClusterMachineLinkJoinsWorkerAndCore(t *testing.T) {
+	f, _, p := newWorkerFixture(t)
+	p.refuse = 1 // the worker's relay isn't listening yet at the first try
+	knock := `{"protocol":1,"instance":"w1","nonce":"n"}`
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/link", "svc-token", `{"knock":"a\nb"}`); w.Code != 400 {
+		t.Fatalf("two lines: %d", w.Code)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/link", "svc-token", `{"knock":`+quote(knock)+`}`); w.Code != 202 {
+		t.Fatalf("link: %d", w.Code)
+	}
+	worker := recv(t, p.worker)
+	core := recv(t, p.core)
+	in := bufio.NewReader(core)
+	line, _ := in.ReadString('\n')
+	if line != knock+"\n" {
+		t.Fatalf("knock %q", line)
+	}
+	// The answer, and the relay's first frame right behind it in the same write: both reach the worker side as they
+	// should, the answer not.
+	go func() { _, _ = io.WriteString(core, `{"ok":true,"token":"t"}`+"\nHELLO") }()
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(worker, buf); err != nil || string(buf) != "HELLO" {
+		t.Fatalf("worker got %q %v", buf, err)
+	}
+	go func() { _, _ = io.WriteString(worker, "FRAME") }()
+	if _, err := io.ReadFull(in, buf); err != nil || string(buf) != "FRAME" {
+		t.Fatalf("core got %q %v", buf, err)
+	}
+	if p.ports[actorRef{"dp-abc", "w-w1"}] != workerRelayPort || p.ports[actorRef{"dp-abc", "core"}] != coreNodePort {
+		t.Fatalf("ports %v", p.ports)
+	}
+	// A suspend closes the link.
+	f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", "")
+	_ = worker.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := worker.Read(buf); err == nil {
+		t.Fatal("link still open after suspend")
+	}
+}
+
+func TestClusterMachineLinkRefusedClosesBoth(t *testing.T) {
+	f, _, p := newWorkerFixture(t)
+	f.do("POST", "/_clusters/dp_abc/machines/w1/link", "svc-token", `{"knock":"{}"}`)
+	worker := recv(t, p.worker)
+	core := recv(t, p.core)
+	in := bufio.NewReader(core)
+	_, _ = in.ReadString('\n')
+	_, _ = io.WriteString(core, `{"ok":false,"error":"unknown or spent nonce"}`+"\n")
+	_ = worker.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := worker.Read(make([]byte, 1)); err == nil {
+		t.Fatal("worker side open after a refusal")
+	}
+}
+
+func recv(t *testing.T, ch chan net.Conn) net.Conn {
+	t.Helper()
+	select {
+	case c := <-ch:
+		t.Cleanup(func() { _ = c.Close() })
+		return c
+	case <-time.After(10 * time.Second):
+		t.Fatal("no dial")
+		return nil
+	}
+}
+
+func quote(s string) string { return `"` + strings.ReplaceAll(s, `"`, `\"`) + `"` }

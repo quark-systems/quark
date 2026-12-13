@@ -481,6 +481,19 @@ func TestCoreEgressPolicy(t *testing.T) {
 	if m := with.GetMetadata(); m.GetAtespace() != ref.atespace || m.GetName() != actorEgressPolicyName {
 		t.Fatalf("metadata %v", m)
 	}
+	// A worker host gets the core's GitHub rules, but no way to Quark Cloud: it talks only to its core, over the link.
+	worker, err := p.egressPolicy(workerRef("dp_abc", "w1"), workerTemplate, egressOptions{ClusterGitHub: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs := credHosts(worker); !slices.Equal(hs, []string{"api.github.com", "github.com"}) {
+		t.Fatalf("worker credential rules: %v", hs)
+	}
+	for _, r := range worker.GetRules() {
+		if r.GetHttp() != nil {
+			t.Fatalf("worker has a cleartext rule: %v", r)
+		}
+	}
 	// A workspace's policy is unchanged by the option.
 	ws, _ := p.egressPolicy(actorRef{"u-jane", "workspace"}, "base", egressOptions{})
 	ws2, _ := p.egressPolicy(actorRef{"u-jane", "workspace"}, "base", egressOptions{ClusterGitHub: true})

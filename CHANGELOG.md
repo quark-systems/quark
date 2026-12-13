@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- The Quark Cluster can run a Cluster's worker hosts as actors of their own (template
+  `quark-worker`), each made, woken, put to sleep and deleted through the cluster API
+  (`/_clusters/<dp>/machines/<name>`). Actors can't dial out, so the gateway joins a worker host's
+  relay to its core through each actor's workspace-pairing bridge, knocking on the core with the
+  one-time nonce the core gives it. `quark-relay accept` is the worker host's end, and the
+  workspace image now carries `quark-relay`. Deleting a Cluster deletes its worker hosts.
 - An org admin can give the org's Clusters an agent: `PUT /v1/orgs/{org}/agents/{kind}` on Quark
   Cloud takes an Anthropic, IBM Bob or Kiro key. The key goes to the Quark Cluster, which seals it
   and adds it at its egress to the org's Clusters' requests to that provider. Quark Cloud keeps

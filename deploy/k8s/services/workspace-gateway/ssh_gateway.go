@@ -346,19 +346,24 @@ func dialWorkspaceSSH(d *routerDialer, pairPort int) func(context.Context, actor
 }
 
 func dialBridge(ctx context.Context, d *routerDialer, ref actorRef, pairPort int) (io.ReadWriteCloser, error) {
+	return dialBridgePort(ctx, d, ref, pairPort, workspaceSSHPort)
+}
+
+// dialBridgePort reaches loopback port inside an actor through its workspace-pairing (GET /tcp/<port>).
+func dialBridgePort(ctx context.Context, d *routerDialer, ref actorRef, pairPort, port int) (io.ReadWriteCloser, error) {
 	raw, err := d.dialActor(ctx, ref.atespace, ref.name, pairPort)
 	if err != nil {
 		return nil, err
 	}
 	host := upstreamHost(ref.atespace, ref.name, pairPort)
 	cfg := &websocket.Config{Version: websocket.ProtocolVersionHybi13,
-		Location: &url.URL{Scheme: "ws", Host: host, Path: "/tcp/" + strconv.Itoa(workspaceSSHPort)},
+		Location: &url.URL{Scheme: "ws", Host: host, Path: "/tcp/" + strconv.Itoa(port)},
 		Origin:   &url.URL{Scheme: "http", Host: host}}
 	_ = raw.SetDeadline(time.Now().Add(15 * time.Second))
 	ws, err := websocket.NewClient(cfg, raw)
 	if err != nil {
 		_ = raw.Close()
-		return nil, fmt.Errorf("workspace SSH bridge: %w", err)
+		return nil, fmt.Errorf("workspace bridge to :%d: %w", port, err)
 	}
 	_ = raw.SetDeadline(time.Time{})
 	ws.PayloadType = websocket.BinaryFrame
