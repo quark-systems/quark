@@ -10,21 +10,24 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Path, Query, State};
+use axum::extract::{Form, Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{AppendHeaders, Html, IntoResponse, Redirect, Response};
+use axum::response::{AppendHeaders, IntoResponse, Redirect, Response};
 use axum::Json;
 use serde::Deserialize;
 
 use crate::api::{self, ApiError, ApiResult};
 use crate::db::DataPlane;
+use crate::pages;
 use crate::{secret, App, ACCESS_TTL, REFRESH_TTL};
 
 pub const SESSION_COOKIE: &str = "quark_cloud_session";
 const PKCE_COOKIE: &str = "quark_cloud_pkce";
 const PKCE_TTL_SECS: u64 = 600;
 /// An invitation opened before signing in, so sign-in comes back to it.
-const INVITE_COOKIE: &str = "quark_cloud_invite";
+/// Where to go after signing in, when sign-in started from an invitation
+/// link or the device page: a path [`next_ok`] accepts.
+const NEXT_COOKIE: &str = "quark_cloud_next";
 
 type St = State<Arc<App>>;
 
@@ -90,11 +93,7 @@ pub async fn done(
     let clear = set_cookie(&app, PKCE_COOKIE, "", "/auth/web", 0);
     let (Some(code), None, Some(verifier)) = (q.code, q.error, cookie(&headers, PKCE_COOKIE))
     else {
-        return Ok((
-            [(header::SET_COOKIE, clear)],
-            page("Sign-in didn't finish", SIGN_IN_AGAIN),
-        )
-            .into_response());
+        return Ok(([(header::SET_COOKIE, clear)], pages::sign_in_unfinished()).into_response());
     };
     let tokens = api::finish_login(&app, &code, verifier).await?;
     let session = set_cookie(
@@ -104,10 +103,11 @@ pub async fn done(
         "/",
         REFRESH_TTL.as_secs(),
     );
-    // An invitation opened before signing in: back to it, to join.
-    let next = cookie(&headers, INVITE_COOKIE)
-        .filter(|c| invite_code_ok(c))
-        .map_or_else(|| "/".to_string(), |c| format!("/invite/{c}"));
+    // An invitation or the device page opened before signing in: back to it.
+    let next = cookie(&headers, NEXT_COOKIE)
+        .filter(|c| next_ok(c))
+        .unwrap_or("/")
+        .to_string();
     // AppendHeaders: a plain array keeps only the last Set-Cookie.
     Ok((
         AppendHeaders([
@@ -115,7 +115,7 @@ pub async fn done(
             (header::SET_COOKIE, session),
             (
                 header::SET_COOKIE,
-                set_cookie(&app, INVITE_COOKIE, "", "/", 0),
+                set_cookie(&app, NEXT_COOKIE, "", "/", 0),
             ),
         ]),
         Redirect::to(&next),
@@ -123,18 +123,35 @@ pub async fn done(
         .into_response())
 }
 
-pub async fn logout(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
+#[derive(Deserialize)]
+pub struct NextQuery {
+    next: Option<String>,
+}
+
+/// Signs the browser out; `?next=` (an invitation or the device page) is
+/// where it goes after, to sign in as someone else.
+pub async fn logout(
+    State(app): St,
+    headers: HeaderMap,
+    Query(q): Query<NextQuery>,
+) -> ApiResult<Response> {
     if let Some(t) = cookie(&headers, SESSION_COOKIE) {
         app.db.revoke_family_of(&secret::hash(t)).await?;
     }
+    let next = q.next.filter(|n| next_ok(n)).unwrap_or_else(|| "/".into());
     Ok((
         [(
             header::SET_COOKIE,
             set_cookie(&app, SESSION_COOKIE, "", "/", 0),
         )],
-        Redirect::to("/"),
+        Redirect::to(&next),
     )
         .into_response())
+}
+
+/// A path sign-in may return to: an invitation link or the device page.
+fn next_ok(path: &str) -> bool {
+    path == "/device" || path.strip_prefix("/invite/").is_some_and(invite_code_ok)
 }
 
 /// Links the GitHub App's installation on the person's own GitHub account to
@@ -173,7 +190,7 @@ async fn link_own_github(app: &App, org: &str, user_id: &str) {
 /// `/`: the sign-in page, or the person's Cluster, made on their first visit.
 pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     let Some(user_id) = session_user(&app, &headers).await? else {
-        return Ok(page("Quark Cloud", SIGN_IN).into_response());
+        return Ok(pages::sign_in().into_response());
     };
     let user = app
         .db
@@ -201,22 +218,18 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
         return Ok(Redirect::to(&format!("/dp/{}/", dp.id)).into_response());
     }
     if planes.iter().any(|d| d.status == "pending") {
-        return Ok(starting().into_response());
+        return Ok(starting(&user).into_response());
     }
     // A Cluster that couldn't be made waits for the person: making a new one
     // on every refresh of a failing page would pile them up.
     if planes.iter().any(|d| d.status == "failed") {
-        return Ok(page("Quark couldn't start", COULD_NOT_START).into_response());
+        return Ok(pages::could_not_start().into_response());
     }
     if app.clusters.is_none() {
-        return Ok(page(
-            "Quark isn't ready yet",
-            "<p>This Quark Cloud has nowhere to run your projects yet. Ask whoever runs it to finish setting it up.</p>",
-        )
-        .into_response());
+        return Ok(pages::not_ready().into_response());
     }
     start_cluster(&app, &org.id, "Personal").await?;
-    Ok(starting().into_response())
+    Ok(starting(&user).into_response())
 }
 
 /// `POST /start-again`: forget the Clusters that couldn't be made and make a
@@ -263,11 +276,20 @@ pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<D
     tokio::spawn(async move {
         if let Err(e) = clusters.provision(&id, &org, &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
-            if let Err(e) = clusters.delete(&id).await {
-                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
-            }
-            if let Err(e) = app.db.fail_data_plane(&id).await {
-                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed");
+            // Marked first: a make that timed out while its core was
+            // registering left an active Cluster, which must not be undone.
+            match app.db.fail_data_plane(&id).await {
+                Ok(true) => {
+                    if let Err(e) = clusters.delete(&id).await {
+                        tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
+                    }
+                }
+                Ok(false) => {
+                    tracing::info!(data_plane = %id, "the Cluster registered after all; kept")
+                }
+                Err(e) => {
+                    tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed")
+                }
             }
         }
     });
@@ -365,42 +387,119 @@ pub async fn invitation(
         None
     };
     let Some(o) = offer else {
-        return Ok(page(
-            "This invitation can't be used",
-            "<p>It has expired, was withdrawn, or someone already used it. Ask whoever sent it for a new one.</p>",
-        )
-        .into_response());
+        return Ok(pages::invitation_unusable().into_response());
     };
-    let org = escape(&o.org_name);
-    let lead = format!(
-        "<p>{} invited you to <strong>{org}</strong> as {}{}.</p>",
-        escape(&o.invited_by),
-        role_word(o.role),
-        o.login
-            .as_deref()
-            .map(|l| format!(" (for GitHub user {})", escape(l)))
-            .unwrap_or_default(),
-    );
+    let me = match session_user(&app, &headers).await? {
+        Some(id) => app.db.user(&id).await?,
+        None => None,
+    };
+    let people = app.db.members(&o.org_id).await?.len();
+    let github = app.db.org_github(&o.org_id).await?.is_some();
+    let agents: Vec<String> = app
+        .db
+        .org_agents(&o.org_id)
+        .await?
+        .into_iter()
+        .map(|(kind, _)| agent_name(&kind))
+        .collect();
+    let signed_in_as = me
+        .as_ref()
+        .map(|u| u.login.clone().unwrap_or_else(|| u.name.clone()));
+    let html = pages::invitation(&pages::InviteView {
+        code: &code,
+        org: &o.org_name,
+        invited_by: &o.invited_by,
+        role: role_word(o.role),
+        for_login: o.login.as_deref(),
+        signed_in_as: signed_in_as.as_deref(),
+        people,
+        github,
+        agents: &agents,
+    });
+    if me.is_none() {
+        let back = set_cookie(
+            &app,
+            NEXT_COOKIE,
+            &format!("/invite/{code}"),
+            "/",
+            PKCE_TTL_SECS,
+        );
+        return Ok(([(header::SET_COOKIE, back)], html).into_response());
+    }
+    Ok(html.into_response())
+}
+
+/// An org agent's kind as people know it.
+fn agent_name(kind: &str) -> String {
+    match kind {
+        "anthropic" => "Claude Code".into(),
+        "bob" => "Bob".into(),
+        "kiro" => "Kiro".into(),
+        other => other.into(),
+    }
+}
+
+#[derive(Deserialize)]
+pub struct DeviceQuery {
+    code: Option<String>,
+}
+
+/// `/device`: where another device's sign-in is approved, by the code it
+/// shows (`verification_uri`). Signed out, it signs in first and comes back.
+pub async fn device(
+    State(app): St,
+    headers: HeaderMap,
+    Query(q): Query<DeviceQuery>,
+) -> ApiResult<Response> {
+    let code = q.code.unwrap_or_default();
     if session_user(&app, &headers).await?.is_none() {
+        let back = set_cookie(&app, NEXT_COOKIE, "/device", "/", PKCE_TTL_SECS);
         return Ok((
-            [(
-                header::SET_COOKIE,
-                set_cookie(&app, INVITE_COOKIE, &code, "/", PKCE_TTL_SECS),
-            )],
-            page(
-                &format!("Join {org} on Quark Cloud"),
-                &format!("{lead}{SIGN_IN_AGAIN}"),
-            ),
+            [(header::SET_COOKIE, back)],
+            pages::device(&code, None, false),
         )
             .into_response());
     }
-    Ok(page(
-        &format!("Join {org} on Quark Cloud"),
-        &format!(
-            r#"{lead}<form method="post" action="/invite/{code}"><button class="button" type="submit">Join {org}</button></form>"#
-        ),
-    )
-    .into_response())
+    Ok(pages::device(&code, None, true).into_response())
+}
+
+#[derive(Deserialize)]
+pub struct DeviceForm {
+    code: String,
+}
+
+/// `POST /device`: signs the waiting device in as the signed-in person.
+pub async fn approve_device(
+    State(app): St,
+    headers: HeaderMap,
+    Form(f): Form<DeviceForm>,
+) -> ApiResult<Response> {
+    if !same_origin(&app, &headers) {
+        return Err(ApiError::forbidden());
+    }
+    let Some(user_id) = session_user(&app, &headers).await? else {
+        return Ok(Redirect::to("/device").into_response());
+    };
+    let Ok(hash) = api::user_code_hash(&f.code) else {
+        return Ok(pages::device(
+            &f.code,
+            Some("A code is eight letters, like BCDF-GHJK."),
+            true,
+        )
+        .into_response());
+    };
+    match app.db.approve_device(&hash, &user_id).await? {
+        Some(device) => {
+            tracing::info!(user = %user_id, device = %device, "device sign-in approved");
+            Ok(pages::device_done(&device).into_response())
+        }
+        None => Ok(pages::device(
+            &f.code,
+            Some("That code isn't waiting to sign in. It may have expired: ask the device for a new one."),
+            true,
+        )
+        .into_response()),
+    }
 }
 
 /// `POST /invite/<code>`: the signed-in person joins the invitation's org.
@@ -420,14 +519,14 @@ pub async fn join(
         .user(&user_id)
         .await?
         .ok_or_else(|| ApiError::unauthorized("no such user"))?;
-    match app.db.accept_invitation(&secret::hash(&code), &user).await? {
+    match app
+        .db
+        .accept_invitation(&secret::hash(&code), &user)
+        .await?
+    {
         crate::db::Accept::Joined { .. } => Ok(Redirect::to("/").into_response()),
         crate::db::Accept::Unknown => Ok(Redirect::to(&format!("/invite/{code}")).into_response()),
-        crate::db::Accept::NotForYou => Ok(page(
-            "This invitation is for someone else",
-            "<p>It names a different GitHub account. Sign in as that account, or ask for an invitation of your own.</p>",
-        )
-        .into_response()),
+        crate::db::Accept::NotForYou => Ok(pages::invitation_not_for_you().into_response()),
     }
 }
 
@@ -439,44 +538,14 @@ fn role_word(r: quark_auth::Role) -> &'static str {
     }
 }
 
-/// Text for an HTML page.
-fn escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&#39;")
-}
-
-fn starting() -> impl IntoResponse {
+/// The page while the person's first Cluster is made: it reloads itself.
+fn starting(user: &crate::db::User) -> impl IntoResponse {
+    let who = user.login.as_deref().unwrap_or(&user.name);
     (
         StatusCode::OK,
         [(header::REFRESH, "3")],
-        page(
-            "Getting Quark ready",
-            "<p>Quark is getting ready for your first project. This page moves on by itself in a minute or two.</p>",
-        ),
+        pages::getting_ready(who),
     )
-}
-
-const COULD_NOT_START: &str = r#"<p>Something went wrong while getting Quark ready. Nothing of yours was lost.</p>
-<form method="post" action="/start-again"><button class="button" type="submit">Try again</button></form>
-<p>If it keeps happening, tell whoever runs this Quark Cloud.</p>"#;
-const SIGN_IN: &str = r#"<p>Agents for your projects, in the cloud.</p>
-<p><a class="button" href="/auth/web/start">Sign in with GitHub</a></p>"#;
-const SIGN_IN_AGAIN: &str =
-    r#"<p><a class="button" href="/auth/web/start">Sign in with GitHub</a></p>"#;
-
-fn page(title: &str, body: &str) -> Html<String> {
-    Html(format!(
-        r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>{title}</title><style>
-body{{font:16px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#fafaf9;color:#1c1917}}
-main{{max-width:28rem;padding:2rem}}h1{{font-size:1.5rem;margin:0 0 .5rem}}
-.button{{display:inline-block;border:0;font:inherit;cursor:pointer;background:#1c1917;color:#fff;padding:.6rem 1rem;border-radius:.5rem;text-decoration:none}}
-@media (prefers-color-scheme:dark){{body{{background:#1c1917;color:#fafaf9}}.button{{background:#fafaf9;color:#1c1917}}}}
-</style></head><body><main><h1>{title}</h1>{body}</main></body></html>"#
-    ))
 }
 
 #[cfg(test)]

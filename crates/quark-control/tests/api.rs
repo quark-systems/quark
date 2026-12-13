@@ -972,7 +972,7 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     };
     let (s, _, _, body) = browse(&r, "/", &[]).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("Sign in with GitHub"), "{body}");
+    assert!(body.contains("Continue with GitHub"), "{body}");
 
     let who = person();
     let (s, set, loc, _) = browse(&r, "/auth/web/start", &[]).await;
@@ -1044,7 +1044,7 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     let (_, _, _, after) = browse(&r, "/", &[session]).await;
-    assert!(after.contains("Sign in with GitHub"), "{after}");
+    assert!(after.contains("Continue with GitHub"), "{after}");
 }
 
 /// A browser's `POST` with cookies and an `Origin`; returns the status, the
@@ -1206,7 +1206,7 @@ async fn the_console_works_from_a_browser_and_an_invitation_link_joins_the_org()
     );
     let pending = set
         .iter()
-        .find(|c| c.starts_with("quark_cloud_invite="))
+        .find(|c| c.starts_with("quark_cloud_next="))
         .unwrap()
         .clone();
     let (session, to) = browser_sign_in(&r, &bob, std::slice::from_ref(&pending)).await;
@@ -1749,4 +1749,86 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         .map(|d| d["status"].as_str().unwrap().to_string())
         .collect();
     assert_eq!(statuses, ["failed"]);
+}
+
+async fn form_post(
+    r: &axum::Router,
+    path: &str,
+    cookies: &[String],
+    origin: &str,
+    form: &str,
+) -> (StatusCode, String) {
+    let req = Request::post(path)
+        .header("cookie", cookies.join("; "))
+        .header("origin", origin)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(form.to_string()))
+        .unwrap();
+    let res = r.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+#[tokio::test]
+async fn the_device_page_signs_another_device_in_from_a_browser() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let (_, start, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device",
+        None,
+        Some(json!({"device": "Quark CLI on box"})),
+    )
+    .await;
+    let device_code = start["device_code"].as_str().unwrap().to_string();
+    let user_code = start["user_code"].as_str().unwrap().to_string();
+    assert_eq!(start["verification_uri"], format!("{URL}/device"));
+
+    // Signed out, the page asks for sign-in and remembers to come back.
+    let (s, set, _, body) = browse(&r, "/device", &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(body.contains("Continue with GitHub"), "{body}");
+    let next = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_next="))
+        .unwrap()
+        .clone();
+    let (session, to) = browser_sign_in(&r, &person(), std::slice::from_ref(&next)).await;
+    assert_eq!(to.as_deref(), Some("/device"));
+    let cookies = [session];
+    let (_, _, _, body) = browse(&r, &format!("/device?code={user_code}"), &cookies).await;
+    assert!(body.contains(&format!("value=\"{user_code}\"")), "{body}");
+
+    // Another origin can't approve; a wrong code says so; the right one signs it in.
+    let (s, _) = form_post(
+        &r,
+        "/device",
+        &cookies,
+        "https://evil.example",
+        &format!("code={user_code}"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, body) = form_post(&r, "/device", &cookies, URL, "code=BCDF-GHJB").await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.contains("isn&#39;t waiting") || body.contains("isn't waiting"),
+        "{body}"
+    );
+    let (_, body) = form_post(&r, "/device", &cookies, URL, &format!("code={user_code}")).await;
+    assert!(body.contains("Quark CLI on box is signed in"), "{body}");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/device/token",
+        None,
+        Some(json!({"device_code": device_code})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert!(v["refresh_token"].is_string());
 }

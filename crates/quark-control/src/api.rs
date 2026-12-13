@@ -37,6 +37,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/web/token", post(crate::web::token))
         .route("/v1/auth/web/session", post(crate::web::session_token))
         .route("/start-again", post(crate::web::start_again))
+        .route(
+            "/device",
+            get(crate::web::device).post(crate::web::approve_device),
+        )
         .route("/.well-known/jwks.json", get(jwks))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))
@@ -563,7 +567,7 @@ struct UserCode {
     user_code: String,
 }
 
-fn user_code_hash(typed: &str) -> ApiResult<String> {
+pub(crate) fn user_code_hash(typed: &str) -> ApiResult<String> {
     secret::normalize_user_code(typed)
         .map(|c| secret::hash(&c))
         .ok_or_else(|| ApiError::bad("a code is eight letters, like BCDF-GHJK"))

@@ -11,6 +11,7 @@ pub mod clusters;
 pub mod db;
 pub mod github;
 pub mod idp;
+pub mod pages;
 pub mod secret;
 pub mod web;
 
