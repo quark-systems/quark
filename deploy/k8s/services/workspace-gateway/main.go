@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -303,6 +304,10 @@ func main() {
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
+		cl.workers = &clusterWorkers{actors: prov, links: map[actorRef]*workerLink{},
+			bridge: func(ctx context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
+				return dialBridgePort(ctx, d, ref, pairPort, port)
+			}}
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

@@ -1,6 +1,7 @@
 #!/bin/bash
 # Build Quark (quarkd and its web app) from a git ref and install it under a prefix:
 #   <prefix>/bin/quarkd   the daemon (one binary: the API, the PTY supervisor and the CLI)
+#   <prefix>/bin/quark-relay  the relay a Quark Cluster's worker hosts run (workspace-entrypoint, worker role)
 #   <prefix>/web/         the web app (app/dist), served by `quarkd serve --hosted-listen ... --web-dir <prefix>/web`
 #   <prefix>/COMMIT       <sha> <ref> <repo>, the revision the ref resolved to at build time
 #
@@ -41,7 +42,7 @@ got=${QUARK_COMMIT:-$(git -C "$src" rev-parse --verify HEAD)}
 echo "build-quark: $repo $ref at $got"
 
 # quarkd: --locked so Cargo.lock decides every dependency version.
-( cd "$src" && cargo build --release --locked -p quarkd )
+( cd "$src" && cargo build --release --locked -p quarkd -p quark-relay )
 target=${CARGO_TARGET_DIR:-$src/target}
 
 # Web app: npm ci from package-lock.json; `npm run build` type-checks and bundles into app/dist.
@@ -50,6 +51,7 @@ target=${CARGO_TARGET_DIR:-$src/target}
 rm -rf "${prefix:?}/bin" "${prefix:?}/web"
 install -d "$prefix/bin" "$prefix/web"
 install -m 0755 "$target/release/quarkd" "$prefix/bin/quarkd"
+install -m 0755 "$target/release/quark-relay" "$prefix/bin/quark-relay"
 cp -R "$src/app/dist/." "$prefix/web/"
 [ -s "$prefix/web/index.html" ] || { echo "build-quark: web build produced no index.html" >&2; exit 1; }
 printf '%s %s %s\n' "$got" "$ref" "$repo" >"$prefix/COMMIT"
