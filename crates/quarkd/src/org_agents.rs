@@ -38,12 +38,13 @@ pub fn harness_of(kind: &str) -> Option<&'static str> {
 /// longer provides. Returns the changes made, for the log.
 pub async fn reconcile(accounts: &Accounts, kinds: &[String]) -> anyhow::Result<Vec<String>> {
     let have = accounts.list().await?;
-    // Every installed harness lists its default account: only those get one.
-    let wanted: Vec<&str> = kinds
-        .iter()
-        .filter_map(|k| harness_of(k))
-        .filter(|h| have.iter().any(|a| a.default && a.harness == *h))
-        .collect();
+    // A core lists no default accounts, so ask the harnesses.
+    let mut wanted: Vec<&str> = Vec::new();
+    for h in kinds.iter().filter_map(|k| harness_of(k)) {
+        if accounts.installed(h).await {
+            wanted.push(h);
+        }
+    }
     let mut changes = Vec::new();
     let ours = |harness: &str| {
         have.iter()
