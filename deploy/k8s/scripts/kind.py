@@ -39,7 +39,8 @@ up      1. macOS: starts the Colima profile if it isn't running.
         No AWS. Without a GitHub App, GitHub is off.
 as      Switches dev-sso to another identity (email, groups) for every browser.
 open    Port-forwards http://localhost:8090 to dev-sso until Ctrl-C. QUARK8S_LISTEN=all listens on every address.
-migrate Moves existing workspaces to the image the last `up` deployed. Files are kept; running processes end.
+migrate Moves existing workspaces and Quark Cluster cores to the image the last `up` deployed. Files are kept; running
+        processes end.
 demo    The Substrate gate: upstream's counter demo increments an actor, sync-suspends it to rustfs, resumes it and
         checks its memory survived.
 down    Deletes the kind cluster and stops the Colima VM. --all also deletes the local registry (macOS: the whole VM),
@@ -1009,11 +1010,17 @@ def gateway_ate_owner() -> None:
     run([*kate, "update", "access-policy", "--global", "-f", "-"], capture=True, stdin=yaml.safe_dump(live))
 
 
-def workspaces() -> list[dict]:
-    """Every user's workspace actors (not the counter demo)."""
+def workspaces(cores: bool = False) -> list[dict]:
+    """Every user's workspace actors (not the counter demo), and with `cores` each Quark Cluster's core too. A core's
+    egress policy is workspace-gateway's to keep (clusters.go), so only `migrate` asks for them."""
     kate = [str(ATE), "--context", CONTEXT]
     actors = json.loads(run([*kate, "get", "actors", "-A", "-o", "json"], capture=True)).get("actors", [])
-    return [a for a in actors if a["metadata"]["atespace"].startswith("u-")]
+    return [
+        a
+        for a in actors
+        if a["metadata"]["atespace"].startswith("u-")
+        or (cores and a["metadata"]["atespace"].startswith("dp-") and a["metadata"]["name"] == "core")
+    ]
 
 
 def deployed_templates() -> dict[str, dict]:
@@ -1039,12 +1046,14 @@ def persona_of(actor: dict) -> str | None:
 
 
 def outdated_workspaces() -> list[tuple[dict, dict, str]]:
-    """(actor, the template it should be on, that template's persona) for each workspace on another template: an older
-    image, an edited persona, or a persona that is gone, which becomes the default one."""
+    """(actor, the template it should be on, that template's persona) for each workspace or Quark Cluster core on
+    another template: an older image, an edited persona, or a persona that is gone, which becomes the default one."""
     templates = deployed_templates()
     found = []
-    for a in workspaces():
+    for a in workspaces(cores=True):
         if not (old := persona_of(a)):
+            continue
+        if old == CORE_TEMPLATE and old not in templates:
             continue
         persona = old if old in templates else DEFAULT_PERSONA
         if templates[persona]["metadata"]["name"] != a["actorTemplate"]["name"]:
@@ -1082,7 +1091,7 @@ def migrate() -> None:
     todo = outdated_workspaces()
     for actor, template, persona in todo:
         move_workspace(actor, template)
-        if persona != persona_of(actor):
+        if persona != CORE_TEMPLATE and persona != persona_of(actor):
             record_persona(actor, persona)
     if not todo:
         console.print("every workspace is up to date")
@@ -1207,8 +1216,8 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     )
     if old := outdated_workspaces():
         console.print(
-            f"[yellow]{len(old)} workspace(s) still on an older image. `just kind-migrate` updates them: files are kept, "
-            "but anything running in them stops.[/]"
+            f"[yellow]{len(old)} workspace(s) or Cluster core(s) still on an older image. `just kind-migrate` updates "
+            "them: files are kept, but anything running in them stops.[/]"
         )
 
 

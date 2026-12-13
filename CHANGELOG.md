@@ -54,6 +54,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- `just kind-migrate` moves Quark Clusters' cores to the image the last `kind-up` built, as it does
+  workspaces, so a redeployed Cluster runs the new Quark.
+
 - Quark merges pull requests on GitHub repositories that disallow squash merges (for example a
   rebase-only repository). The guarded merge reads the repository's allowed merge methods and
   picks squash, then a merge commit, then rebase; a `method` on `POST
