@@ -230,7 +230,20 @@ async fn roles_decide_what_a_request_may_change() {
         "{s}"
     );
 
-    // Accounts and credentials too.
+    // Agent sign-ins are each person's own: a viewer adds none, a member
+    // reaches the handler, which lets them change only their own (here
+    // there is no such account).
+    assert_eq!(
+        g.call(
+            "PUT",
+            "/v1/accounts/a1/host-token",
+            Some(&viewer),
+            Some(json!({"token": "x"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
     assert_eq!(
         g.call(
             "PUT",
@@ -240,7 +253,7 @@ async fn roles_decide_what_a_request_may_change() {
         )
         .await
         .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     // Steering is member work; the request reaches the handler.
     let (s, _) = g
