@@ -679,6 +679,42 @@ impl Core {
         Ok(a.agents.into_iter().map(|a| a.kind).collect())
     }
 
+    fn machines_url(&self, rest: &str) -> String {
+        format!(
+            "{}/v1/data-planes/{}/machines{rest}",
+            self.cfg.reach(),
+            self.cfg.data_plane
+        )
+    }
+
+    /// One call about the Cluster's worker hosts; `None` on 404.
+    async fn machines_call(
+        &self,
+        method: Method,
+        rest: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<Option<reqwest::Response>> {
+        let mut req = self
+            .http
+            .request(method, self.machines_url(rest))
+            .bearer_auth(self.core_token()?)
+            // Making or waking an actor waits for it to run.
+            .timeout(Duration::from_secs(300));
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().await.context("reaching Quark Cloud")?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !res.status().is_success() {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            anyhow::bail!("Quark Cloud answered {status}: {}", text.trim());
+        }
+        Ok(Some(res))
+    }
+
     /// Keep an account for each agent the org provides, so its members'
     /// agents start signed in ([`crate::org_agents`]).
     pub fn spawn_org_agents(
@@ -913,6 +949,66 @@ pub async fn serve_public(
         .with_graceful_shutdown(shutdown)
         .await?;
     Ok(())
+}
+
+/// A Quark Cluster's worker hosts, through Quark Cloud
+/// ([`crate::cluster_machines`]).
+#[async_trait::async_trait]
+impl crate::cluster_machines::ClusterApi for Core {
+    async fn machines(&self) -> anyhow::Result<Vec<crate::cluster_machines::MachineInfo>> {
+        match self.machines_call(Method::GET, "", None).await? {
+            Some(r) => Ok(r.json().await?),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    async fn machine(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<Option<crate::cluster_machines::MachineInfo>> {
+        match self
+            .machines_call(Method::GET, &format!("/{name}"), None)
+            .await?
+        {
+            Some(r) => Ok(Some(r.json().await?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn put_machine(
+        &self,
+        name: &str,
+    ) -> anyhow::Result<crate::cluster_machines::MachineInfo> {
+        self.machines_call(Method::PUT, &format!("/{name}"), None)
+            .await?
+            .context("Quark Cloud runs no worker hosts for this Cluster")?
+            .json()
+            .await
+            .map_err(Into::into)
+    }
+
+    async fn suspend_machine(&self, name: &str) -> anyhow::Result<()> {
+        self.machines_call(Method::POST, &format!("/{name}/suspend"), None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn delete_machine(&self, name: &str) -> anyhow::Result<()> {
+        self.machines_call(Method::DELETE, &format!("/{name}"), None)
+            .await
+            .map(|_| ())
+    }
+
+    async fn link_machine(&self, name: &str, knock: &str) -> anyhow::Result<()> {
+        self.machines_call(
+            Method::POST,
+            &format!("/{name}/link"),
+            Some(json!({ "knock": knock })),
+        )
+        .await?
+        .context("Quark Cloud runs no worker hosts for this Cluster")?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]

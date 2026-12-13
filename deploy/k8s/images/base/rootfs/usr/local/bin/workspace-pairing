@@ -86,6 +86,10 @@ def write_core_config(body: object, core_dir: str = CORE_DIR) -> None:
     code = body.get("registration_code")
     if code is not None and (not isinstance(code, str) or not REGISTRATION_CODE.fullmatch(code)):
         raise ValueError("registration_code")
+    hosts, idle = body.get("worker_hosts", 0), body.get("worker_idle_minutes", 0)
+    for field, n, most in (("worker_hosts", hosts, 8), ("worker_idle_minutes", idle, 24 * 60)):
+        if not isinstance(n, int) or isinstance(n, bool) or not 0 <= n <= most:
+            raise ValueError(field)
     os.makedirs(core_dir, mode=0o700, exist_ok=True)
 
     def put(name: str, data: bytes) -> None:
@@ -103,6 +107,12 @@ def write_core_config(body: object, core_dir: str = CORE_DIR) -> None:
         "QUARKD_CONTROL_PLANE_INTERNAL": body["control_plane_internal"],
         "QUARKD_ADDRESS": body["address"],
     }
+    if hosts:
+        # The Cluster's worker hosts do its work; the core only coordinates (quarkd worker_hosts.rs, native_dispatch.rs).
+        env["QUARK_CLUSTER_WORKER_HOSTS"] = str(hosts)
+        env["QUARK_LOCAL_WORKERS"] = "off"
+        if idle:
+            env["QUARK_CLUSTER_WORKER_IDLE_MINUTES"] = str(idle)
     put("core.env", "".join(f"{k}='{v}'\n" for k, v in env.items()).encode())
 # quarkd's loopback API (the hosted UI does not serve /v1/internal). It needs a loopback Host header and
 # rejects requests with a disallowed Origin; http.client sends the first and no Origin.

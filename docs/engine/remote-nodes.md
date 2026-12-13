@@ -89,6 +89,26 @@ Either line is at most 16 KiB and must arrive within 15 s.
 - The link waits in the core's `DialIns` until the machine's worker host takes it. A newer link from the same machine closes an older one that is still waiting.
 - Sessions on the node live in tmux and outlast any link, as on other hosts.
 
+## On a Quark Cluster
+
+Status: built, 2026-12-13. Code: `crates/quarkd/src/cluster_machines.rs`, `crates/quark-relay/src/accept.rs`, `deploy/k8s/services/workspace-gateway/cluster_workers.go`.
+
+A Quark Cluster's core is an actor, and so is each of its worker hosts (`w-<name>` from template `quark-worker`, beside the core in atespace `dp-<id>`). Actors can open no connection out but HTTP(S) through the egress, so a worker host can't dial its core. The Quark Cluster's gateway joins them instead, through each actor's workspace-pairing bridge (`GET /tcp/<port>` reaches a loopback port inside it):
+
+```
+worker host actor                gateway                          core actor
+quark-relay accept :8445  ◀──  dials it (retries while it boots)
+                                 dials the core's node listener ──▶ Gate :8444
+                                 writes the core's own knock    ──▶ check it
+                                                                ◀── answer {ok}
+relay frames              ◀───── copies bytes both ways ───────▶  Link → worker host
+```
+
+- **Backend `cluster`.** The core makes, wakes (`put`), suspends and deletes worker hosts by asking Quark Cloud (`/v1/data-planes/<dp>/machines/<name>`, core token), which passes the call to the gateway (`/_clusters/<dp>/machines/<name>`). It is a dial-in backend whose `link` asks the gateway to join the machine now, with a knock line carrying a fresh nonce; quarkd asks every time it waits for that machine's link, so a link lost to a gateway restart comes back at the next connection attempt. The gateway never redials on its own: a dial through the router would resume a suspended actor.
+- **No address check.** The gateway reaches the core's listener on the core's loopback, so the `Gate` checks no peer address for this backend (`Instances::checks_address`). The nonce is the check: agents on the core can reach that loopback port too, and they never see a nonce, which goes only from the core through Quark Cloud to the gateway.
+- **Settings.** The gateway tells each core how many worker hosts it has (`CLUSTER_WORKER_HOSTS`, default 1, at most 8) and, if set, how long one sits idle before it sleeps (`CLUSTER_WORKER_IDLE_MINUTES`). workspace-pairing writes them into the core's environment, and quarkd adds hosts `worker-host-<n>` on machines `w<n>` unless `hosts.yaml` names some of its own. With worker hosts, the core itself takes no workers (`QUARK_LOCAL_WORKERS=off`): it only coordinates.
+- A live link counts as activity on both actors (workspace-pairing counts bridge traffic), so a linked worker host keeps the core awake. The core puts an idle worker host to sleep, which ends the link.
+
 ## Tests
 
 - `crates/quark-relay/tests/dial.rs` runs the real `quark-relay dial` against a fake metadata service and a fake core. It covers a refusal and redial, a nonce welcome, exec over the link, a token renewal landing in the token file, and a redial with the token instead of the nonce.
@@ -98,4 +118,7 @@ Either line is at most 16 KiB and must arrive within 15 s.
   - knocks from the wrong address or machine are refused without spending the nonce;
   - forged or wrong-kind tokens are refused;
   - nonces survive a restart.
+- `crates/quark-relay/tests/accept.rs` runs the real `quark-relay accept`: each connection is a link, and a newer one ends the older one and gets the same workers' port.
+- `cluster_machines` unit tests: making, waking, sleeping and linking go through the core's Quark Cloud calls; the knock is one line with the core's own nonce for that machine.
+- The gateway's `cluster_workers_test.go`: the machine routes and the link (worker first, knock as given, the answer consumed, bytes after it reach the worker, a suspend or a refusal closes both sides).
 - `ec2` unit tests run against a fake CLI. They check that the nonce never appears on the command line, the tags and instance type, and that waking gives a fresh nonce before `start-instances`.

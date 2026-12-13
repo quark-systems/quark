@@ -93,6 +93,47 @@ const BACKOFF: [Duration; 5] = [
     Duration::from_secs(60),
 ];
 
+/// How many worker hosts a Quark Cluster's core has, as its gateway pushes
+/// it (`workspace-pairing` writes it to the core's environment).
+pub const CLUSTER_WORKER_HOSTS_ENV: &str = "QUARK_CLUSTER_WORKER_HOSTS";
+/// Minutes such a worker host sits idle before it sleeps, if set.
+pub const CLUSTER_WORKER_IDLE_ENV: &str = "QUARK_CLUSTER_WORKER_IDLE_MINUTES";
+/// Most worker hosts a Quark Cluster's core gets this way.
+const MAX_CLUSTER_WORKER_HOSTS: u32 = 8;
+
+/// `file` with the Quark Cluster's worker hosts added, `worker-host-<n>` on
+/// machine `w<n>`, unless it names some of its own.
+fn with_cluster_hosts(mut file: HostsFile, count: Option<&str>, idle: Option<&str>) -> HostsFile {
+    let n = count
+        .and_then(|c| c.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+        .min(MAX_CLUSTER_WORKER_HOSTS);
+    if n == 0
+        || file
+            .hosts
+            .iter()
+            .any(|h| h.backend.as_deref() == Some("cluster"))
+    {
+        return file;
+    }
+    let idle_minutes = idle.and_then(|m| m.trim().parse::<u32>().ok());
+    for i in 1..=n {
+        file.hosts.push(HostConfig {
+            id: HostId::from(format!("worker-host-{i}")),
+            backend: Some("cluster".into()),
+            machine: Some(format!("w{i}")),
+            ssh: None,
+            relay: None,
+            relay_port: RELAY_PORT,
+            projects: Vec::new(),
+            max_workers: 0,
+            cpus: 0,
+            idle_minutes,
+        });
+    }
+    file
+}
+
 /// `<home>/hosts.yaml`.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -318,6 +359,8 @@ pub struct Wiring {
 /// A core's side of dial-in nodes.
 #[derive(Clone)]
 pub struct NodeWiring {
+    /// The core's Quark Cloud, for a Quark Cluster's worker hosts.
+    pub cluster: Option<Arc<dyn crate::cluster_machines::ClusterApi>>,
     /// The core's own signer, which mints node tokens.
     pub issuer: quark_auth::Issuer,
     pub data_plane: String,
@@ -600,6 +643,11 @@ impl WorkerHosts {
     /// hosts file, no hosts.
     pub async fn start(home: &Path, wiring: Wiring) -> anyhow::Result<Self> {
         let (file, backends) = load(home)?;
+        let file = with_cluster_hosts(
+            file,
+            std::env::var(CLUSTER_WORKER_HOSTS_ENV).ok().as_deref(),
+            std::env::var(CLUSTER_WORKER_IDLE_ENV).ok().as_deref(),
+        );
         let local: Arc<dyn Exec> = Arc::new(LocalRuntime::new(crate::host()));
         let boxd: Option<Arc<dyn Backend>> = file
             .hosts
@@ -667,15 +715,57 @@ impl WorkerHosts {
         } else {
             None
         };
+        let cluster: Option<Arc<dyn Backend>> = if file
+            .hosts
+            .iter()
+            .any(|h| h.backend.as_deref() == Some("cluster"))
+        {
+            if ec2.is_some() {
+                bail!("a core's worker hosts are its EC2 nodes or its Quark Cluster's, not both");
+            }
+            let nodes = wiring
+                .nodes
+                .clone()
+                .context("Quark Cluster worker hosts need quarkd to run as a core (--role core)")?;
+            let api = nodes
+                .cluster
+                .clone()
+                .context("Quark Cluster worker hosts need the core's Quark Cloud")?;
+            let enrolments = Arc::new(crate::remote_nodes::Enrolments::open(home)?);
+            let backend = Arc::new(crate::cluster_machines::ClusterMachines::new(
+                api,
+                enrolments.clone(),
+                &nodes.data_plane,
+            ));
+            let waiting = Arc::new(crate::remote_nodes::DialIns::default());
+            let gate = Arc::new(crate::remote_nodes::Gate::new(
+                nodes.issuer.clone(),
+                &nodes.data_plane,
+                enrolments,
+                backend.clone(),
+                waiting.clone(),
+                upstream(wiring.upstream),
+            ));
+            let listener = tokio::net::TcpListener::bind(nodes.listen)
+                .await
+                .with_context(|| format!("binding the node listener {}", nodes.listen))?;
+            tracing::info!(addr = %listener.local_addr()?, "node listener up for the Quark Cluster's worker hosts");
+            tasks.push(tokio::spawn(gate.serve(listener)));
+            dial_ins = Some(waiting);
+            Some(backend as Arc<dyn Backend>)
+        } else {
+            None
+        };
         for h in file.hosts {
             let reach = h.reach()?;
             let backend = match &reach {
                 Reach::Machine { backend, .. } if backend == "boxd" => boxd.clone(),
                 Reach::Machine { backend, .. } if backend == "ec2" => ec2.clone(),
+                Reach::Machine { backend, .. } if backend == "cluster" => cluster.clone(),
                 Reach::Machine { backend, .. } => bail!("host {}: no backend {backend}", h.id),
                 Reach::Ssh(_) => None,
             };
-            let is_ec2 = matches!(&reach, Reach::Machine { backend, .. } if backend == "ec2");
+            let is_ec2 = matches!(&reach, Reach::Machine { backend, .. } if backend == "ec2" || backend == "cluster");
             let host_cpus = h.cpus;
             wiring.sessions.expect_host(h.id.clone());
             wiring.remotes.write().unwrap().insert(h.id.clone());
@@ -983,6 +1073,11 @@ impl Connection {
                     .dial_ins
                     .as_ref()
                     .context("this backend's machines dial in, but no node listener runs")?;
+                // A Quark Cluster's worker host can't dial: its gateway joins
+                // it to us when asked, which is now.
+                b.link(machine)
+                    .await
+                    .with_context(|| format!("linking machine {machine}"))?;
                 let link = waiting
                     .wait(machine, READY_WAIT)
                     .await
@@ -1340,6 +1435,40 @@ mod tests {
 
     fn write(dir: &Path, name: &str, text: &str) {
         std::fs::write(dir.join(name), text).unwrap();
+    }
+
+    #[test]
+    fn a_quark_cluster_core_gets_the_worker_hosts_its_gateway_says() {
+        let none = with_cluster_hosts(HostsFile::default(), None, None);
+        assert!(none.hosts.is_empty());
+        let two = with_cluster_hosts(HostsFile::default(), Some("2"), Some("5"));
+        assert_eq!(two.hosts.len(), 2);
+        let h = &two.hosts[1];
+        assert_eq!(h.id.as_str(), "worker-host-2");
+        assert_eq!(
+            h.reach().unwrap(),
+            Reach::Machine {
+                backend: "cluster".into(),
+                machine: "w2".into()
+            }
+        );
+        assert_eq!(
+            h.idle_after(&h.reach().unwrap()),
+            Some(Duration::from_secs(300))
+        );
+        // At most eight, and junk is none.
+        assert_eq!(
+            with_cluster_hosts(HostsFile::default(), Some("99"), None)
+                .hosts
+                .len(),
+            8
+        );
+        assert!(with_cluster_hosts(HostsFile::default(), Some("x"), None)
+            .hosts
+            .is_empty());
+        // A hosts file that names its own leaves them be.
+        let own = with_cluster_hosts(two.clone(), Some("3"), None);
+        assert_eq!(own.hosts.len(), 2);
     }
 
     #[test]

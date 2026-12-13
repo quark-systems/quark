@@ -358,6 +358,12 @@ func (c *clusters) pushSettings(ctx context.Context, dp, code string) error {
 	if code != "" {
 		body["registration_code"] = code
 	}
+	if c.workers != nil && c.workers.hosts > 0 { // the core runs no workers itself then (workspace-pairing)
+		body["worker_hosts"] = c.workers.hosts
+		if c.workers.idleMinutes > 0 {
+			body["worker_idle_minutes"] = c.workers.idleMinutes
+		}
+	}
 	b, _ := json.Marshal(body)
 	return c.push.CoreConfig(ctx, clusterRef(dp), b)
 }

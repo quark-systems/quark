@@ -72,6 +72,15 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/data-planes/{dp}/github-token", post(github_token))
         .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
+        .route("/v1/data-planes/{dp}/machines", get(core_machines))
+        .route(
+            "/v1/data-planes/{dp}/machines/{name}",
+            get(core_machine).put(core_machine).delete(core_machine),
+        )
+        .route(
+            "/v1/data-planes/{dp}/machines/{name}/{action}",
+            post(core_machine_action),
+        )
         // A data-plane core.
         .route("/v1/data-planes/{dp}/register", post(register))
         .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
@@ -1204,6 +1213,125 @@ async fn core_org_agents(
         return Ok(Json(org_agent_list(Vec::new())));
     }
     Ok(Json(org_agent_list(app.db.org_agents(&d.org_id).await?)))
+}
+
+/// A worker host's name as a core gives it (the Quark Cluster's machineName).
+fn machine_name_ok(name: &str) -> bool {
+    let b = name.as_bytes();
+    !b.is_empty()
+        && b.len() <= 40
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+        && b[0] != b'-'
+        && b[b.len() - 1] != b'-'
+}
+
+/// A Cluster's call about its worker hosts, passed to the Quark Cluster
+/// that runs them (workspace-gateway's cluster_workers.go). Only a Cluster
+/// on the Quark Cluster has any.
+async fn pass_machines(
+    app: &App,
+    headers: &HeaderMap,
+    dp: &str,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) -> ApiResult<Response> {
+    let d = core_caller(app, headers, dp).await?;
+    let clusters = match (&app.clusters, d.region.as_str()) {
+        (Some(c), "cluster") => c,
+        _ => return Err(ApiError::not_found("worker hosts on this data plane")),
+    };
+    let (status, body) = clusters.machines(&d.id, method, path, body).await?;
+    match status {
+        200..=299 if body.is_null() => Ok(StatusCode::from_u16(status)
+            .unwrap_or(StatusCode::NO_CONTENT)
+            .into_response()),
+        200..=299 => Ok((
+            StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+            Json(body),
+        )
+            .into_response()),
+        404 => Err(ApiError::not_found("worker host")),
+        _ => {
+            let message = body
+                .pointer("/error/message")
+                .and_then(|m| m.as_str())
+                .unwrap_or("")
+                .to_string();
+            Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "cluster_error",
+                format!("the Quark Cluster answered {status}: {message}"),
+            ))
+        }
+    }
+}
+
+async fn core_machines(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+) -> ApiResult<Response> {
+    pass_machines(&app, &headers, &dp, "GET", "", None).await
+}
+
+async fn core_machine(
+    State(app): St,
+    method: axum::http::Method,
+    headers: HeaderMap,
+    Path((dp, name)): Path<(String, String)>,
+) -> ApiResult<Response> {
+    if !machine_name_ok(&name) {
+        return Err(ApiError::bad("not a worker host name"));
+    }
+    pass_machines(
+        &app,
+        &headers,
+        &dp,
+        method.as_str(),
+        &format!("/{name}"),
+        None,
+    )
+    .await
+}
+
+#[derive(serde::Deserialize)]
+struct LinkRequest {
+    knock: String,
+}
+
+async fn core_machine_action(
+    State(app): St,
+    headers: HeaderMap,
+    Path((dp, name, action)): Path<(String, String, String)>,
+    body: Option<Json<LinkRequest>>,
+) -> ApiResult<Response> {
+    if !machine_name_ok(&name) {
+        return Err(ApiError::bad("not a worker host name"));
+    }
+    let body = match action.as_str() {
+        "suspend" => None,
+        "link" => {
+            let Some(Json(r)) = body else {
+                return Err(ApiError::bad("expected {\"knock\": ...}"));
+            };
+            if r.knock.is_empty() || r.knock.len() > 4096 || r.knock.contains(['\r', '\n']) {
+                return Err(ApiError::bad("the knock is one line"));
+            }
+            Some(json!({ "knock": r.knock }))
+        }
+        _ => return Err(ApiError::not_found("worker host action")),
+    };
+    pass_machines(
+        &app,
+        &headers,
+        &dp,
+        "POST",
+        &format!("/{name}/{action}"),
+        body,
+    )
+    .await
 }
 
 /// A core's token for its org's installation. Minted per call, never
