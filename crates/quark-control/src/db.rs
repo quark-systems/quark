@@ -781,7 +781,7 @@ impl Db {
             .conn()
             .await?
             .query_opt(
-                "SELECT o.name, i.role, i.login, u.name
+                "SELECT o.name, i.role, i.login, u.name, o.id
                    FROM invitations i JOIN orgs o ON o.id = i.org_id JOIN users u ON u.id = i.created_by
                   WHERE i.code_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()",
                 &[&code_hash],
@@ -789,6 +789,7 @@ impl Db {
             .await?;
         row.map(|r| {
             Ok(Offer {
+                org_id: r.get(4),
                 org_name: r.get(0),
                 role: role_of(&r, 1)?,
                 login: r.get(2),
@@ -1065,6 +1066,7 @@ pub enum MemberChange {
 
 /// What an invitation offers, for its page.
 pub struct Offer {
+    pub org_id: String,
     pub org_name: String,
     pub role: Role,
     pub login: Option<String>,

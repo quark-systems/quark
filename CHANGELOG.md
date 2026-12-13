@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's browser pages follow the Quark Cloud design: sign-in ("Continue with GitHub", and
+  a page for a sign-in that didn't finish), getting ready as setup steps, couldn't start, and an
+  invitation page that says what joining brings (the org's signed-in agents, its GitHub
+  repositories, how many people) with Join, Decline and Switch account. A new `/device` page
+  signs another device in by the code it shows, which the device flow's `verification_uri`
+  already pointed at.
 - `just kind-cloud-github-app` registers Quark Cloud's GitHub App for the local Quark Cluster through GitHub's
   manifest flow and keeps it in `~/.config/quark-cloud/`, so `kind-up` from any checkout signs people in with GitHub.
 - The admin console: an Admin screen in the Quark app for an org's Clusters (state, worker hosts,
