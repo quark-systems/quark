@@ -1623,3 +1623,130 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     )));
     assert_eq!(calls.len(), 5, "{calls:?}");
 }
+
+/// A Quark Cluster that can't make Clusters (its own database is down, say):
+/// every provision fails, and it records what it was asked to take away.
+#[derive(Default)]
+struct BrokenCluster {
+    provisions: AtomicU64,
+    deleted: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl quark_control::clusters::Clusters for BrokenCluster {
+    async fn provision(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+        self.provisions.fetch_add(1, Ordering::SeqCst);
+        anyhow::bail!("the Quark Cluster's database is down")
+    }
+    async fn set_org_agent(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &[String],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete(&self, data_plane: &str) -> anyhow::Result<()> {
+        self.deleted.lock().unwrap().push(data_plane.into());
+        Ok(())
+    }
+    fn is_cluster(&self, _: &str) -> bool {
+        false
+    }
+    fn github_at_egress(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(BrokenCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+    }));
+    let who = person();
+    let (session, _) = browser_sign_in(&r, &who, &[]).await;
+    let cookies = [session];
+
+    // The first visit starts the Personal Cluster; the make fails in the background.
+    let (_, _, _, body) = browse(&r, "/", &cookies).await;
+    assert!(body.contains("Getting Quark ready"), "{body}");
+    let mut failed = String::new();
+    for _ in 0..100 {
+        let (_, _, _, body) = browse(&r, "/", &cookies).await;
+        if body.contains("couldn") {
+            failed = body;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        failed.contains("Try again"),
+        "the failure is shown: {failed}"
+    );
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cluster.deleted.lock().unwrap().len(),
+        1,
+        "what was made is undone"
+    );
+
+    // Refreshing doesn't make more.
+    for _ in 0..3 {
+        let (_, _, _, body) = browse(&r, "/", &cookies).await;
+        assert!(body.contains("Try again"));
+    }
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+
+    // Try again needs the page's own origin, then makes exactly one more.
+    let (s, _, _) = browser_post(&r, "/start-again", &cookies, Some("https://evil.example")).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    let (s, to, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(to.as_deref(), Some("/"));
+    for _ in 0..100 {
+        if cluster.deleted.lock().unwrap().len() == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
+
+    // The failed ones don't show as the person's Clusters any more, beyond the latest.
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap();
+    let (_, list, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        None,
+    )
+    .await;
+    let statuses: Vec<_> = list["data_planes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["status"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(statuses, ["failed"]);
+}

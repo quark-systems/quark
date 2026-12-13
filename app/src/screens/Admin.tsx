@@ -19,6 +19,7 @@ export type AdminSection = "clusters" | "people";
 /** A Cluster's state, from what Quark Cloud knows of it. */
 export function clusterState(c: Pick<CloudCluster, "status" | "last_seen">, now = Date.now()): { word: string; tone: "ok" | "quiet" | "warn" } {
   if (c.status === "pending") return { word: "Starting", tone: "quiet" };
+  if (c.status === "failed") return { word: "Couldn't start", tone: "warn" };
   const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
   if (isFinite(seen) && now - seen < RUNNING_WITHIN_MS) return { word: "Running", tone: "ok" };
   return { word: "Not running", tone: "warn" };
@@ -110,7 +111,7 @@ function Clusters({ org }: { org: CloudOrg }) {
           <h2>Clusters</h2>
           {list && (
             <p className="faint" data-testid="admin-cluster-summary">
-              {list.length} Cluster{list.length === 1 ? "" : "s"} · {count("Running")} running · {count("Not running")} not running{count("Starting") ? ` · ${count("Starting")} starting` : ""}
+              {list.length} Cluster{list.length === 1 ? "" : "s"} · {count("Running")} running · {count("Not running")} not running{count("Starting") ? ` · ${count("Starting")} starting` : ""}{count("Couldn't start") ? ` · ${count("Couldn't start")} couldn't start` : ""}
             </p>
           )}
         </div>

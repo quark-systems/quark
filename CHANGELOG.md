@@ -75,6 +75,13 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Quark Cloud's welcome page no longer makes a new Cluster every few seconds while making one fails (a Quark Cluster
+  whose database is down, say). A Cluster that can't be made is undone on the Quark Cluster and shown as
+  `failed`: the page says so and waits for Try again (`POST /start-again`), and the Admin screen shows
+  "Couldn't start".
+- `just kind-up` removes the images earlier runs built once nothing uses them, and keeps Docker's build cache under
+  30 GB (`QUARK_K8S_BUILD_CACHE`). Workspace images are 10 to 12 GB a build, so a few deploys filled the local VM's
+  disk and stopped Substrate's Postgres.
 - Browser sign-in to Quark Cloud now clears its one-time PKCE cookie. Only the last of its
   Set-Cookie headers was being sent.
 - `just kind-migrate` moves Quark Clusters' cores to the image the last `kind-up` built, as it does

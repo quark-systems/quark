@@ -22,6 +22,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "004_org_agents",
         include_str!("../migrations/004_org_agents.sql"),
     ),
+    (
+        "005_failed_clusters",
+        include_str!("../migrations/005_failed_clusters.sql"),
+    ),
 ];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
@@ -915,6 +919,20 @@ impl Db {
             )
             .await?;
         rows.iter().map(data_plane_of).collect()
+    }
+
+    /// A pending data plane the Quark Cluster couldn't make. It keeps its row
+    /// so the welcome page can say so, and stops counting as starting.
+    pub async fn fail_data_plane(&self, id: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE data_planes SET status = 'failed', registration_hash = NULL
+                  WHERE id = $1 AND status = 'pending'",
+                &[&id],
+            )
+            .await?;
+        Ok(())
     }
 
     pub async fn delete_data_plane(&self, id: &str) -> anyhow::Result<()> {

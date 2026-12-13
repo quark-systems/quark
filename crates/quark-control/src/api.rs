@@ -36,6 +36,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/auth/web/token", post(crate::web::token))
         .route("/v1/auth/web/session", post(crate::web::session_token))
+        .route("/start-again", post(crate::web::start_again))
         .route("/.well-known/jwks.json", get(jwks))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))

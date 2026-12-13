@@ -203,6 +203,11 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     if planes.iter().any(|d| d.status == "pending") {
         return Ok(starting().into_response());
     }
+    // A Cluster that couldn't be made waits for the person: making a new one
+    // on every refresh of a failing page would pile them up.
+    if planes.iter().any(|d| d.status == "failed") {
+        return Ok(page("Quark couldn't start", COULD_NOT_START).into_response());
+    }
     if app.clusters.is_none() {
         return Ok(page(
             "Quark isn't ready yet",
@@ -214,9 +219,37 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     Ok(starting().into_response())
 }
 
+/// `POST /start-again`: forget the Clusters that couldn't be made and make a
+/// new one. Same-origin only, like every browser form here.
+pub async fn start_again(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
+    if !same_origin(&app, &headers) {
+        return Err(ApiError::forbidden());
+    }
+    let Some(user_id) = session_user(&app, &headers).await? else {
+        return Ok(Redirect::to("/").into_response());
+    };
+    if let Some(org) = app.db.orgs_of(&user_id).await?.into_iter().next() {
+        let planes = app.db.data_planes_of(&org.id).await?;
+        if planes
+            .iter()
+            .any(|d| d.status == "active" || d.status == "pending")
+        {
+            return Ok(Redirect::to("/").into_response());
+        }
+        for dp in planes.iter().filter(|d| d.status == "failed") {
+            app.db.delete_data_plane(&dp.id).await?;
+        }
+        if app.clusters.is_some() {
+            start_cluster(&app, &org.id, "Personal").await?;
+        }
+    }
+    Ok(Redirect::to("/").into_response())
+}
+
 /// Creates a Cluster in `org` and has the Quark Cluster make it, in the
 /// background: the data plane is `pending` until its core registers. A make
-/// that fails takes the data plane away again, so the next visit retries.
+/// that fails is undone on the Quark Cluster, as far as it got, and the data
+/// plane is marked `failed`, so nothing retries until the person asks.
 pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<DataPlane> {
     let clusters = app.clusters.clone().ok_or_else(|| {
         ApiError::bad("this Quark Cloud has no Quark Cluster to make Clusters in")
@@ -230,8 +263,11 @@ pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<D
     tokio::spawn(async move {
         if let Err(e) = clusters.provision(&id, &org, &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
-            if let Err(e) = app.db.delete_data_plane(&id).await {
-                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "forgetting the failed Cluster");
+            if let Err(e) = clusters.delete(&id).await {
+                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "undoing the failed Cluster");
+            }
+            if let Err(e) = app.db.fail_data_plane(&id).await {
+                tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "marking the Cluster failed");
             }
         }
     });
@@ -423,6 +459,9 @@ fn starting() -> impl IntoResponse {
     )
 }
 
+const COULD_NOT_START: &str = r#"<p>Something went wrong while getting Quark ready. Nothing of yours was lost.</p>
+<form method="post" action="/start-again"><button class="button" type="submit">Try again</button></form>
+<p>If it keeps happening, tell whoever runs this Quark Cloud.</p>"#;
 const SIGN_IN: &str = r#"<p>Agents for your projects, in the cloud.</p>
 <p><a class="button" href="/auth/web/start">Sign in with GitHub</a></p>"#;
 const SIGN_IN_AGAIN: &str =
@@ -434,7 +473,7 @@ fn page(title: &str, body: &str) -> Html<String> {
 <title>{title}</title><style>
 body{{font:16px/1.5 system-ui,sans-serif;margin:0;display:grid;place-items:center;min-height:100vh;background:#fafaf9;color:#1c1917}}
 main{{max-width:28rem;padding:2rem}}h1{{font-size:1.5rem;margin:0 0 .5rem}}
-.button{{display:inline-block;background:#1c1917;color:#fff;padding:.6rem 1rem;border-radius:.5rem;text-decoration:none}}
+.button{{display:inline-block;border:0;font:inherit;cursor:pointer;background:#1c1917;color:#fff;padding:.6rem 1rem;border-radius:.5rem;text-decoration:none}}
 @media (prefers-color-scheme:dark){{body{{background:#1c1917;color:#fafaf9}}.button{{background:#fafaf9;color:#1c1917}}}}
 </style></head><body><main><h1>{title}</h1>{body}</main></body></html>"#
     ))
