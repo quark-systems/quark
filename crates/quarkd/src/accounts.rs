@@ -950,13 +950,18 @@ impl Accounts {
             (Some(a), _) => a.id.clone(),
             (None, None) => {
                 let id = default_account_id(h.id());
-                // A token account is there to sign agents in: where the default
-                // login isn't known to be signed in (a cloud core, where no one
-                // logs in), a ready one goes first.
+                // A token account, or the org's agent on a Quark Cluster, is there
+                // to sign agents in: where the default login isn't known to be
+                // signed in (a cloud core, where no one logs in), a ready one
+                // goes first.
                 let signed_in = accounts
                     .iter()
                     .any(|a| a.id == id && a.health.state == AuthState::Configured);
-                let token = least_busy(accounts.iter().filter(|a| a.token && ready(a)));
+                let token = least_busy(
+                    accounts
+                        .iter()
+                        .filter(|a| (a.token || crate::org_agents::provided(a)) && ready(a)),
+                );
                 if let (false, Some(a)) = (signed_in, token) {
                     a.id.clone()
                 } else if accounts.iter().any(|a| a.id == id && !a.enabled) {
