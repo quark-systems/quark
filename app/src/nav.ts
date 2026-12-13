@@ -32,6 +32,7 @@ export const ROUTES = {
   hosts: "hosts", // every host: health, telemetry, what runs there, worktree pools
   updates: "updates/:action?", // Quark updates: what's available, install, roll back, settings; `check` checks on open
   setup: "setup", // what this machine still needs before Quark can run a project, with fixes
+  admin: "admin/:org?/:section?", // the admin console: an org's Clusters and people, in Quark Cloud
   catalogue: "catalogue", // the component catalogue: every shared UI part with when to use it
 } as const;
 

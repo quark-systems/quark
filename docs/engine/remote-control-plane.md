@@ -38,6 +38,13 @@ GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an
 
 Tokens, codes and invitations are random 256-bit values, shown once and stored only as hashes.
 
+A browser signs in at `/` with the same flow and keeps the refresh token as an httpOnly session cookie. Two routes use that cookie:
+
+- `POST /v1/auth/web/token {data_plane}`: the gateway trades it for a `user` token for the Cluster the browser opens.
+- `POST /v1/auth/web/session`: the Quark app running in the browser trades it for a 15-minute session token, which it uses to call this API (the admin console). Only a request whose `Origin` is Quark Cloud's own address gets one.
+
+An invitation link is `/invite/<code>`. It shows the org, the role and who sent it. Someone who isn't signed in signs in first and comes back to it. Joining is a same-origin `POST` to the same address.
+
 ## API
 
 | Route | Who |
@@ -50,6 +57,7 @@ Tokens, codes and invitations are random 256-bit values, shown once and stored o
 | `GET /v1/orgs/{org}/members`, `GET …/data-planes` | any member |
 | `PATCH /v1/orgs/{org}/members/{user} {role}`, `DELETE …` | admin (anyone may leave); never leaves an org with no admin |
 | `POST /v1/orgs/{org}/invitations {role, login?}` | admin; the code is shown once, valid 7 days |
+| `GET /v1/orgs/{org}/invitations`, `DELETE …/{id}` | admin: the invitations nobody has used yet (never their codes), and withdrawing one |
 | `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once |
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |

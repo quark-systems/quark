@@ -433,6 +433,7 @@ pub fn run() {
             remote::remote_data_planes,
             remote::remote_token,
             remote::remote_org_github,
+            remote::remote_cloud,
             remote::remote_link_github,
             remote::remote_sign_out,
             remote::remote_device_lookup,

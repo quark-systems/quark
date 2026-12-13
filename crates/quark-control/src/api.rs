@@ -30,7 +30,12 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/auth/web/start", get(crate::web::start))
         .route("/auth/web/done", get(crate::web::done))
         .route("/auth/web/logout", post(crate::web::logout))
+        .route(
+            "/invite/{code}",
+            get(crate::web::invitation).post(crate::web::join),
+        )
         .route("/v1/auth/web/token", post(crate::web::token))
+        .route("/v1/auth/web/session", post(crate::web::session_token))
         .route("/.well-known/jwks.json", get(jwks))
         // Sign-in (anyone).
         .route("/v1/auth/{provider}/start", get(auth_start))
@@ -55,7 +60,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/members/{user}",
             patch(set_member_role).delete(remove_member),
         )
-        .route("/v1/orgs/{org}/invitations", post(create_invitation))
+        .route(
+            "/v1/orgs/{org}/invitations",
+            get(list_invitations).post(create_invitation),
+        )
+        .route("/v1/orgs/{org}/invitations/{id}", delete(revoke_invitation))
         .route(
             "/v1/orgs/{org}/data-planes",
             get(list_data_planes).post(create_data_plane),
@@ -108,7 +117,7 @@ impl ApiError {
     pub(crate) fn unauthorized(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m)
     }
-    fn forbidden() -> Self {
+    pub(crate) fn forbidden() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,
             "forbidden",
@@ -709,6 +718,32 @@ async fn create_invitation(
         Json(json!({"id": id, "code": code, "role": r.role,
                     "expires_at": expires.format(&time::format_description::well_known::Rfc3339).ok()})),
     ))
+}
+
+async fn list_invitations(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    Ok(Json(
+        json!({"invitations": app.db.invitations(&org).await?}),
+    ))
+}
+
+async fn revoke_invitation(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, id)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    if app.db.revoke_invitation(&org, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("invitation"))
+    }
 }
 
 #[derive(Deserialize)]
