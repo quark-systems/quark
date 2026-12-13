@@ -1542,3 +1542,28 @@ async fn org_agents_become_placeholder_key_accounts() {
     assert!(changes.is_empty(), "{changes:?}");
     assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
 }
+
+#[tokio::test]
+async fn an_account_the_orgs_agent_policies_dont_allow_is_refused() {
+    let s = setup();
+    // Only this test names pi, so the policy (kept for the whole process,
+    // as a Cluster's core keeps Quark Cloud's answer) touches no other test.
+    quarkd::agent_policies::set(vec![quarkd::agent_policies::AgentPolicy {
+        harness: "pi".into(),
+        allowed: false,
+        subscription: false,
+        api_key: false,
+    }]);
+    let (status, v) = call(&s.app, "GET", "/v1/agent-policies", None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["policies"][0]["harness"], "pi");
+    let (status, err) = call(
+        &s.app,
+        "POST",
+        "/v1/accounts",
+        Some(json!({"harness": "pi", "config_dir": "/tmp/pi"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
+    assert_eq!(err["error"]["code"], "not_allowed_by_org");
+}

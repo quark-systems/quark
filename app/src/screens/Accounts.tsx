@@ -6,10 +6,10 @@
 // and Quark's proposal for each profile left without an account, applied once confirmed.
 // Quota readings arrive live as `account.quota_changed`.
 import React, { useEffect, useMemo, useState } from "react";
-import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, api, HarnessInfo, NotAvailable, remoteConnection } from "../api";
+import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable, remoteConnection } from "../api";
 import {
-  addable, availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
-  proposedDispositions, quotaCls, quotaText, usageText, whereText,
+  availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
+  proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
 } from "../accounts";
 import { Button, FormError, Select, Toggle } from "../ui";
 import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "../store";
@@ -402,15 +402,22 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
 }
 
 function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
-  // Only harnesses that take more accounts; before /v1/harnesses answers, the ones listed.
+  // On a Quark Cluster, the org's choice of agents and ways to sign in (none elsewhere).
+  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
+  useEffect(() => {
+    if (!remoteConnection()) return;
+    let live = true;
+    void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
+    return () => { live = false; };
+  }, []);
+  // Only harnesses that take more accounts here, and that the org allows; before /v1/harnesses answers, the ones listed.
   const options = useMemo(() => {
-    const multi = addable(harnesses)
-      .filter((h) => keychainEnabled || !(h.key_env && !h.account_env))
-      .filter((h) => !remoteConnection() || !!h.host_token_command);
+    const ways = { cloud: !!remoteConnection(), keychain: keychainEnabled, policies };
+    const multi = harnesses.filter((h) => waysFor(h, ways).length);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
     if (harnesses.length) return [];
     return [...new Set(accounts.map((a) => a.harness))].map((id) => ({ id, name: id, h: undefined }));
-  }, [harnesses, accounts, keychainEnabled]);
+  }, [harnesses, accounts, keychainEnabled, policies]);
   const [harness, setHarness] = useState("");
   const [label, setLabel] = useState("");
   const [dir, setDir] = useState("");
@@ -440,7 +447,13 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   const filled = keyed ? key.trim() !== "" : tokened ? token.trim() !== "" : dir.trim() !== "";
   const canSubmit = !!harness && filled && !badDir && !badKey && !badToken && !badPool && !busy;
   const hint = keyed || tokened ? null : loginHint(current?.h, dir.trim());
-  if (!options.length) return null;
+  if (!options.length) {
+    return policies.length ? (
+      <div className="hint-line" data-testid="no-agent-allowed">
+        Your org allows no agent you can sign in to here. An admin chooses agents in Quark Cloud's console settings.
+      </div>
+    ) : null;
+  }
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -471,8 +484,8 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
         </select>
         <input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Label, e.g. Work" aria-label="Label" />
       </div>
-      {cloud && (
-        <div className="hint-line">No one logs in on a Quark Cluster: each account there is a subscription token.</div>
+      {cloud && tokenable && (
+        <div className="hint-line">No one logs in on a Quark Cluster: you sign in with a token from your own subscription.</div>
       )}
       {tokenable && !cloud && (
         <div className="account-add-row" role="radiogroup" aria-label="Sign in with">
@@ -493,7 +506,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
             placeholder={`${current?.h?.key_env ?? "API key"}`} aria-label="API key" className={badKey ? "invalid" : ""} />
           {badKey && <div className="field-error">An API key has no spaces, quotes or backslashes.</div>}
           <input value={team} onChange={(e) => setTeam(e.target.value)} placeholder="Team ID (only for a general key)" aria-label="Team ID" />
-          <div className="hint-line">The key is kept in your Keychain, never in Quark's database or logs.</div>
+          <div className="hint-line">The key is kept {cloud ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in Quark's database or logs.</div>
         </>
       ) : (
         <>

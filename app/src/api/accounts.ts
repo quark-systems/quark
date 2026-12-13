@@ -99,7 +99,13 @@ export interface UpdateAccount { label?: string | null; pools?: string[] | null 
 /** Payload of `account.quota_changed`. */
 export interface AccountQuotaChanged { account_id: string; harness: string; quota: AccountQuota }
 
+/** The org's choice for one agent on a Quark Cluster (`GET /v1/agent-policies`): whether its people may use it, and how they may sign in. Agents not listed are allowed either way; everyone signs in as themselves. */
+export interface AgentPolicy { harness: string; allowed: boolean; subscription: boolean; api_key: boolean }
+
 export const accountsApi = {
+  /** None off a Quark Cluster, and from a quarkd too old to answer. */
+  agentPolicies: () =>
+    req<{ policies: AgentPolicy[] }>("GET", "/v1/agent-policies").then((r) => r.policies, () => [] as AgentPolicy[]),
   /** Every account per harness; `refresh` reads each account's quota now. */
   accounts: (refresh = false) => req<Account[]>("GET", "/v1/accounts" + (refresh ? "?refresh=true" : "")),
   /** Its quota arrives shortly after as `account.quota_changed`. */

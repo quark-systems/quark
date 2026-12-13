@@ -679,6 +679,30 @@ impl Core {
         Ok(a.agents.into_iter().map(|a| a.kind).collect())
     }
 
+    /// The org's agent policies ([`crate::agent_policies`]); none from an
+    /// older Quark Cloud.
+    pub async fn agent_policies(&self) -> anyhow::Result<Vec<crate::agent_policies::AgentPolicy>> {
+        #[derive(serde::Deserialize)]
+        struct Policies {
+            policies: Vec<crate::agent_policies::AgentPolicy>,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/agent-policies",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        let p: Policies = res.error_for_status()?.json().await?;
+        Ok(p.policies)
+    }
+
     fn machines_url(&self, rest: &str) -> String {
         format!(
             "{}/v1/data-planes/{}/machines{rest}",
@@ -723,7 +747,23 @@ impl Core {
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
-                match self.org_agents().await {
+                // A failed ask keeps the last answer.
+                match self.agent_policies().await {
+                    Ok(p) => crate::agent_policies::set(p),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "asking for the org's agent policies failed")
+                    }
+                }
+                let policies = crate::agent_policies::all();
+                match self.org_agents().await.map(|kinds| {
+                    kinds
+                        .into_iter()
+                        .filter(|k| {
+                            crate::org_agents::harness_of(k)
+                                .is_none_or(|h| crate::agent_policies::allowed(&policies, h))
+                        })
+                        .collect::<Vec<_>>()
+                }) {
                     Ok(kinds) => match crate::org_agents::reconcile(&accounts, &kinds).await {
                         Ok(changes) => {
                             for c in changes {
@@ -758,6 +798,7 @@ impl Core {
                     Ok(Some(t)) => match keep_github(&t, secrets.as_ref(), &mut git_set_up).await {
                         Ok(()) => {
                             crate::credentials::set_core_github(true);
+                            crate::credentials::set_org_github_unlinked(false);
                             tracing::info!(account = %t.account, expires_at = %t.expires_at, "GitHub installation token refreshed");
                             GITHUB_REFRESH
                         }
@@ -768,6 +809,7 @@ impl Core {
                     },
                     Ok(None) => {
                         crate::credentials::set_core_github(false);
+                        crate::credentials::set_org_github_unlinked(true);
                         GITHUB_UNLINKED
                     }
                     Err(e) => {

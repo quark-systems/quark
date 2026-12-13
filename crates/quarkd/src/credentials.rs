@@ -59,6 +59,20 @@ pub fn set_core_github(on: bool) {
     CORE_GITHUB.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+static ORG_GITHUB_UNLINKED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Whether Quark Cloud said this core's org has no GitHub linked: only a
+/// Cluster's core asks, so it is false everywhere else.
+pub fn org_github_unlinked() -> bool {
+    ORG_GITHUB_UNLINKED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set by a Cluster's core from each answer about its org's GitHub.
+pub fn set_org_github_unlinked(unlinked: bool) {
+    ORG_GITHUB_UNLINKED.store(unlinked, std::sync::atomic::Ordering::Relaxed);
+}
+
 static CORE_GIT_IDENTITY: std::sync::RwLock<Option<(String, String)>> =
     std::sync::RwLock::new(None);
 

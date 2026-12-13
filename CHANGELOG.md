@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- A Cluster keeps to the org's agent choices: Add account in the Quark app offers only the agents
+  the org allows and the ways in it allows (on a Cluster, a subscription token for Claude Code, an
+  API key for IBM Bob and Kiro), and quarkd refuses anything else (`GET /v1/agent-policies`; Quark
+  Cloud `GET /v1/data-planes/{dp}/agent-policies`). Settings in the console marks the ways a
+  Cluster can't take yet.
+- In a Cluster whose org hasn't linked GitHub, the setup check says so and opens Quark Cloud's
+  settings, instead of showing GitHub's "egress denied".
+
 - The console's Settings page: the org's GitHub (link or unlink the Quark GitHub App installation)
   and which agents people may use, with the ways they may sign in to each (subscription, their own
   API key). Every developer signs in to an agent as themselves; the org never holds the credential

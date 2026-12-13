@@ -7,6 +7,7 @@
 pub mod account_change;
 pub mod accounts;
 pub mod activity;
+pub mod agent_policies;
 pub mod api;
 pub mod artifacts;
 pub mod backup;

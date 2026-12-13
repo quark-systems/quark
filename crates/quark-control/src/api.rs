@@ -100,6 +100,10 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/data-planes/{dp}/github-token", post(github_token))
         .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
+        .route(
+            "/v1/data-planes/{dp}/agent-policies",
+            get(core_agent_policies),
+        )
         .route("/v1/data-planes/{dp}/machines", get(core_machines))
         .route(
             "/v1/data-planes/{dp}/machines/{name}",
@@ -1434,6 +1438,19 @@ async fn core_org_agents(
         return Ok(Json(org_agent_list(Vec::new())));
     }
     Ok(Json(org_agent_list(app.db.org_agents(&d.org_id).await?)))
+}
+
+/// The org's agent policies, for its core: it refuses an account for an
+/// agent, or a way of signing in to one, the org doesn't allow.
+async fn core_agent_policies(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    Ok(Json(
+        json!({"policies": app.db.agent_policies(&d.org_id).await?}),
+    ))
 }
 
 /// A worker host's name as a core gives it (the Quark Cluster's machineName).

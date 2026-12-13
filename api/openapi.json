@@ -767,6 +767,26 @@
         }
       }
     },
+    "/v1/agent-policies": {
+      "get": {
+        "tags": [
+          "accounts"
+        ],
+        "summary": "The org's agent policies: which agents its people may use and the ways\nthey may sign in to each. None off a Quark Cluster, where every agent is\nallowed either way.",
+        "operationId": "agent_policies",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AgentPolicies"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/artifacts": {
       "get": {
         "tags": [
@@ -11332,6 +11352,49 @@
               "$ref": "#/components/schemas/ConfigIssue"
             },
             "description": "Settings the harness will ignore, e.g. an effort it has no control for."
+          }
+        }
+      },
+      "AgentPolicies": {
+        "type": "object",
+        "required": [
+          "policies"
+        ],
+        "properties": {
+          "policies": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AgentPolicy"
+            },
+            "description": "Agents not listed are allowed either way."
+          }
+        }
+      },
+      "AgentPolicy": {
+        "type": "object",
+        "description": "One agent's policy, as Quark Cloud gives it.",
+        "required": [
+          "harness",
+          "allowed",
+          "subscription",
+          "api_key"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean",
+            "description": "Whether the org's people may use it at all."
+          },
+          "api_key": {
+            "type": "boolean",
+            "description": "Whether they may sign in with their own API key."
+          },
+          "harness": {
+            "type": "string",
+            "description": "The harness id, such as `claude-code`."
+          },
+          "subscription": {
+            "type": "boolean",
+            "description": "Whether they may sign in with a subscription."
           }
         }
       },

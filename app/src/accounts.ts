@@ -1,5 +1,5 @@
 // Accounts screen helpers (quark#23): health and quota labels, grouping and pool parsing.
-import type { Account, AccountDisposition, AccountQuota, AccountReference, AuthState, HarnessInfo, QuotaWindow } from "./api";
+import type { Account, AccountDisposition, AccountQuota, AccountReference, AgentPolicy, AuthState, HarnessInfo, QuotaWindow } from "./api";
 
 export const healthMeta: Record<AuthState, { label: string; cls: string }> = {
   configured: { label: "Logged in", cls: "green" },
@@ -73,6 +73,25 @@ export function poolsFor(accounts: Account[], harness: string): string[] {
 /** Harnesses that take accounts beyond the default: config directories or API keys. */
 export function addable(harnesses: HarnessInfo[]): HarnessInfo[] {
   return harnesses.filter((h) => h.account_env || h.key_env);
+}
+
+/** A way of signing in to an agent: a subscription (a login directory, or a token from it) or the person's own API key. */
+export type SignInWay = "subscription" | "api_key";
+
+/**
+ * The ways `h` takes an added account here, less what the org's agent policies leave out. A harness
+ * whose extra accounts are keys (IBM Bob, Kiro) takes an API key where secrets can be kept; one with
+ * login directories takes a directory on this machine; one with a token command (Claude Code) takes a
+ * token, the only subscription way on a Quark Cluster, where no one logs in.
+ */
+export function waysFor(h: HarnessInfo, o: { cloud: boolean; keychain: boolean; policies: AgentPolicy[] }): SignInWay[] {
+  const p = o.policies.find((x) => x.harness === h.id);
+  if (p && !p.allowed) return [];
+  const ways: SignInWay[] = [];
+  const keyed = o.keychain && !!h.key_env && !h.account_env;
+  if (!keyed && ((!o.cloud && !!h.account_env) || !!h.host_token_command)) ways.push("subscription");
+  if (keyed) ways.push("api_key");
+  return ways.filter((w) => !p || (w === "subscription" ? p.subscription : p.api_key));
 }
 
 /** Where an account's login is, for its row. */

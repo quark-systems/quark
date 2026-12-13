@@ -74,6 +74,7 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `GET /v1/orgs/{org}/github` | any member: the linked installation; for an admin, the installations they may link |
 | `PUT /v1/orgs/{org}/github {installation_id}`, `DELETE …` | admin; only an installation on their own GitHub account or an organization they own |
 | `POST /v1/data-planes/{dp}/github-token` | the core: an hour's token for its org's installation, minted per call and never stored |
+| `GET /v1/data-planes/{dp}/agent-policies` | the core: its org's agent policies. The core asks every five minutes, keeps the last answer (`quarkd::agent_policies`), serves it to the app at `GET /v1/agent-policies`, and refuses with 403 `not_allowed_by_org` an account, key or token the org doesn't allow. Before the first answer, and from an older Quark Cloud (404), every agent is allowed either way |
 
 People outside an org get 404 for it, not 403, so org ids can't be probed. Errors are `{"error": {"code", "message"}}`.
 

@@ -269,10 +269,11 @@ pub async fn check_with(
         None,
         brew_fix("gh"),
     ));
-    checks.push(gh_auth_check(
-        gh_auth.as_ref(),
-        opts.github_connect_url.as_deref(),
-    ));
+    checks.push(if crate::credentials::org_github_unlinked() {
+        org_github_check(opts.github_connect_url.as_deref())
+    } else {
+        gh_auth_check(gh_auth.as_ref(), opts.github_connect_url.as_deref())
+    });
     if !opts.hosted {
         checks.push(github_ssh_check(github_ssh.as_ref(), gh.is_some()));
     }
@@ -421,6 +422,28 @@ fn parse_gh_status(out: &str) -> Option<Vec<GhAccount>> {
             })
             .collect(),
     )
+}
+
+/// On a Cluster whose org has no GitHub linked: the core reaches GitHub
+/// only with the org's installation token, so no one signs in here; an
+/// admin links the org's GitHub once, in Quark Cloud's console.
+fn org_github_check(connect_url: Option<&str>) -> Check {
+    Check {
+        id: "gh_auth".into(),
+        title: "Signed in to GitHub".into(),
+        status: CheckStatus::Missing,
+        required: true,
+        detail: "your org hasn't linked GitHub yet: an admin links it once in Quark Cloud's \
+                 console, and every Cluster in the org gets the org's repositories"
+            .into(),
+        why: "Quark reads and merges pull requests with your org's GitHub App.".into(),
+        fix: connect_url.map(|url| Fix {
+            label: "Open Quark Cloud settings".into(),
+            command: String::new(),
+            runnable: false,
+            url: Some(url.to_string()),
+        }),
+    }
 }
 
 fn gh_auth_check(probe: Option<&GhAuth>, connect_url: Option<&str>) -> Check {
@@ -1150,6 +1173,13 @@ mod tests {
             output: "github.com\n  ✓ Logged in to github.com as matt (keyring)\n".into(),
         };
         let c = gh_auth_check(Some(&GhAuth::Plain(ok)), None);
+        let org = org_github_check(Some("http://cloud/console/settings"));
+        assert_eq!(org.status, CheckStatus::Missing);
+        assert!(org.detail.contains("hasn't linked GitHub"));
+        assert_eq!(
+            org.fix.and_then(|f| f.url).as_deref(),
+            Some("http://cloud/console/settings")
+        );
         assert_eq!(c.status, CheckStatus::Ok);
         assert_eq!(c.detail, "Logged in to github.com as matt (keyring)");
         let c = gh_auth_check(None, None);
