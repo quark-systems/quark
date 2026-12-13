@@ -8,7 +8,7 @@ If it is down, running data planes keep working, and clients holding a valid tok
 
 ## Running it
 
-`quark-control` is one stateless binary over Postgres. On AWS it runs on Fargate behind CloudFront and an internal load balancer, with RDS Postgres ([Quark on AWS](remote-aws.md), `deploy/aws/control/Dockerfile`). On the local Quark Cluster it runs in namespace `quark-cloud` beside a Postgres StatefulSet (`deploy/k8s/k8s/cloud/quark-cloud.yaml`): `just kind-up` builds it from the checkout and keeps its signing key and database password in a Secret, and `just kind-open` serves it at `http://quark.localhost:8091`. Put `QUARK_CLOUD_GITHUB_CLIENT_ID` and `QUARK_CLOUD_GITHUB_CLIENT_SECRET` in `deploy/k8s/.env` (an OAuth app whose callback is `http://quark.localhost:8091/v1/auth/github/callback`) for GitHub sign-in; without them it uses the dev identity, and the port stays on localhost. There, `http://quark.localhost:8091` is the gateway's cluster listener: it serves each Cluster's app at `/dp/<id>/` and sends every other path to quark-control. A browser signs in at `/` (Sign in with GitHub) and keeps an httpOnly session cookie, which the gateway trades with quark-control (`POST /v1/auth/web/token`) for a short `user` token for the Cluster it opens.
+`quark-control` is one stateless binary over Postgres. On AWS it runs on Fargate behind CloudFront and an internal load balancer, with RDS Postgres ([Quark on AWS](remote-aws.md), `deploy/aws/control/Dockerfile`). On the local Quark Cluster it runs in namespace `quark-cloud` beside a Postgres StatefulSet (`deploy/k8s/k8s/cloud/quark-cloud.yaml`): `just kind-up` builds it from the checkout and keeps its signing key and database password in a Secret, and `just kind-open` serves it at `http://quark.localhost:8091`. For GitHub sign-in, run `just kind-cloud-github-app <name>` once: it registers Quark Cloud's GitHub App with one click on GitHub (callback `http://quark.localhost:8091/v1/auth/github/callback`) and keeps its client, id and private key in `~/.config/quark-cloud/github-app.json`, outside every checkout, so `kind-up` from any checkout or worktree signs people in with GitHub and gives Clusters repo tokens. `QUARK_CLOUD_GITHUB_*` in `deploy/k8s/.env` override it, for an App registered by hand. Without an App it uses the dev identity, and the port stays on localhost. There, `http://quark.localhost:8091` is the gateway's cluster listener: it serves each Cluster's app at `/dp/<id>/` and sends every other path to quark-control. A browser signs in at `/` (Sign in with GitHub) and keeps an httpOnly session cookie, which the gateway trades with quark-control (`POST /v1/auth/web/token`) for a short `user` token for the Cluster it opens.
 
 | Setting | Meaning |
 |---|---|
@@ -38,6 +38,13 @@ GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an
 
 Tokens, codes and invitations are random 256-bit values, shown once and stored only as hashes.
 
+A browser signs in at `/` with the same flow and keeps the refresh token as an httpOnly session cookie. Two routes use that cookie:
+
+- `POST /v1/auth/web/token {data_plane}`: the gateway trades it for a `user` token for the Cluster the browser opens.
+- `POST /v1/auth/web/session`: the Quark app running in the browser trades it for a 15-minute session token, which it uses to call this API (the admin console). Only a request whose `Origin` is Quark Cloud's own address gets one.
+
+An invitation link is `/invite/<code>`. It shows the org, the role and who sent it. Someone who isn't signed in signs in first and comes back to it. Joining is a same-origin `POST` to the same address.
+
 ## API
 
 | Route | Who |
@@ -50,6 +57,7 @@ Tokens, codes and invitations are random 256-bit values, shown once and stored o
 | `GET /v1/orgs/{org}/members`, `GET …/data-planes` | any member |
 | `PATCH /v1/orgs/{org}/members/{user} {role}`, `DELETE …` | admin (anyone may leave); never leaves an org with no admin |
 | `POST /v1/orgs/{org}/invitations {role, login?}` | admin; the code is shown once, valid 7 days |
+| `GET /v1/orgs/{org}/invitations`, `DELETE …/{id}` | admin: the invitations nobody has used yet (never their codes), and withdrawing one |
 | `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once |
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |

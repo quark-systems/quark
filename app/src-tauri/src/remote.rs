@@ -64,6 +64,18 @@ pub async fn remote_org_github(
     cloud.org_github(&control, &org).await
 }
 
+/// The console's calls to Quark Cloud's org API, with this shell's sign-in.
+#[tauri::command]
+pub async fn remote_cloud(
+    cloud: tauri::State<'_, Cloud>,
+    control: String,
+    method: String,
+    path: String,
+    body: Option<Value>,
+) -> Result<Value, String> {
+    cloud.org_request(&control, &method, &path, body).await
+}
+
 #[tauri::command]
 pub async fn remote_link_github(
     cloud: tauri::State<'_, Cloud>,

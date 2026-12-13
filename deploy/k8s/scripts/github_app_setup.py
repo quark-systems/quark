@@ -20,7 +20,8 @@ https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-fro
 Secrets (private key and client secret) go straight into AWS Secrets Manager. They are
 never printed and never written to disk. --secret-file (a local kind cluster, no AWS)
 instead writes a file only its owner can read, with the OAuth client alone: the private
-key is discarded, since kind does not need it.
+key is discarded, since quark8s on kind does not need it. --keep-key keeps it there too, for
+Quark Cloud, which mints installation tokens with it.
 """
 
 import argparse
@@ -76,12 +77,13 @@ PERMISSIONS = {
 # ---------------------------------------------------------------- pure functions
 def allowed_public_url(url: str) -> bool:
     """A public URL becomes an OAuth callback, so it must be HTTPS. The one exception is the local kind cluster
-    (scripts/kind.py), which the browser reaches as http://localhost:<port> through a port-forward; GitHub allows
-    plain-HTTP callbacks only for localhost."""
+    (scripts/kind.py), which the browser reaches through a port-forward at http://localhost:<port>, or at a
+    *.localhost name such as Quark Cloud's quark.localhost, which also stays on this machine (RFC 6761)."""
     u = urllib.parse.urlsplit(url)
     if u.scheme == "https" and u.hostname:
         return True
-    return u.scheme == "http" and u.hostname == "localhost" and u.path in ("", "/")
+    local = u.hostname == "localhost" or (u.hostname or "").endswith(".localhost")
+    return u.scheme == "http" and local and u.path in ("", "/")
 
 
 def build_manifest(
@@ -91,6 +93,7 @@ def build_manifest(
     redirect_base: str = f"http://localhost:{DEFAULT_PORT}",
     homepage: str | None = None,
     public: bool = True,
+    callback_path: str = "/github/callback",
 ) -> dict:
     """Build the GitHub App manifest. `redirect_url` is the local callback of `create`.
 
@@ -110,7 +113,7 @@ def build_manifest(
         "name": name,
         "url": homepage or urls[0],  # required by GitHub
         "redirect_url": f"{redirect_base.rstrip('/')}/callback",
-        "callback_urls": [f"{u}/github/callback" for u in urls],
+        "callback_urls": [f"{u}{callback_path}" for u in urls],
         "public": public,
         "request_oauth_on_install": False,
         "setup_on_update": False,
@@ -258,6 +261,7 @@ def manifest_from(args, base: str | None = None) -> dict:
         base or redirect_base(args),
         args.homepage,
         args.public,
+        args.callback_path,
     )
 
 
@@ -374,6 +378,7 @@ def cmd_create(args) -> int:
     body = json.dumps(payload)
     if args.secret_file:
         keep = ("app_id", "slug", "name", "html_url", "client_id", "client_secret")
+        keep += ("private_key_pem",) if args.keep_key else ()
         write_secret_file(
             args.secret_file, {k: payload[k] for k in keep} | {"public_urls": list(args.public_url)}
         )
@@ -462,6 +467,8 @@ def cmd_selftest(args) -> int:
     assert both["url"] == urls[0] and both["callback_urls"] == [f"{u}/github/callback" for u in urls]
     assert both["redirect_url"] == "https://a.invalid:8765/callback"
     assert build_manifest("n", urls, homepage="https://h.invalid")["url"] == "https://h.invalid"
+    cloud = build_manifest("n", "http://quark.localhost:8091", callback_path="/v1/auth/github/callback")
+    assert cloud["callback_urls"] == ["http://quark.localhost:8091/v1/auth/github/callback"]
     dev = build_manifest("n", "http://localhost:8080")
     assert dev["callback_urls"] == ["http://localhost:8080/github/callback"]
     assert "hook_attributes" not in dev and "default_events" not in dev
@@ -547,6 +554,11 @@ def parse_args() -> argparse.Namespace:
         "--homepage", help="Website on the app's public page (none: the first --public-url)."
     )
     manifest_args.add_argument(
+        "--callback-path",
+        default="/github/callback",
+        help="Path of the OAuth callback on each --public-url.",
+    )
+    manifest_args.add_argument(
         "--private",
         dest="public",
         action="store_false",
@@ -582,6 +594,11 @@ def parse_args() -> argparse.Namespace:
     s.add_argument("--force", action="store_true", help="Write a new version if the secret exists.")
     s.add_argument(
         "--secret-file", type=Path, help="Write the OAuth client to this file instead of Secrets Manager."
+    )
+    s.add_argument(
+        "--keep-key",
+        action="store_true",
+        help="With --secret-file, keep the App's private key in the file too (Quark Cloud mints installation tokens).",
     )
     s.set_defaults(fn=cmd_create)
     s = sub.add_parser(

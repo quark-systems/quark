@@ -10,6 +10,15 @@ page lists every merged pull request.
 
 ### Added
 
+- `just kind-cloud-github-app` registers Quark Cloud's GitHub App for the local Quark Cluster through GitHub's
+  manifest flow and keeps it in `~/.config/quark-cloud/`, so `kind-up` from any checkout signs people in with GitHub.
+- The admin console: an Admin screen in the Quark app for an org's Clusters (state, worker hosts,
+  version, last seen; new and delete) and its people (roles, removing someone, invitations with a
+  link to send, withdrawing one). It works in the desktop app and in a browser showing a Quark
+  Cluster, which gets a short token for Quark Cloud's org API from its session cookie
+  (`POST /v1/auth/web/session`, same origin only). Quark Cloud lists and withdraws invitations
+  (`GET /v1/orgs/{org}/invitations`, `DELETE …/{id}`) and serves invitation links at
+  `/invite/<code>`, which sign in first when needed and then join the org.
 - A Quark Cluster's core runs its workers on worker hosts of its own: actors it makes, wakes and
   puts to sleep through Quark Cloud (`/v1/data-planes/{dp}/machines/{name}`, backend `cluster`),
   which passes the calls to the Quark Cluster. Each core gets `CLUSTER_WORKER_HOSTS` of them
@@ -66,6 +75,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Browser sign-in to Quark Cloud now clears its one-time PKCE cookie. Only the last of its
+  Set-Cookie headers was being sent.
 - `just kind-migrate` moves Quark Clusters' cores to the image the last `kind-up` built, as it does
   workspaces, so a redeployed Cluster runs the new Quark.
 - `just kind-up` builds the local cluster's Go services (the workspace gateway and the GitHub credential

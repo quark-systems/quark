@@ -96,6 +96,18 @@ fn id_segment(id: &str) -> Result<&str, String> {
     }
 }
 
+/// A console path: `/v1/me`, or `/v1/orgs/` followed by id segments.
+fn console_path(path: &str) -> Result<(), String> {
+    if path == "/v1/me" {
+        return Ok(());
+    }
+    let rest = path
+        .strip_prefix("/v1/orgs/")
+        .ok_or_else(|| format!("{path} is not a console path"))?;
+    rest.split('/')
+        .try_for_each(|seg| id_segment(seg).map(|_| ()))
+}
+
 /// `https://…`, or a loopback `http://…` for a control plane run locally:
 /// `localhost`, a name under `.localhost` (RFC 6761 keeps those on this
 /// machine, such as `quark.localhost`) or a loopback address.
@@ -384,6 +396,42 @@ impl Cloud {
         .await
     }
 
+    /// One call to Quark Cloud's org API for the console: `/v1/me`, or a path
+    /// under `/v1/orgs/` made of plain id segments. An empty answer (a `204`)
+    /// is `null`.
+    pub async fn org_request(
+        &self,
+        control: &str,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> Result<Value, String> {
+        let control = control_url(control)?;
+        console_path(path)?;
+        let method = match method {
+            "GET" => reqwest::Method::GET,
+            "POST" => reqwest::Method::POST,
+            "PUT" => reqwest::Method::PUT,
+            "PATCH" => reqwest::Method::PATCH,
+            "DELETE" => reqwest::Method::DELETE,
+            other => return Err(format!("{other} is not allowed")),
+        };
+        let mut s = self.state.lock().await;
+        let session = self.session(&mut s, &control).await?;
+        drop(s);
+        let mut req = http()
+            .request(method, format!("{control}{path}"))
+            .bearer_auth(session);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let r = req.send().await.map_err(|e| e.to_string())?;
+        if r.status() == reqwest::StatusCode::NO_CONTENT {
+            return Ok(Value::Null);
+        }
+        answer(r).await
+    }
+
     /// Every data plane of every org the user belongs to.
     pub async fn data_planes(&self, control: &str) -> Result<Vec<DataPlaneEntry>, String> {
         let control = control_url(control)?;
@@ -593,6 +641,17 @@ pub fn device_name(app: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn console_paths_are_the_org_api_only() {
+        assert!(super::console_path("/v1/me").is_ok());
+        assert!(super::console_path("/v1/orgs/org_1/members").is_ok());
+        assert!(super::console_path("/v1/orgs/org_1/invitations/inv_2").is_ok());
+        assert!(super::console_path("/v1/orgs/org_1/../tokens").is_err());
+        assert!(super::console_path("/v1/tokens").is_err());
+        assert!(super::console_path("/v1/orgs/").is_err());
+        assert!(super::console_path("/v1/orgs/a?b=1").is_err());
+    }
+
     use super::*;
 
     #[test]

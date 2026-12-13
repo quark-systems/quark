@@ -10,19 +10,21 @@
 
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
-use axum::response::{Html, IntoResponse, Redirect, Response};
+use axum::response::{AppendHeaders, Html, IntoResponse, Redirect, Response};
 use axum::Json;
 use serde::Deserialize;
 
 use crate::api::{self, ApiError, ApiResult};
 use crate::db::DataPlane;
-use crate::{secret, App, REFRESH_TTL};
+use crate::{secret, App, ACCESS_TTL, REFRESH_TTL};
 
 pub const SESSION_COOKIE: &str = "quark_cloud_session";
 const PKCE_COOKIE: &str = "quark_cloud_pkce";
 const PKCE_TTL_SECS: u64 = 600;
+/// An invitation opened before signing in, so sign-in comes back to it.
+const INVITE_COOKIE: &str = "quark_cloud_invite";
 
 type St = State<Arc<App>>;
 
@@ -102,9 +104,21 @@ pub async fn done(
         "/",
         REFRESH_TTL.as_secs(),
     );
+    // An invitation opened before signing in: back to it, to join.
+    let next = cookie(&headers, INVITE_COOKIE)
+        .filter(|c| invite_code_ok(c))
+        .map_or_else(|| "/".to_string(), |c| format!("/invite/{c}"));
+    // AppendHeaders: a plain array keeps only the last Set-Cookie.
     Ok((
-        [(header::SET_COOKIE, clear), (header::SET_COOKIE, session)],
-        Redirect::to("/"),
+        AppendHeaders([
+            (header::SET_COOKIE, clear),
+            (header::SET_COOKIE, session),
+            (
+                header::SET_COOKIE,
+                set_cookie(&app, INVITE_COOKIE, "", "/", 0),
+            ),
+        ]),
+        Redirect::to(&next),
     )
         .into_response())
 }
@@ -247,6 +261,155 @@ pub async fn token(
     Ok(Json(
         api::user_token(&app, &user_id, Some(&user.name), &r.data_plane).await?,
     ))
+}
+
+/// A signed-in browser trades its session cookie for a short `session`
+/// token, so the Quark app running in that browser can call Quark Cloud's own
+/// API (orgs, people, Clusters) from the same origin. Only a request from
+/// Quark Cloud's own origin gets one.
+pub async fn session_token(
+    State(app): St,
+    headers: HeaderMap,
+) -> ApiResult<Json<serde_json::Value>> {
+    if !same_origin(&app, &headers) {
+        return Err(ApiError::forbidden());
+    }
+    let user_id = session_user(&app, &headers)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("not signed in"))?;
+    let user = app
+        .db
+        .user(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    let access = app
+        .issuer
+        .session(
+            &user_id,
+            Some(&user.name),
+            ACCESS_TTL,
+            time::OffsetDateTime::now_utc(),
+        )
+        .map_err(|e| anyhow::anyhow!(e))?;
+    Ok(Json(serde_json::json!({
+        "access_token": access,
+        "expires_in": ACCESS_TTL.as_secs(),
+        "user": user,
+    })))
+}
+
+/// The request's `Origin` is Quark Cloud's own address. Browsers send it on
+/// every `POST`, so a page on another site can't get a token this way.
+fn same_origin(app: &App, headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|o| o.trim_end_matches('/') == app.url())
+}
+
+/// An invitation code as `secret::token("inv")` makes them.
+fn invite_code_ok(code: &str) -> bool {
+    code.starts_with("inv_")
+        && code.len() <= 128
+        && code
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// `/invite/<code>`: what the invitation offers, and a button to join. Someone
+/// not signed in signs in first and comes back here.
+pub async fn invitation(
+    State(app): St,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> ApiResult<Response> {
+    let offer = if invite_code_ok(&code) {
+        app.db.invitation_offer(&secret::hash(&code)).await?
+    } else {
+        None
+    };
+    let Some(o) = offer else {
+        return Ok(page(
+            "This invitation can't be used",
+            "<p>It has expired, was withdrawn, or someone already used it. Ask whoever sent it for a new one.</p>",
+        )
+        .into_response());
+    };
+    let org = escape(&o.org_name);
+    let lead = format!(
+        "<p>{} invited you to <strong>{org}</strong> as {}{}.</p>",
+        escape(&o.invited_by),
+        role_word(o.role),
+        o.login
+            .as_deref()
+            .map(|l| format!(" (for GitHub user {})", escape(l)))
+            .unwrap_or_default(),
+    );
+    if session_user(&app, &headers).await?.is_none() {
+        return Ok((
+            [(
+                header::SET_COOKIE,
+                set_cookie(&app, INVITE_COOKIE, &code, "/", PKCE_TTL_SECS),
+            )],
+            page(
+                &format!("Join {org} on Quark Cloud"),
+                &format!("{lead}{SIGN_IN_AGAIN}"),
+            ),
+        )
+            .into_response());
+    }
+    Ok(page(
+        &format!("Join {org} on Quark Cloud"),
+        &format!(
+            r#"{lead}<form method="post" action="/invite/{code}"><button class="button" type="submit">Join {org}</button></form>"#
+        ),
+    )
+    .into_response())
+}
+
+/// `POST /invite/<code>`: the signed-in person joins the invitation's org.
+pub async fn join(
+    State(app): St,
+    headers: HeaderMap,
+    Path(code): Path<String>,
+) -> ApiResult<Response> {
+    if !same_origin(&app, &headers) || !invite_code_ok(&code) {
+        return Err(ApiError::forbidden());
+    }
+    let Some(user_id) = session_user(&app, &headers).await? else {
+        return Ok(Redirect::to(&format!("/invite/{code}")).into_response());
+    };
+    let user = app
+        .db
+        .user(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    match app.db.accept_invitation(&secret::hash(&code), &user).await? {
+        crate::db::Accept::Joined { .. } => Ok(Redirect::to("/").into_response()),
+        crate::db::Accept::Unknown => Ok(Redirect::to(&format!("/invite/{code}")).into_response()),
+        crate::db::Accept::NotForYou => Ok(page(
+            "This invitation is for someone else",
+            "<p>It names a different GitHub account. Sign in as that account, or ask for an invitation of your own.</p>",
+        )
+        .into_response()),
+    }
+}
+
+fn role_word(r: quark_auth::Role) -> &'static str {
+    match r {
+        quark_auth::Role::Admin => "an admin",
+        quark_auth::Role::Member => "a member",
+        quark_auth::Role::Viewer => "a viewer",
+    }
+}
+
+/// Text for an HTML page.
+fn escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 fn starting() -> impl IntoResponse {

@@ -738,6 +738,76 @@ impl Db {
         Ok(id)
     }
 
+    /// The org's invitations that nobody has accepted and that haven't
+    /// expired, newest first.
+    pub async fn invitations(&self, org_id: &str) -> anyhow::Result<Vec<Invitation>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT i.id, i.role, i.login, u.id, u.name, u.login, i.expires_at
+                   FROM invitations i JOIN users u ON u.id = i.created_by
+                  WHERE i.org_id = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+                  ORDER BY i.expires_at DESC",
+                &[&org_id],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Invitation {
+                    id: r.get(0),
+                    role: role_of(&r, 1)?,
+                    login: r.get(2),
+                    invited_by: User {
+                        id: r.get(3),
+                        name: r.get(4),
+                        login: r.get(5),
+                    },
+                    expires_at: r.get(6),
+                })
+            })
+            .collect()
+    }
+
+    /// What an open invitation offers, by its code: the org's name, the role,
+    /// the login it is for and who sent it. None when it is unknown, used or
+    /// expired.
+    pub async fn invitation_offer(&self, code_hash: &str) -> anyhow::Result<Option<Offer>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT o.name, i.role, i.login, u.name
+                   FROM invitations i JOIN orgs o ON o.id = i.org_id JOIN users u ON u.id = i.created_by
+                  WHERE i.code_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()",
+                &[&code_hash],
+            )
+            .await?;
+        row.map(|r| {
+            Ok(Offer {
+                org_name: r.get(0),
+                role: role_of(&r, 1)?,
+                login: r.get(2),
+                invited_by: r.get(3),
+            })
+        })
+        .transpose()
+    }
+
+    /// Withdraw an invitation nobody has accepted yet. False when there is
+    /// no such open invitation in the org.
+    pub async fn revoke_invitation(&self, org_id: &str, id: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM invitations WHERE org_id = $1 AND id = $2 AND accepted_at IS NULL",
+                &[&org_id, &id],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
     /// Accept an invitation for `user`. An existing member keeps the higher
     /// of their role and the invitation's.
     pub async fn accept_invitation(&self, code_hash: &str, user: &User) -> anyhow::Result<Accept> {
@@ -955,10 +1025,30 @@ pub struct Member {
     pub role: Role,
 }
 
+/// An invitation still waiting to be accepted. Its code is never shown again.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct Invitation {
+    pub id: String,
+    pub role: Role,
+    /// Only this GitHub login may accept, when set.
+    pub login: Option<String>,
+    pub invited_by: User,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expires_at: OffsetDateTime,
+}
+
 pub enum MemberChange {
     Done,
     NotFound,
     LastAdmin,
+}
+
+/// What an invitation offers, for its page.
+pub struct Offer {
+    pub org_name: String,
+    pub role: Role,
+    pub login: Option<String>,
+    pub invited_by: String,
 }
 
 pub enum Accept {

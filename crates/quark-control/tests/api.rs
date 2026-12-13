@@ -1047,6 +1047,256 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     assert!(after.contains("Sign in with GitHub"), "{after}");
 }
 
+/// A browser's `POST` with cookies and an `Origin`; returns the status, the
+/// Location and the body as JSON (null when it isn't).
+async fn browser_post(
+    r: &axum::Router,
+    path: &str,
+    cookies: &[String],
+    origin: Option<&str>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut b = Request::post(path);
+    if !cookies.is_empty() {
+        b = b.header("cookie", cookies.join("; "));
+    }
+    if let Some(o) = origin {
+        b = b.header("origin", o);
+    }
+    let res = r
+        .clone()
+        .oneshot(b.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let location = res
+        .headers()
+        .get("location")
+        .map(|l| l.to_str().unwrap().to_string());
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        location,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Sign `who` in through the browser pages; returns the session cookie and
+/// where sign-in sent the browser.
+async fn browser_sign_in(
+    r: &axum::Router,
+    who: &str,
+    cookies: &[String],
+) -> (String, Option<String>) {
+    let (_, set, loc, _) = browse(r, "/auth/web/start", &[]).await;
+    let pkce = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_pkce="))
+        .unwrap()
+        .clone();
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let (_, _, back, _) = browse(
+        r,
+        &format!("/v1/auth/github/callback?code={who}&state={state}"),
+        &[],
+    )
+    .await;
+    let code = query(&back.unwrap(), "code").unwrap();
+    let mut with = cookies.to_vec();
+    with.push(pkce);
+    let (s, set, loc, _) = browse(r, &format!("/auth/web/done?code={code}"), &with).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let session = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_session=") && c.len() > 20)
+        .unwrap()
+        .clone();
+    (session, loc)
+}
+
+#[tokio::test]
+async fn the_console_works_from_a_browser_and_an_invitation_link_joins_the_org() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let admin = sign_in(&r, &person()).await;
+    let at = admin["access_token"].as_str().unwrap();
+    let (s, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Console"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    let org = o["id"].as_str().unwrap().to_string();
+
+    // Invitations are listed until used, and one can be withdrawn.
+    let bob = person();
+    let login = bob.split_once(':').unwrap().1.to_string();
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "member", "login": login})),
+    )
+    .await;
+    let code = inv["code"].as_str().unwrap().to_string();
+    let (_, spare, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "viewer"})),
+    )
+    .await;
+    let spare_id = spare["id"].as_str().unwrap();
+    let (s, l, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{l}");
+    assert_eq!(l["invitations"].as_array().unwrap().len(), 2, "{l}");
+    assert!(
+        l.to_string().find(&code).is_none(),
+        "codes are never listed: {l}"
+    );
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/invitations/{spare_id}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/invitations/{spare_id}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, l, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(l["invitations"].as_array().unwrap().len(), 1, "{l}");
+    assert_eq!(l["invitations"][0]["login"], json!(login));
+
+    // Bob opens the link before signing in: it says what it offers, and
+    // sign-in comes back to it.
+    let (s, set, _, body) = browse(&r, &format!("/invite/{code}"), &[]).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(
+        body.contains("Join Console on Quark Cloud") && body.contains("as a member"),
+        "{body}"
+    );
+    let pending = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_invite="))
+        .unwrap()
+        .clone();
+    let (session, to) = browser_sign_in(&r, &bob, std::slice::from_ref(&pending)).await;
+    assert_eq!(to.as_deref(), Some(format!("/invite/{code}").as_str()));
+    let (_, _, _, body) = browse(
+        &r,
+        &format!("/invite/{code}"),
+        std::slice::from_ref(&session),
+    )
+    .await;
+    assert!(body.contains("<form method=\"post\""), "{body}");
+
+    // Joining takes a same-origin POST.
+    let (s, _, _) = browser_post(
+        &r,
+        &format!("/invite/{code}"),
+        std::slice::from_ref(&session),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, to, _) = browser_post(
+        &r,
+        &format!("/invite/{code}"),
+        std::slice::from_ref(&session),
+        Some(URL),
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    assert_eq!(to.as_deref(), Some("/"));
+    let (_, _, _, body) = browse(&r, &format!("/invite/{code}"), &[]).await;
+    assert!(body.contains("can't be used"), "a used invitation: {body}");
+
+    // The browser's console token: only for Quark Cloud's own origin.
+    let (s, _, _) = browser_post(
+        &r,
+        "/v1/auth/web/session",
+        std::slice::from_ref(&session),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = browser_post(
+        &r,
+        "/v1/auth/web/session",
+        std::slice::from_ref(&session),
+        Some("https://evil.example"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = browser_post(&r, "/v1/auth/web/session", &[], Some(URL)).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, t) = browser_post(
+        &r,
+        "/v1/auth/web/session",
+        std::slice::from_ref(&session),
+        Some(URL),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    let bt = t["access_token"].as_str().unwrap();
+    let (s, m, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/members"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{m}");
+    assert!(
+        m["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["role"] == "member" && x["user"]["login"] == json!(login)),
+        "{m}"
+    );
+    // A member can't see the org's invitations.
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
 /// One set_org_agent call: (org, kind, key, clusters).
 type AgentCall = (String, String, Option<String>, Vec<String>);
 

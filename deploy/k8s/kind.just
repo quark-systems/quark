@@ -69,6 +69,8 @@ kind-monitoring:
 kind_github_app_file := env("XDG_CONFIG_HOME", home_directory() / ".config") / "quark8s/github-app.json"
 
 kind_local_url := "http://localhost:" + (if env("QUARK8S_PORT", "") == "" { "8080" } else { env("QUARK8S_PORT") })
+kind_cloud_github_app_file := env("XDG_CONFIG_HOME", home_directory() / ".config") / "quark-cloud/github-app.json"
+kind_cloud_url := "http://quark.localhost:" + (if env("QUARK_CLOUD_PORT", "") == "" { "8091" } else { env("QUARK_CLOUD_PORT") })
 
 # Register your own GitHub App, installable on any account or org (docs/github-app.md), then run `just kind-up` to turn
 # GitHub on. Defaults come from .env.
@@ -95,6 +97,27 @@ kind-github-app name=env("QUARK8S_GITHUB_APP", "") url=env("QUARK8S_URL", "") re
         --public-url ${url:+"$url"} {{ quote(kind_local_url) }} --homepage "${home:-https://github.com}" \
         --setup-url "${url:-{{ kind_local_url }}}/quark8s/settings" \
         ${redirect:+--redirect-base "$redirect"} ${tailscale:+"$tailscale"} ${org:+--org "$org"}
+
+# Register Quark Cloud's GitHub App (the manifest flow: one click on GitHub) and keep it in
+# ~/.config/quark-cloud/github-app.json, outside every checkout. kind-up then signs people in to Quark Cloud with GitHub
+# and gives Clusters short-lived repo tokens, from any checkout or worktree. .env's QUARK_CLOUD_GITHUB_* override it.
+#   name   the app's name, unique on GitHub
+#   org    organization that owns the app (empty: your own account)
+#   force  "force" replaces an App registered before
+# Example: just kind-cloud-github-app my-quark-cloud
+[doc("Register Quark Cloud's GitHub App for the local cluster: [name], [org], [force].")]
+kind-cloud-github-app name=env("QUARK_CLOUD_GITHUB_APP", "") org="" force="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    name={{ quote(name) }} org={{ quote(org) }} force={{ quote(force) }}
+    [ -n "$name" ] || { echo "name the app, unique on GitHub: just kind-cloud-github-app my-quark-cloud" >&2; exit 1; }
+    remote=$(git remote get-url origin 2>/dev/null || true)
+    home=$(printf '%s\n' "$remote" | sed -nE 's#^(https://|ssh://git@|git@)github\.com[:/](.+)$#https://github.com/\2#p' | sed 's#\.git$##')
+    scripts/github_app_setup.py create --name "$name" --secret-file {{ quote(kind_cloud_github_app_file) }} --keep-key \
+        --public-url {{ quote(kind_cloud_url) }} --callback-path /v1/auth/github/callback \
+        --homepage "${home:-https://github.com}" --setup-url {{ quote(kind_cloud_url) }}/ \
+        ${org:+--org "$org"} ${force:+--force}
+    echo "Next: just kind-up, then just kind-open, and sign in at {{ kind_cloud_url }}"
 
 # Delete the cluster (macOS: and stop the VM). `just kind-down all` also deletes the registry and cached images (macOS: the VM).
 kind-down scope="":
