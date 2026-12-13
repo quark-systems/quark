@@ -14,7 +14,8 @@ page lists every merged pull request.
   Cloud takes an Anthropic, IBM Bob or Kiro key. The key goes to the Quark Cluster, which seals it
   and adds it at its egress to the org's Clusters' requests to that provider. Quark Cloud keeps
   only the key's kind and last four characters, and nothing in a Cluster can read the key. A core
-  learns its org's agents from `GET /v1/data-planes/{dp}/org-agents`.
+  learns its org's agents from `GET /v1/data-planes/{dp}/org-agents` and keeps an account
+  "Provided by your org" for Bob and Kiro, so members' agents start signed in.
 
 - A Cluster's GitHub token stays outside its sandbox. On the local Quark Cluster with Quark Cloud's
   GitHub App in `deploy/k8s/.env`, Quark Cloud gives a Cluster's core only a placeholder token, and

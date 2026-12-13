@@ -39,6 +39,8 @@ const HEARTBEAT_EVERY: Duration = Duration::from_secs(60);
 const GITHUB_REFRESH: Duration = Duration::from_secs(30 * 60);
 /// Asking again while the org has no installation linked.
 const GITHUB_UNLINKED: Duration = Duration::from_secs(5 * 60);
+/// How often a core asks which agents its org provides.
+const ORG_AGENTS_EVERY: Duration = Duration::from_secs(5 * 60);
 /// An unknown `kid` refetches the control plane's keys at most this often.
 const JWKS_REFETCH: Duration = Duration::from_secs(60);
 
@@ -647,6 +649,62 @@ impl Core {
             StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE => Ok(None),
             _ => Ok(Some(res.error_for_status()?.json().await?)),
         }
+    }
+
+    /// The agents the org provides at the Quark Cluster's edge
+    /// ([`crate::org_agents`]): kinds such as `bob`. None off a Quark Cluster.
+    pub async fn org_agents(&self) -> anyhow::Result<Vec<String>> {
+        #[derive(serde::Deserialize)]
+        struct Agent {
+            kind: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Agents {
+            agents: Vec<Agent>,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/org-agents",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Vec::new()); // an older Quark Cloud
+        }
+        let a: Agents = res.error_for_status()?.json().await?;
+        Ok(a.agents.into_iter().map(|a| a.kind).collect())
+    }
+
+    /// Keep an account for each agent the org provides, so its members'
+    /// agents start signed in ([`crate::org_agents`]).
+    pub fn spawn_org_agents(
+        self: Arc<Self>,
+        accounts: Arc<crate::accounts::Accounts>,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            loop {
+                match self.org_agents().await {
+                    Ok(kinds) => match crate::org_agents::reconcile(&accounts, &kinds).await {
+                        Ok(changes) => {
+                            for c in changes {
+                                tracing::info!(change = %c, "org agent");
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %format!("{e:#}"), "could not keep the org's agents")
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "asking for the org's agents failed")
+                    }
+                }
+                tokio::time::sleep(ORG_AGENTS_EVERY).await;
+            }
+        })
     }
 
     /// Keep the org's installation token fresh: in the secret store for
