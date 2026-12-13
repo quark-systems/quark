@@ -16,6 +16,18 @@ import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
+import { ConnectAgent } from "./ConnectAgent";
+
+/** On a Quark Cluster, Connect an agent with the org's agent policies. */
+function ClusterConnect({ harnesses, accounts, keychain }: { harnesses: HarnessInfo[]; accounts: Account[]; keychain: boolean }) {
+  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
+  useEffect(() => {
+    let live = true;
+    void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
+    return () => { live = false; };
+  }, []);
+  return <ConnectAgent harnesses={harnesses} accounts={accounts} policies={policies} keychain={keychain} />;
+}
 
 export function Accounts() {
   const byId = useStore((s) => s.accounts);
@@ -67,6 +79,7 @@ export function Accounts() {
           <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
         ) : (
           <div className="accounts">
+            {remoteConnection() && <ClusterConnect harnesses={harnesses} accounts={accounts} keychain={caps.keychain} />}
             {err && <div className="form-error">{err}</div>}
             {groups.map((g) => (
               <section key={g.harness} className="account-group" data-testid={`accounts-${g.harness}`}>
@@ -82,11 +95,11 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
-                  : remoteConnection() ? "No accounts in this Quark Cluster yet: add one below with a token."
+                  : remoteConnection() ? "No one has connected an agent in this Quark Cluster yet."
                   : "No harness is installed."}
               </div>
             )}
-            <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />
+            {!remoteConnection() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
           </div>
         )}
       </div>
@@ -403,22 +416,15 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
 }
 
 function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
-  // On a Quark Cluster, the org's choice of agents and ways to sign in (none elsewhere).
-  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
-  useEffect(() => {
-    if (!remoteConnection()) return;
-    let live = true;
-    void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
-    return () => { live = false; };
-  }, []);
-  // Only harnesses that take more accounts here, and that the org allows; before /v1/harnesses answers, the ones listed.
+  // Only harnesses that take more accounts on this machine; before /v1/harnesses answers, the ones listed.
+  // (On a Quark Cluster, Connect an agent adds them, with the org's policies.)
   const options = useMemo(() => {
-    const ways = { cloud: !!remoteConnection(), keychain: keychainEnabled, policies };
+    const ways = { cloud: !!remoteConnection(), keychain: keychainEnabled, policies: [] };
     const multi = harnesses.filter((h) => waysFor(h, ways).length);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
     if (harnesses.length) return [];
     return [...new Set(accounts.map((a) => a.harness))].map((id) => ({ id, name: id, h: undefined }));
-  }, [harnesses, accounts, keychainEnabled, policies]);
+  }, [harnesses, accounts, keychainEnabled]);
   const [harness, setHarness] = useState("");
   const [label, setLabel] = useState("");
   const [dir, setDir] = useState("");
@@ -448,13 +454,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   const filled = keyed ? key.trim() !== "" : tokened ? token.trim() !== "" : dir.trim() !== "";
   const canSubmit = !!harness && filled && !badDir && !badKey && !badToken && !badPool && !busy;
   const hint = keyed || tokened ? null : loginHint(current?.h, dir.trim());
-  if (!options.length) {
-    return policies.length ? (
-      <div className="hint-line" data-testid="no-agent-allowed">
-        Your org allows no agent you can sign in to here. An admin chooses agents in Quark Cloud's console settings.
-      </div>
-    ) : null;
-  }
+  if (!options.length) return null;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();

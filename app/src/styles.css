@@ -707,6 +707,18 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .form.account-add { max-width: none; margin: 0; padding: 12px; gap: 8px; border: 1px dashed var(--line-2); border-radius: 6px; }
 .account-add-row { display: flex; gap: 8px; }
 .account-add-row > input { flex: 1; }
+.connect-agent { display: flex; flex-direction: column; gap: 10px; max-width: 720px; padding: 20px 22px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--bg-2); margin-bottom: 18px; }
+.connect-agent p { margin: 0; line-height: 1.5; }
+.connect-title { font: 600 18px var(--sans); margin: 0; }
+.connect-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--fg-dim); margin-top: 6px; }
+.connect-card { border: 1px solid var(--line-2); border-radius: 8px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+.connect-card.open { border-color: var(--accent); }
+.connect-card.dim { opacity: .65; }
+.connect-head { display: flex; align-items: center; gap: 10px; }
+.connect-name { font-weight: 600; }
+.connect-ways { display: flex; gap: 8px; flex-wrap: wrap; }
+.connect-ways:empty { display: none; }
+.connect-sign-in { display: flex; flex-direction: column; gap: 8px; }
 @media (max-width: 760px) {
   .account-row { grid-template-columns: minmax(0, 1fr); }
   .account-actions { align-items: flex-start; flex-direction: row; }
