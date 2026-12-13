@@ -9,7 +9,7 @@ import React, { useEffect, useMemo, useState } from "react";
 import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable, remoteConnection } from "../api";
 import {
   availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
-  proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
+  ownerText, proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
 } from "../accounts";
 import { Button, FormError, Select, Toggle } from "../ui";
 import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "../store";
@@ -170,6 +170,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
           {!a.launchable && <span className="pill yellow" title="The engine cannot start this harness under another account yet">Quota only</span>}
         </div>
         <div className="mono faint ellipsis" title={a.config_dir ?? undefined}>{whereText(a)}</div>
+        {ownerText(a) && <div className="faint" data-testid="account-owner">{ownerText(a)}</div>}
       </div>
       <div className="account-health">
         <span className={"pill " + h.cls} title={a.health.detail ?? undefined} data-testid="account-health">{h.label}</span>

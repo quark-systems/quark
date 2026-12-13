@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- In a team Cluster, every developer signs in to agents as themselves: any member adds their own
+  account in Accounts, it is marked as theirs, and only work in Projects they own runs under it. A
+  member changes only their own accounts; an admin any.
+
 - A Cluster keeps to the org's agent choices: Add account in the Quark app offers only the agents
   the org allows and the ways in it allows (on a Cluster, a subscription token for Claude Code, an
   API key for IBM Bob and Kiro), and quarkd refuses anything else (`GET /v1/agent-policies`; Quark

@@ -17,6 +17,42 @@ use super::{db, ApiError, AppState};
 use crate::account_change::{self, ProjectProfiles};
 use crate::runtime::DaemonRuntime;
 use crate::{classifier, crew_dispatch, project_repo};
+use quark_auth::{Claims, Role};
+
+/// The person a signed-in caller is, as an account's owner.
+fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
+    let name = c
+        .github_account()
+        .map(|(_, login)| login.to_string())
+        .or_else(|| c.name.clone())
+        .unwrap_or_else(|| c.sub.clone());
+    quark_systems::AccountOwner {
+        user_id: c.sub.clone(),
+        name,
+    }
+}
+
+/// On a Quark Cluster a member changes only the accounts they added; an
+/// admin, or anyone off a Cluster (no token), changes any.
+async fn ensure_may_change(
+    state: &AppState,
+    claims: Option<&Claims>,
+    id: &str,
+) -> Result<(), ApiError> {
+    let Some(c) = claims else { return Ok(()) };
+    if c.role == Some(Role::Admin) {
+        return Ok(());
+    }
+    let account = state.accounts.get(id).await?;
+    if account.owner.as_ref().is_some_and(|o| o.user_id == c.sub) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "not_your_account",
+        "only its owner or an admin can change this account",
+    ))
+}
 
 /// Refuse what the org's agent policies don't allow ([`crate::agent_policies`]).
 fn ensure_allowed(harness: &str, way: crate::agent_policies::Way) -> Result<(), ApiError> {
@@ -122,6 +158,7 @@ pub async fn get(
 pub async fn create(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<CreateAccount>,
 ) -> Result<(StatusCode, Json<Account>), ApiError> {
     let keyed = input
@@ -140,7 +177,12 @@ pub async fn create(
     if keyed {
         ensure_keychain(&rt)?;
     }
-    let account = state.accounts.create(input).await?;
+    let mut account = state.accounts.create(input).await?;
+    // On a Quark Cluster the sign-in is the caller's own: only their
+    // Projects' work runs under it.
+    if let Some(c) = claims.as_deref() {
+        account = state.accounts.set_owner(&account.id, owner_of(c)).await?;
+    }
     let (accounts, id) = (state.accounts.clone(), account.id.clone());
     tokio::spawn(async move {
         if let Err(e) = accounts.refresh_quota(Some(&id)).await {
@@ -166,8 +208,10 @@ pub async fn create(
 pub async fn update(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<UpdateAccount>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     Ok(Json(state.accounts.update(&id, input).await?))
 }
 
@@ -189,7 +233,9 @@ pub async fn update(
 pub async fn delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
 ) -> Result<StatusCode, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     let (_, plan, _) = gather(&state, &id, AccountChangeAction::Remove).await?;
     account_change::check(&plan, &BTreeMap::new())
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "needs_disposition", e))?;
@@ -242,8 +288,10 @@ pub async fn set_key(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<SetAccountKey>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_keychain(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
@@ -274,7 +322,9 @@ pub async fn clear_key(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_keychain(&rt)?;
     Ok(Json(state.accounts.clear_default_key(&id).await?))
 }
@@ -299,8 +349,10 @@ pub async fn set_host_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<quark_systems::SetCredential>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_keychain(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
@@ -326,7 +378,9 @@ pub async fn clear_host_token(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     ensure_keychain(&rt)?;
     Ok(Json(state.accounts.clear_host_token(&id).await?))
 }
@@ -381,8 +435,10 @@ pub async fn plan(
 pub async fn disable(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<ApplyAccountChange>,
 ) -> Result<Json<AccountChangeOutcome>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     let changed = settle(
         &state,
         &id,
@@ -418,8 +474,10 @@ pub async fn disable(
 pub async fn remove(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
     Json(input): Json<ApplyAccountChange>,
 ) -> Result<Json<AccountChangeOutcome>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     let changed = settle(
         &state,
         &id,
@@ -451,7 +509,9 @@ pub async fn remove(
 pub async fn enable(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    claims: Option<Extension<Claims>>,
 ) -> Result<Json<Account>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     let account = state.accounts.enable(&id).await?;
     let accounts = state.accounts.clone();
     tokio::spawn(async move {

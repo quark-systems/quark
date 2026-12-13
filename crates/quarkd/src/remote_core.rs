@@ -159,7 +159,9 @@ const RULES: &[Rule] = &[
     // Reads that are POSTs.
     rule(POST, "/v1/terminals/{id}/snapshot", Action::View),
     // Who and what the data plane trusts, and how it runs: admin.
-    rule(W, "/v1/accounts*", Action::Admin),
+    // Members add their own agent sign-ins and change only those
+    // (api/accounts.rs `ensure_may_change`).
+    rule(W, "/v1/accounts*", Action::Steer),
     rule(W, "/v1/projects/{id}/github-token", Action::Admin),
     rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
     rule(W, "/v1/dispatch/defaults", Action::Admin),
@@ -1083,9 +1085,9 @@ mod tests {
     fn every_changing_route_is_placed() {
         use Action::*;
         let cases: &[(&str, &str, Action)] = &[
-            ("POST", "/v1/accounts", Admin),
-            ("PUT", "/v1/accounts/a1/host-token", Admin),
-            ("POST", "/v1/accounts/a1/disable", Admin),
+            ("POST", "/v1/accounts", Steer),
+            ("PUT", "/v1/accounts/a1/host-token", Steer),
+            ("POST", "/v1/accounts/a1/disable", Steer),
             ("PUT", "/v1/projects/p1/github-token", Admin),
             ("PATCH", "/v1/projects/p1/settings", Admin),
             ("PUT", "/v1/projects/p1/dispatch", Admin),

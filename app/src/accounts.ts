@@ -94,6 +94,11 @@ export function waysFor(h: HarnessInfo, o: { cloud: boolean; keychain: boolean; 
   return ways.filter((w) => !p || (w === "subscription" ? p.subscription : p.api_key));
 }
 
+/** Whose sign-in an account is, on a Quark Cluster; `null` for one every Project may use. */
+export function ownerText(a: Pick<Account, "owner">): string | null {
+  return a.owner ? `${a.owner.name}'s own sign-in: only ${a.owner.name}'s Projects run under it` : null;
+}
+
 /** Where an account's login is, for its row. */
 export function whereText(a: Account): string {
   if (a.api_key) return a.team_id ? `API key in the Keychain, team ${a.team_id}` : "API key in the Keychain";

@@ -94,6 +94,20 @@ pub struct Account {
     /// no config directory. The account kind for a cloud data plane's core.
     #[serde(default)]
     pub token: bool,
+    /// On a Quark Cluster, the person whose sign-in this is: only work in
+    /// Projects they own runs under it. `None` for an account every
+    /// Project may use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<AccountOwner>,
+}
+
+/// The person an account belongs to.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct AccountOwner {
+    /// Their Quark Cloud user id.
+    pub user_id: String,
+    /// Their name or login, for display.
+    pub name: String,
 }
 
 /// A credential Quark keeps in the Keychain, as the API shows it: never the

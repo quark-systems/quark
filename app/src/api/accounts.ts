@@ -52,6 +52,8 @@ export interface Account {
   host_token?: KeptCredential | null;
   /** A token account: signs in everywhere with its kept token (`host_token`), and has no config directory. */
   token?: boolean;
+  /** On a Quark Cluster, the person whose sign-in this is: only work in Projects they own runs under it. Absent for an account every Project may use. */
+  owner?: { user_id: string; name: string } | null;
 }
 /** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
 export interface KeptCredential { hint: string; set_at: string }

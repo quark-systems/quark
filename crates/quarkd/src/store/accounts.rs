@@ -466,6 +466,72 @@ impl Store {
     }
 }
 
+impl Store {
+    /// Every owned account's owner, by account id.
+    pub fn account_owners(
+        &self,
+    ) -> Result<std::collections::HashMap<String, quark_systems::AccountOwner>> {
+        self.read(|c| {
+            let mut st = c.prepare("SELECT account_id, user_id, name FROM account_owners")?;
+            let rows = st.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    quark_systems::AccountOwner {
+                        user_id: r.get(1)?,
+                        name: r.get(2)?,
+                    },
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// The Quark Cloud user who owns the Project a task's worker or a
+    /// coordinator works in; `None` for a Project with no owner.
+    pub fn work_owner(
+        &self,
+        project_id: Option<&str>,
+        task_id: Option<&str>,
+    ) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(match (project_id, task_id) {
+                (Some(p), _) => c
+                    .query_row(
+                        "SELECT user_id FROM project_owners WHERE project_id = ?1",
+                        [p],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                (None, Some(t)) => c
+                    .query_row(
+                        "SELECT po.user_id FROM tasks t JOIN project_owners po ON po.project_id = t.project_id
+                         WHERE t.id = ?1",
+                        [t],
+                        |r| r.get(0),
+                    )
+                    .optional()?,
+                (None, None) => None,
+            })
+        })
+    }
+
+    /// Make `owner` the account's owner.
+    pub fn set_account_owner(
+        &self,
+        account_id: &str,
+        owner: &quark_systems::AccountOwner,
+    ) -> Result<()> {
+        self.write(|tx, _events| {
+            tx.execute(
+                "INSERT INTO account_owners (account_id, user_id, name) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(account_id) DO UPDATE SET user_id = ?2, name = ?3",
+                params![account_id, owner.user_id, owner.name],
+            )?;
+            Ok(())
+        })
+    }
+}
+
 fn delete_account(tx: &Transaction, id: &str) -> Result<()> {
     if tx.execute("DELETE FROM accounts WHERE id = ?1", [id])? == 0 {
         return Err(StoreError::NotFound);
@@ -473,6 +539,7 @@ fn delete_account(tx: &Transaction, id: &str) -> Result<()> {
     tx.execute("DELETE FROM account_pools WHERE account_id = ?1", [id])?;
     tx.execute("DELETE FROM account_quota WHERE account_id = ?1", [id])?;
     tx.execute("DELETE FROM account_states WHERE account_id = ?1", [id])?;
+    tx.execute("DELETE FROM account_owners WHERE account_id = ?1", [id])?;
     Ok(())
 }
 
