@@ -36,6 +36,19 @@ impl ProjectOwner {
             github: login.into(),
         }
     }
+
+    /// A signed-in person with no GitHub account (a test person on a Quark
+    /// Cloud on one machine): they own the Project, so their own agent
+    /// sign-ins run its work, but its commits carry the App, as with no
+    /// owner.
+    pub fn without_github(user_id: &str, name: &str) -> Self {
+        Self {
+            user_id: user_id.into(),
+            name: name.into(),
+            email: String::new(),
+            github: String::new(),
+        }
+    }
 }
 
 impl Store {
@@ -104,6 +117,14 @@ mod tests {
             "GIT_COMMITTER_EMAIL".into(),
             "42+ada@users.noreply.github.com".into()
         )));
+        // An owner with no GitHub account commits as the App.
+        crate::credentials::set_core_git_identity(Some(("app[bot]".into(), "1+app[bot]@x".into())));
+        s.set_project_owner(
+            &p.id,
+            &ProjectOwner::without_github("test-dana", "dana (test)"),
+        )
+        .unwrap();
+        assert_eq!(crate::credentials::git_env(&s, &p.id)[0].1, "app[bot]");
         crate::credentials::set_core_git_identity(None);
     }
 }
