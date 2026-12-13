@@ -1047,20 +1047,44 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     assert!(after.contains("Sign in with GitHub"), "{after}");
 }
 
+/// One set_org_agent call: (org, kind, key, clusters).
+type AgentCall = (String, String, Option<String>, Vec<String>);
+
 /// A Quark Cluster that adds GitHub tokens at its egress: it records the
 /// registration codes it is handed and answers to its own token.
 #[derive(Default)]
 struct EgressCluster {
     codes: std::sync::Mutex<Vec<(String, String)>>,
+    orgs: std::sync::Mutex<Vec<(String, String)>>, // (data plane, org)
+    agents: std::sync::Mutex<Vec<AgentCall>>,
 }
 
 #[async_trait]
 impl quark_control::clusters::Clusters for EgressCluster {
-    async fn provision(&self, data_plane: &str, code: &str) -> anyhow::Result<()> {
+    async fn provision(&self, data_plane: &str, org: &str, code: &str) -> anyhow::Result<()> {
+        self.orgs
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), org.into()));
         self.codes
             .lock()
             .unwrap()
             .push((data_plane.into(), code.into()));
+        Ok(())
+    }
+    async fn set_org_agent(
+        &self,
+        org: &str,
+        kind: &str,
+        key: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        self.agents.lock().unwrap().push((
+            org.into(),
+            kind.into(),
+            key.map(Into::into),
+            clusters.to_vec(),
+        ));
         Ok(())
     }
     async fn delete(&self, _: &str) -> anyhow::Result<()> {
@@ -1197,4 +1221,72 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     assert_ne!(s, StatusCode::OK);
     let (s, _, _) = call(&r, "POST", &mint, Some("not-the-token"), None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // The Cluster was made for its org.
+    assert!(cluster
+        .orgs
+        .lock()
+        .unwrap()
+        .contains(&(dp.clone(), org.clone())));
+
+    // Org agents: the key goes to the Quark Cluster with the org's Clusters
+    // (not its other data planes); Quark Cloud keeps the kind and a hint.
+    let agents = format!("/v1/orgs/{org}/agents");
+    let core_agents = format!("/v1/data-planes/{dp}/org-agents");
+    let (s, v, _) = call(&r, "GET", &core_agents, Some(&ct), None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"agents": []})));
+    for (kind, key, want) in [
+        ("openai", "sk-long-enough", StatusCode::NOT_FOUND),
+        ("anthropic", "short", StatusCode::BAD_REQUEST),
+        ("anthropic", "two words here", StatusCode::BAD_REQUEST),
+    ] {
+        let (s, _, _) = call(
+            &r,
+            "PUT",
+            &format!("{agents}/{kind}"),
+            Some(at),
+            Some(json!({"key": key})),
+        )
+        .await;
+        assert_eq!(s, want, "{kind} {key}");
+    }
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("{agents}/anthropic"),
+        Some(at),
+        Some(json!({"key": " sk-ant-api03-wxyz "})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(
+        cluster.agents.lock().unwrap().last().unwrap(),
+        &(
+            org.clone(),
+            "anthropic".to_string(),
+            Some("sk-ant-api03-wxyz".to_string()),
+            vec![dp.clone()]
+        )
+    );
+    let (s, v, _) = call(&r, "GET", &agents, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({"agents": [{"kind": "anthropic", "hint": "wxyz"}]})
+    );
+    assert!(!v.to_string().contains("sk-ant"), "{v}");
+    let (s, v, _) = call(&r, "GET", &core_agents, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        v,
+        json!({"agents": [{"kind": "anthropic", "hint": "wxyz"}]})
+    );
+    // Only a core of that Cluster.
+    let (s, _, _) = call(&r, "GET", &core_agents, Some(at), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(&r, "DELETE", &format!("{agents}/anthropic"), Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(cluster.agents.lock().unwrap().last().unwrap().2, None);
+    let (_, v, _) = call(&r, "GET", &agents, Some(at), None).await;
+    assert_eq!(v, json!({"agents": []}));
 }

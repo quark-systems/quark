@@ -56,6 +56,7 @@ pub mod native_dispatch;
 pub mod native_triggers;
 pub mod native_worktrees;
 pub mod nudge;
+pub mod org_agents;
 pub mod outbox;
 pub mod overview;
 pub mod pr_center;
@@ -671,6 +672,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             core.clone()
                 .spawn_github(Arc::new(secrets::default_store())),
         );
+        remote_tasks.push(core.clone().spawn_org_agents(state.accounts.clone()));
         if hosted {
             hosted_core_app = Some(public);
         } else {

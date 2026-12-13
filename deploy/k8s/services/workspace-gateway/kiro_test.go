@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -269,7 +270,7 @@ func TestKiroKeyForm(t *testing.T) {
 
 // New workspaces, main and extra, are provisioned with the owner's Kiro setting.
 func TestProvisionUsesOwnerKiroKey(t *testing.T) {
-	if (ownerEgress(&workspace{}) != egressOptions{}) {
+	if !reflect.DeepEqual(ownerEgress(&workspace{}), egressOptions{}) {
 		t.Error("no key: Kiro rules")
 	}
 	if !ownerEgress(&workspace{KiroKeySaved: time.Unix(1, 0)}).KiroAPIKey {
@@ -279,7 +280,7 @@ func TestProvisionUsesOwnerKiroKey(t *testing.T) {
 	g := newGateway("X-Forwarded-Email", newMemRegistry(nil), prov, 8080, &routerDialer{})
 	g.provision("jane.doe@example.org", &workspace{User: "jane-doe", Ref: actorRef{"u-jane-doe", actorName}, KiroKeySaved: time.Unix(1, 0)})
 	g.provisionExtra(&workspace{User: "jane-doe", Email: "jane.doe@example.org"}, &workspace{User: "jane-doe", Name: "x", Ref: actorRef{"u-jane-doe", "x"}})
-	if want := []egressOptions{{KiroAPIKey: true}, {}}; !slices.Equal(prov.provOpts, want) {
+	if want := []egressOptions{{KiroAPIKey: true}, {}}; !reflect.DeepEqual(prov.provOpts, want) {
 		t.Fatalf("provision options %v, want %v", prov.provOpts, want)
 	}
 }

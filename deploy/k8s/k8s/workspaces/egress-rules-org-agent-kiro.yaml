@@ -1,0 +1,11 @@
+# An org-provided Kiro API key for a Quark Cluster's core (services/workspace-gateway/org_agents.go): the same hosts
+# and header as a workspace user's key (egress-rules-kiro-api-key.yaml).
+rules:
+- https:
+    hostnames: [management.us-east-1.kiro.dev, runtime.us-east-1.kiro.dev, management.eu-central-1.kiro.dev,
+      runtime.eu-central-1.kiro.dev]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/org-agent/kiro

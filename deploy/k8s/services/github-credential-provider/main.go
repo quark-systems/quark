@@ -174,7 +174,11 @@ func main() {
 		users, wait = tok, tok.Wait
 	}
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
-	credprovider.RegisterCredentialProviderServer(srv, &server{tokens: users, keys: st, clusters: clusters})
+	var agents orgAgents
+	if cloud != "" {
+		agents = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
+	}
+	credprovider.RegisterCredentialProviderServer(srv, &server{tokens: users, keys: st, clusters: clusters, agents: agents})
 	lis, err := net.Listen("tcp", env("LISTEN_ADDR", ":50051"))
 	if err != nil {
 		slog.Error("listen", "err", err)

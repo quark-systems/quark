@@ -16,6 +16,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
+	"github.com/aws/aws-sdk-go-v2/service/kms"
 )
 
 // clusterAtespace is a Cluster's atespace: dp- and the data plane id's 32 hex digits (workspace-gateway clusterRef).
@@ -109,3 +114,92 @@ func (noUserTokens) Access(context.Context, string) (string, error) { return "",
 type noClusterTokens struct{}
 
 func (noClusterTokens) Access(context.Context, string) (string, error) { return "", errNotConnected }
+
+// orgAgentKinds are the agents an org can provide (workspace-gateway org_agents.go): served to a Cluster's actors at
+// ate-secret://github.quark8s.internal/org-agent/<kind>.
+var orgAgentKinds = []string{"anthropic", "bob", "kiro"}
+
+const orgAgentURIPrefix = "ate-secret://" + providerName + "/org-agent/"
+
+var errNoOrgAgent = errors.New("the org provides no such agent")
+
+type orgAgents interface {
+	// Key is the key the Cluster's org provides for kind; errNoOrgAgent when it provides none.
+	Key(ctx context.Context, dp, kind string) (string, error)
+}
+
+// ddbOrgAgents reads what workspace-gateway's awsOrgAgents writes: CLUSTER#<dp> {org} and ORG#<org> {agent_<kind>},
+// the key sealed with context {purpose: org-agent-key, org, kind}. Keys are cached for orgAgentTTL, so a change or a
+// removal reaches the egress within that.
+type ddbOrgAgents struct {
+	ddb   ddbAPI
+	kms   kmsAPI
+	table string
+	keyID string
+	now   func() time.Time
+
+	mu    sync.Mutex
+	cache map[string]cachedOrgAgent // dp + "/" + kind
+}
+
+type cachedOrgAgent struct {
+	key string
+	err error // errNoOrgAgent, cached too
+	at  time.Time
+}
+
+const orgAgentTTL = time.Minute
+
+func (d *ddbOrgAgents) Key(ctx context.Context, dp, kind string) (string, error) {
+	id := dp + "/" + kind
+	d.mu.Lock()
+	c, ok := d.cache[id]
+	d.mu.Unlock()
+	if ok && d.now().Sub(c.at) < orgAgentTTL {
+		return c.key, c.err
+	}
+	key, err := d.fetch(ctx, dp, kind)
+	if err != nil && !errors.Is(err, errNoOrgAgent) {
+		return "", err // not cached: try again next time
+	}
+	d.mu.Lock()
+	if d.cache == nil {
+		d.cache = map[string]cachedOrgAgent{}
+	}
+	d.cache[id] = cachedOrgAgent{key: key, err: err, at: d.now()}
+	d.mu.Unlock()
+	return key, err
+}
+
+func (d *ddbOrgAgents) fetch(ctx context.Context, dp, kind string) (string, error) {
+	get := func(pk string, attr string) (types.AttributeValue, error) {
+		out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, ConsistentRead: aws.Bool(true),
+			Key:                  map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}},
+			ProjectionExpression: aws.String("#a"), ExpressionAttributeNames: map[string]string{"#a": attr}})
+		if err != nil {
+			return nil, err
+		}
+		return out.Item[attr], nil
+	}
+	v, err := get("CLUSTER#"+dp, "org")
+	if err != nil {
+		return "", err
+	}
+	org, ok := v.(*types.AttributeValueMemberS)
+	if !ok || org.Value == "" {
+		return "", errNoOrgAgent
+	}
+	if v, err = get("ORG#"+org.Value, "agent_"+kind); err != nil {
+		return "", err
+	}
+	ct, ok := v.(*types.AttributeValueMemberB)
+	if !ok {
+		return "", errNoOrgAgent
+	}
+	out, err := d.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &d.keyID, CiphertextBlob: ct.Value,
+		EncryptionContext: map[string]string{"purpose": "org-agent-key", "org": org.Value, "kind": kind}})
+	if err != nil {
+		return "", err
+	}
+	return string(out.Plaintext), nil
+}

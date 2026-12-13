@@ -40,6 +40,12 @@ Each Project has an accountable owner, and its agents' commits carry that person
 3. Install the App on the account or organization whose repositories the org works on.
 4. In the desktop app, open **Cloud…**, then press **Link** next to the installation for that org.
 
+## On a Quark Cluster
+
+On a Quark Cluster (Kubernetes, `deploy/k8s`), the token stays outside the Cluster. With `QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS`, the control plane gives a Cluster's core the placeholder `EGRESS_GITHUB_TOKEN` in place of a real token, and the core signs `gh` and git in with it as above. The Quark Cluster's egress gateway puts the real installation token on the core's requests to github.com and api.github.com. github-credential-provider asks the control plane for it, with the cluster token, for the actor's Cluster (atespace `dp-<id>`), and caches it until shortly before it expires. The front door never hands out installation tokens.
+
+Org-provided agents work the same way. An org admin gives the org an Anthropic, IBM Bob or Kiro key (`PUT /v1/orgs/{org}/agents/{kind}`). The control plane passes the key to the Quark Cluster, which seals it into its users table, and keeps only the kind and the last four characters. The core learns its org's agents from `GET /v1/data-planes/{dp}/org-agents` every five minutes. For a harness whose extra accounts are keys (Bob, Kiro), it keeps a key account labelled "Provided by your org" whose key is a placeholder; the egress gateway replaces it with the org's key. Claude Code doesn't take a key account yet, so an org's Anthropic key is kept at the edge but not used.
+
 ## Not yet
 
 - A worker session that outlives its token: the credential file and `GH_TOKEN` are written when the clone is made and when the worker launches, and are not refreshed during the session.

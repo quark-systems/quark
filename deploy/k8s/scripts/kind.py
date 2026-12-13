@@ -1144,18 +1144,16 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     needed = {name for name in map(image_of, found.values()) if name}
     copies = {name: workspace_image(env, name, version) for name in sorted(needed)}
     templates = {p: kind_template(p, t, copies, version) for p, t in found.items()}
-    # The provider serves workspaces' user tokens (quark8s's App) and Clusters' installation tokens (Quark Cloud's).
-    cloud_github = cloud_github_app()
-    provider = github_app is not None or cloud_github
-    names = list(SERVICES) if provider else ["platform/workspace-gateway"]
-    images = {n: push_service(env, n) for n in names}
+    # The provider serves workspaces' user tokens (quark8s's App, when registered) and Quark Clusters' secrets: their
+    # org-provided agents' keys, and their installation tokens when Quark Cloud has its GitHub App.
+    images = {n: push_service(env, n) for n in SERVICES}
     docs = kind_manifests(github_app is not None, images, templates, ssh)
-    if cloud_github:
-        if github_app is None:
-            docs += render(ROOT / "k8s/kind/provider", images)
-        put_env(docs, "github-credential-provider", "QUARK_CLOUD_INTERNAL_URL", CLOUD_INTERNAL_URL)
-        put_env(docs, "github-credential-provider", "CLUSTER_API_TOKEN",
-                secretKeyRef={"name": "quark-cluster-api", "key": "token"})  # fmt: skip
+    if github_app is None:
+        docs += render(ROOT / "k8s/kind/provider", images)
+    put_env(docs, "github-credential-provider", "QUARK_CLOUD_INTERNAL_URL", CLOUD_INTERNAL_URL)
+    put_env(docs, "github-credential-provider", "CLUSTER_API_TOKEN",
+            secretKeyRef={"name": "quark-cluster-api", "key": "token"})  # fmt: skip
+    if cloud_github_app():
         put_env(docs, "workspace-gateway", "CLUSTER_GITHUB_EGRESS", "1")
     if github_app:
         # The addresses registered on the app as OAuth callbacks.
@@ -1185,9 +1183,11 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     apply(docs)
     gateway_ate_owner()
     sync_egress_policies(github_app is not None)
-    for ns, dep in [("agent-system", "workspace-gateway"), ("oauth2-proxy", "dev-sso")] + (
-        [("agent-system", "github-credential-provider")] if provider else []
-    ):
+    for ns, dep in [
+        ("agent-system", "workspace-gateway"),
+        ("oauth2-proxy", "dev-sso"),
+        ("agent-system", "github-credential-provider"),
+    ]:
         run(kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=300s"), capture=True)
     # A re-run with the same images doesn't restart the gateway; it must re-read a secret seeded into a new moto.
     run(kc("-n", "agent-system", "rollout", "restart", "deployment/workspace-gateway"), capture=True)
@@ -1201,11 +1201,6 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
             capture=True,
         )
         console.print(f"SSH is {ssh[0]}: `just kind-ssh` serves it at {ssh[1]}:{SSH_PORT}")
-    if not provider:
-        # A provider left from an earlier run with a GitHub App: no secret in moto any more, so it would crash-loop.
-        gcp = "github-credential-provider"
-        out(kc("-n", "agent-system", "delete", "--ignore-not-found", f"deployment/{gcp}", f"service/{gcp}",
-               f"networkpolicy/{gcp}", f"serviceaccount/{gcp}"))  # fmt: skip
     run(
         kc("-n", "agent-system", "rollout", "status", "deployment/workspace-gateway", "--timeout=300s"),
         capture=True,

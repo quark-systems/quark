@@ -1456,3 +1456,57 @@ async fn a_core_lists_no_harness_login_as_an_account() {
         "{listed:?}"
     );
 }
+
+/// A Quark Cluster's core keeps one placeholder key account per agent its
+/// org provides, for an installed harness that takes keys, and takes it away
+/// when the org stops providing it. A person's own accounts are untouched.
+#[tokio::test]
+async fn org_agents_become_placeholder_key_accounts() {
+    let s = setup_with(&[
+        "CLAUDE_CONFIG_DIR",
+        "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
+        "BOB_TEAM_ID",
+    ]);
+    exe(&s.dir.path().join("bin/bob"), "echo 2.1.0");
+    let mine = add(&s, json!({"harness": "bob", "api_key": "bob_ak_mine5678"})).await;
+    let kinds = |k: &[&str]| k.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let org = |s: &Setup| {
+        let accounts = s.accounts.clone();
+        async move {
+            accounts
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.label == quarkd::org_agents::LABEL)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // Bob is installed, Kiro isn't, and Claude Code doesn't take keys yet.
+    let changes = quarkd::org_agents::reconcile(&s.accounts, &kinds(&["bob", "kiro", "anthropic"]))
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let ours = org(&s).await;
+    assert_eq!(ours.len(), 1);
+    assert_eq!(ours[0].harness, "bob");
+    assert!(ours[0].api_key);
+    let service = format!("quark/accounts/{}", ours[0].id);
+    assert!(s.secrets.services().contains(&service));
+
+    // Asking again changes nothing.
+    let changes = quarkd::org_agents::reconcile(&s.accounts, &kinds(&["bob"]))
+        .await
+        .unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+
+    // The org stops providing Bob: its account goes, the person's stays.
+    quarkd::org_agents::reconcile(&s.accounts, &[])
+        .await
+        .unwrap();
+    assert!(org(&s).await.is_empty());
+    assert!(!s.secrets.services().contains(&service));
+    assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
+}

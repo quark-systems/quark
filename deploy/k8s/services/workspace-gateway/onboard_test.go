@@ -294,7 +294,11 @@ func (f *fakeProv) Delete(_ context.Context, ref actorRef) error {
 func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string, opts egressOptions) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.egress = append(f.egress, fmt.Sprintf("%s/%s %s kiro=%v", ref.atespace, ref.name, persona, opts.KiroAPIKey))
+	e := fmt.Sprintf("%s/%s %s kiro=%v", ref.atespace, ref.name, persona, opts.KiroAPIKey)
+	if len(opts.OrgAgents) > 0 {
+		e += " agents=" + strings.Join(opts.OrgAgents, ",")
+	}
+	f.egress = append(f.egress, e)
 	return f.egressErr
 }
 

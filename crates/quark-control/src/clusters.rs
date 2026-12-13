@@ -8,9 +8,14 @@ use sha2::{Digest, Sha256};
 
 #[async_trait::async_trait]
 pub trait Clusters: Send + Sync {
-    /// Makes the Cluster (or finds it) and hands its core the registration
-    /// code. Returns once the core is running.
-    async fn provision(&self, data_plane: &str, registration_code: &str) -> anyhow::Result<()>;
+    /// Makes the Cluster of `org` (or finds it) and hands its core the
+    /// registration code. Returns once the core is running.
+    async fn provision(
+        &self,
+        data_plane: &str,
+        org: &str,
+        registration_code: &str,
+    ) -> anyhow::Result<()>;
     /// Takes the Cluster away; gone already is fine.
     async fn delete(&self, data_plane: &str) -> anyhow::Result<()>;
     /// Whether `token` is the Quark Cluster's own (the cluster API token, which
@@ -19,6 +24,16 @@ pub trait Clusters: Send + Sync {
     /// Whether the Quark Cluster adds GitHub tokens to its Clusters' requests
     /// at its egress, so their cores are given only a placeholder.
     fn github_at_egress(&self) -> bool;
+    /// Gives `org` the agent key for `kind` (`None` takes it away) at the
+    /// Quark Cluster's edge, and its Clusters `clusters` the rules that use
+    /// it. Quark Cloud keeps none of the key.
+    async fn set_org_agent(
+        &self,
+        org: &str,
+        kind: &str,
+        key: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()>;
 }
 
 pub struct Gateway {
@@ -48,12 +63,17 @@ impl Gateway {
 
 #[async_trait::async_trait]
 impl Clusters for Gateway {
-    async fn provision(&self, data_plane: &str, registration_code: &str) -> anyhow::Result<()> {
+    async fn provision(
+        &self,
+        data_plane: &str,
+        org: &str,
+        registration_code: &str,
+    ) -> anyhow::Result<()> {
         let res = self
             .http
             .put(self.at(data_plane))
             .bearer_auth(&self.token)
-            .json(&serde_json::json!({"registration_code": registration_code}))
+            .json(&serde_json::json!({"registration_code": registration_code, "org": org}))
             .send()
             .await
             .context("reaching the Quark Cluster")?;
@@ -89,5 +109,36 @@ impl Clusters for Gateway {
 
     fn github_at_egress(&self) -> bool {
         self.github_egress
+    }
+
+    async fn set_org_agent(
+        &self,
+        org: &str,
+        kind: &str,
+        key: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        let url = format!("{}/_orgs/{org}/agents/{kind}", self.url);
+        let req = match key {
+            Some(key) => self
+                .http
+                .put(url)
+                .json(&serde_json::json!({"key": key, "clusters": clusters})),
+            None => self
+                .http
+                .delete(url)
+                .json(&serde_json::json!({"clusters": clusters})),
+        };
+        let res = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
+            // Never the body: the request carried the key.
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
     }
 }

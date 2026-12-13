@@ -379,6 +379,15 @@ impl Accounts {
     /// Every account: per harness, its default account (when the harness is
     /// installed or has added accounts) and then the added ones, oldest
     /// first. A harness without an account variable has only its default.
+    /// Whether `harness` is installed on this machine.
+    pub async fn installed(&self, harness: &str) -> bool {
+        self.harnesses
+            .list(false)
+            .await
+            .iter()
+            .any(|i| i.id == harness && i.install.installed)
+    }
+
     pub async fn list(&self) -> Result<Vec<Account>> {
         let infos = self.harnesses.list(false).await;
         let store = self.store.clone();

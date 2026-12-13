@@ -96,6 +96,7 @@ type clusters struct {
 	// githubEgress: Quark Cloud gives cores a placeholder GitHub token and the egress adds the real one
 	// (CLUSTER_GITHUB_EGRESS), so cores get egress-rules-cluster-github.yaml.
 	githubEgress bool
+	agents       orgAgentStore   // org-provided agents (org_agents.go); nil keeps none
 	egressSynced map[string]bool // dp -> its egress policy was put since this gateway started
 }
 
@@ -176,6 +177,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == healthPath:
 		w.WriteHeader(http.StatusOK)
+	case strings.HasPrefix(r.URL.Path, "/_orgs/"):
+		c.manageOrgAgent(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
@@ -215,12 +218,17 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		var body struct {
 			RegistrationCode string `json:"registration_code"`
+			Org              string `json:"org"` // for the org's agents (org_agents.go); older Quark Clouds send none
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 			clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"registration_code\": ...}")
 			return
 		}
-		if err := c.provision(r.Context(), dp, body.RegistrationCode); err != nil {
+		if body.Org != "" && !orgID.MatchString(body.Org) {
+			clusterError(w, http.StatusBadRequest, "bad_request", "not an org id")
+			return
+		}
+		if err := c.provision(r.Context(), dp, body.RegistrationCode, body.Org); err != nil {
 			slog.Error("cluster provision", "dp", dp, "err", err)
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
 			return
@@ -254,8 +262,9 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 }
 
 // coreEgress is what a core's egress policy is made from (provision.go egressPolicy).
-func (c *clusters) coreEgress() egressOptions {
-	return egressOptions{ClusterGitHub: c.githubEgress}
+func (c *clusters) coreEgress(ctx context.Context, dp string) (egressOptions, error) {
+	agents, err := c.clusterAgents(ctx, dp)
+	return egressOptions{ClusterGitHub: c.githubEgress, OrgAgents: agents}, err
 }
 
 // syncEgress gives a running core the egress policy this gateway makes, once per Cluster per gateway start: a core
@@ -271,7 +280,11 @@ func (c *clusters) syncEgress(dp string) {
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		if err := c.g.prov.EgressPolicy(ctx, clusterRef(dp), coreTemplate, c.coreEgress()); err != nil {
+		opts, err := c.coreEgress(ctx, dp)
+		if err == nil {
+			err = c.g.prov.EgressPolicy(ctx, clusterRef(dp), coreTemplate, opts)
+		}
+		if err != nil {
 			slog.Warn("cluster egress policy", "dp", dp, "err", err)
 			c.mu.Lock()
 			delete(c.egressSynced, dp) // try again at its next request
@@ -281,12 +294,22 @@ func (c *clusters) syncEgress(dp string) {
 }
 
 // provision makes the Cluster's actor (or finds it), then hands it its settings with the registration code.
-func (c *clusters) provision(ctx context.Context, dp, code string) error {
+func (c *clusters) provision(ctx context.Context, dp, code, org string) error {
 	if _, err := c.ensureKey(ctx, dp); err != nil {
 		return fmt.Errorf("the Cluster's secrets key: %w", err)
 	}
+	// After the key: SaveKey makes the CLUSTER# item and refuses one that exists.
+	if org != "" && c.agents != nil {
+		if err := c.agents.SetClusterOrg(ctx, dp, org); err != nil {
+			return fmt.Errorf("the Cluster's org: %w", err)
+		}
+	}
 	ref := clusterRef(dp)
-	if err := c.g.prov.Provision(ctx, ref, coreTemplate, c.coreEgress()); err != nil {
+	opts, err := c.coreEgress(ctx, dp)
+	if err != nil {
+		return fmt.Errorf("the org's agents: %w", err)
+	}
+	if err := c.g.prov.Provision(ctx, ref, coreTemplate, opts); err != nil {
 		return err
 	}
 	return c.pushSettings(ctx, dp, code)
