@@ -57,6 +57,9 @@ page lists every merged pull request.
 
 - `just kind-migrate` moves Quark Clusters' cores to the image the last `kind-up` built, as it does
   workspaces, so a redeployed Cluster runs the new Quark.
+- `just kind-up` builds the local cluster's Go services (the workspace gateway and the GitHub credential
+  provider) for the machine they run on. On an Apple silicon Mac they were Intel builds running emulated,
+  where Go crashes now and then, which dropped the gateway and agents' credential fetches.
 
 - Quark merges pull requests on GitHub repositories that disallow squash merges (for example a
   rebase-only repository). The guarded merge reads the repository's allowed merge methods and
