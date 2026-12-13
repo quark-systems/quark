@@ -124,6 +124,11 @@ CRANE = "github.com/google/go-containerregistry/cmd/crane@v0.22.1"  # registry-t
 GITHUB_APP_FILE = (
     Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "quark8s/github-app.json"
 )
+# Quark Cloud's GitHub App, which `just kind-cloud-github-app` registers: its OAuth client for sign-in and its id and
+# private key for Clusters' repo tokens. Kept outside every checkout, so any checkout or worktree's kind-up uses it.
+CLOUD_GITHUB_APP_FILE = (
+    Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "quark-cloud/github-app.json"
+)
 MOTO_GITHUB_SECRET = (
     "agent-platform/github-app"  # what the gateway and provider read (their GITHUB_APP_SECRET_ID)
 )
@@ -928,11 +933,48 @@ def put_env(docs: list[dict], deployment: str, name: str, value: str | None = No
     raise SystemExit(f"no deployment {deployment} in the kind manifests")
 
 
+def cloud_app_settings() -> dict[str, str]:
+    """Quark Cloud's GitHub App: client-id, client-secret, app-id and app-key, each when known. The App
+    `just kind-cloud-github-app` registered, with .env's QUARK_CLOUD_GITHUB_* overriding it (an App registered by
+    hand, such as the AWS pilot's)."""
+    found: dict[str, str] = {}
+    if CLOUD_GITHUB_APP_FILE.exists():
+        app = json.loads(CLOUD_GITHUB_APP_FILE.read_text())
+        found = {
+            "client-id": app.get("client_id") or "",
+            "client-secret": app.get("client_secret") or "",
+            "app-id": str(app.get("app_id") or ""),
+            "app-key": app.get("private_key_pem") or "",
+        }
+    env = {k: os.environ.get(f"QUARK_CLOUD_GITHUB_{k.upper().replace('-', '_')}") or "" for k in
+           ("client-id", "client-secret", "app-id")}  # fmt: skip
+    if env["client-id"] or env["client-secret"]:
+        found |= {"client-id": env["client-id"], "client-secret": env["client-secret"]}
+    key_file = os.environ.get("QUARK_CLOUD_GITHUB_APP_KEY_FILE") or ""
+    if env["app-id"] or key_file:
+        if not (env["app-id"] and key_file):
+            raise SystemExit(
+                "set both QUARK_CLOUD_GITHUB_APP_ID and QUARK_CLOUD_GITHUB_APP_KEY_FILE, or neither"
+            )
+        key = Path(key_file).expanduser()
+        if not key.is_absolute():
+            key = ROOT / key
+        if not key.is_file():
+            raise SystemExit(f"QUARK_CLOUD_GITHUB_APP_KEY_FILE: no file at {key}")
+        found |= {"app-id": env["app-id"], "app-key": key.read_text()}
+    return {k: v for k, v in found.items() if v}
+
+
+def cloud_sign_in() -> bool:
+    """Quark Cloud signs people in with GitHub, not the dev identity."""
+    app = cloud_app_settings()
+    return bool(app.get("client-id") and app.get("client-secret"))
+
+
 def cloud_github_app() -> bool:
-    """Quark Cloud's GitHub App id and key are in .env (cloud_secret): Clusters' cores get GitHub tokens at egress."""
-    return bool(
-        os.environ.get("QUARK_CLOUD_GITHUB_APP_ID") and os.environ.get("QUARK_CLOUD_GITHUB_APP_KEY_FILE")
-    )
+    """Quark Cloud has its GitHub App's id and key (cloud_secret): Clusters' cores get GitHub tokens at egress."""
+    app = cloud_app_settings()
+    return bool(app.get("app-id") and app.get("app-key"))
 
 
 def kind_manifests(
@@ -1315,23 +1357,13 @@ def cloud_secret() -> dict:
         "signing-key": have.get("signing-key") or "",
         "database-password": have.get("database-password") or secrets.token_urlsafe(24),
     }
-    gh_id = os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_ID") or ""
-    gh_secret = os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_SECRET") or ""
-    if gh_id and gh_secret:
-        data |= {"github-client-id": gh_id, "github-client-secret": gh_secret}
+    app = cloud_app_settings()
+    if app.get("client-id") and app.get("client-secret"):
+        data |= {"github-client-id": app["client-id"], "github-client-secret": app["client-secret"]}
     else:
         data["dev-identity"] = dev_login()
-    app_id = os.environ.get("QUARK_CLOUD_GITHUB_APP_ID") or ""
-    key_file = os.environ.get("QUARK_CLOUD_GITHUB_APP_KEY_FILE") or ""
-    if app_id and key_file:
-        key = Path(key_file).expanduser()
-        if not key.is_absolute():
-            key = ROOT / key
-        if not key.is_file():
-            raise SystemExit(f"QUARK_CLOUD_GITHUB_APP_KEY_FILE: no file at {key}")
-        data |= {"github-app-id": app_id, "github-app-key": key.read_text()}
-    elif app_id or key_file:
-        raise SystemExit("set both QUARK_CLOUD_GITHUB_APP_ID and QUARK_CLOUD_GITHUB_APP_KEY_FILE, or neither")
+    if app.get("app-id") and app.get("app-key"):
+        data |= {"github-app-id": app["app-id"], "github-app-key": app["app-key"]}
     return data
 
 
@@ -1371,12 +1403,12 @@ def deploy_cloud(env: dict) -> None:
     who = (
         "GitHub"
         if "github-client-id" in data
-        else f"the dev identity {data['dev-identity']!r} (no GitHub App client in .env)"
+        else f"the dev identity {data['dev-identity']!r} (no GitHub App yet: `just kind-cloud-github-app`)"
     )
     repos = (
         ""
         if "github-app-id" in data
-        else "; Clusters get no GitHub tokens (no GitHub App id and key in .env)"
+        else "; Clusters get no GitHub tokens (no GitHub App yet: `just kind-cloud-github-app`)"
     )
     console.print(
         f"[green]Quark Cloud is up[/]: `just kind-open` serves it at {CLOUD_URL}; sign-in is {who}{repos}"
@@ -1415,9 +1447,7 @@ def open_browser_port(port: int) -> None:
     # Quark Cloud on its own port, in the background, restarted the same way: its front door, workspace-gateway's
     # cluster listener, which serves Quark Cloud and every Cluster's app at /dp/<id>/ (clusters.go). With the dev
     # identity anyone who reaches it is signed in as you, so it stays on this machine until a GitHub OAuth app is set.
-    cloud_addresses = (
-        addresses if os.environ.get("QUARK_CLOUD_GITHUB_CLIENT_ID") else LISTEN_ADDRESSES["localhost"]
-    )
+    cloud_addresses = addresses if cloud_sign_in() else LISTEN_ADDRESSES["localhost"]
     cloud = subprocess.Popen(
         ["sh", "-c", "while :; do " + " ".join(map(shlex.quote, kc("-n", "agent-system", "port-forward",
          f"--address={cloud_addresses}", "svc/workspace-gateway-clusters", f"{CLOUD_PORT}:8090"))) + "; sleep 2; done"],

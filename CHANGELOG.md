@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- `just kind-cloud-github-app` registers Quark Cloud's GitHub App for the local Quark Cluster through GitHub's
+  manifest flow and keeps it in `~/.config/quark-cloud/`, so `kind-up` from any checkout signs people in with GitHub.
 - The admin console: an Admin screen in the Quark app for an org's Clusters (state, worker hosts,
   version, last seen; new and delete) and its people (roles, removing someone, invitations with a
   link to send, withdrawing one). It works in the desktop app and in a browser showing a Quark
