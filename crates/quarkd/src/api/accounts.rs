@@ -114,16 +114,28 @@ pub struct AccountQuery {
 )]
 pub async fn list(
     State(state): State<AppState>,
+    claims: Option<Extension<Claims>>,
     Query(q): Query<AccountQuery>,
 ) -> Result<Json<Vec<Account>>, ApiError> {
     if q.refresh {
         state.accounts.refresh_quota(None).await?;
     }
     let mut accounts = state.accounts.list().await?;
+    accounts.retain(|a| visible_to(a, claims.as_deref()));
     if let Some(h) = q.harness {
         accounts.retain(|a| a.harness == h);
     }
     Ok(Json(accounts))
+}
+
+/// Sign-ins are each person's own: on a Quark Cluster someone sees only
+/// theirs, and the Cluster's own ones that nobody added (its harnesses'
+/// built-in logins). Admins included. Off a Cluster (no token), all.
+fn visible_to(a: &Account, claims: Option<&Claims>) -> bool {
+    match (claims, &a.owner) {
+        (None, _) | (_, None) => true,
+        (Some(c), Some(o)) => o.user_id == c.sub,
+    }
 }
 
 /// One account.
@@ -136,9 +148,14 @@ pub async fn list(
 )]
 pub async fn get(
     State(state): State<AppState>,
+    claims: Option<Extension<Claims>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
-    Ok(Json(state.accounts.get(&id).await?))
+    let a = state.accounts.get(&id).await?;
+    if !visible_to(&a, claims.as_deref()) {
+        return Err(ApiError::not_found());
+    }
+    Ok(Json(a))
 }
 
 /// Add an account: a config directory for a harness that supports more than
@@ -728,4 +745,59 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/accounts/{id}/disable", post(disable))
         .route("/v1/accounts/{id}/remove", post(remove))
         .route("/v1/accounts/{id}/enable", post(enable))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_systems::AccountOwner;
+
+    fn claims(sub: &str, role: &str) -> Claims {
+        serde_json::from_value(serde_json::json!({
+            "iss": "cp", "sub": sub, "aud": "dp", "iat": 0, "nbf": 0, "exp": 1,
+            "jti": "j", "kind": "user", "org": "org_1", "role": role,
+        }))
+        .unwrap()
+    }
+
+    fn account(owner: Option<&str>) -> Account {
+        Account {
+            id: "acc_1".into(),
+            harness: "bob".into(),
+            label: "Mine".into(),
+            config_dir: None,
+            api_key: true,
+            team_id: None,
+            default: false,
+            pools: vec![],
+            health: quark_systems::HarnessAuth {
+                state: quark_systems::AuthState::Configured,
+                detail: String::new(),
+            },
+            quota: quark_systems::AccountQuota::empty(quark_systems::QuotaState::Known, None),
+            active_tasks: 0,
+            launchable: true,
+            created_at: None,
+            enabled: true,
+            availability: quark_systems::AccountAvailability::Enabled,
+            removing: false,
+            host_token: None,
+            token: false,
+            owner: owner.map(|u| AccountOwner {
+                user_id: u.into(),
+                name: u.into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn someone_sees_only_their_own_sign_ins_admins_included() {
+        let dana = claims("usr_dana", "member");
+        let admin = claims("usr_admin", "admin");
+        assert!(visible_to(&account(Some("usr_dana")), Some(&dana)));
+        assert!(!visible_to(&account(Some("usr_dana")), Some(&admin)));
+        // The Cluster's own logins, which nobody added, and any on a Mac.
+        assert!(visible_to(&account(None), Some(&dana)));
+        assert!(visible_to(&account(Some("usr_dana")), None));
+    }
 }
