@@ -6,8 +6,10 @@
   "scripts": {
     "predev": "node scripts/check-deps.mjs",
     "dev": "vite",
+    "dev:console": "vite -c vite.console.config.ts",
     "prebuild": "node scripts/check-deps.mjs",
     "build": "tsc -b && vite build",
+    "build:console": "tsc -b && vite build -c vite.console.config.ts",
     "typecheck": "tsc -b",
     "test": "vitest run",
     "e2e": "playwright test",

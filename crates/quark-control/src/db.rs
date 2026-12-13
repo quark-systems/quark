@@ -26,6 +26,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "005_failed_clusters",
         include_str!("../migrations/005_failed_clusters.sql"),
     ),
+    (
+        "006_cluster_owner",
+        include_str!("../migrations/006_cluster_owner.sql"),
+    ),
 ];
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
@@ -867,14 +871,15 @@ impl Db {
         name: &str,
         region: &str,
         registration_hash: &str,
+        created_by: Option<&str>,
     ) -> anyhow::Result<DataPlane> {
         let id = secret::id("dp");
         self.conn()
             .await?
             .execute(
-                "INSERT INTO data_planes (id, org_id, name, region, status, registration_hash)
-                 VALUES ($1, $2, $3, $4, 'pending', $5)",
-                &[&id, &org_id, &name, &region, &registration_hash],
+                "INSERT INTO data_planes (id, org_id, name, region, status, registration_hash, created_by)
+                 VALUES ($1, $2, $3, $4, 'pending', $5, $6)",
+                &[&id, &org_id, &name, &region, &registration_hash, &created_by],
             )
             .await?;
         self.data_plane(&id).await?.context("data plane vanished")
@@ -990,7 +995,7 @@ impl Db {
 }
 
 const DP_SELECT: &str = "SELECT id, org_id, name, region, status, jwks, address, version, epoch, \
-     nodes, last_seen, created_at FROM data_planes";
+     nodes, last_seen, created_at, created_by FROM data_planes";
 
 fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
     let jwks: Option<serde_json::Value> = r.get(5);
@@ -1007,6 +1012,7 @@ fn data_plane_of(r: &Row) -> anyhow::Result<DataPlane> {
         nodes: r.get(9),
         last_seen: r.get(10),
         created_at: r.get(11),
+        created_by: r.get(12),
     })
 }
 
@@ -1106,6 +1112,8 @@ pub struct DataPlane {
     pub last_seen: Option<OffsetDateTime>,
     #[serde(with = "time::serde::rfc3339")]
     pub created_at: OffsetDateTime,
+    /// The user who made it, when known.
+    pub created_by: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

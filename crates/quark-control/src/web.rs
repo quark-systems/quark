@@ -149,9 +149,103 @@ pub async fn logout(
         .into_response())
 }
 
-/// A path sign-in may return to: an invitation link or the device page.
+/// A path sign-in may return to: an invitation link, the device page or a
+/// console page. Only plain paths, so it can't send the browser elsewhere.
 fn next_ok(path: &str) -> bool {
-    path == "/device" || path.strip_prefix("/invite/").is_some_and(invite_code_ok)
+    path == "/device"
+        || path.strip_prefix("/invite/").is_some_and(invite_code_ok)
+        || path.strip_prefix("/console/").is_some_and(|rest| {
+            rest.len() <= 200
+                && !rest.contains("//")
+                && rest
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_'))
+        })
+}
+
+/// Where the console's built files are (`npm run build:console` in app/).
+fn console_dir() -> std::path::PathBuf {
+    std::env::var_os("QUARK_CONTROL_CONSOLE_DIR")
+        .map(Into::into)
+        .unwrap_or_else(|| "/usr/share/quark-control/console".into())
+}
+
+/// `/console`: the admin console's home is `/console/`, which its relative
+/// asset paths need.
+pub async fn console_root() -> Redirect {
+    Redirect::permanent("/console/")
+}
+
+/// `/console/...`: the admin console, a web app of its own. Its built files
+/// are served as they are; any other path is one of its pages, so it gets
+/// the app's console.html, after signing in.
+pub async fn console(
+    State(app): St,
+    headers: HeaderMap,
+    path: Option<Path<String>>,
+) -> ApiResult<Response> {
+    let rest = path.map(|Path(p)| p).unwrap_or_default();
+    let dir = console_dir();
+    let safe = !rest.is_empty()
+        && rest
+            .split('/')
+            .all(|part| !part.is_empty() && part != ".." && part != "." && !part.contains('\\'));
+    if safe {
+        if let Ok(bytes) = tokio::fs::read(dir.join(&rest)).await {
+            let cache = if rest.starts_with("assets/") {
+                "public, max-age=31536000, immutable"
+            } else {
+                "no-cache"
+            };
+            return Ok((
+                [
+                    (header::CONTENT_TYPE, content_type(&rest)),
+                    (header::CACHE_CONTROL, cache),
+                ],
+                bytes,
+            )
+                .into_response());
+        }
+        if rest.starts_with("assets/") {
+            return Ok(StatusCode::NOT_FOUND.into_response());
+        }
+    }
+    if session_user(&app, &headers).await?.is_none() {
+        let back = format!("/console/{rest}");
+        let back = if next_ok(&back) {
+            back
+        } else {
+            "/console/".into()
+        };
+        let next = set_cookie(&app, NEXT_COOKIE, &back, "/", PKCE_TTL_SECS);
+        return Ok(([(header::SET_COOKIE, next)], pages::sign_in()).into_response());
+    }
+    match tokio::fs::read(dir.join("console.html")).await {
+        Ok(index) => Ok((
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-cache"),
+            ],
+            index,
+        )
+            .into_response()),
+        Err(_) => Ok(pages::console_missing().into_response()),
+    }
+}
+
+fn content_type(path: &str) -> &'static str {
+    match path.rsplit('.').next().unwrap_or("") {
+        "html" => "text/html; charset=utf-8",
+        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "ico" => "image/x-icon",
+        "woff2" => "font/woff2",
+        "json" | "map" => "application/json",
+        "txt" => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
 }
 
 /// Links the GitHub App's installation on the person's own GitHub account to
@@ -228,7 +322,7 @@ pub async fn home(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     if app.clusters.is_none() {
         return Ok(pages::not_ready().into_response());
     }
-    start_cluster(&app, &org.id, "Personal").await?;
+    start_cluster(&app, &org.id, "Personal", &user_id).await?;
     Ok(starting(&user).into_response())
 }
 
@@ -253,7 +347,7 @@ pub async fn start_again(State(app): St, headers: HeaderMap) -> ApiResult<Respon
             app.db.delete_data_plane(&dp.id).await?;
         }
         if app.clusters.is_some() {
-            start_cluster(&app, &org.id, "Personal").await?;
+            start_cluster(&app, &org.id, "Personal", &user_id).await?;
         }
     }
     Ok(Redirect::to("/").into_response())
@@ -263,14 +357,19 @@ pub async fn start_again(State(app): St, headers: HeaderMap) -> ApiResult<Respon
 /// background: the data plane is `pending` until its core registers. A make
 /// that fails is undone on the Quark Cluster, as far as it got, and the data
 /// plane is marked `failed`, so nothing retries until the person asks.
-pub async fn start_cluster(app: &Arc<App>, org: &str, name: &str) -> ApiResult<DataPlane> {
+pub async fn start_cluster(
+    app: &Arc<App>,
+    org: &str,
+    name: &str,
+    by: &str,
+) -> ApiResult<DataPlane> {
     let clusters = app.clusters.clone().ok_or_else(|| {
         ApiError::bad("this Quark Cloud has no Quark Cluster to make Clusters in")
     })?;
     let code = secret::token("reg");
     let dp = app
         .db
-        .create_data_plane(org, name, "cluster", &secret::hash(&code))
+        .create_data_plane(org, name, "cluster", &secret::hash(&code), Some(by))
         .await?;
     let (app, id, org) = (app.clone(), dp.id.clone(), org.to_string());
     tokio::spawn(async move {

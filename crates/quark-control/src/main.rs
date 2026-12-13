@@ -200,7 +200,7 @@ async fn bootstrap(args: BootstrapArgs) -> anyhow::Result<()> {
             d
         }
         None => {
-            db.create_data_plane(&org.id, &args.data_plane, &args.region, h)
+            db.create_data_plane(&org.id, &args.data_plane, &args.region, h, None)
                 .await?
         }
     };

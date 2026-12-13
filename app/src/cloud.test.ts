@@ -1,6 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { invitationLink, pageCluster } from "./cloud";
-import { clusterState } from "./screens/Admin";
+import { consoleUrl, invitationLink, pageCluster } from "./cloud";
 
 describe("pageCluster", () => {
   it("reads the Cluster from a /dp/<id>/ base path", () => {
@@ -14,23 +13,14 @@ describe("pageCluster", () => {
   });
 });
 
-describe("clusterState", () => {
-  const now = Date.parse("2026-12-13T12:00:00Z");
-  it("is Starting until the core registers", () => {
-    expect(clusterState({ status: "pending", last_seen: null }, now).word).toBe("Starting");
-    expect(clusterState({ status: "failed", last_seen: null }, now).word).toBe("Couldn't start");
-  });
-  it("is Running with a recent heartbeat", () => {
-    expect(clusterState({ status: "active", last_seen: "2026-12-13T11:59:30Z" }, now).word).toBe("Running");
-  });
-  it("is Not running once heartbeats stop", () => {
-    expect(clusterState({ status: "active", last_seen: "2026-12-13T11:50:00Z" }, now).word).toBe("Not running");
-    expect(clusterState({ status: "active", last_seen: null }, now).word).toBe("Not running");
-  });
-});
-
 describe("invitationLink", () => {
   it("is Quark Cloud's invite page for the code", () => {
     expect(invitationLink("https://quark.example.com/", "inv_abc")).toBe("https://quark.example.com/invite/inv_abc");
+  });
+});
+
+describe("consoleUrl", () => {
+  it("is Quark Cloud's /console/", () => {
+    expect(consoleUrl("https://quark.example.com/")).toBe("https://quark.example.com/console/");
   });
 });

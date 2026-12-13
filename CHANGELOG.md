@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- The admin console is Quark Cloud's own web app at `/console/`, across all of an org's Clusters: a
+  Clusters page with system health, state from the Quark Cluster (running, asleep, needs
+  attention), owner, worker hosts awake, version and last used, with search and filters, new and
+  delete; and a People page (roles, removing someone, invitations). It replaces the Quark app's
+  Admin screen; the app links to it. Quark Cloud records who made each Cluster
+  (`created_by`) and reports what the Quark Cluster says about them (`GET /v1/orgs/{org}/fleet`).
 - Quark Cloud's browser pages follow the Quark Cloud design: sign-in ("Continue with GitHub", and
   a page for a sign-in that didn't finish), getting ready as setup steps, couldn't start, and an
   invitation page that says what joining brings (the org's signed-in agents, its GitHub

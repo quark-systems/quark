@@ -41,7 +41,11 @@ Tokens, codes and invitations are random 256-bit values, shown once and stored o
 A browser signs in at `/` with the same flow and keeps the refresh token as an httpOnly session cookie. Two routes use that cookie:
 
 - `POST /v1/auth/web/token {data_plane}`: the gateway trades it for a `user` token for the Cluster the browser opens.
-- `POST /v1/auth/web/session`: the Quark app running in the browser trades it for a 15-minute session token, which it uses to call this API (the admin console). Only a request whose `Origin` is Quark Cloud's own address gets one.
+- `POST /v1/auth/web/session`: a page on Quark Cloud's own origin (the admin console, or the Quark app in the browser) trades it for a 15-minute session token, which it uses to call this API. Only a request whose `Origin` is Quark Cloud's own address gets one.
+
+The admin console is a web app of its own at `/console/`, for an org's Clusters and people across all of its Clusters. It is built from `app/` (`npm run build:console`) into the image, and quark-control serves its files from `QUARK_CONTROL_CONSOLE_DIR` (default `/usr/share/quark-control/console`). Its pages need a signed-in browser; signing in comes back to the page. The Quark app links to it.
+
+`/device` signs another device in by the code it shows (the device flow's `verification_uri`).
 
 An invitation link is `/invite/<code>`. It shows the org, the role and who sent it. Someone who isn't signed in signs in first and comes back to it. Joining is a same-origin `POST` to the same address.
 
@@ -54,7 +58,8 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `POST /v1/orgs {name}` | signed in; becomes its admin |
 | `POST /v1/invitations/accept {code}` | signed in; the named GitHub login when the invitation names one |
 | `POST /v1/tokens {data_plane}` | a member of that data plane's org: a `user` token with their role, and the core's address |
-| `GET /v1/orgs/{org}/members`, `GET …/data-planes` | any member |
+| `GET /v1/orgs/{org}/members`, `GET …/data-planes` | any member; a data plane carries `created_by`, who made it |
+| `GET /v1/orgs/{org}/fleet` | any member: what the Quark Cluster says about each active Cluster now (`state`, such as `running` or `suspended`, and its `worker_hosts`); `reachable` is false when it answered for none |
 | `PATCH /v1/orgs/{org}/members/{user} {role}`, `DELETE …` | admin (anyone may leave); never leaves an org with no admin |
 | `POST /v1/orgs/{org}/invitations {role, login?}` | admin; the code is shown once, valid 7 days |
 | `GET /v1/orgs/{org}/invitations`, `DELETE …/{id}` | admin: the invitations nobody has used yet (never their codes), and withdrawing one |

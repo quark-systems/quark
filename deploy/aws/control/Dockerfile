@@ -1,6 +1,16 @@
-# The control plane's image (quark-control), for ECS Fargate on Arm.
-# Build from the repository root:
+# Quark Cloud's image (quark-control, and the admin console it serves at /console/), for ECS
+# Fargate on Arm and for the local Quark Cluster. Build from the repository root:
 #   docker build --platform linux/arm64 -f deploy/aws/control/Dockerfile -t quark-control .
+
+# The admin console: a web app in app/ (vite.console.config.ts). CI typechecks it, so this only bundles.
+FROM node:22-bookworm-slim AS console
+WORKDIR /src/app
+COPY app/package.json app/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY docs/design-system /src/docs/design-system
+COPY app ./
+RUN npx vite build -c vite.console.config.ts
+
 FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
@@ -14,6 +24,7 @@ RUN apt-get update \
  && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/* \
  && useradd --system --uid 10001 quark
 COPY --from=build /quark-control /usr/local/bin/quark-control
+COPY --from=console /src/app/dist-console /usr/share/quark-control/console
 USER quark
 ENV QUARK_CONTROL_DATABASE_CA=/etc/ssl/rds-global-bundle.pem
 EXPOSE 8080

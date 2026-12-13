@@ -248,6 +248,18 @@ pub fn invitation(v: &InviteView) -> Html<String> {
     )
 }
 
+/// `/console/` on a Quark Cloud built without the console's files.
+pub fn console_missing() -> Html<String> {
+    page(
+        "Console",
+        &format!(
+            r#"{MARK}<h2>The console isn't installed here</h2>
+<p class="muted">This Quark Cloud was built without its console. Build it with <code>npm run build:console</code> in <code>app/</code> and point <code>QUARK_CONTROL_CONSOLE_DIR</code> at the result.</p>
+<a class="button secondary" href="/">Go to Quark Cloud</a>"#
+        ),
+    )
+}
+
 pub fn invitation_unusable() -> Html<String> {
     page(
         "This invitation can't be used",
