@@ -542,12 +542,32 @@ def source_tag(src: str) -> str:
 
 
 def push_service(env: dict, name: str) -> str:
-    """Builds the service in the VM (native architecture) and pushes it to the local registry, once per source hash."""
+    """Builds the service in the VM (native architecture) and pushes it to the local registry, once per source hash and
+    architecture. The Containerfiles default TARGETARCH to amd64, which `docker build` keeps even with --platform: an
+    amd64 binary then runs emulated on an arm64 VM, where Go crashes ("marked free object in span"). Pass it."""
     src, _ = SERVICES[name]
-    tag = source_tag(src)
+    arch = run(["docker", "version", "--format", "{{.Server.Arch}}"], env=env, capture=True).strip()
+    tag = f"{source_tag(src)}-{arch}-native"
     image = f"{REGISTRY}/{name}:{tag}"
     if not registry_digest(name, tag):
-        run(["docker", "build", "-q", "-f", f"{src}/Containerfile", "-t", image, src], env=env, cwd=ROOT)
+        run(
+            [
+                "docker",
+                "build",
+                "-q",
+                "--platform",
+                f"linux/{arch}",
+                "--build-arg",
+                f"TARGETARCH={arch}",
+                "-f",
+                f"{src}/Containerfile",
+                "-t",
+                image,
+                src,
+            ],
+            env=env,
+            cwd=ROOT,
+        )
         run(["docker", "push", "-q", image], env=env)
     return image
 
