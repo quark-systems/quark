@@ -13,6 +13,8 @@ import { Settings } from "./Settings";
 import { ROLE_WORD, shownRole } from "./People";
 import { Tools } from "./Tools";
 
+const NEW_ORG = "__new_org";
+
 const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "projects", label: "Projects", icon: "repository" },
   { page: "clusters", label: "Clusters", icon: "cloud" },
@@ -76,11 +78,16 @@ export function Console() {
           </a>
         ))}
         <div className="c-nav-foot">
-          {orgs.length > 1 ? (
-            <select aria-label="Org" value={org?.id ?? ""} onChange={(e) => go(route.page, e.target.value)}>
-              {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-            </select>
-          ) : <span className="ink-2">{org?.name ?? ""}</span>}
+          <select aria-label="Org" value={org?.id ?? ""} data-testid="org-switcher" onChange={(e) => {
+            if (e.target.value !== NEW_ORG) { go(route.page, e.target.value); return; }
+            const name = window.prompt("Name the new org. You'll be its owner.")?.trim();
+            if (!name) { e.target.value = org?.id ?? ""; return; }
+            api.createOrg(name).then((o) => { loadMe(); go("settings", o.id); })
+              .catch((x) => setErr(x instanceof Error ? x.message : String(x)));
+          }}>
+            {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
+            <option value={NEW_ORG}>New org…</option>
+          </select>
           <span className="me">{me ? me.user.login ?? me.user.name : ""}</span>
         </div>
       </nav>

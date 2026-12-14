@@ -165,15 +165,112 @@ pub fn getting_ready(login: &str) -> Html<String> {
     )
 }
 
-/// The Quark Cluster couldn't make the person's Cluster.
-pub fn could_not_start() -> Html<String> {
+/// The Quark Cluster couldn't make the org's Cluster.
+pub fn could_not_start(org: &str) -> Html<String> {
     page(
         "Quark couldn't start",
         &format!(
             r#"{MARK}<span class="pill failed">Couldn't start</span>
 <h2>Something went wrong while getting Quark ready</h2>
 <p class="muted">Nothing of yours was lost. Try again; if it keeps happening, tell whoever runs this Quark Cloud.</p>
-<form method="post" action="/start-again"><button class="button primary" type="submit">Try again</button></form>"#
+<form method="post" action="/start-again?org={}"><button class="button primary" type="submit">Try again</button></form>"#,
+            escape(org)
+        ),
+    )
+}
+
+/// Invitations that name the person, each joined with one press.
+fn waiting_list(waiting: &[crate::db::Waiting], heading: &str) -> String {
+    if waiting.is_empty() {
+        return String::new();
+    }
+    let rows: String = waiting
+        .iter()
+        .map(|w| {
+            format!(
+                r#"<div class="row"><span class="soft"><strong>{org}</strong>: {by} invited you as {role}</span>
+<form method="post" action="/invitations/{id}/join" class="end" style="width:auto"><button class="button secondary" type="submit">Join {org}</button></form></div>"#,
+                org = escape(&w.org_name),
+                by = escape(&w.invited_by),
+                role = match w.role {
+                    quark_auth::Role::Admin => "an admin",
+                    quark_auth::Role::Member => "a member",
+                    quark_auth::Role::Viewer => "a viewer",
+                },
+                id = escape(&w.id),
+            )
+        })
+        .collect();
+    format!(
+        r#"<div class="offer" data-testid="waiting"><span class="label">{heading}</span>{rows}</div>"#
+    )
+}
+
+fn new_org_form(name: &str, button: &str) -> String {
+    format!(
+        r#"<form method="post" action="/orgs" data-testid="new-org"><div class="row"><input class="field text" name="name" value="{}" maxlength="100" placeholder="Acme" aria-label="Org name" required>
+<button class="button primary" type="submit">{button}</button></div></form>"#,
+        escape(name)
+    )
+}
+
+/// `/` for someone in no org yet: set one up, or join one that invited them.
+pub fn set_up(login: &str, waiting: &[crate::db::Waiting]) -> Html<String> {
+    let invited = waiting_list(waiting, "You've been invited");
+    page(
+        "Set up your org",
+        &format!(
+            r#"<span data-wide hidden></span>{MARK}<h1>Set up your org</h1>
+<p class="muted">An org holds your team's projects, people and tools. You'll be its owner, and you can invite people as soon as it's made.</p>
+{invited}{form}
+<p class="small muted">Joining a team that uses Quark? Open the invitation link they sent you instead.</p>"#,
+            form = new_org_form(login, "Create org"),
+        ),
+    )
+}
+
+/// One of the person's orgs, for choosing.
+pub struct OrgChoice<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    /// "an owner", "an admin", …
+    pub role: &'a str,
+}
+
+/// `/` for someone in more than one org: which one to open.
+pub fn choose_org(orgs: &[OrgChoice], waiting: &[crate::db::Waiting]) -> Html<String> {
+    let rows: String = orgs
+        .iter()
+        .map(|o| {
+            format!(
+                r#"<div class="row"><a class="soft" href="/?org={id}"><strong>{name}</strong></a><span class="small muted">You're {role}</span><a class="button secondary end" href="/?org={id}">Open</a></div>"#,
+                id = escape(o.id),
+                name = escape(o.name),
+                role = escape(o.role),
+            )
+        })
+        .collect();
+    page(
+        "Choose an org",
+        &format!(
+            r#"<span data-wide hidden></span>{MARK}<h1>Choose an org</h1>
+<div class="offer" data-testid="orgs"><span class="label">Your orgs</span>{rows}</div>
+{invited}<details><summary class="small">Create another org</summary>{form}</details>"#,
+            invited = waiting_list(waiting, "Also invited"),
+            form = new_org_form("", "Create org"),
+        ),
+    )
+}
+
+/// `/` for a member of an org with no Cluster yet: an admin makes the first.
+pub fn nothing_yet(org: &str) -> Html<String> {
+    let org = escape(org);
+    page(
+        "Nothing here yet",
+        &format!(
+            r#"{MARK}<h2>{org} has no projects yet</h2>
+<p class="muted">An admin of {org} starts its first one. You can see the org's people and tools in the console meanwhile.</p>
+<a class="button secondary" href="/console/">Open the console</a>"#
         ),
     )
 }

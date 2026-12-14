@@ -189,6 +189,11 @@ page lists every merged pull request.
 
 ### Changed
 
+- Quark Cloud no longer makes an org and a "Personal" Cluster for whoever signs in. A new person sets up their org
+  (and is its owner) or joins one that invited their GitHub login, with one press; someone in several orgs chooses
+  one. An org's first Cluster is named after it and made when an admin first opens it; a member of an org without
+  one is told an admin starts it. Joining by link opens the org joined, not your first. The console's org switcher
+  lists every org you're in and makes a new one.
 - The shipped dispatch tiers (Trivial, Standard, Complex, Scout and the default) name no candidates. A new Project gets
   its own copy of the default rules with candidates filled from the agents you have set up, the Project's agent first,
   picked for each tier. Creating a Project needs at least one agent set up (`409 no_agent`), in the app and on Clusters.

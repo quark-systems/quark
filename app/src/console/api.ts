@@ -62,6 +62,7 @@ export const api = {
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),
+  createOrg: (name: string) => call<CloudOrg>("POST", "/v1/orgs", { name }),
   updateOrg: (o: string, change: { name?: string; slug?: string }) => call<null>("PATCH", org(o), change),
   deleteOrg: (o: string) => call<null>("DELETE", org(o)),
   removeMember: (o: string, user: string) => call<null>("DELETE", `${org(o)}/members/${encodeURIComponent(user)}`),
