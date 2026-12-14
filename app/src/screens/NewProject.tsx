@@ -26,12 +26,18 @@ export const PRESETS: { id: DispatchPreset; label: string; description: string }
   { id: "light_trivial", label: "Low effort for small edits", description: "Renames, typo fixes and one-line changes run at low effort, which is faster and cheaper. Everything else runs as above." },
 ];
 
+let seeded: PickedRepo[] = [];
+/** Opens New project with these repositories already chosen (the Cluster welcome's Next). */
+export function seedNewProject(repos: PickedRepo[]) { seeded = repos; }
+function takeSeed(): PickedRepo[] { const s = seeded; seeded = []; return s; }
+
 export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
   const caps = useCapabilities();
-  const [name, setName] = useState("");
+  const [seed] = useState(takeSeed);
+  const [name, setName] = useState(seed[0] ? repoName(seed[0]) : "");
   const [nameTyped, setNameTyped] = useState(false);
   const [goal, setGoal] = useState("");
-  const [repos, setRepos] = useState<PickedRepo[]>([]);
+  const [repos, setRepos] = useState<PickedRepo[]>(seed);
   const [harnesses, setHarnesses] = useState<HarnessInfo[] | null>(null);
   const [harnessesLive, setHarnessesLive] = useState(true);
   const [harness, setHarness] = useState("");

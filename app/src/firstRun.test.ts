@@ -13,5 +13,7 @@ describe("shouldOpenSetup", () => {
     expect(shouldOpenSetup(report(true), null, "")).toBe(false);
     expect(shouldOpenSetup(report(false), "any", "")).toBe(false);
     expect(shouldOpenSetup(report(false), null, "#/t/task-1")).toBe(false);
+    // A Quark Cluster's machine is its admins'; a developer starts at the welcome.
+    expect(shouldOpenSetup(report(false), null, "", true)).toBe(false);
   });
 });

@@ -12,6 +12,7 @@ import { archivedIds, unlistedIds } from "../shell/groups";
 import { useShowHidden } from "../shell/reveal";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
 import { BeadText } from "../ui/BeadText";
+import { ClusterWelcome } from "../components/ClusterWelcome";
 
 const KIND: Record<AttentionKind, { label: string; tone: "needs-you" | "failed" }> = {
   decision: { label: "Decision", tone: "needs-you" },
@@ -57,6 +58,7 @@ export function Projects() {
       </div>
       <div className="screen scroll">
         <div className="home">
+          <ClusterWelcome projects={Object.values(projects).filter((p) => !p.archived_at)} />
           {rows.length === 0 && !archived.size ? (
             <div className="empty">
               {connected ? <>No projects yet. <a href={href({ name: "new" })}>Create one</a>{caps.import && <> or <a href={href({ name: "import" })}>import them</a></>} to get started.</> : "Waiting for the daemon…"}
