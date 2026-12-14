@@ -192,6 +192,9 @@ page lists every merged pull request.
 
 ### Changed
 
+- A project's runtime is its owner's alone: only they get a token for it, as its admin, and only they see Open in
+  the console. Others in the org still see it on Projects, and admins can still put it to sleep, upgrade or delete
+  it. Projects that several people share come later, as their own feature.
 - The console shows only what works: Tools lists the agents that can sign in in a project (Claude Code, Kiro, IBM
   Bob), each with only the ways that work there, and the Clouds section of tools not yet in projects is gone.
   Settings is in the nav for admins only; anyone else opening it lands on Projects.
