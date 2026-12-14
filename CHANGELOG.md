@@ -230,6 +230,7 @@ page lists every merged pull request.
   why, instead of "Almost there…", and the console shows it as "Can't wake" with the reason. On kind, the one worker
   now fits three 3 GiB workspaces instead of two 4 GiB ones, so one runtime with a worker host leaves room for
   another runtime's core.
+- A console link to an org you aren't in says so, instead of quietly showing one of your own orgs.
 - One runtime per person in each org, holding all their projects. Opening Quark Cloud starts yours if you have none
   (viewers start nothing), and a second is refused. The console's New project opens the Quark app's new-project flow
   in your runtime, starting it first if needed. Runtimes leave the Projects page: yours are on You, and admins see

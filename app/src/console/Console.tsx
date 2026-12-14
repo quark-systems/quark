@@ -65,7 +65,10 @@ export function Console() {
   });
 
   const orgs = me?.orgs ?? [];
-  const org = orgs.find((o) => o.id === route.org) ?? orgs.find((o) => o.role === "admin") ?? orgs[0];
+  // A link to an org you aren't in says so, rather than quietly showing another org.
+  const notIn = !!me && !!route.org && !orgs.some((o) => o.id === route.org);
+  const org = notIn ? undefined : orgs.find((o) => o.id === route.org) ?? orgs.find((o) => o.role === "admin") ?? orgs[0];
+  const fallback = orgs.find((o) => o.role === "admin") ?? orgs[0];
   useEffect(() => {
     if (!route.cluster) document.title = `${NAV.find((n) => n.page === route.page)?.label ?? "Console"} · Quark Cloud`;
   }, [route.page, route.cluster]);
@@ -96,7 +99,11 @@ export function Console() {
       <main className="c-main">
         {err && <div className="c-error" role="alert">{err}</div>}
         {!me && !err && <p className="ink-3">Loading…</p>}
-        {me && !org && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
+        {notIn && route.page !== "you" && (
+          <p className="ink-3" data-testid="not-in-org">You aren't in the org this link is for. Ask one of its admins to invite you
+            {fallback && <>, or go to <a {...link(route.page, fallback.id)}>{fallback.name}</a></>}.</p>
+        )}
+        {me && !org && !notIn && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
         {me && org && route.page === "clusters" && !route.cluster && (
           <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
         )}
