@@ -1,7 +1,7 @@
 // Console: You. The person, apart from any org: who they are, how and where they sign in, and the
 // orgs they're in, with leaving one. Every role sees it.
 import { useCallback, useEffect, useState } from "react";
-import { api, currentSession, type CloudOrg, type CloudUser, type Identity, type SignedIn } from "./api";
+import { api, currentSession, type CloudOrg, type CloudUser, type Identity, type MyAgent, type SignedIn } from "./api";
 import { Button } from "./parts";
 import { ROLE_WORD, shownRole } from "./People";
 import { Section } from "./Settings";
@@ -14,6 +14,13 @@ export function deviceWord(d: string): string {
   if (d === "unknown device" || !d) return "A device";
   return d;
 }
+
+/** The sign-ins a person keeps for their projects (quark-control PERSON_AGENT_KINDS). */
+export const MY_AGENTS: { kind: string; name: string; what: string; how: string }[] = [
+  { kind: "claude", name: "Claude Code", what: "Claude subscription token", how: "Run claude setup-token on your computer and paste the token it prints." },
+  { kind: "kiro", name: "Kiro", what: "Kiro API key", how: "Make one in Kiro's settings." },
+  { kind: "bob", name: "IBM Bob", what: "Bob API key", how: "Make one in IBM Bob's settings." },
+];
 
 function when(iso: string): string {
   const t = new Date(iso);
@@ -30,12 +37,15 @@ export function You({ user, orgs, open, changed }: {
 }) {
   const [ids, setIds] = useState<Identity[] | null>(null);
   const [sessions, setSessions] = useState<SignedIn[] | null>(null);
+  const [agents, setAgents] = useState<{ agents: MyAgent[]; ready: boolean } | null>(null);
+  const [keys, setKeys] = useState<Record<string, string>>({});
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
   const load = useCallback(() => {
     api.identities().then(setIds).catch(fail);
     api.sessions().then(setSessions).catch(fail);
+    api.myAgents().then(setAgents).catch(fail);
   }, []);
   useEffect(load, [load]);
   const act = async (f: () => Promise<unknown>, after?: () => void) => {
@@ -48,6 +58,15 @@ export function You({ user, orgs, open, changed }: {
     const mine = s.id === here;
     if (mine && !window.confirm("Sign this browser out of Quark Cloud?")) return;
     void act(() => api.endSession(s.id), mine ? () => location.assign("/") : undefined);
+  };
+  const save = (kind: string) => {
+    const key = (keys[kind] ?? "").trim();
+    if (!key) return;
+    void act(() => api.setMyAgent(kind, key), () => { setKeys((k) => ({ ...k, [kind]: "" })); load(); });
+  };
+  const remove = (a: { kind: string; name: string }) => {
+    if (!window.confirm(`Remove your ${a.name} sign-in? Work in your projects that uses it stops once it finishes.`)) return;
+    void act(() => api.removeMyAgent(a.kind));
   };
   const leave = (o: CloudOrg) => {
     if (!window.confirm(`Leave ${o.name}? You lose access to its projects until someone invites you again.`)) return;
@@ -87,6 +106,40 @@ export function You({ user, orgs, open, changed }: {
             </tbody>
           </table>
         </div>
+      </Section>
+
+      <Section title="Your sign-ins" sub="Agents in every project you own sign in as you with these. Each is sealed where your projects reach the internet and added to their requests there: it never enters a project, and Quark Cloud keeps only its last four characters.">
+        {agents && !agents.ready && <span className="ink-3">This Quark Cloud has no Quark Cluster to keep sign-ins.</span>}
+        {agents?.ready && (
+          <div className="c-table-box">
+            <table className="c-table" data-testid="my-agents">
+              <thead><tr><th style={{ width: 150 }}>Agent</th><th style={{ width: 240 }}>Saved</th><th>Replace or add</th><th style={{ width: 110 }} aria-label="Actions" /></tr></thead>
+              <tbody>
+                {MY_AGENTS.map((a) => {
+                  const saved = agents.agents.find((x) => x.kind === a.kind);
+                  return (
+                    <tr key={a.kind}>
+                      <td><span className="name">{a.name}</span></td>
+                      <td>{saved
+                        ? <span>{a.what} ending {saved.hint}{saved.since && <span className="ink-3"> · {when(saved.since)}</span>}</span>
+                        : <span className="ink-3">None</span>}</td>
+                      <td>
+                        <form className="c-row" onSubmit={(e) => { e.preventDefault(); save(a.kind); }}>
+                          <input className="c-field" type="password" autoComplete="off" style={{ width: 260 }} aria-label={`${a.name}: ${a.what}`}
+                            placeholder={a.what} value={keys[a.kind] ?? ""} disabled={busy}
+                            onChange={(e) => setKeys((k) => ({ ...k, [a.kind]: e.target.value }))} />
+                          <Button small type="submit" disabled={busy || !(keys[a.kind] ?? "").trim()}>Save</Button>
+                          <span className="small ink-3">{a.how}</span>
+                        </form>
+                      </td>
+                      <td style={{ textAlign: "right" }}>{saved && <Button small disabled={busy} onClick={() => remove(a)}>Remove</Button>}</td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </Section>
 
       <Section title="Where you're signed in" sub="Signing a device out stops it within a few minutes, when its current token runs out.">

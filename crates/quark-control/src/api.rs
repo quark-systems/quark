@@ -65,6 +65,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
+        .route("/v1/me/agents", get(my_agents))
+        .route(
+            "/v1/me/agents/{kind}",
+            put(set_my_agent).delete(remove_my_agent),
+        )
         .route("/v1/orgs", post(create_org))
         .route("/v1/invitations/accept", post(accept_invitation))
         .route("/v1/tokens", post(issue_token))
@@ -108,6 +113,7 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/data-planes/{dp}/github-token", post(github_token))
         .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
+        .route("/v1/data-planes/{dp}/owner-agents", get(core_owner_agents))
         .route(
             "/v1/data-planes/{dp}/agent-policies",
             get(core_agent_policies),
@@ -829,7 +835,17 @@ async fn remove_member(
     }
     // An owner may leave on their own, as long as another owner stays.
     let by_owner = user == who.sub || app.db.is_owner(&org, &who.sub).await?;
-    member_change(app.db.remove_member(&org, &user, by_owner).await?)
+    // Their runtimes here, read while they still belong to the org.
+    let theirs = app.db.runtimes_of(&user, Some(&org)).await?;
+    let done = member_change(app.db.remove_member(&org, &user, by_owner).await?)?;
+    // Nobody can open those runtimes now, and their sign-ins stop going into
+    // them: the edge adds a person's keys only to runtimes they still own.
+    if let (Some(clusters), false) = (&app.clusters, theirs.is_empty()) {
+        if let Err(e) = clusters.release_runtimes(&user, &theirs).await {
+            tracing::warn!(org = %org, user = %user, error = %format!("{e:#}"), "the Quark Cluster didn't release the person's runtimes");
+        }
+    }
+    Ok(done)
 }
 
 fn member_change(c: MemberChange) -> ApiResult<StatusCode> {
@@ -1627,6 +1643,136 @@ async fn core_org_agents(
         return Ok(Json(org_agent_list(Vec::new())));
     }
     Ok(Json(org_agent_list(app.db.org_agents(&d.org_id).await?)))
+}
+
+/// The sign-ins a person keeps for themselves (keep in step with
+/// workspace-gateway's personAgentKinds and quarkd's person agents): a Claude
+/// token from `claude setup-token`, a Kiro or an IBM Bob API key.
+pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "kiro"];
+
+fn person_agent_kind(kind: &str) -> ApiResult<()> {
+    if PERSON_AGENT_KINDS.contains(&kind) {
+        Ok(())
+    } else {
+        Err(ApiError::not_found("agent kind"))
+    }
+}
+
+/// The signed-in person's own agent sign-ins: kinds and hints, never keys.
+async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let agents: Vec<_> = app
+        .db
+        .person_agents(&who.sub)
+        .await?
+        .into_iter()
+        .map(|(kind, hint, since)| json!({"kind": kind, "hint": hint, "since": since.format(rfc).ok()}))
+        .collect();
+    Ok(Json(json!({
+        "agents": agents,
+        // Whether this Quark Cloud has an edge to keep them at.
+        "ready": app.clusters.is_some(),
+    })))
+}
+
+/// Keeps a sign-in for the signed-in person, used in every project runtime
+/// they own. The key goes to the Quark Cluster's edge and nowhere else:
+/// Quark Cloud keeps its last four characters.
+async fn set_my_agent(
+    State(app): St,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+    Json(r): Json<OrgAgentRequest>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    person_agent_kind(&kind)?;
+    let key = r.key.trim();
+    if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
+        return Err(ApiError::bad(
+            "the key must be one word of 8 to 4096 characters",
+        ));
+    }
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    clusters
+        .set_person_agent(&who.sub, &kind, Some(key), &app.db.runtimes_of(&who.sub, None).await?)
+        .await
+        .map_err(|e| {
+            tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's sign-in");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; try again")
+        })?;
+    let hint: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    app.db.set_person_agent(&who.sub, &kind, &hint).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes one of the signed-in person's sign-ins away.
+async fn remove_my_agent(
+    State(app): St,
+    headers: HeaderMap,
+    Path(kind): Path<String>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    person_agent_kind(&kind)?;
+    // Forgotten here first, so runtimes stop offering it even if the Quark
+    // Cluster can't be reached; its key then goes on the retry.
+    app.db.delete_person_agent(&who.sub, &kind).await?;
+    if let Some(clusters) = &app.clusters {
+        clusters
+            .set_person_agent(&who.sub, &kind, None, &app.db.runtimes_of(&who.sub, None).await?)
+            .await
+            .map_err(|e| {
+                tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't remove the person's sign-in");
+                ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't remove it; try again")
+            })?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The sign-ins of the person who owns a runtime, for its core: it keeps an
+/// account for each, owned by them, whose key is a placeholder the Quark
+/// Cluster's edge replaces. None for a runtime off the Quark Cluster, or one
+/// whose owner has left its org.
+async fn core_owner_agents(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    let none = || Json(json!({"owner": null, "agents": []}));
+    let Some(owner) = d.created_by.as_deref() else {
+        return Ok(none());
+    };
+    if d.region != "cluster"
+        || app.clusters.is_none()
+        || app.db.role_in(&d.org_id, owner).await?.is_none()
+    {
+        return Ok(none());
+    }
+    let Some(user) = app.db.user(owner).await? else {
+        return Ok(none());
+    };
+    let kinds: Vec<String> = app
+        .db
+        .person_agents(owner)
+        .await?
+        .into_iter()
+        .map(|(kind, _, _)| kind)
+        .collect();
+    Ok(Json(json!({
+        "owner": {"id": user.id, "name": user.name},
+        "agents": kinds,
+    })))
 }
 
 /// The org's agent policies, for its core: it refuses an account for an

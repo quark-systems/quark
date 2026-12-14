@@ -8,12 +8,14 @@ use sha2::{Digest, Sha256};
 
 #[async_trait::async_trait]
 pub trait Clusters: Send + Sync {
-    /// Makes the Cluster of `org` (or finds it) and hands its core the
-    /// registration code. Returns once the core is running.
+    /// Makes the Cluster of `org` (or finds it), owned by the person
+    /// `owner`, and hands its core the registration code. Returns once the
+    /// core is running.
     async fn provision(
         &self,
         data_plane: &str,
         org: &str,
+        owner: Option<&str>,
         registration_code: &str,
     ) -> anyhow::Result<()>;
     /// Takes the Cluster away; gone already is fine.
@@ -34,6 +36,23 @@ pub trait Clusters: Send + Sync {
         key: Option<&str>,
         clusters: &[String],
     ) -> anyhow::Result<()>;
+    /// Gives the person `user` their own agent sign-in for `kind` (`None`
+    /// takes it away) at the Quark Cluster's edge, and the runtimes they own
+    /// (`clusters`) the rules that use it. Quark Cloud keeps none of the key.
+    async fn set_person_agent(
+        &self,
+        _user: &str,
+        _kind: &str,
+        _key: Option<&str>,
+        _clusters: &[String],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this Quark Cluster keeps no one's agents")
+    }
+    /// Stops adding `user`'s own sign-ins to `clusters`' requests: they no
+    /// longer belong to the runtimes' org.
+    async fn release_runtimes(&self, _user: &str, _clusters: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Passes a core's call about its Cluster's worker hosts to the Quark
     /// Cluster: `method` on `/_clusters/<dp>/machines<path>`. Returns the
     /// Quark Cluster's status and JSON body (`null` for none).
@@ -113,13 +132,14 @@ impl Clusters for Gateway {
         &self,
         data_plane: &str,
         org: &str,
+        owner: Option<&str>,
         registration_code: &str,
     ) -> anyhow::Result<()> {
         let res = self
             .http
             .put(self.at(data_plane))
             .bearer_auth(&self.token)
-            .json(&serde_json::json!({"registration_code": registration_code, "org": org}))
+            .json(&serde_json::json!({"registration_code": registration_code, "org": org, "owner": owner.unwrap_or_default()}))
             .send()
             .await
             .context("reaching the Quark Cluster")?;
@@ -223,6 +243,53 @@ impl Clusters for Gateway {
         let status = res.status();
         if !status.is_success() {
             // Never the body: the request carried the key.
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
+    }
+
+    async fn set_person_agent(
+        &self,
+        user: &str,
+        kind: &str,
+        key: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        let url = format!("{}/_people/{user}/agents/{kind}", self.url);
+        let req = match key {
+            Some(key) => self
+                .http
+                .put(url)
+                .json(&serde_json::json!({"key": key, "clusters": clusters})),
+            None => self
+                .http
+                .delete(url)
+                .json(&serde_json::json!({"clusters": clusters})),
+        };
+        let res = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
+            // Never the body: the request carried the key.
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
+    }
+
+    async fn release_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .delete(format!("{}/_people/{user}/clusters", self.url))
+            .json(&serde_json::json!({"clusters": clusters}))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())

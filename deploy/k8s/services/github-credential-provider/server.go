@@ -47,6 +47,7 @@ type server struct {
 	keys     apiKeys
 	clusters clusterTokens // a Quark Cluster's actors (cluster.go)
 	agents   orgAgents     // their org-provided agents (cluster.go); nil serves none
+	people   orgAgents     // their owners' own agents (cluster.go); nil serves none
 }
 
 type apiKeys interface {
@@ -128,6 +129,9 @@ func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprov
 	if kind, ok := strings.CutPrefix(uri, orgAgentURIPrefix); ok && slices.Contains(orgAgentKinds, kind) {
 		return s.fetchOrgAgent(ctx, dp, kind)
 	}
+	if kind, ok := strings.CutPrefix(uri, personAgentURIPrefix); ok && slices.Contains(personAgentKinds, kind) {
+		return s.fetchPersonAgent(ctx, dp, kind)
+	}
 	if uri != uriGitBasic && uri != uriAPI {
 		slog.Warn("fetch denied: not for a Cluster", "dp", dp, "uri", uri)
 		return nil, status.Error(codes.NotFound, "no such credential for a Cluster")
@@ -159,6 +163,25 @@ func (s *server) fetchOrgAgent(ctx context.Context, dp, kind string) (*credprovi
 		return nil, status.Error(codes.Unavailable, "key unavailable")
 	}
 	slog.Debug("fetch", "dp", dp, "agent", kind)
+	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(key)}, nil
+}
+
+// fetchPersonAgent serves a runtime's actor its owner's own sign-in. A runtime is its owner's alone, so it is never
+// added to anyone else's requests.
+func (s *server) fetchPersonAgent(ctx context.Context, dp, kind string) (*credprovider.FetchSecretResponse, error) {
+	if s.people == nil {
+		return nil, status.Error(codes.NotFound, "no one's agents here")
+	}
+	key, err := s.people.Key(ctx, dp, kind)
+	switch {
+	case errors.Is(err, errNoOrgAgent):
+		slog.Info("fetch denied", "dp", dp, "person_agent", kind, "reason", "the owner keeps none")
+		return nil, status.Error(codes.NotFound, "the runtime's owner keeps no such sign-in")
+	case err != nil:
+		slog.Error("fetch failed", "dp", dp, "person_agent", kind, "err", err)
+		return nil, status.Error(codes.Unavailable, "key unavailable")
+	}
+	slog.Debug("fetch", "dp", dp, "person_agent", kind)
 	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(key)}, nil
 }
 

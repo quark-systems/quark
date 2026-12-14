@@ -160,6 +160,8 @@ type egressOptions struct {
 	ClusterGitHub bool
 	// OrgAgents: the agent kinds a Cluster's org provides, whose keys are added at egress (org_agents.go).
 	OrgAgents []string
+	// PersonAgents: the agent kinds a Cluster's owner keeps, whose keys are added at egress (person_agents.go).
+	PersonAgents []string
 }
 
 // clusterGitHubRulesFile holds a Cluster core's GitHub rules, beside egress-policy.yaml.
@@ -213,6 +215,11 @@ func (p *ateProvisioner) egressPolicy(ref actorRef, persona string, opts egressO
 			return nil, err
 		}
 		pol.Rules = append(pol.Rules, agents...)
+		people, err := p.personAgentRules(opts.PersonAgents)
+		if err != nil {
+			return nil, err
+		}
+		pol.Rules = append(pol.Rules, people...)
 	}
 	switch extra, err := loadProto[ateapi.EgressPolicy](strings.TrimSuffix(p.egressFile, ".yaml") + "-" + persona + ".yaml"); {
 	case err == nil:

@@ -68,12 +68,17 @@ const org = (id: string) => `/v1/orgs/${encodeURIComponent(id)}`;
 export interface Identity { provider: string; login: string | null; since: string }
 /** One place the person is signed in. */
 export interface SignedIn { id: string; device: string; since: string; last: string }
+/** One of the person's own agent sign-ins, kept at the Quark Cluster's edge: never the key. */
+export interface MyAgent { kind: string; hint: string; since: string | null }
 
 export const api = {
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
   sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
   endSession: (id: string) => call<null>("DELETE", `/v1/me/sessions/${encodeURIComponent(id)}`),
+  myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
+  setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
+  removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),

@@ -1411,11 +1411,24 @@ struct EgressCluster {
     orgs: std::sync::Mutex<Vec<(String, String)>>, // (data plane, org)
     agents: std::sync::Mutex<Vec<AgentCall>>,
     machines: std::sync::Mutex<Vec<MachineCall>>,
+    owners: std::sync::Mutex<Vec<(String, String)>>, // (data plane, owner)
+    people: std::sync::Mutex<Vec<AgentCall>>,        // (user, kind, key, clusters)
+    released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
 }
 
 #[async_trait]
 impl quark_control::clusters::Clusters for EgressCluster {
-    async fn provision(&self, data_plane: &str, org: &str, code: &str) -> anyhow::Result<()> {
+    async fn provision(
+        &self,
+        data_plane: &str,
+        org: &str,
+        owner: Option<&str>,
+        code: &str,
+    ) -> anyhow::Result<()> {
+        self.owners
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), owner.unwrap_or_default().into()));
         self.orgs
             .lock()
             .unwrap()
@@ -1439,6 +1452,28 @@ impl quark_control::clusters::Clusters for EgressCluster {
             key.map(Into::into),
             clusters.to_vec(),
         ));
+        Ok(())
+    }
+    async fn set_person_agent(
+        &self,
+        user: &str,
+        kind: &str,
+        key: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        self.people.lock().unwrap().push((
+            user.into(),
+            kind.into(),
+            key.map(Into::into),
+            clusters.to_vec(),
+        ));
+        Ok(())
+    }
+    async fn release_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
+        self.released
+            .lock()
+            .unwrap()
+            .push((user.into(), clusters.to_vec()));
         Ok(())
     }
     async fn delete(&self, _: &str) -> anyhow::Result<()> {
@@ -1766,7 +1801,7 @@ struct BrokenCluster {
 
 #[async_trait]
 impl quark_control::clusters::Clusters for BrokenCluster {
-    async fn provision(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+    async fn provision(&self, _: &str, _: &str, _: Option<&str>, _: &str) -> anyhow::Result<()> {
         self.provisions.fetch_add(1, Ordering::SeqCst);
         anyhow::bail!("the Quark Cluster's database is down")
     }
@@ -2744,4 +2779,244 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         StatusCode::NO_CONTENT,
         "an admin"
     );
+}
+
+/// Waits for the Quark Cluster to be handed `dp`'s registration code.
+async fn code_for(cluster: &EgressCluster, dp: &str) -> String {
+    for _ in 0..200 {
+        if let Some((_, c)) = cluster.codes.lock().unwrap().iter().find(|(d, _)| d == dp) {
+            return c.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{dp} was never made")
+}
+
+#[tokio::test]
+async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let ada_id = ada["user"]["id"].as_str().unwrap().to_string();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    // A member, Bob, with a project of his own.
+    let who = person();
+    let login = who.split_once(':').unwrap().1.to_string();
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "member", "login": login})),
+    )
+    .await;
+    let bob = sign_in(&r, &who).await;
+    let bt = bob["access_token"].as_str().unwrap();
+    let bob_id = bob["user"]["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let make = |t: String| {
+        let (r, org) = (r.clone(), org.clone());
+        async move {
+            let (s, made, _) = call(
+                &r,
+                "POST",
+                &format!("/v1/orgs/{org}/data-planes"),
+                Some(&t),
+                Some(json!({"name": "p", "region": "cluster"})),
+            )
+            .await;
+            assert_eq!(s, StatusCode::CREATED, "{made}");
+            made["data_plane"]["id"].as_str().unwrap().to_string()
+        }
+    };
+    let adas = make(at.to_string()).await;
+    let bobs = make(bt.to_string()).await;
+    code_for(&cluster, &bobs).await;
+    // Each runtime is made for its owner, so a sign-in saved earlier reaches it at once.
+    assert!(cluster
+        .owners
+        .lock()
+        .unwrap()
+        .contains(&(bobs.clone(), bob_id.clone())));
+    assert!(cluster
+        .owners
+        .lock()
+        .unwrap()
+        .contains(&(adas.clone(), ada_id.clone())));
+
+    // Bob keeps a Claude token: it goes to the edge with his runtime only, and
+    // Quark Cloud keeps the kind and a hint.
+    let (s, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(
+        (s, v),
+        (StatusCode::OK, json!({"agents": [], "ready": true}))
+    );
+    for (kind, key, want) in [
+        ("anthropic", "sk-ant-oat01-abcdwxyz", StatusCode::NOT_FOUND),
+        ("claude", "short", StatusCode::BAD_REQUEST),
+        ("claude", "two words here", StatusCode::BAD_REQUEST),
+    ] {
+        let (s, _, _) = call(
+            &r,
+            "PUT",
+            &format!("/v1/me/agents/{kind}"),
+            Some(bt),
+            Some(json!({"key": key})),
+        )
+        .await;
+        assert_eq!(s, want, "{kind} {key}");
+    }
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(bt),
+        Some(json!({"key": " sk-ant-oat01-abcdwxyz "})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        cluster.people.lock().unwrap().last().unwrap(),
+        &(
+            bob_id.clone(),
+            "claude".to_string(),
+            Some("sk-ant-oat01-abcdwxyz".to_string()),
+            vec![bobs.clone()]
+        )
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["kind"], "claude");
+    assert_eq!(v["agents"][0]["hint"], "wxyz");
+    assert!(!v.to_string().contains("abcd"), "{v}");
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"], json!([]));
+
+    // Bob's core learns its owner's kinds; Ada's core doesn't get them.
+    let core = |dp: String| {
+        let (r, cluster, org) = (r.clone(), cluster.clone(), org.clone());
+        async move {
+            let key = KeyPair::generate().unwrap();
+            let (s, v, _) = call(
+                &r,
+                "POST",
+                &format!("/v1/data-planes/{dp}/register"),
+                None,
+                Some(
+                    json!({"code": code_for(&cluster, &dp).await, "jwk": key.public(),
+                            "address": "https://core.test/x", "version": "0.4.1"}),
+                ),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK, "{v}");
+            Issuer::new(v["core_issuer"].as_str().unwrap(), key)
+                .core(
+                    &dp,
+                    URL,
+                    &org,
+                    Duration::from_secs(300),
+                    OffsetDateTime::now_utc(),
+                )
+                .unwrap()
+        }
+    };
+    let bob_core = core(bobs.clone()).await;
+    let ada_core = core(adas.clone()).await;
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&bob_core),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["owner"]["id"], bob_id.as_str());
+    assert_eq!(v["agents"], json!(["claude"]));
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{adas}/owner-agents"),
+        Some(&ada_core),
+        None,
+    )
+    .await;
+    assert_eq!(v["agents"], json!([]));
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&ada_core),
+        None,
+    )
+    .await;
+    assert_ne!(s, StatusCode::OK);
+
+    // Bob leaves: his runtime is released at the edge, and its core no longer
+    // offers his sign-ins.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/members/{bob_id}"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        cluster.released.lock().unwrap().as_slice(),
+        &[(bob_id.clone(), vec![bobs.clone()])]
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&bob_core),
+        None,
+    )
+    .await;
+    assert_eq!(v, json!({"owner": null, "agents": []}));
+
+    // Taking it away reaches the edge, with no runtimes left to change.
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/claude", Some(bt), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        cluster.people.lock().unwrap().last().unwrap(),
+        &(bob_id.clone(), "claude".to_string(), None, vec![])
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"], json!([]));
 }

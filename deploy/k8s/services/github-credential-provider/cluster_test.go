@@ -208,3 +208,65 @@ func TestFetchSecretOrgAgent(t *testing.T) {
 		t.Fatalf("no store: %v", c)
 	}
 }
+
+// A person's sign-in opens only for a runtime they own, and only with their own context.
+func TestPersonAgentKeys(t *testing.T) {
+	k := newFakeKMS()
+	seal := func(person, kind, key string) []byte {
+		out, _ := k.Encrypt(context.Background(), &kms.EncryptInput{Plaintext: []byte(key),
+			EncryptionContext: map[string]string{"purpose": "person-agent-key", "person": person, "kind": kind}})
+		return out.CiphertextBlob
+	}
+	db := &itemDDB{items: map[string]map[string]types.AttributeValue{
+		"CLUSTER#dp_a":   {"owner": &types.AttributeValueMemberS{Value: "usr_1"}, "org": &types.AttributeValueMemberS{Value: "org_1"}},
+		"CLUSTER#dp_new": {},
+		"PERSON#usr_1": {
+			"agent_claude": &types.AttributeValueMemberB{Value: seal("usr_1", "claude", "sk-ant-oat01-a")},
+			"agent_bob":    &types.AttributeValueMemberB{Value: seal("usr_2", "bob", "bob-2")},
+		},
+		// The org's own key, sealed for the org: a person's lookup never reads it.
+		"ORG#org_1": {"agent_kiro": &types.AttributeValueMemberB{Value: seal("org_1", "kiro", "kiro-org")}},
+	}}
+	now := time.Now()
+	a := &ddbOrgAgents{ddb: db, kms: k, table: "t", keyID: "k", now: func() time.Time { return now }, person: true}
+	ctx := context.Background()
+	if key, err := a.Key(ctx, "dp_a", "claude"); err != nil || key != "sk-ant-oat01-a" {
+		t.Fatalf("claude: %q %v", key, err)
+	}
+	if _, err := a.Key(ctx, "dp_a", "bob"); err == nil || errors.Is(err, errNoOrgAgent) {
+		t.Fatalf("another person's ciphertext: %v", err)
+	}
+	for _, c := range [][2]string{{"dp_a", "kiro"}, {"dp_new", "claude"}, {"dp_gone", "claude"}} {
+		if _, err := a.Key(ctx, c[0], c[1]); !errors.Is(err, errNoOrgAgent) {
+			t.Errorf("%v: %v", c, err)
+		}
+	}
+}
+
+func TestFetchSecretPersonAgent(t *testing.T) {
+	s := &server{tokens: fakeTokens{}, keys: fakeKeys{}, clusters: fakeClusters{},
+		people: fakeOrgAgents{"dp_" + dpHex + "/claude": "sk-ant-oat01-p"}}
+	fetch := func(actor, uri string) (string, codes.Code) {
+		r, err := s.FetchSecret(context.Background(), &credprovider.FetchSecretRequest{Uri: uri, ActorSpiffeId: actor})
+		return string(r.GetOpaqueBytes()), status.Code(err)
+	}
+	for _, actor := range []string{"core", "worker-1"} {
+		if got, c := fetch("spiffe://substrate-actor.local/actor/dp-"+dpHex+"/"+actor, personAgentURIPrefix+"claude"); c != codes.OK || got != "sk-ant-oat01-p" {
+			t.Fatalf("%s: %q %v", actor, got, c)
+		}
+	}
+	core := "spiffe://substrate-actor.local/actor/dp-" + dpHex + "/core"
+	for _, tc := range []struct{ actor, uri string }{
+		{core, personAgentURIPrefix + "kiro"},
+		{core, personAgentURIPrefix + "anthropic"},
+		{"spiffe://substrate-actor.local/actor/u-jesse/workspace", personAgentURIPrefix + "claude"},
+	} {
+		if _, c := fetch(tc.actor, tc.uri); c != codes.NotFound {
+			t.Errorf("%v: %v", tc, c)
+		}
+	}
+	s.people = nil
+	if _, c := fetch(core, personAgentURIPrefix+"claude"); c != codes.NotFound {
+		t.Fatalf("no store: %v", c)
+	}
+}

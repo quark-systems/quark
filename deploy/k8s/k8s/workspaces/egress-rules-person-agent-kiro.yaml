@@ -1,0 +1,13 @@
+# A person's own Kiro API key (Quark Cloud's You page) for the project runtimes they own
+# (services/workspace-gateway/person_agents.go): Kiro CLI runs with KIRO_API_KEY set to a placeholder, and
+# atenet-egress puts the person's key in Authorization on Kiro's hosts. github-credential-provider unseals it
+# (cluster.go).
+rules:
+- https:
+    hostnames: [management.us-east-1.kiro.dev, runtime.us-east-1.kiro.dev, management.eu-central-1.kiro.dev,
+      runtime.eu-central-1.kiro.dev]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/kiro

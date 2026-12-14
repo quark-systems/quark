@@ -298,6 +298,9 @@ func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string,
 	if len(opts.OrgAgents) > 0 {
 		e += " agents=" + strings.Join(opts.OrgAgents, ",")
 	}
+	if len(opts.PersonAgents) > 0 {
+		e += " people=" + strings.Join(opts.PersonAgents, ",")
+	}
 	f.egress = append(f.egress, e)
 	return f.egressErr
 }

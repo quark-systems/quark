@@ -46,6 +46,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "010_org_owners",
         include_str!("../migrations/010_org_owners.sql"),
     ),
+    (
+        "011_person_agents",
+        include_str!("../migrations/011_person_agents.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -423,6 +427,76 @@ impl Db {
             )
             .await?;
         Ok(())
+    }
+
+    /// A person's own agent sign-ins: (kind, hint, since).
+    pub async fn person_agents(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<(String, String, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT kind, hint, set_at FROM person_agents WHERE user_id = $1 ORDER BY kind",
+                &[&user_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    pub async fn set_person_agent(
+        &self,
+        user_id: &str,
+        kind: &str,
+        hint: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_agents (user_id, kind, hint) VALUES ($1, $2, $3)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now()",
+                &[&user_id, &kind, &hint],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_person_agent(&self, user_id: &str, kind: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM person_agents WHERE user_id = $1 AND kind = $2",
+                &[&user_id, &kind],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The project runtimes on the Quark Cluster that `user_id` owns, in the
+    /// orgs they still belong to (in `org_id` only, when given).
+    pub async fn runtimes_of(
+        &self,
+        user_id: &str,
+        org_id: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT d.id FROM data_planes d
+                   JOIN memberships m ON m.org_id = d.org_id AND m.user_id = d.created_by
+                  WHERE d.created_by = $1 AND d.region = 'cluster'
+                    AND ($2::TEXT IS NULL OR d.org_id = $2)
+                  ORDER BY d.id",
+                &[&user_id, &org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
+            .collect())
     }
 
     pub async fn delete_org_agent(&self, org_id: &str, kind: &str) -> anyhow::Result<()> {
