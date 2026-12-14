@@ -565,3 +565,16 @@ func TestClusterPageLoadToAnUnreachableCoreShowsTheWakingPage(t *testing.T) {
 		t.Fatalf("page load: %d %s", w.Code, w.Body)
 	}
 }
+
+func TestClusterPageLoadWhileTheRouterStillResumesShowsTheWakingPage(t *testing.T) {
+	f := newClusterFixture(t, http.StatusServiceUnavailable) // the router: "actor … is still resuming, retry"
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	r := httptest.NewRequest("GET", "/dp/dp_abc/", nil)
+	r.Header.Set("Authorization", "Bearer "+f.token(t, nil))
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "Waking Quark") {
+		t.Fatalf("page load: %d %s", w.Code, w.Body)
+	}
+}

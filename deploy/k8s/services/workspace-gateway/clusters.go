@@ -156,10 +156,11 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 			if resp.StatusCode == http.StatusBadGateway {
 				dp := resp.Request.Context().Value(dataPlaneKey{}).(string)
 				go c.repush(dp)
-				// A page load shows the waking page until Quark answers, never a bare 502.
-				if wantsPage(resp.Request) {
-					return errCoreStarting
-				}
+			}
+			// A page load shows the waking page until Quark answers: never the 502 of a Quark that isn't up yet,
+			// nor the router's "still resuming" 503 or its 504.
+			if resp.StatusCode >= 502 && resp.StatusCode <= 504 && wantsPage(resp.Request) {
+				return errCoreStarting
 			}
 			return nil
 		},
@@ -653,8 +654,8 @@ const (
 	wakeHeader   = "X-Quark-Wake"
 )
 
-// errCoreStarting: the Cluster's pod answered 502 because Quark inside it isn't up yet (just resumed, or waiting for
-// its settings after a cold boot).
+// errCoreStarting: the Cluster answered 502–504 because Quark in it isn't up yet: just resumed, still resuming at the
+// router, or waiting for its settings after a cold boot.
 var errCoreStarting = errors.New("quark is starting")
 
 // wakingPage is a page load while the core resumes: the Quark mark at play while it asks, every couple of seconds,
