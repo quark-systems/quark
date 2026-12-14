@@ -1,0 +1,113 @@
+// Console: You. The person, apart from any org: who they are, how and where they sign in, and the
+// orgs they're in, with leaving one. Every role sees it.
+import { useCallback, useEffect, useState } from "react";
+import { api, currentSession, type CloudOrg, type CloudUser, type Identity, type SignedIn } from "./api";
+import { Button } from "./parts";
+import { ROLE_WORD, shownRole } from "./People";
+import { Section } from "./Settings";
+
+const PROVIDER: Record<string, string> = { github: "GitHub", w3id: "w3id", test: "Test person" };
+
+/** A device as sign-in recorded it, in words. */
+export function deviceWord(d: string): string {
+  if (d === "web" || d === "browser") return "Browser";
+  if (d === "unknown device" || !d) return "A device";
+  return d;
+}
+
+function when(iso: string): string {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "" : t.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+export function You({ user, orgs, open, changed }: {
+  user: CloudUser;
+  orgs: CloudOrg[];
+  /** Opens an org in the console. */
+  open: (org: string) => void;
+  /** The person's orgs changed (they left one). */
+  changed: () => void;
+}) {
+  const [ids, setIds] = useState<Identity[] | null>(null);
+  const [sessions, setSessions] = useState<SignedIn[] | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
+  const load = useCallback(() => {
+    api.identities().then(setIds).catch(fail);
+    api.sessions().then(setSessions).catch(fail);
+  }, []);
+  useEffect(load, [load]);
+  const act = async (f: () => Promise<unknown>, after?: () => void) => {
+    setBusy(true);
+    setErr(null);
+    try { await f(); (after ?? load)(); } catch (e) { fail(e); } finally { setBusy(false); }
+  };
+  const here = currentSession();
+  const signOut = (s: SignedIn) => {
+    const mine = s.id === here;
+    if (mine && !window.confirm("Sign this browser out of Quark Cloud?")) return;
+    void act(() => api.endSession(s.id), mine ? () => location.assign("/") : undefined);
+  };
+  const leave = (o: CloudOrg) => {
+    if (!window.confirm(`Leave ${o.name}? You lose access to its projects until someone invites you again.`)) return;
+    void act(() => api.removeMember(o.id, user.id), changed);
+  };
+
+  return (
+    <>
+      <header className="c-head"><h1 className="title">You</h1></header>
+      <p className="ink-3" style={{ maxWidth: 720 }}>You, apart from any org: one account, in as many orgs as invite you.</p>
+      {err && <div className="c-error" role="alert">{err}</div>}
+
+      <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+      <Section title="Profile" sub="From GitHub, updated each time you sign in.">
+        <div data-testid="profile" className="small">
+          <div><span className="ink-3">Name</span> {user.name}</div>
+          {user.login && <div><span className="ink-3">GitHub</span> @{user.login}</div>}
+          {ids && <div><span className="ink-3">Signs in with</span> {ids.map((i) => `${PROVIDER[i.provider] ?? i.provider}${i.login ? ` (@${i.login})` : ""}`).join(", ") || "nothing"}</div>}
+        </div>
+      </Section>
+
+      <Section title="Your orgs" sub="An org's last owner can't leave it: make someone else an owner first, or delete the org in its Settings.">
+        <div className="c-table-box">
+          <table className="c-table" data-testid="my-orgs">
+            <thead><tr><th>Org</th><th style={{ width: 140 }}>Your role</th><th style={{ width: 200 }} aria-label="Actions" /></tr></thead>
+            <tbody>
+              {orgs.map((o) => (
+                <tr key={o.id}>
+                  <td>{o.name}{o.slug && <span className="ink-3"> · {o.slug}</span>}</td>
+                  <td>{ROLE_WORD[shownRole(o)]}</td>
+                  <td style={{ textAlign: "right" }}>
+                    <Button small onClick={() => open(o.id)}>Open</Button>{" "}
+                    <Button small disabled={busy} onClick={() => leave(o)}>Leave</Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+
+      <Section title="Where you're signed in" sub="Signing a device out stops it within a few minutes, when its current token runs out.">
+        <div className="c-table-box">
+          <table className="c-table" data-testid="sessions">
+            <thead><tr><th>Device</th><th style={{ width: 200 }}>Signed in</th><th style={{ width: 200 }}>Last active</th><th style={{ width: 120 }} aria-label="Actions" /></tr></thead>
+            <tbody>
+              {sessions === null && <tr><td colSpan={4} className="ink-3">Loading…</td></tr>}
+              {sessions?.map((s) => (
+                <tr key={s.id}>
+                  <td>{deviceWord(s.device)}{s.id === here && <span className="label" style={{ marginLeft: 8 }}>This browser</span>}</td>
+                  <td>{when(s.since)}</td>
+                  <td>{when(s.last)}</td>
+                  <td style={{ textAlign: "right" }}><Button small disabled={busy} onClick={() => signOut(s)}>Sign out</Button></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </Section>
+      </div>
+    </>
+  );
+}

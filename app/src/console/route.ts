@@ -1,8 +1,8 @@
 // The console's pages live under /console/: /console/ (Clusters), /console/clusters/<id> (one
 // Cluster), /console/people, …, with the org in ?org=. Plain history navigation, so a page can be
 // linked and reloaded.
-export type Page = "clusters" | "people" | "projects" | "tools" | "settings";
-export const PAGES: Page[] = ["projects", "clusters", "people", "tools", "settings"];
+export type Page = "clusters" | "people" | "projects" | "tools" | "settings" | "you";
+export const PAGES: Page[] = ["projects", "clusters", "people", "tools", "settings", "you"];
 
 export interface Route { page: Page; org: string | null; cluster: string | null }
 

@@ -289,6 +289,26 @@ impl Db {
         Ok(row.map(|r| (r.get(0), r.get(1))))
     }
 
+    /// Every way `user_id` signs in, oldest first.
+    pub async fn identities(&self, user_id: &str) -> anyhow::Result<Vec<Identity>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT provider, login, created_at FROM identities WHERE user_id = $1 ORDER BY created_at",
+                &[&user_id],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| Identity {
+                provider: r.get(0),
+                login: r.get(1),
+                since: r.get(2),
+            })
+            .collect())
+    }
+
     /// The GitHub App installation `org` links, if any.
     pub async fn org_github(&self, org_id: &str) -> anyhow::Result<Option<(i64, String)>> {
         let row = self
@@ -634,6 +654,60 @@ impl Db {
             user_id: r.get(1),
             device: r.get(2),
         })
+    }
+
+    /// Where `user_id` is signed in: one per sign-in (a refresh token family)
+    /// that can still be used, most recently used first.
+    pub async fn sessions(&self, user_id: &str) -> anyhow::Result<Vec<SignedIn>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT family, (array_agg(device ORDER BY created_at))[1], min(created_at), max(created_at)
+                   FROM refresh_tokens WHERE user_id = $1
+                  GROUP BY family
+                 HAVING bool_or(revoked_at IS NULL AND spent_at IS NULL AND expires_at > now())
+                  ORDER BY max(created_at) DESC",
+                &[&user_id],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| SignedIn {
+                id: r.get(0),
+                device: r.get(1),
+                since: r.get(2),
+                last: r.get(3),
+            })
+            .collect())
+    }
+
+    /// Signs `user_id` out of one sign-in. False when it isn't theirs or is
+    /// already over.
+    pub async fn revoke_session(&self, user_id: &str, family: &str) -> anyhow::Result<bool> {
+        let n = self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE refresh_tokens SET revoked_at = now()
+                  WHERE user_id = $1 AND family = $2 AND revoked_at IS NULL",
+                &[&user_id, &family],
+            )
+            .await?;
+        Ok(n > 0)
+    }
+
+    /// The sign-in a refresh token belongs to.
+    pub async fn family_of(&self, token_hash: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT family FROM refresh_tokens WHERE token_hash = $1",
+                &[&token_hash],
+            )
+            .await?
+            .map(|r| r.get(0)))
     }
 
     pub async fn revoke_family_of(&self, token_hash: &str) -> anyhow::Result<()> {
@@ -1336,6 +1410,27 @@ pub struct LoginState {
     pub code_challenge: String,
     pub device: String,
     pub expires_at: OffsetDateTime,
+}
+
+/// A way a person signs in, for their own page.
+#[derive(Debug, Clone, Serialize)]
+pub struct Identity {
+    pub provider: String,
+    pub login: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+}
+
+/// One place a person is signed in: a browser, the app, the CLI.
+#[derive(Debug, Clone, Serialize)]
+pub struct SignedIn {
+    pub id: String,
+    pub device: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub since: OffsetDateTime,
+    /// When its tokens were last renewed.
+    #[serde(with = "time::serde::rfc3339")]
+    pub last: OffsetDateTime,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

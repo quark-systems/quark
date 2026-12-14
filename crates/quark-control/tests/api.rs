@@ -2550,3 +2550,74 @@ async fn an_invited_person_joins_from_set_up_and_picks_between_orgs() {
     let (_, _, _, body) = browse(&r, "/", &[cookies[0].clone(), last]).await;
     assert!(!body.contains("Choose an org"), "{body}");
 }
+
+#[tokio::test]
+async fn a_person_sees_how_and_where_they_sign_in_and_signs_out_of_one_place() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let who = person();
+    let one = sign_in(&r, &who).await;
+    let two = sign_in(&r, &who).await;
+    // Renewing the second makes it the most recently used.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let (s, two, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": two["refresh_token"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let at = two["access_token"].as_str().unwrap();
+
+    let (s, ids, _) = call(&r, "GET", "/v1/me/identities", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{ids}");
+    assert_eq!(ids["identities"][0]["provider"], json!("github"), "{ids}");
+    assert_eq!(ids["identities"].as_array().unwrap().len(), 1);
+
+    let (_, list, _) = call(&r, "GET", "/v1/me/sessions", Some(at), None).await;
+    let sessions = list["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 2, "{list}");
+    assert!(
+        sessions.iter().all(|s| s["device"] == json!("test")),
+        "{list}"
+    );
+
+    // Someone else can't end it.
+    let eve = sign_in(&r, &person()).await;
+    let first = sessions[1]["id"].as_str().unwrap().to_string();
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/me/sessions/{first}"),
+        eve["access_token"].as_str(),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Ending the first sign-in leaves one, and its refresh token no longer works.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/me/sessions/{first}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, list, _) = call(&r, "GET", "/v1/me/sessions", Some(at), None).await;
+    assert_eq!(list["sessions"].as_array().unwrap().len(), 1, "{list}");
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": one["refresh_token"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
