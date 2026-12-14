@@ -61,6 +61,13 @@ fn listing_key(api: &str, repo: &str) -> String {
 #[async_trait]
 pub trait TokenSource: Send + Sync {
     async fn token(&self) -> Option<String>;
+    /// Whether the token is a GitHub App installation's (a Quark Cluster's
+    /// core uses its org's). GitHub reports such a token's repository
+    /// `permissions` as a person's with read only, whatever the app may do,
+    /// so [`GithubIssues::check`] doesn't go by them.
+    async fn installation(&self) -> bool {
+        false
+    }
 }
 
 pub struct GithubIssues {
@@ -410,7 +417,7 @@ impl GithubIssues {
         let can_write = [&p["triage"], &p["push"], &p["maintain"], &p["admin"]]
             .iter()
             .any(|x| **x == json!(true));
-        if p.is_object() && !can_write {
+        if p.is_object() && !can_write && !self.tokens.installation().await {
             return Err(IssueError::Unavailable(format!(
                 "the token can read {} but not change its issues; it needs triage or write access",
                 self.repository
