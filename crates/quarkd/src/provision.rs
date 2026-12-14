@@ -218,6 +218,7 @@ pub async fn provision(
     engine: Arc<dyn EngineAdapter>,
     accounts: Arc<Accounts>,
     layout: Layout,
+    defaults: Option<crate::dispatch_defaults::Source>,
     project_id: String,
 ) {
     let p = Provisioner {
@@ -225,6 +226,7 @@ pub async fn provision(
         engine,
         accounts,
         layout,
+        defaults,
         project_id,
     };
     match p.run().await {
@@ -244,6 +246,8 @@ struct Provisioner {
     engine: Arc<dyn EngineAdapter>,
     accounts: Arc<Accounts>,
     layout: Layout,
+    /// Where a Project that starts from the default rules copies them from.
+    defaults: Option<crate::dispatch_defaults::Source>,
     project_id: String,
 }
 
@@ -291,16 +295,29 @@ impl Provisioner {
             )
             .await?;
 
+        // A Project that starts from the default rules gets its own copy,
+        // with candidates from the agents set up now.
+        let dispatch = match (&self.defaults, project.dispatch_preset) {
+            (Some(source), None | Some(DispatchPreset::Defaults)) => Some(
+                source
+                    .project_copy(Some(&agent.harness))
+                    .await
+                    .map_err(|e| format!("copying the default dispatch rules: {e}"))?,
+            ),
+            _ => None,
+        };
         let checkout = root.join("project");
         let (b, c, snapshot) = (bare.clone(), checkout.clone(), project.clone());
         self.step(
             "Writing the Project repo",
             "project_repo_init",
             async move {
-                tokio::task::spawn_blocking(move || project_repo::init(&b, &c, &snapshot))
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .map_err(|e| e.to_string())
+                tokio::task::spawn_blocking(move || {
+                    project_repo::init_with(&b, &c, &snapshot, dispatch.as_deref())
+                })
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string())
             },
         )
         .await?;

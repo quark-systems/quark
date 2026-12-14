@@ -2193,8 +2193,9 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await expect(page.getByRole("tab", { name: "Test" })).toHaveCount(0);
   const editor = page.getByTestId("dispatch-candidate-editor");
   const first = rows.first().getByTestId("dispatch-candidate").first();
-  await expect(first).toContainText("haiku");
-  await first.click();
+  // The recommended tiers name no candidates: each project fills them from the agents set up.
+  await expect(rows.first().getByTestId("dispatch-candidate")).toHaveCount(0);
+  await rows.first().getByTestId("dispatch-add-candidate").click();
   await editor.getByTestId("candidate-1-effort-low").click();
   await page.keyboard.press("Escape");
   await save.click();
@@ -2228,11 +2229,37 @@ test("dispatch: projects follow the app-wide rules until they have their own, co
   await page.getByTestId("app-menu").click();
   await page.getByTestId("nav-defaults").click();
   await expect(page).toHaveURL(/#\/dispatch$/);
-  await expect(origin).toContainText(/\d+ projects? follows? them/);
+  await expect(origin).toContainText(/\d+ older projects? follows? them/);
   await reset.click();
   await reset.click();
   await expect(origin).toContainText("Quark's recommended tiers");
-  await expect(first).toHaveAttribute("aria-label", /high effort/);
+  await expect(rows.first().getByTestId("dispatch-candidate")).toHaveCount(0);
+});
+
+test("new project: needs at least one agent set up", async ({ page }) => {
+  // No harness is signed in: the daemon would refuse the project, so the form says so first.
+  await page.route("**/v1/harnesses", async (route) => {
+    const response = await route.fetch();
+    const list = await response.json();
+    await route.fulfill({ response, json: list.map((h: any) => ({ ...h, auth: { state: "not_configured", detail: "" } })) });
+  });
+  await page.route("**/v1/accounts", (route) => route.fulfill({ json: [] }));
+  await open(page, "#/new");
+  await expect(page.getByTestId("np-no-agent")).toContainText("A project needs at least one agent");
+  await page.getByPlaceholder("payments-api").fill("No agents");
+  await expect(page.getByRole("button", { name: "Create project" })).toBeDisabled();
+});
+
+test("dispatch: the app-wide screen scrolls", async ({ page }) => {
+  await page.setViewportSize({ width: 1000, height: 480 });
+  await open(page, "#/dispatch");
+  await expect(page.getByTestId("dispatch-row")).toHaveCount(5);
+  const screen = page.locator(".screen").filter({ has: page.getByTestId("dispatch-editor") });
+  await expect(screen).toHaveCSS("overflow-y", "auto");
+  const overflows = await screen.evaluate((el) => el.scrollHeight > el.clientHeight);
+  expect(overflows).toBe(true);
+  await screen.evaluate((el) => el.scrollTo(0, el.scrollHeight));
+  await expect(page.getByTestId("dispatch-row").last()).toBeInViewport();
 });
 
 test("dispatch: harness defaults name the model a harness starts with", async ({ page }) => {

@@ -172,7 +172,7 @@ pub fn compile(
     user_classifier: Option<&classifier::Block>,
 ) -> Result<CrewDispatchConfig, String> {
     let fail = |e: String| format!("{FILE}: {e}");
-    let mut config = read(dispatch_yaml, engine_harness)?;
+    let mut config = read(dispatch_yaml, engine_harness, false)?;
     let block = classifier::block(config.classifier.as_ref()).map_err(fail)?;
     let effective = classifier::effective(block.as_ref(), user_classifier).map_err(fail)?;
     config.classifier = Some(serde_json::to_value(effective).map_err(|e| fail(e.to_string()))?);
@@ -182,10 +182,21 @@ pub fn compile(
 /// `dispatch.yaml` as written: checked as [`compile`] checks it, with
 /// harness ids left Quark's.
 pub fn as_written(dispatch_yaml: &str) -> Result<CrewDispatchConfig, String> {
-    read(dispatch_yaml, |id| id)
+    read(dispatch_yaml, |id| id, false)
 }
 
-fn read(dispatch_yaml: &str, harness: fn(&str) -> &str) -> Result<CrewDispatchConfig, String> {
+/// Rules read as a template, as the default rules are kept: checked as
+/// [`as_written`] checks them, except that a rule may list no candidates
+/// (`use: []`). A Project gets a copy with candidates filled in.
+pub fn as_template(dispatch_yaml: &str) -> Result<CrewDispatchConfig, String> {
+    read(dispatch_yaml, |id| id, true)
+}
+
+fn read(
+    dispatch_yaml: &str,
+    harness: fn(&str) -> &str,
+    template: bool,
+) -> Result<CrewDispatchConfig, String> {
     let fail = |e: String| format!("{FILE}: {e}");
     let doc: Option<DispatchYaml> =
         serde_yaml_ng::from_str(dispatch_yaml).map_err(|e| fail(e.to_string()))?;
@@ -215,7 +226,8 @@ fn read(dispatch_yaml: &str, harness: fn(&str) -> &str) -> Result<CrewDispatchCo
         rules.push(Rule {
             name: r.name,
             when: r.when,
-            profiles: profiles(r.profiles, harness).map_err(|e| fail(format!("use: {e}")))?,
+            profiles: profiles(r.profiles, harness, template)
+                .map_err(|e| fail(format!("use: {e}")))?,
             select: r.select,
             why: r.why,
             approval: r.approval,
@@ -224,7 +236,7 @@ fn read(dispatch_yaml: &str, harness: fn(&str) -> &str) -> Result<CrewDispatchCo
     }
     let default = doc
         .default
-        .map(|d| profiles(d, harness))
+        .map(|d| profiles(d, harness, template))
         .transpose()
         .map_err(|e| fail(format!("default: {e}")))?;
     Ok(CrewDispatchConfig {
@@ -236,10 +248,14 @@ fn read(dispatch_yaml: &str, harness: fn(&str) -> &str) -> Result<CrewDispatchCo
 }
 
 /// One profile mapping or a non-empty list of them.
-fn profiles(v: serde_yaml_ng::Value, harness: fn(&str) -> &str) -> Result<Profiles, String> {
+fn profiles(
+    v: serde_yaml_ng::Value,
+    harness: fn(&str) -> &str,
+    template: bool,
+) -> Result<Profiles, String> {
     match v {
         serde_yaml_ng::Value::Sequence(items) => {
-            if items.is_empty() {
+            if items.is_empty() && !template {
                 return Err("needs at least one profile".into());
             }
             items
@@ -475,15 +491,20 @@ pub fn owns_rules(dispatch_yaml: &str) -> Result<bool, String> {
 }
 
 /// The `dispatch.yaml` in effect for a Project: its own file when that lists
-/// rules, else the default rules (`defaults`, as `~/.quark/dispatch.yaml`
-/// would hold them) under the file's opening comments and `classifier`
-/// block. Returns whether the Project owns the rules.
-pub fn effective(project: Option<&str>, defaults: &str) -> Result<(String, bool), String> {
+/// rules, else the default rules (`defaults`, filled with candidates, as
+/// `~/.quark/dispatch.yaml` would hold them, or why there are none) under
+/// the file's opening comments and `classifier` block. Returns whether the
+/// Project owns the rules.
+pub fn effective(
+    project: Option<&str>,
+    defaults: Result<&str, String>,
+) -> Result<(String, bool), String> {
     if let Some(text) = project {
         if owns_rules(text)? {
             return Ok((text.to_string(), true));
         }
     }
+    let defaults = defaults.map_err(|e| format!("default rules: {e}"))?;
     let rules = draft(&as_written(defaults).map_err(|e| format!("default rules: {e}"))?);
     Ok((render(&rules, project)?, false))
 }
@@ -804,12 +825,12 @@ default:
         assert!(owns_rules(YAML).unwrap());
         assert!(owns_rules("rules: []\n").unwrap());
         assert_eq!(
-            effective(Some(YAML), defaults).unwrap(),
+            effective(Some(YAML), Ok(defaults)).unwrap(),
             (YAML.to_string(), true)
         );
         // No file, or one with only comments and a classifier, follows them.
         assert!(!owns_rules("# nothing\n").unwrap());
-        let (text, owned) = effective(None, defaults).unwrap();
+        let (text, owned) = effective(None, Ok(defaults)).unwrap();
         assert!(!owned);
         assert_eq!(
             as_written(&text).unwrap().rules[0].name.as_deref(),
@@ -818,7 +839,7 @@ default:
         let reset_file = reset(Some(YAML)).unwrap();
         assert!(reset_file.starts_with(FOLLOWS_DEFAULTS), "{reset_file}");
         assert!(!owns_rules(&reset_file).unwrap());
-        let (text, owned) = effective(Some(&reset_file), defaults).unwrap();
+        let (text, owned) = effective(Some(&reset_file), Ok(defaults)).unwrap();
         assert!(!owned);
         let c = compile(&text, None).unwrap();
         assert_eq!(c.rules.len(), 1);

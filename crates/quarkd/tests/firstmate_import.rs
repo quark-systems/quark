@@ -4,6 +4,8 @@
 //! The home is built here from invented data. The Beads half drives the real
 //! `bd` and `dolt` and is skipped where they are not installed.
 
+mod common;
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +18,7 @@ use quarkd::api::{self, AppState};
 use quarkd::beads::Beads;
 use quarkd::chat::RecordingInput;
 use quarkd::engine::StubEngine;
-use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::harness::HarnessRegistry;
 use quarkd::provision::Layout;
 use quarkd::store::Store;
 use serde_json::{json, Value};
@@ -63,7 +65,7 @@ fn harness() -> Harness {
     let home = tempfile::tempdir().unwrap();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
-        HostEnv::default(),
+        common::agent_host(home.path()),
     ));
     let state = AppState {
         store: store.clone(),

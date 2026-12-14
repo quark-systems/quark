@@ -5,12 +5,16 @@ They live in the Project repo's `dispatch.yaml`, and the app's Settings › Disp
 
 ## Default rules
 
-Every Project whose `dispatch.yaml` lists no `rules` or `default` of its own follows the default rules, kept in `~/.quark/dispatch.yaml` and edited in the app menu under Projects › Dispatch.
-A new Project starts that way. Saving rules for a Project writes them to its `dispatch.yaml`, where they apply instead; Reset to defaults drops them again (in a commit, so they stay in the history).
-Its `classifier` block is the Project's own either way.
+The default rules are a template, kept in `~/.quark/dispatch.yaml` and edited in the app menu under Projects › Dispatch.
+A new Project gets its own copy in its `dispatch.yaml` when it is created, with candidates filled from the agents set up then:
+a rule keeps the candidates you saved whose agent is available, and a rule (or the default) left with none gets one candidate per available agent, the Project's own agent first, picked for its tier.
+Claude Code and Kiro get Haiku for Trivial, Sonnet for Standard and the default, and Opus for Complex and Scout; any other harness runs its own default model, at low effort for Trivial, medium for Standard and high for Complex and Scout where it takes efforts.
+An agent is available when its harness is installed and it has an enabled, signed-in account. A Project cannot be created without one (`409 no_agent`).
 
-Until default rules are saved, Quark ships recommended tiers: Trivial, Standard, Complex and Scout, and a default for any other task.
-The tiers' names and conditions are fixed; their candidates are picked from the harnesses installed here that have an enabled, signed-in account (Bob and Kiro, then Claude Code and Codex, for cheap work; Kiro, Claude Code and Codex for complex work and scouting), with Claude Code standing in when none of those is available.
+Projects made before this, whose `dispatch.yaml` lists no `rules` or `default` of their own, follow the default rules, filled the same way each time they are read. Reset to defaults puts a Project back on that footing (in a commit, so its rules stay in the history).
+A Project's `classifier` block is its own either way.
+
+Until default rules are saved, Quark ships recommended tiers with no candidates: Trivial, Standard, Complex and Scout, and a default for any other task.
 
 In the rule editor, Copy from… fills the editor with another Project's rules or the default rules, to save as this Project's own (or as the defaults).
 

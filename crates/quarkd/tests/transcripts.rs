@@ -1,5 +1,7 @@
 //! Transcript tap and coordinator chat, end to end through the API.
 
+mod common;
+
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -35,7 +37,7 @@ fn harness() -> Harness {
     let chat = Arc::new(RecordingInput::new());
     let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
         quarkd::harness::builtin(),
-        quarkd::harness::HostEnv::default(),
+        common::agent_host(dir.path()),
     ));
     let app = api::router(AppState {
         harnesses: harnesses.clone(),
@@ -520,10 +522,11 @@ async fn a_message_sent_while_the_coordinator_works_waits_editable() {
 
 #[tokio::test]
 async fn without_a_session_client_messages_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
     let store = Arc::new(Store::open_in_memory().unwrap());
     let harnesses = Arc::new(quarkd::harness::HarnessRegistry::new(
         quarkd::harness::builtin(),
-        quarkd::harness::HostEnv::default(),
+        common::agent_host(dir.path()),
     ));
     let app = api::router(AppState {
         harnesses: harnesses.clone(),

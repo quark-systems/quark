@@ -322,7 +322,9 @@ impl Projector {
         };
         let project = declared.as_ref().map(|d| d.dispatch_yaml.as_str());
         let text = match defaults {
-            Some(d) => crate::crew_dispatch::effective(project, &d.yaml).map(|(text, _)| text),
+            Some(d) => {
+                crate::crew_dispatch::effective(project, d.for_projects()).map(|(text, _)| text)
+            }
             None => Ok(project.unwrap_or_default().to_string()),
         };
         // An unreadable settings file is applied as its error, once. The

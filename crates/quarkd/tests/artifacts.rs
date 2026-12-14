@@ -2,6 +2,8 @@
 //! worker writes land in the Project repo's `library/` as versions, and
 //! the API lists and serves them.
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +15,7 @@ use quark_systems::{EventType, TaskKind, TaskState};
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
 use quarkd::engine::{EngineTask, FleetSnapshot, StatusEntry, StubEngine};
-use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
 use quarkd::provision::Layout;
 use quarkd::store::Store;
@@ -35,7 +37,7 @@ fn harness() -> Harness {
     let home = tempfile::tempdir().unwrap();
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
-        HostEnv::default(),
+        common::agent_host(home.path()),
     ));
     let app = api::router(AppState {
         store: store.clone(),

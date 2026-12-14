@@ -54,9 +54,19 @@ Repo checks and Playwright journeys are declared per source in `project.yaml` un
 
 /// Rendered Project repo files, relative path first.
 pub fn render(p: &Project) -> Vec<(&'static str, String)> {
+    render_with(p, None)
+}
+
+/// [`render`], with `dispatch` as `dispatch.yaml` when given: the default
+/// rules copied with candidates filled from the agents set up
+/// (`dispatch_defaults::Source::project_copy`).
+pub fn render_with(p: &Project, dispatch: Option<&str>) -> Vec<(&'static str, String)> {
     vec![
         ("project.yaml", project_yaml(p)),
-        ("dispatch.yaml", dispatch_yaml(p)),
+        (
+            "dispatch.yaml",
+            dispatch.map_or_else(|| dispatch_yaml(p), str::to_string),
+        ),
         ("instructions.md", instructions_md(p)),
         ("memory/.gitkeep", String::new()),
         ("library/.gitkeep", String::new()),
@@ -68,6 +78,16 @@ pub fn render(p: &Project) -> Vec<(&'static str, String)> {
 /// push. Safe to call again after a partial failure: an existing bare repo
 /// with history is kept, and a missing checkout is cloned from it.
 pub fn init(bare: &Path, checkout: &Path, p: &Project) -> Result<(), RepoError> {
+    init_with(bare, checkout, p, None)
+}
+
+/// [`init`], with `dispatch` as the first `dispatch.yaml` when given.
+pub fn init_with(
+    bare: &Path,
+    checkout: &Path,
+    p: &Project,
+    dispatch: Option<&str>,
+) -> Result<(), RepoError> {
     if !bare.join("HEAD").is_file() {
         mkdir(bare.parent().unwrap_or(Path::new("/")))?;
         git(
@@ -94,7 +114,7 @@ pub fn init(bare: &Path, checkout: &Path, p: &Project) -> Result<(), RepoError> 
         return Ok(());
     }
     git(Some(checkout), &["checkout", "--quiet", "-B", "main"])?;
-    for (rel, body) in render(p) {
+    for (rel, body) in render_with(p, dispatch) {
         let path = checkout.join(rel);
         if let Some(dir) = path.parent() {
             mkdir(dir)?;

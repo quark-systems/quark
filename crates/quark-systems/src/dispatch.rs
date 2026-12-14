@@ -261,11 +261,11 @@ pub struct DispatchRules {
     pub default: Vec<DispatchProfile>,
 }
 
-/// The default dispatch rules: every Project whose `dispatch.yaml` lists no
-/// rules of its own follows them. Kept in `~/.quark/dispatch.yaml`; until
-/// that file is saved, Quark's shipped tiers (Trivial, Standard, Complex,
-/// Scout and the default) with candidates picked from the harnesses and
-/// accounts on this machine.
+/// The default dispatch rules: the template a new Project's rules are copied
+/// from, each rule's candidates filled from the agents set up when it is
+/// created. A rule here may list no candidates. Kept in
+/// `~/.quark/dispatch.yaml`; until that file is saved, Quark's shipped tiers
+/// (Trivial, Standard, Complex, Scout and the default) with no candidates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct DispatchDefaults {
     /// Names this version of the defaults; send it back when saving.

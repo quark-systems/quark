@@ -1044,17 +1044,14 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
             .collect()
     };
 
-    // Nothing saved: the shipped tiers, seeded from what is installed here
-    // (Claude Code only). The Project owns the rules its preset wrote.
+    // Nothing saved: the shipped tiers, without candidates. The Project
+    // owns the rules its preset wrote.
     let (status, d) = call(&app, "GET", "/v1/dispatch/defaults", None).await;
     assert_eq!(status, 200, "{d}");
     assert_eq!(d["shipped"], true);
     assert_eq!(names(&d), ["Trivial", "Standard", "Complex", "Scout"]);
-    assert_eq!(
-        d["rules"][0]["candidates"],
-        json!([{"harness": "claude-code", "model": "haiku", "effort": "high", "pool": null}])
-    );
-    assert_eq!(d["default"][0]["model"], "sonnet");
+    assert_eq!(d["rules"][0]["candidates"], json!([]));
+    assert_eq!(d["default"], json!([]));
     assert_eq!(d["projects"], json!([]));
     let (_, rules) = call(&app, "GET", &uri, None).await;
     assert_eq!(rules["source"], "project");
@@ -1065,6 +1062,11 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
     assert_eq!(status, 200, "{rules}");
     assert_eq!(rules["source"], "defaults");
     assert_eq!(names(&rules), ["Trivial", "Standard", "Complex", "Scout"]);
+    // A Project that follows them runs on candidates from the agents set up
+    // here (Claude Code only).
+    assert_eq!(rules["rules"][0]["candidates"][0]["harness"], "claude-code");
+    assert_eq!(rules["rules"][0]["candidates"][0]["model"], "haiku");
+    assert_eq!(rules["default"][0]["model"], "sonnet");
     assert_eq!(
         out(&bare, &["log", "-1", "--format=%s", "main"]).trim(),
         "Reset dispatch rules to the defaults"
@@ -1089,7 +1091,16 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
     let (_, rules) = call(&app, "GET", &uri, None).await;
     assert_eq!(names(&rules), ["Trivial"]);
 
-    let registry = Arc::new(quarkd::harness::HarnessRegistry::builtin());
+    // The same host as the API's: Claude Code set up, so the defaults fill.
+    let registry = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(dir.path().join("bin").into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: Default::default(),
+            ..Default::default()
+        },
+    ));
     let projector = Projector::new(store.clone(), engine.clone())
         .with_session_roots(Default::default())
         .with_dispatch_defaults(quarkd::dispatch_defaults::Source {
@@ -1125,6 +1136,59 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
     assert_eq!(status, 200, "{d}");
     assert_eq!(d["shipped"], true);
     assert!(!dir.path().join("dispatch.yaml").exists());
+}
+
+#[tokio::test]
+async fn a_new_project_copies_the_defaults_with_candidates_from_its_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let Served { store, .. } = served(dir.path());
+    let (bin, home) = (dir.path().join("bin"), dir.path().join("home"));
+    let registry = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(bin.into_os_string()),
+            home: Some(home),
+            vars: Default::default(),
+            ..Default::default()
+        },
+    ));
+    let source = quarkd::dispatch_defaults::Source {
+        home: dir.path().to_path_buf(),
+        harnesses: registry.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store,
+            registry,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+    };
+    assert!(source.any_agent().await.unwrap());
+    let yaml = source.project_copy(Some("claude-code")).await.unwrap();
+    // The Project owns its copy: it no longer follows the defaults.
+    assert!(quarkd::crew_dispatch::owns_rules(&yaml).unwrap());
+    let d = quarkd::crew_dispatch::draft(&quarkd::crew_dispatch::as_written(&yaml).unwrap());
+    let names: Vec<_> = d.rules.iter().map(|r| r.name.clone().unwrap()).collect();
+    assert_eq!(names, ["Trivial", "Standard", "Complex", "Scout"]);
+    let models: Vec<_> = d
+        .rules
+        .iter()
+        .map(|r| {
+            (
+                r.candidates[0].harness.as_str(),
+                r.candidates[0].model.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            ("claude-code", Some("haiku")),
+            ("claude-code", Some("sonnet")),
+            ("claude-code", Some("opus")),
+            ("claude-code", Some("opus")),
+        ]
+    );
+    assert_eq!(d.default[0].model.as_deref(), Some("sonnet"));
 }
 
 #[tokio::test]

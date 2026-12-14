@@ -98,6 +98,11 @@ pub async fn list_projects(
 /// Project repo and starts the coordinator. `project.updated` events report
 /// each step and the final `ready` or `failed` status. The Project's Beads
 /// database is set up beside it; `beads.status` events report that.
+///
+/// A Project needs at least one agent set up (a harness installed with an
+/// enabled, signed-in account). A Project on the default dispatch preset
+/// gets its own copy of the default rules, each rule's candidates filled
+/// from the agents set up then.
 #[utoipa::path(
     post,
     path = "/v1/projects",
@@ -105,7 +110,8 @@ pub async fn list_projects(
     request_body = CreateProject,
     responses(
         (status = 201, body = Project),
-        (status = 400, body = ErrorBody)
+        (status = 400, body = ErrorBody),
+        (status = 409, description = "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first", body = ErrorBody)
     )
 )]
 pub async fn create_project(
@@ -129,6 +135,18 @@ pub(super) async fn create_and_provision(
     owner: Option<crate::store::ProjectOwner>,
 ) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
+    // A Project needs an agent to run its coordinator and workers.
+    if !super::dispatch::defaults_source(state)
+        .any_agent()
+        .await
+        .map_err(ApiError::internal)?
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "no_agent",
+            crate::dispatch_defaults::NO_AGENT,
+        ));
+    }
     if let Some(agent) = &input.agent_config {
         check_coordinator_agent(state, agent).await?;
     }
@@ -164,6 +182,7 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
         state.engine.clone(),
         state.accounts.clone(),
         state.layout.clone(),
+        Some(super::dispatch::defaults_source(state)),
         project_id.to_string(),
     ));
 }

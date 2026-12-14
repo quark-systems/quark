@@ -2101,7 +2101,7 @@
           "dispatch"
         ],
         "summary": "The default dispatch rules.",
-        "description": "Every Project whose `dispatch.yaml` lists no rules of its own follows\nthese; `projects` names them. They are kept in `~/.quark/dispatch.yaml`.\nUntil that is saved (`shipped` is true), they are Quark's shipped tiers:\nTrivial, Standard, Complex and Scout, and a default for a task none\nmatches, with candidates from the harnesses installed here that have an\nenabled, signed-in account.",
+        "description": "A new Project's rules are copied from these, each rule's candidates\nfilled from the agents set up when it is created; a rule here may list\nnone. Older Projects whose `dispatch.yaml` lists no rules of their own\nfollow them, filled the same way; `projects` names those. They are kept\nin `~/.quark/dispatch.yaml`. Until that is saved (`shipped` is true),\nthey are Quark's shipped tiers: Trivial, Standard, Complex and Scout, and\na default for a task none matches, with no candidates.",
         "operationId": "get_defaults",
         "responses": {
           "200": {
@@ -2130,7 +2130,7 @@
           "dispatch"
         ],
         "summary": "Save the default dispatch rules.",
-        "description": "Writes `~/.quark/dispatch.yaml`. The rules are compiled first, as a\nProject's are, and refused with the compile error when they do not\ncompile. Every Project that follows the defaults takes them on the\ndaemon's next refresh.",
+        "description": "Writes `~/.quark/dispatch.yaml`. The rules are checked first, as a\nProject's are except that a rule may list no candidates, and refused\nwith the error when they do not pass. Every Project that follows the defaults takes them on the\ndaemon's next refresh.",
         "operationId": "put_defaults",
         "requestBody": {
           "content": {
@@ -3050,7 +3050,7 @@
           "projects"
         ],
         "summary": "Create a Project.",
-        "description": "With `repos`, returns at once with status `provisioning` and provisions in\nthe background: clones the repos into a new Project workspace, writes the\nProject repo and starts the coordinator. `project.updated` events report\neach step and the final `ready` or `failed` status. The Project's Beads\ndatabase is set up beside it; `beads.status` events report that.",
+        "description": "With `repos`, returns at once with status `provisioning` and provisions in\nthe background: clones the repos into a new Project workspace, writes the\nProject repo and starts the coordinator. `project.updated` events report\neach step and the final `ready` or `failed` status. The Project's Beads\ndatabase is set up beside it; `beads.status` events report that.\n\nA Project needs at least one agent set up (a harness installed with an\nenabled, signed-in account). A Project on the default dispatch preset\ngets its own copy of the default rules, each rule's candidates filled\nfrom the agents set up then.",
         "operationId": "create_project",
         "requestBody": {
           "content": {
@@ -3073,6 +3073,16 @@
             }
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first",
             "content": {
               "application/json": {
                 "schema": {
@@ -13684,7 +13694,7 @@
       },
       "DispatchDefaults": {
         "type": "object",
-        "description": "The default dispatch rules: every Project whose `dispatch.yaml` lists no\nrules of its own follows them. Kept in `~/.quark/dispatch.yaml`; until\nthat file is saved, Quark's shipped tiers (Trivial, Standard, Complex,\nScout and the default) with candidates picked from the harnesses and\naccounts on this machine.",
+        "description": "The default dispatch rules: the template a new Project's rules are copied\nfrom, each rule's candidates filled from the agents set up when it is\ncreated. A rule here may list no candidates. Kept in\n`~/.quark/dispatch.yaml`; until that file is saved, Quark's shipped tiers\n(Trivial, Standard, Complex, Scout and the default) with no candidates.",
         "required": [
           "revision",
           "shipped",

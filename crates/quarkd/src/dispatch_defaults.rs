@@ -1,19 +1,23 @@
-//! The default dispatch rules: what every Project whose `dispatch.yaml` lists
-//! no rules of its own follows.
+//! The default dispatch rules: the template every new Project's rules are
+//! copied from.
 //!
 //! They are kept in `~/.quark/dispatch.yaml`, in the layout of a Project's
 //! file without its `classifier` block (the user-level classifier lives in
 //! `~/.quark/config.yaml`). Until that file is saved, Quark ships four tiers
 //! and a default: Trivial, Standard, Complex, Scout, and the default for a
-//! task none of them matches. The tiers' names and conditions are fixed; their
-//! candidates are picked from the harnesses installed here that have an
-//! enabled, signed-in account.
+//! task none of them matches. The shipped tiers name no candidates: which
+//! agents exist differs from user to user and Project to Project. When a
+//! Project is created its rules are copied from these, each rule's candidates
+//! filled from the agents set up here ([`fill`]): saved candidates whose
+//! agent is available are kept, and a rule left with none gets one candidate
+//! per available agent, picked for its tier (stronger models for Complex and
+//! Scout, cheaper ones for Trivial).
 
 use std::path::{Path, PathBuf};
 
 use quark_systems::{
-    Account, AuthState, DispatchFloor, DispatchProfile, DispatchRuleSpec, DispatchRulesDraft,
-    DispatchSelect, HarnessInfo,
+    Account, AuthState, DispatchProfile, DispatchRuleSpec, DispatchRulesDraft, DispatchSelect,
+    HarnessInfo,
 };
 
 use crate::crew_dispatch;
@@ -25,10 +29,14 @@ pub const FILE: &str = "dispatch.yaml";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Defaults {
     /// As `~/.quark/dispatch.yaml` holds them, or the shipped tiers rendered
-    /// the same way.
+    /// the same way. A rule may list no candidates.
     pub yaml: String,
     /// True while nothing is saved and the shipped tiers apply.
     pub shipped: bool,
+    /// The rules as a Project gets them here: `yaml` with every rule's
+    /// candidates filled from the agents available ([`fill`]). `None` when no
+    /// agent is set up.
+    pub filled: Option<String>,
 }
 
 impl Defaults {
@@ -45,11 +53,21 @@ impl Defaults {
 
     /// The editable rules.
     pub fn draft(&self) -> Result<DispatchRulesDraft, String> {
-        crew_dispatch::as_written(&self.yaml)
+        crew_dispatch::as_template(&self.yaml)
             .map(|w| crew_dispatch::draft(&w))
             .map_err(|e| format!("default rules: {e}"))
     }
+
+    /// The filled rules a Project that follows the defaults runs on, or why
+    /// there are none.
+    pub fn for_projects(&self) -> Result<&str, String> {
+        self.filled.as_deref().ok_or_else(|| NO_AGENT.to_string())
+    }
 }
+
+/// Why a Project cannot be created, or follow the defaults, with no agent.
+pub const NO_AGENT: &str = "no agent is set up: install a harness and sign in to an account \
+     under Settings > Accounts, then create the project";
 
 /// `~/.quark/dispatch.yaml` under `home`.
 pub fn path(home: &Path) -> PathBuf {
@@ -66,23 +84,26 @@ pub fn read_saved(home: &Path) -> Result<Option<String>, String> {
     }
 }
 
-/// The defaults in effect: the saved ones, else the shipped tiers seeded from
-/// `harnesses` and `accounts`.
+/// The defaults in effect: the saved ones, else the shipped tiers; filled
+/// from `harnesses` and `accounts`.
 pub fn load(
     home: &Path,
     harnesses: &[HarnessInfo],
     accounts: &[Account],
 ) -> Result<Defaults, String> {
-    if let Some(yaml) = read_saved(home)? {
-        return Ok(Defaults {
-            yaml,
-            shipped: false,
-        });
-    }
-    Ok(Defaults {
-        yaml: render(&shipped(harnesses, accounts))?,
-        shipped: true,
-    })
+    let (yaml, is_shipped) = match read_saved(home)? {
+        Some(yaml) => (yaml, false),
+        None => (render(&shipped())?, true),
+    };
+    let mut d = Defaults {
+        yaml,
+        shipped: is_shipped,
+        filled: None,
+    };
+    d.filled = fill(&d.draft()?, harnesses, accounts, None)
+        .map(|f| render(&f))
+        .transpose()?;
+    Ok(d)
 }
 
 /// `draft` as `~/.quark/dispatch.yaml` holds it.
@@ -92,14 +113,25 @@ pub fn render(draft: &DispatchRulesDraft) -> Result<String, String> {
 }
 
 const HEADER: &str = "\
-# Default dispatch rules: every Project that lists no rules of its own in its
-# dispatch.yaml follows these. Edit them in the app under Dispatch defaults.
+# Default dispatch rules: every new Project's rules are copied from these, with
+# candidates filled from the agents set up then. Edit them in the app under
+# Dispatch.
 ";
 
-/// Save `draft` as the defaults; it is checked as a Project's rules are.
+/// The opening comments of a new Project's copy of the defaults.
+const PROJECT_HEADER: &str = "\
+# Dispatch rules for this Project, copied from the default dispatch rules when
+# it was created, with candidates from the agents set up then.
+# No classifier block here: the default in ~/.quark/config.yaml applies, and with
+# none there (provider: none) the coordinator picks the rule for each task.
+# A classifier block in this file overrides that default field by field.
+";
+
+/// Save `draft` as the defaults. It is checked as a Project's rules are,
+/// except that a rule may list no candidates.
 pub fn save(home: &Path, draft: &DispatchRulesDraft) -> Result<Defaults, String> {
     let yaml = render(draft)?;
-    crew_dispatch::compile(&yaml, None)?;
+    crew_dispatch::as_template(&yaml)?;
     let file = path(home);
     let tmp = file.with_extension("yaml.tmp");
     std::fs::write(&tmp, &yaml)
@@ -108,6 +140,7 @@ pub fn save(home: &Path, draft: &DispatchRulesDraft) -> Result<Defaults, String>
     Ok(Defaults {
         yaml,
         shipped: false,
+        filled: None,
     })
 }
 
@@ -122,7 +155,7 @@ pub fn forget(home: &Path) -> Result<(), String> {
 }
 
 /// Where the daemon reads the defaults from: its home, and the harnesses and
-/// accounts the shipped tiers are seeded from.
+/// accounts candidates are filled from.
 #[derive(Clone)]
 pub struct Source {
     pub home: PathBuf,
@@ -131,14 +164,44 @@ pub struct Source {
 }
 
 impl Source {
-    /// The defaults in effect now.
-    pub async fn load(&self) -> Result<Defaults, String> {
+    async fn inputs(&self) -> Result<(Vec<HarnessInfo>, Vec<Account>), String> {
         let infos = self.harnesses.list(false).await;
         let accounts = self.accounts.list().await.map_err(|e| e.to_string())?;
+        Ok((infos, accounts))
+    }
+
+    /// The defaults in effect now.
+    pub async fn load(&self) -> Result<Defaults, String> {
+        let (infos, accounts) = self.inputs().await?;
         let home = self.home.clone();
         tokio::task::spawn_blocking(move || load(&home, &infos, &accounts))
             .await
             .map_err(|e| e.to_string())?
+    }
+
+    /// The `dispatch.yaml` a new Project starts with: the defaults with
+    /// candidates filled from the agents available now, `lead` (the
+    /// Project's own agent) first. Fails with [`NO_AGENT`] when none is.
+    pub async fn project_copy(&self, lead: Option<&str>) -> Result<String, String> {
+        let (infos, accounts) = self.inputs().await?;
+        let home = self.home.clone();
+        let lead = lead.map(str::to_string);
+        tokio::task::spawn_blocking(move || {
+            let d = load(&home, &infos, &accounts)?;
+            let filled = fill(&d.draft()?, &infos, &accounts, lead.as_deref())
+                .ok_or_else(|| NO_AGENT.to_string())?;
+            let yaml = crew_dispatch::render(&filled, Some(PROJECT_HEADER))?;
+            crew_dispatch::compile(&yaml, None)?;
+            Ok(yaml)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// Whether at least one agent is set up to run work here.
+    pub async fn any_agent(&self) -> Result<bool, String> {
+        let (infos, accounts) = self.inputs().await?;
+        Ok(!agents(&infos, &accounts, None).is_empty())
     }
 }
 
@@ -173,7 +236,7 @@ pub const SCOUT: Tier = Tier {
 /// The shipped tiers, in the order they are listed.
 pub const TIERS: [Tier; 4] = [TRIVIAL, STANDARD, COMPLEX, SCOUT];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Level {
     Trivial,
     Standard,
@@ -183,44 +246,59 @@ enum Level {
     Fallback,
 }
 
-/// Harnesses the shipped tiers know models for, in the order they are tried
-/// for cheap work and for hard work.
-const CHEAP_ORDER: [&str; 4] = ["bob", "kiro", "claude-code", "codex"];
-const HARD_ORDER: [&str; 3] = ["kiro", "claude-code", "codex"];
+impl Level {
+    /// The tier a rule's name says it is; a rule Quark did not ship counts as
+    /// Standard.
+    fn of(name: Option<&str>) -> Level {
+        let n = name.unwrap_or_default().to_ascii_lowercase();
+        if n.contains("trivial") || n.contains("small") {
+            Level::Trivial
+        } else if n.contains("complex") || n.contains("large") {
+            Level::Complex
+        } else if n.contains("scout") {
+            Level::Scout
+        } else {
+            Level::Standard
+        }
+    }
 
-fn profile(harness: &str, level: Level) -> Option<DispatchProfile> {
-    let p = |model: Option<&str>, effort: Option<&str>| DispatchProfile {
-        harness: harness.into(),
-        model: model.map(Into::into),
-        effort: effort.map(Into::into),
-        ..Default::default()
-    };
+    /// Efforts tried in order, the first the harness takes wins.
+    fn efforts(self) -> &'static [&'static str] {
+        match self {
+            Level::Trivial => &["low", "medium"],
+            Level::Standard | Level::Fallback => &["medium"],
+            Level::Complex => &["high", "medium"],
+            Level::Scout => &["high", "xhigh", "medium"],
+        }
+    }
+}
+
+/// The candidate one agent stands as for `level`. Harnesses whose model
+/// families Quark knows get the model that fits the tier; any other harness
+/// runs its own default model, at the effort that fits the tier when it
+/// takes efforts.
+fn profile(info: &HarnessInfo, level: Level) -> DispatchProfile {
     use Level::*;
-    Some(match (harness, level) {
-        ("claude-code", Trivial) => p(Some("haiku"), Some("high")),
-        ("claude-code", Standard | Fallback) => p(Some("sonnet"), Some("medium")),
-        ("claude-code", Complex) => p(Some("opus"), Some("medium")),
-        ("claude-code", Scout) => p(Some("opus"), Some("high")),
-        ("kiro", Trivial) => p(Some("claude-haiku-5.5"), Some("high")),
-        ("kiro", Standard | Fallback) => p(Some("claude-sonnet-5.5"), Some("medium")),
-        ("kiro", Complex) => p(Some("claude-opus-5.5"), Some("medium")),
-        ("kiro", Scout) => p(Some("claude-opus-5.5"), Some("high")),
-        ("codex", Trivial) => p(None, Some("low")),
-        ("codex", Standard | Fallback) => p(None, Some("medium")),
-        ("codex", Complex | Scout) => p(None, Some("high")),
-        // Bob picks its own model; it covers cheap work while its quota
-        // stays above the floor.
-        ("bob", Trivial | Standard | Fallback) => DispatchProfile {
-            provider: Some("bob".into()),
-            floor: Some(DispatchFloor {
-                scope: "all_models".into(),
-                min_percent: 15.into(),
-                provider: None,
-            }),
-            ..p(None, None)
-        },
-        _ => return None,
-    })
+    let model = match (info.id.as_str(), level) {
+        ("claude-code", Trivial) => Some("haiku"),
+        ("claude-code", Standard | Fallback) => Some("sonnet"),
+        ("claude-code", Complex | Scout) => Some("opus"),
+        ("kiro", Trivial) => Some("claude-haiku-5.5"),
+        ("kiro", Standard | Fallback) => Some("claude-sonnet-5.5"),
+        ("kiro", Complex | Scout) => Some("claude-opus-5.5"),
+        _ => None,
+    };
+    let effort = level
+        .efforts()
+        .iter()
+        .find(|e| info.efforts.iter().any(|x| x.as_str() == **e))
+        .map(|e| (*e).to_string());
+    DispatchProfile {
+        harness: info.id.clone(),
+        model: model.map(Into::into),
+        effort,
+        ..Default::default()
+    }
 }
 
 /// Whether a worker could start with `info` here: installed, and with an
@@ -237,35 +315,64 @@ fn available(info: &HarnessInfo, accounts: &[Account]) -> bool {
         .any(|a| a.enabled && !a.removing && a.health.state != AuthState::NotConfigured)
 }
 
-/// The shipped tiers with candidates from the harnesses available here. With
-/// none of the known harnesses available, Claude Code's profiles stand in, so
-/// the rules are never empty.
-pub fn shipped(harnesses: &[HarnessInfo], accounts: &[Account]) -> DispatchRulesDraft {
-    let here: Vec<&str> = harnesses
+/// The agents set up to run work here, `lead` first when it is one.
+fn agents<'a>(
+    harnesses: &'a [HarnessInfo],
+    accounts: &[Account],
+    lead: Option<&str>,
+) -> Vec<&'a HarnessInfo> {
+    let mut list: Vec<_> = harnesses
         .iter()
         .filter(|h| available(h, accounts))
-        .map(|h| h.id.as_str())
         .collect();
-    let candidates = |level: Level| -> Vec<DispatchProfile> {
-        let order: &[&str] = match level {
-            Level::Complex | Level::Scout => &HARD_ORDER,
-            _ => &CHEAP_ORDER,
-        };
-        let list: Vec<_> = order
+    if let Some(i) = lead.and_then(|l| list.iter().position(|h| h.id == l)) {
+        let first = list.remove(i);
+        list.insert(0, first);
+    }
+    list
+}
+
+/// `template` with its candidates filled from the agents available here:
+/// each rule keeps the candidates whose agent is available, and a rule (or
+/// the default) left with none gets one candidate per available agent, `lead`
+/// first, picked for its tier. `None` when no agent is available.
+pub fn fill(
+    template: &DispatchRulesDraft,
+    harnesses: &[HarnessInfo],
+    accounts: &[Account],
+    lead: Option<&str>,
+) -> Option<DispatchRulesDraft> {
+    let here = agents(harnesses, accounts, lead);
+    if here.is_empty() {
+        return None;
+    }
+    let candidates = |kept: &[DispatchProfile], level: Level| -> Vec<DispatchProfile> {
+        let kept: Vec<_> = kept
             .iter()
-            .filter(|h| here.contains(h))
-            .filter_map(|h| profile(h, level))
+            .filter(|c| here.iter().any(|h| h.id == c.harness))
+            .cloned()
             .collect();
-        if list.is_empty() {
-            profile("claude-code", level).into_iter().collect()
+        if kept.is_empty() {
+            here.iter().map(|h| profile(h, level)).collect()
         } else {
-            list
+            kept
         }
     };
-    let rule = |t: &Tier, level: Level| DispatchRuleSpec {
+    let mut out = template.clone();
+    for r in &mut out.rules {
+        r.candidates = candidates(&r.candidates, Level::of(r.name.as_deref()));
+    }
+    out.default = candidates(&template.default, Level::Fallback);
+    Some(out)
+}
+
+/// The shipped tiers and default, with no candidates: a Project's copy gets
+/// them from the agents set up when it is created.
+pub fn shipped() -> DispatchRulesDraft {
+    let rule = |t: &Tier| DispatchRuleSpec {
         name: Some(t.name.into()),
         when: t.when.into(),
-        candidates: candidates(level),
+        candidates: Vec::new(),
         select: Some(DispatchSelect::Ordered),
         why: Some(t.why.into()),
         approval: None,
@@ -273,13 +380,8 @@ pub fn shipped(harnesses: &[HarnessInfo], accounts: &[Account]) -> DispatchRules
     };
     DispatchRulesDraft {
         default_select: Some(DispatchSelect::Ordered),
-        rules: vec![
-            rule(&TRIVIAL, Level::Trivial),
-            rule(&STANDARD, Level::Standard),
-            rule(&COMPLEX, Level::Complex),
-            rule(&SCOUT, Level::Scout),
-        ],
-        default: candidates(Level::Fallback),
+        rules: TIERS.iter().map(rule).collect(),
+        default: Vec::new(),
     }
 }
 
@@ -351,27 +453,24 @@ mod tests {
             .collect()
     }
 
+    fn with_efforts(mut h: HarnessInfo, efforts: &[quark_systems::Effort]) -> HarnessInfo {
+        h.efforts = efforts.to_vec();
+        h
+    }
+
     #[test]
-    fn ships_four_tiers_and_a_default_from_what_is_installed() {
-        let infos = [
-            info("claude-code", true),
-            info("codex", true),
-            info("kiro", false),
-            info("gemini", true),
-        ];
-        let d = shipped(&infos, &[]);
+    fn ships_four_tiers_and_a_default_without_candidates() {
+        let d = shipped();
         let names: Vec<_> = d.rules.iter().map(|r| r.name.clone().unwrap()).collect();
         assert_eq!(names, ["Trivial", "Standard", "Complex", "Scout"]);
-        assert_eq!(harnesses(&d, 0), ["claude-code", "codex"]);
-        assert_eq!(d.rules[0].candidates[0].model.as_deref(), Some("haiku"));
-        assert_eq!(d.rules[2].candidates[0].model.as_deref(), Some("opus"));
-        assert_eq!(d.default[0].model.as_deref(), Some("sonnet"));
-        // It renders and compiles as a Project's rules do.
+        assert!(d.rules.iter().all(|r| r.candidates.is_empty()));
+        assert!(d.default.is_empty());
+        // It renders and reads back as a template.
         let yaml = render(&d).unwrap();
-        crew_dispatch::compile(&yaml, None).unwrap();
         let back = Defaults {
             yaml,
             shipped: true,
+            filled: None,
         }
         .draft()
         .unwrap();
@@ -379,25 +478,77 @@ mod tests {
     }
 
     #[test]
-    fn disabled_accounts_drop_their_harness() {
+    fn fills_each_tier_from_the_agents_set_up() {
+        use quark_systems::Effort::*;
         let infos = [
-            info("bob", true),
-            info("kiro", true),
             info("claude-code", true),
+            with_efforts(info("codex", true), &[Low, Medium, High]),
+            info("kiro", false),
+            info("gemini", true),
         ];
-        let all = shipped(&infos, &[account("bob", true), account("kiro", true)]);
-        assert_eq!(harnesses(&all, 0), ["bob", "kiro", "claude-code"]);
-        // Bob covers cheap work only.
-        assert_eq!(harnesses(&all, 2), ["kiro", "claude-code"]);
-        let d = shipped(&infos, &[account("bob", false), account("kiro", true)]);
-        assert_eq!(harnesses(&d, 0), ["kiro", "claude-code"]);
+        let d = fill(&shipped(), &infos, &[], None).unwrap();
+        assert_eq!(harnesses(&d, 0), ["claude-code", "codex", "gemini"]);
+        assert_eq!(d.rules[0].candidates[0].model.as_deref(), Some("haiku"));
+        assert_eq!(d.rules[2].candidates[0].model.as_deref(), Some("opus"));
+        assert_eq!(d.default[0].model.as_deref(), Some("sonnet"));
+        // Efforts follow the tier where the harness takes them.
+        assert_eq!(d.rules[0].candidates[1].effort.as_deref(), Some("low"));
+        assert_eq!(d.rules[2].candidates[1].effort.as_deref(), Some("high"));
+        assert_eq!(d.rules[2].candidates[2].effort, None);
+        // A harness Quark knows no models for runs its own default.
+        assert_eq!(d.rules[2].candidates[2].model, None);
+        let yaml = render(&d).unwrap();
+        crew_dispatch::compile(&yaml, None).unwrap();
+        // The Project's own agent leads.
+        let led = fill(&shipped(), &infos, &[], Some("gemini")).unwrap();
+        assert_eq!(harnesses(&led, 1), ["gemini", "claude-code", "codex"]);
     }
 
     #[test]
-    fn nothing_available_falls_back_to_claude_code() {
-        let d = shipped(&[], &[]);
-        assert!(d.rules.iter().all(|r| r.candidates.len() == 1));
-        assert_eq!(d.default[0].harness, "claude-code");
+    fn disabled_accounts_drop_their_harness() {
+        let infos = [info("bob", true), info("kiro", true)];
+        let all = fill(
+            &shipped(),
+            &infos,
+            &[account("bob", true), account("kiro", true)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(harnesses(&all, 0), ["bob", "kiro"]);
+        let d = fill(
+            &shipped(),
+            &infos,
+            &[account("bob", false), account("kiro", true)],
+            None,
+        )
+        .unwrap();
+        assert_eq!(harnesses(&d, 0), ["kiro"]);
+    }
+
+    #[test]
+    fn no_agent_fills_nothing() {
+        assert!(fill(&shipped(), &[], &[], None).is_none());
+        let d = load(tempfile::tempdir().unwrap().path(), &[], &[]).unwrap();
+        assert!(d.filled.is_none());
+        assert!(d.for_projects().unwrap_err().contains("no agent"));
+    }
+
+    #[test]
+    fn saved_candidates_are_kept_while_their_agent_is_available() {
+        let mut t = shipped();
+        t.rules[0].candidates = vec![DispatchProfile {
+            harness: "codex".into(),
+            model: Some("gpt-x".into()),
+            ..Default::default()
+        }];
+        let infos = [info("claude-code", true), info("codex", true)];
+        let d = fill(&t, &infos, &[], None).unwrap();
+        assert_eq!(harnesses(&d, 0), ["codex"]);
+        assert_eq!(d.rules[0].candidates[0].model.as_deref(), Some("gpt-x"));
+        assert_eq!(harnesses(&d, 1), ["claude-code", "codex"]);
+        // Without codex the rule is filled afresh.
+        let d = fill(&t, &infos[..1], &[], None).unwrap();
+        assert_eq!(harnesses(&d, 0), ["claude-code"]);
     }
 
     #[test]
@@ -409,7 +560,7 @@ mod tests {
         d.rules.truncate(1);
         let saved = save(home.path(), &d).unwrap();
         let loaded = load(home.path(), &[], &[]).unwrap();
-        assert_eq!(loaded, saved);
+        assert_eq!(loaded.yaml, saved.yaml);
         assert!(!loaded.shipped);
         assert_ne!(loaded.revision(), shipped_now.revision());
         forget(home.path()).unwrap();
