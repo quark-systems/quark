@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- An org has owners: admins who also rename it, change its slug, make or remove owners and delete it, from the
+  console's Settings (General, Owners, Delete this org) and People. An org always keeps one owner; each org's earliest
+  admin became its owner. Each org also has a slug for its links (`PATCH`/`DELETE /v1/orgs/{org}`,
+  `PUT /v1/orgs/{org}/members/{user}/owner`). The console's nav shows your role in the org, not "Admin" for everyone.
+
 - Usage by Cluster in the console: how long each Cluster's core was awake this month, on the Clusters list and as daily
   bars on a Cluster's new Usage tab. Quark Cloud adds it up from each core's minute heartbeat (`GET /v1/orgs/{org}/usage`).
 
@@ -151,6 +156,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- `just kind-up` deletes the Cluster templates no Cluster is on before pruning images. Each run left the last one
+  behind, each keeping a 10 GB image in the local registry, until the VM's disk filled and Quark Cloud's Postgres stopped.
 - The app-wide Dispatch screen scrolls, so every rule can be seen.
 - A Quark Cluster's core now keeps its org's GitHub token, so Projects on it use the org's GitHub App for Issues and
   workers. `gh auth login` refused to run because the core's image already sets `GH_TOKEN`, so the core never recorded

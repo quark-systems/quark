@@ -64,11 +64,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/invitations/accept", post(accept_invitation))
         .route("/v1/tokens", post(issue_token))
         // A member of the org; admin where the handler says.
+        .route("/v1/orgs/{org}", patch(update_org).delete(delete_org))
         .route("/v1/orgs/{org}/members", get(members))
         .route(
             "/v1/orgs/{org}/members/{user}",
             patch(set_member_role).delete(remove_member),
         )
+        .route("/v1/orgs/{org}/members/{user}/owner", put(set_owner))
         .route(
             "/v1/orgs/{org}/invitations",
             get(list_invitations).post(create_invitation),
@@ -667,6 +669,91 @@ async fn create_org(
     Ok((StatusCode::CREATED, Json(json!(org))))
 }
 
+/// The caller must be one of the org's owners; non-members get 404.
+async fn require_owner(app: &App, org: &str, user: &str) -> ApiResult<()> {
+    require_role(app, org, user, Role::Viewer).await?;
+    if !app.db.is_owner(org, user).await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct OrgPatch {
+    name: Option<String>,
+    slug: Option<String>,
+}
+
+/// `PATCH /v1/orgs/{org}`: rename the org or change its slug. Owners only.
+async fn update_org(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+    Json(r): Json<OrgPatch>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_owner(&app, &org, &who.sub).await?;
+    let name = r.name.as_deref().map(name_of).transpose()?;
+    if r.slug.as_deref().is_some_and(|s| !crate::db::slug_ok(s)) {
+        return Err(ApiError::bad(
+            "slug must be 2 to 39 lower case letters, digits and single dashes",
+        ));
+    }
+    org_update(
+        app.db
+            .update_org(&org, name.as_deref(), r.slug.as_deref())
+            .await?,
+    )
+}
+
+/// `DELETE /v1/orgs/{org}`: delete the org, once its Clusters are deleted.
+/// Owners only.
+async fn delete_org(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_owner(&app, &org, &who.sub).await?;
+    org_update(app.db.delete_org(&org).await?)
+}
+
+fn org_update(u: crate::db::OrgUpdate) -> ApiResult<StatusCode> {
+    use crate::db::OrgUpdate;
+    match u {
+        OrgUpdate::Done => Ok(StatusCode::NO_CONTENT),
+        OrgUpdate::NotFound => Err(ApiError::not_found("org")),
+        OrgUpdate::SlugTaken => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "slug_taken",
+            "another org has that slug",
+        )),
+        OrgUpdate::HasClusters => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "has_clusters",
+            "delete the org's Clusters first",
+        )),
+    }
+}
+
+#[derive(Deserialize)]
+struct OwnerChange {
+    owner: bool,
+}
+
+/// `PUT /v1/orgs/{org}/members/{user}/owner`: make a member an owner, or stop
+/// them being one. Owners only.
+async fn set_owner(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, user)): Path<(String, String)>,
+    Json(r): Json<OwnerChange>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_owner(&app, &org, &who.sub).await?;
+    member_change(app.db.set_owner(&org, &user, r.owner).await?)
+}
+
 async fn members(
     State(app): St,
     headers: HeaderMap,
@@ -690,7 +777,8 @@ async fn set_member_role(
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     require_role(&app, &org, &who.sub, Role::Admin).await?;
-    member_change(app.db.set_role(&org, &user, r.role).await?)
+    let by_owner = app.db.is_owner(&org, &who.sub).await?;
+    member_change(app.db.set_role(&org, &user, r.role, by_owner).await?)
 }
 
 async fn remove_member(
@@ -705,7 +793,9 @@ async fn remove_member(
     } else {
         require_role(&app, &org, &who.sub, Role::Viewer).await?;
     }
-    member_change(app.db.remove_member(&org, &user).await?)
+    // An owner may leave on their own, as long as another owner stays.
+    let by_owner = user == who.sub || app.db.is_owner(&org, &who.sub).await?;
+    member_change(app.db.remove_member(&org, &user, by_owner).await?)
 }
 
 fn member_change(c: MemberChange) -> ApiResult<StatusCode> {
@@ -716,6 +806,16 @@ fn member_change(c: MemberChange) -> ApiResult<StatusCode> {
             StatusCode::CONFLICT,
             "last_admin",
             "an org needs at least one admin",
+        )),
+        MemberChange::LastOwner => Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "last_owner",
+            "an org needs at least one owner: make someone else an owner first",
+        )),
+        MemberChange::OwnerOnly => Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "owner_only",
+            "only an owner can change or remove an owner",
         )),
     }
 }

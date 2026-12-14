@@ -10,6 +10,7 @@ import { clusterHref, pageHref, readRoute, type Page } from "./route";
 import { Clusters } from "./Clusters";
 import { People } from "./People";
 import { Settings } from "./Settings";
+import { ROLE_WORD, shownRole } from "./People";
 import { Tools } from "./Tools";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
@@ -34,12 +35,13 @@ export function Console() {
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  useEffect(() => {
+  const loadMe = useCallback(() => {
     api.me().then(setMe).catch((e) => {
       if (e instanceof SignedOut) location.assign(location.pathname);
       else setErr(e instanceof Error ? e.message : String(e));
     });
   }, []);
+  useEffect(loadMe, [loadMe]);
 
   const go = useCallback((page: Page, org: string | null) => {
     history.pushState(null, "", pageHref(page, org));
@@ -67,7 +69,7 @@ export function Console() {
   return (
     <div className="c-shell">
       <nav className="c-nav" aria-label="Quark Cloud">
-        <div className="c-nav-head"><Mark /><span className="label" style={{ marginLeft: "auto" }}>Admin</span></div>
+        <div className="c-nav-head"><Mark />{org && <span className="label" style={{ marginLeft: "auto" }} data-testid="my-role">{ROLE_WORD[shownRole(org)]}</span>}</div>
         {NAV.map((n) => (
           <a key={n.page} className="c-nav-item" aria-current={route.page === n.page ? "page" : undefined} {...link(n.page, org?.id ?? null)}>
             <Icon name={n.icon} size={16} />{n.label}
@@ -93,7 +95,8 @@ export function Console() {
           <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
         )}
         {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
-        {me && org && route.page === "settings" && <Settings key={org.id} org={org} tools={link("tools", org.id)} />}
+        {me && org && route.page === "settings" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
+          changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }} />}
         {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
         {me && org && route.page === "projects" && (
           <>

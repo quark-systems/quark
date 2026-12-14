@@ -2172,3 +2172,245 @@ async fn only_a_clusters_owner_or_an_admin_puts_it_to_sleep_or_upgrades_it() {
     let (s, _, _) = call(&r, "POST", &format!("{base}/suspend"), Some(ot), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ann = sign_in(&r, &person()).await;
+    let at = ann["access_token"].as_str().unwrap();
+    let ann_id = call(&r, "GET", "/v1/me", Some(at), None).await.1["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (s, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Owners & Co"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{o}");
+    assert_eq!(o["owner"], true);
+    assert!(o["slug"].as_str().unwrap().starts_with("owners-co"), "{o}");
+    let org = o["id"].as_str().unwrap().to_string();
+
+    // Bob joins as an admin.
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "admin"})),
+    )
+    .await;
+    let bob = sign_in(&r, &person()).await;
+    let bt = bob["access_token"].as_str().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert!(s.is_success(), "{v}");
+    let bob_id = call(&r, "GET", "/v1/me", Some(bt), None).await.1["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // An admin who isn't an owner can't rename the org, demote or remove the owner.
+    let rename = json!({"name": "Renamed", "slug": "renamed-org"});
+    assert_eq!(
+        call(
+            &r,
+            "PATCH",
+            &format!("/v1/orgs/{org}"),
+            Some(bt),
+            Some(rename.clone())
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &r,
+            "PATCH",
+            &format!("/v1/orgs/{org}/members/{ann_id}"),
+            Some(bt),
+            Some(json!({"role": "member"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/members/{ann_id}"),
+            Some(bt),
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // The only owner can't leave or step down.
+    let (s, v, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/members/{ann_id}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("last_owner")),
+        "{v}"
+    );
+    assert_eq!(
+        call(
+            &r,
+            "PUT",
+            &format!("/v1/orgs/{org}/members/{ann_id}/owner"),
+            Some(at),
+            Some(json!({"owner": false}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // The owner renames it; a bad slug is refused.
+    assert_eq!(
+        call(
+            &r,
+            "PATCH",
+            &format!("/v1/orgs/{org}"),
+            Some(at),
+            Some(rename)
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &r,
+            "PATCH",
+            &format!("/v1/orgs/{org}"),
+            Some(at),
+            Some(json!({"slug": "Bad Slug"}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    let mine = me["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == org.as_str())
+        .unwrap();
+    assert_eq!(
+        (mine["name"].as_str(), mine["slug"].as_str()),
+        (Some("Renamed"), Some("renamed-org"))
+    );
+
+    // Bob becomes an owner; then Ann may leave, and Bob is the owner left.
+    assert_eq!(
+        call(
+            &r,
+            "PUT",
+            &format!("/v1/orgs/{org}/members/{bob_id}/owner"),
+            Some(at),
+            Some(json!({"owner": true}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, m, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/members"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert!(
+        m["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|x| x["owner"] == true),
+        "{m}"
+    );
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}/members/{ann_id}"),
+            Some(at),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // An org with a Cluster isn't deleted; without one it is.
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(bt),
+        Some(json!({"name": "c1", "region": "us-west-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let (s, v, _) = call(&r, "DELETE", &format!("/v1/orgs/{org}"), Some(bt), None).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("has_clusters")),
+        "{v}"
+    );
+    assert!(call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        Some(bt),
+        None
+    )
+    .await
+    .0
+    .is_success());
+    assert_eq!(
+        call(&r, "DELETE", &format!("/v1/orgs/{org}"), Some(bt), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &r,
+            "GET",
+            &format!("/v1/orgs/{org}/members"),
+            Some(bt),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+}

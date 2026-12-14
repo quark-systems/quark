@@ -42,6 +42,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "009_cluster_usage",
         include_str!("../migrations/009_cluster_usage.sql"),
     ),
+    (
+        "010_org_owners",
+        include_str!("../migrations/010_org_owners.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -647,14 +651,37 @@ impl Db {
 
     // ---- orgs and members ----------------------------------------------
 
+    /// Make an org with `owner` as its first member and owner. Its slug comes
+    /// from its name, with a short suffix when another org has it.
     pub async fn create_org(&self, name: &str, owner: &str) -> anyhow::Result<Org> {
         let id = secret::id("org");
+        let base = slug_from(name);
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
-        tx.execute("INSERT INTO orgs (id, name) VALUES ($1, $2)", &[&id, &name])
-            .await?;
+        let taken = tx
+            .query_opt("SELECT 1 FROM orgs WHERE slug = $1", &[&base])
+            .await?
+            .is_some();
+        let slug = if taken {
+            let tail: String = id
+                .chars()
+                .rev()
+                .take(6)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            format!("{}-{tail}", base.chars().take(32).collect::<String>())
+        } else {
+            base
+        };
         tx.execute(
-            "INSERT INTO memberships (org_id, user_id, role) VALUES ($1, $2, 'admin')",
+            "INSERT INTO orgs (id, name, slug) VALUES ($1, $2, $3)",
+            &[&id, &name, &slug],
+        )
+        .await?;
+        tx.execute(
+            "INSERT INTO memberships (org_id, user_id, role, owner) VALUES ($1, $2, 'admin', true)",
             &[&id, &owner],
         )
         .await?;
@@ -662,7 +689,70 @@ impl Db {
         Ok(Org {
             id,
             name: name.into(),
+            slug,
             role: Role::Admin,
+            owner: true,
+        })
+    }
+
+    /// Rename an org or change its slug.
+    pub async fn update_org(
+        &self,
+        org_id: &str,
+        name: Option<&str>,
+        slug: Option<&str>,
+    ) -> anyhow::Result<OrgUpdate> {
+        let c = self.conn().await?;
+        if let Some(slug) = slug {
+            let other = c
+                .query_opt(
+                    "SELECT 1 FROM orgs WHERE slug = $1 AND id <> $2",
+                    &[&slug, &org_id],
+                )
+                .await?;
+            if other.is_some() {
+                return Ok(OrgUpdate::SlugTaken);
+            }
+        }
+        let n = c
+            .execute(
+                "UPDATE orgs SET name = COALESCE($2, name), slug = COALESCE($3, slug) WHERE id = $1",
+                &[&org_id, &name, &slug],
+            )
+            .await;
+        match n {
+            Ok(0) => Ok(OrgUpdate::NotFound),
+            Ok(_) => Ok(OrgUpdate::Done),
+            // Another org took the slug between the check and the update.
+            Err(e) if e.code() == Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION) => {
+                Ok(OrgUpdate::SlugTaken)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Delete an org and everything it holds. Refused while it still has a
+    /// Cluster that isn't deleted: those are torn down first, one by one.
+    pub async fn delete_org(&self, org_id: &str) -> anyhow::Result<OrgUpdate> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let live = tx
+            .query_opt(
+                "SELECT 1 FROM data_planes WHERE org_id = $1 AND status <> 'deleted' LIMIT 1",
+                &[&org_id],
+            )
+            .await?;
+        if live.is_some() {
+            return Ok(OrgUpdate::HasClusters);
+        }
+        let n = tx
+            .execute("DELETE FROM orgs WHERE id = $1", &[&org_id])
+            .await?;
+        tx.commit().await?;
+        Ok(if n == 0 {
+            OrgUpdate::NotFound
+        } else {
+            OrgUpdate::Done
         })
     }
 
@@ -672,7 +762,7 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT o.id, o.name, m.role FROM memberships m JOIN orgs o ON o.id = m.org_id
+                "SELECT o.id, o.name, m.role, o.slug, m.owner FROM memberships m JOIN orgs o ON o.id = m.org_id
                   WHERE m.user_id = $1 ORDER BY o.created_at",
                 &[&user_id],
             )
@@ -683,9 +773,24 @@ impl Db {
                     id: r.get(0),
                     name: r.get(1),
                     role: role_of(&r, 2)?,
+                    slug: r.get(3),
+                    owner: r.get(4),
                 })
             })
             .collect()
+    }
+
+    /// Whether `user_id` is one of `org_id`'s owners.
+    pub async fn is_owner(&self, org_id: &str, user_id: &str) -> anyhow::Result<bool> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT owner FROM memberships WHERE org_id = $1 AND user_id = $2",
+                &[&org_id, &user_id],
+            )
+            .await?;
+        Ok(row.is_some_and(|r| r.get(0)))
     }
 
     pub async fn role_in(&self, org_id: &str, user_id: &str) -> anyhow::Result<Option<Role>> {
@@ -705,7 +810,7 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT u.id, u.name, u.login, m.role FROM memberships m JOIN users u ON u.id = m.user_id
+                "SELECT u.id, u.name, u.login, m.role, m.owner FROM memberships m JOIN users u ON u.id = m.user_id
                   WHERE m.org_id = $1 ORDER BY m.created_at",
                 &[&org_id],
             )
@@ -719,23 +824,67 @@ impl Db {
                         login: r.get(2),
                     },
                     role: role_of(&r, 3)?,
+                    owner: r.get(4),
                 })
             })
             .collect()
     }
 
-    /// Change a member's role, refusing to leave the org with no admin.
+    /// Change a member's role, refusing to leave the org with no admin or no
+    /// owner. Only an owner (`by_owner`) changes an owner's role; one who
+    /// stops being an admin stops being an owner.
     pub async fn set_role(
         &self,
         org_id: &str,
         user_id: &str,
         role: Role,
+        by_owner: bool,
     ) -> anyhow::Result<MemberChange> {
-        self.change_member(org_id, user_id, Some(role)).await
+        self.change_member(org_id, user_id, Some(role), by_owner)
+            .await
     }
 
-    pub async fn remove_member(&self, org_id: &str, user_id: &str) -> anyhow::Result<MemberChange> {
-        self.change_member(org_id, user_id, None).await
+    /// Remove a member. Removing an owner takes an owner (`by_owner`), or the
+    /// owner leaving themself; the last owner can't go.
+    pub async fn remove_member(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        by_owner: bool,
+    ) -> anyhow::Result<MemberChange> {
+        self.change_member(org_id, user_id, None, by_owner).await
+    }
+
+    /// Make a member an owner (and so an admin), or stop them being one.
+    pub async fn set_owner(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        owner: bool,
+    ) -> anyhow::Result<MemberChange> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let rows = tx
+            .query(
+                "SELECT user_id, owner FROM memberships WHERE org_id = $1 FOR UPDATE",
+                &[&org_id],
+            )
+            .await?;
+        let Some(current) = rows.iter().find(|r| r.get::<_, String>(0) == user_id) else {
+            return Ok(MemberChange::NotFound);
+        };
+        let owners = rows.iter().filter(|r| r.get::<_, bool>(1)).count();
+        if current.get::<_, bool>(1) && !owner && owners == 1 {
+            return Ok(MemberChange::LastOwner);
+        }
+        tx.execute(
+            "UPDATE memberships SET owner = $3, role = CASE WHEN $3 THEN 'admin' ELSE role END
+              WHERE org_id = $1 AND user_id = $2",
+            &[&org_id, &user_id, &owner],
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(MemberChange::Done)
     }
 
     async fn change_member(
@@ -743,31 +892,43 @@ impl Db {
         org_id: &str,
         user_id: &str,
         role: Option<Role>,
+        by_owner: bool,
     ) -> anyhow::Result<MemberChange> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
         // Lock the org's memberships so two demotions can't both pass.
         let rows = tx
             .query(
-                "SELECT user_id, role FROM memberships WHERE org_id = $1 FOR UPDATE",
+                "SELECT user_id, role, owner FROM memberships WHERE org_id = $1 FOR UPDATE",
                 &[&org_id],
             )
             .await?;
         let Some(current) = rows.iter().find(|r| r.get::<_, String>(0) == user_id) else {
             return Ok(MemberChange::NotFound);
         };
+        let was_owner: bool = current.get(2);
+        let stays_admin = role == Some(Role::Admin);
+        if was_owner && !stays_admin {
+            if !by_owner {
+                return Ok(MemberChange::OwnerOnly);
+            }
+            if rows.iter().filter(|r| r.get::<_, bool>(2)).count() == 1 {
+                return Ok(MemberChange::LastOwner);
+            }
+        }
         let was_admin = role_of(current, 1)? == Role::Admin;
         let admins = rows
             .iter()
             .filter(|r| role_of(r, 1).ok() == Some(Role::Admin))
             .count();
-        if was_admin && admins == 1 && role != Some(Role::Admin) {
+        if was_admin && admins == 1 && !stays_admin {
             return Ok(MemberChange::LastAdmin);
         }
         match role {
             Some(role) => {
                 tx.execute(
-                    "UPDATE memberships SET role = $3 WHERE org_id = $1 AND user_id = $2",
+                    "UPDATE memberships SET role = $3, owner = owner AND $3 = 'admin'
+                      WHERE org_id = $1 AND user_id = $2",
                     &[&org_id, &user_id, &role.as_str()],
                 )
                 .await?
@@ -1146,14 +1307,59 @@ pub struct User {
 pub struct Org {
     pub id: String,
     pub name: String,
+    /// The org's name in links: lower case letters, digits and dashes.
+    pub slug: String,
     /// The caller's role in it.
     pub role: Role,
+    /// Whether the caller is one of its owners.
+    pub owner: bool,
+}
+
+/// What became of a change to an org itself.
+#[derive(Debug, PartialEq, Eq)]
+pub enum OrgUpdate {
+    Done,
+    NotFound,
+    SlugTaken,
+    HasClusters,
+}
+
+/// An org's slug from its name: lower case letters and digits, other runs as
+/// one dash, at most 39 characters; "org" when nothing is left.
+pub fn slug_from(name: &str) -> String {
+    let mut s = String::new();
+    for c in name.chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            s.push(c);
+        } else if !s.is_empty() && !s.ends_with('-') {
+            s.push('-');
+        }
+    }
+    let s: String = s.trim_end_matches('-').chars().take(39).collect();
+    let s = s.trim_end_matches('-').to_string();
+    if s.is_empty() {
+        "org".into()
+    } else {
+        s
+    }
+}
+
+/// Whether `s` can be an org's slug: 2 to 39 lower case letters, digits and
+/// single dashes, starting and ending with a letter or digit.
+pub fn slug_ok(s: &str) -> bool {
+    (2..=39).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && !s.starts_with('-')
+        && !s.ends_with('-')
+        && !s.contains("--")
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct Member {
     pub user: User,
     pub role: Role,
+    pub owner: bool,
 }
 
 /// An invitation still waiting to be accepted. Its code is never shown again.
@@ -1172,6 +1378,9 @@ pub enum MemberChange {
     Done,
     NotFound,
     LastAdmin,
+    LastOwner,
+    /// Only an owner changes or removes an owner.
+    OwnerOnly,
 }
 
 /// What an invitation offers, for its page.
@@ -1249,5 +1458,21 @@ mod tests {
         assert_eq!(c.get_password(), Some(pw.as_bytes()));
         assert_eq!(c.get_user(), Some("quark"));
         assert_eq!(c.get_ports(), &[5432]);
+    }
+}
+
+#[cfg(test)]
+mod slug_tests {
+    use super::{slug_from, slug_ok};
+
+    #[test]
+    fn a_slug_comes_from_the_name() {
+        assert_eq!(slug_from("Owners & Co"), "owners-co");
+        assert_eq!(slug_from("  mattsanchez "), "mattsanchez");
+        assert_eq!(slug_from("Ünïcode!!"), "n-code");
+        assert_eq!(slug_from("***"), "org");
+        assert_eq!(slug_from(&"a".repeat(60)).len(), 39);
+        assert!(slug_ok("owners-co") && slug_ok("ab"));
+        assert!(!slug_ok("a") && !slug_ok("-ab") && !slug_ok("a--b") && !slug_ok("Ab"));
     }
 }

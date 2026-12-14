@@ -5,7 +5,12 @@ import { api, type CloudCluster, type CloudOrg, type NewInvitation, type OrgInvi
 import { Button } from "./parts";
 
 const ROLES: OrgRole[] = ["viewer", "member", "admin"];
-const ROLE_WORD: Record<OrgRole, string> = { viewer: "Viewer", member: "Member", admin: "Admin" };
+export const ROLE_WORD: Record<OrgRole | "owner", string> = { viewer: "Viewer", member: "Member", admin: "Admin", owner: "Owner" };
+
+/** A member's role as the org shows it: owner above admin. */
+export function shownRole(m: { role: OrgRole; owner?: boolean }): OrgRole | "owner" {
+  return m.owner ? "owner" : m.role;
+}
 
 /** The link an invited person opens to accept. */
 export function invitationLink(origin: string, code: string): string {
@@ -47,7 +52,7 @@ export function People({ org, me }: { org: CloudOrg; me: string }) {
         <h1 className="title">People</h1>
         {members && <span className="ink-3">{n} {n === 1 ? "person" : "people"}{invites && invites.length ? ` · ${invites.length} invited` : ""}</span>}
       </header>
-      <p className="ink-3" style={{ maxWidth: 720 }}>Viewers read, members work, admins change the org. A change reaches every Cluster within 15 minutes.</p>
+      <p className="ink-3" style={{ maxWidth: 720 }}>Viewers read, members work, admins run the org's Clusters, people and tools, and owners also name and delete the org. A change reaches every Cluster within 15 minutes.</p>
       {err && <div className="c-error" role="alert">{err}</div>}
       <div className="c-table-box">
         <table className="c-table" data-testid="members">
@@ -57,20 +62,24 @@ export function People({ org, me }: { org: CloudOrg; me: string }) {
               <tr key={m.user.id} data-testid="member">
                 <td><span className="name">{m.user.name}</span>{m.user.login && <span className="ink-4"> @{m.user.login}</span>}{m.user.id === me && <span className="ink-4"> (you)</span>}</td>
                 <td>
-                  {admin ? (
-                    <select className="c-field" aria-label={`Role for ${m.user.name}`} value={m.role} disabled={busy}
-                      onChange={(e) => void act(() => api.setRole(org.id, m.user.id, e.target.value as OrgRole))}>
+                  {admin && (org.owner || !m.owner) ? (
+                    <select className="c-field" aria-label={`Role for ${m.user.name}`} value={shownRole(m)} disabled={busy}
+                      onChange={(e) => {
+                        const to = e.target.value as OrgRole | "owner";
+                        void act(() => to === "owner" ? api.setOwner(org.id, m.user.id, true) : api.setRole(org.id, m.user.id, to));
+                      }}>
                       {ROLES.map((r) => <option key={r} value={r}>{ROLE_WORD[r]}</option>)}
+                      {org.owner && <option value="owner">Owner</option>}
                     </select>
-                  ) : <span className="ink-2">{ROLE_WORD[m.role]}</span>}
+                  ) : <span className="ink-2">{ROLE_WORD[shownRole(m)]}</span>}
                 </td>
                 <td className="ink-2">{owned(m.user.id)}</td>
                 {admin && (
                   <td className="actions">
-                    <Button variant="ghost" small disabled={busy}
+                    {(m.user.id === me || org.owner || !m.owner) && <Button variant="ghost" small disabled={busy}
                       onClick={() => { if (window.confirm(m.user.id === me ? `Leave ${org.name}?` : `Remove ${m.user.name} from ${org.name}? Their access ends within 15 minutes.`)) void act(() => api.removeMember(org.id, m.user.id)); }}>
                       {m.user.id === me ? "Leave" : "Remove"}
-                    </Button>
+                    </Button>}
                   </td>
                 )}
               </tr>

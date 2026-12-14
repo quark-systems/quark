@@ -490,9 +490,33 @@ def images_in_use() -> set[str]:
     return {m for t in texts for m in pattern.findall(t)}
 
 
+def drop_unused_templates() -> int:
+    """Deletes the dp- actor templates no actor is on. `migrate` makes a template per build and moves each actor to
+    it, so every earlier one is left behind, still naming its image: the registry could never let those go, and the
+    VM's disk filled until Postgres could not start. Returns how many went."""
+    kate = [str(ATE), "--context", CONTEXT]
+    actors = json.loads(run([*kate, "get", "actors", "-A", "-o", "json"], capture=True) or "{}")
+    on = {
+        f"{t['atespace']}/{t['name']}"
+        for a in actors.get("actors") or actors.get("items") or []
+        if (t := a.get("actorTemplate"))
+    }
+    templates = json.loads(run([*kate, "get", "actor-templates", "-A", "-o", "json"], capture=True) or "{}")
+    gone = 0
+    for t in templates.get("actorTemplates") or templates.get("items") or []:
+        space, name = t["metadata"].get("atespace", ""), t["metadata"]["name"]
+        unused = space.startswith("dp-") and f"{space}/{name}" not in on
+        if unused and out([*kate, "delete", "actor-template", name, "-a", space])[0] == 0:
+            gone += 1
+    return gone
+
+
 def prune_images(env: dict) -> None:
     """Removes the images earlier kind-ups built that nothing uses any more: their tags in the local registry (then
-    its garbage collection), their copies in Docker, and build cache past BUILD_CACHE_LIMIT."""
+    its garbage collection), their copies in Docker, and build cache past BUILD_CACHE_LIMIT. Templates no actor is
+    on go first, since each names an image."""
+    if n := drop_unused_templates():
+        console.print(f"deleted {n} actor template(s) no Cluster uses")
     used = images_in_use()
     used_digests = {u.split("@", 1)[1] for u in used if "@" in u}
     gone = []
@@ -1672,9 +1696,9 @@ def main() -> int:
             return 0
         deploy_quark8s(env)
         deploy_cloud(env)
-        prune_images(env)
         if not a.no_migrate and outdated_workspaces():
             migrate()
+        prune_images(env)
         console.print(f"[green]Quark Cloud and its Clusters are up on {CONTEXT}[/]")
         if a.no_serve:
             console.print(f"`just kind-open` serves Quark Cloud at {CLOUD_URL}")
