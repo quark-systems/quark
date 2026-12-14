@@ -206,6 +206,9 @@ page lists every merged pull request.
 
 ### Changed
 
+- The console's Projects page lists the org's Quark projects, such as Selah, with each one's owner, the runtime it
+  lives in and its repositories, and opens your own straight into the Quark app. Each runtime reports its projects'
+  names and states (never their contents) to Quark Cloud with its heartbeat. Runtimes are listed below, as Runtimes.
 - A project's runtime is its owner's alone: only they get a token for it, as its admin, and only they see Open in
   the console. Others in the org still see it on Projects, and admins can still put it to sleep, upgrade or delete
   it. Projects that several people share come later, as their own feature.

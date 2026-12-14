@@ -671,7 +671,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 core.info.clone(),
             )
         };
-        remote_tasks.push(core.clone().spawn_heartbeats());
+        remote_tasks.push(core.clone().spawn_heartbeats(state.store.clone()));
         remote_tasks.push(
             core.clone()
                 .spawn_github(Arc::new(secrets::default_store())),

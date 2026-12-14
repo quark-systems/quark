@@ -10,6 +10,8 @@ export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says about one Cluster right now; `state` null when it didn't answer. */
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
 export interface LiveCluster { state: string | null; current?: boolean | null; worker_hosts: WorkerHost[] | null }
+/** A Quark project of the org, as its runtime last reported it. */
+export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: string | null }
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
 export interface Usage { from: string; to: string; clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[] }> }
@@ -89,6 +91,7 @@ export const api = {
   invitations: (o: string) => call<{ invitations: OrgInvitation[] }>("GET", `${org(o)}/invitations`).then((r) => r.invitations),
   invite: (o: string, role: OrgRole, login?: string) => call<NewInvitation>("POST", `${org(o)}/invitations`, { role, login: login || null }),
   revokeInvitation: (o: string, id: string) => call<null>("DELETE", `${org(o)}/invitations/${encodeURIComponent(id)}`),
+  projects: (o: string) => call<{ projects: OrgProject[] }>("GET", `${org(o)}/projects`).then((r) => r.projects),
   clusters: (o: string) => call<{ data_planes: CloudCluster[] }>("GET", `${org(o)}/data-planes`).then((r) => r.data_planes),
   fleet: (o: string) => call<Fleet>("GET", `${org(o)}/fleet`),
   usage: (o: string) => call<Usage>("GET", `${org(o)}/usage`),

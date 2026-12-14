@@ -2985,6 +2985,70 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_ne!(s, StatusCode::OK);
 
+    // Each runtime reports its Quark projects; the org lists them by name,
+    // each with its runtime and owner. A later beat replaces the list.
+    let beat = |projects: Value| json!({"address": "https://core.test/x", "version": "0.4.1", "epoch": 1, "nodes": 0, "projects": projects});
+    let selah = json!({"id": "prj_s", "name": "Selah", "status": "ready", "repos": 2, "updated_at": "2026-12-14T00:00:00Z"});
+    let alpha = json!({"id": "prj_a", "name": "alpha", "status": "provisioning", "repos": 0, "updated_at": "2026-12-14T00:00:00Z"});
+    for (core, dp, ps) in [
+        (
+            &bob_core,
+            &bobs,
+            json!([selah, {"id": "prj_old", "name": "Old", "status": "ready", "updated_at": "x"}]),
+        ),
+        (&bob_core, &bobs, json!([selah])),
+        (&ada_core, &adas, json!([alpha])),
+    ] {
+        let (s, v, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/data-planes/{dp}/heartbeat"),
+            Some(core),
+            Some(beat(ps)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    }
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/projects"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let names: Vec<_> = v["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["alpha", "Selah"]);
+    assert_eq!(v["projects"][1]["runtime"], bobs.as_str());
+    assert_eq!(v["projects"][1]["owner"], bob_id.as_str());
+    assert_eq!(v["projects"][1]["repos"], 2);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{bobs}/heartbeat"),
+        Some(&bob_core),
+        Some(beat(
+            json!([{"id": "", "name": "x", "status": "ready", "updated_at": "x"}]),
+        )),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/projects"),
+        Some(eve_token(&r).await.as_str()),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
     // Bob leaves: his runtime is released at the edge, and its core no longer
     // offers his sign-ins.
     let (s, _, _) = call(
@@ -3019,4 +3083,12 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"], json!([]));
+}
+
+/// Someone signed in who belongs to no org.
+async fn eve_token(r: &axum::Router) -> String {
+    sign_in(r, &person()).await["access_token"]
+        .as_str()
+        .unwrap()
+        .to_string()
 }

@@ -107,6 +107,7 @@ pub fn router(app: Arc<App>) -> Router {
             axum::routing::put(set_agent_policy),
         )
         .route("/v1/orgs/{org}/agents", get(org_agents))
+        .route("/v1/orgs/{org}/projects", get(org_projects))
         .route(
             "/v1/orgs/{org}/agents/{kind}",
             put(set_org_agent).delete(remove_org_agent),
@@ -1342,6 +1343,21 @@ async fn heartbeat(
     if let Some(a) = &b.address {
         address_ok(a)?;
     }
+    if let Some(ps) = &b.projects {
+        let fits = |v: &str, n: usize| !v.is_empty() && v.len() <= n;
+        if ps.len() > 1000
+            || !ps.iter().all(|p| {
+                fits(&p.id, 100)
+                    && fits(&p.name, 200)
+                    && fits(&p.status, 40)
+                    && p.updated_at.len() <= 64
+            })
+        {
+            return Err(ApiError::bad(
+                "projects: at most 1000, each with a short id, name and status",
+            ));
+        }
+    }
     app.db.heartbeat(&d.id, &b).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1528,6 +1544,18 @@ pub const ORG_AGENT_KINDS: &[&str] = &["anthropic", "bob", "kiro"];
 
 fn org_agent_list(agents: Vec<(String, String)>) -> serde_json::Value {
     json!({"agents": agents.into_iter().map(|(kind, hint)| json!({"kind": kind, "hint": hint})).collect::<Vec<_>>()})
+}
+
+/// The org's Quark projects, as their runtimes last reported them, each with
+/// its runtime and owner. Any member.
+async fn org_projects(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(json!({"projects": app.db.org_projects(&org).await?})))
 }
 
 /// The agents an org provides: kinds and hints, never keys. Any member.
