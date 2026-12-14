@@ -9,6 +9,7 @@ import { addProject, useCapabilities } from "../store";
 import { PickedRepo, RepoPicker, repoName } from "../components/RepoPicker";
 import { Button, ButtonLink, ControlRow, Disclosure, Field, FolderPicker, Form, FormActions, FormError, OptionCards, Select, TextArea, TextInput } from "../ui";
 import { errText } from "../util";
+import { onCluster } from "../cloud";
 
 /** Used until `GET /v1/harnesses` is served. */
 export const FALLBACK_HARNESSES: HarnessInfo[] = [
@@ -69,9 +70,13 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
 
   // The Project's agent config runs its coordinator, so only coordinator-capable harnesses fit.
   const options = useMemo(() => (harnesses ?? []).filter((h) => h.roles.includes("coordinator")), [harnesses]);
+  // Until you pick one, the agent is chosen for you: on a Cluster, one you've already signed in to first.
+  const [harnessChosen, setHarnessChosen] = useState(false);
   useEffect(() => {
-    if (!harness) setHarness((options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
-  }, [options, harness]);
+    if (harnessChosen) return;
+    const mine = onCluster() ? options.find((h) => h.install.installed && accounts.some((a) => a.harness === h.id && !a.default && a.launchable)) : undefined;
+    setHarness((mine ?? options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
+  }, [options, accounts, harnessChosen]);
   const current = options.find((h) => h.id === harness);
   useEffect(() => { setModel(""); setEffort(""); setPool(""); setIssues([]); }, [harness]);
   const pools = useMemo(() => poolsFor(accounts, harness), [accounts, harness]);
@@ -129,66 +134,97 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
     ...issues.map((i) => i.message),
   ];
 
+  const cluster = onCluster();
+  const [otherAgent, setOtherAgent] = useState(false);
+  const signedIn = cluster
+    ? accounts.some((a) => a.harness === harness && !a.default && a.launchable)
+    : current?.auth.state !== "not_configured";
+
   return (
     <>
       <div className="header">
         <h1>New project</h1>
+        {cluster && <span className="faint">in Quark Cloud</span>}
         <span className="spacer" />
         {caps.import && <ButtonLink href={href({ name: "import" })}>Import instead</ButtonLink>}
         <ButtonLink href={href({ name: "projects" })}>Cancel</ButtonLink>
       </div>
       <div className="screen scroll">
         <Form className="new-project" onSubmit={submit} data-testid="new-project-form">
-          <Field label="Name">
-            <TextInput autoFocus required value={name} onChange={(e) => { setName(e.target.value); setNameTyped(e.target.value !== ""); }} placeholder="Parser rewrite" name="name" />
-          </Field>
-          <Field label="Goal" hint="The coordinator plans against it.">
-            <TextArea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} name="goal"
-              placeholder="What this Project should achieve, in a sentence or two." />
-          </Field>
-
-          <Field group label="Repositories">
+          <div className="np-section">
+            <div className="np-label">Repository</div>
             <RepoPicker value={repos} localFolders={!!caps.local_paths} onChange={(v) => {
               setRepos(v);
               // Until a name is typed, the project takes its first repository's name.
               if (!nameTyped) setName(v[0] ? repoName(v[0]) : "");
             }} />
+            <div className="hint-line">Your repositories on GitHub. Paste any Git URL instead, such as a public repository.</div>
+          </div>
+
+          <Field label="Project name">
+            <TextInput required value={name} onChange={(e) => { setName(e.target.value); setNameTyped(e.target.value !== ""); }} placeholder="payments-api" name="name" />
           </Field>
 
-          <Field group label="Agent" hint={["Runs the coordinator, and every worker unless a dispatch rule says otherwise.", ...agentHints].filter(Boolean)} error={agentErrors.filter(Boolean)}>
-            <ControlRow>
-              <Select value={harness} onValueChange={setHarness} aria-label="Harness" disabled={!harnesses}>
-                {!harnesses && <option>Loading…</option>}
-                {options.map((h) => (
-                  <option key={h.id} value={h.id} disabled={!h.install.installed}>
-                    {h.name}{h.install.version ? ` ${h.install.version}` : ""}{h.install.installed ? "" : " (not installed)"}
-                  </option>
-                ))}
-              </Select>
-              {current?.models.selection !== "automatic" && (
-                <TextInput value={model} onChange={(e) => setModel(e.target.value)} placeholder={modelHint} aria-label="Model" />
-              )}
-              {current && current.efforts.length > 0 && (
-                <Select value={effort} onValueChange={setEffort} aria-label="Effort">
-                  <option value="">Default effort</option>
-                  {current.efforts.map((x) => <option key={x} value={x}>{x}</option>)}
-                </Select>
-              )}
-              {pools.length > 0 && (
-                <Select value={pool} onValueChange={setPool} aria-label="Account pool">
-                  <option value="">Default account</option>
-                  {pools.map((p) => <option key={p} value={p}>Pool: {p}</option>)}
-                </Select>
-              )}
-            </ControlRow>
-          </Field>
+          <div className="np-section">
+            <div className="np-label">Coordinator agent</div>
+            <div className="hint-line np-why">The coordinator is the agent that runs the project: it plans the work, starts workers, answers their questions and tells you what needs you.</div>
+            {current && (
+              <div className="np-agent" data-testid="np-agent">
+                <div className="np-agent-text">
+                  <span className="np-agent-name">{current.name}</span>
+                  <span className="faint">
+                    {cluster ? "Approved by your org" : current.install.installed ? `Installed${current.install.version ? ` · ${current.install.version}` : ""}` : "Not installed"}
+                    {" · "}{signedIn ? "signed in as you" : cluster ? "you'll sign in once the project is made" : "not signed in"}
+                  </span>
+                </div>
+              </div>
+            )}
+            {!otherAgent ? (
+              <div className="hint-line">
+                Workers use it too, until you give the project dispatch rules that pick other agents for some work.{" "}
+                <a href="#" onClick={(e) => { e.preventDefault(); setOtherAgent(true); }}>Use another agent</a>
+              </div>
+            ) : (
+              <Field group label="Agent" hint={agentHints.filter(Boolean)} error={agentErrors.filter(Boolean)}>
+                <ControlRow>
+                  <Select value={harness} onValueChange={(v) => { setHarnessChosen(true); setHarness(v); }} aria-label="Harness" disabled={!harnesses}>
+                    {!harnesses && <option>Loading…</option>}
+                    {options.map((h) => (
+                      <option key={h.id} value={h.id} disabled={!h.install.installed}>
+                        {h.name}{h.install.version ? ` ${h.install.version}` : ""}{h.install.installed ? "" : " (not installed)"}
+                      </option>
+                    ))}
+                  </Select>
+                  {current?.models.selection !== "automatic" && (
+                    <TextInput value={model} onChange={(e) => setModel(e.target.value)} placeholder={modelHint} aria-label="Model" />
+                  )}
+                  {current && current.efforts.length > 0 && (
+                    <Select value={effort} onValueChange={setEffort} aria-label="Effort">
+                      <option value="">Default effort</option>
+                      {current.efforts.map((x) => <option key={x} value={x}>{x}</option>)}
+                    </Select>
+                  )}
+                  {pools.length > 0 && (
+                    <Select value={pool} onValueChange={setPool} aria-label="Account pool">
+                      <option value="">Default account</option>
+                      {pools.map((p) => <option key={p} value={p}>Pool: {p}</option>)}
+                    </Select>
+                  )}
+                </ControlRow>
+              </Field>
+            )}
+            {!otherAgent && issues.length > 0 && <FormError>{issues.map((i) => i.message).join(" ")}</FormError>}
+          </div>
 
-          <Field group label="Workers" hint="You can give this project its own rules later in Settings, under Dispatch.">
-            <OptionCards name="preset" value={preset} onChange={setPreset}
-              options={PRESETS.map((p) => ({ value: p.id, label: p.label, description: p.description }))} />
-          </Field>
-
-          <Disclosure summary="Advanced">
+          <Disclosure summary="More options">
+            <Field label="Goal" hint="The coordinator plans against it.">
+              <TextArea rows={3} value={goal} onChange={(e) => setGoal(e.target.value)} name="goal"
+                placeholder="What this Project should achieve, in a sentence or two." />
+            </Field>
+            <Field group label="Workers" hint="You can give this project its own rules later in Settings, under Dispatch.">
+              <OptionCards name="preset" value={preset} onChange={setPreset}
+                options={PRESETS.map((p) => ({ value: p.id, label: p.label, description: p.description }))} />
+            </Field>
             <Field label="Delivery">
               <Select value={delivery} onValueChange={(v) => setDelivery(v as DeliveryPolicy)} aria-label="Delivery">
                 <option value="gated">Gated: changes pass the verification gates before a PR</option>
@@ -204,6 +240,7 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
 
           {error && <FormError>{error}</FormError>}
           <FormActions>
+            {cluster && <span className="faint np-note">A cloud project takes about a minute to set up.</span>}
             <Button kind="primary" type="submit" disabled={!canSubmit}>{busy ? "Creating…" : "Create project"}</Button>
           </FormActions>
         </Form>

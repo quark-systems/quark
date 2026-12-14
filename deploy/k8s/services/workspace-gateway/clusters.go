@@ -157,14 +157,28 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 				dp := resp.Request.Context().Value(dataPlaneKey{}).(string)
 				go c.repush(dp)
 			}
+			// A page load shows the waking page until Quark answers: never the 502 of a Quark that isn't up yet,
+			// nor the router's "still resuming" 503 or its 504.
+			if resp.StatusCode >= 502 && resp.StatusCode <= 504 && wantsPage(resp.Request) {
+				return errCoreStarting
+			}
 			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
 			if r.Context().Err() != nil {
 				return
 			}
-			slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
-			g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
+			if !errors.Is(err, errCoreStarting) {
+				slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
+				g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
+			}
+			// Just resumed, its pod is up but Quark isn't listening yet: a page load keeps waiting.
+			if wantsPage(r) {
+				w.Header().Set("Retry-After", wakeRetry)
+				w.Header().Set("Cache-Control", "no-store")
+				wakingPage(w, wake{})
+				return
+			}
 			clusterError(w, http.StatusBadGateway, "unreachable", "The Cluster didn't answer. Try again in a moment.")
 		},
 	}
@@ -640,16 +654,79 @@ const (
 	wakeHeader   = "X-Quark-Wake"
 )
 
-// wakingPage is a page load while the core resumes: it reloads itself until Quark is up.
+// errCoreStarting: the Cluster answered 502–504 because Quark in it isn't up yet: just resumed, still resuming at the
+// router, or waiting for its settings after a cold boot.
+var errCoreStarting = errors.New("quark is starting")
+
+// wakingPage is a page load while the core resumes: the Quark mark at play while it asks, every couple of seconds,
+// whether Quark is up, and opens it when it is. Without scripts it reloads itself instead.
 func wakingPage(w http.ResponseWriter, wk wake) {
-	note := "This usually takes a few seconds. Nothing is lost while Quark sleeps."
+	note := "Nothing is lost while Quark sleeps."
 	if wk.err != nil {
 		note = "The last try failed (" + html.EscapeString(shortErr(wk.err)) + "). Trying again."
 	}
+	since := int64(0)
+	if !wk.started.IsZero() {
+		since = time.Since(wk.started).Milliseconds()
+	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusServiceUnavailable)
-	fmt.Fprintf(w, `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta http-equiv="refresh" content="%s"><title>Waking Quark</title><style>body{margin:0;min-height:100vh;display:grid;place-items:center;background:#131418;color:#e4e5e8;font:15px/1.5 system-ui,sans-serif}main{max-width:420px;padding:24px}h1{font-size:20px;font-weight:600;margin:0 0 8px}p{margin:0;color:#a1a2a8}</style><main><h1>Waking Quark</h1><p role="status">%s This page opens Quark by itself when it is up.</p></main></html>`, wakeRetry, note)
+	fmt.Fprintf(w, wakingHTML, wakeRetry, note, since)
 }
+
+// wakingHTML: the refresh seconds, the note, and how long the wake has run (ms). The mark is the app's favicon
+// (app/public/favicon.svg) with its two dots as quarks: they orbit while a third joins them.
+const wakingHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="%s"></noscript>
+<title>Waking Quark</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:radial-gradient(ellipse at 50%% 40%%,#1b2333 0,#131418 60%%);color:#e4e5e8;font:15px/1.5 system-ui,-apple-system,sans-serif;overflow:hidden}
+main{display:flex;flex-direction:column;align-items:center;text-align:center;gap:18px;padding:24px;max-width:440px}
+.stage{position:relative;width:180px;height:180px}
+.mark{position:absolute;inset:40px}
+.base{opacity:.22}.frame{stroke-dasharray:24 76;animation:trace 1.8s linear infinite}
+.orbit{position:absolute;inset:0;animation:spin 3.2s linear infinite}
+.orbit.b{animation-duration:4.4s;animation-direction:reverse;inset:14px}
+.orbit.c{animation-duration:5.6s;inset:-6px}
+.q{position:absolute;top:0;left:50%%;width:12px;height:12px;margin-left:-6px;border-radius:50%%;box-shadow:0 0 14px currentColor}
+.q.r{background:#f06a6a;color:#f06a6a}.q.g{background:#5fd39a;color:#5fd39a}.q.b{background:#4a9cf6;color:#4a9cf6}
+.dot{transform-box:fill-box;transform-origin:center;animation:pulse 1.6s ease-in-out infinite}
+.dot.two{animation-delay:.8s}
+h1{font-size:22px;font-weight:600;margin:0;letter-spacing:-.01em}
+.line{color:#a1a2a8;margin:0;min-height:1.5em;transition:opacity .4s}
+.note{color:#6f7179;font-size:13px;margin:0}
+.bar{width:220px;height:3px;border-radius:2px;background:#24262d;overflow:hidden}
+.bar i{display:block;height:100%%;width:40%%;background:linear-gradient(90deg,transparent,#4a9cf6,transparent);animation:sweep 1.4s ease-in-out infinite}
+@keyframes trace{from{stroke-dashoffset:0}to{stroke-dashoffset:-100}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes pulse{50%%{transform:scale(1.25)}}
+@keyframes sweep{from{transform:translateX(-100%%)}to{transform:translateX(250%%)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.frame{stroke-dasharray:none}}
+</style></head><body><main>
+<div class="stage" aria-hidden="true">
+<div class="orbit"><span class="q r"></span></div><div class="orbit b"><span class="q g"></span></div><div class="orbit c"><span class="q b"></span></div>
+<svg class="mark" viewBox="0 0 100 100"><path class="base" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="#4a9cf6" stroke-width="15" stroke-linejoin="round"/><path class="frame" pathLength="100" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="#4a9cf6" stroke-width="15" stroke-linejoin="round"/><circle class="dot" cx="40" cy="60" r="11" fill="#4a9cf6"/><circle class="dot two" cx="80" cy="20" r="13" fill="#4a9cf6"/></svg>
+</div>
+<h1>Waking Quark</h1>
+<p class="line" id="line" role="status">Gathering your quarks…</p>
+<div class="bar"><i></i></div>
+<p class="note">%s It opens by itself when it's ready.<br><span id="t"></span></p>
+</main>
+<script>
+(function(){
+  var lines=["Gathering your quarks…","Binding the gluons…","Restoring your projects…","Waking the coordinators…","Warming up the agents…","Almost there…"];
+  var start=Date.now()-%d, i=0, el=document.getElementById("line"), t=document.getElementById("t");
+  setInterval(function(){i=Math.min(i+1,lines.length-1);el.style.opacity=0;setTimeout(function(){el.textContent=lines[i];el.style.opacity=1},400)},2600);
+  setInterval(function(){var s=Math.round((Date.now()-start)/1000);if(s>=5)t.textContent=s+"s so far"},1000);
+  function ask(){
+    fetch(location.href,{headers:{"Accept":"text/html","X-Quark-Wake":"1"},cache:"no-store",credentials:"same-origin"})
+      .then(function(r){if(r.status!==502&&r.status!==503&&r.status!==504){location.reload()}else{setTimeout(ask,2000)}})
+      .catch(function(){setTimeout(ask,3000)});
+  }
+  setTimeout(ask,1500);
+})();
+</script></body></html>`
 
 // ---- a browser's session --------------------------------------------------------------------------------------------
 

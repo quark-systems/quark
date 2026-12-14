@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- New project follows its design: the repository first, then the project's name (taken from the
+  repository until you type one), then the coordinator agent as a card with "Use another agent";
+  the goal, workers, delivery and workspace folder sit under More options.
+
+- The console's Tools page manages every kind of tool in one place, a section for each: Agents
+  (moved from Settings), Source control (the GitHub App, moved from Settings), Issue trackers and
+  Clouds. Settings keeps how people sign in.
+
 - A welcome on a Cluster's home for someone who hasn't started a project there yet: pick one of
   the org's repositories, or paste any Git URL, and go on to New project; or download the desktop
   app. A Cluster no longer opens Setup's machine checks on its own: its machine is its admins' to
@@ -123,6 +131,9 @@ page lists every merged pull request.
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
 
 ### Fixed
+
+- Opening a sleeping Cluster no longer ends in a 502 while it starts: the page shows an animated
+  Quark loading screen and opens the Cluster by itself once it answers.
 
 - Quark Cloud's welcome page no longer makes a new Cluster every few seconds while making one fails (a Quark Cluster
   whose database is down, say). A Cluster that can't be made is undone on the Quark Cluster and shown as
