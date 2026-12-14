@@ -2416,7 +2416,18 @@ impl Supervisor {
     /// closes. The caller holds the task's lock. Returns how many questions
     /// were asked or closed.
     async fn check_prompt(&self, key: &Key, g: &Generation, snap: &Snapshot) -> Result<usize> {
-        let found = prompt::detect(&ready::viewport(snap));
+        let screen = ready::viewport(snap);
+        let found = prompt::detect(&screen).map(|mut p| {
+            // A one-time agreement is asked as itself, the line a person reads first.
+            if let Some(c) = self
+                .manifests
+                .resolve(&g.harness)
+                .and_then(|m| quark_harness::consents::showing(m, &screen))
+            {
+                p.context.push(quark_harness::consents::ask_line(c));
+            }
+            p
+        });
         let now = Instant::now();
         let (ask, close) = {
             let mut watches = self.watches.lock().unwrap();

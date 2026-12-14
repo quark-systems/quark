@@ -101,6 +101,22 @@ pub fn shows(c: &Consent, screen: &str) -> bool {
     !c.detect.is_empty() && c.detect.iter().all(|t| screen.contains(t.as_str()))
 }
 
+/// The consent of `m` that `screen` shows the harness asking for, if any.
+pub fn showing<'a>(m: &'a HarnessManifest, screen: &str) -> Option<&'a Consent> {
+    m.launch.consents.iter().find(|c| shows(c, screen))
+}
+
+/// What a person is asked when `c` is on an agent's screen: the agreement by
+/// name, and that one answer counts for every host, in place of the screen's
+/// own last line (Bob's is "Press Enter to open the selected license file").
+pub fn ask_line(c: &Consent) -> String {
+    format!(
+        "Accept the {}? It is asked once: Quark keeps your answer and gives it on every host. \
+         Connect an agent and Accounts show its full text.",
+        c.title
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +160,16 @@ mod tests {
             "IBM License Agreement\n Press y to accept or n to decline"
         ));
         assert!(!shows(c, "IBM License Agreement"));
+    }
+
+    #[test]
+    fn a_screen_asking_for_one_names_it() {
+        let reg = ManifestRegistry::builtin();
+        let bob = reg.get("bob").unwrap();
+        let screen = "IBM License Agreement\n Press Enter to open the selected license file\n Press y to accept or n to decline";
+        let c = showing(bob, screen).expect("the license");
+        assert!(ask_line(c).starts_with("Accept the IBM Bob license?"));
+        assert!(showing(bob, "IBM License Agreement").is_none());
+        assert!(showing(reg.get("claude-code").unwrap(), screen).is_none());
     }
 }
