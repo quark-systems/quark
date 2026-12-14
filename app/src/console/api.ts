@@ -12,6 +12,8 @@ export interface WorkerHost { name: string; id?: string; state: string }
 export interface LiveCluster { state: string | null; current?: boolean | null; worker_hosts: WorkerHost[] | null }
 /** A Quark project of the org, as its runtime last reported it. */
 export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: string | null }
+/** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */
+export interface AgentConsent { harness: string; consent: string; by: string; by_name: string; at: string }
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
 export interface Usage { from: string; to: string; clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[] }> }
@@ -100,6 +102,18 @@ export const api = {
   linkGitHub: (o: string, installation_id: number) => call<unknown>("PUT", `${org(o)}/github`, { installation_id }),
   unlinkGitHub: (o: string) => call<null>("DELETE", `${org(o)}/github`),
   agentPolicies: (o: string) => call<{ policies: AgentPolicy[] }>("GET", `${org(o)}/agent-policies`).then((r) => r.policies),
+  agentConsents: (o: string) => call<{ consents: AgentConsent[] }>("GET", `${org(o)}/agent-consents`).then((r) => r.consents),
+  giveAgentConsent: (o: string, harness: string, consent: string) =>
+    call<{ consents: AgentConsent[] }>("PUT", `${org(o)}/agent-consents/${encodeURIComponent(harness)}/${encodeURIComponent(consent)}`).then((r) => r.consents),
+  /** A harness's one-time agreement with its text, as the installed harness in a runtime of yours ships it. */
+  runtimeConsent: async (runtime: string, harness: string, consent: string): Promise<{ title: string; text: string | null }> => {
+    const r = await fetch(`/dp/${encodeURIComponent(runtime)}/v1/harnesses/${encodeURIComponent(harness)}/consents/${encodeURIComponent(consent)}`,
+      { headers: { "X-Quark-Wake": "1", Accept: "application/json" }, credentials: "same-origin" });
+    if (r.status === 503) throw new Error("Your runtime is waking up. Try again in a minute.");
+    if (!r.ok) throw new Error(`Your runtime answered ${r.status}.`);
+    const v = await r.json() as { consent: { title: string }; text?: string | null };
+    return { title: v.consent.title, text: v.text ?? null };
+  },
   setAgentPolicy: (o: string, p: AgentPolicy) =>
     call<AgentPolicy>("PUT", `${org(o)}/agent-policies/${encodeURIComponent(p.harness)}`, { allowed: p.allowed, subscription: p.subscription, api_key: p.api_key }),
   suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),

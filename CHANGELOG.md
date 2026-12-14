@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- An org admin accepts IBM Bob's license once, on the console's Tools page under Agreements, after reading it as
+  Bob ships it in their runtime. Quark Cloud passes the acceptance to every runtime in the org with its agent
+  policies, and each records it, so no worker on any host stops to ask.
 - Your own sign-ins, set once on the console's You page and used in every project you own: a Claude subscription
   token from `claude setup-token`, a Kiro API key or an IBM Bob API key. The Quark Cluster seals each with KMS at its
   edge and adds it to your projects' requests there, so it never enters a project and Quark Cloud keeps only its last

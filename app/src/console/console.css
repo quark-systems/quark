@@ -115,3 +115,7 @@ select.c-field { padding-right: 6px; }
 .c-usage { display: flex; align-items: flex-end; gap: 4px; height: 160px; padding: 8px 0; }
 .c-usage-day { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 4px; min-width: 0; }
 .c-usage-day i { display: block; width: 100%; min-height: 2px; border-radius: 3px 3px 0 0; background: var(--action); opacity: .85; }
+
+.c-agreement { display: flex; flex-direction: column; gap: 8px; padding: 12px 0; border-top: 1px solid var(--line); }
+.c-agreement:first-of-type { border-top: 0; }
+.c-license { max-height: 260px; overflow: auto; white-space: pre-wrap; font-size: 12px; line-height: 1.45; padding: 10px 12px; margin: 0; border-radius: 8px; background: var(--bg-nav); border: 1px solid var(--line); }
