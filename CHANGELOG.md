@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project's coordinator and workers sign in as its owner: with no pool named, the owner's own ready sign-in goes
+  before the default login. On a team Cluster the default login is the Cluster admins', so a developer's Project ran
+  under theirs (or failed to start) before.
+
 - On a team Cluster every member starts their own Projects (and retries a failed setup); changing or deleting a Project
   stays admin. Before, only admins could, so the developer welcome's "Start your first project" ended in a 403.
 - A new Project on a Cluster opens on "Getting <name> ready": signed in as you, its repository, connecting an agent,

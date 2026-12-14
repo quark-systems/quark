@@ -101,7 +101,7 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
   const harness = project.agent_config?.harness ?? null;
   // On a Cluster someone sees only their own sign-ins and the Cluster's shared ones; the coordinator
   // can start once one of them for its agent is signed in.
-  const agentReady = Object.values(accounts).some((a) => a.harness === harness && a.enabled !== false && (!!a.owner || a.health.state === "configured"));
+  const agentReady = Object.values(accounts).some((a) => a.harness === harness && a.enabled !== false && a.health.state === "configured");
 
   useEffect(() => {
     if (!cluster) return;

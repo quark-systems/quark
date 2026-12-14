@@ -41,6 +41,10 @@ pub struct PoolAccount {
     /// Its login is known to be signed in (not merely not known to be out).
     #[serde(default)]
     pub signed_in: bool,
+    /// The sign-in of the person whose Project the work is for (on a Quark
+    /// Cluster, where each person signs in as themselves).
+    #[serde(default)]
+    pub own: bool,
     /// What a worker under it is started with, such as its config
     /// directory variable.
     pub env: BTreeMap<String, String>,
@@ -100,6 +104,11 @@ pub fn choose<'a>(
         return Ok(Some(a));
     }
     let Some(pool) = pool else {
+        // The work's owner signs in as themselves: their own ready sign-in
+        // goes before any account the Cluster or machine has.
+        if let Some(a) = least_busy(accounts.iter().filter(|a| a.own && a.ready && !a.disabled)) {
+            return Ok(Some(a));
+        }
         let default = accounts.iter().find(|a| a.default);
         // A token account is there to sign agents in: where the default
         // login isn't known to be signed in (a cloud core, where no one logs
@@ -225,7 +234,23 @@ mod tests {
             env: BTreeMap::new(),
             token: false,
             signed_in: true,
+            own: false,
         }
+    }
+
+    #[test]
+    fn with_no_pool_the_owners_own_ready_sign_in_goes_first() {
+        let default = acc("default", &[], true, 0, None);
+        let mut mine = acc("mine", &[], true, 3, None);
+        mine.own = true;
+        let pick = |list: &[PoolAccount]| choose(list, None, None).unwrap().unwrap().id.clone();
+        assert_eq!(pick(&[default.clone(), mine.clone()]), "mine");
+        // Not ready, or disabled: the default as before.
+        mine.ready = false;
+        assert_eq!(pick(&[default.clone(), mine.clone()]), "default");
+        mine.ready = true;
+        mine.disabled = true;
+        assert_eq!(pick(&[default, mine]), "default");
     }
 
     #[test]
