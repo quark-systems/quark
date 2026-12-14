@@ -96,7 +96,7 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
-                  : onCluster() ? "No one has connected an agent in this Quark Cluster yet."
+                  : onCluster() ? "You haven't connected an agent here yet."
                   : "No harness is installed."}
               </div>
             )}

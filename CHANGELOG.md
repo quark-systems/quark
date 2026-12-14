@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- A Cluster's own agent logins, which nobody added, are its admins' to disable or remove; a
+  person's own stay theirs alone. A Cluster no longer keeps org-provided key accounts: the org
+  holds no sign-in.
+
 - In a team Cluster, every developer signs in to agents as themselves: any member adds their own
   account in Accounts, it is marked as theirs, and only work in Projects they own runs under it. Only
   they see or change it: admins choose which agents are available, not anyone's sign-in.

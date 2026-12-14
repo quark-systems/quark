@@ -757,28 +757,17 @@ impl Core {
                         tracing::warn!(error = %format!("{e:#}"), "asking for the org's agent policies failed")
                     }
                 }
-                let policies = crate::agent_policies::all();
-                match self.org_agents().await.map(|kinds| {
-                    kinds
-                        .into_iter()
-                        .filter(|k| {
-                            crate::org_agents::harness_of(k)
-                                .is_none_or(|h| crate::agent_policies::allowed(&policies, h))
-                        })
-                        .collect::<Vec<_>>()
-                }) {
-                    Ok(kinds) => match crate::org_agents::reconcile(&accounts, &kinds).await {
-                        Ok(changes) => {
-                            for c in changes {
-                                tracing::info!(change = %c, "org agent");
-                            }
+                // Every agent sign-in on a Cluster is a person's own; the org
+                // holds none. Any org-provided key accounts left from before
+                // are taken away (reconciling to no agents).
+                match crate::org_agents::reconcile(&accounts, &[]).await {
+                    Ok(changes) => {
+                        for c in changes {
+                            tracing::info!(change = %c, "org agent");
                         }
-                        Err(e) => {
-                            tracing::warn!(error = %format!("{e:#}"), "could not keep the org's agents")
-                        }
-                    },
+                    }
                     Err(e) => {
-                        tracing::warn!(error = %format!("{e:#}"), "asking for the org's agents failed")
+                        tracing::warn!(error = %format!("{e:#}"), "could not take away the org's agents")
                     }
                 }
                 tokio::time::sleep(ORG_AGENTS_EVERY).await;
