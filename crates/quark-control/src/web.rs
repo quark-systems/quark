@@ -395,16 +395,23 @@ async fn open_org(
         link_own_github(app, &org.id, user_id).await;
     }
     let planes = app.db.data_planes_of(&org.id).await?;
-    if let Some(dp) = planes.iter().find(|d| d.status == "active") {
+    // Only the person's own projects decide what `/` shows: a colleague's
+    // starting or failed one is theirs to see.
+    let own: Vec<&DataPlane> = planes.iter().filter(|d| mine(d, user_id, org)).collect();
+    if let Some(dp) = own.iter().find(|d| d.status == "active") {
         return Ok(Redirect::to(&format!("/dp/{}/", dp.id)).into_response());
     }
-    if planes.iter().any(|d| d.status == "pending") {
+    if own.iter().any(|d| d.status == "pending") {
         return Ok(starting(user).into_response());
     }
-    // A Cluster that couldn't be made waits for the person: making a new one
+    // A project that couldn't be made waits for the person: making a new one
     // on every refresh of a failing page would pile them up.
-    if planes.iter().any(|d| d.status == "failed") {
+    if own.iter().any(|d| d.status == "failed") {
         return Ok(pages::could_not_start(&org.id).into_response());
+    }
+    // None of their own: the org's projects are on its Projects page.
+    if !planes.is_empty() {
+        return Ok(Redirect::to(&format!("/console/?org={}", org.id)).into_response());
     }
     if org.role != quark_auth::Role::Admin {
         return Ok(pages::nothing_yet(&org.name).into_response());
@@ -414,6 +421,15 @@ async fn open_org(
     }
     start_cluster(app, &org.id, &org.name, user_id).await?;
     Ok(starting(user).into_response())
+}
+
+/// Whether `d` is `user_id`'s own project. One made before projects had
+/// owners is its org's admins'.
+fn mine(d: &DataPlane, user_id: &str, org: &crate::db::Org) -> bool {
+    match d.created_by.as_deref() {
+        Some(by) => by == user_id,
+        None => org.role == quark_auth::Role::Admin,
+    }
 }
 
 fn who(user: &crate::db::User) -> &str {
@@ -501,17 +517,20 @@ pub async fn start_again(
         return Ok(Redirect::to("/").into_response());
     };
     let back = format!("/?org={}", org.id);
-    if org.role != quark_auth::Role::Admin {
+    if org.role == quark_auth::Role::Viewer {
         return Ok(Redirect::to(&back).into_response());
     }
+    // Only the person's own projects: a colleague's failed one is theirs.
     let planes = app.db.data_planes_of(&org.id).await?;
-    if planes
-        .iter()
-        .any(|d| d.status == "active" || d.status == "pending")
+    let own: Vec<&DataPlane> = planes.iter().filter(|d| mine(d, &user_id, &org)).collect();
+    if !own.iter().any(|d| d.status == "failed")
+        || own
+            .iter()
+            .any(|d| d.status == "active" || d.status == "pending")
     {
         return Ok(Redirect::to(&back).into_response());
     }
-    for dp in planes.iter().filter(|d| d.status == "failed") {
+    for dp in own.iter().filter(|d| d.status == "failed") {
         app.db.delete_data_plane(&dp.id).await?;
     }
     if app.clusters.is_some() {

@@ -765,7 +765,7 @@ fn org_update(u: crate::db::OrgUpdate) -> ApiResult<StatusCode> {
         OrgUpdate::HasClusters => Err(ApiError::new(
             StatusCode::CONFLICT,
             "has_clusters",
-            "delete the org's Clusters first",
+            "delete the org's projects first",
         )),
     }
 }
@@ -1065,7 +1065,14 @@ async fn create_data_plane(
     Json(r): Json<NewDataPlane>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let who = session(&app, &headers)?;
-    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    // On the Quark Cluster it is a Project's own runtime, which any member
+    // starts for themselves; a core deployed elsewhere is an admin's.
+    let need = if r.region == "cluster" {
+        Role::Member
+    } else {
+        Role::Admin
+    };
+    require_role(&app, &org, &who.sub, need).await?;
     let name = name_of(&r.name)?;
     // "cluster": the Quark Cluster makes it (web::start_cluster); its core
     // registers by itself, so no code is shown.
@@ -1101,10 +1108,14 @@ async fn delete_data_plane(
     Path((org, dp)): Path<(String, String)>,
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
-    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let role = require_role(&app, &org, &who.sub, Role::Member).await?;
     let found = app.db.data_plane(&dp).await?;
-    if found.as_ref().map(|d| d.org_id.as_str()) != Some(org.as_str()) {
+    let Some(d) = found.as_ref().filter(|d| d.org_id == org) else {
         return Err(ApiError::not_found("data plane"));
+    };
+    // Its owner or an admin.
+    if role != Role::Admin && d.created_by.as_deref() != Some(who.sub.as_str()) {
+        return Err(ApiError::forbidden());
     }
     app.db.delete_data_plane(&dp).await?;
     if let (Some(c), Some("cluster")) = (&app.clusters, found.as_ref().map(|d| d.region.as_str())) {

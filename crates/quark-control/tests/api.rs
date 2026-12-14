@@ -2621,3 +2621,116 @@ async fn a_person_sees_how_and_where_they_sign_in_and_signs_out_of_one_place() {
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(Arc::new(EgressCluster::default())),
+    }));
+    let ann = sign_in(&r, &person()).await;
+    let at = ann["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Team"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let join = |role: &'static str| {
+        let r = r.clone();
+        let org = org.clone();
+        let at = at.to_string();
+        async move {
+            let p = sign_in(&r, &person()).await;
+            let (_, inv, _) = call(
+                &r,
+                "POST",
+                &format!("/v1/orgs/{org}/invitations"),
+                Some(&at),
+                Some(json!({"role": role})),
+            )
+            .await;
+            let (s, _, _) = call(
+                &r,
+                "POST",
+                "/v1/invitations/accept",
+                p["access_token"].as_str(),
+                Some(json!({"code": inv["code"]})),
+            )
+            .await;
+            assert_eq!(s, StatusCode::OK);
+            p["access_token"].as_str().unwrap().to_string()
+        }
+    };
+    let bob = join("member").await;
+    let cy = join("member").await;
+    let vi = join("viewer").await;
+    let start = |t: String, region: &'static str| {
+        let r = r.clone();
+        let org = org.clone();
+        async move {
+            call(
+                &r,
+                "POST",
+                &format!("/v1/orgs/{org}/data-planes"),
+                Some(&t),
+                Some(json!({"name": "checkout", "region": region})),
+            )
+            .await
+        }
+    };
+
+    let (s, made, _) = start(bob.clone(), "cluster").await;
+    assert_eq!(s, StatusCode::CREATED, "a member starts a project: {made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        start(bob.clone(), "eu-west-1").await.0,
+        StatusCode::FORBIDDEN,
+        "a core elsewhere is an admin's"
+    );
+    assert_eq!(
+        start(vi.clone(), "cluster").await.0,
+        StatusCode::FORBIDDEN,
+        "a viewer doesn't start one"
+    );
+
+    let del = format!("/v1/orgs/{org}/data-planes/{dp}");
+    assert_eq!(
+        call(&r, "DELETE", &del, Some(&cy), None).await.0,
+        StatusCode::FORBIDDEN,
+        "another member's"
+    );
+    assert_eq!(
+        call(&r, "DELETE", &del, Some(&bob), None).await.0,
+        StatusCode::NO_CONTENT,
+        "its owner"
+    );
+    let (s, again, _) = start(cy.clone(), "cluster").await;
+    assert_eq!(s, StatusCode::CREATED);
+    let theirs = format!(
+        "/v1/orgs/{org}/data-planes/{}",
+        again["data_plane"]["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        call(&r, "DELETE", &theirs, Some(at), None).await.0,
+        StatusCode::NO_CONTENT,
+        "an admin"
+    );
+}

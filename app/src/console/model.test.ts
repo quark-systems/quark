@@ -13,12 +13,12 @@ const priya: OrgMember = { user: { id: "u_p", name: "Priya Shah" }, role: "membe
 describe("clusterRow", () => {
   it("reads a reporting Cluster as running, with its worker hosts", () => {
     const r = clusterRow(cluster({}), { state: "running", worker_hosts: [{ name: "w-1", state: "running" }, { name: "w-2", state: "suspended" }] }, [matt, priya], now);
-    expect(r).toMatchObject({ state: "busy", stateLabel: "Running", used: "Now", owner: "Matt", kind: "Team · 2 people",
+    expect(r).toMatchObject({ state: "busy", stateLabel: "Running", used: "Now", owner: "Matt",
       hosts: "Coordinator host · 1 of 2 worker hosts awake" });
   });
   it("reads a suspended Cluster as asleep, last used when it last reported", () => {
     const r = clusterRow(cluster({ last_seen: "2026-12-13T11:25:00Z" }), { state: "suspended", worker_hosts: [] }, [matt], now);
-    expect(r).toMatchObject({ state: "idle", stateLabel: "Asleep", filter: "asleep", used: "35 min ago", kind: "Personal" });
+    expect(r).toMatchObject({ state: "idle", stateLabel: "Asleep", filter: "asleep", used: "35 min ago" });
   });
   it("flags a Cluster that neither reports nor sleeps", () => {
     const r = clusterRow(cluster({ last_seen: "2026-12-12T10:00:00Z" }), { state: null, worker_hosts: null }, [matt], now);
@@ -40,7 +40,7 @@ describe("summary and filters", () => {
     clusterRow(cluster({ id: "b", name: "sandbox", created_by: "u_p" }), { state: "suspended", worker_hosts: [] }, [matt, priya], now),
     clusterRow(cluster({ id: "c", status: "failed" }), undefined, [matt, priya], now),
   ];
-  it("counts by state", () => expect(summary(rows)).toBe("3 Clusters · 1 running · 1 asleep · 1 needs attention"));
+  it("counts by state", () => expect(summary(rows)).toBe("3 projects · 1 running · 1 asleep · 1 needs attention"));
   it("filters by state and by name or owner", () => {
     expect(rows.filter((r) => matches(r, "asleep", ""))).toHaveLength(1);
     expect(rows.filter((r) => matches(r, "all", "priya")).map((r) => r.name)).toEqual(["sandbox"]);

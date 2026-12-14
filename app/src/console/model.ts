@@ -1,5 +1,5 @@
-// What the console shows about a Cluster, from Quark Cloud's record and what the Quark Cluster
-// reports right now. Kept apart from the screens so it is tested on its own (model.test.ts).
+// What the console shows about a Project's runtime, from Quark Cloud's record and what the Quark
+// Cluster reports right now. Kept apart from the screens so it is tested on its own (model.test.ts).
 import type { CloudCluster, LiveCluster, OrgMember } from "./api";
 
 export type PillState = "busy" | "needs" | "done" | "queued" | "failed" | "idle";
@@ -11,7 +11,6 @@ const REPORTING_WITHIN_MS = 2 * 60_000;
 export interface ClusterRow {
   id: string;
   name: string;
-  kind: string;
   state: PillState;
   stateLabel: string;
   filter: Exclude<Filter, "all">;
@@ -47,12 +46,10 @@ function hostsText(live: LiveCluster | undefined): string {
 }
 
 export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, members: OrgMember[], now = Date.now()): ClusterRow {
-  const people = members.length;
   const owner = members.find((m) => m.user.id === c.created_by)?.user;
   const base = {
     id: c.id,
     name: c.name,
-    kind: people <= 1 ? "Personal" : `Team · ${people} people`,
     owner: owner ? owner.name : "—",
     hosts: hostsText(live),
     version: c.version ?? "—",
@@ -63,7 +60,7 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
   }
   if (c.status === "failed") {
     return { ...base, state: "failed", stateLabel: "Couldn't start", filter: "attention", used: "—", hosts: "—",
-      problem: "The Quark Cluster couldn't make it. Delete it and make it again." };
+      problem: "Quark couldn't start it. Delete it and start it again." };
   }
   const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
   const reporting = isFinite(seen) && now - seen < REPORTING_WITHIN_MS;
@@ -83,7 +80,7 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
 
 export function summary(rows: ClusterRow[]): string {
   const n = (f: ClusterRow["filter"]) => rows.filter((r) => r.filter === f).length;
-  const parts = [`${rows.length} Cluster${rows.length === 1 ? "" : "s"}`, `${n("running")} running`, `${n("asleep")} asleep`];
+  const parts = [`${rows.length} project${rows.length === 1 ? "" : "s"}`, `${n("running")} running`, `${n("asleep")} asleep`];
   if (n("attention")) parts.push(`${n("attention")} need${n("attention") === 1 ? "s" : ""} attention`);
   return parts.join(" · ");
 }
@@ -91,7 +88,7 @@ export function summary(rows: ClusterRow[]): string {
 export function matches(r: ClusterRow, filter: Filter, query: string): boolean {
   if (filter !== "all" && r.filter !== filter) return false;
   const q = query.trim().toLowerCase();
-  return !q || [r.name, r.owner, r.kind, r.id].some((s) => s.toLowerCase().includes(q));
+  return !q || [r.name, r.owner, r.id].some((s) => s.toLowerCase().includes(q));
 }
 
 /** Awake time as people read it: "42 min", "3.5 h", "120 h". */
