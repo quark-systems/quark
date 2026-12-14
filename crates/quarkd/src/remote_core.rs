@@ -169,6 +169,8 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/harness-defaults", Action::Admin),
     // Checking a coordinator choice changes nothing; the New project screen asks before it creates.
     rule(POST, "/v1/harnesses:validate", Action::Steer),
+    // A member turning an agent on accepts its one-time license there.
+    rule(POST, "/v1/harnesses/{id}/consents/{c}", Action::Steer),
     rule(W, "/v1/imports/*", Action::Admin),
     rule(W, "/v1/personas/*", Action::Admin),
     rule(W, "/v1/projects/{id}/persona", Action::Admin),
@@ -1188,6 +1190,7 @@ mod tests {
             ("PUT", "/v1/dispatch/defaults", Admin),
             ("PUT", "/v1/harness-defaults", Admin),
             ("POST", "/v1/harnesses:validate", Steer),
+            ("POST", "/v1/harnesses/bob/consents/license", Steer),
             ("POST", "/v1/imports/firstmate", Admin),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),

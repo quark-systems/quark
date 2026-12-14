@@ -214,4 +214,36 @@ pub struct HarnessInfo {
     /// The command that makes such a token, e.g. `claude setup-token`.
     #[serde(default)]
     pub host_token_command: Option<String>,
+    /// One-time agreements the harness asks for on each new machine (IBM
+    /// Bob's license). A person accepts one once
+    /// (`POST /v1/harnesses/{id}/consents/{consent}`); Quark then writes it
+    /// on every machine before the harness starts.
+    #[serde(default)]
+    pub consents: Vec<HarnessConsent>,
+}
+
+/// A one-time agreement a harness asks for, and whether a person gave it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessConsent {
+    /// Names it within the harness, e.g. `license`.
+    pub id: String,
+    /// What is accepted, e.g. `IBM Bob license`.
+    pub title: String,
+    /// Whether a person accepted it.
+    pub given: bool,
+    /// When, RFC 3339.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub given_at: Option<String>,
+    /// Whether its text can be read (`GET /v1/harnesses/{id}/consents/{consent}`).
+    pub has_text: bool,
+}
+
+/// A consent's text, as the installed harness ships it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct HarnessConsentText {
+    #[serde(flatten)]
+    pub consent: HarnessConsent,
+    /// The text; absent when the harness is not installed or ships none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
 }

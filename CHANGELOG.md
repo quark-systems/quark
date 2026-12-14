@@ -15,6 +15,12 @@ page lists every merged pull request.
   edge and adds it to your projects' requests there, so it never enters a project and Quark Cloud keeps only its last
   four characters. Each project keeps an account for each, owned by you, as long as the org's agent policies allow
   that agent and way of signing in. Leaving an org stops your sign-ins going into your projects there.
+- One-time agreements a harness asks for on each new machine (IBM Bob's license) are accepted once, where the agent is
+  turned on: Connect an agent and Accounts show the license text the installed Bob ships, with an Accept button
+  (`GET`/`POST /v1/harnesses/{id}/consents/{consent}`). Quark keeps who accepted it and when (`~/.quark/consents.json`) and
+  writes Bob's own record on every worker host before Bob starts, so a new host or Cluster never stops a worker on it.
+  Accepting it on a worker's screen counts too. Quark never accepts one by itself.
+
 - The console has a You page for every role: your profile and how you sign in, your orgs with your role in each (open
   or leave one), and every place you're signed in, each with Sign out. New endpoints `GET /v1/me/identities`,
   `GET /v1/me/sessions` and `DELETE /v1/me/sessions/{id}`.

@@ -6,6 +6,7 @@
 // and Quark's proposal for each profile left without an account, applied once confirmed.
 // Quota readings arrive live as `account.quota_changed`.
 import React, { useEffect, useMemo, useState } from "react";
+import { HarnessConsents } from "../components/HarnessConsents";
 import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable } from "../api";
 import {
   availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
@@ -86,6 +87,12 @@ export function Accounts() {
             {groups.map((g) => (
               <section key={g.harness} className="account-group" data-testid={`accounts-${g.harness}`}>
                 <h2>{g.name} <span className="count faint">{g.accounts.length}</span></h2>
+                {(() => {
+                  const h = harnesses.find((x) => x.id === g.harness);
+                  return h && h.install.installed && (
+                    <HarnessConsents harness={h} onAccepted={(n) => setHarnesses((all) => all.map((x) => (x.id === n.id ? n : x)))} />
+                  );
+                })()}
                 {g.accounts.map((a) => (
                   <AccountRow key={a.id} account={a} onError={setErr}
                     keyEnv={harnesses.find((h) => h.id === a.harness)?.key_env ?? null}

@@ -121,6 +121,10 @@ impl Harness for ManifestHarness {
         &self.roles
     }
 
+    fn consents(&self) -> &[quark_core::harness::Consent] {
+        &self.m.launch.consents
+    }
+
     async fn detect(&self, env: &HostEnv) -> Detection {
         let Some(path) = quark_harness::resolve_bin(&self.m, env) else {
             return Detection::default();

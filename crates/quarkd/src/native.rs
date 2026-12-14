@@ -114,6 +114,7 @@ impl NativeSupervision {
             base: format!("http://{}{WORKER_PREFIX}", config.listen),
         });
         sup_config.harness_defaults = Some(quark_harness::defaults::path(&config.home));
+        sup_config.consents = Some(quark_harness::consents::path(&config.home));
         sup_config.park_after = park_after_from_env();
         let supervisor = Arc::new(
             Supervisor::open(

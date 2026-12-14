@@ -22,6 +22,19 @@ resume = ["--resume", "latest"]
 # submitting it; a second Enter a few seconds later sends it.
 enter_again_ms = 4000
 
+# Bob 2.1 asks once per machine to accept IBM's license ("Press y to accept
+# or n to decline") and records it in its settings. Quark never accepts it
+# on its own: a person accepts it once where Bob is turned on (Connect an
+# agent, Accounts), or on a worker's screen as its question, and from then
+# on it is written on every host before Bob starts.
+[[launch.consents]]
+id = "license"
+title = "IBM Bob license"
+text_near_bin = "ibm-licence/license.txt"
+detect = ["IBM License Agreement", "Press y to accept"]
+file = ".bob/settings/settings.json"
+key = "licenseConsent"
+
 [account]
 config_dir = ".bob"
 auth_env = ["BOBSHELL_API_KEY", "BOB_API_KEY"]

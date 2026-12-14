@@ -1,7 +1,10 @@
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::Json;
+use quark_auth::Claims;
+use quark_harness::consents::{self, Consents};
 use quark_systems::{
-    AgentConfigValidation, AgentRole, HarnessInfo, HarnessModelList, ValidateAgentConfig,
+    AgentConfigValidation, AgentRole, HarnessConsentText, HarnessInfo, HarnessModelList,
+    ValidateAgentConfig,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -30,7 +33,71 @@ pub async fn list(
     State(state): State<AppState>,
     Query(q): Query<HarnessQuery>,
 ) -> Json<Vec<HarnessInfo>> {
-    Json(state.harnesses.list(q.refresh).await)
+    let mut infos = state.harnesses.list(q.refresh).await;
+    let given = Consents::load(&consents::path(&state.layout.home));
+    for h in &mut infos {
+        for c in &mut h.consents {
+            let g = given.get(&h.id, &c.id);
+            c.given = g.is_some();
+            c.given_at = g.map(|g| g.at.clone());
+        }
+    }
+    Json(infos)
+}
+
+/// A one-time agreement harness `id` asks for on each new machine (IBM
+/// Bob's license), with its text as the installed harness ships it and
+/// whether a person accepted it.
+#[utoipa::path(
+    get,
+    path = "/v1/harnesses/{id}/consents/{consent}",
+    tag = "harnesses",
+    params(("id" = String, Path, description = "Harness id"), ("consent" = String, Path, description = "Consent id, e.g. `license`")),
+    responses((status = 200, body = HarnessConsentText), (status = 404, description = "No such harness or consent"))
+)]
+pub async fn consent(
+    State(state): State<AppState>,
+    Path((id, consent)): Path<(String, String)>,
+) -> Result<Json<HarnessConsentText>, ApiError> {
+    let given = Consents::load(&consents::path(&state.layout.home));
+    state
+        .harnesses
+        .consent(&id, &consent, given.get(&id, &consent))
+        .await
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
+}
+
+/// Accept harness `id`'s one-time agreement for this Quark: the person
+/// calling has read it and agrees. From then on Quark writes the harness's
+/// own record of it on every machine before the harness starts there, so
+/// no worker stops on it. Accepting again keeps the first record.
+#[utoipa::path(
+    post,
+    path = "/v1/harnesses/{id}/consents/{consent}",
+    tag = "harnesses",
+    params(("id" = String, Path, description = "Harness id"), ("consent" = String, Path, description = "Consent id, e.g. `license`")),
+    responses((status = 200, body = HarnessConsentText), (status = 404, description = "No such harness or consent"))
+)]
+pub async fn accept(
+    State(state): State<AppState>,
+    claims: Option<Extension<Claims>>,
+    Path((id, consent)): Path<(String, String)>,
+) -> Result<Json<HarnessConsentText>, ApiError> {
+    if state.harnesses.consent(&id, &consent, None).await.is_none() {
+        return Err(ApiError::not_found());
+    }
+    let path = consents::path(&state.layout.home);
+    let by = claims.map(|c| c.sub.clone());
+    let given = consents::give(&path, &id, &consent, by)
+        .map_err(|e| ApiError::internal(format!("could not keep the consent: {e}")))?;
+    tracing::info!(harness = %id, %consent, by = ?given.by, "consent accepted");
+    state
+        .harnesses
+        .consent(&id, &consent, Some(&given))
+        .await
+        .map(Json)
+        .ok_or_else(ApiError::not_found)
 }
 
 /// The models harness `id` offers, for a model picker: its own catalog
@@ -80,7 +147,7 @@ pub async fn validate(
 /// them (event payloads), merged into the served document by
 /// [`super::ApiDoc`].
 #[derive(utoipa::OpenApi)]
-#[openapi(paths(list, models, validate))]
+#[openapi(paths(list, models, validate, consent, accept))]
 pub(super) struct Api;
 
 /// This module's routes, merged into the `/v1` router.
@@ -90,4 +157,8 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route("/v1/harnesses", get(list))
         .route("/v1/harnesses:validate", post(validate))
         .route("/v1/harnesses/{id}/models", get(models))
+        .route(
+            "/v1/harnesses/{id}/consents/{consent}",
+            get(consent).post(accept),
+        )
 }

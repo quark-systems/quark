@@ -98,6 +98,9 @@ pub struct Config {
     /// The per-harness default models and efforts
     /// ([`quark_harness::defaults`]), read at each launch; `None` uses none.
     pub harness_defaults: Option<PathBuf>,
+    /// The one-time agreements people gave ([`quark_harness::consents`]),
+    /// read at each launch; `None` writes none.
+    pub consents: Option<PathBuf>,
     /// How long a worker waits in review or on a decision with nothing to
     /// do (its screen unchanged, no message to or from it) before it is
     /// parked: stopped, its worktree kept, and woken with its conversation
@@ -124,6 +127,7 @@ impl Config {
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
             harness_defaults: None,
+            consents: None,
             park_after: Some(PARK_AFTER),
         }
     }
@@ -699,11 +703,18 @@ impl Supervisor {
         let env = over
             .and_then(|o| o.env.clone())
             .unwrap_or_else(|| a.env.clone());
-        let manifest = self
+        let mut manifest = self
             .manifests
             .resolve(&harness)
             .ok_or_else(|| CoreError::NotFound(format!("harness {harness}")))?
             .clone();
+        // One-time agreements a person gave are written on the worker's
+        // machine before the harness starts there.
+        if let Some(path) = &self.config.consents {
+            if !manifest.launch.consents.is_empty() {
+                quark_harness::consents::Consents::load(path).apply(Arc::make_mut(&mut manifest));
+            }
+        }
         let (model, effort) = self.fill_defaults(&manifest, model, effort);
         let worktree = w
             .worktree
@@ -1309,6 +1320,29 @@ impl Supervisor {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Keep that a person accepted the consent of `harness` that `screen`
+    /// shows, if it shows one.
+    fn record_consent(&self, harness: &str, screen: &str) {
+        let (Some(path), Some(m)) = (&self.config.consents, self.manifests.resolve(harness)) else {
+            return;
+        };
+        for c in m
+            .launch
+            .consents
+            .iter()
+            .filter(|c| quark_harness::consents::shows(c, screen))
+        {
+            match quark_harness::consents::give(path, &m.id, &c.id, None) {
+                Ok(_) => {
+                    tracing::info!(harness = %m.id, consent = %c.id, "consent accepted on a worker's screen; kept for every host")
+                }
+                Err(e) => {
+                    tracing::warn!(harness = %m.id, consent = %c.id, error = %e, "could not keep an accepted consent")
+                }
+            }
+        }
     }
 
     fn live(&self, project: &ProjectId, task: &TaskId) -> Result<Generation> {
@@ -2507,6 +2541,12 @@ impl Supervisor {
             if let Some(k) = p.keys.get(target) {
                 self.sessions.input(&g.session, k.as_bytes()).await?;
                 pressed = true;
+                // A one-time agreement the harness asks for (IBM Bob's
+                // license), accepted by the person answering: kept, so
+                // other machines are not asked again.
+                if target == 0 {
+                    self.record_consent(&g.harness, &ready::viewport(&snap));
+                }
                 break;
             }
             let keys: &[u8] = match p.selected.cmp(&target) {
