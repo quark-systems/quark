@@ -8,8 +8,8 @@ import { remoteAvailable } from "./remote";
 
 export type OrgRole = "viewer" | "member" | "admin";
 export interface CloudUser { id: string; name: string; login?: string | null }
-export interface CloudOrg { id: string; name: string; role: OrgRole }
-export interface OrgMember { user: CloudUser; role: OrgRole }
+export interface CloudOrg { id: string; name: string; role: OrgRole; slug?: string; owner?: boolean }
+export interface OrgMember { user: CloudUser; role: OrgRole; owner?: boolean }
 export interface OrgInvitation { id: string; role: OrgRole; login?: string | null; invited_by: CloudUser; expires_at: string }
 export interface NewInvitation { id: string; code: string; role: OrgRole; expires_at: string | null }
 export interface CloudCluster {

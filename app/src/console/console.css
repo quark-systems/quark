@@ -53,6 +53,8 @@ h1, h2, h3, p { margin: 0; }
 .c-banner .actions { margin-left: auto; display: flex; gap: 8px; flex: none; }
 .c-banner.calm { border-color: var(--line-row); }
 .c-error { border: 1px solid var(--danger-line); border-radius: var(--radius-md); padding: 8px 12px; color: var(--danger-ink); }
+.c-note { border: 1px solid var(--line); border-radius: var(--radius-md); padding: 8px 12px; color: var(--ink-2); }
+.c-form { display: flex; flex-direction: column; gap: 10px; }
 
 .c-card { background: var(--bg-nav); border: 1px solid var(--line); border-radius: var(--radius-xl); padding: 18px; display: flex; flex-direction: column; gap: 12px; }
 .c-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
