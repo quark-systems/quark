@@ -94,8 +94,8 @@ pub fn set_core_git_identity(identity: Option<(String, String)>) {
 /// git config applies.
 pub fn git_identity(store: &Store, project: &str) -> Option<(String, String)> {
     match store.project_owner(project) {
-        Ok(Some(o)) => Some((o.name, o.email)),
-        Ok(None) => core_git_identity(),
+        Ok(Some(o)) if !o.email.is_empty() => Some((o.name, o.email)),
+        Ok(_) => core_git_identity(),
         Err(e) => {
             tracing::warn!(%project, error = %e, "reading the Project's owner; committing as the App");
             core_git_identity()

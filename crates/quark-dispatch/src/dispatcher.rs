@@ -713,7 +713,12 @@ impl Dispatcher {
         profile: Profile,
         by: Decider,
     ) -> Result<Stage> {
-        let accounts = match self.parts.accounts.accounts(&profile.harness).await {
+        let accounts = match self
+            .parts
+            .accounts
+            .accounts_for(&profile.harness, key.0.as_str())
+            .await
+        {
             Ok(a) => a,
             Err(e) => {
                 return self

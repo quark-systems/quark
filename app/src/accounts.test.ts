@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { waysFor } from "./accounts";
+import { ownerText, waysFor } from "./accounts";
 import { addable, availabilityMeta, dispositionText, placeText, proposedDispositions, usageText, groupByHarness, loginHint, parsePools, poolsFor, POOL_RE, quotaCls, quotaText, whereText } from "./accounts";
 import type { Account, AccountQuota, AccountReference, HarnessInfo } from "./api";
 
@@ -91,6 +91,10 @@ describe("single-account and key harnesses", () => {
     expect(waysFor(claude, { ...cluster, policies })).toEqual([]);
     expect(waysFor(bob, { ...cluster, policies })).toEqual([]);
     expect(waysFor(bob, { ...cluster, policies: [{ ...policies[1], allowed: true, api_key: true }] })).toEqual(["api_key"]);
+  });
+  it("says whose sign-in an account is", () => {
+    expect(ownerText({ owner: { user_id: "usr_1", name: "ada" } })).toBe("ada's own sign-in: only ada's Projects run under it");
+    expect(ownerText({ owner: null })).toBeNull();
   });
   it("says where each login is", () => {
     expect(whereText({ ...account("acc_1", "bob"), config_dir: null, api_key: true, team_id: "t-7" }))

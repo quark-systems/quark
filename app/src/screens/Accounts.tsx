@@ -6,16 +6,29 @@
 // and Quark's proposal for each profile left without an account, applied once confirmed.
 // Quota readings arrive live as `account.quota_changed`.
 import React, { useEffect, useMemo, useState } from "react";
-import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable, remoteConnection } from "../api";
+import { Account, AccountChangeAction, AccountChangePlan, AccountDisposition, AgentPolicy, api, HarnessInfo, NotAvailable } from "../api";
 import {
   availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
-  proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
+  ownerText, proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
 } from "../accounts";
 import { Button, FormError, Select, Toggle } from "../ui";
 import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
+import { ConnectAgent } from "./ConnectAgent";
+import { onCluster } from "../cloud";
+
+/** On a Quark Cluster, Connect an agent with the org's agent policies. */
+function ClusterConnect({ harnesses, accounts, keychain }: { harnesses: HarnessInfo[]; accounts: Account[]; keychain: boolean }) {
+  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
+  useEffect(() => {
+    let live = true;
+    void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
+    return () => { live = false; };
+  }, []);
+  return <ConnectAgent harnesses={harnesses} accounts={accounts} policies={policies} keychain={keychain} />;
+}
 
 export function Accounts() {
   const byId = useStore((s) => s.accounts);
@@ -67,6 +80,7 @@ export function Accounts() {
           <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
         ) : (
           <div className="accounts">
+            {onCluster() && <ClusterConnect harnesses={harnesses} accounts={accounts} keychain={caps.keychain} />}
             {err && <div className="form-error">{err}</div>}
             {groups.map((g) => (
               <section key={g.harness} className="account-group" data-testid={`accounts-${g.harness}`}>
@@ -82,11 +96,11 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
-                  : remoteConnection() ? "No accounts in this Quark Cluster yet: add one below with a token."
+                  : onCluster() ? "No one has connected an agent in this Quark Cluster yet."
                   : "No harness is installed."}
               </div>
             )}
-            <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />
+            {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
           </div>
         )}
       </div>
@@ -170,6 +184,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
           {!a.launchable && <span className="pill yellow" title="The engine cannot start this harness under another account yet">Quota only</span>}
         </div>
         <div className="mono faint ellipsis" title={a.config_dir ?? undefined}>{whereText(a)}</div>
+        {ownerText(a) && <div className="faint" data-testid="account-owner">{ownerText(a)}</div>}
       </div>
       <div className="account-health">
         <span className={"pill " + h.cls} title={a.health.detail ?? undefined} data-testid="account-health">{h.label}</span>
@@ -402,29 +417,22 @@ function AccountChange({ account: a, action, onDone, onCancel, onError }: {
 }
 
 function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: HarnessInfo[]; accounts: Account[]; keychainEnabled: boolean }) {
-  // On a Quark Cluster, the org's choice of agents and ways to sign in (none elsewhere).
-  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
-  useEffect(() => {
-    if (!remoteConnection()) return;
-    let live = true;
-    void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
-    return () => { live = false; };
-  }, []);
-  // Only harnesses that take more accounts here, and that the org allows; before /v1/harnesses answers, the ones listed.
+  // Only harnesses that take more accounts on this machine; before /v1/harnesses answers, the ones listed.
+  // (On a Quark Cluster, Connect an agent adds them, with the org's policies.)
   const options = useMemo(() => {
-    const ways = { cloud: !!remoteConnection(), keychain: keychainEnabled, policies };
+    const ways = { cloud: !!onCluster(), keychain: keychainEnabled, policies: [] };
     const multi = harnesses.filter((h) => waysFor(h, ways).length);
     if (multi.length) return multi.map((h) => ({ id: h.id, name: h.name, h }));
     if (harnesses.length) return [];
     return [...new Set(accounts.map((a) => a.harness))].map((id) => ({ id, name: id, h: undefined }));
-  }, [harnesses, accounts, keychainEnabled, policies]);
+  }, [harnesses, accounts, keychainEnabled]);
   const [harness, setHarness] = useState("");
   const [label, setLabel] = useState("");
   const [dir, setDir] = useState("");
   const [key, setKey] = useState("");
   const [token, setToken] = useState("");
   // Connected to the cloud no one logs in on the core: accounts there are tokens.
-  const cloud = !!remoteConnection();
+  const cloud = !!onCluster();
   const [byToken, setByToken] = useState(cloud);
   const [team, setTeam] = useState("");
   const [pools, setPools] = useState("");
@@ -447,13 +455,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
   const filled = keyed ? key.trim() !== "" : tokened ? token.trim() !== "" : dir.trim() !== "";
   const canSubmit = !!harness && filled && !badDir && !badKey && !badToken && !badPool && !busy;
   const hint = keyed || tokened ? null : loginHint(current?.h, dir.trim());
-  if (!options.length) {
-    return policies.length ? (
-      <div className="hint-line" data-testid="no-agent-allowed">
-        Your org allows no agent you can sign in to here. An admin chooses agents in Quark Cloud's console settings.
-      </div>
-    ) : null;
-  }
+  if (!options.length) return null;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -498,7 +500,7 @@ function AddAccount({ harnesses, accounts, keychainEnabled }: { harnesses: Harne
           <input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)}
             placeholder="Paste a token" aria-label="Token" className={badToken ? "invalid" : ""} data-testid="account-token" />
           {badToken && <div className="field-error">A token has no spaces, quotes or backslashes.</div>}
-          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {remoteConnection() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
+          <div className="hint-line">Make one with <span className="mono">{current?.h?.host_token_command}</span>, signed in as this account. Quark keeps it {onCluster() ? "in the Quark Cluster's secret store" : "in your Keychain"}, never in its database or logs.</div>
         </>
       ) : keyed ? (
         <>

@@ -391,18 +391,20 @@ impl Accounts {
     pub async fn list(&self) -> Result<Vec<Account>> {
         let infos = self.harnesses.list(false).await;
         let store = self.store.clone();
-        let (rows, pools, quotas, leases, kept, states) = tokio::task::spawn_blocking(move || {
-            Ok::<_, StoreError>((
-                store.account_rows()?,
-                store.account_pools()?,
-                store.account_quotas()?,
-                store.active_leases()?,
-                store.default_account_keys()?,
-                store.account_states()?,
-            ))
-        })
-        .await
-        .map_err(|e| AccountError::Store(StoreError::Invalid(e.to_string())))??;
+        let (rows, pools, quotas, leases, kept, states, owners) =
+            tokio::task::spawn_blocking(move || {
+                Ok::<_, StoreError>((
+                    store.account_rows()?,
+                    store.account_pools()?,
+                    store.account_quotas()?,
+                    store.active_leases()?,
+                    store.default_account_keys()?,
+                    store.account_states()?,
+                    store.account_owners()?,
+                ))
+            })
+            .await
+            .map_err(|e| AccountError::Store(StoreError::Invalid(e.to_string())))??;
         let host_tokens = self.credentials.host_tokens()?;
 
         let env = self.harnesses.env();
@@ -465,6 +467,7 @@ impl Accounts {
                     launchable,
                     created_at: None,
                     token: false,
+                    owner: None,
                 });
             }
             for r in added {
@@ -517,10 +520,33 @@ impl Accounts {
                     created_at: Some(r.created_at.clone()),
                     host_token: host_token(&r.id),
                     token: r.is_token(),
+                    owner: owners.get(&r.id).cloned(),
                 });
             }
         }
         Ok(out)
+    }
+
+    /// Who owns the Project that work in `project`, or `task`'s Project, is
+    /// for ([`usable`]).
+    async fn work_owner(
+        &self,
+        project: Option<&str>,
+        task: Option<&str>,
+    ) -> Result<Option<String>> {
+        let (store, p, t) = (
+            self.store.clone(),
+            project.map(str::to_string),
+            task.map(str::to_string),
+        );
+        blocking(move || store.work_owner(p.as_deref(), t.as_deref())).await
+    }
+
+    /// Make the person who added an account its owner (on a Quark Cluster).
+    pub async fn set_owner(&self, id: &str, owner: quark_systems::AccountOwner) -> Result<Account> {
+        let (store, i) = (self.store.clone(), id.to_string());
+        blocking(move || store.set_account_owner(&i, &owner)).await?;
+        self.get(id).await
     }
 
     pub async fn get(&self, id: &str) -> Result<Account> {
@@ -924,11 +950,15 @@ impl Accounts {
         let Some(h) = self.harnesses.resolve(&config.harness).cloned() else {
             return Ok(None);
         };
+        let owner = match holder {
+            Holder::Task(t) => self.work_owner(None, Some(t)).await?,
+            Holder::Coordinator(p) => self.work_owner(Some(p), None).await?,
+        };
         let accounts: Vec<Account> = self
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id())
+            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
             .collect();
         let pool = config.pool.as_deref();
         let in_pool = |a: &Account| pool.is_none_or(|p| a.pools.iter().any(|x| x == p));
@@ -1101,15 +1131,20 @@ impl Accounts {
     /// The accounts of `harness` (its id or engine name) as native dispatch
     /// chooses among them, default first. Empty for a harness without
     /// accounts listed. Nothing is leased.
-    pub async fn pool_accounts(&self, harness: &str) -> Result<Vec<quark_dispatch::PoolAccount>> {
+    pub async fn pool_accounts(
+        &self,
+        harness: &str,
+        project: Option<&str>,
+    ) -> Result<Vec<quark_dispatch::PoolAccount>> {
         let Some(h) = self.harnesses.resolve(harness).cloned() else {
             return Ok(Vec::new());
         };
+        let owner = self.work_owner(project, None).await?;
         Ok(self
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id())
+            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
             .map(|a| quark_dispatch::PoolAccount {
                 ready: ready(&a),
                 disabled: !a.enabled,
@@ -1146,11 +1181,12 @@ impl Accounts {
         if !h.multi_account() {
             return Ok(None);
         }
+        let owner = self.work_owner(None, Some(task_id)).await?;
         let accounts: Vec<Account> = self
             .list()
             .await?
             .into_iter()
-            .filter(|a| a.harness == h.id())
+            .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
             .collect();
         let (store, id) = (self.store.clone(), task_id.to_string());
         let current = blocking(move || store.task_account(&id))
@@ -1472,6 +1508,14 @@ fn standing(
 
 /// The account with the fewest running tasks, then the most quota left, then
 /// the first listed.
+/// Whether work in a Project owned by `owner` may run under `a`: an account
+/// with no owner is for every Project, a person's own only for theirs.
+fn usable(a: &Account, owner: Option<&str>) -> bool {
+    a.owner
+        .as_ref()
+        .is_none_or(|o| owner == Some(o.user_id.as_str()))
+}
+
 fn least_busy<'a>(accounts: impl Iterator<Item = &'a Account>) -> Option<&'a Account> {
     accounts
         .enumerate()

@@ -2,27 +2,12 @@
 // lists them: GitHub for the org's repositories, agents the org provides everyone, how people sign
 // in. Policies and usage come once Quark Cloud enforces and measures them. Agent keys go to the Quark Cluster's edge; Quark Cloud
 // keeps only their last four characters.
+import { AGENTS } from "../agentCatalog";
 import React, { useCallback, useEffect, useState } from "react";
 import { api, type AgentPolicy, type CloudOrg, type OrgGitHub } from "./api";
 import { Button, StatePill } from "./parts";
 
 /** The agents a Cluster can run, and what each way of signing in is called for it. */
-/**
- * The agents an org chooses among, with the names of their two ways in. `onCluster` is how each signs
- * in on a Quark Cluster today, from the harness manifests: Claude Code takes a token from a subscription
- * (`host_token_command`), IBM Bob and Kiro take an API key (`key_env`); the rest can't add an account
- * there yet. A policy can still be set ahead of that.
- */
-export const AGENTS: { harness: string; name: string; subscription: string; apiKey: string; onCluster?: { subscription?: boolean; api_key?: boolean } }[] = [
-  { harness: "claude-code", name: "Claude Code", subscription: "Claude subscription", apiKey: "Anthropic API key", onCluster: { subscription: true } },
-  { harness: "codex", name: "Codex", subscription: "ChatGPT sign-in", apiKey: "OpenAI API key" },
-  { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key", onCluster: { api_key: true } },
-  { harness: "bob", name: "IBM Bob", subscription: "IBMid", apiKey: "Bob API key", onCluster: { api_key: true } },
-  { harness: "gemini", name: "Gemini CLI", subscription: "Google sign-in", apiKey: "Gemini API key" },
-  { harness: "cursor-agent", name: "Cursor", subscription: "Cursor sign-in", apiKey: "Cursor API key" },
-  { harness: "opencode", name: "OpenCode", subscription: "Provider sign-in", apiKey: "Provider API key" },
-  { harness: "pi", name: "Pi", subscription: "Provider sign-in", apiKey: "Provider API key" },
-];
 
 /** The org's policy for an agent; with none set, it is allowed either way. */
 export function policyFor(policies: AgentPolicy[], harness: string): AgentPolicy {

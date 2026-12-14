@@ -778,6 +778,13 @@ impl Accounts for LateAccounts {
             None => NoAccounts.accounts(harness).await,
         }
     }
+
+    async fn accounts_for(&self, harness: &str, project: &str) -> Result<Vec<PoolAccount>, String> {
+        match self.0.get() {
+            Some(a) => a.accounts_for(harness, project).await,
+            None => NoAccounts.accounts(harness).await,
+        }
+    }
 }
 
 /// The daemon's accounts and pools ([`crate::accounts`]) as dispatch sees
@@ -788,7 +795,14 @@ pub struct StoreAccounts(pub Arc<crate::accounts::Accounts>);
 impl Accounts for StoreAccounts {
     async fn accounts(&self, harness: &str) -> Result<Vec<PoolAccount>, String> {
         self.0
-            .pool_accounts(harness)
+            .pool_accounts(harness, None)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn accounts_for(&self, harness: &str, project: &str) -> Result<Vec<PoolAccount>, String> {
+        self.0
+            .pool_accounts(harness, Some(project))
             .await
             .map_err(|e| e.to_string())
     }

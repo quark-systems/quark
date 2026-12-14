@@ -805,7 +805,7 @@ async fn single_account_harnesses_list_their_default_login_with_quota() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{err}");
-    let pool = s.accounts.pool_accounts("bob").await.unwrap();
+    let pool = s.accounts.pool_accounts("bob", None).await.unwrap();
     assert_eq!(pool.len(), 1);
     assert!(pool[0].default && pool[0].ready && pool[0].env.is_empty());
 }
@@ -939,7 +939,7 @@ async fn a_default_account_signs_in_with_a_kept_key() {
     assert_eq!(before.health.state, quark_systems::AuthState::Unknown);
     assert!(s
         .accounts
-        .pool_accounts("kiro")
+        .pool_accounts("kiro", None)
         .await
         .unwrap()
         .iter()
@@ -980,7 +980,7 @@ async fn a_default_account_signs_in_with_a_kept_key() {
         .unwrap();
     let account = s.accounts.get("default-kiro").await.unwrap();
     assert_eq!(account.quota.remaining_percent, Some(70.0));
-    let pool = s.accounts.pool_accounts("kiro").await.unwrap();
+    let pool = s.accounts.pool_accounts("kiro", None).await.unwrap();
     assert_eq!(
         pool[0].env.iter().collect::<Vec<_>>(),
         [(
@@ -1267,7 +1267,7 @@ async fn accounts_keep_their_own_token_for_worker_hosts() {
         [format!("quark/accounts/{id}/host-token")]
     );
     // Only the other account's launches carry it, and only for hosts.
-    let pool = s.accounts.pool_accounts("claude-code").await.unwrap();
+    let pool = s.accounts.pool_accounts("claude-code", None).await.unwrap();
     let mine = pool.iter().find(|a| a.id == id).unwrap();
     assert_eq!(
         mine.env.get("QUARK_HOST_SECRET_CLAUDE_CODE_OAUTH_TOKEN"),
@@ -1371,7 +1371,7 @@ async fn a_token_account_signs_in_with_its_token_here_and_on_worker_hosts() {
     assert_eq!(s.secrets.services(), std::slice::from_ref(&service));
 
     // Its launches carry the token for this machine and for worker hosts, and no directory.
-    let pool = s.accounts.pool_accounts("claude-code").await.unwrap();
+    let pool = s.accounts.pool_accounts("claude-code", None).await.unwrap();
     let mine = pool.iter().find(|a| a.id == id).unwrap();
     let reference = format!("keychain:{service}");
     assert_eq!(
@@ -1566,4 +1566,79 @@ async fn an_account_the_orgs_agent_policies_dont_allow_is_refused() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{err}");
     assert_eq!(err["error"]["code"], "not_allowed_by_org");
+}
+
+#[tokio::test]
+async fn a_persons_own_account_runs_only_their_projects_work() {
+    let s = setup();
+    let ada = add(
+        &s,
+        json!({"harness": "claude-code", "config_dir": "/tmp/ada-claude"}),
+    )
+    .await;
+    let shared = add(
+        &s,
+        json!({"harness": "claude-code", "config_dir": "/tmp/shared-claude"}),
+    )
+    .await;
+    let (ada_id, shared_id) = (
+        ada["id"].as_str().unwrap().to_string(),
+        shared["id"].as_str().unwrap().to_string(),
+    );
+    let owned = s
+        .accounts
+        .set_owner(
+            &ada_id,
+            quark_systems::AccountOwner {
+                user_id: "usr_ada".into(),
+                name: "ada".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(owned.owner.as_ref().unwrap().name, "ada");
+    let project = |name: &str| {
+        s.store
+            .create_project(quark_systems::CreateProject {
+                name: name.into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .id
+    };
+    let (adas, bens, nobodys) = (project("ada's"), project("ben's"), project("nobody's"));
+    s.store
+        .set_project_owner(
+            &adas,
+            &quarkd::store::ProjectOwner::from_github("usr_ada", None, "1", "ada"),
+        )
+        .unwrap();
+    s.store
+        .set_project_owner(
+            &bens,
+            &quarkd::store::ProjectOwner::from_github("usr_ben", None, "2", "ben"),
+        )
+        .unwrap();
+    let ids =
+        |pool: Vec<quark_dispatch::PoolAccount>| pool.into_iter().map(|a| a.id).collect::<Vec<_>>();
+    let in_adas = ids(s
+        .accounts
+        .pool_accounts("claude-code", Some(&adas))
+        .await
+        .unwrap());
+    assert!(
+        in_adas.contains(&ada_id) && in_adas.contains(&shared_id),
+        "{in_adas:?}"
+    );
+    for other in [&bens, &nobodys] {
+        let pool = ids(s
+            .accounts
+            .pool_accounts("claude-code", Some(other))
+            .await
+            .unwrap());
+        assert!(
+            !pool.contains(&ada_id) && pool.contains(&shared_id),
+            "{pool:?}"
+        );
+    }
 }

@@ -173,6 +173,16 @@ pub trait Accounts: Send + Sync {
     /// The harness's accounts, default first. Empty for a harness without
     /// accounts.
     async fn accounts(&self, harness: &str) -> Result<Vec<PoolAccount>, String>;
+
+    /// The harness's accounts that work in `project` may run under: on a
+    /// Quark Cluster, the ones no one owns and the Project owner's own.
+    async fn accounts_for(
+        &self,
+        harness: &str,
+        _project: &str,
+    ) -> Result<Vec<PoolAccount>, String> {
+        self.accounts(harness).await
+    }
 }
 
 /// No accounts anywhere: every worker runs under its harness's own

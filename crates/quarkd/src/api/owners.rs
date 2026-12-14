@@ -16,7 +16,12 @@ use crate::store::ProjectOwner;
 /// without a GitHub account in it.
 pub(super) fn caller_as_owner(claims: Option<&Claims>) -> Option<ProjectOwner> {
     let c = claims?;
-    let (id, login) = c.github_account()?;
+    let Some((id, login)) = c.github_account() else {
+        return Some(ProjectOwner::without_github(
+            &c.sub,
+            c.name.as_deref().unwrap_or(&c.sub),
+        ));
+    };
     Some(ProjectOwner::from_github(
         &c.sub,
         c.name.as_deref(),
@@ -65,8 +70,8 @@ pub async fn put(
     let Some(owner) = caller_as_owner(claims.as_deref()) else {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
-            "no_github",
-            "owning a Project takes a Quark Cloud sign-in with GitHub",
+            "not_signed_in",
+            "owning a Project takes a Quark Cloud sign-in",
         ));
     };
     let o = owner.clone();
@@ -108,8 +113,10 @@ mod tests {
         // No display name: the login.
         let o = caller_as_owner(Some(&claims(Some("42:ada"), None))).unwrap();
         assert_eq!(o.name, "ada");
-        // No GitHub account, or no token (a Mac): no owner.
-        assert!(caller_as_owner(Some(&claims(None, Some("Ada")))).is_none());
+        // No GitHub account (a test person): an owner with no commit identity.
+        let o = caller_as_owner(Some(&claims(None, Some("Ada")))).unwrap();
+        assert_eq!((o.user_id.as_str(), o.email.as_str()), ("usr_1", ""));
+        // No token (a Mac): no owner.
         assert!(caller_as_owner(None).is_none());
     }
 }

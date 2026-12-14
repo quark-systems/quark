@@ -10568,6 +10568,17 @@
             "type": "boolean",
             "description": "False when the engine cannot start this harness under another account\nyet, so only its default account can be chosen from a pool."
           },
+          "owner": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccountOwner",
+                "description": "On a Quark Cluster, the person whose sign-in this is: only work in\nProjects they own runs under it. `None` for an account every\nProject may use."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pools": {
             "type": "array",
             "items": {
@@ -10860,6 +10871,24 @@
               "null"
             ],
             "description": "The account the worker was relaunched under; absent unless `outcome`\nis `relaunched`."
+          }
+        }
+      },
+      "AccountOwner": {
+        "type": "object",
+        "description": "The person an account belongs to.",
+        "required": [
+          "user_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "Their name or login, for display."
+          },
+          "user_id": {
+            "type": "string",
+            "description": "Their Quark Cloud user id."
           }
         }
       },

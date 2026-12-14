@@ -34,6 +34,11 @@ export function pageCluster(pathname = typeof location === "undefined" ? "" : lo
   return m ? m[1] : null;
 }
 
+/** Whether this window shows a Quark Cluster: from the desktop app, or a browser page at `/dp/<id>/`. */
+export function onCluster(): boolean {
+  return cloudControl() !== null;
+}
+
 /** The Quark Cloud this window can reach, or null when it is on this computer only. */
 export function cloudControl(): string | null {
   const r = remoteConnection();
