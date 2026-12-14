@@ -5,13 +5,23 @@ import { useEffect, useState } from "react";
 import { api, type Issue, type Project, type SetupReport } from "../api";
 import { go, href } from "../nav";
 import { useLabels } from "../persona";
-import { addProject, setIssueSeed, loadBeads, useStore } from "../store";
+import { addProject, setIssueSeed, loadAccounts, loadBeads, useStore } from "../store";
+import { cloud, cloudControl, consoleUrl, onCluster } from "../cloud";
 import { Button, ButtonLink, CoordinatorMark, Kbd, ProjectLabel, cx } from "../ui";
 import { MOD } from "../shell/Dock";
 import { Icon } from "./transcript/Icon";
 import { errText } from "../util";
 
 type StepState = "done" | "todo" | "waiting";
+
+/** What a failed setup means, in plain words, when we know: on a Cluster, GitHub is out of reach (even a public
+ *  repository) until the org links its GitHub App, which the egress gateway answers with "egress denied". */
+export function setupHint(detail: string | null | undefined, cluster: boolean): string | null {
+  if (cluster && detail && /egress denied/.test(detail)) {
+    return "Your org hasn't linked GitHub yet, so the Cluster can't reach any repository, public ones included. An admin links it once in Quark Cloud's console (Tools, Source control); then press Retry.";
+  }
+  return null;
+}
 
 /** First messages offered on the welcome; each fills the message box for you to edit and send. */
 export function suggestions(project: Pick<Project, "goal" | "repos" | "workspace_path">, openIssues: number): { label: string; text: string }[] {
@@ -85,8 +95,24 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
   const beads = useStore((s) => s.beads[pid]);
   const [setup, setSetup] = useState<SetupReport | null>(null);
   const [issues, setIssues] = useState<Issue[] | null>(null);
+  const cluster = onCluster();
+  const [me, setMe] = useState<string | null>(null);
+  const accounts = useStore((s) => s.accounts);
+  const harness = project.agent_config?.harness ?? null;
+  // On a Cluster someone sees only their own sign-ins and the Cluster's shared ones; the coordinator
+  // can start once one of them for its agent is signed in.
+  const agentReady = Object.values(accounts).some((a) => a.harness === harness && a.enabled !== false && (!!a.owner || a.health.state === "configured"));
 
   useEffect(() => {
+    if (!cluster) return;
+    let live = true;
+    cloud.me().then((r) => { if (live) setMe(r.user.name || r.user.login || null); }).catch(() => {});
+    loadAccounts().catch(() => {});
+    return () => { live = false; };
+  }, [cluster]);
+
+  useEffect(() => {
+    if (cluster) return;
     let live = true;
     api.setup().then((r) => { if (live) setSetup(r); }).catch(() => { /* an older daemon has no Setup */ });
     loadBeads(pid).catch(() => {});
@@ -105,6 +131,8 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
   const open = (issues ?? []).filter((i) => i.status !== "closed");
   const newIssue = () => { setIssueSeed({ project_id: pid, text: "" }); go({ name: "issues", project: pid }); };
   const goal = project.goal?.trim();
+  const settingUp = project.status === "provisioning" || project.status === "failed";
+  const control = cloudControl();
 
   return (
     <section className="mx-auto my-6 flex w-full max-w-[640px] flex-col gap-4 rounded-l border border-line-2 bg-surface-1 p-5"
@@ -112,8 +140,11 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
       <header className="flex items-center gap-3">
         <CoordinatorMark size={32} />
         <div className="flex min-w-0 flex-col">
-          <h2 className="m-0 flex min-w-0 items-center gap-2 text-[18px] font-semibold text-fg">Welcome to <ProjectLabel project={project.id} size="lg" /></h2>
-          {goal && <div className="text-s text-dim">{goal}</div>}
+          <h2 className="m-0 flex min-w-0 items-center gap-2 text-[18px] font-semibold text-fg">
+            {cluster && settingUp ? "Getting" : "Welcome to"} <ProjectLabel project={project.id} size="lg" />{cluster && settingUp ? " ready" : ""}
+          </h2>
+          {cluster && settingUp ? <div className="text-s text-dim">You can close this tab: setting up keeps going on your Quark Cluster.</div>
+            : goal && <div className="text-s text-dim">{goal}</div>}
         </div>
       </header>
       <p className="m-0 text-control text-dim">
@@ -122,21 +153,30 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
       </p>
 
       <ol className="m-0 list-none p-0">
-        <Step testid="welcome-setup" title="Set up this Mac"
+        {cluster && (
+          <Step testid="welcome-signed-in" title={me ? `Signed in as ${me}` : "Signed in"} state="done">
+            On your team's Quark Cluster, which keeps working after you close this tab.
+          </Step>
+        )}
+        {!cluster && <Step testid="welcome-setup" title="Set up this Mac"
           state={!setup ? "todo" : missing.length ? (setup.ready ? "done" : "waiting") : "done"}
           action={setup && missing.length > 0 ? <ButtonLink kind="secondary" href={href({ name: "setup" })}>Open Setup</ButtonLink> : undefined}>
           {!setup ? "Checking tools and sign-ins…"
             : !missing.length ? "Tools and sign-ins are in place."
             : `${missing.length} ${missing.length === 1 ? "thing" : "things"} to look at: ${missing.map((c) => c.title).join(", ")}.`}
-        </Step>
+        </Step>}
 
         <Step testid="welcome-sources" title="Repositories and folder"
           state={project.status === "failed" ? "waiting" : project.status === "provisioning" ? "todo" : repos.length || project.workspace_path ? "done" : "todo"}
           action={project.status === "failed"
-            ? <RetrySetup project={project} />
+            ? <div className="flex items-start gap-2">
+                {cluster && control && <ButtonLink kind="secondary" href={`${consoleUrl(control)}tools`} target="_blank" rel="noreferrer">GitHub access</ButtonLink>}
+                <RetrySetup project={project} />
+              </div>
             : <ButtonLink kind="quiet" href={href({ name: "settings", project: pid })}>Settings</ButtonLink>}>
           {project.status === "provisioning" ? <div>Cloning repositories…</div>
             : project.status === "failed" ? <>
+              {setupHint(project.status_detail, cluster) && <div className="text-fg" data-testid="welcome-setup-hint">{setupHint(project.status_detail, cluster)}</div>}
               <div>Setting up this project failed{project.status_detail ? `: ${project.status_detail}` : ""}.</div>
               <div className="mt-1">Whatever cloned is kept, so Retry only fetches what is still missing. If a repository
                 is behind a VPN, connect first.</div>
@@ -155,6 +195,14 @@ export function Welcome({ project, onSuggest }: { project: Project; onSuggest: (
             <div className="mt-1">Folder <span className="font-mono text-xs text-fg">{project.workspace_path}</span></div>
           )}
         </Step>
+
+        {cluster && harness && (
+          <Step testid="welcome-agent" title="Connect an agent" state={agentReady ? "done" : "waiting"}
+            action={agentReady ? undefined : <Button kind="primary" onClick={() => go({ name: "accounts" })}>Connect an agent</Button>}>
+            {agentReady ? "The coordinator signs in with your own account."
+              : "The coordinator starts once you've signed in to an agent with your own account."}
+          </Step>
+        )}
 
         <Step testid="welcome-issues" title={open.length ? "Pick an issue to work on" : "Create a first issue"}
           state={!beads || beads.state === "setting_up" ? "todo" : !beadsReady ? "waiting" : open.length ? "done" : "todo"}
