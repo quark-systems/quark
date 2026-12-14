@@ -38,7 +38,11 @@ export function Console() {
     return () => removeEventListener("popstate", onPop);
   }, []);
   const loadMe = useCallback(() => {
-    api.me().then(setMe).catch((e) => {
+    api.me().then((m) => {
+      // No org yet (new, or left or deleted their last): setting one up is on Quark Cloud's own page.
+      if (m.orgs.length === 0) location.assign("/");
+      else setMe(m);
+    }).catch((e) => {
       if (e instanceof SignedOut) location.assign(location.pathname);
       else setErr(e instanceof Error ? e.message : String(e));
     });

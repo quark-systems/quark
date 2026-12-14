@@ -2539,4 +2539,14 @@ async fn an_invited_person_joins_from_set_up_and_picks_between_orgs() {
         body.contains("You're a member") && body.contains("You're an owner"),
         "{body}"
     );
+
+    // Opening one is remembered: the next `/` opens it without asking.
+    let (_, set, _, _) = browse(&r, &format!("/?org={org}"), &cookies).await;
+    let last = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_org="))
+        .expect("remembered")
+        .clone();
+    let (_, _, _, body) = browse(&r, "/", &[cookies[0].clone(), last]).await;
+    assert!(!body.contains("Choose an org"), "{body}");
 }

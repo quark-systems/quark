@@ -28,6 +28,9 @@ const PKCE_TTL_SECS: u64 = 600;
 /// Where to go after signing in, when sign-in started from an invitation
 /// link or the device page: a path [`next_ok`] accepts.
 const NEXT_COOKIE: &str = "quark_cloud_next";
+/// The org the person last opened, so `/` doesn't ask again each visit.
+const ORG_COOKIE: &str = "quark_cloud_org";
+const ORG_COOKIE_TTL_SECS: u64 = 400 * 24 * 3600;
 
 type St = State<Arc<App>>;
 
@@ -347,10 +350,11 @@ pub async fn home(
         Some(l) => app.db.invitations_for_login(l).await?,
         None => Vec::new(),
     };
+    let last = cookie(&headers, ORG_COOKIE);
     let chosen = match &q.org {
         Some(id) => orgs.iter().find(|o| &o.id == id),
         None if orgs.len() == 1 => orgs.first(),
-        None => None,
+        None => last.and_then(|id| orgs.iter().find(|o| o.id == id)),
     };
     let Some(org) = chosen else {
         if orgs.is_empty() {
@@ -370,15 +374,32 @@ pub async fn home(
             .collect();
         return Ok(pages::choose_org(&list, &waiting).into_response());
     };
+    let mut page = open_org(&app, &user, org).await?;
+    if q.org.is_some() && last != Some(org.id.as_str()) {
+        let c = set_cookie(&app, ORG_COOKIE, &org.id, "/", ORG_COOKIE_TTL_SECS);
+        if let Ok(v) = header::HeaderValue::from_str(&c) {
+            page.headers_mut().append(header::SET_COOKIE, v);
+        }
+    }
+    Ok(page)
+}
+
+/// `/` once the org is known: its Cluster, or why there isn't one yet.
+async fn open_org(
+    app: &Arc<App>,
+    user: &crate::db::User,
+    org: &crate::db::Org,
+) -> ApiResult<Response> {
+    let user_id = &user.id;
     if org.role == quark_auth::Role::Admin {
-        link_own_github(&app, &org.id, &user_id).await;
+        link_own_github(app, &org.id, user_id).await;
     }
     let planes = app.db.data_planes_of(&org.id).await?;
     if let Some(dp) = planes.iter().find(|d| d.status == "active") {
         return Ok(Redirect::to(&format!("/dp/{}/", dp.id)).into_response());
     }
     if planes.iter().any(|d| d.status == "pending") {
-        return Ok(starting(&user).into_response());
+        return Ok(starting(user).into_response());
     }
     // A Cluster that couldn't be made waits for the person: making a new one
     // on every refresh of a failing page would pile them up.
@@ -391,8 +412,8 @@ pub async fn home(
     if app.clusters.is_none() {
         return Ok(pages::not_ready().into_response());
     }
-    start_cluster(&app, &org.id, &org.name, &user_id).await?;
-    Ok(starting(&user).into_response())
+    start_cluster(app, &org.id, &org.name, user_id).await?;
+    Ok(starting(user).into_response())
 }
 
 fn who(user: &crate::db::User) -> &str {
