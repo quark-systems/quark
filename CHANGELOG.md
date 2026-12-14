@@ -206,6 +206,10 @@ page lists every merged pull request.
 
 ### Changed
 
+- One runtime per person in each org, holding all their projects. Opening Quark Cloud starts yours if you have none
+  (viewers start nothing), and a second is refused. The console's New project opens the Quark app's new-project flow
+  in your runtime, starting it first if needed. Runtimes leave the Projects page: yours are on You, and admins see
+  everyone's, with system health, under Settings › Runtimes.
 - The console's Projects page lists the org's Quark projects, such as Selah, with each one's owner, the runtime it
   lives in and its repositories, and opens your own straight into the Quark app. Each runtime reports its projects'
   names and states (never their contents) to Quark Cloud with its heartbeat. Runtimes are listed below, as Runtimes.

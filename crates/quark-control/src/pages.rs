@@ -262,14 +262,14 @@ pub fn choose_org(orgs: &[OrgChoice], waiting: &[crate::db::Waiting]) -> Html<St
     )
 }
 
-/// `/` for a member of an org with no Cluster yet: an admin makes the first.
+/// `/` for a viewer of an org with no projects yet: they start none.
 pub fn nothing_yet(org: &str) -> Html<String> {
     let org = escape(org);
     page(
         "Nothing here yet",
         &format!(
             r#"{MARK}<h2>{org} has no projects yet</h2>
-<p class="muted">Start one in the console: it gets a runtime of its own, which you own.</p>
+<p class="muted">You can see {org}'s projects once its people start them.</p>
 <a class="button primary" href="/console/">Open the console</a>"#
         ),
     )

@@ -772,7 +772,7 @@ fn org_update(u: crate::db::OrgUpdate) -> ApiResult<StatusCode> {
         OrgUpdate::HasClusters => Err(ApiError::new(
             StatusCode::CONFLICT,
             "has_clusters",
-            "delete the org's projects first",
+            "delete the org's runtimes first",
         )),
     }
 }
@@ -1082,7 +1082,7 @@ async fn create_data_plane(
     Json(r): Json<NewDataPlane>,
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let who = session(&app, &headers)?;
-    // On the Quark Cluster it is a Project's own runtime, which any member
+    // On the Quark Cluster it is a person's own runtime, which any member
     // starts for themselves; a core deployed elsewhere is an admin's.
     let need = if r.region == "cluster" {
         Role::Member
@@ -1094,6 +1094,14 @@ async fn create_data_plane(
     // "cluster": the Quark Cluster makes it (web::start_cluster); its core
     // registers by itself, so no code is shown.
     if r.region == "cluster" {
+        // One runtime per person per org: it holds all their projects.
+        if !app.db.runtimes_of(&who.sub, Some(&org)).await?.is_empty() {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "has_runtime",
+                "you already have a runtime in this org: start new projects in it",
+            ));
+        }
         let dp = crate::web::start_cluster(&app, &org, &name, &who.sub).await?;
         return Ok((StatusCode::CREATED, Json(json!({"data_plane": dp}))));
     }

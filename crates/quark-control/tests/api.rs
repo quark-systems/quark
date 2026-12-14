@@ -2756,6 +2756,12 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         StatusCode::FORBIDDEN,
         "a viewer doesn't start one"
     );
+    let (s, again, _) = start(bob.clone(), "cluster").await;
+    assert_eq!(
+        (s, again["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("has_runtime")),
+        "one runtime per person per org: {again}"
+    );
 
     let del = format!("/v1/orgs/{org}/data-planes/{dp}");
     assert_eq!(

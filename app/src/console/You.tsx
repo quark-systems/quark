@@ -1,7 +1,7 @@
 // Console: You. The person, apart from any org: who they are, how and where they sign in, and the
 // orgs they're in, with leaving one. Every role sees it.
 import { useCallback, useEffect, useState } from "react";
-import { api, currentSession, type CloudOrg, type CloudUser, type Identity, type MyAgent, type SignedIn } from "./api";
+import { api, currentSession, type CloudCluster, type CloudOrg, type CloudUser, type Identity, type MyAgent, type SignedIn } from "./api";
 import { Button } from "./parts";
 import { ROLE_WORD, shownRole } from "./People";
 import { Section } from "./Settings";
@@ -22,6 +22,8 @@ export const MY_AGENTS: { kind: string; name: string; what: string; how: string 
   { kind: "bob", name: "IBM Bob", what: "Bob API key", how: "Make one in IBM Bob's settings." },
 ];
 
+const RUNTIME_STATE: Record<string, string> = { active: "Ready", pending: "Starting", failed: "Couldn't start" };
+
 function when(iso: string): string {
   const t = new Date(iso);
   return Number.isNaN(t.getTime()) ? "" : t.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -39,6 +41,7 @@ export function You({ user, orgs, open, changed }: {
   const [sessions, setSessions] = useState<SignedIn[] | null>(null);
   const [agents, setAgents] = useState<{ agents: MyAgent[]; ready: boolean } | null>(null);
   const [keys, setKeys] = useState<Record<string, string>>({});
+  const [runtimes, setRuntimes] = useState<{ org: CloudOrg; rt: CloudCluster }[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
@@ -46,7 +49,9 @@ export function You({ user, orgs, open, changed }: {
     api.identities().then(setIds).catch(fail);
     api.sessions().then(setSessions).catch(fail);
     api.myAgents().then(setAgents).catch(fail);
-  }, []);
+    Promise.all(orgs.map((o) => api.clusters(o.id).then((l) => l.filter((c) => c.created_by === user.id).map((rt) => ({ org: o, rt }))).catch(() => [])))
+      .then((all) => setRuntimes(all.flat()));
+  }, [orgs, user.id]);
   useEffect(load, [load]);
   const act = async (f: () => Promise<unknown>, after?: () => void) => {
     setBusy(true);
@@ -140,6 +145,26 @@ export function You({ user, orgs, open, changed }: {
             </table>
           </div>
         )}
+      </Section>
+
+      <Section title="Your runtimes" sub="Where your projects run: one in each org, holding all your projects there, only yours to open. It sleeps when idle and wakes on its next use; New project on Projects starts it.">
+        <div className="c-table-box">
+          <table className="c-table" data-testid="my-runtimes">
+            <thead><tr><th>Runtime</th><th style={{ width: 180 }}>Org</th><th style={{ width: 140 }}>State</th><th style={{ width: 120 }} aria-label="Actions" /></tr></thead>
+            <tbody>
+              {runtimes === null && <tr><td colSpan={4} className="ink-3">Loading…</td></tr>}
+              {runtimes?.length === 0 && <tr><td colSpan={4} className="ink-3">None yet.</td></tr>}
+              {runtimes?.map(({ org, rt }) => (
+                <tr key={rt.id}>
+                  <td>{rt.name}</td>
+                  <td>{org.name}</td>
+                  <td>{RUNTIME_STATE[rt.status] ?? rt.status}</td>
+                  <td style={{ textAlign: "right" }}>{rt.status === "active" && <a className="qs-btn qs-btn-secondary qs-btn-sm" href={`/dp/${encodeURIComponent(rt.id)}/`}>Open</a>}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </Section>
 
       <Section title="Where you're signed in" sub="Signing a device out stops it within a few minutes, when its current token runs out.">
