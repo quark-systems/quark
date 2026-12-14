@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- New project follows its design: the repository first, then the project's name (taken from the
+  repository until you type one), then the coordinator agent as a card with "Use another agent";
+  the goal, workers, delivery and workspace folder sit under More options.
+
 - The console's Tools page manages every kind of tool in one place, a section for each: Agents
   (moved from Settings), Source control (the GitHub App, moved from Settings), Issue trackers and
   Clouds. Settings keeps how people sign in.

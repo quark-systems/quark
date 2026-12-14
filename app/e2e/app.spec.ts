@@ -14,8 +14,6 @@ test("creates a project and lands on its board", async ({ page }) => {
   // Stands in for the desktop app's system folder dialog.
   await page.addInitScript(() => { (window as any).__quarkPickFolder = async () => "/Users/matt/work/parser"; });
   await open(page, "#/new");
-  await page.getByPlaceholder("Parser rewrite").fill("Parser rewrite");
-  await page.locator("textarea[name=goal]").fill("Replace the hand-written parser.");
   // Repositories come from the daemon's gh login: type to filter, pick with the keyboard or the mouse.
   const find = page.getByRole("combobox", { name: "Find a repository" });
   await find.fill("quark");
@@ -28,6 +26,12 @@ test("creates a project and lands on its board", async ({ page }) => {
   await expect(page.getByRole("list", { name: "Chosen repositories" }).locator("li")).toHaveCount(2);
   await page.getByRole("button", { name: "Remove https://gitlab.com/acme/tools.git" }).click();
   await expect(page.getByRole("list", { name: "Chosen repositories" })).toContainText("quark-systems/quark");
+  // The project takes its first repository's name until one is typed.
+  await expect(page.getByPlaceholder("payments-api")).toHaveValue("quark");
+  await page.getByPlaceholder("payments-api").fill("Parser rewrite");
+  // The coordinator agent shows as a card; another one is a click away.
+  await expect(page.getByTestId("np-agent")).toContainText("Claude Code");
+  await page.getByText("Use another agent").click();
   // Bob cannot coordinate, so it is not offered; Pi is listed but not installed.
   await page.getByRole("combobox", { name: "Harness", exact: true }).click();
   await expect(page.getByRole("option")).toHaveText(["Claude Code 2.1.0", "Codex 0.50.0", "Pi (not installed)"]);
@@ -35,8 +39,9 @@ test("creates a project and lands on its board", async ({ page }) => {
   await page.getByLabel("Model", { exact: true }).fill("gpt-5-codex");
   await page.getByRole("combobox", { name: "Effort", exact: true }).click();
   await page.getByRole("option", { name: "high" }).click();
+  await page.getByText("More options").click();
+  await page.locator("textarea[name=goal]").fill("Replace the hand-written parser.");
   await page.getByText("Low effort for small edits").click();
-  await page.getByText("Advanced").click();
   await page.getByRole("button", { name: "Choose folder…" }).click();
   await expect(page.getByRole("button", { name: "Workspace path" })).toHaveText("/Users/matt/work/parser");
   await page.getByRole("button", { name: "Create project" }).click();
@@ -962,6 +967,7 @@ test("accounts: add a second Claude account and see both with health and quota",
 
   // A new Project's agent can name the pool.
   await page.getByTestId("nav-new-project").click();
+  await page.getByText("Use another agent").click();
   await expect(page.getByLabel("Account pool")).toBeVisible();
   await page.getByRole("combobox", { name: "Account pool" }).click();
   await expect(page.getByRole("option")).toHaveText(["Default account", "Pool: max"]);

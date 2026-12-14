@@ -707,6 +707,13 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .form.account-add { max-width: none; margin: 0; padding: 12px; gap: 8px; border: 1px dashed var(--line-2); border-radius: 6px; }
 .account-add-row { display: flex; gap: 8px; }
 .account-add-row > input { flex: 1; }
+.np-section { display: flex; flex-direction: column; gap: 8px; }
+.np-label { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--fg-dim); }
+.np-why { line-height: 1.5; }
+.np-agent { display: flex; align-items: center; gap: 10px; border: 1px solid var(--accent); border-radius: 8px; padding: 10px 14px; background: var(--bg-2); }
+.np-agent-text { display: flex; flex-direction: column; gap: 2px; }
+.np-agent-name { font-weight: 600; }
+.np-note { margin-right: auto; align-self: center; }
 .cluster-welcome { display: flex; flex-direction: column; gap: 10px; margin-bottom: 22px; }
 .cluster-welcome p { margin: 0; line-height: 1.5; }
 .welcome-title { font: 600 22px var(--sans); margin: 0; }
