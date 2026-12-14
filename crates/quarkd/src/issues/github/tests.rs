@@ -95,6 +95,13 @@ async fn hub() -> (String, S) {
             }),
         )
         .route(
+            // How GitHub answers an installation token: a person's read-only permissions.
+            "/repos/acme/readonly",
+            get(|| async {
+                Json(json!({"has_issues": true, "permissions": {"pull": true, "triage": false, "push": false}}))
+            }),
+        )
+        .route(
             "/repos/acme/app/issues",
             get(
                 |State(s): State<S>, h: HeaderMap, Query(q): Query<BTreeMap<String, String>>| async move {
@@ -244,6 +251,29 @@ impl TokenSource for Fixed {
     async fn token(&self) -> Option<String> {
         self.0.map(str::to_string)
     }
+}
+
+struct Installation;
+
+#[async_trait]
+impl TokenSource for Installation {
+    async fn token(&self) -> Option<String> {
+        Some("ghs_x".into())
+    }
+    async fn installation(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn read_only_permissions_refuse_a_persons_token_but_not_an_apps() {
+    let (api, _) = hub().await;
+    let person = provider(&api, "acme/readonly");
+    assert!(
+        matches!(person.check().await, Err(IssueError::Unavailable(ref m)) if m.contains("triage or write"))
+    );
+    let app = GithubIssues::new(api, "acme/readonly".into(), Arc::new(Installation));
+    assert!(app.check().await.unwrap().contains("acme/readonly"));
 }
 
 fn provider(api: &str, repo: &str) -> GithubIssues {

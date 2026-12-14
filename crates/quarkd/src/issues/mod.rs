@@ -369,6 +369,15 @@ impl github::TokenSource for ProjectGithubToken {
         }
         crate::beads::github_token().await
     }
+
+    async fn installation(&self) -> bool {
+        // The core's installation token is used only when the Project has no
+        // token of its own (Credentials::github_service).
+        self.credentials.as_ref().is_some_and(|c| {
+            c.github_service(&self.project_id).as_deref()
+                == Some(crate::credentials::CORE_GITHUB_TOKEN)
+        })
+    }
 }
 
 /// A Project's Jira or Linear token: its own kept one (Keychain), else the
