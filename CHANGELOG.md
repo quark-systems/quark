@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- Your own sign-ins, set once on the console's You page and used in every project you own: a Claude subscription
+  token from `claude setup-token`, a Kiro API key or an IBM Bob API key. The Quark Cluster seals each with KMS at its
+  edge and adds it to your projects' requests there, so it never enters a project and Quark Cloud keeps only its last
+  four characters. Each project keeps an account for each, owned by you, as long as the org's agent policies allow
+  that agent and way of signing in. Leaving an org stops your sign-ins going into your projects there.
 - The console has a You page for every role: your profile and how you sign in, your orgs with your role in each (open
   or leave one), and every place you're signed in, each with Sign out. New endpoints `GET /v1/me/identities`,
   `GET /v1/me/sessions` and `DELETE /v1/me/sessions/{id}`.

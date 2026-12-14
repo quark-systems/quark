@@ -61,6 +61,7 @@ pub mod nudge;
 pub mod org_agents;
 pub mod outbox;
 pub mod overview;
+pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
 pub mod project_repo;

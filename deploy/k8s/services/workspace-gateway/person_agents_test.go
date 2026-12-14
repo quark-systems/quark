@@ -1,0 +1,198 @@
+package main
+
+import (
+	"context"
+	"slices"
+	"strings"
+	"testing"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
+)
+
+// memPersonAgents is personAgentStore in memory.
+type memPersonAgents struct {
+	owners map[string]string            // dp -> person
+	agents map[string]map[string]string // person -> kind -> key
+}
+
+func newMemPersonAgents() *memPersonAgents {
+	return &memPersonAgents{owners: map[string]string{}, agents: map[string]map[string]string{}}
+}
+
+func (m *memPersonAgents) SetClusterOwner(_ context.Context, dp, person string) error {
+	m.owners[dp] = person
+	return nil
+}
+func (m *memPersonAgents) ReleaseCluster(_ context.Context, dp, person string) error {
+	if m.owners[dp] == person {
+		delete(m.owners, dp)
+	}
+	return nil
+}
+func (m *memPersonAgents) ClusterOwner(_ context.Context, dp string) (string, error) {
+	return m.owners[dp], nil
+}
+func (m *memPersonAgents) SaveAgent(_ context.Context, person, kind, key string) error {
+	if m.agents[person] == nil {
+		m.agents[person] = map[string]string{}
+	}
+	m.agents[person][kind] = key
+	return nil
+}
+func (m *memPersonAgents) DeleteAgent(_ context.Context, person, kind string) error {
+	delete(m.agents[person], kind)
+	return nil
+}
+func (m *memPersonAgents) Agents(_ context.Context, person string) ([]string, error) {
+	var ks []string
+	for k := range m.agents[person] {
+		ks = append(ks, k)
+	}
+	slices.Sort(ks)
+	return ks, nil
+}
+
+// Quark Cloud records a runtime's owner when it makes it, so a sign-in the owner saved before reaches it at once; a
+// sign-in saved later reaches the runtimes Quark Cloud lists as the person's, and is taken away from them likewise.
+func TestPersonAgentsReachTheirOwnersRuntimes(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	store := newMemPersonAgents()
+	f.c.people = store
+	store.agents["usr_1"] = map[string]string{"kiro": "kiro-key"}
+	f.prov.egress = nil
+	if w := f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"org":"org_1","owner":"usr_1"}`); w.Code != 200 {
+		t.Fatalf("provision: %d %s", w.Code, w.Body)
+	}
+	if store.owners["dp_abc"] != "usr_1" {
+		t.Fatalf("owner %q", store.owners["dp_abc"])
+	}
+	if w := f.do("PUT", "/_clusters/dp_abc", "svc-token", `{"owner":"Jane"}`); w.Code != 400 {
+		t.Fatalf("bad owner: %d", w.Code)
+	}
+	for _, c := range []struct{ method, path, token, body string }{
+		{"PUT", "/_people/usr_1/agents/claude", "", `{"key":"k"}`},
+		{"PUT", "/_people/usr_1/agents/claude", "wrong", `{"key":"k"}`},
+	} {
+		if w := f.do(c.method, c.path, c.token, c.body); w.Code != 401 {
+			t.Fatalf("%v: %d", c, w.Code)
+		}
+	}
+	for _, c := range []struct {
+		method, path, body string
+		want               int
+	}{
+		{"PUT", "/_people/usr_1/agents/anthropic", `{"key":"k"}`, 404},
+		{"PUT", "/_people/USR/agents/claude", `{"key":"k"}`, 404},
+		{"PUT", "/_people/usr_1/keys/claude", `{"key":"k"}`, 404},
+		{"PUT", "/_people/usr_1/agents/claude", `{"key":""}`, 400},
+		{"PUT", "/_people/usr_1/agents/claude", `{"key":"a\nb"}`, 400},
+		{"PUT", "/_people/usr_1/agents/claude", `{"key":"k","clusters":["../x"]}`, 400},
+		{"POST", "/_people/usr_1/agents/claude", `{"key":"k"}`, 405},
+		{"POST", "/_people/usr_1/agents", ``, 405},
+	} {
+		if w := f.do(c.method, c.path, "svc-token", c.body); w.Code != c.want {
+			t.Fatalf("%v: %d %s", c, w.Code, w.Body)
+		}
+	}
+	f.prov.egress = nil
+	w := f.do("PUT", "/_people/usr_1/agents/claude", "svc-token", `{"key":" sk-ant-oat01-x ","clusters":["dp_abc","dp_new"]}`)
+	if w.Code != 204 {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	if store.agents["usr_1"]["claude"] != "sk-ant-oat01-x" {
+		t.Fatalf("stored %v", store.agents)
+	}
+	if !slices.Equal(f.prov.egress, []string{"dp-abc/core quark-core kiro=false people=claude,kiro",
+		"dp-new/core quark-core kiro=false people=claude,kiro"}) || store.owners["dp_new"] != "usr_1" {
+		t.Fatalf("egress puts %v, owners %v", f.prov.egress, store.owners)
+	}
+	if w := f.do("GET", "/_people/usr_1/agents", "svc-token", ""); w.Code != 200 || w.Body.String() != "{\"agents\":[\"claude\",\"kiro\"]}\n" {
+		t.Fatalf("list: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("GET", "/_people/usr_2/agents", "svc-token", ""); w.Body.String() != "{\"agents\":[]}\n" {
+		t.Fatalf("empty list: %s", w.Body)
+	}
+	f.prov.egress = nil
+	if w := f.do("DELETE", "/_people/usr_1/agents/claude", "svc-token", `{"clusters":["dp_abc"]}`); w.Code != 204 {
+		t.Fatalf("delete: %d", w.Code)
+	}
+	if _, ok := store.agents["usr_1"]["claude"]; ok || !slices.Equal(f.prov.egress, []string{"dp-abc/core quark-core kiro=false people=kiro"}) {
+		t.Fatalf("after delete: %v %v", store.agents, f.prov.egress)
+	}
+	// They leave the org of dp_new: their sign-ins stop going into it, and nobody else's runtime is touched.
+	store.owners["dp_other"] = "usr_2"
+	f.prov.egress = nil
+	if w := f.do("DELETE", "/_people/usr_1/clusters", "svc-token", `{"clusters":["dp_new","dp_other"]}`); w.Code != 204 {
+		t.Fatalf("release: %d %s", w.Code, w.Body)
+	}
+	if store.owners["dp_new"] != "" || store.owners["dp_other"] != "usr_2" || store.owners["dp_abc"] != "usr_1" ||
+		!slices.Equal(f.prov.egress, []string{"dp-new/core quark-core kiro=false", "dp-other/core quark-core kiro=false"}) {
+		t.Fatalf("after release: %v %v", store.owners, f.prov.egress)
+	}
+	if w := f.do("PUT", "/_people/usr_1/clusters", "svc-token", `{"clusters":[]}`); w.Code != 405 {
+		t.Fatalf("release method: %d", w.Code)
+	}
+	f.c.people = nil
+	if w := f.do("GET", "/_people/usr_1/agents", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("no store: %d", w.Code)
+	}
+}
+
+// An owner's own sign-in takes its hosts from the org's agent: the edge adds one credential per host.
+func TestPersonAgentsTakeTheirHostsFromTheOrgs(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	orgs, people := newMemOrgAgents(), newMemPersonAgents()
+	f.c.agents, f.c.people = orgs, people
+	orgs.orgs["dp_abc"], people.owners["dp_abc"] = "org_1", "usr_1"
+	orgs.agents["org_1"] = map[string]string{"anthropic": "a", "bob": "b", "kiro": "k"}
+	people.agents["usr_1"] = map[string]string{"claude": "c", "kiro": "k2"}
+	opts, err := f.c.coreEgress(context.Background(), "dp_abc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(opts.OrgAgents, []string{"bob"}) || !slices.Equal(opts.PersonAgents, []string{"claude", "kiro"}) {
+		t.Fatalf("org %v, person %v", opts.OrgAgents, opts.PersonAgents)
+	}
+}
+
+// Each kind's rules put the person's sign-in on its own hosts only, in a runtime's policies only.
+func TestPersonAgentEgressRules(t *testing.T) {
+	p, ref := realManifests(), clusterRef("dp_abc")
+	want := map[string]struct {
+		hosts          []string
+		header, prefix string
+	}{
+		"claude": {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
+		"bob":    {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
+		"kiro":   {kiroHosts, "Authorization", "Bearer "},
+	}
+	for _, kind := range personAgentKinds {
+		for _, persona := range []string{coreTemplate, workerTemplate} {
+			pol, err := p.egressPolicy(ref, persona, egressOptions{PersonAgents: []string{kind}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []*ateapi.HttpsRule
+			var hdr *ateapi.CredentialHeader
+			for _, r := range pol.GetRules() {
+				for _, h := range r.GetHttps().GetEffects().GetReplaceHeaders() {
+					if h.GetCredentialUri() == "ate-secret://github.quark8s.internal/person-agent/"+kind {
+						got, hdr = append(got, r.GetHttps()), h
+					}
+				}
+			}
+			w := want[kind]
+			if len(got) != 1 || !slices.Equal(got[0].GetHostnames(), w.hosts) || hdr.GetHeader() != w.header || hdr.GetPrefix() != w.prefix {
+				t.Errorf("%s %s: rules %v", kind, persona, got)
+			}
+		}
+	}
+	ws, _ := p.egressPolicy(actorRef{"u-jane", "workspace"}, "base", egressOptions{PersonAgents: personAgentKinds})
+	for _, r := range ws.GetRules() {
+		for _, h := range r.GetHttps().GetEffects().GetReplaceHeaders() {
+			if strings.Contains(h.GetCredentialUri(), "/person-agent/") {
+				t.Errorf("a workspace got a person agent rule: %v", h)
+			}
+		}
+	}
+}

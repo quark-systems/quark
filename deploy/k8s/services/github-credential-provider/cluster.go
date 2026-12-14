@@ -123,20 +123,28 @@ const orgAgentURIPrefix = "ate-secret://" + providerName + "/org-agent/"
 
 var errNoOrgAgent = errors.New("the org provides no such agent")
 
+// personAgentKinds are the sign-ins a person keeps (workspace-gateway person_agents.go): served to the actors of the
+// runtimes they own at ate-secret://github.quark8s.internal/person-agent/<kind>.
+var personAgentKinds = []string{"bob", "claude", "kiro"}
+
+const personAgentURIPrefix = "ate-secret://" + providerName + "/person-agent/"
+
 type orgAgents interface {
 	// Key is the key the Cluster's org provides for kind; errNoOrgAgent when it provides none.
 	Key(ctx context.Context, dp, kind string) (string, error)
 }
 
 // ddbOrgAgents reads what workspace-gateway's awsOrgAgents writes: CLUSTER#<dp> {org} and ORG#<org> {agent_<kind>},
-// the key sealed with context {purpose: org-agent-key, org, kind}. Keys are cached for orgAgentTTL, so a change or a
-// removal reaches the egress within that.
+// the key sealed with context {purpose: org-agent-key, org, kind}. With person set, it reads what awsPersonAgents
+// writes instead: CLUSTER#<dp> {owner} and PERSON#<user> {agent_<kind>}, sealed with {purpose: person-agent-key,
+// person, kind}. Keys are cached for orgAgentTTL, so a change or a removal reaches the egress within that.
 type ddbOrgAgents struct {
-	ddb   ddbAPI
-	kms   kmsAPI
-	table string
-	keyID string
-	now   func() time.Time
+	ddb    ddbAPI
+	kms    kmsAPI
+	table  string
+	keyID  string
+	now    func() time.Time
+	person bool
 
 	mu    sync.Mutex
 	cache map[string]cachedOrgAgent // dp + "/" + kind
@@ -181,7 +189,11 @@ func (d *ddbOrgAgents) fetch(ctx context.Context, dp, kind string) (string, erro
 		}
 		return out.Item[attr], nil
 	}
-	v, err := get("CLUSTER#"+dp, "org")
+	by, pk, purpose, who := "org", "ORG#", "org-agent-key", "org"
+	if d.person {
+		by, pk, purpose, who = "owner", "PERSON#", "person-agent-key", "person"
+	}
+	v, err := get("CLUSTER#"+dp, by)
 	if err != nil {
 		return "", err
 	}
@@ -189,7 +201,7 @@ func (d *ddbOrgAgents) fetch(ctx context.Context, dp, kind string) (string, erro
 	if !ok || org.Value == "" {
 		return "", errNoOrgAgent
 	}
-	if v, err = get("ORG#"+org.Value, "agent_"+kind); err != nil {
+	if v, err = get(pk+org.Value, "agent_"+kind); err != nil {
 		return "", err
 	}
 	ct, ok := v.(*types.AttributeValueMemberB)
@@ -197,7 +209,7 @@ func (d *ddbOrgAgents) fetch(ctx context.Context, dp, kind string) (string, erro
 		return "", errNoOrgAgent
 	}
 	out, err := d.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &d.keyID, CiphertextBlob: ct.Value,
-		EncryptionContext: map[string]string{"purpose": "org-agent-key", "org": org.Value, "kind": kind}})
+		EncryptionContext: map[string]string{"purpose": purpose, who: org.Value, "kind": kind}})
 	if err != nil {
 		return "", err
 	}

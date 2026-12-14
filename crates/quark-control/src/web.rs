@@ -557,9 +557,9 @@ pub async fn start_cluster(
         .db
         .create_data_plane(org, name, "cluster", &secret::hash(&code), Some(by))
         .await?;
-    let (app, id, org) = (app.clone(), dp.id.clone(), org.to_string());
+    let (app, id, org, owner) = (app.clone(), dp.id.clone(), org.to_string(), by.to_string());
     tokio::spawn(async move {
-        if let Err(e) = clusters.provision(&id, &org, &code).await {
+        if let Err(e) = clusters.provision(&id, &org, Some(&owner), &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
             // Marked first: a make that timed out while its core was
             // registering left an active Cluster, which must not be undone.

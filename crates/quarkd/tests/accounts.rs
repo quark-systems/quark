@@ -1692,3 +1692,100 @@ async fn a_projects_owner_signs_its_agents_in_as_themselves() {
         .unwrap();
     assert!(pool.iter().any(|a| a.id == ada && a.own), "{pool:?}");
 }
+
+/// A project runtime keeps one placeholder account per sign-in its owner
+/// keeps on Quark Cloud, owned by them: a token account for Claude Code, key
+/// accounts for Bob and Kiro. They go when the owner stops keeping them or
+/// no longer owns the runtime. Other accounts are untouched.
+#[tokio::test]
+async fn the_owners_sign_ins_become_their_placeholder_accounts() {
+    use quarkd::person_agents::{reconcile, OwnerAgents, OwnerRef, LABEL};
+    let s = setup_with(&[
+        "CLAUDE_CONFIG_DIR",
+        "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
+        "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
+        "BOB_TEAM_ID",
+    ]);
+    exe(&s.dir.path().join("bin/bob"), "echo 2.1.0");
+    exe(&s.dir.path().join("bin/claude"), "echo 2.0.0");
+    let mine = add(&s, json!({"harness": "bob", "api_key": "bob_ak_mine5678"})).await;
+    let kept = |s: &Setup| {
+        let accounts = s.accounts.clone();
+        async move {
+            let mut v: Vec<_> = accounts
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| a.label == LABEL && !a.removing)
+                .collect();
+            v.sort_by(|a, b| a.harness.cmp(&b.harness));
+            v
+        }
+    };
+    let of = |id: &str, kinds: &[&str]| OwnerAgents {
+        owner: Some(OwnerRef {
+            id: id.into(),
+            name: format!("{id} name"),
+        }),
+        agents: kinds.iter().map(|k| k.to_string()).collect(),
+    };
+
+    // Kiro isn't installed here.
+    let changes = reconcile(&s.accounts, &of("usr_1", &["bob", "claude", "kiro"]), &[])
+        .await
+        .unwrap();
+    assert_eq!(changes.len(), 2, "{changes:?}");
+    let ours = kept(&s).await;
+    assert_eq!(ours.len(), 2, "{ours:?}");
+    assert!(ours[0].harness == "bob" && ours[0].api_key, "{ours:?}");
+    assert!(
+        ours[1].harness == "claude-code" && ours[1].token,
+        "{ours:?}"
+    );
+    assert!(ours.iter().all(|a| a
+        .owner
+        .as_ref()
+        .is_some_and(|o| o.user_id == "usr_1" && o.name == "usr_1 name")));
+
+    // Asking again changes nothing.
+    let changes = reconcile(&s.accounts, &of("usr_1", &["bob", "claude"]), &[])
+        .await
+        .unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+
+    // They stop keeping Bob; then the org stops allowing Claude subscriptions.
+    reconcile(&s.accounts, &of("usr_1", &["claude"]), &[])
+        .await
+        .unwrap();
+    assert_eq!(kept(&s).await.len(), 1);
+    let no_subscriptions = vec![quarkd::agent_policies::AgentPolicy {
+        harness: "claude-code".into(),
+        allowed: true,
+        subscription: false,
+        api_key: true,
+    }];
+    reconcile(&s.accounts, &of("usr_1", &["claude"]), &no_subscriptions)
+        .await
+        .unwrap();
+    assert!(kept(&s).await.is_empty());
+
+    // Another owner, or none: nothing of usr_1's stays.
+    reconcile(&s.accounts, &of("usr_1", &["claude"]), &[])
+        .await
+        .unwrap();
+    reconcile(&s.accounts, &of("usr_2", &["claude"]), &[])
+        .await
+        .unwrap();
+    let ours = kept(&s).await;
+    assert!(
+        ours.len() == 1 && ours[0].owner.as_ref().unwrap().user_id == "usr_2",
+        "{ours:?}"
+    );
+    reconcile(&s.accounts, &OwnerAgents::default(), &[])
+        .await
+        .unwrap();
+    assert!(kept(&s).await.is_empty());
+    assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
+}

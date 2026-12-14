@@ -304,6 +304,7 @@ func main() {
 		keys := &awsClusterKeys{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
+		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.active = idleStore
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		hosts, err1 := strconv.Atoi(env("CLUSTER_WORKER_HOSTS", "1"))

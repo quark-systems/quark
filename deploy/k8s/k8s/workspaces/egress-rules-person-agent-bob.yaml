@@ -1,0 +1,11 @@
+# A person's own IBM Bob API key (Quark Cloud's You page) for the project runtimes they own
+# (services/workspace-gateway/person_agents.go): Bob runs with BOB_API_KEY set to a placeholder, and atenet-egress puts
+# the person's key in Authorization on Bob's API. github-credential-provider unseals it (cluster.go).
+rules:
+- https:
+    hostnames: [api.us-east.bob.ibm.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "apikey "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/bob

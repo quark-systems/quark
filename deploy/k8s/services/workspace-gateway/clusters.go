@@ -102,9 +102,10 @@ type clusters struct {
 	// githubEgress: Quark Cloud gives cores a placeholder GitHub token and the egress adds the real one
 	// (CLUSTER_GITHUB_EGRESS), so cores get egress-rules-cluster-github.yaml.
 	githubEgress bool
-	agents       orgAgentStore   // org-provided agents (org_agents.go); nil keeps none
-	workers      *clusterWorkers // worker hosts (cluster_workers.go); nil runs none
-	egressSynced map[string]bool // dp -> its egress policy was put since this gateway started
+	agents       orgAgentStore    // org-provided agents (org_agents.go); nil keeps none
+	people       personAgentStore // people's own agents (person_agents.go); nil keeps none
+	workers      *clusterWorkers  // worker hosts (cluster_workers.go); nil runs none
+	egressSynced map[string]bool  // dp -> its egress policy was put since this gateway started
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
@@ -217,6 +218,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	case strings.HasPrefix(r.URL.Path, "/_orgs/"):
 		c.manageOrgAgent(w, r)
+	case strings.HasPrefix(r.URL.Path, "/_people/"):
+		c.managePersonAgent(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
@@ -274,7 +277,8 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPut:
 		var body struct {
 			RegistrationCode string `json:"registration_code"`
-			Org              string `json:"org"` // for the org's agents (org_agents.go); older Quark Clouds send none
+			Org              string `json:"org"`   // for the org's agents (org_agents.go); older Quark Clouds send none
+			Owner            string `json:"owner"` // for the owner's agents (person_agents.go); older Quark Clouds send none
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil {
 			clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"registration_code\": ...}")
@@ -284,7 +288,11 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 			clusterError(w, http.StatusBadRequest, "bad_request", "not an org id")
 			return
 		}
-		if err := c.provision(r.Context(), dp, body.RegistrationCode, body.Org); err != nil {
+		if body.Owner != "" && !personID.MatchString(body.Owner) {
+			clusterError(w, http.StatusBadRequest, "bad_request", "not a user id")
+			return
+		}
+		if err := c.provision(r.Context(), dp, body.RegistrationCode, body.Org, body.Owner); err != nil {
 			slog.Error("cluster provision", "dp", dp, "err", err)
 			clusterError(w, http.StatusBadGateway, "provision_failed", err.Error())
 			return
@@ -425,7 +433,14 @@ func (c *clusters) clusterActors(ctx context.Context, dp string) ([]actorRef, er
 // coreEgress is what a core's egress policy is made from (provision.go egressPolicy).
 func (c *clusters) coreEgress(ctx context.Context, dp string) (egressOptions, error) {
 	agents, err := c.clusterAgents(ctx, dp)
-	return egressOptions{ClusterGitHub: c.githubEgress, OrgAgents: agents}, err
+	if err != nil {
+		return egressOptions{}, err
+	}
+	people, err := c.clusterPersonAgents(ctx, dp)
+	if err != nil {
+		return egressOptions{}, err
+	}
+	return egressOptions{ClusterGitHub: c.githubEgress, OrgAgents: withoutOverlap(agents, people), PersonAgents: people}, nil
 }
 
 // syncEgress gives a running core the egress policy this gateway makes, once per Cluster per gateway start: a core
@@ -455,7 +470,7 @@ func (c *clusters) syncEgress(dp string) {
 }
 
 // provision makes the Cluster's actor (or finds it), then hands it its settings with the registration code.
-func (c *clusters) provision(ctx context.Context, dp, code, org string) error {
+func (c *clusters) provision(ctx context.Context, dp, code, org, owner string) error {
 	if _, err := c.ensureKey(ctx, dp); err != nil {
 		return fmt.Errorf("the Cluster's secrets key: %w", err)
 	}
@@ -463,6 +478,11 @@ func (c *clusters) provision(ctx context.Context, dp, code, org string) error {
 	if org != "" && c.agents != nil {
 		if err := c.agents.SetClusterOrg(ctx, dp, org); err != nil {
 			return fmt.Errorf("the Cluster's org: %w", err)
+		}
+	}
+	if owner != "" && c.people != nil {
+		if err := c.people.SetClusterOwner(ctx, dp, owner); err != nil {
+			return fmt.Errorf("the Cluster's owner: %w", err)
 		}
 	}
 	ref := clusterRef(dp)

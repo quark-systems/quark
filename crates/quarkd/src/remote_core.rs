@@ -694,6 +694,25 @@ impl Core {
         Ok(a.agents.into_iter().map(|a| a.kind).collect())
     }
 
+    /// The runtime's owner and the sign-ins they keep at the Quark Cluster's
+    /// edge ([`crate::person_agents`]). None from an older Quark Cloud.
+    pub async fn owner_agents(&self) -> anyhow::Result<crate::person_agents::OwnerAgents> {
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/owner-agents",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(Default::default());
+        }
+        Ok(res.error_for_status()?.json().await?)
+    }
+
     /// The org's agent policies ([`crate::agent_policies`]); none from an
     /// older Quark Cloud.
     pub async fn agent_policies(&self) -> anyhow::Result<Vec<crate::agent_policies::AgentPolicy>> {
@@ -780,6 +799,26 @@ impl Core {
                     }
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "could not take away the org's agents")
+                    }
+                }
+                // The owner's own sign-ins, which the edge adds to this
+                // runtime's requests. A failed ask changes nothing.
+                match self.owner_agents().await {
+                    Ok(agents) => {
+                        let policies = crate::agent_policies::all();
+                        match crate::person_agents::reconcile(&accounts, &agents, &policies).await {
+                            Ok(changes) => {
+                                for c in changes {
+                                    tracing::info!(change = %c, "owner's sign-in");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %format!("{e:#}"), "could not keep the owner's sign-ins")
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "asking for the owner's sign-ins failed")
                     }
                 }
                 tokio::time::sleep(ORG_AGENTS_EVERY).await;

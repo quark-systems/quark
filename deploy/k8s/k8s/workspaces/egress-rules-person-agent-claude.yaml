@@ -1,0 +1,12 @@
+# A person's own Claude sign-in (a `claude setup-token` token, saved on Quark Cloud's You page) for the project runtimes
+# they own (services/workspace-gateway/person_agents.go): Claude Code runs with CLAUDE_CODE_OAUTH_TOKEN set to a
+# placeholder and adds its own OAuth beta header; atenet-egress puts the person's token in Authorization on
+# api.anthropic.com. github-credential-provider unseals it for an actor of a runtime the person owns (cluster.go).
+rules:
+- https:
+    hostnames: [api.anthropic.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/claude
