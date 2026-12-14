@@ -137,6 +137,13 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
     let on_argv = m.launch.prompt_via == "argv";
     let mut env = m.launch.env.clone();
     env.extend(i.extra_env.clone());
+    // Before the placeholders are filled: a manifest can hand the worker's
+    // MCP endpoint to its agent (`{env:QUARK_MCP_URL}`).
+    if let Some(urls) = i.urls {
+        env.insert(env::MCP_URL.into(), urls.mcp(i.task, i.generation));
+        env.insert(env::HOOK_URL.into(), urls.hooks(i.task, i.generation));
+        env.insert(env::MEMORY_URL.into(), urls.memory(i.task, i.generation));
+    }
     let vars = LaunchVars {
         model,
         effort: i.effort.map(str::to_string),
@@ -156,11 +163,6 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
     env.insert(env::TASK.into(), i.task.to_string());
     env.insert(env::GENERATION.into(), i.generation.into());
     env.insert(env::STATUS_FILE.into(), path_str(&status));
-    if let Some(urls) = i.urls {
-        env.insert(env::MCP_URL.into(), urls.mcp(i.task, i.generation));
-        env.insert(env::HOOK_URL.into(), urls.hooks(i.task, i.generation));
-        env.insert(env::MEMORY_URL.into(), urls.memory(i.task, i.generation));
-    }
     Ok(Plan {
         argv,
         env,
@@ -332,6 +334,17 @@ mod tests {
             "http://127.0.0.1:7777/v1/worker/mcp/t1/g1"
         );
         assert_eq!(p.env["CLAUDE_CONFIG_DIR"], "/a");
+        // Claude Code gets the worker tools as the `quark` MCP server.
+        let at = p.argv.iter().position(|a| a == "--mcp-config").unwrap();
+        let config: serde_json::Value = serde_json::from_str(&p.argv[at + 1]).unwrap();
+        assert_eq!(
+            config["mcpServers"]["quark"]["url"],
+            "http://127.0.0.1:7777/v1/worker/mcp/t1/g1"
+        );
+        assert_eq!(config["mcpServers"]["quark"]["type"], "http");
+        // Without worker routes there is no server to name.
+        let p = plan(&inputs(&ids, m, &[], &env, None)).unwrap();
+        assert!(!p.argv.iter().any(|a| a == "--mcp-config"));
     }
 
     #[test]
