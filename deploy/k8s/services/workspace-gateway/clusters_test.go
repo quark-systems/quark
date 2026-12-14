@@ -578,3 +578,52 @@ func TestClusterPageLoadWhileTheRouterStillResumesShowsTheWakingPage(t *testing.
 		t.Fatalf("page load: %d %s", w.Code, w.Body)
 	}
 }
+
+type recActivity struct {
+	mu  sync.Mutex
+	dps []string
+}
+
+func (a *recActivity) Seen(_ context.Context, dp string, _ time.Time) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.dps = append(a.dps, dp)
+	return nil
+}
+
+// The app's activity ping is recorded (once per activeEvery), never proxied, and never wakes an asleep Cluster; it
+// needs a token like anything else.
+func TestClusterActivityPingIsRecordedWithoutWaking(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	wk := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.c.g.waker = wk
+	act := &recActivity{}
+	f.c.active = act
+	tok := f.token(t, nil)
+	ping := func(tok string) int {
+		r := httptest.NewRequest("POST", "/dp/dp_abc/_gateway/active", nil)
+		if tok != "" {
+			r.Header.Set("Authorization", "Bearer "+tok)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w.Code
+	}
+	if code := ping(""); code != 401 {
+		t.Fatalf("no token: %d", code)
+	}
+	if a, b := ping(tok), ping(tok); a != 204 || b != 204 {
+		t.Fatalf("pings: %d %d", a, b)
+	}
+	if !slices.Equal(act.dps, []string{"dp_abc"}) {
+		t.Fatalf("recorded %v, want once", act.dps)
+	}
+	if _, resumes := wk.counts(); resumes != 0 {
+		t.Fatalf("woke it: %d", resumes)
+	}
+	select {
+	case r := <-f.seen:
+		t.Fatalf("proxied %s", r.URL.Path)
+	default:
+	}
+}

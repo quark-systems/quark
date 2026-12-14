@@ -105,7 +105,24 @@ type clusters struct {
 	agents       orgAgentStore   // org-provided agents (org_agents.go); nil keeps none
 	workers      *clusterWorkers // worker hosts (cluster_workers.go); nil runs none
 	egressSynced map[string]bool // dp -> its egress policy was put since this gateway started
+	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
+	active   clusterActivity
+	activeAt map[string]time.Time
 }
+
+// clusterActivity keeps when someone last used a Cluster's app, which the idle controller counts as activity
+// (idle.go, idle_seen), so a Cluster doesn't sleep under a person who is reading or typing in it.
+type clusterActivity interface {
+	Seen(ctx context.Context, dp string, at time.Time) error
+}
+
+// activePath: the app's "someone is using me" ping (app/src/activity.ts), sent each minute while its tab is visible and
+// had input recently. Polls and reconnects are not activity (an open, forgotten tab must not keep a Cluster awake);
+// this is. It never wakes a Cluster.
+const activePath = "/_gateway/active"
+
+// activeEvery: at most one write per Cluster per this long, whatever the number of tabs.
+const activeEvery = 30 * time.Second
 
 // clusterRepushEvery spaces settings pushes to a core that keeps answering 502.
 const clusterRepushEvery = 20 * time.Second
@@ -113,7 +130,7 @@ const clusterRepushEvery = 20 * time.Second
 func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloudInternal string, keys clusterKeyStore, push corePusher) *clusters {
 	c := &clusters{g: g, token: token, keys: keys, push: push,
 		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
-		pushed: map[string]time.Time{}, egressSynced: map[string]bool{}}
+		pushed: map[string]time.Time{}, egressSynced: map[string]bool{}, activeAt: map[string]time.Time{}}
 	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
 	c.sessions = &sessionTokens{url: c.cloudInternal + sessionTokenPath, http: &http.Client{Timeout: 10 * time.Second},
 		now: time.Now, cache: map[[32]byte]sessionToken{}}
@@ -571,6 +588,10 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "a Quark Cloud token for this Cluster is required")
 		return
 	}
+	if rest == activePath {
+		c.seen(w, r, dp)
+		return
+	}
 	ref := clusterRef(dp)
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
@@ -605,6 +626,30 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// seen answers activePath: it records the time (throttled) and never touches the actor.
+func (c *clusters) seen(w http.ResponseWriter, r *http.Request, dp string) {
+	if r.Method != http.MethodPost {
+		clusterError(w, http.StatusMethodNotAllowed, "method", "POST")
+		return
+	}
+	now := time.Now()
+	c.mu.Lock()
+	due := now.Sub(c.activeAt[dp]) >= activeEvery
+	if due {
+		c.activeAt[dp] = now
+	}
+	c.mu.Unlock()
+	if due && c.active != nil {
+		if err := c.active.Seen(r.Context(), dp, now); err != nil {
+			slog.Warn("cluster activity", "dp", dp, "err", err)
+			c.mu.Lock()
+			delete(c.activeAt, dp) // try again on the next ping
+			c.mu.Unlock()
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // issueHookPath is quarkd's tracker webhook (api::ISSUE_HOOK_PATH): it carries the tracker's signature, which the core

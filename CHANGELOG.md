@@ -176,6 +176,8 @@ page lists every merged pull request.
 
 ### Changed
 
+- A Quark Cluster stays awake while someone is using its app in a browser or the desktop app: a visible tab with input in
+  the last 10 minutes counts as activity, as an agent's work does. A forgotten open tab still lets it sleep.
 - `just kind-up` runs only Quark Cloud and its Clusters: it no longer deploys dev-sso (the sign-in stand-in for quark8s's
   own per-person workspaces) or serves them on port 8090, and `just kind-as` is gone. Quark Cloud stays at
   quark.localhost:8091.
