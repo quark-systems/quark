@@ -23,6 +23,8 @@ import { KindMark } from "../ui";
 import { artifactBySlug } from "../artifacts";
 import { CoordinatorChat } from "./ProjectBoard";
 import { WorkerView } from "./WorkerView";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 const TAB_LABEL: Record<PanelTab, string> = { work: "Work", needs: "Needs you", prs: "PRs", activity: "Activity", chats: "Chats" };
 
@@ -283,5 +285,5 @@ export function WorkerRoute({ id, children }: { id: string; children: (project: 
   }, [id, task]);
   const pid = task?.project_id ?? (found && found !== "missing" ? found : null);
   if (pid) return <>{children(pid)}</>;
-  return <div className="empty">{found === "missing" ? "This worker does not exist on the daemon." : connected ? "Loading…" : "Waiting for the daemon…"}</div>;
+  return <div className="empty">{found === "missing" ? "This worker does not exist on the daemon." : connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />}</div>;
 }

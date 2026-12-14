@@ -801,3 +801,33 @@ details.why-record > summary.why-head { cursor: pointer; }
 .hd-grid { display: flex; flex-direction: column; gap: 8px; }
 .hd-row { display: grid; grid-template-columns: 220px minmax(180px, 1fr) 160px; align-items: center; gap: 8px; }
 .hd-name { display: inline-flex; align-items: center; gap: 6px; }
+
+/* The Quark loading screen (ui/QuarkLoader.tsx), the same art as the Cluster gateway's waking page. */
+.quark-loader { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; text-align: center; padding: 32px 16px; min-height: 60%; }
+.quark-loader.overlay { position: fixed; inset: 0; z-index: 50; min-height: 0; background: radial-gradient(ellipse at 50% 40%, color-mix(in srgb, var(--accent) 12%, var(--bg)) 0, var(--bg) 60%); }
+.ql-stage { position: relative; width: 150px; height: 150px; }
+.quark-loader.compact .ql-stage { width: 72px; height: 72px; }
+.ql-mark { position: absolute; inset: 22%; }
+.ql-base, .ql-frame { fill: none; stroke: var(--accent); stroke-width: 15; stroke-linejoin: round; }
+.ql-base { opacity: .22; }
+.ql-frame { stroke-dasharray: 24 76; animation: ql-trace 1.8s linear infinite; }
+.ql-dot { fill: var(--accent); transform-box: fill-box; transform-origin: center; animation: ql-pulse 1.6s ease-in-out infinite; }
+.ql-dot.two { animation-delay: .8s; }
+.ql-orbit { position: absolute; inset: 0; animation: ql-spin 3.2s linear infinite; }
+.ql-orbit.b { inset: 9%; animation-duration: 4.4s; animation-direction: reverse; }
+.ql-orbit.c { inset: -4%; animation-duration: 5.6s; }
+.ql-q { position: absolute; top: 0; left: 50%; width: 10px; height: 10px; margin-left: -5px; border-radius: 50%; box-shadow: 0 0 12px currentColor; }
+.quark-loader.compact .ql-q { width: 6px; height: 6px; margin-left: -3px; }
+.ql-q.r { background: #f06a6a; color: #f06a6a; } .ql-q.g { background: #5fd39a; color: #5fd39a; } .ql-q.bl { background: var(--accent); color: var(--accent); }
+.ql-title { font: 600 20px var(--sans); }
+.quark-loader.compact .ql-title { font: 500 13px var(--sans); color: var(--fg-dim); }
+.ql-line { color: var(--fg-dim); animation: ql-fade .5s ease; }
+.ql-note { color: var(--fg-faint); font-size: 12px; max-width: 420px; }
+.ql-bar { width: 200px; height: 3px; border-radius: 2px; background: var(--line-2); overflow: hidden; }
+.ql-bar i { display: block; height: 100%; width: 40%; background: linear-gradient(90deg, transparent, var(--accent), transparent); animation: ql-sweep 1.4s ease-in-out infinite; }
+@keyframes ql-trace { to { stroke-dashoffset: -100; } }
+@keyframes ql-spin { to { transform: rotate(360deg); } }
+@keyframes ql-pulse { 50% { transform: scale(1.25); } }
+@keyframes ql-sweep { from { transform: translateX(-100%); } to { transform: translateX(250%); } }
+@keyframes ql-fade { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .quark-loader * { animation: none !important; } .ql-frame { stroke-dasharray: none; } }

@@ -27,6 +27,8 @@ import type { Decision } from "../api";
 import { sideCommand } from "../sideChat";
 import { startChat } from "../components/sidechat/ChatsPanel";
 import type { SideChatAnchor } from "../api";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 const ALWAYS_SHOWN = new Set(["queued", "running", "needs_decision", "in_review", "done"]);
 
@@ -164,7 +166,7 @@ function ClearColumn({ pid, state, onNote }: { pid: string; state: ClearState; o
 }
 
 function Missing({ connected }: { connected: boolean }) {
-  return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
+  return <div className="empty">{connected ? "This project does not exist on the daemon." : <WaitingForQuark cluster={onCluster()} />}</div>;
 }
 
 function ProvisionBar({ project }: { project: Project }) {

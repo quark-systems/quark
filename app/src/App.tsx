@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { RouteView } from "./routes";
 import { resumeWorkspace, useCapabilities, useStore } from "./store";
+import { QuarkLoader, WAKING_LINES } from "./ui/QuarkLoader";
 import { openRemotePanel, StatusBar } from "./shell/StatusBar";
 import { LeftList } from "./shell/LeftList";
 import { Dock, MOD } from "./shell/Dock";
@@ -116,6 +117,8 @@ function WorkspaceAsleepBar() {
     }
   };
   return (
+    <>
+    {waking && <QuarkLoader overlay title="Waking Quark" lines={WAKING_LINES} note="Nothing is lost while Quark sleeps." />}
     <div className="session-banner workspace-asleep" role="status" data-testid="workspace-asleep-banner">
       <span>{waking ? "Waking Quark…" : "Quark is asleep"}</span>
       {err && <span className="bad ellipsis">{err}</span>}
@@ -124,6 +127,7 @@ function WorkspaceAsleepBar() {
         {waking ? "Resuming…" : "Resume"}
       </Button>
     </div>
+    </>
   );
 }
 

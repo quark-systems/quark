@@ -12,6 +12,8 @@ import { ago } from "../util";
 import { DecisionCard, DecisionEvidence, ProjectLabel, showFullTextWhenCut } from "../ui";
 import { BeadText } from "../ui/BeadText";
 import { Discuss } from "../components/sidechat/ChatsPanel";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 const FILTERS: { id: LogFilter; label: string }[] = [
   { id: "open", label: "Open" },
@@ -69,7 +71,7 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
   });
 
   if (pid && !project) {
-    return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
+    return <div className="empty">{connected ? "This project does not exist on the daemon." : <WaitingForQuark cluster={onCluster()} />}</div>;
   }
   const byId = decisions;
   return (
@@ -105,7 +107,7 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
             ))}
             {!list.length && (
               <div className="empty">
-                {!connected ? "Waiting for the daemon…"
+                {!connected ? <WaitingForQuark cluster={onCluster()} />
                   : query ? "No decision matches that search."
                     : filter === "open" ? pid ? "Nothing in this Project needs a decision right now." : "Nothing needs a decision right now."
                       : filter === "rules" ? "No answer has become a standing rule yet."

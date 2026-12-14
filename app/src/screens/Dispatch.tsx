@@ -27,6 +27,8 @@ import {
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { cx } from "../ui/cx";
 import { HarnessDefaults } from "./HarnessDefaults";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 type Tab = "rules" | "test" | "harnesses";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
@@ -241,7 +243,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
   });
 
   if (pid && !project) {
-    return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
+    return <div className="empty">{connected ? "This project does not exist on the daemon." : <WaitingForQuark cluster={onCluster()} />}</div>;
   }
 
   const provider = saved?.classifier?.provider;
@@ -281,7 +283,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
     : !draft ? (
       <div className="flex flex-col items-start gap-2 py-6 font-sans text-control text-dim">
         {loadErr ? <><FormError>{loadErr}</FormError><Button onClick={() => void load()}>Try again</Button></>
-          : connected ? "Loading…" : "Waiting for the daemon…"}
+          : connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />}
       </div>
     ) : tab === "rules" ? (
       <div className="flex min-w-0 flex-col gap-3" data-testid="dispatch-list">

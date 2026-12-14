@@ -30,6 +30,8 @@ import { useDraft } from "../drafts";
 import { useAttachments, withAttachments } from "../attachments";
 import { BeadText } from "../ui/BeadText";
 import { Discuss } from "../components/sidechat/ChatsPanel";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 /** How the worker sits in the project panel: `expanded` gives it the full width; `onExpand` toggles that. */
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
@@ -46,7 +48,7 @@ export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
 
   if (task) return <LiveWorker key={String(fit.expanded)} task={task} fit={fit} />;
   if (gone && gone !== "missing" && gone.id === id) return <ClearedWorker key={String(fit.expanded)} task={gone} fit={fit} />;
-  const why = gone === "missing" ? "This task does not exist on the daemon." : connected ? "Loading…" : "Waiting for the daemon…";
+  const why = gone === "missing" ? "This task does not exist on the daemon." : connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />;
   return <div className="empty">{why}</div>;
 }
 

@@ -21,6 +21,8 @@ import "./issues.css";
 import { BeadText } from "../ui/BeadText";
 import { rememberBeadNames } from "../beadNames";
 import { Discuss } from "../components/sidechat/ChatsPanel";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 export function Issues({ project: pid, id }: { project: string; id?: string }) {
   const project = useStore((s) => s.projects[pid]);
@@ -112,7 +114,7 @@ export function Issues({ project: pid, id }: { project: string; id?: string }) {
   });
 
   if (!project) {
-    return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
+    return <div className="empty">{connected ? "This project does not exist on the daemon." : <WaitingForQuark cluster={onCluster()} />}</div>;
   }
 
   const onCreated = (created: string | undefined) => {
@@ -124,7 +126,7 @@ export function Issues({ project: pid, id }: { project: string; id?: string }) {
   return (
     <>
       {beadsUnavailable ? <Unavailable what="Beads" endpoint={`GET /v1/projects/${pid}/beads`} />
-        : !beads ? <div className="empty">{loadErr ?? (connected ? "Loading…" : "Waiting for the daemon…")}</div>
+        : !beads ? <div className="empty">{loadErr ?? (connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />)}</div>
         : !ready ? <BeadsSetup b={beads} />
         : (
           <>

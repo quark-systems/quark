@@ -18,6 +18,7 @@ import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
 import { ConnectAgent } from "./ConnectAgent";
 import { onCluster } from "../cloud";
+import { WaitingForQuark } from "../ui/QuarkLoader";
 
 /** On a Quark Cluster, Connect an agent with the org's agent policies. */
 function ClusterConnect({ harnesses, accounts, keychain }: { harnesses: HarnessInfo[]; accounts: Account[]; keychain: boolean }) {
@@ -95,7 +96,7 @@ export function Accounts() {
             ))}
             {!groups.length && (
               <div className="empty">
-                {available === null ? (connected ? "Loading…" : "Waiting for the daemon…")
+                {available === null ? (connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />)
                   : onCluster() ? "You haven't connected an agent here yet."
                   : "No harness is installed."}
               </div>
