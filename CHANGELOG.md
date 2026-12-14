@@ -151,6 +151,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A Quark Cluster's core now keeps its org's GitHub token, so Projects on it use the org's GitHub App for Issues and
+  workers. `gh auth login` refused to run because the core's image already sets `GH_TOKEN`, so the core never recorded
+  the token.
 - Turning on GitHub Issues in a Project on a Quark Cluster no longer fails with "the token can read … but not change its
   issues": GitHub reports a GitHub App's token as read-only on a repository, so Quark doesn't go by that for one.
 - Opening a sleeping Cluster no longer ends in a 502 while it starts: the page shows an animated

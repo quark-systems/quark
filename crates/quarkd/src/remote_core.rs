@@ -827,6 +827,12 @@ impl Core {
     }
 }
 
+/// Whether the environment already signs `gh` in, so `gh auth login` would
+/// refuse to run.
+fn env_signs_gh_in(gh_token: Option<&str>) -> bool {
+    gh_token.is_some_and(|t| !t.trim().is_empty())
+}
+
 async fn keep_github(
     t: &GitHubToken,
     secrets: &dyn SecretStore,
@@ -836,6 +842,12 @@ async fn keep_github(
         .set(crate::credentials::CORE_GITHUB_TOKEN, &t.token)
         .await
         .map_err(|e| anyhow::anyhow!("keeping the token: {e}"))?;
+    if env_signs_gh_in(std::env::var("GH_TOKEN").ok().as_deref()) {
+        // The Cluster's image already signs gh in (GH_TOKEN) and git (its
+        // gitconfig), with a placeholder the egress gateway swaps for this
+        // token; `gh auth login` refuses to run while GH_TOKEN is set.
+        return Ok(());
+    }
     run(
         &[
             "gh",
@@ -1059,6 +1071,13 @@ impl crate::cluster_machines::ClusterApi for Core {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_gh_token_in_the_environment_already_signs_gh_in() {
+        assert!(super::env_signs_gh_in(Some("placeholder")));
+        assert!(!super::env_signs_gh_in(Some(" ")));
+        assert!(!super::env_signs_gh_in(None));
+    }
+
     use super::*;
 
     #[test]
