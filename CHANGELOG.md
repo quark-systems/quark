@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- `just kind-up` leaves everything running: it moves Cluster cores and workspaces to the new images, then serves
+  quark8s (localhost:8090) and Quark Cloud (quark.localhost:8091) in the background, after stopping earlier serving
+  and any port-forwards a killed run left behind. `just kind-close` stops it; `--no-migrate`/`--no-serve` opt out.
+
 - The Quark loading screen in the app too: it covers the window while a Cluster resumes, and every
   screen that waits for the daemon or Cluster shows its small form instead of a bare line.
 
