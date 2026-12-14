@@ -1,4 +1,4 @@
-# quark8s on a local kind cluster (scripts/kind.py, k8s/kind/), with dev-sso standing in for SSO. Imported by the root
+# Quark Cloud and its Quark Clusters on a local kind cluster (scripts/kind.py, k8s/kind/). Imported by the root
 # justfile. Linux uses local Docker. macOS uses its own Colima VM (profile quark-kind). Builds workspace
 # images locally by default. No AWS. Settings come from .env, which `just install` writes (.env-template lists them).
 
@@ -13,13 +13,12 @@ kind_cpu := ""
 kind_memory := ""
 kind_size := (if kind_cpu != "" { "--cpu " + kind_cpu } else { "" }) + (if kind_memory != "" { " --memory " + kind_memory } else { "" })
 
-# Create kind cluster `quark8s`, install Substrate, quark8s and Quark Cloud, move workspaces and Cluster cores to the new
-# images, and serve it all in the background (quark8s at localhost:8090, Quark Cloud at quark.localhost:8091), after
-# stopping any earlier serving. Safe to re-run. Signs you in as .env's QUARK8S_EMAIL unless given.
-# Example: just kind-up jane@example.com quark8s_users
-[doc("Create or update the local cluster, quark8s and Quark Cloud on it, and serve them.")]
-kind-up email="" groups="":
-    scripts/kind.py {{kind_size}} up {{ if email != "" { "--email " + quote(email) } else { "" } }} {{ if groups != "" { "--groups " + quote(groups) } else { "" } }}
+# Create kind cluster `quark`, install Substrate, the platform Quark Clusters run on and Quark Cloud, move Cluster cores
+# to the new images, and serve Quark Cloud in the background at quark.localhost:8091, after stopping any earlier serving.
+# Safe to re-run.
+[doc("Create or update the local cluster and Quark Cloud on it, and serve it.")]
+kind-up:
+    scripts/kind.py {{kind_size}} up
     echo "kind may be slow to start and load items, please be patient"
 
 # Stop serving: the background forwards kind-up starts, any kind-open, and forwards either left behind.
@@ -27,18 +26,17 @@ kind-up email="" groups="":
 kind-close:
     scripts/kind.py close
 
-# kind-up plus the optional add-ons: Prometheus for /quark8s/admin/resources (kind-monitoring, needs helm). GitHub turns
-# on by itself in kind-up once `just kind-github-app` has run. Safe to re-run. Example: just kind-up-all jane@example.com
-[doc("kind-up plus every optional add-on (Prometheus for the admin Resources page).")]
-kind-up-all email="" groups="": (kind-up email groups) kind-monitoring
+# kind-up plus the optional add-ons: Prometheus (kind-monitoring, needs helm). Safe to re-run.
+[doc("kind-up plus every optional add-on (Prometheus).")]
+kind-up-all: kind-up kind-monitoring
 
-# Substrate only (no quark8s, no AWS).
+# Substrate only (no Quark Cloud, no AWS).
 kind-up-substrate:
     scripts/kind.py {{kind_size}} up --substrate-only
 
-# Serve quark8s at http://localhost:<QUARK8S_PORT, or 8090> (port-forward to dev-sso), and Quark Cloud, until Ctrl-C, in
-# place of kind-up's background serving. QUARK8S_LISTEN=all (.env) listens on every address.
-[doc("Serve quark8s on localhost (or every address, with QUARK8S_LISTEN=all), until Ctrl-C.")]
+# Serve Quark Cloud at http://quark.localhost:8091 until Ctrl-C, in place of kind-up's background serving.
+# QUARK8S_LISTEN=all (.env) listens on every address once Quark Cloud signs in with GitHub.
+[doc("Serve Quark Cloud on localhost until Ctrl-C.")]
 kind-open:
     scripts/kind.py open
 
@@ -48,15 +46,9 @@ kind-open:
 kind-ssh:
     scripts/kind.py ssh
 
-# Sign every browser in as someone else. Groups are comma-separated; none is a plain user. Until the next kind-up.
-# Example: just kind-as jane@example.com quark8s_users
-[doc("Sign every browser in as someone else, until the next kind-up.")]
-kind-as email groups="":
-    scripts/kind.py as {{ quote(email) }} {{ quote(groups) }}
-
-# After an image change and `just kind-up`: move existing workspaces to the new image. Their files are kept; anything
-# running in them stops.
-[doc("Move existing workspaces to the current image (files kept, running processes stop).")]
+# After an image change and `just kind-up`: move Cluster cores and worker hosts to the new image. Their files are kept;
+# anything running in them stops. kind-up does this itself unless --no-migrate.
+[doc("Move Cluster cores to the current image (files kept, running processes stop).")]
 kind-migrate:
     scripts/kind.py migrate
 
@@ -132,7 +124,7 @@ kind-down scope="":
 
 # The Quark repo's names for the same recipes.
 [doc("Create or update the local Quark cluster (same as kind-up).")]
-cluster-up email="" groups="": (kind-up email groups)
+cluster-up: kind-up
 
 [doc("Serve the local Quark cluster on localhost (same as kind-open).")]
 cluster-open: kind-open

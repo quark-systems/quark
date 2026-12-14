@@ -26,24 +26,25 @@ up      1. macOS: starts the Colima profile if it isn't running.
            (no source build). The kind profile bundles Postgres and rustfs (S3 for snapshots) and uses gVisor without
            KVM. The router allowlist and the egress credential provider match eks-quark8s-1 (install_substrate.py), so the
            quark8s services get the same identities and URIs. Re-running is safe (ate-setup is idempotent).
-        5. Deploys quark8s (k8s/kind/base, or k8s/kind/github when there is a GitHub App):
+        5. Deploys what Quark Clusters run on (k8s/kind/base, or k8s/kind/github when there is a GitHub App):
            * workspace-gateway (and github-credential-provider), built from this checkout for Docker's architecture
-             and pushed to the local registry;
-           * moto for DynamoDB, KMS and Secrets Manager, seeded with the gateway's tables and key, and the GitHub
-             App's OAuth client (~/.config/quark8s/github-app.json, from `just kind-github-app`);
-           * dev-sso, which stands in for oauth2-proxy and signs every request in as one fixed identity
-             (--email, --groups; kept across re-runs);
-           * the WorkerPool, and every persona in k8s/workspaces (docs/personas.md) but bedrock-users, on
-             workspace images built from this checkout, or copied from QUARK8S_IMAGES when configured.
-             QUARK8S_PERSONAS says which group gets which.
-        No AWS. Without a GitHub App, GitHub is off.
-as      Switches dev-sso to another identity (email, groups) for every browser.
-        Then moves workspaces and Cluster cores to the new images (migrate; --no-migrate skips it) and serves quark8s
-        and Quark Cloud in the background (as `open` does), first stopping any earlier serving, orphans included.
-open    Port-forwards http://localhost:8090 to dev-sso, and Quark Cloud's port, until Ctrl-C. QUARK8S_LISTEN=all listens
-        on every address. Stops any earlier serving first, the background one from `up` included.
+             and pushed to the local registry. Its cluster listener serves Quark Cloud's API and each Cluster at
+             /dp/<id>/ (clusters.go);
+           * moto for DynamoDB, KMS and Secrets Manager, seeded with the gateway's tables and key: Clusters' keys and
+             org agents live there;
+           * the WorkerPool, and the Cluster core and worker host templates on a workspace image built from this
+             checkout, or copied from QUARK8S_IMAGES when configured.
+           quark8s's own per-person workspaces are not served here: there is no SSO stand-in in front of the
+           gateway's :8080, so nobody reaches it. (The persona templates are still loaded: the gateway won't start
+           without its default one.)
+        6. Deploys Quark Cloud (k8s/cloud/quark-cloud.yaml).
+        No AWS. Then moves Cluster cores to the new images (migrate; --no-migrate skips it) and serves Quark Cloud in
+        the background (as `open` does), first stopping any earlier serving, orphans included.
+open    Port-forwards Quark Cloud (http://quark.localhost:8091) until Ctrl-C. QUARK8S_LISTEN=all listens on every
+        address once Quark Cloud signs in with GitHub. Stops any earlier serving first, the background one from `up`
+        included.
 close   Stops serving: the background forwards from `up`, any `open`, and forwards left behind by either.
-migrate Moves existing workspaces and Quark Cluster cores to the image the last `up` deployed. Files are kept; running
+migrate Moves Quark Cluster cores and worker hosts to the image the last `up` deployed. Files are kept; running
         processes end.
 demo    The Substrate gate: upstream's counter demo increments an actor, sync-suspends it to rustfs, resumes it and
         checks its memory survived.
@@ -65,7 +66,6 @@ import json
 import os
 import re
 import secrets
-import shlex
 import shutil
 import signal
 import socket
@@ -137,9 +137,8 @@ MOTO_GITHUB_SECRET = (
     "agent-platform/github-app"  # what the gateway and provider read (their GITHUB_APP_SECRET_ID)
 )
 MOTO_PORT = 15010  # local end of the port-forward kind.py seeds moto through
-OPEN_PORT = os.environ.get("QUARK8S_PORT") or "8090"  # http://localhost:<port>
-# QUARK8S_LISTEN -> the addresses `kind.py open` listens on. dev-sso has no login: whoever reaches the port is signed in as
-# you, usually an admin. So the default is this machine only, and with "all" the host's firewall is the only guard.
+# QUARK8S_LISTEN -> the addresses `kind.py open` listens on. With Quark Cloud's dev identity whoever reaches the port is
+# signed in as you, so the default is this machine only, and "all" applies only once Quark Cloud signs in with GitHub.
 LISTEN_ADDRESSES = {
     "localhost": "localhost",
     "all": "0.0.0.0,::",  # IPv4 and IPv6
@@ -156,7 +155,6 @@ SERVICES = {  # image name -> (source dir, placeholder in the rendered manifests
     "platform/workspace-gateway": ("services/workspace-gateway", "WORKSPACE_GATEWAY_IMAGE"),
     "platform/github-credential-provider": ("services/github-credential-provider", "GITHUB_PROVIDER_IMAGE"),
 }
-DEFAULT_GROUPS = "quark8s_users,quark8s_admins"
 SSH_MODES = (
     "disabled",
     "public",
@@ -440,90 +438,21 @@ def resume_cluster(env: dict) -> None:
     run(kc("wait", "--for=condition=Ready", "node", "--all", "--timeout=180s"), capture=True)
 
 
-# Identity dev-sso signs requests in as. These values are written into nginx config, so they are checked against
-# strict patterns first (fail closed): an email of DNS-ish characters, and group names of letters, digits, _ . -.
+# The person Quark Cloud's dev identity signs in (dev_login), from git's user.email when nothing says otherwise.
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$")
-GROUP_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+GROUP_RE = re.compile(r"^[A-Za-z0-9_.-]+$")  # a QUARK8S_PERSONAS group
 
 
-def valid_identity(email: str, groups: str) -> bool:
-    return bool(EMAIL_RE.fullmatch(email)) and all(GROUP_RE.fullmatch(g) for g in groups.split(",") if g)
-
-
-def identity_conf(email: str, groups: str) -> str:
-    if not valid_identity(email, groups):
-        raise SystemExit(
-            f"refusing identity: email {email!r}, groups {groups!r} (letters, digits, _ . - only)"
-        )
-    user = email.split("@", 1)[0]
-    # proxy_set_header replaces any value the browser sent; an empty value drops the header.
-    return "".join(
-        f'proxy_set_header {h} "{v}";\n'
-        for h, v in (
-            ("X-Forwarded-Email", email),
-            ("X-Forwarded-User", user),
-            ("X-Forwarded-Preferred-Username", user),
-            ("X-Forwarded-Groups", ",".join(g for g in groups.split(",") if g)),
-        )
-    )
-
-
-# QUARK8S_URL is written into nginx config too, so it gets the same treatment: https://host[:port] and nothing else.
-HTTPS_URL_RE = re.compile(r"https://([a-z0-9.-]+(:[0-9]+)?)")
-
-
-def https_redirect_conf(url: str) -> str:
-    """nginx rules that send plain-HTTP visitors to QUARK8S_URL; nothing when it isn't set.
-
-    The gateway's cookies are Secure. Browsers keep those over plain HTTP only for localhost, so at http://<this machine>
-    the first-visit notice would come back every time it is accepted.
-    """
-    if not url:
-        return ""
-    m = HTTPS_URL_RE.fullmatch(url.lower())
-    if not m:
-        raise SystemExit(f"refusing QUARK8S_URL {url!r}: use https://host or https://host:port")
-    return f"""\
-set $https_url "{m[0]}";
-# Browsers keep Secure cookies here.
-if ($host ~ "^(localhost|127\\.0\\.0\\.1|\\[::1\\])$") {{ set $https_url ""; }}
-# Already HTTPS: a proxy says so, or the visitor is at QUARK8S_URL itself (redirecting that would loop).
-if ($http_x_forwarded_proto = "https") {{ set $https_url ""; }}
-if ($http_host = "{m[1]}") {{ set $https_url ""; }}
-if ($https_url) {{ return 302 $https_url$request_uri; }}
-"""
-
-
-def current_identity() -> tuple[str, str] | None:
-    code, s = out(kc("-n", "oauth2-proxy", "get", "configmap", "dev-sso-identity", "-o", "json"))
-    if code:
-        return None
-    conf = json.loads(s)["data"]["identity.conf"]
-    email = re.search(r'X-Forwarded-Email "([^"]*)"', conf)
-    groups = re.search(r'X-Forwarded-Groups "([^"]*)"', conf)
-    return (email[1], groups[1]) if email and groups else None
+def valid_email(email: str) -> bool:
+    return bool(EMAIL_RE.fullmatch(email))
 
 
 def default_email() -> str:
     """First run without --email or QUARK8S_EMAIL: git's user.email, else ask for one."""
     email = out(["git", "config", "user.email"])[1]
-    if not valid_identity(email, ""):
+    if not valid_email(email):
         raise SystemExit("who are you? Run `just install`, or pass an email: just kind-up jane@example.com")
     return email
-
-
-def apply_identity(email: str, groups: str) -> None:
-    cm = {
-        "apiVersion": "v1",
-        "kind": "ConfigMap",
-        "metadata": {"name": "dev-sso-identity", "namespace": "oauth2-proxy"},
-        "data": {
-            "identity.conf": identity_conf(email, groups),
-            "https-redirect.conf": https_redirect_conf(os.environ.get("QUARK8S_URL") or ""),
-        },
-    }
-    run(kc("apply", "-f", "-"), capture=True, stdin=json.dumps(cm))
-    console.print(f"dev-sso signs in as [bold]{email}[/] with groups [bold]{groups or '(none)'}[/]")
 
 
 def registry_digest(repo: str, tag: str) -> str | None:
@@ -1138,20 +1067,15 @@ def gateway_ate_owner() -> None:
     run([*kate, "update", "access-policy", "--global", "-f", "-"], capture=True, stdin=yaml.safe_dump(live))
 
 
-def workspaces(cores: bool = False) -> list[dict]:
-    """Every user's workspace actors (not the counter demo), and with `cores` each Quark Cluster's core and worker hosts
-    too. Their egress policies are workspace-gateway's to keep (clusters.go), so only `migrate` asks for them."""
+def workspaces() -> list[dict]:
+    """Each Quark Cluster's core and worker hosts (not the counter demo, nor a quark8s workspace an earlier kind left)."""
     kate = [str(ATE), "--context", CONTEXT]
     actors = json.loads(run([*kate, "get", "actors", "-A", "-o", "json"], capture=True)).get("actors", [])
     return [
         a
         for a in actors
-        if a["metadata"]["atespace"].startswith("u-")
-        or (
-            cores
-            and a["metadata"]["atespace"].startswith("dp-")
-            and (a["metadata"]["name"] == "core" or a["metadata"]["name"].startswith("w-"))
-        )
+        if a["metadata"]["atespace"].startswith("dp-")
+        and (a["metadata"]["name"] == "core" or a["metadata"]["name"].startswith("w-"))
     ]
 
 
@@ -1182,7 +1106,7 @@ def outdated_workspaces() -> list[tuple[dict, dict, str]]:
     host on another template: an older image, an edited persona, or a persona that is gone, which becomes the default one."""
     templates = deployed_templates()
     found = []
-    for a in workspaces(cores=True):
+    for a in workspaces():
         if not (old := persona_of(a)):
             continue
         if old in CLUSTER_TEMPLATES and old not in templates:
@@ -1245,35 +1169,7 @@ def record_persona(actor: dict, persona: str) -> None:
             )
 
 
-def sync_egress_policies(github: bool) -> None:
-    """Workspaces keep the egress policy they were created with, so turning GitHub on or off, or editing a persona's own
-    rules, updates each of them."""
-    path = ROOT / (
-        "k8s/workspaces/egress-policy.yaml" if github else "k8s/kind/base/egress-policy-passthrough.yaml"
-    )
-    rules = yaml.safe_load(path.read_text())["rules"]
-    # Added by workspace-gateway for a user with a saved Kiro API key (kiro.go); kept (and updated) while present.
-    kiro_uri = "ate-secret://github.quark8s.internal/kiro/api-key"
-    kiro = yaml.safe_load((TEMPLATES / "egress-rules-kiro-api-key.yaml").read_text())["rules"]
-    kate = [str(ATE), "--context", CONTEXT]
-    for a in workspaces():
-        m, extra = a["metadata"], TEMPLATES / f"egress-policy-{persona_of(a)}.yaml"
-        want = rules + (yaml.safe_load(extra.read_text())["rules"] if extra.exists() else [])
-        ref = ["egress-policy", m["name"], "-a", m["atespace"]]
-        policy = yaml.safe_load(run([*kate, "get", *ref, "-o", "yaml"], capture=True))
-        has_kiro = any(
-            h.get("credentialUri") == kiro_uri
-            for r in policy.get("rules", [])
-            for h in r.get("https", {}).get("effects", {}).get("replaceHeaders", [])
-        )
-        if github and has_kiro:
-            want += kiro
-        if policy["rules"] != want:
-            policy["rules"] = want
-            run([*kate, "update", *ref, "-f", "-"], capture=True, stdin=yaml.safe_dump(policy))
-
-
-def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
+def deploy_quark8s(env: dict) -> None:
     github_app = local_github_app()
     if github_app is None:
         console.print(
@@ -1299,8 +1195,8 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     if github_app:
         # The addresses registered on the app as OAuth callbacks.
         set_gateway_env(docs, "PUBLIC_URL", ",".join(github_app["public_urls"]))
-    else:
-        set_gateway_env(docs, "PUBLIC_URL", f"http://localhost:{OPEN_PORT}")  # the port-forward `open` makes
+    else:  # read only by quark8s's GitHub connect, which kind doesn't serve
+        set_gateway_env(docs, "PUBLIC_URL", "http://localhost:8080")
     set_gateway_env(docs, "QUARK_CLOUD_URL", CLOUD_URL)
 
     # 1. Namespaces, NetworkPolicies and moto first: the gateway reads the GitHub App secret from moto at startup.
@@ -1310,11 +1206,8 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     apply(first)
     run(kc("-n", "agent-system", "rollout", "status", "deployment/moto", "--timeout=180s"), capture=True)
     seed_moto(github_app)
-    # 2. dev-sso's identity (kept across re-runs unless --email/--groups), then everything else.
-    have = current_identity()
-    email = email or (have[0] if have else default_email())
-    groups = groups if groups is not None else (have[1] if have else DEFAULT_GROUPS)
-    apply_identity(email, groups)
+    # 2. Everything else. Left from an earlier kind: dev-sso, the SSO stand-in for quark8s's own workspaces.
+    out(kc("delete", "namespace", "oauth2-proxy", "--ignore-not-found", "--wait=false"))
     if ssh:
         ensure_ssh_host_key()
     else:  # left from an earlier run with SSH on
@@ -1323,18 +1216,13 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     apply([cluster_api_secret("agent-system")])
     apply(docs)
     gateway_ate_owner()
-    sync_egress_policies(github_app is not None)
     for ns, dep in [
         ("agent-system", "workspace-gateway"),
-        ("oauth2-proxy", "dev-sso"),
         ("agent-system", "github-credential-provider"),
     ]:
         run(kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=300s"), capture=True)
     # A re-run with the same images doesn't restart the gateway; it must re-read a secret seeded into a new moto.
     run(kc("-n", "agent-system", "rollout", "restart", "deployment/workspace-gateway"), capture=True)
-    # nginx reads the identity only at start.
-    run(kc("-n", "oauth2-proxy", "rollout", "restart", "deployment/dev-sso"), capture=True)
-    run(kc("-n", "oauth2-proxy", "rollout", "status", "deployment/dev-sso", "--timeout=120s"), capture=True)
     if ssh:  # it reads the mode only at start
         run(kc("-n", "agent-system", "rollout", "restart", "deployment/ssh-gateway"), capture=True)
         run(
@@ -1348,7 +1236,7 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     )
     if old := outdated_workspaces():
         console.print(
-            f"[yellow]{len(old)} workspace(s) or Cluster core(s) still on an older image; `up` moves them next unless "
+            f"[yellow]{len(old)} Cluster core(s) or worker host(s) still on an older image; `up` moves them next unless "
             "--no-migrate (`just kind-migrate` does it later): files are kept, but anything running in them stops.[/]"
         )
 
@@ -1479,12 +1367,6 @@ def deploy_cloud(env: dict) -> None:
     )
 
 
-def switch_identity(email: str, groups: str) -> None:
-    apply_identity(email, groups)
-    run(kc("-n", "oauth2-proxy", "rollout", "restart", "deployment/dev-sso"), capture=True)
-    run(kc("-n", "oauth2-proxy", "rollout", "status", "deployment/dev-sso", "--timeout=120s"), capture=True)
-
-
 def listen_addresses(listen: str) -> str:
     """kubectl port-forward's --address for a QUARK8S_LISTEN value. Anything unknown is refused."""
     if listen not in LISTEN_ADDRESSES:
@@ -1495,14 +1377,15 @@ def listen_addresses(listen: str) -> str:
 SERVE_LOG = CACHE / "serve.log"  # what the background serving from `up` prints
 
 
-def serving_processes(port: int) -> list[int]:
-    """Earlier serving of this cluster on these ports: `kind.py open` runs (foreground, or the background one `up`
-    starts), and their port-forward loops and kubectls, including ones a killed run left behind with no parent."""
+def serving_processes() -> list[int]:
+    """Earlier serving of this cluster: `kind.py open` runs (foreground, or the background one `up` starts), and their
+    port-forward loops and kubectls, including ones a killed run left behind with no parent, and dev-sso forwards an
+    earlier kind left."""
     me = {os.getpid(), os.getppid()}
     found: list[int] = []
     for pattern in (
         "scripts/kind.py open",
-        f"svc/dev-sso {port}:8080",
+        "svc/dev-sso ",
         f"svc/workspace-gateway-clusters {CLOUD_PORT}:8090",
     ):
         r = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False)
@@ -1510,9 +1393,9 @@ def serving_processes(port: int) -> list[int]:
     return found
 
 
-def stop_serving(port: int) -> int:
+def stop_serving() -> int:
     """Stops earlier serving (serving_processes) and waits for its ports to be free. Returns how many processes."""
-    pids = serving_processes(port)
+    pids = serving_processes()
     for sig in (signal.SIGTERM, signal.SIGKILL):
         for pid in pids:
             with contextlib.suppress(ProcessLookupError, PermissionError):
@@ -1536,24 +1419,24 @@ def pid_alive(pid: int) -> bool:
     return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
 
 
-def serve_in_background(port: int) -> None:
+def serve_in_background() -> None:
     """`open`, detached from this terminal, after stopping any earlier serving: what `up` ends with."""
-    if n := stop_serving(port):
+    if n := stop_serving():
         console.print(f"[dim]stopped {n} earlier serving process(es)[/]")
     CACHE.mkdir(parents=True, exist_ok=True)
     with SERVE_LOG.open("w") as log:
         subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "open", "--port", str(port)],
+            [sys.executable, str(Path(__file__).resolve()), "open"],
             stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT,
         )  # fmt: skip
     for _ in range(50):
-        if port_answers(int(port)) and port_answers(int(CLOUD_PORT)):
+        if port_answers(int(CLOUD_PORT)):
             break
         time.sleep(0.2)
     else:
         console.print(f"[yellow]serving hasn't answered yet; see {SERVE_LOG}[/]")
     console.print(
-        f"[green]Serving in the background[/]: quark8s at http://localhost:{port}, Quark Cloud at {CLOUD_URL}. "
+        f"[green]Serving in the background[/]: Quark Cloud at {CLOUD_URL}. "
         f"`just kind-close` stops it; log: {SERVE_LOG}"
     )
 
@@ -1564,88 +1447,40 @@ def port_answers(port: int) -> bool:
     return False
 
 
-def open_browser_port(port: int) -> None:
-    if n := stop_serving(port):
+def open_browser_port() -> None:
+    """Quark Cloud's front door, workspace-gateway's cluster listener (it serves Quark Cloud and every Cluster's app at
+    /dp/<id>/, clusters.go), until Ctrl-C. A port-forward ends when its pod goes (kind-up restarts the gateway), so it is
+    started again. With the dev identity anyone who reaches it is signed in as you, so it stays on this machine until
+    Quark Cloud signs in with GitHub."""
+    if n := stop_serving():
         console.print(f"[dim]stopped {n} earlier serving process(es)[/]")
     listen = os.environ.get("QUARK8S_LISTEN") or "localhost"
-    addresses = listen_addresses(listen)
-    console.print(
-        f"[green]quark8s: http://localhost:{port}/quark8s/settings[/] (Chrome or Firefox; Ctrl-C stops)"
-    )
-    if listen == "all":
+    addresses = listen_addresses(listen) if cloud_sign_in() else LISTEN_ADDRESSES["localhost"]
+    console.print(f"[green]Quark Cloud: {CLOUD_URL}[/] (Ctrl-C stops)")
+    if addresses != LISTEN_ADDRESSES["localhost"]:
         console.print(
-            f"[yellow]Listening on every address: anyone who can reach port {port} is signed in as you, no login.[/]"
+            f"[yellow]Listening on every address: port {CLOUD_PORT} is open to anyone who can reach it.[/]"
         )
-        if url := os.environ.get("QUARK8S_URL"):
-            console.print(f"[dim]Other devices are sent to {url}, which must reach port {port} here.[/]")
-        else:
-            console.print(
-                "[dim]Other devices need an HTTPS address: set QUARK8S_URL, then `just kind-up`.[/]"
-            )
-    # Quark Cloud on its own port, in the background, restarted the same way: its front door, workspace-gateway's
-    # cluster listener, which serves Quark Cloud and every Cluster's app at /dp/<id>/ (clusters.go). With the dev
-    # identity anyone who reaches it is signed in as you, so it stays on this machine until a GitHub OAuth app is set.
-    cloud_addresses = addresses if cloud_sign_in() else LISTEN_ADDRESSES["localhost"]
-    cloud = subprocess.Popen(
-        ["sh", "-c", "while :; do " + " ".join(map(shlex.quote, kc("-n", "agent-system", "port-forward",
-         f"--address={cloud_addresses}", "svc/workspace-gateway-clusters", f"{CLOUD_PORT}:8090"))) + "; sleep 2; done"],
-        stdout=subprocess.DEVNULL,
-        start_new_session=True,  # its own process group, so the loop and its kubectl stop together
-    )  # fmt: skip
-    console.print(f"[green]Quark Cloud: {CLOUD_URL}[/]")
-    # A port-forward ends when its pod goes (kind-as and kind-up restart dev-sso), so it is started again.
     try:
         while True:
             subprocess.run(
-                kc("-n", "oauth2-proxy", "port-forward", f"--address={addresses}", "svc/dev-sso", f"{port}:8080"),
+                kc("-n", "agent-system", "port-forward", f"--address={addresses}", "svc/workspace-gateway-clusters",
+                   f"{CLOUD_PORT}:8090"),
                 check=False,
             )  # fmt: skip
             console.print("[dim]port-forward ended; reconnecting[/]")
             time.sleep(2)
     except KeyboardInterrupt:
         pass
-    finally:
-        os.killpg(cloud.pid, signal.SIGTERM)
 
 
 def selftest() -> None:
-    """Pure checks (no cluster, no AWS; CI runs them): every allow/deny boundary of the dev-sso identity guard."""
-    allowed = [
-        ("jane.doe@example.org", "quark8s_users,quark8s_admins"),
-        ("jane.doe@example.org", ""),
-        ("a+b_c%d-e@sub.example.org", "quark8s_profile_engineering"),
-        ("x@y.io", "a,,b"),  # empty entries are dropped, not rejected
-    ]
-    refused = [
-        ("", "g"),
-        ("no-at-sign", "g"),
-        ("x@localhost", ""),  # no dot in the domain
-        ('a"b@example.org', ""),  # would end the nginx string
-        ("a@example.org;", ""),
-        ("a b@example.org", ""),
-        ("a@example.org\nproxy_set_header X 1", ""),
-        ("a@example.org", "g;h"),
-        ("a@example.org", "g h"),
-        ("a@example.org", 'g"'),
-        ("a@example.org", "g\nh"),
-        ("a@example.org", "g{h}"),
-    ]
-    for email, groups in allowed:
-        assert valid_identity(email, groups), (email, groups)
-    for email, groups in refused:
-        assert not valid_identity(email, groups), (email, groups)
-        try:
-            identity_conf(email, groups)
-        except SystemExit:
-            pass
-        else:
-            raise AssertionError(f"identity_conf accepted {email!r} {groups!r}")
-    conf = identity_conf("jane.doe@example.org", "a,,b")
-    assert 'X-Forwarded-Email "jane.doe@example.org"' in conf and 'X-Forwarded-User "jane.doe"' in conf
-    assert 'X-Forwarded-Groups "a,b"' in conf and conf.count("proxy_set_header") == 4
-    assert 'X-Forwarded-Groups ""' in identity_conf(
-        "jane.doe@example.org", ""
-    )  # empty: nginx drops the header
+    """Pure checks (no cluster, no AWS; CI runs them): the dev identity's email, template parsing and listen addresses."""
+    for email in ("jane.doe@example.org", "a+b_c%d-e@sub.example.org", "x@y.io"):
+        assert valid_email(email), email
+    for email in ("", "no-at-sign", "x@localhost", 'a"b@example.org', "a@example.org;", "a b@example.org",
+                  "a@example.org\nX"):  # fmt: skip
+        assert not valid_email(email), email
 
     assert image_version("ARG X=1\nARG IMAGE_VERSION=0.3.11\nARG IMAGE_VERSION\n") == "0.3.11"
     for bad in ("", "ARG IMAGE_VERSION\n", "ARG IMAGE_VERSION=latest\n"):
@@ -1675,28 +1510,6 @@ def selftest() -> None:
         assert ssh_problem(mode, host) is None, (mode, host)
     for mode, host in (("", ""), ("on", "h"), ("Public", "h"), ("public", ""), ("vpn", "")):
         assert ssh_problem(mode, host), (mode, host)
-    assert https_redirect_conf("") == ""
-    redirect = https_redirect_conf("https://H.ts.net:8443")
-    assert (
-        'set $https_url "https://h.ts.net:8443";' in redirect and '$http_host = "h.ts.net:8443"' in redirect
-    )
-    assert r'"^(localhost|127\.0\.0\.1|\[::1\])$"' in redirect
-    for bad_url in (
-        "http://h",
-        "https://",
-        "https://h/x",
-        'https://h"',
-        "https://h;",
-        "https://$host",
-        "https://h\n",
-    ):
-        try:
-            https_redirect_conf(bad_url)
-        except SystemExit:
-            pass
-        else:
-            raise AssertionError(f"https_redirect_conf accepted {bad_url!r}")
-
     assert listen_addresses("localhost") == "localhost"
     assert listen_addresses("all") == "0.0.0.0,::"
     for refused_listen in ("", "All", "0.0.0.0", "localhost,0.0.0.0", "10.0.0.1"):
@@ -1775,34 +1588,24 @@ def main() -> int:
     )
     p.add_argument("--disk", type=int, default=100, help="macOS: GiB for the VM (default: %(default)s)")
     sub = p.add_subparsers(dest="cmd", required=True)
-    up = sub.add_parser("up", help="create the cluster, install Substrate and quark8s")
-    up.add_argument(
-        "--email",
-        default=saved("QUARK8S_EMAIL") or None,
-        help="identity dev-sso signs in as (default: QUARK8S_EMAIL, else the current one, else git user.email)",
+    up = sub.add_parser(
+        "up", help="create the cluster, install Substrate, the Cluster platform and Quark Cloud"
     )
+    up.add_argument("--substrate-only", action="store_true", help="only Substrate")
     up.add_argument(
-        "--groups",
-        default=saved("QUARK8S_GROUPS") or None,
-        help=f"comma-separated groups (default: QUARK8S_GROUPS, else the current ones, else {DEFAULT_GROUPS})",
-    )
-    up.add_argument("--substrate-only", action="store_true", help="skip quark8s")
-    up.add_argument(
-        "--no-migrate", action="store_true", help="leave workspaces and Cluster cores on their images"
+        "--no-migrate", action="store_true", help="leave Cluster cores and worker hosts on their images"
     )
     up.add_argument("--no-serve", action="store_true", help="don't serve in the background afterwards")
-    as_ = sub.add_parser("as", help="switch dev-sso to another identity")
-    as_.add_argument("email")
-    as_.add_argument("groups", nargs="?", default="", help="comma-separated (default: none)")
-    op = sub.add_parser("open", help=f"port-forward http://localhost:{OPEN_PORT} to dev-sso")
-    op.add_argument("--port", type=int, default=OPEN_PORT)
+    sub.add_parser("open", help=f"port-forward Quark Cloud at {CLOUD_URL}")
     sub.add_parser(
         "close", help="stop serving: the background forwards from `up`, any `open`, and their orphans"
     )
     sub.add_parser("ssh", help=f"serve SSH on port {SSH_PORT} (QUARK8S_SSH says on which address)")
-    sub.add_parser("migrate", help="move existing workspaces to the image the last `up` deployed")
+    sub.add_parser("migrate", help="move Cluster cores and worker hosts to the image the last `up` deployed")
     sub.add_parser("demo", help="counter suspend/resume gate")
-    sub.add_parser("selftest", help="pure checks of the identity guard and template parsing (CI)")
+    sub.add_parser(
+        "selftest", help="pure checks of the dev email, template parsing and listen addresses (CI)"
+    )
     down = sub.add_parser("down", help="delete the cluster and stop the VM")
     down.add_argument(
         "--all", action="store_true", help="also delete the registry and image cache (macOS: the VM)"
@@ -1821,7 +1624,7 @@ def main() -> int:
         shutil.which(tool) or sys.exit(f"{tool} not found")
 
     if a.cmd == "down":
-        stop_serving(int(OPEN_PORT))
+        stop_serving()
         st = local_docker() if LINUX else colima_status(a.profile)
         if st is not None:
             ensure_checkout()
@@ -1838,9 +1641,6 @@ def main() -> int:
             console.print(f"deleted colima profile {a.profile}")
         return 0
 
-    if a.cmd == "as":
-        switch_identity(a.email, a.groups)
-        return 0
     if a.cmd == "migrate":
         migrate()
         return 0
@@ -1848,10 +1648,10 @@ def main() -> int:
         serve_ssh()
         return 0
     if a.cmd == "open":
-        open_browser_port(a.port)
+        open_browser_port()
         return 0
     if a.cmd == "close":
-        n = stop_serving(int(OPEN_PORT))
+        n = stop_serving()
         console.print(f"stopped {n} serving process(es)" if n else "nothing was serving")
         return 0
 
@@ -1870,18 +1670,16 @@ def main() -> int:
         if a.substrate_only:
             console.print(f"[green]Substrate is up on {CONTEXT}[/]; `just kind-demo` checks it")
             return 0
-        deploy_quark8s(env, a.email, a.groups)
+        deploy_quark8s(env)
         deploy_cloud(env)
         prune_images(env)
         if not a.no_migrate and outdated_workspaces():
             migrate()
-        console.print(f"[green]quark8s is up on {CONTEXT}[/]")
+        console.print(f"[green]Quark Cloud and its Clusters are up on {CONTEXT}[/]")
         if a.no_serve:
-            console.print(
-                f"`just kind-open` serves it at http://localhost:{OPEN_PORT}, and Quark Cloud at {CLOUD_URL}"
-            )
+            console.print(f"`just kind-open` serves Quark Cloud at {CLOUD_URL}")
         else:
-            serve_in_background(int(OPEN_PORT))
+            serve_in_background()
     elif a.cmd == "demo":
         if not cluster_exists(env):
             sys.exit(

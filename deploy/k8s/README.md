@@ -9,25 +9,26 @@ You can try quark8s locally without AWS, a registry login, or a GitHub App. Inst
 - **Linux:** it runs in the local Docker. By default pods get all but 2 of the host's CPUs and half its memory; change that in `just install`, and `just kind-up` resizes the live cluster.
 - **macOS:** it needs Colima and runs in its own VM (profile `quark8s-kind`, 8 CPU / 16 GiB, created on first run), so the default Colima VM and its containers are untouched.
 
-Your current Docker and kubectl contexts are restored afterwards. Use `kubectl --context kind-quark8s` to inspect the cluster.
+Your current Docker and kubectl contexts are restored afterwards. Use `kubectl --context kind-quark` to inspect the cluster.
+
+In the Quark repo, kind runs Quark Cloud and its Quark Clusters, not quark8s's own per-person workspaces: there is no SSO stand-in in front of the gateway's workspace listener, so nothing reaches it. Clusters use the same platform (Substrate actors, snapshots, the egress gateway, the gateway's cluster listener, moto).
 
 ```sh
 just install                    # asks for your settings, saves them in .env, and offers to run kind-up
-just kind-up                    # creates the cluster and builds workspace images from this checkout
+just kind-up                    # creates or updates the cluster, Quark Cloud and the Cluster platform, and serves Quark Cloud
 just kind-up-all                # kind-up plus every optional add-on (today: kind-monitoring; needs helm)
-just kind-open                  # http://localhost:8080/quark8s/settings (Chrome or Firefox), until Ctrl-C
-just kind-as jane@example.com quark8s_users   # until the next kind-up, sign every browser in as someone else (here: not an admin)
-just kind-ssh                   # optional: SSH to workspaces, once QUARK8S_SSH is set (`just install`) and kind-up has run
-just kind-monitoring            # optional, needs helm: Prometheus, for /quark8s/admin/resources
-just kind-migrate               # after an image change and kind-up: move existing workspaces to the new image
+just kind-open                  # serve Quark Cloud at http://quark.localhost:8091 in the foreground, until Ctrl-C
+just kind-close                 # stop serving
+just kind-monitoring            # optional, needs helm: Prometheus
+just kind-migrate               # after an image change and kind-up: move Cluster cores to the new image (kind-up does it too)
 just kind-down                  # delete the cluster (macOS: stop the VM); `just kind-down all` deletes the cached images too
 ```
 
-Open the settings URL, accept the first-visit notice, then choose **Create my workspace**. When it is ready, choose **Open** to pair the browser with Quark. Kind uses a fixed local identity. Keep this endpoint private.
+Open Quark Cloud, sign in (with the dev identity until `just kind-cloud-github-app` registers a GitHub App), and create a Cluster from the console. Keep this endpoint private.
 
 - **Settings.** `just install` saves them in `.env` (not in git); re-run it to change them. [.env-template](.env-template) lists them all.
-- **Personas.** Which tools a workspace has, by group: [docs/personas.md](docs/personas.md).
-- **Identity.** `dev-sso` (k8s/kind/base/dev-sso.yaml), an nginx in namespace `oauth2-proxy`, stands in for oauth2-proxy: it overwrites `X-Forwarded-Email`, `-User` and `-Groups` with the identity you gave (`QUARK8S_EMAIL` and `QUARK8S_GROUPS` in `.env`). There is no login and no ID token; the gateway's ID token check is in shadow mode, so it only logs `no Authorization header`. dev-sso exists only under `k8s/kind/`.
+- **Personas.** Still loaded, because the gateway won't start without its default one, but no workspace is made from them on kind: [docs/personas.md](docs/personas.md).
+- **Identity.** Quark Cloud's: GitHub once its app is registered, else a dev identity from `QUARK_CLOUD_DEV_LOGIN` or the local part of `QUARK8S_EMAIL` (or git's user.email).
 - **What's real.** Substrate (kind profile: bundled Postgres, rustfs for snapshots, gVisor without KVM, from the released `ghcr.io/agent-substrate/substrate` images), the gateway built from this checkout, its NetworkPolicy, the `base` and `engineering` personas, idle and eviction suspend. The router allowlist and credential provider match eks-quark8s-1 (`scripts/install_substrate.py`), so identities match EKS.
 - **What's faked or smaller.** moto stands in for DynamoDB, KMS and Secrets Manager. Its state is in memory: when its pod restarts (a Docker or VM restart included), the gateway forgets every workspace, so delete the cluster (`just kind-down`) rather than reuse it. One worker; two workspaces of 2 CPU / 4 GiB (`WORKSPACE_CAP=2`). Kind builds workspace images from this checkout and pins them by digest in its local registry. Set `QUARK8S_IMAGES` to use already published images, or clear it to return to local builds.
 - **Not here.** The EKS deployment adds the `bedrock-users` persona, the Bedrock proxy, and the edge gateway.
@@ -70,7 +71,7 @@ flowchart LR
 | [k8s/substrate/](k8s/substrate/README.md)                                             | Substrate installation and AWS integration                                                                     |
 | [infra/terraform/envs/eks-quark8s-1/](infra/terraform/envs/eks-quark8s-1/)                            | Managed AWS (`eks-quark8s-1`) infrastructure                                                                                       |
 | [scripts/workspace.py](scripts/workspace.py)                                          | Workspace lifecycle and local access                                                                           |
-| [scripts/kind.py](scripts/kind.py), [k8s/kind/](k8s/kind/)                            | quark8s on a local kind cluster without SSO (`just kind-up`, `kind-open`, `kind-as`, `kind-down`)                |
+| [scripts/kind.py](scripts/kind.py), [k8s/kind/](k8s/kind/)                            | Quark Cloud and its Clusters on a local kind cluster (`just kind-up`, `kind-open`, `kind-close`, `kind-down`)   |
 
 ## Common commands
 
