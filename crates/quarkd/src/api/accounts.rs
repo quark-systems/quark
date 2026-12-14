@@ -34,8 +34,10 @@ fn owner_of(c: &Claims) -> quark_systems::AccountOwner {
 
 /// On a Quark Cluster an agent sign-in is only ever its owner's: they
 /// alone change it. Admins choose which agents are available (the org's
-/// agent policies); they don't add or change anyone's sign-in. Off a
-/// Cluster (no token) the person changes any on their own machine.
+/// agent policies); they don't add or change anyone's sign-in. What no one
+/// added (the Cluster's built-in logins, and any from before sign-ins had
+/// owners) is the Cluster's, which its admins look after. Off a Cluster (no
+/// token) the person changes any on their own machine.
 async fn ensure_may_change(
     state: &AppState,
     claims: Option<&Claims>,
@@ -43,14 +45,24 @@ async fn ensure_may_change(
 ) -> Result<(), ApiError> {
     let Some(c) = claims else { return Ok(()) };
     let account = state.accounts.get(id).await?;
-    if account.owner.as_ref().is_some_and(|o| o.user_id == c.sub) {
+    if may_change(&account, c) {
         return Ok(());
+    }
+    if !visible_to(&account, Some(c)) {
+        return Err(ApiError::not_found());
     }
     Err(ApiError::new(
         StatusCode::FORBIDDEN,
         "not_your_account",
-        "only the person who added this sign-in can change it",
+        "only the person who added this sign-in can change it; the Cluster's own, its admins",
     ))
+}
+
+fn may_change(a: &Account, c: &Claims) -> bool {
+    match &a.owner {
+        Some(o) => o.user_id == c.sub,
+        None => c.role == Some(quark_auth::Role::Admin),
+    }
 }
 
 /// Refuse what the org's agent policies don't allow ([`crate::agent_policies`]).
@@ -277,9 +289,11 @@ pub async fn delete(
 pub async fn keychain_grant(
     State(state): State<AppState>,
     Extension(rt): Extension<Arc<DaemonRuntime>>,
+    claims: Option<Extension<Claims>>,
     Path(id): Path<String>,
 ) -> Result<Json<Account>, ApiError> {
     ensure_keychain(&rt)?;
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     Ok(Json(state.accounts.grant_keychain(&id).await?))
 }
 
@@ -422,9 +436,11 @@ pub async fn clear_host_token(
 )]
 pub async fn plan(
     State(state): State<AppState>,
+    claims: Option<Extension<Claims>>,
     Path(id): Path<String>,
     Json(input): Json<PlanAccountChange>,
 ) -> Result<Json<AccountChangePlan>, ApiError> {
+    ensure_may_change(&state, claims.as_deref(), &id).await?;
     Ok(Json(gather(&state, &id, input.action).await?.1))
 }
 
@@ -799,5 +815,17 @@ mod tests {
         // The Cluster's own logins, which nobody added, and any on a Mac.
         assert!(visible_to(&account(None), Some(&dana)));
         assert!(visible_to(&account(Some("usr_dana")), None));
+    }
+
+    #[test]
+    fn the_clusters_own_sign_ins_are_its_admins_to_look_after() {
+        let dana = claims("usr_dana", "member");
+        let admin = claims("usr_admin", "admin");
+        // Someone's own: only them, admins included.
+        assert!(may_change(&account(Some("usr_dana")), &dana));
+        assert!(!may_change(&account(Some("usr_dana")), &admin));
+        // No one's (built in, or from before owners): its admins.
+        assert!(may_change(&account(None), &admin));
+        assert!(!may_change(&account(None), &dana));
     }
 }
