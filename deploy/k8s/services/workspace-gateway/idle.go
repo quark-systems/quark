@@ -155,6 +155,8 @@ type idleWorkspace struct {
 	// Cluster: a Quark Cluster's core (CLUSTER#<dp>, clusters.go; User is the data plane id). Quark Cloud signs its
 	// people in, so the SSO freshness gate and the SSH key push don't apply.
 	Cluster bool
+	// Seen: when someone last used the Cluster's app (idle_seen, clusters.go activePath). Activity, like a Quark event.
+	Seen time.Time
 }
 
 type idleActors interface {
@@ -325,7 +327,7 @@ func (c *idleController) checkRunning(ctx context.Context, w idleWorkspace, b be
 	if b.InFlight > 0 && now.Sub(b.Last) < staleInFlight {
 		return // mid-turn: a suspend would cut the Bedrock stream
 	}
-	quiet := later(w.AwakeSince, b.Last)
+	quiet := later(later(w.AwakeSince, b.Last), w.Seen)
 	if now.Sub(quiet) < timeout {
 		return // decided without probing the workspace
 	}
@@ -533,7 +535,7 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
-		"idle_wake_at", "evict_suspended", "sso_seen")
+		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -548,7 +550,7 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 				if dataPlaneID.MatchString(dp) {
 					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
 						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
-						Evicted: unix(it, "evict_suspended"), Cluster: true})
+						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen")})
 				}
 				continue
 			}
@@ -638,6 +640,11 @@ func (d *ddbIdleStore) update(ctx context.Context, pk, expr string, vals map[str
 
 func (d *ddbIdleStore) MarkAwake(ctx context.Context, pk string, since time.Time) error {
 	return d.update(ctx, pk, "SET idle_awake_since = :t REMOVE idle_wake_at", map[string]types.AttributeValue{":t": n(since.Unix())})
+}
+
+// Seen records that someone is using Cluster dp's app (clusters.go activePath).
+func (d *ddbIdleStore) Seen(ctx context.Context, dp string, at time.Time) error {
+	return d.update(ctx, "CLUSTER#"+dp, "SET idle_seen = :t", map[string]types.AttributeValue{":t": n(at.Unix())})
 }
 
 func (d *ddbIdleStore) MarkAsleep(ctx context.Context, pk string) error {

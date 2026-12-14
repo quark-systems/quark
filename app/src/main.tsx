@@ -9,6 +9,7 @@ import { initTheme } from "./theme";
 import { initRemote } from "./remote";
 import { initConnections, reportConnectionState } from "./connections";
 import { connectionKind } from "./api/client";
+import { startActivityPings } from "./activity";
 
 initTheme();
 initRemote();
@@ -22,6 +23,7 @@ subscribe(() => {
   else if (s.connected) reportConnectionState({ asleep: false, last_error: null, ...(signIn ? { signed_in: true } : {}) });
 });
 void start();
+startActivityPings();
 // Automation handle for the end-to-end tests.
 (window as any).__quark = { getState, terminalText };
 createRoot(document.getElementById("root")!).render(<App />);

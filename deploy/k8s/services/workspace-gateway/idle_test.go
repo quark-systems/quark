@@ -568,3 +568,38 @@ func TestDDBIdleStoreFindsQuarkClusters(t *testing.T) {
 		t.Fatalf("mark awake %+v", u)
 	}
 }
+
+// Someone using the Cluster's app (idle_seen) keeps it awake past its timeout, as a Quark event would.
+func TestIdleKeepsAClusterAwakeWhileItsAppIsInUse(t *testing.T) {
+	w := idleWorkspace{Key: "CLUSTER#dp_abc", User: "dp_abc", Ref: clusterRef("dp_abc"), Status: statusReady,
+		Timeout: 10 * time.Minute, Cluster: true, AwakeSince: ago(time.Hour), Seen: ago(2 * time.Minute)}
+	c, ac, st, _ := idleSetup(w, ateapi.ActorState_ACTOR_STATE_RUNNING, quarkActivity{LastActivity: ago(time.Hour).Unix()}, nil)
+	c.tick(context.Background())
+	if len(ac.calls) != 0 || len(st.calls) != 0 {
+		t.Fatalf("in use 2 minutes ago: actors %v store %v", ac.calls, st.calls)
+	}
+	st.ws[0].Seen = ago(15 * time.Minute)
+	c.tick(context.Background())
+	if !slices.Equal(ac.calls, []string{"probe", "suspend"}) {
+		t.Fatalf("last used 15 minutes ago: actors %v", ac.calls)
+	}
+}
+
+func TestDDBIdleStoreReadsAndWritesClusterUse(t *testing.T) {
+	f := &fakeIdleDDB{scan: []map[string]types.AttributeValue{
+		{"pk": s("CLUSTER#dp_abc"), "key_ct": s("x"), "idle_seen": n(idleNow.Unix())},
+	}}
+	d := &ddbIdleStore{ddb: f, users: "users", now: func() time.Time { return idleNow }}
+	ws, err := d.Workspaces(context.Background())
+	if err != nil || len(ws) != 1 || !ws[0].Seen.Equal(idleNow) {
+		t.Fatalf("workspaces %+v %v", ws, err)
+	}
+	if err := d.Seen(context.Background(), "dp_abc", idleNow); err != nil {
+		t.Fatal(err)
+	}
+	u := f.updates[len(f.updates)-1]
+	if str(u.Key, "pk") != "CLUSTER#dp_abc" || aws.ToString(u.UpdateExpression) != "SET idle_seen = :t" ||
+		aws.ToString(u.ConditionExpression) != "attribute_exists(pk)" {
+		t.Fatalf("seen %+v", u)
+	}
+}

@@ -277,9 +277,10 @@ func main() {
 		g.idle = &idle
 	}
 	host, _ := os.Hostname()
+	idleStore := &ddbIdleStore{ddb: dynamodb.NewFromConfig(cfg), users: users, realtime: rt, now: time.Now,
+		clusterTimeout: clusterIdle}
 	ctl := &idleController{cfg: idle, actors: forgetOnSuspend{prov, g}, log: g.log, holder: host, now: time.Now,
-		store: &ddbIdleStore{ddb: dynamodb.NewFromConfig(cfg), users: users, realtime: rt, now: time.Now,
-			clusterTimeout: clusterIdle}}
+		store: idleStore}
 	if g.sshKeys != nil && g.sshMode != sshDisabled {
 		ctl.onAwake = g.pushSSHKeysOnWake
 	}
@@ -303,6 +304,7 @@ func main() {
 		keys := &awsClusterKeys{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
+		cl.active = idleStore
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		hosts, err1 := strconv.Atoi(env("CLUSTER_WORKER_HOSTS", "1"))
 		idle, err2 := strconv.Atoi(env("CLUSTER_WORKER_IDLE_MINUTES", "0"))
