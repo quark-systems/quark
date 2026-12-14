@@ -171,7 +171,7 @@ function Agreement({ org, admin, item, runtime, given, loaded, accepted }: {
       {!given && !admin && <span className="small ink-3">An admin accepts it for the org. Until then, {item.name} asks on each new machine.</span>}
       {!given && admin && !text && (
         runtime
-          ? <div className="c-row"><Button disabled={busy} onClick={read}>{busy ? "Loading…" : `Read the ${item.title}`}</Button><span className="small ink-3">Its text comes from {item.name} as installed in your runtime.</span></div>
+          ? <div className="c-row"><Button disabled={busy} onClick={read}>{busy ? "Waking your runtime…" : `Read the ${item.title}`}</Button><span className="small ink-3">Its text comes from {item.name} as installed in your runtime.</span></div>
           : <span className="small ink-3">To read it, start your runtime first: New project on Projects starts it.</span>
       )}
       {!given && admin && text && (
