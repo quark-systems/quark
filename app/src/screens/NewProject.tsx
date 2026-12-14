@@ -70,9 +70,13 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
 
   // The Project's agent config runs its coordinator, so only coordinator-capable harnesses fit.
   const options = useMemo(() => (harnesses ?? []).filter((h) => h.roles.includes("coordinator")), [harnesses]);
+  // Until you pick one, the agent is chosen for you: on a Cluster, one you've already signed in to first.
+  const [harnessChosen, setHarnessChosen] = useState(false);
   useEffect(() => {
-    if (!harness) setHarness((options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
-  }, [options, harness]);
+    if (harnessChosen) return;
+    const mine = onCluster() ? options.find((h) => h.install.installed && accounts.some((a) => a.harness === h.id && !a.default && a.launchable)) : undefined;
+    setHarness((mine ?? options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
+  }, [options, accounts, harnessChosen]);
   const current = options.find((h) => h.id === harness);
   useEffect(() => { setModel(""); setEffort(""); setPool(""); setIssues([]); }, [harness]);
   const pools = useMemo(() => poolsFor(accounts, harness), [accounts, harness]);
@@ -183,7 +187,7 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
             ) : (
               <Field group label="Agent" hint={agentHints.filter(Boolean)} error={agentErrors.filter(Boolean)}>
                 <ControlRow>
-                  <Select value={harness} onValueChange={setHarness} aria-label="Harness" disabled={!harnesses}>
+                  <Select value={harness} onValueChange={(v) => { setHarnessChosen(true); setHarness(v); }} aria-label="Harness" disabled={!harnesses}>
                     {!harnesses && <option>Loading…</option>}
                     {options.map((h) => (
                       <option key={h.id} value={h.id} disabled={!h.install.installed}>

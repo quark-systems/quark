@@ -76,6 +76,7 @@ export function RepoPicker({ value, onChange, localFolders = true }: {
       setRepos([]);
       setLoadError(e instanceof NotAvailable ? (localFolders ? "this daemon does not list GitHub repositories yet" : "Quark can't list them here yet")
         : e instanceof ApiError && e.code === "forge_unavailable" ? (localFolders ? "gh is not installed where the daemon runs" : "GitHub isn't connected yet")
+        : e instanceof ApiError && e.code === "forge_failed" && !localFolders && /\b40[13]\b/.test(e.message) ? "your org hasn't linked GitHub yet; an admin links it in Quark Cloud's console"
         : e instanceof Error ? e.message : String(e));
     });
   };
