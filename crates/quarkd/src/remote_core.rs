@@ -576,8 +576,9 @@ impl Core {
         &self.issuer
     }
 
-    /// One heartbeat to the control plane.
-    pub async fn heartbeat(&self, nodes: i32) -> anyhow::Result<()> {
+    /// One heartbeat to the control plane, with the Projects this runtime
+    /// holds, for Quark Cloud's console to list (never their contents).
+    pub async fn heartbeat(&self, nodes: i32, projects: &[ProjectSummary]) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
             self.cfg.control_plane.trim_end_matches('/'),
@@ -597,6 +598,7 @@ impl Core {
                 "version": self.info.version,
                 "epoch": self.info.epoch as i64,
                 "nodes": nodes,
+                "projects": projects,
             }))
             .send()
             .await?
@@ -605,15 +607,45 @@ impl Core {
     }
 
     /// Heartbeat every minute until dropped.
-    pub fn spawn_heartbeats(self: Arc<Self>) -> tokio::task::JoinHandle<()> {
+    pub fn spawn_heartbeats(
+        self: Arc<Self>,
+        store: Arc<crate::store::Store>,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
-                if let Err(e) = self.heartbeat(0).await {
+                let s = store.clone();
+                let projects = match tokio::task::spawn_blocking(move || s.list_projects()).await {
+                    Ok(Ok(p)) => p.iter().map(ProjectSummary::of).collect(),
+                    _ => Vec::new(),
+                };
+                if let Err(e) = self.heartbeat(0, &projects).await {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
             }
         })
+    }
+}
+
+/// A Project as the heartbeat tells Quark Cloud of it: what its console lists.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ProjectSummary {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub repos: usize,
+    pub updated_at: String,
+}
+
+impl ProjectSummary {
+    pub fn of(p: &quark_systems::Project) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            status: p.status.as_str().into(),
+            repos: p.repos.len(),
+            updated_at: p.updated_at.clone(),
+        }
     }
 }
 

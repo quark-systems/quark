@@ -409,17 +409,19 @@ async fn open_org(
     if own.iter().any(|d| d.status == "failed") {
         return Ok(pages::could_not_start(&org.id).into_response());
     }
-    // None of their own: the org's projects are on its Projects page.
-    if !planes.is_empty() {
-        return Ok(Redirect::to(&format!("/console/?org={}", org.id)).into_response());
-    }
-    if org.role != quark_auth::Role::Admin {
+    // None of their own. A viewer starts nothing: the org's projects are on
+    // its Projects page.
+    if org.role == quark_auth::Role::Viewer {
+        if !planes.is_empty() {
+            return Ok(Redirect::to(&format!("/console/?org={}", org.id)).into_response());
+        }
         return Ok(pages::nothing_yet(&org.name).into_response());
     }
     if app.clusters.is_none() {
         return Ok(pages::not_ready().into_response());
     }
-    start_cluster(app, &org.id, &org.name, user_id).await?;
+    // Everyone else gets their own runtime, which holds all their projects.
+    start_cluster(app, &org.id, &runtime_name(user), user_id).await?;
     Ok(starting(user).into_response())
 }
 
@@ -430,6 +432,11 @@ fn mine(d: &DataPlane, user_id: &str, org: &crate::db::Org) -> bool {
         Some(by) => by == user_id,
         None => org.role == quark_auth::Role::Admin,
     }
+}
+
+/// What a person's runtime is called: theirs, by name.
+pub fn runtime_name(user: &crate::db::User) -> String {
+    api::clamp(&format!("{}'s runtime", user.name.trim()), 100)
 }
 
 fn who(user: &crate::db::User) -> &str {
@@ -534,7 +541,11 @@ pub async fn start_again(
         app.db.delete_data_plane(&dp.id).await?;
     }
     if app.clusters.is_some() {
-        start_cluster(&app, &org.id, &org.name, &user_id).await?;
+        let name = match app.db.user(&user_id).await? {
+            Some(u) => runtime_name(&u),
+            None => org.name.clone(),
+        };
+        start_cluster(&app, &org.id, &name, &user_id).await?;
     }
     Ok(Redirect::to(&back).into_response())
 }

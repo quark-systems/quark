@@ -410,8 +410,19 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         secrets.services(),
         vec![remote_core::KEY_SERVICE.to_string()]
     );
-    core.heartbeat(2).await.unwrap();
+    let selah = remote_core::ProjectSummary {
+        id: "prj_1".into(),
+        name: "Selah".into(),
+        status: "ready".into(),
+        repos: 2,
+        updated_at: "2026-12-14T00:00:00Z".into(),
+    };
+    core.heartbeat(2, std::slice::from_ref(&selah))
+        .await
+        .unwrap();
     let beat = cp.beats.lock().unwrap()[0].clone();
+    assert_eq!(beat["projects"][0]["name"], "Selah");
+    assert_eq!(beat["projects"][0]["repos"], 2);
     assert_eq!(beat["epoch"], 1);
     assert_eq!(beat["nodes"], 2);
     assert_eq!(beat["address"], "https://core.test/dp_1");
@@ -421,7 +432,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         .await
         .unwrap();
     assert_eq!(again.info.epoch, 2);
-    again.heartbeat(0).await.unwrap();
+    again.heartbeat(0, &[]).await.unwrap();
     assert_eq!(cp.beats.lock().unwrap().len(), 2);
 
     // A fresh home with no code can't start.

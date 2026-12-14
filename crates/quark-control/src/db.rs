@@ -50,6 +50,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "011_person_agents",
         include_str!("../migrations/011_person_agents.sql"),
     ),
+    (
+        "012_runtime_projects",
+        include_str!("../migrations/012_runtime_projects.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1410,6 +1414,25 @@ impl Db {
             &[&id, &beat.address, &beat.version, &beat.epoch, &beat.nodes],
         )
         .await?;
+        if let Some(projects) = &beat.projects {
+            let ids: Vec<&str> = projects.iter().map(|p| p.id.as_str()).collect();
+            tx.execute(
+                "DELETE FROM runtime_projects WHERE data_plane_id = $1 AND NOT (project_id = ANY($2))",
+                &[&id, &ids],
+            )
+            .await?;
+            for p in projects {
+                tx.execute(
+                    "INSERT INTO runtime_projects (data_plane_id, project_id, name, status, repos, updated_at)
+                     SELECT $1, $2, $3, $4, $5, $6 FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id, project_id) DO UPDATE
+                        SET name = EXCLUDED.name, status = EXCLUDED.status, repos = EXCLUDED.repos,
+                            updated_at = EXCLUDED.updated_at",
+                    &[&id, &p.id, &p.name, &p.status, &p.repos, &p.updated_at],
+                )
+                .await?;
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -1423,6 +1446,32 @@ impl Db {
         }
         tx.commit().await?;
         Ok(())
+    }
+
+    /// The org's Quark projects, each with its runtime and owner, by name.
+    pub async fn org_projects(&self, org_id: &str) -> anyhow::Result<Vec<OrgProject>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT p.project_id, p.name, p.status, p.repos, p.updated_at, d.id, d.created_by
+                   FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                  WHERE d.org_id = $1
+                  ORDER BY lower(p.name), p.project_id",
+                &[&org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| OrgProject {
+                id: r.get(0),
+                name: r.get(1),
+                status: r.get(2),
+                repos: r.get(3),
+                updated_at: r.get(4),
+                runtime: r.get(5),
+                owner: r.get(6),
+            })
+            .collect())
     }
 
     /// Each of the org's Clusters' awake seconds by UTC day, from `from` on.
@@ -1664,6 +1713,33 @@ pub struct Heartbeat {
     pub version: Option<String>,
     pub epoch: Option<i64>,
     pub nodes: Option<i32>,
+    /// The Quark projects in the runtime; `None` from a core too old to say.
+    #[serde(default)]
+    pub projects: Option<Vec<ReportedProject>>,
+}
+
+/// A Quark project as its runtime's core reports it.
+#[derive(Debug, Clone, serde::Deserialize, Serialize, PartialEq, Eq)]
+pub struct ReportedProject {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    #[serde(default)]
+    pub repos: i32,
+    pub updated_at: String,
+}
+
+/// A Quark project of an org, with the runtime it lives in.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgProject {
+    pub id: String,
+    pub name: String,
+    pub status: String,
+    pub repos: i32,
+    pub updated_at: String,
+    pub runtime: String,
+    /// Who owns the runtime, and so the project.
+    pub owner: Option<String>,
 }
 
 #[cfg(test)]

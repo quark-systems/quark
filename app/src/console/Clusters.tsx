@@ -1,10 +1,11 @@
-// Console: Projects and system health. Every Project of the org (each its own runtime on the Quark
-// Cluster) with its state from Quark Cloud's record and from the Quark Cluster right now, the health
-// of the pieces Quark Cloud can see, and what needs attention. Any member starts a Project; its
-// owner and admins put it to sleep, upgrade it and delete it.
+// Console: Projects and system health. Every Quark project of the org (Selah, say), as the runtime
+// it lives in last reported it, with its owner; then the runtimes themselves, with their state from
+// Quark Cloud's record and from the Quark Cluster right now, the health of the pieces Quark Cloud can
+// see, and what needs attention. A runtime is its owner's alone: only they open its projects. Its
+// owner and admins put a runtime to sleep, upgrade it and delete it.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../ui/Icon";
-import { api, timed, type CloudCluster, type CloudOrg, type Fleet, type OrgMember, type Usage } from "./api";
+import { api, timed, type CloudCluster, type CloudOrg, type Fleet, type OrgMember, type OrgProject, type Usage } from "./api";
 import { clusterRow, hours, matches, summary, type Filter } from "./model";
 import { Button, Dot, FilterChip, StatePill, type DotStatus } from "./parts";
 
@@ -14,8 +15,16 @@ const FILTERS: { id: Filter; label: string }[] = [
   { id: "all", label: "All" }, { id: "running", label: "Running" }, { id: "asleep", label: "Asleep" }, { id: "attention", label: "Needs attention" },
 ];
 
-export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; href: (id: string) => string; open: (id: string) => void }) {
+/**
+ * `projects`: the Projects page, the org's Quark projects and New project, which opens the Quark app's
+ * new-project flow in your runtime (starting it first if you have none: one per person per org).
+ * `runtimes`: the runtimes themselves with system health, for admins in Settings.
+ */
+export function Clusters({ org, me, myName, href, open, view = "projects" }: {
+  org: CloudOrg; me: string; myName?: string; href: (id: string) => string; open: (id: string) => void; view?: "projects" | "runtimes";
+}) {
   const [list, setList] = useState<CloudCluster[] | null>(null);
+  const [projects, setProjects] = useState<OrgProject[] | null>(null);
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [fleet, setFleet] = useState<Fleet | null>(null);
   const [usage, setUsage] = useState<Usage | null>(null);
@@ -24,8 +33,7 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
   const [busy, setBusy] = useState(false);
   const [filter, setFilter] = useState<Filter>("all");
   const [query, setQuery] = useState("");
-  const [making, setMaking] = useState(false);
-  const [name, setName] = useState("");
+  const [starting, setStarting] = useState(false);
   const [now, setNow] = useState(Date.now());
   const admin = org.role === "admin";
   const canStart = org.role !== "viewer";
@@ -36,6 +44,7 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
       .then(({ value, ms }) => { setList(value); setMs(ms); setErr(null); setNow(Date.now()); })
       .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
     api.members(org.id).then(setMembers).catch(() => {});
+    api.projects(org.id).then(setProjects).catch(() => setProjects([]));
     api.fleet(org.id).then(setFleet).catch(() => setFleet({ reachable: false, clusters: {} }));
     api.usage(org.id).then(setUsage).catch(() => {});
   }, [org.id]);
@@ -47,6 +56,9 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
 
   const rows = useMemo(() => (list ?? []).map((c) => clusterRow(c, fleet?.clusters[c.id], members, now)), [list, fleet, members, now]);
   const shown = rows.filter((r) => matches(r, filter, query));
+  const nameOf = (id: string | null) => members.find((m) => m.user.id === id)?.user.name ?? "—";
+  const q = query.trim().toLowerCase();
+  const shownProjects = (projects ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || nameOf(p.owner).toLowerCase().includes(q));
   const count = (f: Filter) => rows.filter((r) => matches(r, f, "")).length;
   const awake = (list ?? []).filter((c) => c.status === "active").length;
 
@@ -64,46 +76,59 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
     setBusy(true);
     try { await f(); load(); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
   };
-  const create = (e: React.FormEvent) => {
-    e.preventDefault();
-    const n = name.trim();
-    if (!n) return;
-    void act(async () => { await api.createCluster(org.id, n); setMaking(false); setName(""); });
+  // Your runtime in this org, which holds all your projects.
+  const mine = (list ?? []).find((c) => c.created_by === me);
+  const newProject = () => {
+    if (mine?.status === "active") { location.assign(`/dp/${encodeURIComponent(mine.id)}/#/new`); return; }
+    if (mine) { setStarting(true); return; }
+    void act(async () => { await api.createCluster(org.id, `${myName ?? "Your"}'s runtime`); setStarting(true); });
   };
+  // Once your runtime is up, New project goes on to it.
+  useEffect(() => {
+    if (starting && mine?.status === "active") location.assign(`/dp/${encodeURIComponent(mine.id)}/#/new`);
+  }, [starting, mine?.status, mine?.id]);
+  useEffect(() => {
+    if (!starting) return;
+    const t = setInterval(load, 3000);
+    return () => clearInterval(t);
+  }, [starting, load]);
   const remove = (id: string, n: string) => {
-    if (window.confirm(`Delete ${n}? Its files, tasks and history are deleted with it. This can't be undone.`)) void act(() => api.deleteCluster(org.id, id));
+    if (window.confirm(`Delete ${n}? Every project in it, with its files, tasks and history, is deleted with it. This can't be undone.`)) void act(() => api.deleteCluster(org.id, id));
   };
 
   return (
     <>
-      <header className="c-head">
-        <h1 className="title">Projects</h1>
-        {list && <span className="ink-3" data-testid="cluster-summary">{summary(rows)}</span>}
-        {canStart && (
-          <div className="actions">
-            {admin && rows.some((r) => r.outdated) && (
-              <Button disabled={busy} onClick={() => {
-                const old = rows.filter((r) => r.outdated);
-                if (window.confirm(`Upgrade ${old.length} project${old.length === 1 ? "" : "s"} to the newest image? Each goes to sleep (anything running stops) and wakes on its next use with its files and tasks.`))
-                  void act(() => Promise.all(old.map((r) => api.upgradeCluster(org.id, r.id))));
-              }}>Upgrade all</Button>
-            )}
-            <Button variant="primary" onClick={() => setMaking(true)} disabled={busy}>New project</Button>
-          </div>
-        )}
-      </header>
-      {making && (
-        <form className="c-card" onSubmit={create} aria-label="New project">
-          <span className="heading">New project</span>
-          <div className="c-row">
-            <input className="c-field" style={{ width: 280 }} autoFocus aria-label="Name" placeholder="checkout-service" value={name} onChange={(e) => setName(e.target.value)} />
-            <Button variant="primary" type="submit" disabled={busy || !name.trim()}>Start project</Button>
-            <Button variant="ghost" onClick={() => { setMaking(false); setName(""); }}>Cancel</Button>
-          </div>
-          <span className="small ink-3">You own it. It gets a runtime of its own, uses the org's GitHub installation and agents, and starts in a minute or two; open it to choose its repositories.</span>
-        </form>
+      {view === "projects" && (
+        <header className="c-head">
+          <h1 className="title">Projects</h1>
+          {projects && <span className="ink-3" data-testid="project-summary">{projects.length} project{projects.length === 1 ? "" : "s"}</span>}
+          {canStart && (
+            <div className="actions">
+              <Button variant="primary" onClick={newProject} disabled={busy || starting || !list}>New project</Button>
+            </div>
+          )}
+        </header>
       )}
-      <section aria-label="System health" className="c-tiles">
+      {view === "projects" && starting && mine?.status !== "active" && (
+        <div className="c-note" role="status">
+          {mine?.status === "failed"
+            ? "Your runtime couldn't start. An admin can see why in Settings; delete it there and try New project again."
+            : "Starting your runtime, which holds all your projects. It takes a minute or two; the new project opens when it's ready."}
+        </div>
+      )}
+      {view === "runtimes" && (
+        <div className="c-row" style={{ justifyContent: "space-between" }}>
+          {list && <span className="ink-3" data-testid="cluster-summary">{summary(rows)}</span>}
+          {admin && rows.some((r) => r.outdated) && (
+            <Button disabled={busy} onClick={() => {
+              const old = rows.filter((r) => r.outdated);
+              if (window.confirm(`Upgrade ${old.length} runtime${old.length === 1 ? "" : "s"} to the newest image? Each goes to sleep (anything running stops) and wakes on its next use with its files and tasks.`))
+                void act(() => Promise.all(old.map((r) => api.upgradeCluster(org.id, r.id))));
+            }}>Upgrade all</Button>
+          )}
+        </div>
+      )}
+      {view === "runtimes" && <section aria-label="System health" className="c-tiles">
         {tiles.map((t) => (
           <div className="c-tile" key={t.name}>
             <div className="top"><Dot status={t.dot} /><span className="label">{t.name}</span></div>
@@ -111,16 +136,43 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
             <span className="small ink-3">{t.note}</span>
           </div>
         ))}
-      </section>
+      </section>}
       <div className="c-bar">
-        <label className="c-search"><Icon name="search" size={14} /><input type="search" aria-label="Find a project" placeholder="Find a project or owner" value={query} onChange={(e) => setQuery(e.target.value)} /></label>
-        {FILTERS.map((f) => <FilterChip key={f.id} label={f.label} count={count(f.id)} selected={filter === f.id} onClick={() => setFilter(f.id)} />)}
+        <label className="c-search"><Icon name="search" size={14} /><input type="search" aria-label={view === "projects" ? "Find a project" : "Find a runtime"} placeholder={view === "projects" ? "Find a project or owner" : "Find a runtime or owner"} value={query} onChange={(e) => setQuery(e.target.value)} /></label>
+        {view === "runtimes" && FILTERS.map((f) => <FilterChip key={f.id} label={f.label} count={count(f.id)} selected={filter === f.id} onClick={() => setFilter(f.id)} />)}
       </div>
       {err && <div className="c-error" role="alert">{err}</div>}
-      <div className="c-table-box">
+      {view === "projects" && <div className="c-table-box">
+        <table className="c-table" data-testid="projects">
+          <thead><tr>
+            <th style={{ width: 240 }}>Project</th><th style={{ width: 150 }}>Owner</th><th style={{ width: 160 }}>Runtime</th>
+            <th style={{ width: 90 }}>Repos</th><th>Updated</th><th style={{ width: 96 }} aria-label="Actions" />
+          </tr></thead>
+          <tbody>
+            {shownProjects.map((p) => {
+              const rt = rows.find((r) => r.id === p.runtime);
+              return (
+                <tr key={`${p.runtime}/${p.id}`} data-testid="project">
+                  <td title={p.id}><span className="name">{p.name}</span>{p.status !== "ready" && <span className="ink-3"> · {p.status}</span>}</td>
+                  <td className="ink-2">{p.owner === me ? "You" : nameOf(p.owner)}</td>
+                  <td>{rt ? <StatePill state={rt.state} label={`${rt.name} · ${rt.stateLabel}`} /> : <span className="ink-3">—</span>}</td>
+                  <td className="ink-2">{p.repos}</td>
+                  <td className="ink-3">{when(p.updated_at)}</td>
+                  <td className="actions">{p.owner === me && list?.find((c) => c.id === p.runtime)?.status === "active" &&
+                    <a className="qs-btn qs-btn-secondary qs-btn-sm" href={`/dp/${encodeURIComponent(p.runtime)}/#/p/${encodeURIComponent(p.id)}`}>Open</a>}</td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        {projects && shownProjects.length === 0 && <div className="c-empty">{projects.length === 0 ? (canStart ? "No projects yet. Start one with New project." : "No projects yet.") : "No project matches."}</div>}
+        {!projects && <div className="c-empty">Loading…</div>}
+      </div>}
+
+      {view === "runtimes" && <div className="c-table-box">
         <table className="c-table" data-testid="clusters">
           <thead><tr>
-            <th style={{ width: 240 }}>Project</th><th style={{ width: 140 }}>State</th><th style={{ width: 150 }}>Owner</th><th>Hosts</th>
+            <th style={{ width: 240 }}>Runtime</th><th style={{ width: 140 }}>State</th><th style={{ width: 150 }}>Owner</th><th>Hosts</th>
             <th style={{ width: 120 }}>Last used</th><th style={{ width: 100 }}>Version</th><th style={{ width: 130 }} title="How long its runtime was awake this month: what a project costs. Asleep is storage only.">Awake this month</th>
             <th style={{ width: 96 }} aria-label="Actions" />
           </tr></thead>
@@ -141,10 +193,10 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
             ))}
           </tbody>
         </table>
-        {list && shown.length === 0 && <div className="c-empty">{rows.length === 0 ? (canStart ? "No projects yet. Start one with New project." : "No projects yet.") : "No project matches."}</div>}
+        {list && shown.length === 0 && <div className="c-empty">{rows.length === 0 ? "No runtimes yet. Each person's starts with their first project." : "No runtime matches."}</div>}
         {!list && !err && <div className="c-empty">Loading…</div>}
-      </div>
-      {rows.filter((r) => r.problem).map((r) => (
+      </div>}
+      {view === "runtimes" && rows.filter((r) => r.problem).map((r) => (
         <div className="c-banner" key={r.id} role="status">
           <StatePill state="failed" label={r.name} />
           <span className="ink-2">{r.problem}</span>
@@ -153,4 +205,9 @@ export function Clusters({ org, me, href, open }: { org: CloudOrg; me: string; h
       ))}
     </>
   );
+}
+
+function when(iso: string): string {
+  const t = new Date(iso);
+  return Number.isNaN(t.getTime()) ? "" : t.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
 }

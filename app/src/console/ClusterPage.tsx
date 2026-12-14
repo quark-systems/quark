@@ -1,4 +1,4 @@
-// Console: one Project. What Quark Cloud and the Quark Cluster can say about its runtime now: its
+// Console: one runtime. What Quark Cloud and the Quark Cluster can say about its runtime now: its
 // coordinator and worker hosts, its health checks, and its settings, with Put to sleep, Upgrade and
 // Delete for its owner and admins.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
@@ -11,7 +11,7 @@ type Tab = "fleet" | "health" | "usage" | "settings";
 /** This month's awake hours by day, as bars: one per day from the 1st to today. */
 function UsageTab({ usage, id }: { usage: Usage | null | undefined; id: string }) {
   if (usage === undefined) return <p className="ink-3">Loading…</p>;
-  if (usage === null) return <p className="ink-3">Quark Cloud couldn't say how long this project was awake.</p>;
+  if (usage === null) return <p className="ink-3">Quark Cloud couldn't say how long this runtime was awake.</p>;
   const mine = usage.clusters[id];
   const by = new Map((mine?.days ?? []).map((d) => [d.day, d.hours]));
   const days: { day: string; hours: number }[] = [];
@@ -36,7 +36,7 @@ function UsageTab({ usage, id }: { usage: Usage | null | undefined; id: string }
         ))}
       </div>
       <span className="small ink-3">
-        Awake time is what a project costs; asleep is storage only. Measured from its runtime's heartbeat, sent each minute it's awake.
+        Awake time is what a runtime costs; asleep is storage only. Measured from its runtime's heartbeat, sent each minute it's awake.
         Worker hosts aren't counted yet.
       </span>
     </section>
@@ -95,7 +95,7 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
   const row = useMemo(() => cluster ? clusterRow(cluster, live, members, now) : null, [cluster, live, members, now]);
   useEffect(() => { if (cluster) document.title = `${cluster.name} · Quark Cloud`; }, [cluster]);
   if (cluster === undefined) return <p className="ink-3">Loading…</p>;
-  if (cluster === null || !row) return <p className="ink-3">No such project in {org.name}. <a {...back}>All projects</a></p>;
+  if (cluster === null || !row) return <p className="ink-3">No such runtime in {org.name}. <a {...back}>Settings</a></p>;
 
   const mine = cluster.created_by === me;
   const can = org.role === "admin" || mine;
@@ -122,14 +122,14 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
     { name: "Version", detail: `${cluster.version ?? "Not reported"}${live?.current === true ? ", the newest" : live?.current === false ? ": a newer image is ready" : ""}`,
       when: seen, dot: live?.current === false ? "warn" : live?.current === true ? "ok" : "idle" },
     { name: "Worker hosts", detail: hosts.length ? `${hosts.filter((h) => h.state === "running").length} of ${hosts.length} awake · each sleeps when it has no work` : "None yet: the core makes them when work needs more room", when: "Now", dot: hosts.length ? "ok" : "idle" },
-    { name: "Quark Cluster", detail: reachable === null ? "Checking…" : reachable ? "Answering for this project" : "Quark Cloud couldn't ask the Quark Cluster", when: "Now", dot: reachable === null ? "idle" : reachable ? "ok" : "danger" },
+    { name: "Quark Cluster", detail: reachable === null ? "Checking…" : reachable ? "Answering for this runtime" : "Quark Cloud couldn't ask the Quark Cluster", when: "Now", dot: reachable === null ? "idle" : reachable ? "ok" : "danger" },
   ];
   const problems = checks.filter((c) => c.dot === "warn" || c.dot === "danger");
 
   return (
     <>
       <header className="c-head">
-        <a className="ink-3" {...back}>Projects</a><span className="ink-4">›</span>
+        <a className="ink-3" {...back}>Runtimes</a><span className="ink-4">›</span>
         <h1 className="title">{cluster.name}</h1>
         <StatePill state={row.state} label={row.stateLabel} />
         <span className="ink-3">{cluster.version ?? "version not reported"} · Owner {row.owner}</span>
@@ -148,7 +148,7 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
           )}
         </div>
       </header>
-      <nav className="c-tabs" aria-label="Project">
+      <nav className="c-tabs" aria-label="Runtime">
         {(["fleet", "health", "usage", "settings"] as Tab[]).map((t) => (
           <button key={t} type="button" aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>
         ))}
@@ -160,10 +160,10 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
         <section aria-label="Fleet">
           <p className="ink-3">{1 + hosts.length} host{hosts.length ? "s" : ""} · {(asleep ? 0 : 1) + hosts.filter((h) => h.state === "running").length} awake</p>
           <div className="c-hosts">
-            <HostCard title="Coordinator host" sub="Runs the project's coordinator, and its workers when there is room" state={live?.state ?? (row.state === "busy" ? "running" : null)} />
+            <HostCard title="Coordinator host" sub="Runs the coordinators of the projects in it, and their workers when there is room" state={live?.state ?? (row.state === "busy" ? "running" : null)} />
             {hosts.map((h) => <HostCard key={h.name} title={`Worker host ${h.name}`} sub={h.state === "suspended" ? "Scaled to zero · wakes in seconds when work arrives" : "Runs workers for the core"} state={h.state} />)}
           </div>
-          {hosts.length === 0 && <p className="small ink-3">No worker hosts yet. They're added, up to the project's limit, when its workers need more room.</p>}
+          {hosts.length === 0 && <p className="small ink-3">No worker hosts yet. They're added, up to the runtime's limit, when workers need more room.</p>}
         </section>
       )}
 

@@ -40,7 +40,7 @@ describe("summary and filters", () => {
     clusterRow(cluster({ id: "b", name: "sandbox", created_by: "u_p" }), { state: "suspended", worker_hosts: [] }, [matt, priya], now),
     clusterRow(cluster({ id: "c", status: "failed" }), undefined, [matt, priya], now),
   ];
-  it("counts by state", () => expect(summary(rows)).toBe("3 projects · 1 running · 1 asleep · 1 needs attention"));
+  it("counts by state", () => expect(summary(rows)).toBe("3 runtimes · 1 running · 1 asleep · 1 needs attention"));
   it("filters by state and by name or owner", () => {
     expect(rows.filter((r) => matches(r, "asleep", ""))).toHaveLength(1);
     expect(rows.filter((r) => matches(r, "all", "priya")).map((r) => r.name)).toEqual(["sandbox"]);

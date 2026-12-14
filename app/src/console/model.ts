@@ -80,7 +80,7 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
 
 export function summary(rows: ClusterRow[]): string {
   const n = (f: ClusterRow["filter"]) => rows.filter((r) => r.filter === f).length;
-  const parts = [`${rows.length} project${rows.length === 1 ? "" : "s"}`, `${n("running")} running`, `${n("asleep")} asleep`];
+  const parts = [`${rows.length} runtime${rows.length === 1 ? "" : "s"}`, `${n("running")} running`, `${n("asleep")} asleep`];
   if (n("attention")) parts.push(`${n("attention")} need${n("attention") === 1 ? "s" : ""} attention`);
   return parts.join(" · ");
 }

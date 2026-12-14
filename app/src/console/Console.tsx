@@ -98,17 +98,18 @@ export function Console() {
         {!me && !err && <p className="ink-3">Loading…</p>}
         {me && !org && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
         {me && org && route.page === "clusters" && !route.cluster && (
-          <Clusters key={org.id} org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
         )}
         {me && org && route.page === "clusters" && route.cluster && (
-          <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
+          <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link(org.role === "admin" ? "settings" : "clusters", org.id)} />
         )}
         {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
         {me && org && route.page === "settings" && org.role !== "admin" && (
-          <Clusters key={org.id} org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
         )}
         {me && org && route.page === "settings" && org.role === "admin" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
-          changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }} />}
+          changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }}
+          runtimes={<Clusters key={`rt-${org.id}`} view="runtimes" org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />} />}
         {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
         {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
       </main>
