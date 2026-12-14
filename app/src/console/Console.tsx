@@ -3,6 +3,7 @@
 // and the signed-in person at its foot, and one page beside it.
 import React, { useCallback, useEffect, useState } from "react";
 import { Icon, type IconName } from "../ui/Icon";
+import { You } from "./You";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
 import { Mark } from "./parts";
 import { ClusterPage } from "./ClusterPage";
@@ -21,6 +22,7 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "people", label: "People", icon: "id-card" },
   { page: "tools", label: "Tools", icon: "library" },
   { page: "settings", label: "Settings", icon: "shield-check" },
+  { page: "you", label: "You", icon: "compass" },
 ];
 
 const LATER: Record<"projects", string> = {
@@ -109,6 +111,7 @@ export function Console() {
         {me && org && route.page === "settings" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
           changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }} />}
         {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
+        {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
         {me && org && route.page === "projects" && (
           <>
             <header className="c-head"><h1 className="title">{NAV.find((n) => n.page === route.page)!.label}</h1></header>

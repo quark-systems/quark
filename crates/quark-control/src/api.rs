@@ -62,6 +62,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/device/approve", post(device_approve))
         // A signed-in person (session token).
         .route("/v1/me", get(me))
+        .route("/v1/me/identities", get(my_identities))
+        .route("/v1/me/sessions", get(my_sessions))
+        .route("/v1/me/sessions/{id}", delete(end_my_session))
         .route("/v1/orgs", post(create_org))
         .route("/v1/invitations/accept", post(accept_invitation))
         .route("/v1/tokens", post(issue_token))
@@ -653,6 +656,35 @@ async fn me(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Va
         .ok_or_else(|| ApiError::unauthorized("no such user"))?;
     let orgs = app.db.orgs_of(&who.sub).await?;
     Ok(Json(json!({"user": user, "orgs": orgs})))
+}
+
+/// The ways the signed-in person signs in.
+async fn my_identities(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    Ok(Json(
+        json!({"identities": app.db.identities(&who.sub).await?}),
+    ))
+}
+
+/// Where the signed-in person is signed in.
+async fn my_sessions(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    Ok(Json(json!({"sessions": app.db.sessions(&who.sub).await?})))
+}
+
+/// Signs the person out of one place. Its access tokens run out within
+/// their few minutes; it can't renew them.
+async fn end_my_session(
+    State(app): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    if app.db.revoke_session(&who.sub, &id).await? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::not_found("session"))
+    }
 }
 
 #[derive(Deserialize)]

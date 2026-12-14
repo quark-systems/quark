@@ -615,10 +615,16 @@ pub async fn session_token(
             time::OffsetDateTime::now_utc(),
         )
         .map_err(|e| anyhow::anyhow!(e))?;
+    // Which sign-in this browser is, so the person's page can mark it.
+    let this = match cookie(&headers, SESSION_COOKIE) {
+        Some(t) => app.db.family_of(&secret::hash(t)).await?,
+        None => None,
+    };
     Ok(Json(serde_json::json!({
         "access_token": access,
         "expires_in": ACCESS_TTL.as_secs(),
         "user": user,
+        "session": this,
     })))
 }
 

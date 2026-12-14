@@ -24,13 +24,20 @@ type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 export class SignedOut extends Error {}
 
 let token: { value: string; until: number } | null = null;
+let thisSession: string | null = null;
+
+/** The sign-in this browser is (a session's `id`), once the console has a token. */
+export function currentSession(): string | null {
+  return thisSession;
+}
 
 async function session(): Promise<string> {
   if (token && Date.now() < token.until) return token.value;
   const r = await fetch("/v1/auth/web/session", { method: "POST", credentials: "same-origin" });
   if (r.status === 401) throw new SignedOut("Sign in to Quark Cloud again.");
   if (!r.ok) throw new Error(`Quark Cloud answered ${r.status}`);
-  const v = (await r.json()) as { access_token: string; expires_in: number };
+  const v = (await r.json()) as { access_token: string; expires_in: number; session?: string | null };
+  thisSession = v.session ?? null;
   // Renew a minute early, so a call never leaves with a token about to lapse.
   token = { value: v.access_token, until: Date.now() + Math.max(0, v.expires_in - 60) * 1000 };
   return v.access_token;
@@ -57,8 +64,16 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
 
 const org = (id: string) => `/v1/orgs/${encodeURIComponent(id)}`;
 
+/** A way the person signs in. */
+export interface Identity { provider: string; login: string | null; since: string }
+/** One place the person is signed in. */
+export interface SignedIn { id: string; device: string; since: string; last: string }
+
 export const api = {
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
+  identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
+  sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
+  endSession: (id: string) => call<null>("DELETE", `/v1/me/sessions/${encodeURIComponent(id)}`),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { clusterHref, pageHref, readRoute } from "./route";
+import { deviceWord } from "./You";
 
 describe("console routes", () => {
   it("reads a page and the org", () => {
@@ -14,5 +15,18 @@ describe("console routes", () => {
   it("links back to the same places", () => {
     expect(pageHref("clusters", "o")).toBe("/console/?org=o");
     expect(clusterHref("dp_1", null)).toBe("/console/clusters/dp_1");
+  });
+});
+
+describe("the You page", () => {
+  it("is a page of its own that keeps the org", () => {
+    expect(readRoute({ pathname: "/console/you", search: "?org=o1" })).toEqual({ page: "you", org: "o1", cluster: null });
+    expect(pageHref("you", "o1")).toBe("/console/you?org=o1");
+  });
+  it("names devices in words", () => {
+    expect(deviceWord("web")).toBe("Browser");
+    expect(deviceWord("browser")).toBe("Browser");
+    expect(deviceWord("unknown device")).toBe("A device");
+    expect(deviceWord("Matt's MacBook")).toBe("Matt's MacBook");
   });
 });

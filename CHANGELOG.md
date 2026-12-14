@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- The console has a You page for every role: your profile and how you sign in, your orgs with your role in each (open
+  or leave one), and every place you're signed in, each with Sign out. New endpoints `GET /v1/me/identities`,
+  `GET /v1/me/sessions` and `DELETE /v1/me/sessions/{id}`.
 - An org has owners: admins who also rename it, change its slug, make or remove owners and delete it, from the
   console's Settings (General, Owners, Delete this org) and People. An org always keeps one owner; each org's earliest
   admin became its owner. Each org also has a slug for its links (`PATCH`/`DELETE /v1/orgs/{org}`,
