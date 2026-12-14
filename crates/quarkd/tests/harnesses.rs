@@ -307,7 +307,12 @@ async fn harness_routes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["given"], json!(true));
     let (_, body) = call(&app, "GET", "/v1/harnesses", None).await;
-    let bob = body.as_array().unwrap().iter().find(|h| h["id"] == "bob").unwrap();
+    let bob = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "bob")
+        .unwrap();
     assert_eq!(bob["consents"][0]["given"], json!(true));
     let kept = quark_harness::consents::Consents::load(&quark_harness::consents::path(
         &dir.path().join("quark-home"),
