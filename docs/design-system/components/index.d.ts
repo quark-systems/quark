@@ -681,3 +681,20 @@ export interface CandidateEditorProps {
   onRemove?: () => void;
   className?: string;
 }
+
+export interface QuarkLoaderProps {
+  /** What is happening, as a present participle: "Waking Quark", "Getting Quark ready". */
+  title: string;
+  /** Lines shown one at a time under the title, 2.6s each; the last one stays. WAKING_LINES is the standard set. */
+  lines?: string[];
+  /** One quiet sentence under the bar: what is safe, or what happens next. */
+  note?: string;
+  /** The small one (72px, no bar) for a page or panel that is loading inside the app frame. */
+  compact?: boolean;
+  /** Covers the whole window, for a wait before the app frame exists. */
+  overlay?: boolean;
+  className?: string;
+}
+/** The one loading screen: the Quark mark tracing itself while three quarks orbit it. */
+export declare function QuarkLoader(props: QuarkLoaderProps): JSX.Element;
+export declare const WAKING_LINES: string[];
