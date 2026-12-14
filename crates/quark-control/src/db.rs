@@ -38,7 +38,16 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "008_cluster_owner_backfill",
         include_str!("../migrations/008_cluster_owner_backfill.sql"),
     ),
+    (
+        "009_cluster_usage",
+        include_str!("../migrations/009_cluster_usage.sql"),
+    ),
 ];
+
+/// The most one heartbeat adds to a Cluster's awake time: a little over the
+/// core's minute between beats, so a missed beat still counts but the first
+/// beat after a long sleep adds no more than one.
+const MAX_AWAKE_PER_BEAT: f64 = 90.0;
 /// Held while migrating, so two tasks starting together don't race.
 const MIGRATION_LOCK: i64 = 0x5155_4152_4b43_5031; // "QUARKCP1"
 
@@ -1030,17 +1039,62 @@ impl Db {
         Ok(n == 1)
     }
 
+    /// Records a core's heartbeat, and adds the time since its last one to
+    /// the Cluster's awake time today (see 009_cluster_usage.sql).
     pub async fn heartbeat(&self, id: &str, beat: &Heartbeat) -> anyhow::Result<()> {
-        self.conn()
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let since: Option<f64> = tx
+            .query_opt(
+                "SELECT EXTRACT(EPOCH FROM now() - last_seen)::float8 FROM data_planes
+                  WHERE id = $1 AND status = 'active' FOR UPDATE",
+                &[&id],
+            )
             .await?
-            .execute(
-                "UPDATE data_planes SET address = $2, version = $3, epoch = $4, nodes = $5,
-                        last_seen = now()
-                  WHERE id = $1 AND status = 'active'",
-                &[&id, &beat.address, &beat.version, &beat.epoch, &beat.nodes],
+            .and_then(|r| r.get(0));
+        tx.execute(
+            "UPDATE data_planes SET address = $2, version = $3, epoch = $4, nodes = $5,
+                    last_seen = now()
+              WHERE id = $1 AND status = 'active'",
+            &[&id, &beat.address, &beat.version, &beat.epoch, &beat.nodes],
+        )
+        .await?;
+        let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
+        if awake > 0 {
+            tx.execute(
+                "INSERT INTO data_plane_usage (data_plane_id, day, awake_seconds)
+                 VALUES ($1, (now() AT TIME ZONE 'UTC')::date, $2)
+                 ON CONFLICT (data_plane_id, day) DO UPDATE
+                    SET awake_seconds = data_plane_usage.awake_seconds + EXCLUDED.awake_seconds",
+                &[&id, &awake],
             )
             .await?;
+        }
+        tx.commit().await?;
         Ok(())
+    }
+
+    /// Each of the org's Clusters' awake seconds by UTC day, from `from` on.
+    pub async fn usage_of(
+        &self,
+        org_id: &str,
+        from: time::Date,
+    ) -> anyhow::Result<Vec<(String, time::Date, i32)>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT u.data_plane_id, u.day, u.awake_seconds FROM data_plane_usage u
+                   JOIN data_planes d ON d.id = u.data_plane_id
+                  WHERE d.org_id = $1 AND u.day >= $2
+                  ORDER BY u.day",
+                &[&org_id, &from],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
     }
 }
 

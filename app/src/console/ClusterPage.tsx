@@ -2,11 +2,46 @@
 // What Quark Cloud and the Quark Cluster can say about it now: its core and worker hosts, its health
 // checks, and its settings, with Put to sleep, Upgrade and Delete for its owner and admins.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { api, type CloudCluster, type CloudOrg, type LiveCluster, type OrgMember, type WorkerHost } from "./api";
-import { clusterRow, when } from "./model";
+import { api, type CloudCluster, type CloudOrg, type LiveCluster, type OrgMember, type Usage, type WorkerHost } from "./api";
+import { clusterRow, hours, when } from "./model";
 import { Button, Dot, StatePill, type DotStatus } from "./parts";
 
-type Tab = "fleet" | "health" | "settings";
+type Tab = "fleet" | "health" | "usage" | "settings";
+
+/** This month's awake hours by day, as bars: one per day from the 1st to today. */
+function UsageTab({ usage, id }: { usage: Usage | null | undefined; id: string }) {
+  if (usage === undefined) return <p className="ink-3">Loading…</p>;
+  if (usage === null) return <p className="ink-3">Quark Cloud couldn't say how long this Cluster was awake.</p>;
+  const mine = usage.clusters[id];
+  const by = new Map((mine?.days ?? []).map((d) => [d.day, d.hours]));
+  const days: { day: string; hours: number }[] = [];
+  for (let d = new Date(`${usage.from}T00:00:00Z`); d.toISOString().slice(0, 10) <= usage.to; d.setUTCDate(d.getUTCDate() + 1)) {
+    const k = d.toISOString().slice(0, 10);
+    days.push({ day: k, hours: by.get(k) ?? 0 });
+  }
+  const top = Math.max(1, ...days.map((d) => d.hours));
+  const month = new Date(`${usage.from}T00:00:00Z`).toLocaleString(undefined, { month: "long", timeZone: "UTC" });
+  return (
+    <section aria-label="Usage" className="c-card" style={{ maxWidth: 880 }}>
+      <div className="c-row" style={{ alignItems: "baseline" }}>
+        <span className="title" data-testid="awake-total">{hours(mine?.awake_hours)}</span>
+        <span className="ink-3">awake in {month}, over {days.filter((d) => d.hours > 0).length} day{days.filter((d) => d.hours > 0).length === 1 ? "" : "s"}</span>
+      </div>
+      <div className="c-usage" role="img" aria-label={`Awake hours each day of ${month}`}>
+        {days.map((d) => (
+          <div key={d.day} className="c-usage-day" title={`${d.day}: ${hours(d.hours)}`}>
+            <i style={{ height: `${Math.round((d.hours / top) * 100)}%` }} />
+            <span className="small ink-4">{Number(d.day.slice(8))}</span>
+          </div>
+        ))}
+      </div>
+      <span className="small ink-3">
+        Awake time is what a Cluster costs; asleep is storage only. Measured from its core's heartbeat, sent each minute it's awake.
+        Worker hosts aren't counted yet.
+      </span>
+    </section>
+  );
+}
 
 function hostState(state: string | null | undefined): { label: string; dot: DotStatus } {
   if (state === "running") return { label: "Awake", dot: "ok" };
@@ -42,12 +77,14 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
   const [err, setErr] = useState<string | null>(null);
   const [note, setNote] = useState<string | null>(null);
   const [now, setNow] = useState(Date.now());
+  const [usage, setUsage] = useState<Usage | null | undefined>(undefined);
 
   const load = useCallback(() => {
     api.clusters(org.id).then((all) => { setCluster(all.find((c) => c.id === id) ?? null); setNow(Date.now()); })
       .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
     api.fleet(org.id).then((f) => { setLive(f.clusters[id]); setReachable(f.reachable); }).catch(() => setReachable(false));
     api.members(org.id).then(setMembers).catch(() => {});
+    api.usage(org.id).then(setUsage).catch(() => setUsage(null));
   }, [org.id, id]);
   useEffect(() => {
     load();
@@ -110,7 +147,7 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
         </div>
       </header>
       <nav className="c-tabs" aria-label="Cluster">
-        {(["fleet", "health", "settings"] as Tab[]).map((t) => (
+        {(["fleet", "health", "usage", "settings"] as Tab[]).map((t) => (
           <button key={t} type="button" aria-current={tab === t ? "page" : undefined} onClick={() => setTab(t)}>{t[0].toUpperCase() + t.slice(1)}</button>
         ))}
       </nav>
@@ -145,6 +182,8 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
           </div>
         </section>
       )}
+
+      {tab === "usage" && <UsageTab usage={usage} id={id} />}
 
       {tab === "settings" && (
         <section aria-label="Settings" className="c-card" style={{ maxWidth: 720 }}>

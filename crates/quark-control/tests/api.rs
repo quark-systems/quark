@@ -302,6 +302,41 @@ async fn sign_in_org_data_plane_and_tokens() {
     )
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
+    // Each heartbeat adds the time since the last one to the Cluster's awake
+    // time, but a beat after a long sleep adds no more than 90 s.
+    let (pg, conn) = tokio_postgres::connect(
+        &std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap(),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    for back in ["45 seconds", "2 hours"] {
+        pg.execute(
+            &format!("UPDATE data_planes SET last_seen = now() - interval '{back}' WHERE id = $1"),
+            &[&dp],
+        )
+        .await
+        .unwrap();
+        let (s, _, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/data-planes/{dp}/heartbeat"),
+            Some(&ct),
+            Some(beat.clone()),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let (s, usage, _) = call(&r, "GET", &format!("/v1/orgs/{org}/usage"), Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{usage}");
+    let hours = usage["clusters"][&dp]["awake_hours"].as_f64().unwrap();
+    assert!((hours * 3600.0 - 135.0).abs() < 2.0, "{usage}");
+    assert_eq!(
+        usage["clusters"][&dp]["days"].as_array().unwrap().len(),
+        1,
+        "{usage}"
+    );
     // Another core's key is refused.
     let rogue = Issuer::new(App::core_issuer(&dp), KeyPair::generate().unwrap())
         .core(

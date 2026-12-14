@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { clusterRow, matches, summary, when } from "./model";
+import { clusterRow, hours, matches, summary, when } from "./model";
 import type { CloudCluster, OrgMember } from "./api";
 
 const now = Date.parse("2026-12-13T12:00:00Z");
@@ -54,5 +54,15 @@ describe("summary and filters", () => {
     expect(clusterRow(c, { state: "suspended", current: false, worker_hosts: [] }, []).outdated).toBe(true);
     expect(clusterRow(c, { state: "suspended", current: true, worker_hosts: [] }, []).outdated).toBe(false);
     expect(clusterRow(c, { state: "suspended", worker_hosts: [] }, []).outdated).toBe(false);
+  });
+});
+
+describe("hours", () => {
+  it("reads awake time the way people say it", () => {
+    expect(hours(undefined)).toBe("0 h");
+    expect(hours(0.01)).toBe("1 min");
+    expect(hours(0.5)).toBe("30 min");
+    expect(hours(3.46)).toBe("3.5 h");
+    expect(hours(120.4)).toBe("120 h");
   });
 });

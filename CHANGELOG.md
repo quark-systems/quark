@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Usage by Cluster in the console: how long each Cluster's core was awake this month, on the Clusters list and as daily
+  bars on a Cluster's new Usage tab. Quark Cloud adds it up from each core's minute heartbeat (`GET /v1/orgs/{org}/usage`).
+
 - A Project's coordinator and workers sign in as its owner: with no pool named, the owner's own ready sign-in goes
   before the default login. On a team Cluster the default login is the Cluster admins', so a developer's Project ran
   under theirs (or failed to start) before.
