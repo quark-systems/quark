@@ -11,6 +11,8 @@ export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
 export interface LiveCluster { state: string | null; current?: boolean | null; worker_hosts: WorkerHost[] | null }
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
+/** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
+export interface Usage { from: string; to: string; clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[] }> }
 export interface GitHubInstallation { id: number; account: string; kind?: string }
 export interface OrgGitHub { ready: boolean; install_url?: string; installation: GitHubInstallation | null; linkable: GitHubInstallation[] }
 /** Whether the org allows an agent, and how its people may sign in to it. No entry: allowed, either way. */
@@ -65,6 +67,7 @@ export const api = {
   revokeInvitation: (o: string, id: string) => call<null>("DELETE", `${org(o)}/invitations/${encodeURIComponent(id)}`),
   clusters: (o: string) => call<{ data_planes: CloudCluster[] }>("GET", `${org(o)}/data-planes`).then((r) => r.data_planes),
   fleet: (o: string) => call<Fleet>("GET", `${org(o)}/fleet`),
+  usage: (o: string) => call<Usage>("GET", `${org(o)}/usage`),
   createCluster: (o: string, name: string) => call<{ data_plane: CloudCluster }>("POST", `${org(o)}/data-planes`, { name, region: "cluster" }),
   github: (o: string) => call<OrgGitHub>("GET", `${org(o)}/github`),
   linkGitHub: (o: string, installation_id: number) => call<unknown>("PUT", `${org(o)}/github`, { installation_id }),

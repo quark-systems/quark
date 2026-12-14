@@ -108,3 +108,8 @@ select.c-field { padding-right: 6px; }
 .c-host.asleep { border-style: dashed; background: transparent; }
 .c-tag { font-size: 11px; padding: 1px 8px; border-radius: var(--radius-pill); border: 1px solid var(--line-control); color: var(--ink-3); }
 .c-tag.ok { color: var(--ok); border-color: var(--ok-line); }
+
+/* A Cluster's awake hours by day (ClusterPage UsageTab). */
+.c-usage { display: flex; align-items: flex-end; gap: 4px; height: 160px; padding: 8px 0; }
+.c-usage-day { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; height: 100%; gap: 4px; min-width: 0; }
+.c-usage-day i { display: block; width: 100%; min-height: 2px; border-radius: 3px 3px 0 0; background: var(--action); opacity: .85; }

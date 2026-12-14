@@ -84,6 +84,7 @@ pub fn router(app: Arc<App>) -> Router {
             post(data_plane_action),
         )
         .route("/v1/orgs/{org}/fleet", get(org_fleet))
+        .route("/v1/orgs/{org}/usage", get(org_usage))
         .route(
             "/v1/orgs/{org}/github",
             get(org_github).put(link_github).delete(unlink_github),
@@ -880,6 +881,41 @@ async fn org_fleet(
         );
     }
     Ok(Json(json!({"reachable": reachable, "clusters": out})))
+}
+
+/// How long each of the org's Clusters was awake this month (UTC), in hours,
+/// in all and by day: what a Cluster costs is its awake time. Measured from
+/// its core's heartbeats (db `heartbeat`).
+async fn org_usage(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    let today = OffsetDateTime::now_utc().date();
+    let from = today.replace_day(1).map_err(|e| anyhow::anyhow!(e))?;
+    let mut out: std::collections::BTreeMap<String, (i64, Vec<serde_json::Value>)> =
+        Default::default();
+    for (dp, day, secs) in app.db.usage_of(&org, from).await? {
+        let e = out.entry(dp).or_default();
+        e.0 += i64::from(secs);
+        e.1.push(json!({"day": day.to_string(), "hours": f64::from(secs) / 3600.0}));
+    }
+    let clusters: serde_json::Map<String, serde_json::Value> = out
+        .into_iter()
+        .map(|(dp, (secs, days))| {
+            (
+                dp,
+                json!({"awake_hours": secs as f64 / 3600.0, "days": days}),
+            )
+        })
+        .collect();
+    Ok(Json(json!({
+        "from": from.to_string(),
+        "to": today.to_string(),
+        "clusters": clusters,
+    })))
 }
 
 #[derive(Deserialize)]

@@ -3,8 +3,8 @@
 // health of the pieces Quark Cloud can see, and what needs attention.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon } from "../ui/Icon";
-import { api, timed, type CloudCluster, type CloudOrg, type Fleet, type OrgMember } from "./api";
-import { clusterRow, matches, summary, type Filter } from "./model";
+import { api, timed, type CloudCluster, type CloudOrg, type Fleet, type OrgMember, type Usage } from "./api";
+import { clusterRow, hours, matches, summary, type Filter } from "./model";
 import { Button, Dot, FilterChip, StatePill, type DotStatus } from "./parts";
 
 interface Tile { name: string; value: string; note: string; dot: DotStatus }
@@ -17,6 +17,7 @@ export function Clusters({ org, href, open }: { org: CloudOrg; href: (id: string
   const [list, setList] = useState<CloudCluster[] | null>(null);
   const [members, setMembers] = useState<OrgMember[]>([]);
   const [fleet, setFleet] = useState<Fleet | null>(null);
+  const [usage, setUsage] = useState<Usage | null>(null);
   const [ms, setMs] = useState<number | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -33,6 +34,7 @@ export function Clusters({ org, href, open }: { org: CloudOrg; href: (id: string
       .catch((e) => setErr(e instanceof Error ? e.message : String(e)));
     api.members(org.id).then(setMembers).catch(() => {});
     api.fleet(org.id).then(setFleet).catch(() => setFleet({ reachable: false, clusters: {} }));
+    api.usage(org.id).then(setUsage).catch(() => {});
   }, [org.id]);
   useEffect(() => {
     load();
@@ -118,7 +120,7 @@ export function Clusters({ org, href, open }: { org: CloudOrg; href: (id: string
         <table className="c-table" data-testid="clusters">
           <thead><tr>
             <th style={{ width: 220 }}>Cluster</th><th style={{ width: 140 }}>State</th><th style={{ width: 150 }}>Owner</th><th>Hosts</th>
-            <th style={{ width: 90 }}>Projects</th><th style={{ width: 120 }}>Last used</th><th style={{ width: 100 }}>Version</th><th style={{ width: 120 }}>Size</th>
+            <th style={{ width: 90 }}>Projects</th><th style={{ width: 120 }}>Last used</th><th style={{ width: 100 }}>Version</th><th style={{ width: 130 }} title="How long its core was awake this month: what a Cluster costs. Asleep is storage only.">Awake this month</th>
             {admin && <th style={{ width: 96 }} aria-label="Actions" />}
           </tr></thead>
           <tbody>
@@ -134,7 +136,7 @@ export function Clusters({ org, href, open }: { org: CloudOrg; href: (id: string
                 <td className="ink-2">—</td>
                 <td className="ink-3">{r.used}</td>
                 <td><span className="mono-id ink-2">{r.version}</span>{r.outdated && <div className="small" style={{ color: "var(--warn)" }}>Upgrade ready</div>}</td>
-                <td className="ink-3">—</td>
+                <td className="ink-2" data-testid="awake">{usage ? hours(usage.clusters[r.id]?.awake_hours) : "—"}</td>
                 {admin && <td className="actions"><Button variant="ghost" small disabled={busy} onClick={() => remove(r.id, r.name)}>Delete</Button></td>}
               </tr>
             ))}

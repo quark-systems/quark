@@ -93,3 +93,10 @@ export function matches(r: ClusterRow, filter: Filter, query: string): boolean {
   const q = query.trim().toLowerCase();
   return !q || [r.name, r.owner, r.kind, r.id].some((s) => s.toLowerCase().includes(q));
 }
+
+/** Awake time as people read it: "42 min", "3.5 h", "120 h". */
+export function hours(h: number | undefined): string {
+  if (!h) return "0 h";
+  if (h < 1) return `${Math.max(1, Math.round(h * 60))} min`;
+  return h < 10 ? `${h.toFixed(1)} h` : `${Math.round(h)} h`;
+}
