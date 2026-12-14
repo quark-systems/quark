@@ -11,9 +11,15 @@ use quark_systems::TaskState;
 /// records them until the machine refuses one. A finished task's worker
 /// changes nothing: a late `done` must not turn a cancel or a failure into
 /// done (only a merge lands such a task).
+///
+/// `known` is every pull request the task already has. A report naming a
+/// new one records it at once ([`TaskEvent::PullRequest`]); a `done` that
+/// names none still goes to review on the ones the task has, so a pull
+/// request reported mid-task is not marked done before it lands.
 pub fn message_transitions(
     state: TaskState,
     open_decisions: &BTreeSet<String>,
+    known: &[String],
     message: &WorkerMessage,
 ) -> Vec<TaskEvent> {
     if state.is_finished() {
@@ -21,8 +27,8 @@ pub fn message_transitions(
     }
     let paused = matches!(state, TaskState::Blocked | TaskState::Paused);
     let mut events = Vec::new();
-    match message {
-        WorkerMessage::Report { state, note, .. } => match state.to_ascii_lowercase().as_str() {
+    if let WorkerMessage::Report { state, note, .. } = message {
+        match state.to_ascii_lowercase().as_str() {
             "blocked" => events.push(TaskEvent::Blocked {
                 reason: note.clone(),
             }),
@@ -34,7 +40,17 @@ pub fn message_transitions(
             }),
             _ if paused => events.push(TaskEvent::Resumed),
             _ => {}
-        },
+        }
+    }
+    if let WorkerMessage::Report { pull_requests, .. } = message {
+        for url in pull_requests {
+            if !known.contains(url) {
+                events.push(TaskEvent::PullRequest { url: url.clone() });
+            }
+        }
+    }
+    match message {
+        WorkerMessage::Report { .. } => {}
         WorkerMessage::Ask { key, question } => {
             if !open_decisions.contains(key) {
                 if paused {
@@ -50,7 +66,10 @@ pub fn message_transitions(
             if paused {
                 events.push(TaskEvent::Resumed);
             }
-            let prs = m.pull_requests();
+            let mut prs = m.pull_requests();
+            if prs.is_empty() {
+                prs = known.to_vec();
+            }
             if prs.is_empty() {
                 events.push(TaskEvent::Completed);
             }
@@ -91,7 +110,7 @@ mod tests {
             pull_request: Some("https://github.com/o/r/pull/20".into()),
             more_pull_requests: vec!["https://github.com/o/r/pull/21".into()],
         };
-        let events = message_transitions(TaskState::Running, &BTreeSet::new(), &done);
+        let events = message_transitions(TaskState::Running, &BTreeSet::new(), &[], &done);
         assert_eq!(
             events,
             vec![
@@ -109,14 +128,70 @@ mod tests {
             more_pull_requests: vec![],
         };
         assert_eq!(
-            message_transitions(TaskState::Running, &BTreeSet::new(), &plain),
+            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &plain),
             vec![TaskEvent::Completed]
         );
         // A late `done` from a cancelled or failed task's worker is not a
         // landing.
         for s in [TaskState::Cancelled, TaskState::Failed, TaskState::Done] {
-            assert!(message_transitions(s, &BTreeSet::new(), &plain).is_empty());
-            assert!(message_transitions(s, &BTreeSet::new(), &done).is_empty());
+            assert!(message_transitions(s, &BTreeSet::new(), &[], &plain).is_empty());
+            assert!(message_transitions(s, &BTreeSet::new(), &[], &done).is_empty());
         }
+    }
+
+    #[test]
+    fn a_pull_request_named_mid_task_is_recorded_and_kept_for_done() {
+        let opened = WorkerMessage::Report {
+            state: "working".into(),
+            note: "opened https://github.com/o/r/pull/7".into(),
+            key: None,
+            pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+        };
+        let pr7 = "https://github.com/o/r/pull/7".to_string();
+        assert_eq!(
+            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &opened),
+            vec![TaskEvent::PullRequest { url: pr7.clone() }]
+        );
+        // Named again: nothing new.
+        assert!(message_transitions(
+            TaskState::Running,
+            &BTreeSet::new(),
+            std::slice::from_ref(&pr7),
+            &opened
+        )
+        .is_empty());
+        // A blocked report with one records both.
+        let blocked = WorkerMessage::Report {
+            state: "blocked".into(),
+            note: "needs review".into(),
+            key: None,
+            pull_requests: vec![pr7.clone()],
+        };
+        assert_eq!(
+            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &blocked),
+            vec![
+                TaskEvent::Blocked {
+                    reason: "needs review".into()
+                },
+                TaskEvent::PullRequest { url: pr7.clone() }
+            ]
+        );
+        // A `done` naming none goes to review on the known one, not done.
+        let plain = WorkerMessage::Done {
+            summary: "merged it".into(),
+            pull_request: None,
+            more_pull_requests: vec![],
+        };
+        assert_eq!(
+            message_transitions(
+                TaskState::Running,
+                &BTreeSet::new(),
+                std::slice::from_ref(&pr7),
+                &plain
+            ),
+            vec![TaskEvent::InReview {
+                pull_request: Some(pr7)
+            }]
+        );
     }
 }

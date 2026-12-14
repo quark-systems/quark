@@ -1,4 +1,5 @@
-//! The MCP tool set a worker calls: `report`, `ask`, `learned`, `done`.
+//! The MCP tool set a worker calls: `report`, `ask`, `learned`,
+//! `pull_request`, `done`.
 //!
 //! [`McpServer::handle`] answers one JSON-RPC message for one worker and is
 //! transport-free; [`crate::http`] serves it as MCP streamable HTTP (JSON
@@ -27,7 +28,8 @@ pub mod codes {
 const INSTRUCTIONS: &str = "Tell the coordinator about your work with these tools \
 instead of writing status into chat. Use `report` when your state changes \
 (working, blocked, paused), `ask` for a question only a person can answer, \
-`learned` for a durable fact worth keeping in Project memory, and `done` once the \
+`learned` for a durable fact worth keeping in Project memory, `pull_request` as soon as \
+you open a pull request or start working on an existing one, and `done` once the \
 deliverable is ready. If you opened more than one pull request, such as a stack, list \
 every one in `done`'s `pull_requests`, the bottom one first. Work you leave undone (a bug you found, a follow-up, a \
 cleanup) is not a `learned` fact: list it under `Follow-ups:` in your `done` \
@@ -233,7 +235,24 @@ fn tool_message(name: &str, args: &Value) -> Result<WorkerMessage, ToolError> {
             state: text("state")?,
             note: optional("note").unwrap_or_default(),
             key: None,
+            pull_requests: Vec::new(),
         },
+        "pull_request" => {
+            let url = text("url")?;
+            let prs = crate::file::pull_requests_named(&url, None);
+            if prs.is_empty() {
+                return Err(ToolError::Arguments(
+                    "`url` must be a pull request's URL, such as https://github.com/o/r/pull/12"
+                        .into(),
+                ));
+            }
+            WorkerMessage::Report {
+                state: "working".into(),
+                note: optional("note").unwrap_or_else(|| format!("pull request {}", prs[0])),
+                key: None,
+                pull_requests: prs,
+            }
+        }
         "ask" => WorkerMessage::Ask {
             key: optional("key").unwrap_or_else(|| "default".into()),
             question: text("question")?,
@@ -317,6 +336,18 @@ pub fn tools() -> Value {
                     "fact": { "type": "string", "description": "The fact, in one or two sentences" }
                 },
                 "required": ["fact"]
+            }
+        },
+        {
+            "name": "pull_request",
+            "description": "Say which pull request this task owns, as soon as you open it or start working on an existing one (to fix, rebase or merge it). Quark tracks its checks, reviews and merge from then on. Call it once per pull request; `done` still names them all.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "url": { "type": "string", "description": "The pull request's URL, such as https://github.com/o/r/pull/12" },
+                    "note": { "type": "string", "description": "One line on what it is, such as `opened, checks running` or `pushed the review fixes`" }
+                },
+                "required": ["url"]
             }
         },
         {
@@ -456,6 +487,7 @@ mod tests {
                 "report",
                 "ask",
                 "learned",
+                "pull_request",
                 "artifact",
                 "resolve_comment",
                 "recall",
@@ -490,6 +522,7 @@ mod tests {
             messages,
             [
                 WorkerMessage::Report {
+                    pull_requests: Vec::new(),
                     state: "blocked".into(),
                     note: "need a token".into(),
                     key: None,

@@ -164,6 +164,12 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Quark records a worker's pull request as soon as the worker names it, not only in its final `done` line: a
+  `working:`, `blocked:` or new `pr:` status line with a pull request URL, or a short `PR #12` / `repo#12` reference
+  to its worktree's repo. Workers also get a `pull_request` tool. A task whose worker is still running is not
+  finished by its pull request merging; its `done` sends it to review and the merge lands it from there.
+- quarkd also finds a worker's pull requests on GitHub by the branches its worktree had checked out, every 2 minutes
+  (`QUARK_PR_DISCOVERY_SECS`, 0 turns it off), so one the worker never names is still tracked.
 - `just kind-up` deletes the Cluster templates no Cluster is on before pruning images. Each run left the last one
   behind, each keeping a 10 GB image in the local registry, until the VM's disk filled and Quark Cloud's Postgres stopped.
 - Workers on a Quark Cluster start cleanly on a fresh machine. quarkd looked for `quark-relay` at the boxd path on a

@@ -113,6 +113,7 @@ impl Rig {
         self.worker(
             task,
             WorkerMessage::Report {
+                pull_requests: Vec::new(),
                 state: "working".into(),
                 note: "tests pass".into(),
                 key: None,

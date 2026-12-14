@@ -83,6 +83,16 @@ impl TaskRecord {
                 }
                 self.pull_request = pull_request.clone();
             }
+            // Kept like a reviewed one; the first becomes the task's pull
+            // request until a `done` or a later one names another.
+            TaskEvent::PullRequest { url } => {
+                if !self.pull_requests.contains(url) {
+                    self.pull_requests.push(url.clone());
+                }
+                if self.pull_request.is_none() {
+                    self.pull_request = Some(url.clone());
+                }
+            }
             // Cancelling withdraws the worker's questions: nobody answers
             // them, and a relaunch asks again whatever still matters.
             TaskEvent::Cancelled => self.open_decisions.clear(),

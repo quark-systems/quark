@@ -1497,6 +1497,30 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Record `url` as one of the task's pull requests, found by someone
+    /// other than its worker (such as on the forge, by its branch). The
+    /// task's state does not change. `false` when the task already has it,
+    /// or has ended.
+    pub async fn record_pull_request(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        url: &str,
+    ) -> Result<bool> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let Some(record) = self.ledger.states().get(project, task) else {
+            return Ok(false);
+        };
+        if record.state.is_finished() || record.pull_requests.iter().any(|p| p == url) {
+            return Ok(false);
+        }
+        self.transition(project, task, TaskEvent::PullRequest { url: url.into() })
+            .await?;
+        Ok(true)
+    }
+
     /// Give a finished task's worktree back. Refused while the task is
     /// still open; a worktree with uncommitted or unpushed work is kept and
     /// reported, never discarded. A done task with a pull request landed
@@ -1892,23 +1916,26 @@ impl Supervisor {
     }
 
     async fn poll_status_files(&self) {
-        let workers: Vec<(Key, Generation, Option<HostId>)> = self
+        let workers: Vec<(Key, Generation, Option<HostId>, Option<PathBuf>)> = self
             .fleet
             .all()
             .into_iter()
-            .filter_map(|w| Some(((w.project, w.task), w.current?, w.assignment.host)))
+            .filter_map(|w| {
+                let repo = w.worktree.as_ref().map(|t| t.repo.clone());
+                Some(((w.project, w.task), w.current?, w.assignment.host, repo))
+            })
             .collect();
-        for (key, g, host) in workers {
+        for (key, g, host, repo) in workers {
             let mut status = {
                 let mut watches = self.watches.lock().unwrap();
                 let watch = watches
                     .entry(key.clone())
                     .and_modify(|w| {
                         if w.generation != g.id {
-                            *w = Watch::new(&key.1, &g);
+                            *w = Watch::new(&key.1, &g, repo.as_deref());
                         }
                     })
-                    .or_insert_with(|| Watch::new(&key.1, &g));
+                    .or_insert_with(|| Watch::new(&key.1, &g, repo.as_deref()));
                 watch.status.clone()
             };
             let before = status.offset();
@@ -1996,14 +2023,18 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
-        let events =
-            crate::rules::message_transitions(record.state, &record.open_decisions, &env.message);
+        let events = crate::rules::message_transitions(
+            record.state,
+            &record.open_decisions,
+            &record.pull_requests,
+            &env.message,
+        );
         let mut n = 0;
         for e in events {
             match self.transition(project, &env.task, e).await {
                 Ok(()) => n += 1,
                 Err(err) => {
-                    let prs = env.message.pull_requests();
+                    let prs = env.message.mentioned_pull_requests();
                     if !prs.is_empty() {
                         let pr = prs.join(", ");
                         tracing::warn!(task = %env.task, %pr, error = %err, "a pull request the worker reported was not recorded");
@@ -2684,10 +2715,13 @@ impl Supervisor {
 }
 
 impl Watch {
-    fn new(task: &TaskId, g: &Generation) -> Self {
+    /// `repo` is the primary checkout the worker's worktree was cut from:
+    /// its `origin` names the repo a short `PR #12` refers to.
+    fn new(task: &TaskId, g: &Generation, repo: Option<&Path>) -> Self {
         Self {
             generation: g.id.clone(),
-            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id)),
+            status: StatusFile::new(g.status_file(), WorkerIdentity::new(task.clone(), &g.id))
+                .with_repo(repo.and_then(origin_web_url)),
             screen: 0,
             active_at: Instant::now(),
             stale_reported: false,
@@ -2695,6 +2729,23 @@ impl Watch {
             stall: stall::Stall::default(),
         }
     }
+}
+
+/// The web URL of `repo`'s `origin` remote, such as
+/// `https://github.com/o/r`; `None` when it has none or git cannot say.
+fn origin_web_url(repo: &Path) -> Option<String> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["remote", "get-url", "origin"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    quark_worker::repo_web_url(&String::from_utf8_lossy(&out.stdout))
 }
 
 /// The isolation assertion: a worker only ever starts in a linked worktree,

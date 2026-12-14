@@ -408,6 +408,27 @@ async fn cancel_withdraws_questions_and_an_old_answer_never_relaunches() {
 }
 
 #[tokio::test]
+async fn a_pull_request_found_elsewhere_is_recorded_once_and_keeps_the_state() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+    let url = "https://github.com/o/r/pull/9";
+    assert!(sup.record_pull_request(&p, &t, url).await.unwrap());
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert_eq!(record.pull_requests, vec![url.to_string()]);
+    assert_eq!(record.pull_request.as_deref(), Some(url));
+    assert!(!sup.record_pull_request(&p, &t, url).await.unwrap());
+    sup.cancel(&p, &t).await.unwrap();
+    assert!(!sup
+        .record_pull_request(&p, &t, "https://github.com/o/r/pull/10")
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
 async fn landed_task_gives_its_worktree_back() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());

@@ -149,9 +149,12 @@ pub(super) const LANDED: &str = landed_sql!();
 /// stack, is done only once the last of them lands. Pull requests are
 /// matched by URL, not by which task owns them: a task that worked on
 /// another task's pull request (a review, a rebase) is done when it lands.
-/// One the PR center has not recorded yet counts as not landed.
+/// One the PR center has not recorded yet counts as not landed. A task
+/// whose worker is still on it (`running`, `needs_decision`) has not landed:
+/// a pull request it named mid-task can merge before the rest of its work
+/// is done; its `done` puts it in review, and it lands from there.
 pub(super) const TASK_LANDED: &str = concat!(
-    "(EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
+    "(tasks.state NOT IN ('running', 'needs_decision') AND EXISTS (SELECT 1 FROM task_pull_requests tp JOIN pull_requests pr
         ON pr.project_id = tasks.project_id AND pr.url = tp.url
         WHERE tp.task_id = tasks.id AND ",
     landed_sql!(),

@@ -305,7 +305,16 @@ impl NativeVerify {
     /// or closed, so merging `url` finishes the task. A stack's lower pull
     /// request merging leaves the task open for the ones above it. A failed
     /// read keeps the task open; the next merge report tries again.
+    ///
+    /// A worker still on the task (running, or waiting on its own
+    /// question) is never finished by a merge: it may have merged a pull
+    /// request it named mid-task and still have work to do, such as a
+    /// deploy. Its `done` sends the task to review on its pull requests,
+    /// and the merge lands it from there.
     async fn rest_closed(&self, record: &TaskRecord, url: &str) -> bool {
+        if matches!(record.state, TaskState::Running | TaskState::NeedsDecision) {
+            return false;
+        }
         let rest: Vec<String> = task_pull_requests(record)
             .into_iter()
             .filter(|pr| pr != url)

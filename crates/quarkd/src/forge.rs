@@ -177,6 +177,28 @@ pub trait Forge: Send + Sync {
             "this forge cannot close pull requests".into(),
         ))
     }
+
+    /// The URLs of the pull requests, open or not, whose head is `branch`
+    /// of `repo` (its web URL, `https://host/owner/name`), newest first.
+    /// A forge that cannot say answers none.
+    async fn pull_requests_for_branch(
+        &self,
+        _repo: &str,
+        _branch: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        Ok(Vec::new())
+    }
+}
+
+/// `https://host/owner/name` as its host, owner and name.
+pub fn repo_parts(repo: &str) -> Option<(&str, &str, &str)> {
+    let rest = repo.strip_prefix("https://")?.trim_end_matches('/');
+    let mut it = rest.splitn(3, '/');
+    let (host, owner, name) = (it.next()?, it.next()?, it.next()?);
+    if host.is_empty() || owner.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((host, owner, name))
 }
 
 /// One version of one file of a pull request.
@@ -488,6 +510,34 @@ impl Forge for GhForge {
         self.run(&["pr", "close", url], 64 * 1024).await.map(drop)
     }
 
+    async fn pull_requests_for_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        let (host, owner, name) =
+            repo_parts(repo).ok_or_else(|| ForgeError::Parse(format!("not a repo URL: {repo}")))?;
+        if host != "github.com" && !host.starts_with("github.") {
+            return Err(ForgeError::Unsupported("gitlab"));
+        }
+        let path = format!(
+            "repos/{owner}/{name}/pulls?state=all&per_page=20&head={}",
+            path_escape(&format!("{owner}:{branch}"))
+        );
+        let (out, _) = self
+            .run(
+                &["api", "--hostname", host, &path, "--jq", ".[].html_url"],
+                256 * 1024,
+            )
+            .await?;
+        Ok(String::from_utf8_lossy(&out)
+            .lines()
+            .map(str::trim)
+            .filter(|l| PrRef::parse(l).is_some())
+            .map(str::to_string)
+            .collect())
+    }
+
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         Self::github(url)?;
         let (out, cut) = self
@@ -643,6 +693,7 @@ pub struct StubForge {
     files: Mutex<HashMap<(String, String, PrFileSide), Vec<u8>>>,
     default_branches: Mutex<HashMap<String, String>>,
     closed: Mutex<Vec<String>>,
+    branches: Mutex<HashMap<(String, String), Vec<String>>>,
 }
 
 impl StubForge {
@@ -678,6 +729,15 @@ impl StubForge {
             .lock()
             .unwrap()
             .insert(url.into(), branch.into());
+    }
+
+    /// What [`Forge::pull_requests_for_branch`] answers for `branch` of
+    /// `repo`.
+    pub fn set_branch_pull_requests(&self, repo: &str, branch: &str, urls: &[&str]) {
+        self.branches.lock().unwrap().insert(
+            (repo.into(), branch.into()),
+            urls.iter().map(|u| u.to_string()).collect(),
+        );
     }
 
     /// URLs read with [`Forge::pull_request`], oldest first.
@@ -717,6 +777,20 @@ impl Forge for StubForge {
 
     async fn default_branch(&self, url: &str) -> Result<Option<String>, ForgeError> {
         Ok(self.default_branches.lock().unwrap().get(url).cloned())
+    }
+
+    async fn pull_requests_for_branch(
+        &self,
+        repo: &str,
+        branch: &str,
+    ) -> Result<Vec<String>, ForgeError> {
+        Ok(self
+            .branches
+            .lock()
+            .unwrap()
+            .get(&(repo.to_string(), branch.to_string()))
+            .cloned()
+            .unwrap_or_default())
     }
 
     async fn diff(&self, url: &str) -> Result<(String, bool), ForgeError> {

@@ -160,6 +160,7 @@ impl Rig {
                 question: note,
             },
             state => WorkerMessage::Report {
+                pull_requests: Vec::new(),
                 state: state.into(),
                 note,
                 key: None,

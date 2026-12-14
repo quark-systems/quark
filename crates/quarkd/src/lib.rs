@@ -64,6 +64,7 @@ pub mod overview;
 pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
+pub mod pr_discovery;
 pub mod project_repo;
 pub mod project_sources;
 pub mod projector;
@@ -585,6 +586,12 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         let check = fleet_check::FleetCheck::new(n.supervisor.clone(), native_turns.clone());
         Some(tokio::spawn(check.run(every)))
     });
+    // Pull requests workers opened but never named, found by branch.
+    let pr_discovery_task = native.as_ref().and_then(|n| {
+        let every = pr_discovery::interval_from_env()?;
+        let d = pr_discovery::PrDiscovery::new(n.supervisor.clone(), forge.clone());
+        Some(tokio::spawn(d.run(every)))
+    });
 
     beads.watch_all(store.clone(), layout.home.clone());
     tokio::spawn({
@@ -774,6 +781,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         t.abort();
     }
     if let Some(t) = fleet_check_task {
+        t.abort();
+    }
+    if let Some(t) = pr_discovery_task {
         t.abort();
     }
     pr_task.abort();

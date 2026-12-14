@@ -312,11 +312,13 @@ mod tests {
         let away = AwayState::default();
         for m in [
             WorkerMessage::Report {
+                pull_requests: Vec::new(),
                 state: "working".into(),
                 note: "tests pass".into(),
                 key: None,
             },
             WorkerMessage::Report {
+                pull_requests: Vec::new(),
                 state: "paused".into(),
                 note: "waiting on CI".into(),
                 key: None,
@@ -376,6 +378,7 @@ mod tests {
             &worker(
                 7,
                 WorkerMessage::Report {
+                    pull_requests: Vec::new(),
                     state: "blocked".into(),
                     note: "no creds".into(),
                     key: None,
