@@ -1052,11 +1052,32 @@ pub(crate) async fn answer(
         .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, "engine_failed", e.to_string()))?;
     } else if let Some(key) = crate::store::coordinator_prompt_key(&target.engine_id) {
         // A prompt on the coordinator's screen: pick the choice there.
+        // An agreement accepted there is kept for every host.
+        let harness = {
+            let pid = ws.project_id.clone();
+            db(state, move |s| s.get_project(&pid))
+                .await?
+                .agent_config
+                .map(|a| a.harness)
+                .unwrap_or_else(|| crate::engine::native_project::COORDINATOR_HARNESS.to_string())
+        };
+        let consents_file = quark_harness::consents::path(&state.layout.home);
+        let consenting =
+            state
+                .harnesses
+                .get(&harness)
+                .map(|h| crate::coordinator_prompt::Consenting {
+                    harness: &harness,
+                    consents: h.consents(),
+                    path: &consents_file,
+                    by: Some(answered_by.clone()),
+                });
         let done = crate::coordinator_prompt::answer(
             &state.sessions,
             &ws.project_id,
             key,
             input.answer.trim(),
+            consenting,
         )
         .await
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "prompt_gone", e))?;

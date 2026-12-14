@@ -223,7 +223,17 @@ pub async fn run(
                 }
             }
             // No coordinator terminal: nothing on its screen.
-            let found = read(&sessions, &p.id).await.unwrap_or_default();
+            let screen = sessions.screen_text(&p.id).await.unwrap_or_default();
+            let found = prompt::detect(&screen).map(|mut found| {
+                // A one-time agreement is asked as itself, the line a person reads first.
+                if let Some(c) = manifests
+                    .resolve(harness)
+                    .and_then(|m| quark_harness::consents::showing(m, &screen))
+                {
+                    found.context.push(quark_harness::consents::ask_line(c));
+                }
+                found
+            });
             let step = PROMPTS.observe(&p.id, found, Instant::now());
             apply(&store, &p.id, step).await;
         }
@@ -256,6 +266,43 @@ async fn apply(store: &Arc<Store>, project_id: &str, step: Step) {
     }
 }
 
+/// Where an agreement accepted on a coordinator's screen is kept, so the
+/// harness is not asked again on any host.
+pub struct Consenting<'a> {
+    /// The coordinator's harness.
+    pub harness: &'a str,
+    /// The agreements it may ask for.
+    pub consents: &'a [quark_core::harness::Consent],
+    /// `consents.json` under Quark's home.
+    pub path: &'a std::path::Path,
+    /// Who answered.
+    pub by: Option<String>,
+}
+
+impl Consenting<'_> {
+    /// Keeps the agreement the coordinator's screen shows, if any.
+    async fn record(&self, sessions: &Sessions, project_id: &str) {
+        let Ok(screen) = sessions.screen_text(project_id).await else {
+            return;
+        };
+        let Some(c) = self
+            .consents
+            .iter()
+            .find(|c| quark_harness::consents::shows(c, &screen))
+        else {
+            return;
+        };
+        match quark_harness::consents::give(self.path, self.harness, &c.id, self.by.clone()) {
+            Ok(_) => {
+                tracing::info!(harness = %self.harness, consent = %c.id, project = %project_id, "consent accepted on the coordinator's screen; kept for every host")
+            }
+            Err(e) => {
+                tracing::warn!(harness = %self.harness, consent = %c.id, error = %e, "could not keep an accepted consent")
+            }
+        }
+    }
+}
+
 /// Picks `answer` (a choice's number or label) on the prompt `key` on
 /// `project_id`'s coordinator screen. Returns what was done, or why not.
 pub async fn answer(
@@ -263,6 +310,7 @@ pub async fn answer(
     project_id: &str,
     key: &str,
     answer: &str,
+    consents: Option<Consenting<'_>>,
 ) -> Result<String, String> {
     let mut chosen: Option<(usize, String)> = None;
     for _ in 0..ANSWER_KEYS {
@@ -284,6 +332,11 @@ pub async fn answer(
         };
         // A prompt answered by a key (`Press y to accept…`) takes it alone.
         if let Some(k) = p.keys.get(target) {
+            if target == 0 {
+                if let Some(c) = &consents {
+                    c.record(sessions, project_id).await;
+                }
+            }
             sessions
                 .input(project_id, k.as_bytes(), None)
                 .await

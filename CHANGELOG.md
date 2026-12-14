@@ -172,6 +172,9 @@ page lists every merged pull request.
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
 
 ### Fixed
+- A one-time agreement on an agent's screen (IBM Bob's license) is asked as itself, "Accept the IBM Bob license?",
+  instead of as the screen's last line ("Press Enter to open the selected license file"). Accepting it on a
+  coordinator's screen is now kept for every host too, as it already was on a worker's.
 
 - Quark records a worker's pull request as soon as the worker names it, not only in its final `done` line: a
   `working:`, `blocked:` or new `pr:` status line with a pull request URL, or a short `PR #12` / `repo#12` reference
