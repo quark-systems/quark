@@ -151,6 +151,7 @@ page lists every merged pull request.
 
 ### Fixed
 
+- The app-wide Dispatch screen scrolls, so every rule can be seen.
 - A Quark Cluster's core now keeps its org's GitHub token, so Projects on it use the org's GitHub App for Issues and
   workers. `gh auth login` refused to run because the core's image already sets `GH_TOKEN`, so the core never recorded
   the token.
@@ -180,6 +181,10 @@ page lists every merged pull request.
   /v1/pull-requests/{id}:merge` that the repository disallows is refused before anything runs.
 
 ### Changed
+
+- The shipped dispatch tiers (Trivial, Standard, Complex, Scout and the default) name no candidates. A new Project gets
+  its own copy of the default rules with candidates filled from the agents you have set up, the Project's agent first,
+  picked for each tier. Creating a Project needs at least one agent set up (`409 no_agent`), in the app and on Clusters.
 
 - A Quark Cluster stays awake while someone is using its app in a browser or the desktop app: a visible tab with input in
   the last 10 minutes counts as activity, as an agent's work does. A forgotten open tab still lets it sleep.
