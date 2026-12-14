@@ -719,6 +719,7 @@ mod tests {
                 "g1",
                 sys_ts(125),
                 WorkerMessage::Report {
+                    pull_requests: Vec::new(),
                     state: "working".into(),
                     note: "still going".into(),
                     key: None,
@@ -897,6 +898,7 @@ mod tests {
                 "g1",
                 sys_ts(230),
                 WorkerMessage::Report {
+                    pull_requests: Vec::new(),
                     state: "blocked".into(),
                     note: "need input".into(),
                     key: None,

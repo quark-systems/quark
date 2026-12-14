@@ -238,6 +238,20 @@ impl TaskFold {
         let (mut opened, mut closed) = (false, false);
         let mut url = None;
         let (verb, note): (&str, Option<&str>) = match ev {
+            // A pull request named mid-task changes the link, not the state.
+            TaskEvent::PullRequest { url } => {
+                if self.pull_request.is_none() {
+                    self.pull_request = Some(url.clone());
+                }
+                self.at = at;
+                return What::Status {
+                    verb: self.verb.clone(),
+                    note: self.note.clone(),
+                    url: Some(url.clone()),
+                    opened: false,
+                    closed: false,
+                };
+            }
             TaskEvent::Queued { title } => ("queued", Some(title)),
             TaskEvent::Started { .. } | TaskEvent::Resumed => ("working", None),
             TaskEvent::DecisionNeeded { key, question } => {

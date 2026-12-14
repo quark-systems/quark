@@ -32,7 +32,9 @@ pub mod memory;
 pub mod recorder;
 
 pub use artifacts::{ArtifactRequest, ArtifactSink};
-pub use file::{parse_status_line, StatusFile};
+pub use file::{
+    parse_status_line, parse_status_line_in, pull_requests_named, repo_web_url, StatusFile,
+};
 pub use hook::hook_message;
 pub use http::router;
 pub use mcp::McpServer;

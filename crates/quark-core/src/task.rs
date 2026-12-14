@@ -26,6 +26,10 @@ pub enum TaskEvent {
     Resumed,
     /// A pull request or ready branch is up for review.
     InReview { pull_request: Option<String> },
+    /// The worker named a pull request it opened or is working on before
+    /// it finished, such as `working: opened https://.../pull/12`. The task
+    /// keeps it and the state does not change.
+    PullRequest { url: String },
     /// The work landed (merged, or the report was delivered). A merge
     /// lands a failed or cancelled task too: its pull request outlived it,
     /// and the forge says the work is in.
@@ -58,6 +62,7 @@ pub trait TaskMachine: Send + Sync {
 /// | `Running`, `NeedsDecision` | `Blocked` / `Paused` | `Blocked` / `Paused` |
 /// | `Blocked`, `Paused` | `Resumed` | `Running` |
 /// | `Running`, `NeedsDecision`, `InReview` | `InReview` | `InReview` (a later pull request) |
+/// | any but `Unknown`, `Done`, `Failed`, `Cancelled` | `PullRequest` | unchanged |
 /// | `InReview` | `Completed` | `Done` |
 /// | `Running`, `NeedsDecision` | `Completed` | `Done` (reports, local-only) |
 /// | `Blocked`, `Paused`, `Failed`, `Cancelled` | `Completed` | `Done` (its pull request merged anyway) |
@@ -98,6 +103,7 @@ impl TaskMachine for ReferenceMachine {
             (S::Running | S::NeedsDecision | S::InReview, TaskEvent::InReview { .. }) => {
                 Some(S::InReview)
             }
+            (s, TaskEvent::PullRequest { .. }) if !ended && s != S::Unknown => Some(s),
             (S::InReview | S::Running | S::NeedsDecision, TaskEvent::Completed) => Some(S::Done),
             // A pull request outlives its task: merged after the task
             // failed, was cancelled or stopped, the work still landed.
@@ -122,6 +128,31 @@ mod tests {
         events
             .iter()
             .try_fold(TaskState::Unknown, |s, e| ReferenceMachine.apply(s, e))
+    }
+
+    #[test]
+    fn a_pull_request_named_mid_task_keeps_the_state() {
+        let pr = TaskEvent::PullRequest {
+            url: "https://github.com/o/r/pull/1".into(),
+        };
+        for s in [
+            TaskState::Queued,
+            TaskState::Running,
+            TaskState::NeedsDecision,
+            TaskState::Blocked,
+            TaskState::Paused,
+            TaskState::InReview,
+        ] {
+            assert_eq!(ReferenceMachine.apply(s, &pr).unwrap(), s);
+        }
+        for s in [
+            TaskState::Unknown,
+            TaskState::Done,
+            TaskState::Failed,
+            TaskState::Cancelled,
+        ] {
+            assert!(ReferenceMachine.apply(s, &pr).is_err());
+        }
     }
 
     #[test]

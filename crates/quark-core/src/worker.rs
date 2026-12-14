@@ -24,6 +24,10 @@ pub enum WorkerMessage {
         /// `blocked: [key=<slug>] ...` does: answering it resumes the task.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
+        /// Pull requests the worker named while still working, such as one
+        /// it just opened: recorded on the task at once, not only at `done`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pull_requests: Vec<String>,
     },
     /// A question. `key` stays the same if the worker asks again.
     Ask { key: String, question: String },
@@ -73,6 +77,23 @@ impl WorkerMessage {
             }
         }
         out
+    }
+
+    /// Every pull request the message names, whatever its kind: a `done`'s,
+    /// then a report's, in order, each once.
+    pub fn mentioned_pull_requests(&self) -> Vec<String> {
+        match self {
+            WorkerMessage::Report { pull_requests, .. } => {
+                let mut out: Vec<String> = Vec::new();
+                for pr in pull_requests {
+                    if !out.contains(pr) {
+                        out.push(pr.clone());
+                    }
+                }
+                out
+            }
+            _ => self.pull_requests(),
+        }
     }
 }
 

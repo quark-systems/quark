@@ -838,7 +838,9 @@ impl WorkerLines {
 /// which say nothing a person reads.
 pub fn status_entry(message: &WorkerMessage) -> Option<StatusEntry> {
     let (kind, key, note) = match message {
-        WorkerMessage::Report { state, note, key } => (state.clone(), key.clone(), note.clone()),
+        WorkerMessage::Report {
+            state, note, key, ..
+        } => (state.clone(), key.clone(), note.clone()),
         WorkerMessage::Ask { key, question } => {
             ("needs-decision".into(), Some(key.clone()), question.clone())
         }
