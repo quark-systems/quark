@@ -13,12 +13,19 @@ kind_cpu := ""
 kind_memory := ""
 kind_size := (if kind_cpu != "" { "--cpu " + kind_cpu } else { "" }) + (if kind_memory != "" { " --memory " + kind_memory } else { "" })
 
-# Create kind cluster `quark8s`, install Substrate and quark8s. Safe to re-run. Signs you in as .env's QUARK8S_EMAIL
-# unless given. Example: just kind-up jane@example.com quark8s_users
-[doc("Create or update the local cluster and quark8s on it.")]
+# Create kind cluster `quark8s`, install Substrate, quark8s and Quark Cloud, move workspaces and Cluster cores to the new
+# images, and serve it all in the background (quark8s at localhost:8090, Quark Cloud at quark.localhost:8091), after
+# stopping any earlier serving. Safe to re-run. Signs you in as .env's QUARK8S_EMAIL unless given.
+# Example: just kind-up jane@example.com quark8s_users
+[doc("Create or update the local cluster, quark8s and Quark Cloud on it, and serve them.")]
 kind-up email="" groups="":
     scripts/kind.py {{kind_size}} up {{ if email != "" { "--email " + quote(email) } else { "" } }} {{ if groups != "" { "--groups " + quote(groups) } else { "" } }}
     echo "kind may be slow to start and load items, please be patient"
+
+# Stop serving: the background forwards kind-up starts, any kind-open, and forwards either left behind.
+[doc("Stop serving the local cluster.")]
+kind-close:
+    scripts/kind.py close
 
 # kind-up plus the optional add-ons: Prometheus for /quark8s/admin/resources (kind-monitoring, needs helm). GitHub turns
 # on by itself in kind-up once `just kind-github-app` has run. Safe to re-run. Example: just kind-up-all jane@example.com
@@ -29,8 +36,8 @@ kind-up-all email="" groups="": (kind-up email groups) kind-monitoring
 kind-up-substrate:
     scripts/kind.py {{kind_size}} up --substrate-only
 
-# Serve quark8s at http://localhost:<QUARK8S_PORT, or 8080> (port-forward to dev-sso) until Ctrl-C. QUARK8S_LISTEN=all (.env)
-# listens on every address.
+# Serve quark8s at http://localhost:<QUARK8S_PORT, or 8090> (port-forward to dev-sso), and Quark Cloud, until Ctrl-C, in
+# place of kind-up's background serving. QUARK8S_LISTEN=all (.env) listens on every address.
 [doc("Serve quark8s on localhost (or every address, with QUARK8S_LISTEN=all), until Ctrl-C.")]
 kind-open:
     scripts/kind.py open

@@ -38,7 +38,11 @@ up      1. macOS: starts the Colima profile if it isn't running.
              QUARK8S_PERSONAS says which group gets which.
         No AWS. Without a GitHub App, GitHub is off.
 as      Switches dev-sso to another identity (email, groups) for every browser.
-open    Port-forwards http://localhost:8090 to dev-sso until Ctrl-C. QUARK8S_LISTEN=all listens on every address.
+        Then moves workspaces and Cluster cores to the new images (migrate; --no-migrate skips it) and serves quark8s
+        and Quark Cloud in the background (as `open` does), first stopping any earlier serving, orphans included.
+open    Port-forwards http://localhost:8090 to dev-sso, and Quark Cloud's port, until Ctrl-C. QUARK8S_LISTEN=all listens
+        on every address. Stops any earlier serving first, the background one from `up` included.
+close   Stops serving: the background forwards from `up`, any `open`, and forwards left behind by either.
 migrate Moves existing workspaces and Quark Cluster cores to the image the last `up` deployed. Files are kept; running
         processes end.
 demo    The Substrate gate: upstream's counter demo increments an actor, sync-suspends it to rustfs, resumes it and
@@ -1344,8 +1348,8 @@ def deploy_quark8s(env: dict, email: str | None, groups: str | None) -> None:
     )
     if old := outdated_workspaces():
         console.print(
-            f"[yellow]{len(old)} workspace(s) or Cluster core(s) still on an older image. `just kind-migrate` updates "
-            "them: files are kept, but anything running in them stops.[/]"
+            f"[yellow]{len(old)} workspace(s) or Cluster core(s) still on an older image; `up` moves them next unless "
+            "--no-migrate (`just kind-migrate` does it later): files are kept, but anything running in them stops.[/]"
         )
 
 
@@ -1488,7 +1492,81 @@ def listen_addresses(listen: str) -> str:
     return LISTEN_ADDRESSES[listen]
 
 
+SERVE_LOG = CACHE / "serve.log"  # what the background serving from `up` prints
+
+
+def serving_processes(port: int) -> list[int]:
+    """Earlier serving of this cluster on these ports: `kind.py open` runs (foreground, or the background one `up`
+    starts), and their port-forward loops and kubectls, including ones a killed run left behind with no parent."""
+    me = {os.getpid(), os.getppid()}
+    found: list[int] = []
+    for pattern in (
+        "scripts/kind.py open",
+        f"svc/dev-sso {port}:8080",
+        f"svc/workspace-gateway-clusters {CLOUD_PORT}:8090",
+    ):
+        r = subprocess.run(["pgrep", "-f", pattern], capture_output=True, text=True, check=False)
+        found += [int(x) for x in r.stdout.split() if int(x) not in me and int(x) not in found]
+    return found
+
+
+def stop_serving(port: int) -> int:
+    """Stops earlier serving (serving_processes) and waits for its ports to be free. Returns how many processes."""
+    pids = serving_processes(port)
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        for pid in pids:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, sig)
+        for _ in range(25):
+            if not any(pid_alive(pid) for pid in pids):
+                return len(pids)
+            time.sleep(0.2)
+    return len(pids)
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    # A zombie (exited, not yet reaped) is gone for our purposes.
+    r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, check=False)
+    return bool(r.stdout.strip()) and not r.stdout.strip().startswith("Z")
+
+
+def serve_in_background(port: int) -> None:
+    """`open`, detached from this terminal, after stopping any earlier serving: what `up` ends with."""
+    if n := stop_serving(port):
+        console.print(f"[dim]stopped {n} earlier serving process(es)[/]")
+    CACHE.mkdir(parents=True, exist_ok=True)
+    with SERVE_LOG.open("w") as log:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "open", "--port", str(port)],
+            stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT, start_new_session=True, cwd=ROOT,
+        )  # fmt: skip
+    for _ in range(50):
+        if port_answers(int(port)) and port_answers(int(CLOUD_PORT)):
+            break
+        time.sleep(0.2)
+    else:
+        console.print(f"[yellow]serving hasn't answered yet; see {SERVE_LOG}[/]")
+    console.print(
+        f"[green]Serving in the background[/]: quark8s at http://localhost:{port}, Quark Cloud at {CLOUD_URL}. "
+        f"`just kind-close` stops it; log: {SERVE_LOG}"
+    )
+
+
+def port_answers(port: int) -> bool:
+    with contextlib.suppress(OSError), socket.create_connection(("127.0.0.1", port), timeout=0.5):
+        return True
+    return False
+
+
 def open_browser_port(port: int) -> None:
+    if n := stop_serving(port):
+        console.print(f"[dim]stopped {n} earlier serving process(es)[/]")
     listen = os.environ.get("QUARK8S_LISTEN") or "localhost"
     addresses = listen_addresses(listen)
     console.print(
@@ -1709,11 +1787,18 @@ def main() -> int:
         help=f"comma-separated groups (default: QUARK8S_GROUPS, else the current ones, else {DEFAULT_GROUPS})",
     )
     up.add_argument("--substrate-only", action="store_true", help="skip quark8s")
+    up.add_argument(
+        "--no-migrate", action="store_true", help="leave workspaces and Cluster cores on their images"
+    )
+    up.add_argument("--no-serve", action="store_true", help="don't serve in the background afterwards")
     as_ = sub.add_parser("as", help="switch dev-sso to another identity")
     as_.add_argument("email")
     as_.add_argument("groups", nargs="?", default="", help="comma-separated (default: none)")
     op = sub.add_parser("open", help=f"port-forward http://localhost:{OPEN_PORT} to dev-sso")
     op.add_argument("--port", type=int, default=OPEN_PORT)
+    sub.add_parser(
+        "close", help="stop serving: the background forwards from `up`, any `open`, and their orphans"
+    )
     sub.add_parser("ssh", help=f"serve SSH on port {SSH_PORT} (QUARK8S_SSH says on which address)")
     sub.add_parser("migrate", help="move existing workspaces to the image the last `up` deployed")
     sub.add_parser("demo", help="counter suspend/resume gate")
@@ -1736,6 +1821,7 @@ def main() -> int:
         shutil.which(tool) or sys.exit(f"{tool} not found")
 
     if a.cmd == "down":
+        stop_serving(int(OPEN_PORT))
         st = local_docker() if LINUX else colima_status(a.profile)
         if st is not None:
             ensure_checkout()
@@ -1764,6 +1850,10 @@ def main() -> int:
     if a.cmd == "open":
         open_browser_port(a.port)
         return 0
+    if a.cmd == "close":
+        n = stop_serving(int(OPEN_PORT))
+        console.print(f"stopped {n} serving process(es)" if n else "nothing was serving")
+        return 0
 
     st = local_docker() if LINUX else ensure_colima(a.profile, a.cpu, a.memory, a.disk)
     env = docker_env(st)
@@ -1783,9 +1873,15 @@ def main() -> int:
         deploy_quark8s(env, a.email, a.groups)
         deploy_cloud(env)
         prune_images(env)
-        console.print(
-            f"[green]quark8s is up on {CONTEXT}[/]; `just kind-open` serves it at http://localhost:{OPEN_PORT}"
-        )
+        if not a.no_migrate and outdated_workspaces():
+            migrate()
+        console.print(f"[green]quark8s is up on {CONTEXT}[/]")
+        if a.no_serve:
+            console.print(
+                f"`just kind-open` serves it at http://localhost:{OPEN_PORT}, and Quark Cloud at {CLOUD_URL}"
+            )
+        else:
+            serve_in_background(int(OPEN_PORT))
     elif a.cmd == "demo":
         if not cluster_exists(env):
             sys.exit(
