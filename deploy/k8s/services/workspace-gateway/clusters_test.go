@@ -528,3 +528,40 @@ func TestClusterSyncsItsEgressPolicyOnce(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+func TestClusterPageLoadWhileQuarkStartsShowsTheWakingPage(t *testing.T) {
+	f := newClusterFixture(t, http.StatusBadGateway) // the pod is up, Quark in it isn't yet
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	r := httptest.NewRequest("GET", "/dp/dp_abc/", nil)
+	r.Header.Set("Authorization", "Bearer "+tok)
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "Waking Quark") || w.Header().Get("Retry-After") == "" {
+		t.Fatalf("page load: %d %s", w.Code, w.Body)
+	}
+	// The page asks again by itself, waking as it goes.
+	if !strings.Contains(w.Body.String(), `"X-Quark-Wake":"1"`) {
+		t.Fatal("the waking page doesn't ask whether Quark is up")
+	}
+	// The app's own requests still see the 502.
+	if w := f.do("GET", "/dp/dp_abc/v1/health", tok, ""); w.Code != http.StatusBadGateway {
+		t.Fatalf("api request: %d", w.Code)
+	}
+}
+
+func TestClusterPageLoadToAnUnreachableCoreShowsTheWakingPage(t *testing.T) {
+	f := newClusterFixture(t, http.StatusOK)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	f.core.Close() // nothing listening: just resumed
+	tok := f.token(t, nil)
+	r := httptest.NewRequest("GET", "/dp/dp_abc/", nil)
+	r.Header.Set("Authorization", "Bearer "+tok)
+	r.Header.Set("Accept", "text/html")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 503 || !strings.Contains(w.Body.String(), "Waking Quark") {
+		t.Fatalf("page load: %d %s", w.Code, w.Body)
+	}
+}

@@ -124,6 +124,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Opening a sleeping Cluster no longer ends in a 502 while it starts: the page shows an animated
+  Quark loading screen and opens the Cluster by itself once it answers.
+
 - Quark Cloud's welcome page no longer makes a new Cluster every few seconds while making one fails (a Quark Cluster
   whose database is down, say). A Cluster that can't be made is undone on the Quark Cluster and shown as
   `failed`: the page says so and waits for Try again (`POST /start-again`), and the Admin screen shows
