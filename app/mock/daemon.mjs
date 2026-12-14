@@ -273,13 +273,28 @@ const tier = (name, when, why, candidates) => ({ name, when, select: "ordered", 
 const SHIPPED_DEFAULTS = {
   default_select: "ordered",
   rules: [
-    tier("Trivial", "The task is a trivial mechanical edit: a rote rename, formatting sweep, targeted typo fix, simple config change, or single-line bug fix with an obvious cause.", "Cheap and fast for narrow work.", [cc("haiku", "high")]),
-    tier("Standard", "The task is a standard single-concern feature, a well-scoped bug fix with a known root cause, adding tests, or a focused refactor within one module.", "The workhorse tier: a capable model at moderate cost.", [cc("sonnet", "medium")]),
-    tier("Complex", "The task is a large multi-file feature, a risky refactor touching shared seams, a new subsystem, or work that requires holding many moving parts and making design decisions.", "Complex work benefits from the strongest model.", [cc("opus", "medium")]),
-    tier("Scout", "The task is a scout investigation, bug diagnosis, architecture research, or exploratory analysis that needs deep reading and reasoning but produces a report rather than code.", "Scouts need deep reading and strong reasoning, and write a report rather than code.", [cc("opus", "high")]),
+    tier("Trivial", "The task is a trivial mechanical edit: a rote rename, formatting sweep, targeted typo fix, simple config change, or single-line bug fix with an obvious cause.", "Cheap and fast for narrow work.", []),
+    tier("Standard", "The task is a standard single-concern feature, a well-scoped bug fix with a known root cause, adding tests, or a focused refactor within one module.", "The workhorse tier: a capable model at moderate cost.", []),
+    tier("Complex", "The task is a large multi-file feature, a risky refactor touching shared seams, a new subsystem, or work that requires holding many moving parts and making design decisions.", "Complex work benefits from the strongest model.", []),
+    tier("Scout", "The task is a scout investigation, bug diagnosis, architecture research, or exploratory analysis that needs deep reading and reasoning but produces a report rather than code.", "Scouts need deep reading and strong reasoning, and write a report rather than code.", []),
   ],
-  default: [cc("sonnet", "medium")],
+  default: [],
 };
+// Like quarkd's dispatch_defaults::fill: a rule with no candidates gets one per agent set up
+// (the mock has Claude Code), picked for its tier.
+function fillDefaults(d) {
+  const pick = (name) => {
+    const n = (name ?? "").toLowerCase();
+    if (n.includes("trivial")) return cc("haiku", "low");
+    if (n.includes("complex") || n.includes("scout")) return cc("opus", "high");
+    return cc("sonnet", "medium");
+  };
+  return {
+    ...d,
+    rules: d.rules.map((r) => (r.candidates.length ? r : { ...r, candidates: [pick(r.name)] })),
+    default: d.default.length ? d.default : [pick(null)],
+  };
+}
 let savedDefaults = null; // { default_select, rules, default, revision } once saved
 let shippedRevision = hex40();
 function defaultsBody() {
@@ -300,7 +315,7 @@ function rulesOf(proj) {
   }
   const r = dispatchRules.get(proj.id);
   if (r.source !== "defaults") return r;
-  const d = structuredClone(savedDefaults ?? SHIPPED_DEFAULTS);
+  const d = fillDefaults(structuredClone(savedDefaults ?? SHIPPED_DEFAULTS));
   return { ...r, default_select: d.default_select, rules: d.rules, default: d.default };
 }
 const blank = (v) => (typeof v === "string" && v.trim() ? v.trim() : null);
@@ -309,7 +324,8 @@ const cleanProfile = (c) => ({
   ...(blank(c?.provider) ? { provider: blank(c.provider) } : {}), ...(c?.floor ? { floor: c.floor } : {}), ...(blank(c?.pricing) ? { pricing: blank(c.pricing) } : {}),
 });
 // The draft as quarkd would write and read it back, or the compile error as { error }.
-function compileDraft(b) {
+// `template` (the app-wide rules) lets a rule list no candidates.
+function compileDraft(b, template = false) {
   const fail = (m) => ({ error: `dispatch.yaml: ${m}` });
   if (!b || typeof b !== "object") return fail("expected a mapping");
   if (b.default_select != null && !["ordered", "quota-balanced"].includes(b.default_select)) return fail(`unknown variant \`${b.default_select}\`, expected \`quota-balanced\` or \`ordered\``);
@@ -326,7 +342,7 @@ function compileDraft(b) {
     if (name && names.has(name)) return fail(`${label}: another rule has this name`);
     if (name) names.add(name);
     if (typeof r?.when !== "string" || !r.when.trim()) return fail(`${label}: when is empty`);
-    const bad = profiles(r.candidates, `${label}: use`);
+    const bad = template && Array.isArray(r.candidates) && !r.candidates.length ? null : profiles(r.candidates, `${label}: use`);
     if (bad) return fail(bad);
     rules.push({
       name, when: r.when, candidates: r.candidates.map(cleanProfile), select: r.select ?? null,
@@ -1886,6 +1902,11 @@ const server = http.createServer(async (req, res) => {
     if (!b || typeof b.name !== "string" || !b.name.trim()) return invalid(res, "name is required");
     if (b.repos?.length && !b.agent_config) return invalid(res, "agent_config is required with repos");
     const proj = addProject({ ...b, name: b.name.trim() });
+    // Like quarkd: a new project gets its own copy of the default rules, candidates filled in.
+    if ((proj.dispatch_preset ?? "defaults") === "defaults") {
+      const d = fillDefaults(structuredClone(savedDefaults ?? SHIPPED_DEFAULTS));
+      dispatchRules.set(proj.id, { project_id: proj.id, source: "project", revision: hex40(), commit: hex40(), classifier: { provider: "none" }, default_select: d.default_select, rules: d.rules, default: d.default });
+    }
     if (proj.repos.length) provision(proj);
     setupBeads(proj);
     return send(res, 201, proj);
@@ -2166,7 +2187,7 @@ const server = http.createServer(async (req, res) => {
       if (b?.revision != null && b.revision !== defaultsBody().revision) {
         return send(res, 409, { error: { code: "dispatch_changed", message: "the default dispatch rules changed since they were loaded; load them again and repeat the edit" } });
       }
-      const next = compileDraft(b);
+      const next = compileDraft(b, true);
       if (next.error) return send(res, 400, { error: { code: "dispatch_invalid", message: next.error } });
       savedDefaults = { default_select: next.default_select, rules: next.rules, default: next.default, revision: hex40() };
       return send(res, 200, defaultsBody());

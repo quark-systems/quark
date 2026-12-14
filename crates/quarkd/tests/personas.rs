@@ -1,6 +1,8 @@
 //! Persona packs over the API: switching a Project's pack changes its role
 //! names and labels, nothing else.
 
+mod common;
+
 use std::sync::Arc;
 
 use axum::body::Body;
@@ -9,7 +11,7 @@ use axum::Router;
 use http_body_util::BodyExt;
 use quarkd::api::{self, AppState};
 use quarkd::engine::StubEngine;
-use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::harness::HarnessRegistry;
 use quarkd::provision::Layout;
 use quarkd::store::Store;
 use serde_json::{json, Value};
@@ -19,7 +21,7 @@ fn app(home: &std::path::Path) -> Router {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
-        HostEnv::default(),
+        common::agent_host(home),
     ));
     api::router(AppState {
         store: store.clone(),

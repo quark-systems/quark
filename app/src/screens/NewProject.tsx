@@ -22,10 +22,19 @@ export const FALLBACK_HARNESSES: HarnessInfo[] = [
 }));
 
 export const PRESETS: { id: DispatchPreset; label: string; description: string }[] = [
-  { id: "defaults", label: "App-wide Dispatch rules", description: "Workers follow the rules in the app menu's Dispatch: Trivial, Standard, Complex and Scout tiers unless you changed them. You can give this project its own rules later." },
+  { id: "defaults", label: "Start from the app-wide Dispatch rules", description: "The project gets a copy of the rules in the app menu's Dispatch (Trivial, Standard, Complex and Scout unless you changed them), with candidates picked from the agents you have set up. Edit them later in Settings." },
   { id: "single", label: "Same for every worker", description: "Every worker runs the agent above, at the effort above." },
   { id: "light_trivial", label: "Low effort for small edits", description: "Renames, typo fixes and one-line changes run at low effort, which is faster and cheaper. Everything else runs as above." },
 ];
+
+/** Whether a worker could start with `h`: installed, and signed in (an enabled account with a
+ * credential, or the harness's own sign-in when it has no accounts). Mirrors quarkd's check. */
+export function agentReady(h: HarnessInfo, accounts: Account[]): boolean {
+  if (!h.install.installed || !h.roles.includes("worker")) return false;
+  const mine = accounts.filter((a) => a.harness === h.id);
+  if (!mine.length) return h.auth.state !== "not_configured";
+  return mine.some((a) => a.enabled !== false && !a.removing && a.health.state !== "not_configured");
+}
 
 let seeded: PickedRepo[] = [];
 /** Opens New project with these repositories already chosen (the Cluster welcome's Next). */
@@ -70,18 +79,20 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
 
   // The Project's agent config runs its coordinator, so only coordinator-capable harnesses fit.
   const options = useMemo(() => (harnesses ?? []).filter((h) => h.roles.includes("coordinator")), [harnesses]);
+  // A project needs at least one agent set up to run its work, as the daemon checks on create.
+  const anyAgent = harnesses === null || !harnessesLive || harnesses.some((h) => agentReady(h, accounts));
   // Until you pick one, the agent is chosen for you: on a Cluster, one you've already signed in to first.
   const [harnessChosen, setHarnessChosen] = useState(false);
   useEffect(() => {
     if (harnessChosen) return;
     const mine = onCluster() ? options.find((h) => h.install.installed && accounts.some((a) => a.harness === h.id && !a.default && a.launchable)) : undefined;
-    setHarness((mine ?? options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
+    setHarness((mine ?? options.find((h) => agentReady(h, accounts)) ?? options.find((h) => h.install.installed) ?? options[0])?.id ?? "");
   }, [options, accounts, harnessChosen]);
   const current = options.find((h) => h.id === harness);
   useEffect(() => { setModel(""); setEffort(""); setPool(""); setIssues([]); }, [harness]);
   const pools = useMemo(() => poolsFor(accounts, harness), [accounts, harness]);
 
-  const canSubmit = name.trim() !== "" && !!harness && !busy;
+  const canSubmit = name.trim() !== "" && !!harness && anyAgent && !busy;
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -164,6 +175,13 @@ export function NewProject({ onCreated }: { onCreated: (id: string) => void }) {
           <Field label="Project name">
             <TextInput required value={name} onChange={(e) => { setName(e.target.value); setNameTyped(e.target.value !== ""); }} placeholder="payments-api" name="name" />
           </Field>
+
+          {!anyAgent && (
+            <FormError testid="np-no-agent">
+              A project needs at least one agent. Install a harness and sign in to it, then come back.{" "}
+              <a href={href({ name: "accounts" })}>Set up an agent</a>
+            </FormError>
+          )}
 
           <div className="np-section">
             <div className="np-label">Coordinator agent</div>

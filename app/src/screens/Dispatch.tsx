@@ -98,7 +98,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
   useEffect(() => { setArmed(false); }, [at, tab]);
 
   const dirty = !!draft && !!saved && !sameDraft(draft, saved);
-  const issues = useMemo(() => (draft ? problems(draft) : []), [draft]);
+  const issues = useMemo(() => (draft ? problems(draft, !pid) : []), [draft, pid]);
   const refused = !!draft && allProfiles(draft).some((p) => checks[profileKey(p)]?.valid === false);
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -377,7 +377,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
 
   if (pid) return <div className="flex flex-col gap-4" data-testid="dispatch-editor">{toolbar}{body}</div>;
   return (
-    <div className="screen min-h-0 flex-1 overflow-y-auto">
+    <div className="screen scroll">
       <div className="mx-auto flex max-w-[1100px] flex-col gap-4 px-6 pt-5 pb-16" data-testid="dispatch-editor">
         <div className="flex flex-col gap-1">
           <h1 className="m-0 font-sans text-[20px] font-semibold text-fg">Dispatch</h1>
@@ -547,8 +547,9 @@ function Origin({ saved, copied, armed, busy, onReset }: {
       {copied && <Badge tone="action" testid="dispatch-copied">Copied from {copied}. Save to keep them.</Badge>}
       <div>
         {isDefaults
-          ? <>{saved.shipped ? "Quark's recommended tiers, with candidates from the harnesses on this computer. Save to make them your own. " : "Your app-wide rules. "}
-              Every project follows them until you save rules for it. {n === 1 ? "1 project follows them." : `${n} projects follow them.`}</>
+          ? <>{saved.shipped ? "Quark's recommended tiers. Save to make them your own. " : "Your app-wide rules. "}
+              Each new project starts with a copy. A rule with no candidates gets one for each agent you have set up when the project is created, picked for its tier.
+              {n > 0 && (n === 1 ? " 1 older project follows them." : ` ${n} older projects follow them.`)}</>
           : follows
             ? <>This project follows the app-wide rules in <a className="text-link" href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a>. Saving changes here gives it rules of its own.</>
             : <>This project has its own rules. Reset to defaults to follow the app-wide rules in <a className="text-link" href={href({ name: "defaults" })} data-testid="dispatch-defaults-link">Dispatch</a> again.</>}

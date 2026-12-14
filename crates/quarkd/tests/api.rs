@@ -1,4 +1,7 @@
+mod common;
+
 use std::sync::Arc;
+
 use std::time::Duration;
 
 use axum::body::Body;
@@ -35,6 +38,11 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_on(true).await
+}
+
+/// [`harness`], on a host with Claude Code set up when `agent`, else none.
+async fn harness_on(agent: bool) -> Harness {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let engine = Arc::new(StubEngine::new());
     let chat = Arc::new(RecordingInput::new());
@@ -42,7 +50,11 @@ async fn harness() -> Harness {
     let forge = Arc::new(quarkd::forge::StubForge::new());
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
-        HostEnv::default(),
+        if agent {
+            common::agent_host(home.path())
+        } else {
+            HostEnv::default()
+        },
     ));
     let app = api::router(AppState {
         store: store.clone(),
@@ -257,6 +269,22 @@ async fn projects_tasks_decisions_and_event_replay() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(patched["goal"], "Ship the MVP");
     assert_eq!(patched["name"], "Quark");
+}
+
+#[tokio::test]
+async fn a_project_needs_an_agent_set_up() {
+    let h = harness_on(false).await;
+    let (status, body) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": "Quark"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "no_agent");
+    let (_, list) = call(&h.app, "GET", "/v1/projects", None).await;
+    assert_eq!(list, json!([]));
 }
 
 /// A Project with `workspace_path` and one projected task; returns the task id.

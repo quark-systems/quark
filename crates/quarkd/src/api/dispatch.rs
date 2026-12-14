@@ -62,7 +62,7 @@ pub(super) fn read_rules(
     let declared = crew_dispatch::read_declared(bare).map_err(failed)?;
     let (text, owned) = crew_dispatch::effective(
         declared.as_ref().map(|d| d.dispatch_yaml.as_str()),
-        &defaults.yaml,
+        defaults.for_projects(),
     )
     .map_err(|e| dispatch_invalid(StatusCode::CONFLICT, e))?;
     let written: CrewDispatchConfig =
@@ -266,7 +266,7 @@ pub async fn test(
         let saved = || {
             let (text, _) = crew_dispatch::effective(
                 declared.as_ref().map(|d| d.dispatch_yaml.as_str()),
-                &defaults.yaml,
+                defaults.for_projects(),
             )
             .map_err(|e| dispatch_invalid(StatusCode::CONFLICT, e))?;
             crew_dispatch::compile(&text, user.as_ref())
@@ -415,12 +415,13 @@ async fn defaults_body(state: &AppState, d: Defaults) -> Result<DispatchDefaults
 
 /// The default dispatch rules.
 ///
-/// Every Project whose `dispatch.yaml` lists no rules of its own follows
-/// these; `projects` names them. They are kept in `~/.quark/dispatch.yaml`.
-/// Until that is saved (`shipped` is true), they are Quark's shipped tiers:
-/// Trivial, Standard, Complex and Scout, and a default for a task none
-/// matches, with candidates from the harnesses installed here that have an
-/// enabled, signed-in account.
+/// A new Project's rules are copied from these, each rule's candidates
+/// filled from the agents set up when it is created; a rule here may list
+/// none. Older Projects whose `dispatch.yaml` lists no rules of their own
+/// follow them, filled the same way; `projects` names those. They are kept
+/// in `~/.quark/dispatch.yaml`. Until that is saved (`shipped` is true),
+/// they are Quark's shipped tiers: Trivial, Standard, Complex and Scout, and
+/// a default for a task none matches, with no candidates.
 #[utoipa::path(
     get,
     path = "/v1/dispatch/defaults",
@@ -439,9 +440,9 @@ pub async fn get_defaults(
 
 /// Save the default dispatch rules.
 ///
-/// Writes `~/.quark/dispatch.yaml`. The rules are compiled first, as a
-/// Project's are, and refused with the compile error when they do not
-/// compile. Every Project that follows the defaults takes them on the
+/// Writes `~/.quark/dispatch.yaml`. The rules are checked first, as a
+/// Project's are except that a rule may list no candidates, and refused
+/// with the error when they do not pass. Every Project that follows the defaults takes them on the
 /// daemon's next refresh.
 #[utoipa::path(
     put,

@@ -47,8 +47,10 @@ export function allProfiles(d: DispatchRulesDraft): DispatchProfile[] {
 /** `at` is a rule's index, or "default". */
 export interface Problem { at: number | "default"; message: string }
 
-/** What the daemon would refuse on save, found before asking it. */
-export function problems(d: DispatchRulesDraft): Problem[] {
+/** What the daemon would refuse on save, found before asking it. The app-wide rules are a
+ * `template`: a rule there may list no candidates, since each new project fills them from the
+ * agents set up when it is created. */
+export function problems(d: DispatchRulesDraft, template = false): Problem[] {
   const out: Problem[] = [];
   const names = new Map<string, number>();
   d.rules.forEach((r, i) => {
@@ -58,10 +60,10 @@ export function problems(d: DispatchRulesDraft): Problem[] {
       else names.set(name, i);
     }
     if (!r.when.trim()) out.push({ at: i, message: "Say when the rule applies." });
-    if (!r.candidates.length) out.push({ at: i, message: "A rule needs at least one candidate." });
+    if (!template && !r.candidates.length) out.push({ at: i, message: "A rule needs at least one candidate." });
     if (r.candidates.some((c) => !c.harness.trim())) out.push({ at: i, message: "Pick a harness for every candidate." });
   });
-  if (!d.default.length) out.push({ at: "default", message: "The default needs at least one candidate." });
+  if (!template && !d.default.length) out.push({ at: "default", message: "The default needs at least one candidate." });
   if (d.default.some((c) => !c.harness.trim())) out.push({ at: "default", message: "Pick a harness for every candidate." });
   return out;
 }

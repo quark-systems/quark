@@ -1,5 +1,7 @@
 //! Integration tests for hosted mode (Q2, Q3, Q5, Q7, Q9, Q10).
 
+mod common;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,7 +14,7 @@ use quark_triggers::trigger::{Action, Condition, Rule};
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
 use quarkd::engine::{Hold, StubEngine, WorkspaceRef};
-use quarkd::harness::{HarnessRegistry, HostEnv};
+use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
 use quarkd::provision::Layout;
 use quarkd::runtime::{ActivityTracker, DaemonRuntime};
@@ -30,7 +32,7 @@ fn test_state(
 ) -> AppState {
     let harnesses = Arc::new(HarnessRegistry::new(
         quarkd::harness::builtin(),
-        HostEnv::default(),
+        common::agent_host(home),
     ));
     AppState {
         store: store.clone(),
