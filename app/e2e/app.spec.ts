@@ -175,8 +175,11 @@ test("drafts in message boxes survive leaving the view and reloading the app", a
   await expect(page.getByLabel("Message the worker")).toHaveValue("Unsent note for the worker");
   await open(page, "#/p/quark");
   await expect(page.getByTestId("coordinator-chat").getByLabel("Message the coordinator")).toHaveValue("Half-written plan\nsecond line");
-  // Sending clears the draft for good.
+  // Sending clears the draft for good. A send cut off by the reload gives the text back,
+  // so wait for the daemon to take it before reloading.
+  const sent = page.waitForResponse((r) => r.request().method() === "POST" && r.url().endsWith("/v1/coordinators/quark/messages"));
   await page.getByTestId("coordinator-chat").getByLabel("Message the coordinator").press("Enter");
+  expect((await sent).ok()).toBe(true);
   await expect(page.getByTestId("coordinator-chat").getByLabel("Message the coordinator")).toHaveValue("");
   await page.reload();
   await expect(page.getByTestId("coordinator-chat").getByLabel("Message the coordinator")).toHaveValue("");

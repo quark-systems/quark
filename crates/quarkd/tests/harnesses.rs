@@ -291,4 +291,33 @@ async fn harness_routes() {
     .await;
     assert_eq!(body["valid"], json!(false));
     assert_eq!(body["errors"][0]["field"], json!("effort"));
+
+    // IBM Bob's one-time license: listed as not accepted, its text read
+    // beside the installed bob (npm's bin links into the package), then
+    // accepted once for every machine.
+    let bob = infos.iter().find(|h| h.id == "bob").unwrap();
+    assert_eq!(bob.consents.len(), 1);
+    assert!(!bob.consents[0].given);
+    let (status, body) = call(&app, "GET", "/v1/harnesses/bob/consents/license", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["title"], json!("IBM Bob license"));
+    assert_eq!(body["given"], json!(false));
+    assert_eq!(body["text"], Value::Null, "bob is not installed here");
+    let (status, body) = call(&app, "POST", "/v1/harnesses/bob/consents/license", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["given"], json!(true));
+    let (_, body) = call(&app, "GET", "/v1/harnesses", None).await;
+    let bob = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"] == "bob")
+        .unwrap();
+    assert_eq!(bob["consents"][0]["given"], json!(true));
+    let kept = quark_harness::consents::Consents::load(&quark_harness::consents::path(
+        &dir.path().join("quark-home"),
+    ));
+    assert!(kept.get("bob", "license").is_some());
+    let (status, _) = call(&app, "POST", "/v1/harnesses/bob/consents/nope", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

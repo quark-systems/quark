@@ -191,6 +191,11 @@ pub trait Harness: Send + Sync {
         Vec::new()
     }
 
+    /// One-time agreements the harness asks for on a new machine.
+    fn consents(&self) -> &[quark_core::harness::Consent] {
+        &[]
+    }
+
     /// The variable a key account's team is passed in, for a launch flag.
     fn team_env(&self) -> Option<&str> {
         None
@@ -431,6 +436,33 @@ impl HarnessRegistry {
         Some(list)
     }
 
+    /// Harness `id`'s consent `consent` with its text, as the installed
+    /// harness ships it, given or not as `given` says. `None` when either
+    /// is unknown.
+    pub async fn consent(
+        &self,
+        id: &str,
+        consent: &str,
+        given: Option<&quark_harness::consents::Given>,
+    ) -> Option<quark_systems::HarnessConsentText> {
+        let h = self.get(id)?;
+        let c = h.consents().iter().find(|c| c.id == consent)?;
+        let text = match h.detect(&self.env).await.path {
+            Some(bin) => quark_harness::consents::text(c, &bin),
+            None => None,
+        };
+        Some(quark_systems::HarnessConsentText {
+            consent: quark_systems::HarnessConsent {
+                id: c.id.clone(),
+                title: c.title.clone(),
+                given: given.is_some(),
+                given_at: given.map(|g| g.at.clone()),
+                has_text: c.text_near_bin.is_some(),
+            },
+            text,
+        })
+    }
+
     pub fn get(&self, id: &str) -> Option<&Arc<dyn Harness>> {
         self.harnesses.iter().find(|h| h.id() == id)
     }
@@ -540,6 +572,17 @@ impl HarnessRegistry {
                     key_env: h.key_env().map(Into::into),
                     host_token_env: h.host_token_env().map(Into::into),
                     host_token_command: h.host_token_command().map(Into::into),
+                    consents: h
+                        .consents()
+                        .iter()
+                        .map(|c| quark_systems::HarnessConsent {
+                            id: c.id.clone(),
+                            title: c.title.clone(),
+                            given: false,
+                            given_at: None,
+                            has_text: c.text_near_bin.is_some(),
+                        })
+                        .collect(),
                 }
             })
             .collect();

@@ -164,6 +164,39 @@ pub struct Launch {
     /// message unsent. Enter on an empty composer does nothing.
     #[serde(default)]
     pub enter_again_ms: Option<u64>,
+    /// One-time agreements the harness asks for on its first run on a
+    /// machine (IBM Bob's license). Never answered by the engine on its
+    /// own: once a person has given one, it is written on every machine
+    /// before the harness starts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub consents: Vec<Consent>,
+}
+
+/// A one-time agreement a harness asks for on its first run, and where the
+/// harness records that it was given.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Consent {
+    /// Names it within the harness (`license`).
+    pub id: String,
+    /// What a person is asked to accept, e.g. `IBM Bob license`.
+    pub title: String,
+    /// Where its text is, relative to the directory of the harness's
+    /// executable once symlinks are followed (Bob's npm package keeps it
+    /// beside `bob.js`), so the person reads what the installed version
+    /// ships.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_near_bin: Option<String>,
+    /// Text that, all on screen together, is the harness asking for it.
+    pub detect: Vec<String>,
+    /// The home-relative JSON file the harness records it in.
+    pub file: String,
+    /// The top-level key set to `true` there once it is given.
+    pub key: String,
+    /// Set by the engine for a launch when a person has given it; never in
+    /// a manifest file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub given: bool,
 }
 
 impl Launch {

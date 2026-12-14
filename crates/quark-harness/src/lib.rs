@@ -13,6 +13,7 @@
 
 pub mod account;
 pub mod catalog;
+pub mod consents;
 pub mod defaults;
 pub mod host;
 pub mod launch;

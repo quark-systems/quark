@@ -57,6 +57,13 @@ pub fn prepare_folder(
     env: &BTreeMap<String, String>,
     home: Option<&Path>,
 ) -> std::io::Result<()> {
+    // One-time agreements a person gave (IBM Bob's license), in the
+    // harness's own config on this machine, so it does not ask again here.
+    if let Some(home) = home {
+        for c in m.launch.consents.iter().filter(|c| c.given) {
+            edit_json(&home.join(&c.file), |v| v[c.key.as_str()] = json!(true))?;
+        }
+    }
     if let Some(h) = m.hooks.as_ref().filter(|h| h.install == BOB) {
         return match home {
             Some(home) => install_bob_hooks(h, home),
@@ -715,6 +722,26 @@ mod tests {
         );
         assert!(home.join(".claude/settings.json").is_file());
         assert!(!folder.join(".claude").exists());
+    }
+
+    #[test]
+    fn a_given_consent_is_written_where_the_harness_reads_it() {
+        let reg = ManifestRegistry::builtin();
+        let mut bob = (*reg.get("bob").unwrap().clone()).clone();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        let home = dir.path().join("home");
+        let settings = home.join(".bob/settings/settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, r#"{"approval":{"forbiddenApprovalGroups":[]}}"#).unwrap();
+        // Not given: Quark writes nothing, so Bob asks.
+        prepare_folder(&bob, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        assert_eq!(read(&settings)["licenseConsent"], Value::Null);
+        bob.launch.consents[0].given = true;
+        prepare_folder(&bob, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        let v = read(&settings);
+        assert_eq!(v["licenseConsent"], true);
+        assert_eq!(v["approval"]["forbiddenApprovalGroups"], json!([]));
     }
 
     #[test]

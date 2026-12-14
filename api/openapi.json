@@ -2376,6 +2376,90 @@
         }
       }
     },
+    "/v1/harnesses/{id}/consents/{consent}": {
+      "get": {
+        "tags": [
+          "harnesses"
+        ],
+        "summary": "A one-time agreement harness `id` asks for on each new machine (IBM\nBob's license), with its text as the installed harness ships it and\nwhether a person accepted it.",
+        "operationId": "consent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Harness id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "consent",
+            "in": "path",
+            "description": "Consent id, e.g. `license`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessConsentText"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such harness or consent"
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "harnesses"
+        ],
+        "summary": "Accept harness `id`'s one-time agreement for this Quark: the person\ncalling has read it and agrees. From then on Quark writes the harness's\nown record of it on every machine before the harness starts there, so\nno worker stops on it. Accepting again keeps the first record.",
+        "operationId": "accept",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Harness id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "consent",
+            "in": "path",
+            "description": "Consent id, e.g. `license`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HarnessConsentText"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such harness or consent"
+          }
+        }
+      }
+    },
     "/v1/harnesses/{id}/models": {
       "get": {
         "tags": [
@@ -15129,6 +15213,61 @@
           }
         }
       },
+      "HarnessConsent": {
+        "type": "object",
+        "description": "A one-time agreement a harness asks for, and whether a person gave it.",
+        "required": [
+          "id",
+          "title",
+          "given",
+          "has_text"
+        ],
+        "properties": {
+          "given": {
+            "type": "boolean",
+            "description": "Whether a person accepted it."
+          },
+          "given_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When, RFC 3339."
+          },
+          "has_text": {
+            "type": "boolean",
+            "description": "Whether its text can be read (`GET /v1/harnesses/{id}/consents/{consent}`)."
+          },
+          "id": {
+            "type": "string",
+            "description": "Names it within the harness, e.g. `license`."
+          },
+          "title": {
+            "type": "string",
+            "description": "What is accepted, e.g. `IBM Bob license`."
+          }
+        }
+      },
+      "HarnessConsentText": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/HarnessConsent"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "text": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "The text; absent when the harness is not installed or ships none."
+              }
+            }
+          }
+        ],
+        "description": "A consent's text, as the installed harness ships it."
+      },
       "HarnessDefault": {
         "type": "object",
         "description": "The model and effort a harness's workers start with when nothing names\none: not the dispatch rule's profile, the coordinator's pick or a\nrelaunch. Kept in `~/.quark/harness-defaults.toml`. A harness listed\nwith neither starts on its own default, as one not listed does.",
@@ -15195,6 +15334,13 @@
           "auth": {
             "$ref": "#/components/schemas/HarnessAuth",
             "description": "Credential health for the default account."
+          },
+          "consents": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HarnessConsent"
+            },
+            "description": "One-time agreements the harness asks for on each new machine (IBM\nBob's license). A person accepts one once\n(`POST /v1/harnesses/{id}/consents/{consent}`); Quark then writes it\non every machine before the harness starts."
           },
           "efforts": {
             "type": "array",

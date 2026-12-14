@@ -395,6 +395,7 @@ mod tests {
 
     fn info(id: &str, installed: bool) -> HarnessInfo {
         HarnessInfo {
+            consents: Vec::new(),
             id: id.into(),
             name: id.into(),
             roles: vec![AgentRole::Worker],

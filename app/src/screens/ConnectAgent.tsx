@@ -10,6 +10,7 @@ import type { SignInWay } from "../accounts";
 import { setAccounts } from "../store";
 import { errText } from "../util";
 import { Button } from "../ui";
+import { HarnessConsents, pendingConsents } from "../components/HarnessConsents";
 
 export function ConnectAgent({ harnesses, accounts, policies, keychain }: {
   harnesses: HarnessInfo[]; accounts: Account[]; policies: AgentPolicy[]; keychain: boolean;
@@ -65,7 +66,9 @@ export function ConnectAgent({ harnesses, accounts, policies, keychain }: {
 }
 
 /** Pasting the token from a subscription, or an API key; kept in the Cluster's secret store. */
-function SignIn({ agent, way, harness, onDone }: { agent: AgentChoice; way: SignInWay; harness: HarnessInfo; onDone: () => void }) {
+function SignIn({ agent, way, harness: given, onDone }: { agent: AgentChoice; way: SignInWay; harness: HarnessInfo; onDone: () => void }) {
+  // A one-time agreement the agent asks for (IBM Bob's license) is accepted here, before signing in.
+  const [harness, setHarness] = useState(given);
   const [value, setValue] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -86,6 +89,14 @@ function SignIn({ agent, way, harness, onDone }: { agent: AgentChoice; way: Sign
       setBusy(false);
     }
   };
+  if (pendingConsents(harness).length) {
+    return (
+      <div className="connect-sign-in">
+        <HarnessConsents harness={harness} onAccepted={setHarness} />
+        <div className="account-add-row"><Button onClick={onDone}>Cancel</Button></div>
+      </div>
+    );
+  }
   return (
     <form className="connect-sign-in" onSubmit={submit} data-testid="connect-sign-in">
       {way === "subscription" ? (

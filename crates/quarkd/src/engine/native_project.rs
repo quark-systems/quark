@@ -277,8 +277,12 @@ impl ProjectSetup {
                 .unwrap_or_default();
             env.push((crate::coordinator_agy::LAUNCH_ENV.into(), nanos.to_string()));
         }
+        // One-time agreements a person gave (IBM Bob's license).
+        let mut prepared = manifest.clone();
+        quark_harness::consents::Consents::load(&quark_harness::consents::path(&self.layout.home))
+            .apply(&mut prepared);
         if let Err(e) = quark_harness::prepare_folder(
-            manifest,
+            &prepared,
             &ws.root,
             &env.iter().cloned().collect(),
             self.agent_home.as_deref(),
