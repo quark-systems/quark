@@ -269,8 +269,8 @@ pub fn nothing_yet(org: &str) -> Html<String> {
         "Nothing here yet",
         &format!(
             r#"{MARK}<h2>{org} has no projects yet</h2>
-<p class="muted">An admin of {org} starts its first one. You can see the org's people and tools in the console meanwhile.</p>
-<a class="button secondary" href="/console/">Open the console</a>"#
+<p class="muted">Start one in the console: it gets a runtime of its own, which you own.</p>
+<a class="button primary" href="/console/">Open the console</a>"#
         ),
     )
 }

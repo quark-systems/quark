@@ -17,17 +17,12 @@ import { Tools } from "./Tools";
 const NEW_ORG = "__new_org";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
-  { page: "projects", label: "Projects", icon: "repository" },
-  { page: "clusters", label: "Clusters", icon: "cloud" },
+  { page: "clusters", label: "Projects", icon: "repository" },
   { page: "people", label: "People", icon: "id-card" },
   { page: "tools", label: "Tools", icon: "library" },
   { page: "settings", label: "Settings", icon: "shield-check" },
   { page: "you", label: "You", icon: "compass" },
 ];
-
-const LATER: Record<"projects", string> = {
-  projects: "Every project in the org's Clusters, with who works on it. Coming next.",
-};
 
 export function Console() {
   const [route, setRoute] = useState(readRoute);
@@ -102,7 +97,7 @@ export function Console() {
         {!me && !err && <p className="ink-3">Loading…</p>}
         {me && !org && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
         {me && org && route.page === "clusters" && !route.cluster && (
-          <Clusters key={org.id} org={org} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+          <Clusters key={org.id} org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
         )}
         {me && org && route.page === "clusters" && route.cluster && (
           <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
@@ -112,12 +107,6 @@ export function Console() {
           changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }} />}
         {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
         {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
-        {me && org && route.page === "projects" && (
-          <>
-            <header className="c-head"><h1 className="title">{NAV.find((n) => n.page === route.page)!.label}</h1></header>
-            <p className="ink-3" style={{ maxWidth: 640 }}>{LATER[route.page]}</p>
-          </>
-        )}
       </main>
     </div>
   );

@@ -394,7 +394,9 @@ async fn open_org(
     if org.role == quark_auth::Role::Admin {
         link_own_github(app, &org.id, user_id).await;
     }
-    let planes = app.db.data_planes_of(&org.id).await?;
+    let mut planes = app.db.data_planes_of(&org.id).await?;
+    // The person's own projects first.
+    planes.sort_by_key(|d| d.created_by.as_deref() != Some(user_id.as_str()));
     if let Some(dp) = planes.iter().find(|d| d.status == "active") {
         return Ok(Redirect::to(&format!("/dp/{}/", dp.id)).into_response());
     }

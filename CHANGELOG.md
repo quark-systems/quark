@@ -192,6 +192,11 @@ page lists every merged pull request.
 
 ### Changed
 
+- The console's Projects page replaces Clusters and its "coming next" placeholder: each Project is a runtime of its own
+  on the Quark Cluster. Any member starts one with New project and owns it; its owner or an admin puts it to sleep,
+  upgrades it or deletes it. The "Not reported yet" health tiles and the empty Projects column are gone, and
+  `/console/clusters/<id>` links still open the project, now at `/console/projects/<id>`. `/` opens your own project
+  first, and a member of an org with none is pointed to New project.
 - Quark Cloud no longer makes an org and a "Personal" Cluster for whoever signs in. A new person sets up their org
   (and is its owner) or joins one that invited their GitHub login, with one press; someone in several orgs chooses
   one. An org's first Cluster is named after it and made when an admin first opens it; a member of an org without
