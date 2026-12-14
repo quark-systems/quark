@@ -1666,6 +1666,43 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         v["policies"],
         json!([{"harness": "codex", "allowed": false, "subscription": false, "api_key": false}])
     );
+    assert_eq!(v["consents"], json!([]));
+    // An admin accepts Bob's license once for the org; its cores get it with
+    // the policies. Only agreements Quark knows of.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-consents/bob/terms"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    for _ in 0..2 {
+        let (s, v, _) = call(
+            &r,
+            "PUT",
+            &format!("/v1/orgs/{org}/agent-consents/bob/license"),
+            Some(at),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(v["consents"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["consents"][0]["harness"], "bob");
+    }
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{dp}/agent-policies"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(v["consents"][0]["harness"], "bob", "{v}");
+    assert_eq!(v["consents"][0]["consent"], "license");
+    assert!(v["consents"][0]["by"].as_str().unwrap().starts_with("usr_"));
+    assert!(v["consents"][0]["at"].as_str().unwrap().contains('T'));
     let (s, _, _) = call(
         &r,
         "GET",

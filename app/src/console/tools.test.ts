@@ -9,3 +9,10 @@ describe("Tools", () => {
     expect(policyFor([], "bob")).toEqual({ harness: "bob", allowed: true, subscription: true, api_key: true });
   });
 });
+
+describe("agreements", () => {
+  it("names IBM Bob's license, the one agreement an admin accepts for the org", async () => {
+    const { AGENT_CONSENTS } = await import("./Tools");
+    expect(AGENT_CONSENTS.map((c) => `${c.harness}/${c.consent}`)).toEqual(["bob/license"]);
+  });
+});

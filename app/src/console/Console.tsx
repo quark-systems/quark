@@ -110,7 +110,7 @@ export function Console() {
         {me && org && route.page === "settings" && org.role === "admin" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
           changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }}
           runtimes={<Clusters key={`rt-${org.id}`} view="runtimes" org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />} />}
-        {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
+        {me && org && route.page === "tools" && <Tools key={org.id} org={org} me={me.user.id} />}
         {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
       </main>
     </div>

@@ -54,6 +54,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "012_runtime_projects",
         include_str!("../migrations/012_runtime_projects.sql"),
     ),
+    (
+        "013_agent_consents",
+        include_str!("../migrations/013_agent_consents.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -409,6 +413,49 @@ impl Db {
                     SET allowed = EXCLUDED.allowed, subscription = EXCLUDED.subscription,
                         api_key = EXCLUDED.api_key, set_by = EXCLUDED.set_by, set_at = now()",
                 &[&org_id, &p.harness, &p.allowed, &p.subscription, &p.api_key, &set_by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The one-time agreements the org's admins accepted, first given first.
+    pub async fn agent_consents(&self, org_id: &str) -> anyhow::Result<Vec<AgentConsent>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT c.harness, c.consent, c.given_by, u.name, c.given_at
+                 FROM org_agent_consents c JOIN users u ON u.id = c.given_by
+                 WHERE c.org_id = $1 ORDER BY c.given_at",
+                &[&org_id],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| AgentConsent {
+                harness: r.get(0),
+                consent: r.get(1),
+                by: r.get(2),
+                by_name: r.get(3),
+                at: r.get(4),
+            })
+            .collect())
+    }
+
+    /// Records that `by` accepted it for the org. Accepting again keeps the first.
+    pub async fn give_agent_consent(
+        &self,
+        org_id: &str,
+        harness: &str,
+        consent: &str,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_agent_consents (org_id, harness, consent, given_by)
+                 VALUES ($1, $2, $3, $4) ON CONFLICT DO NOTHING",
+                &[&org_id, &harness, &consent, &by],
             )
             .await?;
         Ok(())
@@ -1678,6 +1725,18 @@ pub enum Spend {
 }
 
 /// Whether an org allows an agent, and the ways its people may sign in to it.
+/// A one-time agreement an org's admin accepted for an agent.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentConsent {
+    pub harness: String,
+    pub consent: String,
+    /// Who accepted it: a user id, and their name.
+    pub by: String,
+    pub by_name: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub at: OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct AgentPolicy {
     pub harness: String,

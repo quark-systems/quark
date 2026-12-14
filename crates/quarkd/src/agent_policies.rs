@@ -110,3 +110,73 @@ mod tests {
         assert!(e.contains("with an API key"), "{e}");
     }
 }
+
+/// A one-time agreement (IBM Bob's license) an admin of the org accepted
+/// on Quark Cloud for every runtime in it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct OrgConsent {
+    /// The harness id, such as `bob`.
+    pub harness: String,
+    /// The consent's id in the harness's manifest, such as `license`.
+    pub consent: String,
+    /// The Quark Cloud user who accepted it.
+    pub by: String,
+}
+
+/// Records each of the org's consents this Quark doesn't have yet in the
+/// consents file at `path`, so its harnesses start without asking on any
+/// host. One a person gave here already keeps its first record. Returns
+/// the ones recorded now, as `harness/consent`.
+pub fn record_org_consents(
+    path: &std::path::Path,
+    org: &[OrgConsent],
+) -> std::io::Result<Vec<String>> {
+    let have = quark_harness::consents::Consents::load(path);
+    let mut added = Vec::new();
+    for c in org {
+        if have.get(&c.harness, &c.consent).is_some() {
+            continue;
+        }
+        quark_harness::consents::give(path, &c.harness, &c.consent, Some(c.by.clone()))?;
+        added.push(format!("{}/{}", c.harness, c.consent));
+    }
+    Ok(added)
+}
+
+#[cfg(test)]
+mod org_consent_tests {
+    use super::*;
+
+    #[test]
+    fn an_orgs_consent_is_recorded_once_and_a_local_one_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = quark_harness::consents::path(dir.path());
+        quark_harness::consents::give(&path, "kiro", "terms", Some("usr_here".into())).unwrap();
+        let org = vec![
+            OrgConsent {
+                harness: "bob".into(),
+                consent: "license".into(),
+                by: "usr_admin".into(),
+            },
+            OrgConsent {
+                harness: "kiro".into(),
+                consent: "terms".into(),
+                by: "usr_admin".into(),
+            },
+        ];
+        assert_eq!(
+            record_org_consents(&path, &org).unwrap(),
+            vec!["bob/license".to_string()]
+        );
+        assert!(record_org_consents(&path, &org).unwrap().is_empty());
+        let all = quark_harness::consents::Consents::load(&path);
+        assert_eq!(
+            all.get("bob", "license").unwrap().by.as_deref(),
+            Some("usr_admin")
+        );
+        assert_eq!(
+            all.get("kiro", "terms").unwrap().by.as_deref(),
+            Some("usr_here")
+        );
+    }
+}

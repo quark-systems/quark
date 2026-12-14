@@ -749,10 +749,17 @@ impl Core {
 
     /// The org's agent policies ([`crate::agent_policies`]); none from an
     /// older Quark Cloud.
-    pub async fn agent_policies(&self) -> anyhow::Result<Vec<crate::agent_policies::AgentPolicy>> {
+    pub async fn agent_policies(
+        &self,
+    ) -> anyhow::Result<(
+        Vec<crate::agent_policies::AgentPolicy>,
+        Vec<crate::agent_policies::OrgConsent>,
+    )> {
         #[derive(serde::Deserialize)]
         struct Policies {
             policies: Vec<crate::agent_policies::AgentPolicy>,
+            #[serde(default)]
+            consents: Vec<crate::agent_policies::OrgConsent>,
         }
         let res = self
             .http
@@ -765,10 +772,10 @@ impl Core {
             .send()
             .await?;
         if res.status() == StatusCode::NOT_FOUND {
-            return Ok(Vec::new());
+            return Ok(Default::default());
         }
         let p: Policies = res.error_for_status()?.json().await?;
-        Ok(p.policies)
+        Ok((p.policies, p.consents))
     }
 
     fn machines_url(&self, rest: &str) -> String {
@@ -808,16 +815,33 @@ impl Core {
     }
 
     /// Keep an account for each agent the org provides, so its members'
-    /// agents start signed in ([`crate::org_agents`]).
+    /// agents start signed in ([`crate::org_agents`]), and record the
+    /// agreements the org accepted in `consents_file`.
     pub fn spawn_org_agents(
         self: Arc<Self>,
         accounts: Arc<crate::accounts::Accounts>,
+        consents_file: PathBuf,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
                 // A failed ask keeps the last answer.
                 match self.agent_policies().await {
-                    Ok(p) => crate::agent_policies::set(p),
+                    Ok((p, consents)) => {
+                        crate::agent_policies::set(p);
+                        // The agreements an org admin accepted, such as
+                        // IBM Bob's license: recorded once, kept after.
+                        match crate::agent_policies::record_org_consents(&consents_file, &consents)
+                        {
+                            Ok(added) => {
+                                for c in added {
+                                    tracing::info!(consent = %c, "accepted by the org");
+                                }
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not record the org's consents")
+                            }
+                        }
+                    }
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "asking for the org's agent policies failed")
                     }

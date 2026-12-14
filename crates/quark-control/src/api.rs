@@ -106,6 +106,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/agent-policies/{harness}",
             axum::routing::put(set_agent_policy),
         )
+        .route("/v1/orgs/{org}/agent-consents", get(agent_consents))
+        .route(
+            "/v1/orgs/{org}/agent-consents/{harness}/{consent}",
+            put(give_agent_consent),
+        )
         .route("/v1/orgs/{org}/agents", get(org_agents))
         .route("/v1/orgs/{org}/projects", get(org_projects))
         .route(
@@ -1546,6 +1551,46 @@ async fn set_agent_policy(
     Ok(Json(p))
 }
 
+/// The one-time agreements an org's admin may accept for every runtime in
+/// the org, by harness and consent id (keep in step with the harnesses'
+/// manifests: `[[launch.consents]]`).
+pub const AGENT_CONSENTS: &[(&str, &str)] = &[("bob", "license")];
+
+/// The one-time agreements the org's admins accepted. Any member.
+async fn agent_consents(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    Ok(Json(
+        json!({"consents": app.db.agent_consents(&org).await?}),
+    ))
+}
+
+/// Accepts an agent's one-time agreement (IBM Bob's license) for every
+/// runtime in the org: the admin calling has read it and agrees. Each
+/// runtime records it within a minute and writes the agent's own record on
+/// every host before it starts, so no worker stops to ask. Admin.
+async fn give_agent_consent(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, harness, consent)): Path<(String, String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    if !AGENT_CONSENTS.contains(&(harness.as_str(), consent.as_str())) {
+        return Err(ApiError::not_found("consent"));
+    }
+    app.db
+        .give_agent_consent(&org, &harness, &consent, &who.sub)
+        .await?;
+    Ok(Json(
+        json!({"consents": app.db.agent_consents(&org).await?}),
+    ))
+}
+
 /// The agents an org can provide its members (keep in step with
 /// workspace-gateway's orgAgentKinds and quarkd's org agents).
 pub const ORG_AGENT_KINDS: &[&str] = &["anthropic", "bob", "kiro"];
@@ -1812,16 +1857,30 @@ async fn core_owner_agents(
 }
 
 /// The org's agent policies, for its core: it refuses an account for an
-/// agent, or a way of signing in to one, the org doesn't allow.
+/// agent, or a way of signing in to one, the org doesn't allow. With them,
+/// the one-time agreements its admins accepted, which the core records.
 async fn core_agent_policies(
     State(app): St,
     headers: HeaderMap,
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = core_caller(&app, &headers, &dp).await?;
-    Ok(Json(
-        json!({"policies": app.db.agent_policies(&d.org_id).await?}),
-    ))
+    let consents: Vec<_> = app
+        .db
+        .agent_consents(&d.org_id)
+        .await?
+        .into_iter()
+        .map(|c| {
+            let at =
+                c.at.format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_default();
+            json!({"harness": c.harness, "consent": c.consent, "by": c.by, "at": at})
+        })
+        .collect();
+    Ok(Json(json!({
+        "policies": app.db.agent_policies(&d.org_id).await?,
+        "consents": consents,
+    })))
 }
 
 /// A worker host's name as a core gives it (the Quark Cluster's machineName).
