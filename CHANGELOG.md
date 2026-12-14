@@ -226,6 +226,10 @@ page lists every merged pull request.
 
 ### Changed
 
+- A runtime that can't wake says so. When the Quark Cluster is full, the waking page shows "Quark can't wake yet" and
+  why, instead of "Almost there…", and the console shows it as "Can't wake" with the reason. On kind, the one worker
+  now fits three 3 GiB workspaces instead of two 4 GiB ones, so one runtime with a worker host leaves room for
+  another runtime's core.
 - One runtime per person in each org, holding all their projects. Opening Quark Cloud starts yours if you have none
   (viewers start nothing), and a second is refused. The console's New project opens the Quark app's new-project flow
   in your runtime, starting it first if needed. Runtimes leave the Projects page: yours are on You, and admins see

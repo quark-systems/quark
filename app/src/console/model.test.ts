@@ -20,6 +20,11 @@ describe("clusterRow", () => {
     const r = clusterRow(cluster({ last_seen: "2026-12-13T11:25:00Z" }), { state: "suspended", worker_hosts: [] }, [matt], now);
     expect(r).toMatchObject({ state: "idle", stateLabel: "Asleep", filter: "asleep", used: "35 min ago" });
   });
+  it("shows a runtime the full Quark Cluster can't wake as a failure, saying why", () => {
+    const why = "The Quark Cluster has no room for it right now: other runtimes are awake.";
+    const r = clusterRow(cluster({ last_seen: "2026-12-13T11:25:00Z" }), { state: "suspended", wake_error: why, worker_hosts: [] }, [matt], now);
+    expect(r).toMatchObject({ state: "failed", stateLabel: "Can't wake", filter: "attention", problem: why });
+  });
   it("flags a Cluster that neither reports nor sleeps", () => {
     const r = clusterRow(cluster({ last_seen: "2026-12-12T10:00:00Z" }), { state: null, worker_hosts: null }, [matt], now);
     expect(r).toMatchObject({ state: "failed", stateLabel: "Not reporting", filter: "attention" });

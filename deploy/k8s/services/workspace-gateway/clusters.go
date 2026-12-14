@@ -7,7 +7,8 @@ package main
 //
 //	PUT    /_clusters/<dp>  {"registration_code": "..."}  Bearer CLUSTER_API_TOKEN
 //	       Create (or find) the core actor and hand it its settings (workspace-pairing /core-config).
-//	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ..., "current": bool}
+//	GET    /_clusters/<dp>  Bearer CLUSTER_API_TOKEN: {"state": "running" | "suspended" | ..., "current": bool,
+//	                         "wake_error": why its last wake failed, within the last minute}
 //	       current: whether the core runs its template's newest image (absent when that can't be told)
 //	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too
 //	POST   /_clusters/<dp>/suspend  put its worker hosts and core to sleep; it wakes on its next use
@@ -310,6 +311,9 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 			state = strings.ToLower(strings.TrimPrefix(s.String(), "ACTOR_STATE_"))
 		}
 		out := map[string]any{"state": state}
+		if p := c.g.wakeFailure(ref); p != "" && state != "running" {
+			out["wake_error"] = p // the console shows it as a runtime that can't wake
+		}
 		if current, ok := c.onCurrentTemplate(r.Context(), ref, coreTemplate); ok {
 			out["current"] = current
 		}
@@ -633,6 +637,7 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		msg := "Quark is waking up."
 		if wk.err != nil {
 			msg = "Quark couldn't wake: " + shortErr(wk.err)
+			w.Header().Set(wakeHeaderErr, wakeProblem(wk.err))
 		}
 		clusterError(w, http.StatusServiceUnavailable, "waking", msg)
 		return
@@ -723,12 +728,36 @@ const (
 // router, or waiting for its settings after a cold boot.
 var errCoreStarting = errors.New("quark is starting")
 
+// wakeHeaderErr carries why the last wake failed on a 503 while Quark retries, so the waking page (which polls rather
+// than reloads) can say so.
+const wakeHeaderErr = "X-Quark-Wake-Error"
+
+// wakeProblem is a failed wake as people read it: a full Quark Cluster says so (it wakes once another runtime sleeps).
+func wakeProblem(err error) string {
+	if status.Code(err) == codes.ResourceExhausted {
+		return "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as one goes to sleep."
+	}
+	return "The last try failed (" + shortErr(err) + "). Trying again."
+}
+
+// wakeFailure is the error of the last wake of ref when it failed within the last minute, else "".
+func (g *gateway) wakeFailure(ref actorRef) string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	w, ok := g.wakes[ref]
+	if !ok || w.err == nil || (!w.ended.IsZero() && time.Since(w.ended) > time.Minute) {
+		return ""
+	}
+	return wakeProblem(w.err)
+}
+
 // wakingPage is a page load while the core resumes: the Quark mark at play while it asks, every couple of seconds,
 // whether Quark is up, and opens it when it is. Without scripts it reloads itself instead.
 func wakingPage(w http.ResponseWriter, wk wake) {
-	note := "Nothing is lost while Quark sleeps."
+	note, title, problem := "Nothing is lost while Quark sleeps.", "Waking Quark", ""
 	if wk.err != nil {
-		note = "The last try failed (" + html.EscapeString(shortErr(wk.err)) + "). Trying again."
+		title, problem = "Quark can't wake yet", html.EscapeString(wakeProblem(wk.err))
+		w.Header().Set(wakeHeaderErr, wakeProblem(wk.err))
 	}
 	since := int64(0)
 	if !wk.started.IsZero() {
@@ -736,10 +765,11 @@ func wakingPage(w http.ResponseWriter, wk wake) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusServiceUnavailable)
-	fmt.Fprintf(w, wakingHTML, wakeRetry, note, since)
+	fmt.Fprintf(w, wakingHTML, wakeRetry, title, problem, note, since)
 }
 
-// wakingHTML: the refresh seconds, the note, and how long the wake has run (ms). The mark is the app's favicon
+// wakingHTML: the refresh seconds, the heading, why the last wake failed (empty: none), the note, and how long the
+// wake has run (ms). The mark is the app's favicon
 // (app/public/favicon.svg) with its two dots as quarks: they orbit while a third joins them.
 const wakingHTML = `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><noscript><meta http-equiv="refresh" content="%s"></noscript>
@@ -761,6 +791,8 @@ main{display:flex;flex-direction:column;align-items:center;text-align:center;gap
 h1{font-size:22px;font-weight:600;margin:0;letter-spacing:-.01em}
 .line{color:#a1a2a8;margin:0;min-height:1.5em;transition:opacity .4s}
 .note{color:#6f7179;font-size:13px;margin:0}
+.problem{color:#f0a0a0;background:#2a1a1d;border:1px solid #5a2a30;border-radius:8px;padding:10px 12px;margin:0;font-size:14px}
+.problem:empty{display:none}
 .bar{width:220px;height:3px;border-radius:2px;background:#24262d;overflow:hidden}
 .bar i{display:block;height:100%%;width:40%%;background:linear-gradient(90deg,transparent,#4a9cf6,transparent);animation:sweep 1.4s ease-in-out infinite}
 @keyframes trace{from{stroke-dashoffset:0}to{stroke-dashoffset:-100}}
@@ -773,7 +805,8 @@ h1{font-size:22px;font-weight:600;margin:0;letter-spacing:-.01em}
 <div class="orbit"><span class="q r"></span></div><div class="orbit b"><span class="q g"></span></div><div class="orbit c"><span class="q b"></span></div>
 <svg class="mark" viewBox="0 0 100 100"><path class="base" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="#4a9cf6" stroke-width="15" stroke-linejoin="round"/><path class="frame" pathLength="100" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="#4a9cf6" stroke-width="15" stroke-linejoin="round"/><circle class="dot" cx="40" cy="60" r="11" fill="#4a9cf6"/><circle class="dot two" cx="80" cy="20" r="13" fill="#4a9cf6"/></svg>
 </div>
-<h1>Waking Quark</h1>
+<h1 id="h">%s</h1>
+<p class="problem" id="problem" role="alert">%s</p>
 <p class="line" id="line" role="status">Gathering your quarks…</p>
 <div class="bar"><i></i></div>
 <p class="note">%s It opens by itself when it's ready.<br><span id="t"></span></p>
@@ -781,12 +814,16 @@ h1{font-size:22px;font-weight:600;margin:0;letter-spacing:-.01em}
 <script>
 (function(){
   var lines=["Gathering your quarks…","Binding the gluons…","Restoring your projects…","Waking the coordinators…","Warming up the agents…","Almost there…"];
-  var start=Date.now()-%d, i=0, el=document.getElementById("line"), t=document.getElementById("t");
-  setInterval(function(){i=Math.min(i+1,lines.length-1);el.style.opacity=0;setTimeout(function(){el.textContent=lines[i];el.style.opacity=1},400)},2600);
+  var start=Date.now()-%d, i=0, el=document.getElementById("line"), t=document.getElementById("t"),
+    h=document.getElementById("h"), p=document.getElementById("problem");
+  // A failed wake says why, and the hopeful lines stop until a try gets further.
+  function problem(msg){p.textContent=msg||"";h.textContent=msg?"Quark can't wake yet":"Waking Quark";el.style.display=msg?"none":""}
+  problem(p.textContent);
+  setInterval(function(){if(p.textContent)return;i=Math.min(i+1,lines.length-1);el.style.opacity=0;setTimeout(function(){el.textContent=lines[i];el.style.opacity=1},400)},2600);
   setInterval(function(){var s=Math.round((Date.now()-start)/1000);if(s>=5)t.textContent=s+"s so far"},1000);
   function ask(){
     fetch(location.href,{headers:{"Accept":"text/html","X-Quark-Wake":"1"},cache:"no-store",credentials:"same-origin"})
-      .then(function(r){if(r.status!==502&&r.status!==503&&r.status!==504){location.reload()}else{setTimeout(ask,2000)}})
+      .then(function(r){if(r.status!==502&&r.status!==503&&r.status!==504){location.reload()}else{problem(r.headers.get("X-Quark-Wake-Error"));setTimeout(ask,2000)}})
       .catch(function(){setTimeout(ask,3000)});
   }
   setTimeout(ask,1500);

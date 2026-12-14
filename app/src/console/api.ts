@@ -9,7 +9,7 @@ export type { CloudCluster, CloudOrg, CloudUser, NewInvitation, OrgInvitation, O
 export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says about one Cluster right now; `state` null when it didn't answer. */
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
-export interface LiveCluster { state: string | null; current?: boolean | null; worker_hosts: WorkerHost[] | null }
+export interface LiveCluster { state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null }
 /** A Quark project of the org, as its runtime last reported it. */
 export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: string | null }
 /** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */

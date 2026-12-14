@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"errors"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -220,5 +222,32 @@ func TestBareUpstream5xxBecomesStatusPage(t *testing.T) {
 	hdr["Sec-Fetch-Mode"] = "cors"
 	if resp, _ := get(t, gw.URL+"/api/x", hdr); resp.StatusCode != http.StatusGatewayTimeout {
 		t.Fatalf("fetch: want the 504 passed through, got %d", resp.StatusCode)
+	}
+}
+
+func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
+	f := newFakeWaker(ateapi.ActorState_ACTOR_STATE_SUSPENDED)
+	f.resumeErr = status.Error(codes.ResourceExhausted, "no worker has room for the actor")
+	g := wakingGateway(f)
+	g.awake(context.Background(), testRef)
+	<-f.done
+	_, w := g.awake(context.Background(), testRef)
+	rec := httptest.NewRecorder()
+	wakingPage(rec, w)
+	body := rec.Body.String()
+	if !strings.Contains(body, `<h1 id="h">Quark can't wake yet</h1>`) || !strings.Contains(body, "no room for it right now") {
+		t.Fatalf("want the page to say it can't wake and why, got %q", body)
+	}
+	if !strings.Contains(rec.Header().Get(wakeHeaderErr), "no room") {
+		t.Fatalf("want %s for the page's polls, got %q", wakeHeaderErr, rec.Header().Get(wakeHeaderErr))
+	}
+	if p := g.wakeFailure(testRef); !strings.Contains(p, "other runtimes are awake") {
+		t.Fatalf("want the failure for the fleet, got %q", p)
+	}
+	// A wake that didn't fail says nothing.
+	rec = httptest.NewRecorder()
+	wakingPage(rec, wake{})
+	if !strings.Contains(rec.Body.String(), `<h1 id="h">Waking Quark</h1>`) || rec.Header().Get(wakeHeaderErr) != "" {
+		t.Fatal("want no failure shown")
 	}
 }

@@ -768,13 +768,13 @@ def image_of(template: dict) -> str | None:
 
 
 def kind_template(persona: str, template: dict, images: dict[str, str], version: str) -> dict:
-    """A k8s/workspaces template as kind runs it: the local copy of its image, a size two of which fit k8s/kind's worker
-    (2 CPU, 4 GiB), and a name of its own. Templates are immutable, so the name's number has the image version and a
+    """A k8s/workspaces template as kind runs it: the local copy of its image, a size three of which fit k8s/kind's worker
+    (2 CPU, 3 GiB: a runtime's core and its worker host leave room for another core), and a name of its own. Templates are immutable, so the name's number has the image version and a
     checksum of the template: any change to either makes a new template, which `migrate` moves workspaces to."""
     t = json.loads(json.dumps(template))
     if name := image_of(t):
         t["containers"][0]["image"] = images[name]
-    t["resources"] = {"limits": {"cpuMillicores": 2000, "memoryBytes": 4 * 2**30}}
+    t["resources"] = {"limits": {"cpuMillicores": 2000, "memoryBytes": 3 * 2**30}}
     body = json.dumps({k: v for k, v in t.items() if k != "metadata"}, sort_keys=True)
     number = f"{template_version(version)}{zlib.crc32(body.encode()) % 100_000:05d}"
     t["metadata"]["name"] = f"workspace-{persona}-v{number}"
