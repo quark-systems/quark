@@ -417,7 +417,9 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         repos: 2,
         updated_at: "2026-12-14T00:00:00Z".into(),
     };
-    core.heartbeat(2, std::slice::from_ref(&selah)).await.unwrap();
+    core.heartbeat(2, std::slice::from_ref(&selah))
+        .await
+        .unwrap();
     let beat = cp.beats.lock().unwrap()[0].clone();
     assert_eq!(beat["projects"][0]["name"], "Selah");
     assert_eq!(beat["projects"][0]["repos"], 2);
