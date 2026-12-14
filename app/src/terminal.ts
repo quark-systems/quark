@@ -163,7 +163,7 @@ async function open(h: TermHandle) {
   };
   let resizeTimer = 0;
   const adapter = createXterm(opts, {
-    onData: (d) => { if (!h.typing) return; api.terminalInput(h.id, d).catch((e) => console.warn("terminal input failed", e)); },
+    onData: (d) => { if (!h.typing) return; api.terminalInput(h.id, d).catch((e) => inputFailed(h, e)); },
     onResize: (cols, rows) => {
       clearTimeout(resizeTimer);
       resizeTimer = window.setTimeout(() => api.terminalResize(h.id, cols, rows).catch(() => {}), 100);
@@ -188,6 +188,13 @@ async function open(h: TermHandle) {
   adapter.fit();
   if (h.typing) adapter.focus();
   setStatus(h, "live");
+}
+
+/** Keys that did not reach the agent say so on the terminal, instead of looking taken. */
+function inputFailed(h: TermHandle, e: unknown) {
+  console.warn("terminal input failed", e);
+  if (e instanceof ApiError && e.status === 404) setStatus(h, "error", "This terminal has ended, so your keys did not reach the agent.");
+  else setStatus(h, "error", `Your keys did not reach the agent: ${String((e as Error)?.message ?? e)}`);
 }
 
 function whenAttached(el: HTMLElement): Promise<void> {

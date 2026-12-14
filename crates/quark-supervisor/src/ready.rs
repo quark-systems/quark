@@ -269,6 +269,52 @@ mod tests {
         assert_eq!(dialog_key(agy, ready), None);
     }
 
+    /// Claude Code 2.1's folder trust and bypass-permissions warnings on a
+    /// fresh machine, as drawn in a 120-column tmux pane (2026-12-14).
+    fn claude_dialog(trust: bool, selected: &str) -> String {
+        let (head, yes) = if trust {
+            (
+                " Accessing workspace:\n /home/dev/.quark/work/p/t1\n Quick safety check: Is this a project you created or one you trust?\n Claude Code'll be able to read, edit, and execute files here.\n Security guide\n",
+                "Yes, I trust this folder",
+            )
+        } else {
+            (
+                "  WARNING: Claude Code running in Bypass Permissions mode\n  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.\n",
+                "Yes, I accept",
+            )
+        };
+        let opt = |o: &str| {
+            if o == selected {
+                format!(" ❯ {o}\n")
+            } else {
+                format!("   {o}\n")
+            }
+        };
+        format!(
+            "{head}{}{} enter to confirm · esc to cancel\n",
+            opt("No, exit"),
+            opt(yes)
+        )
+    }
+
+    #[test]
+    fn answers_claudes_first_run_warnings() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let j = |s: &str| judge(claude, &snap(s), s);
+        assert_eq!(j(&claude_dialog(true, "No, exit")), Screen::Answer(DOWN));
+        assert_eq!(
+            j(&claude_dialog(true, "Yes, I trust this folder")),
+            Screen::Answer(b"\r")
+        );
+        assert_eq!(j(&claude_dialog(false, "No, exit")), Screen::Answer(DOWN));
+        assert_eq!(
+            j(&claude_dialog(false, "Yes, I accept")),
+            Screen::Answer(b"\r")
+        );
+        assert_eq!(j("❯ Try \"write a test\"\n"), Screen::Unknown);
+    }
+
     #[test]
     fn dialogs_are_read_from_the_visible_screen() {
         let reg = ManifestRegistry::builtin();

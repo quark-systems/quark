@@ -2,14 +2,17 @@
 //! agent is started there.
 //!
 //! Claude Code opens a folder it has not seen on "Do you trust this
-//! folder?", and a first run with `--dangerously-skip-permissions` on a
-//! bypass-permissions warning. Both default to "No, exit", so a brief or a
-//! message typed in with Enter quits the agent. [`prepare_folder`] records
-//! both answers in the agent's config directory first, the same entries
-//! Claude Code writes when a person accepts them: the folder's
-//! `hasTrustDialogAccepted` in `.claude.json` and
-//! `skipDangerousModePermissionPrompt` in `settings.json`. Nothing is
-//! written into the folder itself, so a worker's worktree stays clean.
+//! folder?", a first run with `--dangerously-skip-permissions` on a
+//! bypass-permissions warning, an `ANTHROPIC_API_KEY` it has not seen on
+//! "Do you want to use this API key?", and a fresh machine on its text
+//! style and sign-in screens. Each takes a brief or a message typed in with
+//! Enter as its answer, mostly "No, exit". [`prepare_folder`] records the
+//! answers in the agent's config directory first, the same entries Claude
+//! Code writes when a person gives them: `hasCompletedOnboarding`, the
+//! key's `customApiKeyResponses` and the folder's `hasTrustDialogAccepted`
+//! in `.claude.json`, and `skipDangerousModePermissionPrompt` in
+//! `settings.json`. Nothing is written into the folder itself, so a
+//! worker's worktree stays clean, and nothing beyond those answers changes.
 //!
 //! IBM Bob gets Quark's worker hooks in its settings (Bob keeps one
 //! settings file), each a no-op unless `QUARK_HOOK_URL` is set.
@@ -91,15 +94,37 @@ pub fn prepare_folder(
             keys.push(real);
         }
     }
-    // Claude Code signing in with a token (a token account, a cloud core)
-    // must not open on its first-run login screens, which would take the
-    // agent's brief as answers.
-    let tokened = env
-        .iter()
-        .any(|(k, v)| k.ends_with(TOKEN_ENV) && !v.is_empty());
+    // An API key in the agent's environment opens Claude Code on "Detected
+    // a custom API key… Do you want to use this API key?", with "No" picked.
+    // The key is the one the account (or the org, at a Cluster's edge) gives
+    // the agent, so it is approved the way Claude Code records a person's
+    // yes: by its last 20 characters.
+    let api_key = env
+        .get(API_KEY_ENV)
+        .cloned()
+        .or_else(|| std::env::var(API_KEY_ENV).ok())
+        .filter(|k| !k.is_empty() && !k.starts_with("keychain:"));
+    // An agent signed in without its first-run screens (a token, a key, a
+    // cloud provider, or a login saved on this machine) must not open on
+    // them (text style, then sign-in), which would take the brief as
+    // answers. One with no sign-in at all keeps them, for a person to sign
+    // in through.
+    let signed_in = api_key.is_some()
+        || env
+            .iter()
+            .any(|(k, v)| !v.is_empty() && SIGN_IN_ENV.iter().any(|s| k.ends_with(s)))
+        || SIGN_IN_ENV
+            .iter()
+            .any(|s| std::env::var(s).is_ok_and(|v| !v.is_empty()))
+        || settings
+            .parent()
+            .is_some_and(|d| d.join(".credentials.json").is_file());
     edit_json(&state, |v| {
-        if tokened {
+        if signed_in {
             v["hasCompletedOnboarding"] = json!(true);
+        }
+        if let Some(key) = &api_key {
+            approve_api_key(v, key);
         }
         for key in &keys {
             let p = &mut v["projects"][key.as_str()];
@@ -117,6 +142,42 @@ pub fn prepare_folder(
 /// Claude Code's sign-in token variable; Quark's secret-backed forms
 /// (`QUARK_SECRET_…`, `QUARK_HOST_SECRET_…`) end with it too.
 const TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// Variables that sign Claude Code in without its first-run screens.
+const SIGN_IN_ENV: &[&str] = &[
+    TOKEN_ENV,
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+];
+
+/// The API key variable Claude Code asks about before using it.
+const API_KEY_ENV: &str = "ANTHROPIC_API_KEY";
+
+/// Record `key` as approved in Claude Code's state `v`
+/// (`customApiKeyResponses`), as Claude Code does when a person says yes:
+/// its last 20 characters, moved out of `rejected` if a person once said no.
+fn approve_api_key(v: &mut Value, key: &str) {
+    let chars: Vec<char> = key.chars().collect();
+    let tail: String = chars[chars.len().saturating_sub(20)..].iter().collect();
+    let r = &mut v["customApiKeyResponses"];
+    if !r.is_object() {
+        *r = json!({});
+    }
+    for list in ["approved", "rejected"] {
+        if !r[list].is_array() {
+            r[list] = json!([]);
+        }
+    }
+    let rejected = r["rejected"].as_array_mut().expect("an array");
+    rejected.retain(|k| k.as_str() != Some(tail.as_str()));
+    let approved = r["approved"].as_array_mut().expect("an array");
+    if !approved.iter().any(|k| k.as_str() == Some(tail.as_str())) {
+        approved.push(json!(tail));
+    }
+}
 
 /// Marks the hook commands Quark owns in a harness's settings.
 const QUARK_HOOK_MARK: &str = "# QUARK WORKER HOOK";
@@ -565,6 +626,52 @@ mod tests {
             read(&home.join(".claude.json"))["hasCompletedOnboarding"],
             true
         );
+    }
+
+    #[test]
+    fn an_api_key_is_approved_and_skips_the_first_run_screens() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let key = "sk-ant-api03-0123456789abcdefghijKLMNOPQRSTUVWXYZ";
+        let tail = &key[key.len() - 20..];
+        // A person once said no to it; Quark's launch says yes.
+        std::fs::write(
+            home.join(".claude.json"),
+            format!(
+                r#"{{"customApiKeyResponses":{{"approved":["other"],"rejected":["{tail}"]}}}}"#
+            ),
+        )
+        .unwrap();
+        let env = BTreeMap::from([(API_KEY_ENV.to_string(), key.to_string())]);
+        prepare_folder(claude, &folder, &env, Some(&home)).unwrap();
+        prepare_folder(claude, &folder, &env, Some(&home)).unwrap();
+        let state = read(&home.join(".claude.json"));
+        assert_eq!(state["hasCompletedOnboarding"], true);
+        assert_eq!(
+            state["customApiKeyResponses"],
+            json!({"approved": ["other", tail], "rejected": []})
+        );
+    }
+
+    #[test]
+    fn a_saved_login_skips_claudes_first_run_screens() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::write(home.join(".claude/.credentials.json"), "{}").unwrap();
+        prepare_folder(claude, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        let state = read(&home.join(".claude.json"));
+        assert_eq!(state["hasCompletedOnboarding"], true);
+        assert_eq!(state["customApiKeyResponses"], Value::Null);
     }
 
     #[test]

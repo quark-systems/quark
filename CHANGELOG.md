@@ -161,6 +161,15 @@ page lists every merged pull request.
 
 - `just kind-up` deletes the Cluster templates no Cluster is on before pruning images. Each run left the last one
   behind, each keeping a 10 GB image in the local registry, until the VM's disk filled and Quark Cloud's Postgres stopped.
+- Workers on a Quark Cluster start cleanly on a fresh machine. quarkd looked for `quark-relay` at the boxd path on a
+  Cluster's worker hosts, so it never answered Claude Code's first-run questions there (text style, security notes,
+  folder trust, the skip-permissions warning) and the brief's Enter picked "No, exit". Claude Code also gets its
+  `ANTHROPIC_API_KEY` approved ahead of "Do you want to use this API key?", and its folder trust and skip-permissions
+  warnings are answered on screen when they show anyway; a Codex worker trusts its worktree for the run, as the
+  coordinator did; IBM Bob's first-run license agreement is raised as the worker's question (Accept or Decline); Quark
+  never accepts it by itself.
+- Keys typed after Take over that cannot reach the agent (its terminal has ended) say so on the terminal instead of
+  doing nothing.
 - The app-wide Dispatch screen scrolls, so every rule can be seen.
 - A Quark Cluster's core now keeps its org's GitHub token, so Projects on it use the org's GitHub App for Issues and
   workers. `gh auth login` refused to run because the core's image already sets `GH_TOKEN`, so the core never recorded

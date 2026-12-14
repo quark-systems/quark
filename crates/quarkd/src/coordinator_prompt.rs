@@ -282,6 +282,15 @@ pub async fn answer(
                 c
             }
         };
+        // A prompt answered by a key (`Press y to accept…`) takes it alone.
+        if let Some(k) = p.keys.get(target) {
+            sessions
+                .input(project_id, k.as_bytes(), None)
+                .await
+                .map_err(|e| format!("could not press a key on the coordinator's screen: {e}"))?;
+            PROMPTS.answered(project_id);
+            return Ok(format!("selected {}. {label}", target + 1));
+        }
         let keys: &[u8] = match p.selected.cmp(&target) {
             std::cmp::Ordering::Equal => b"\r",
             std::cmp::Ordering::Less => DOWN,
@@ -313,6 +322,7 @@ mod tests {
             context: vec!["⚠ This operation affects files outside the workspace".into()],
             options: vec!["Approve Once".into(), "Reject".into()],
             selected: 0,
+            keys: Vec::new(),
         }
     }
 

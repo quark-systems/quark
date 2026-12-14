@@ -1100,15 +1100,17 @@ mod tests {
         assert!(argv[2].ends_with(r#""$@" -c "$(cat "$p")""#));
         assert_eq!(argv[4], "/w/.quark/coordinator.codex");
         assert_eq!(
-            &argv[5..9],
+            &argv[5..11],
             [
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
+                "-c",
+                r#"projects={ "/w" = { trust_level = "trusted" } }"#,
                 "--model",
                 "gpt-5.5"
             ]
         );
-        let rest = argv[9..].join(" ");
+        let rest = argv[11..].join(" ");
         assert!(rest.contains(r#"model_reasoning_effort="high""#), "{rest}");
         assert!(
             rest.contains(r#"mcp_servers.quark-coordinator.url="http://127.0.0.1:7777/v1/coordinator/p1/tok/mcp""#),

@@ -31,18 +31,38 @@ impl LaunchVars {
         }
     }
 
+    /// The value of placeholder `name`; `cwd_toml` is the working
+    /// directory as a TOML string, for a config override on the command line
+    /// (Codex's `-c projects={ {cwd_toml} = … }`).
+    fn value(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        if name == "cwd_toml" {
+            // A JSON string is a valid TOML basic string.
+            let cwd = self.cwd.as_deref()?;
+            return Some(serde_json::Value::from(cwd).to_string().into());
+        }
+        self.get(name).map(Into::into)
+    }
+
     /// `arg` with every `{name}` replaced, or `None` when a placeholder has
-    /// no value. Unknown placeholders count as unset.
+    /// no value. Unknown placeholders count as unset. A brace that does not
+    /// open a placeholder name (letters, digits, `_`, `:`) is kept as it
+    /// is, so an argument can hold a TOML inline table.
     fn fill(&self, arg: &str) -> Option<String> {
         let mut out = String::with_capacity(arg.len());
         let mut rest = arg;
         while let Some(start) = rest.find('{') {
-            let Some(len) = rest[start..].find('}') else {
-                break;
-            };
             out.push_str(&rest[..start]);
-            out.push_str(self.get(&rest[start + 1..start + len])?);
-            rest = &rest[start + len + 1..];
+            let after = &rest[start + 1..];
+            let name_len = after
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                .unwrap_or(after.len());
+            if name_len == 0 || !after[name_len..].starts_with('}') {
+                out.push('{');
+                rest = after;
+                continue;
+            }
+            out.push_str(&self.value(&after[..name_len])?);
+            rest = &after[name_len + 1..];
         }
         out.push_str(rest);
         Some(out)
@@ -135,6 +155,9 @@ mod tests {
             [
                 "codex",
                 "--dangerously-bypass-approvals-and-sandbox",
+                // The worktree is trusted for the run (a TOML table, braces kept).
+                "-c",
+                r#"projects={ "/w/t1" = { trust_level = "trusted" } }"#,
                 "--model",
                 "gpt-5.6",
                 "-c",

@@ -67,6 +67,9 @@ pub const BACKENDS_FILE: &str = "backends.yaml";
 pub const BOXD_RELAY: &str = "/home/boxd/.quark/bin/quark-relay";
 /// Where `quark-relay` is on an EC2 node (the node image puts it there).
 pub const EC2_RELAY: &str = "/usr/local/bin/quark-relay";
+/// Where `quark-relay` is on a Quark Cluster's worker host (the workspace
+/// image links it there, deploy/k8s/images/base/Containerfile).
+pub const CLUSTER_RELAY: &str = "/usr/local/bin/quark-relay";
 /// Where `quark-relay` is over SSH, from the login's home.
 pub const SSH_RELAY: &str = ".quark/bin/quark-relay";
 /// Where workers on a host reach quarkd, unless the host says.
@@ -278,6 +281,7 @@ impl HostConfig {
         self.relay.clone().unwrap_or_else(|| {
             match reach {
                 Reach::Machine { backend, .. } if backend == "ec2" => EC2_RELAY,
+                Reach::Machine { backend, .. } if backend == "cluster" => CLUSTER_RELAY,
                 Reach::Machine { .. } => BOXD_RELAY,
                 Reach::Ssh(_) => SSH_RELAY,
             }
@@ -1469,6 +1473,10 @@ mod tests {
         // A hosts file that names its own leaves them be.
         let own = with_cluster_hosts(two.clone(), Some("3"), None);
         assert_eq!(own.hosts.len(), 2);
+        // The relay is where the Cluster's image puts it: without it no
+        // worker's harness is prepared (trust, first-run answers) on its host.
+        let h = &two.hosts[0];
+        assert_eq!(h.relay(&h.reach().unwrap()), CLUSTER_RELAY);
     }
 
     #[test]

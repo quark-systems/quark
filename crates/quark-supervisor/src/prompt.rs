@@ -43,6 +43,10 @@ pub struct Prompt {
     pub options: Vec<String>,
     /// Index into `options` of the choice the cursor is on.
     pub selected: usize,
+    /// The key that picks each choice, for a prompt answered by a key
+    /// rather than a cursor (IBM Bob's license, `Press y to accept or n to
+    /// decline`); empty for a menu.
+    pub keys: Vec<String>,
 }
 
 impl Prompt {
@@ -190,9 +194,14 @@ pub fn detect(screen: &str) -> Option<Prompt> {
         }
         i = j.max(i + 1);
     }
-    let (first, options, selected) = match best {
+    let mut keys = Vec::new();
+    let (first, options, selected) = match best.or_else(|| unnumbered(&lines, near)) {
         Some(b) => b,
-        None => unnumbered(&lines, near)?,
+        None => {
+            let (first, options, k) = key_choices(&lines, near)?;
+            keys = k;
+            (first, options, 0)
+        }
     };
 
     let context: Vec<String> = {
@@ -215,6 +224,44 @@ pub fn detect(screen: &str) -> Option<Prompt> {
         context,
         options,
         selected,
+        keys,
+    })
+}
+
+/// A prompt answered by a single key, from its hint near the bottom:
+/// `Press y to accept or n to decline` (IBM Bob's license agreement on its
+/// first run). Returns the hint's line, the choices (`Accept`, `Decline`)
+/// and the key for each. Only one letter or digit counts as a key, so text
+/// such as "press Enter to open" is never read as a choice.
+fn key_choices(lines: &[&str], near: &[usize]) -> Option<(usize, Vec<String>, Vec<String>)> {
+    near.iter().rev().find_map(|&i| {
+        let line = unframe(lines[i]);
+        let lower = line.to_lowercase();
+        let at = lower.find("press ")?;
+        // The hint ends at a separator (`· Enter to open …`).
+        let hint = lower[at + "press ".len()..]
+            .split(['·', '|', ';', '(', ')'])
+            .next()?
+            .trim()
+            .trim_end_matches(['.', ','])
+            .to_string();
+        let mut options = Vec::new();
+        let mut keys = Vec::new();
+        for part in hint.split(" or ") {
+            let part = part.trim().trim_start_matches("press ").trim();
+            let (key, rest) = part.split_once(' ')?;
+            let verb = rest.trim().strip_prefix("to ")?.trim();
+            let mut chars = key.chars();
+            let k = chars.next()?;
+            if chars.next().is_some() || !k.is_ascii_alphanumeric() || verb.is_empty() {
+                return None;
+            }
+            let mut label: Vec<char> = verb.chars().collect();
+            label[0] = label[0].to_ascii_uppercase();
+            options.push(label.into_iter().collect::<String>());
+            keys.push(k.to_string());
+        }
+        (options.len() >= 2).then_some((i, options, keys))
     })
 }
 
@@ -406,6 +453,41 @@ mod tests {
 ────────────────────────────────────────────────────────────
  esc to close · ↑↓ to navigate · ↵ to select · Tab to edit
 ";
+
+    // IBM Bob 2.1.0's first run, captured in a 120-column tmux pane
+    // (2026-12-14): its license agreement, answered with y or n.
+    const BOB_LICENSE: &str = "\
+                           Users should independently verify accuracy of AI-generated content.
+   ────────────────────────────────────────────────────────────────────────────────────────────
+   IBM License Agreement
+   Select a license file and press Enter to open it in your system's default viewer.
+   ────────────────────────────────────────────────────────────────────────────────────────────
+   → IBM License
+     Non-IBM License
+     Notices
+     ↑↓ (1/3)
+   Press Enter to open the selected license file
+   Press y to accept or n to decline · Enter to open the selected file
+   ────────────────────────────────────────────────────────────────────────────────────────────
+";
+
+    #[test]
+    fn reads_a_prompt_answered_by_a_key() {
+        let p = detect(BOB_LICENSE).unwrap();
+        assert_eq!(p.options, ["Accept", "Decline"]);
+        assert_eq!(p.keys, ["y", "n"]);
+        assert!(
+            p.context.iter().any(|l| l == "IBM License Agreement"),
+            "{:?}",
+            p.context
+        );
+        assert_eq!(p.choice("1"), Ok(0));
+        assert_eq!(p.choice("decline"), Ok(1));
+        // A menu is still read by its cursor, with no keys.
+        assert!(detect(CLAUDE).unwrap().keys.is_empty());
+        // "Press Enter to …" alone names no key choice.
+        assert!(detect("Done.\n\n Press Enter to continue\n").is_none());
+    }
 
     #[test]
     fn reads_kiros_unnumbered_menu() {
