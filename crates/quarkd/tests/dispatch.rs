@@ -1091,7 +1091,16 @@ async fn projects_follow_the_default_rules_until_they_save_their_own() {
     let (_, rules) = call(&app, "GET", &uri, None).await;
     assert_eq!(names(&rules), ["Trivial"]);
 
-    let registry = Arc::new(quarkd::harness::HarnessRegistry::builtin());
+    // The same host as the API's: Claude Code set up, so the defaults fill.
+    let registry = Arc::new(quarkd::harness::HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        quarkd::harness::HostEnv {
+            path: Some(dir.path().join("bin").into_os_string()),
+            home: Some(dir.path().join("home")),
+            vars: Default::default(),
+            ..Default::default()
+        },
+    ));
     let projector = Projector::new(store.clone(), engine.clone())
         .with_session_roots(Default::default())
         .with_dispatch_defaults(quarkd::dispatch_defaults::Source {
