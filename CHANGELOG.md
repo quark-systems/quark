@@ -192,6 +192,9 @@ page lists every merged pull request.
 
 ### Changed
 
+- The console shows only what works: Tools lists the agents that can sign in in a project (Claude Code, Kiro, IBM
+  Bob), each with only the ways that work there, and the Clouds section of tools not yet in projects is gone.
+  Settings is in the nav for admins only; anyone else opening it lands on Projects.
 - The console's Projects page replaces Clusters and its "coming next" placeholder: each Project is a runtime of its own
   on the Quark Cluster. Any member starts one with New project and owns it; its owner or an admin puts it to sleep,
   upgrades it or deletes it. The "Not reported yet" health tiles and the empty Projects column are gone, and
