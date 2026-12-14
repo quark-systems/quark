@@ -174,6 +174,12 @@ page lists every merged pull request.
   picks squash, then a merge commit, then rebase; a `method` on `POST
   /v1/pull-requests/{id}:merge` that the repository disallows is refused before anything runs.
 
+### Changed
+
+- `just kind-up` runs only Quark Cloud and its Clusters: it no longer deploys dev-sso (the sign-in stand-in for quark8s's
+  own per-person workspaces) or serves them on port 8090, and `just kind-as` is gone. Quark Cloud stays at
+  quark.localhost:8091.
+
 ## 0.5.0-beta.2
 
 ### Fixed

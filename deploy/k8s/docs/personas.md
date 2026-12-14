@@ -57,8 +57,7 @@ A local cluster has no real sign-in: everyone who opens it is the one person in 
 `QUARK8S_GROUPS`. An admin can create a separate `sre` workspace under **Advanced settings → New workspace**.
 On EKS, the first image push creates and registers its digest-pinned template.
 
-To see what someone else would get, `just kind-as jane@example.com quark8s_profile_engineering` signs you in as them until
-the next `just kind-up`.
+In the Quark repo, kind no longer serves per-person workspaces (no SSO stand-in), so personas can't be tried there.
 
 ## Add a persona on a local cluster
 
