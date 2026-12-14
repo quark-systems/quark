@@ -10,6 +10,8 @@ import { checksMeta, countByState, filterPrs, PR_STATES, prStateMeta, prTitle, r
 import { Unavailable } from "../components/Unavailable";
 import { StandingApproval } from "../components/StandingApproval";
 import { ProjectLabel } from "../ui";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 export function PullRequests({ project: scope }: { project?: string } = {}) {
   const prsMap = useStore((s) => s.pullRequests);
@@ -86,7 +88,7 @@ export function PullRequests({ project: scope }: { project?: string } = {}) {
             ))}
             {!rows.length && (
               <div className="empty">
-                {available === null ? (connected ? "Loading…" : "Waiting for the daemon…") : `No ${state} pull requests.`}
+                {available === null ? (connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />) : `No ${state} pull requests.`}
               </div>
             )}
             <div className="pr-keys faint">

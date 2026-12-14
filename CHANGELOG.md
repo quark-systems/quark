@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- The Quark loading screen in the app too: it covers the window while a Cluster resumes, and every
+  screen that waits for the daemon or Cluster shows its small form instead of a bare line.
+
 - New project follows its design: the repository first, then the project's name (taken from the
   repository until you type one), then the coordinator agent as a card with "Use another agent";
   the goal, workers, delivery and workspace folder sit under More options.

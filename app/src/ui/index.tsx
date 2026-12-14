@@ -24,6 +24,7 @@ export type { Tone } from "./tone";
 export { ControlRow, Disclosure, Field, FieldError, FieldHint, Form, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle } from "./form";
 export type { OptionCardChoice } from "./form";
 export { FolderPicker } from "./FolderPicker";
+export { QuarkLoader, WaitingForQuark, WAKING_LINES } from "./QuarkLoader";
 export { ImagePreview } from "./ImagePreview";
 export { AttachButton, AttachmentList } from "./Attachments";
 export type { AttachmentChip } from "./Attachments";

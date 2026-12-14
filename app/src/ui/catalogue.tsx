@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -439,6 +439,18 @@ export const CATALOGUE: CatalogueEntry[] = [
     when: "Any folder on disk: a workspace, a local repository. Never a plain text box for a path.",
     contract: "value, onChange, title (the dialog's), label. Opens the system folder dialog in the desktop app when the daemon runs on this machine; otherwise falls back to typing the path, and says why.",
     example: () => <FolderPickerExample />,
+  },
+  {
+    name: "QuarkLoader",
+    when: "Any wait long enough to notice: a Cluster waking, a resume. The same art as the gateway's waking page, so waiting looks one way everywhere.",
+    contract: "title; lines (cycled every few seconds, the last one stays); note; compact for a screen's empty state; overlay to cover the window.",
+    example: () => <QuarkLoader title="Waking Quark" lines={WAKING_LINES} note="Nothing is lost while Quark sleeps." />,
+  },
+  {
+    name: "WaitingForQuark",
+    when: "A screen's empty state before the daemon or Cluster answers. Never a bare \"Waiting…\" line.",
+    contract: "cluster: whether it's a Quark Cluster, which words it.",
+    example: () => <WaitingForQuark cluster />,
   },
   {
     name: "AttachButton",

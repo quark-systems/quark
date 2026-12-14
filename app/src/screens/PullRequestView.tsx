@@ -20,6 +20,8 @@ import { closedBelow, evidenceOutcome, checkOutcome, checksMeta, mergeBlocker, p
 import { useDraft } from "../drafts";
 import { ProjectLabel } from "../ui";
 import { Discuss } from "../components/sidechat/ChatsPanel";
+import { WaitingForQuark } from "../ui/QuarkLoader";
+import { onCluster } from "../cloud";
 
 /** One PR; given a project it sits in that project's Pull requests tab and leads back to it. */
 export function PullRequestView({ id, project: scope }: { id: string; project?: string }) {
@@ -60,7 +62,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
     if (status === "unavailable") return <div className="screen scroll"><Unavailable what="The PR center" endpoint={`GET /v1/pull-requests/${id}`} /></div>;
     return (
       <div className="empty">
-        {status === "missing" ? "This pull request does not exist on the daemon." : status === "error" ? err : connected ? "Loading…" : "Waiting for the daemon…"}
+        {status === "missing" ? "This pull request does not exist on the daemon." : status === "error" ? err : connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />}
       </div>
     );
   }
