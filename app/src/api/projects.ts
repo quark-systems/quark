@@ -1,6 +1,6 @@
 // Projects and daemon health.
 
-import { enc, req, WAKE_HEADER } from "./client";
+import { ApiError, enc, req, WAKE_HEADER } from "./client";
 
 export interface AgentConfig {
   harness: string; model?: string | null; effort?: string | null;
@@ -82,6 +82,9 @@ export const projectsApi = {
   /** Saves a file pasted or dropped into a prompt box where the Project's agents can read it. */
   attach: (pid: string, file: Blob, name: string) =>
     req<Attachment>("POST", `/v1/projects/${enc(pid)}/attachments?name=${enc(name)}`, file),
+  /** A Project's accountable owner on a Quark Cluster; null when it has none. */
+  projectOwner: (id: string) => req<{ user_id: string; name: string }>("GET", `/v1/projects/${enc(id)}/owner`)
+    .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
   forgeRepositories: (refresh = false) => req<ForgeRepository[]>("GET", `/v1/forge/repositories${refresh ? "?refresh=true" : ""}`),
   health: (opts?: { wake?: boolean }) =>
     req<Health>("GET", "/v1/health", undefined, false, opts?.wake ? { [WAKE_HEADER]: "1" } : undefined),

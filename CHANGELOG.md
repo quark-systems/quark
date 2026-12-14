@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- A welcome on a Cluster's home for someone who hasn't started a project there yet: pick one of
+  the org's repositories, or paste any Git URL, and go on to New project; or download the desktop
+  app. A Cluster no longer opens Setup's machine checks on its own: its machine is its admins' to
+  look after.
+
 - A Cluster's own agent logins, which nobody added, are its admins' to disable or remove; a
   person's own stay theirs alone. A Cluster no longer keeps org-provided key accounts: the org
   holds no sign-in.

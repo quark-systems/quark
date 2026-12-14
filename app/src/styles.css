@@ -707,6 +707,15 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 .form.account-add { max-width: none; margin: 0; padding: 12px; gap: 8px; border: 1px dashed var(--line-2); border-radius: 6px; }
 .account-add-row { display: flex; gap: 8px; }
 .account-add-row > input { flex: 1; }
+.cluster-welcome { display: flex; flex-direction: column; gap: 10px; margin-bottom: 22px; }
+.cluster-welcome p { margin: 0; line-height: 1.5; }
+.welcome-title { font: 600 22px var(--sans); margin: 0; }
+.welcome-grid { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 16px; margin-top: 8px; }
+.welcome-card { border: 1px solid var(--line-2); border-radius: 12px; background: var(--bg-2); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; align-self: start; }
+.welcome-card h3 { font: 600 15px var(--sans); margin: 0; }
+.welcome-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.welcome-actions.start { justify-content: flex-start; }
+@media (max-width: 860px) { .welcome-grid { grid-template-columns: 1fr; } }
 .connect-agent { display: flex; flex-direction: column; gap: 10px; max-width: 720px; padding: 20px 22px; border: 1px solid var(--line-2); border-radius: 12px; background: var(--bg-2); margin-bottom: 18px; }
 .connect-agent p { margin: 0; line-height: 1.5; }
 .connect-title { font: 600 18px var(--sans); margin: 0; }
