@@ -23,6 +23,23 @@ optional = [["--model", "{model}"], ["--effort", "{effort}"]]
 prompt_via = "paste"
 resume = ["--continue"]
 
+# Quark records these answers in Claude Code's config before a launch
+# (quark_harness::prepare_folder); if that could not be done, they are
+# answered on screen, before the brief, whose Enter would pick "No, exit".
+# A worktree Quark made for the task, or Quark's own coordinator workspace,
+# is trusted, and the skip-permissions launch is what Quark asked for.
+[[launch.dialogs]]
+detect = ["Yes, I trust this folder", "No, exit"]
+options = ["No, exit", "Yes, I trust this folder"]
+choose = "Yes, I trust this folder"
+cursor = "❯"
+
+[[launch.dialogs]]
+detect = ["Bypass Permissions mode", "Yes, I accept", "No, exit"]
+options = ["No, exit", "Yes, I accept"]
+choose = "Yes, I accept"
+cursor = "❯"
+
 # macOS keeps the login in the keychain, so a missing file proves nothing.
 [account]
 env = "CLAUDE_CONFIG_DIR"

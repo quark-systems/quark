@@ -2471,6 +2471,13 @@ impl Supervisor {
                     c
                 }
             };
+            // A prompt answered by a key (`Press y to accept…`) takes it
+            // alone; a menu, arrows until its cursor is there, then Enter.
+            if let Some(k) = p.keys.get(target) {
+                self.sessions.input(&g.session, k.as_bytes()).await?;
+                pressed = true;
+                break;
+            }
             let keys: &[u8] = match p.selected.cmp(&target) {
                 std::cmp::Ordering::Equal => b"\r",
                 std::cmp::Ordering::Less => ready::DOWN,
