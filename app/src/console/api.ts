@@ -106,13 +106,18 @@ export const api = {
   giveAgentConsent: (o: string, harness: string, consent: string) =>
     call<{ consents: AgentConsent[] }>("PUT", `${org(o)}/agent-consents/${encodeURIComponent(harness)}/${encodeURIComponent(consent)}`).then((r) => r.consents),
   /** A harness's one-time agreement with its text, as the installed harness in a runtime of yours ships it. */
+  // A sleeping runtime is woken, and asked again every few seconds for up to two minutes while it starts.
   runtimeConsent: async (runtime: string, harness: string, consent: string): Promise<{ title: string; text: string | null }> => {
-    const r = await fetch(`/dp/${encodeURIComponent(runtime)}/v1/harnesses/${encodeURIComponent(harness)}/consents/${encodeURIComponent(consent)}`,
-      { headers: { "X-Quark-Wake": "1", Accept: "application/json" }, credentials: "same-origin" });
-    if (r.status === 503) throw new Error("Your runtime is waking up. Try again in a minute.");
-    if (!r.ok) throw new Error(`Your runtime answered ${r.status}.`);
-    const v = await r.json() as { consent: { title: string }; text?: string | null };
-    return { title: v.consent.title, text: v.text ?? null };
+    const url = `/dp/${encodeURIComponent(runtime)}/v1/harnesses/${encodeURIComponent(harness)}/consents/${encodeURIComponent(consent)}`;
+    for (let tries = 0; ; tries++) {
+      const r = await fetch(url, { headers: { "X-Quark-Wake": "1", Accept: "application/json" }, credentials: "same-origin" });
+      if (r.ok) {
+        const v = await r.json() as { title: string; text?: string | null };
+        return { title: v.title, text: v.text ?? null };
+      }
+      if (r.status < 502 || r.status > 504 || tries >= 24) throw new Error(r.status >= 502 ? "Your runtime didn't wake in time. Try again." : `Your runtime answered ${r.status}.`);
+      await new Promise((ok) => setTimeout(ok, 5000));
+    }
   },
   setAgentPolicy: (o: string, p: AgentPolicy) =>
     call<AgentPolicy>("PUT", `${org(o)}/agent-policies/${encodeURIComponent(p.harness)}`, { allowed: p.allowed, subscription: p.subscription, api_key: p.api_key }),
