@@ -19,7 +19,10 @@ known = ["opus", "sonnet", "haiku", "opusplan"]
 
 [launch]
 argv = ["claude", "--dangerously-skip-permissions"]
-optional = [["--model", "{model}"], ["--effort", "{effort}"]]
+# A worker also gets Quark's worker tools (report, ask, learned,
+# pull_request, done, ...) as the `quark` MCP server; the coordinator and
+# anything else launched without QUARK_MCP_URL does not.
+optional = [["--model", "{model}"], ["--effort", "{effort}"], ["--mcp-config", '{"mcpServers":{"quark":{"type":"http","url":"{env:QUARK_MCP_URL}"}}}']]
 prompt_via = "paste"
 resume = ["--continue"]
 
