@@ -77,6 +77,19 @@ pub enum CoordinatorEvent {
         answer: String,
         by: String,
     },
+    /// The user answered a decision that stands in for a worker's question
+    /// (or the daemon's, about a rate limit). The worker already has the
+    /// answer; this tells the coordinator, so it is not left thinking the
+    /// question is still open. The event's task is the worker's.
+    Decided {
+        /// The decision's id in the Quark store.
+        decision: String,
+        /// Its per-Project number, shown as `D-<number>`.
+        number: i64,
+        question: String,
+        answer: String,
+        by: String,
+    },
     /// A turn was opened for `items` and handed to the coordinator.
     /// `attempt` counts deliveries of the same turn (a restart redelivers).
     Woken {
@@ -135,6 +148,33 @@ pub async fn record_answer(
     log.append(e).await
 }
 
+/// Tell the coordinator the user answered decision `decision` for `task`'s
+/// worker, which already has the answer. Recording the same decision twice
+/// lands once.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_decided(
+    log: &dyn EventLog,
+    host: HostId,
+    project: &ProjectId,
+    task: Option<TaskId>,
+    decision: &str,
+    number: i64,
+    question: &str,
+    answer: &str,
+    by: &str,
+) -> Result<Seq> {
+    let ev = CoordinatorEvent::Decided {
+        decision: decision.to_string(),
+        number,
+        question: question.to_string(),
+        answer: answer.to_string(),
+        by: by.to_string(),
+    };
+    let mut e = NewEvent::typed(host, project.clone(), task, ev.kind(), &ev)?;
+    e.id = crate::stable_id(&["decided", project.as_str(), decision]);
+    log.append(e).await
+}
+
 fn one() -> u32 {
     1
 }
@@ -145,6 +185,7 @@ impl CoordinatorEvent {
             CoordinatorEvent::Prompt { .. } => "prompt",
             CoordinatorEvent::Requested { .. } => "requested",
             CoordinatorEvent::Answered { .. } => "answered",
+            CoordinatorEvent::Decided { .. } => "decided",
             CoordinatorEvent::Woken { .. } => "woken",
             CoordinatorEvent::Tool { .. } => "tool",
             CoordinatorEvent::ToolDone { .. } => "tool_done",

@@ -268,7 +268,9 @@ impl State {
                 self.covered.retain(|(_, s)| *s > through);
                 self.told.retain(|(_, s)| *s > through);
             }
-            CoordinatorEvent::Requested { .. } | CoordinatorEvent::Answered { .. } => {}
+            CoordinatorEvent::Requested { .. }
+            | CoordinatorEvent::Answered { .. }
+            | CoordinatorEvent::Decided { .. } => {}
         }
     }
 }
@@ -277,7 +279,11 @@ impl State {
 /// engines' cursors.
 fn is_bookkeeping(e: &Event) -> bool {
     let k = e.kind.as_str();
-    (e.kind.prefix() == PREFIX && !matches!(k, "coordinator.requested" | "coordinator.answered"))
+    (e.kind.prefix() == PREFIX
+        && !matches!(
+            k,
+            "coordinator.requested" | "coordinator.answered" | "coordinator.decided"
+        ))
         || k.ends_with(".cursor")
         || matches!(k, "away.shadowed" | "shadow.divergence")
 }

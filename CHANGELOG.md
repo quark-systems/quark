@@ -172,6 +172,9 @@ page lists every merged pull request.
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
 
 ### Fixed
+- When you answer a decision that stands in for a worker's question, the coordinator now hears about it as
+  an FYI (who answered, the question and the answer). Before, only the worker got the answer, so the
+  coordinator could tell you the question was still open.
 - A one-time agreement on an agent's screen (IBM Bob's license) is asked as itself, "Accept the IBM Bob license?",
   instead of as the screen's last line ("Press Enter to open the selected license file"). Accepting it on a
   coordinator's screen is now kept for every host too, as it already was on a worker's.

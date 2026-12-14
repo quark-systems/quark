@@ -11,14 +11,14 @@ use axum::http::{Request, StatusCode};
 use axum::Router;
 use quark_core::worker::{Transport, WorkerEnvelope, WorkerMessage};
 use quark_core::{event::kinds, EventLog, HostId, NewEvent, ProjectId, TaskId};
-use quark_systems::{CreateProject, DecisionState};
+use quark_systems::{CreateProject, DecisionState, TaskKind, TaskState};
 use quark_transcript::SessionRoots;
 use quarkd::accounts::{Accounts, StubQuota};
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
 use quarkd::coordinator_hands::{EngineHands, InputBrain};
 use quarkd::coordinator_http;
-use quarkd::engine::StubEngine;
+use quarkd::engine::{EngineTask, FleetSnapshot, Hold, StubEngine};
 use quarkd::harness::{HarnessRegistry, HostEnv};
 use quarkd::native_coordinator::{NativeCoordinator, Wiring};
 use quarkd::provision::Layout;
@@ -299,6 +299,106 @@ async fn ask_the_user_and_wake_on_the_answer() {
         "{}",
         sent[1].1
     );
+}
+
+#[tokio::test]
+async fn answering_a_worker_s_decision_tells_the_coordinator() {
+    let rig = rig().await;
+    let Rig {
+        store,
+        project,
+        engine,
+        typed,
+        coordinator,
+        app,
+        mcp_path,
+        ..
+    } = &rig;
+
+    // A worker's question is held for the coordinator, which puts it to
+    // the user in place.
+    let hold = Hold {
+        id: "t1:region".into(),
+        task_id: Some("t1".into()),
+        question: "us-east-1 or eu-west-1?".into(),
+        answer: None,
+        answered_by: None,
+        brief: Default::default(),
+    };
+    store
+        .apply_snapshot(
+            &project.id,
+            &FleetSnapshot {
+                tasks: vec![EngineTask {
+                    id: "t1".into(),
+                    title: "Deploy".into(),
+                    kind: Some(TaskKind::Ship),
+                    state: TaskState::Running,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: None,
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                }],
+            },
+        )
+        .unwrap();
+    engine.set_holds(vec![hold.clone()]);
+    store
+        .apply_holds(&project.id, &[hold], "2026-12-14T00:00:00Z")
+        .unwrap();
+    let call = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "ask_user",
+        "arguments": {
+            "key": "region",
+            "question": "Which region should the deploy go to?",
+            "context": "The worker is ready to deploy.",
+            "recommended_why": "closest to users",
+            "options": ["us-east-1", "eu-west-1"],
+            "recommended": "us-east-1",
+            "answers": {"task": "t1", "key": "region"}
+        }
+    }});
+    let (s, b) = send(app, post(mcp_path, call)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["result"]["isError"], false, "{b}");
+    let open = store
+        .list_project_decisions(Some(&project.id), Some(DecisionState::Open))
+        .unwrap();
+    assert_eq!(open.len(), 1);
+    let decision = open[0].clone();
+    rig.turn_ends().await;
+    let before = typed.sent().len();
+
+    // The user answers: the worker gets it, and the coordinator hears it
+    // as an FYI instead of being left thinking the question is open.
+    let (s, b) = send(
+        app,
+        post(
+            &format!("/v1/decisions/{}:answer", decision.id),
+            json!({"answer": "eu-west-1", "answered_by": "Matt", "why": "data residency"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(engine.writes().len(), 1, "the worker gets the answer");
+    coordinator.pass().await.unwrap();
+    let sent = typed.sent();
+    assert_eq!(sent.len(), before + 1);
+    let wake = &sent[before].1;
+    assert!(
+        wake.contains("- [decided] t1: FYI: Matt answered decision D-"),
+        "{wake}"
+    );
+    assert!(wake.contains("Answer: eu-west-1"), "{wake}");
+    assert!(wake.contains("Why: data residency"), "{wake}");
 }
 
 #[tokio::test]

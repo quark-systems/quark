@@ -43,6 +43,10 @@ pub enum Need {
     Requested,
     /// The user answered a decision the coordinator raised.
     Answered,
+    /// For the coordinator's information: the user answered a decision
+    /// that stands in for a worker's question, and the worker already has
+    /// the answer.
+    Decided,
     /// A task's pull request merged, so work that waited on it can start.
     Merged,
     /// A pull request merged into a branch other than the default, and its
@@ -85,6 +89,7 @@ impl Need {
             Need::HostUnhealthy => "host unhealthy",
             Need::Requested => "requested",
             Need::Answered => "answered",
+            Need::Decided => "decided",
             Need::Merged => "merged",
             Need::Stranded => "not landed",
             Need::BaseClosed => "base closed",
@@ -256,6 +261,23 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
                 Need::Answered,
                 format!("{task_prefix}{by} answered your question {key}: {answer}"),
                 format!("answered:{key}"),
+            )),
+            Ok(CoordinatorEvent::Decided {
+                decision,
+                number,
+                question,
+                answer,
+                by,
+            }) => Some(item(
+                Need::Decided,
+                format!(
+                    "{task_prefix}FYI: {by} answered decision D-{number}, so it is closed. \
+                     The worker already has the answer; nothing to pass on.\nQuestion: {}\n\
+                     Answer: {}",
+                    question.trim(),
+                    answer.trim()
+                ),
+                format!("decided:{decision}"),
             )),
             _ => None,
         };
@@ -550,6 +572,37 @@ mod tests {
             m.summary,
             "merged: https://x/pr/4. Start any work that was waiting on it."
         );
+    }
+
+    #[test]
+    fn a_worker_s_answered_decision_wakes_as_an_fyi() {
+        let decided = CoordinatorEvent::Decided {
+            decision: "dec_9".into(),
+            number: 194,
+            question: "Deploy to dev3?".into(),
+            answer: "Yes".into(),
+            by: "Matt".into(),
+        };
+        let d = judgment(
+            &ev(
+                7,
+                Some("t4"),
+                "coordinator.decided",
+                serde_json::to_value(&decided).unwrap(),
+            ),
+            &AwayState::default(),
+        )
+        .unwrap();
+        assert_eq!(d.need, Need::Decided);
+        assert_eq!(d.key, "decided:dec_9");
+        assert_eq!(d.task, Some(TaskId::from("t4")));
+        assert!(
+            d.summary
+                .starts_with("t4: FYI: Matt answered decision D-194"),
+            "{}",
+            d.summary
+        );
+        assert!(d.summary.contains("Question: Deploy to dev3?\nAnswer: Yes"));
     }
 
     #[test]

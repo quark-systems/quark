@@ -1035,6 +1035,9 @@ pub(crate) async fn answer(
         project_id: target.project_id,
         root: root.into(),
     };
+    // A decision that stands in for a worker's (or the daemon's) question:
+    // its answer goes to the worker, and the coordinator hears it as an FYI.
+    let mut tell_coordinator = false;
     if let Some(key) = crate::store::coordinator_decision_key(&target.engine_id) {
         // The native coordinator's own question: the answer wakes it
         // through the event log.
@@ -1097,6 +1100,7 @@ pub(crate) async fn answer(
         )
         .resume(&ws, &decision, &engine_answer)
         .await?;
+        tell_coordinator = true;
     } else {
         // A worker reads the picked option with what it leads to, since
         // the coordinator may have reworded the worker's question.
@@ -1109,6 +1113,7 @@ pub(crate) async fn answer(
             .engine
             .answer(&ws, &target.engine_id, &engine_answer, &answered_by)
             .await?;
+        tell_coordinator = true;
     }
     let note = AnswerNote {
         why,
@@ -1129,7 +1134,47 @@ pub(crate) async fn answer(
         "conflict" => already_answered(),
         _ => e,
     })?;
+    if tell_coordinator {
+        tell_coordinator_decided(state, &ws.project_id, &decision).await;
+    }
     Ok(decision)
+}
+
+/// Tell the Project's coordinator that `d`, a decision standing in for a
+/// worker's question, was answered. The worker already has the answer, so
+/// this is only so the coordinator does not think the question is still
+/// open. Best effort: the answer is recorded and delivered either way.
+async fn tell_coordinator_decided(state: &AppState, project: &str, d: &quark_systems::Decision) {
+    // Wake items name a task by the engine's id, as workers' own do.
+    let task = match d.task_id.clone() {
+        Some(id) => db(state, move |s| s.task_target(&id))
+            .await
+            .ok()
+            .map(|t| quark_core::TaskId::new(t.engine_id)),
+        None => None,
+    };
+    let answer = match d.answer_why.as_deref() {
+        Some(w) => format!(
+            "{}\n\nWhy: {w}",
+            d.answer.as_deref().unwrap_or("").trim_end()
+        ),
+        None => d.answer.clone().unwrap_or_default(),
+    };
+    if let Err(e) = quark_coordinator::events::record_decided(
+        &state.events,
+        crate::host(),
+        &quark_core::ProjectId::new(project.to_string()),
+        task,
+        &d.id,
+        d.number,
+        &d.question,
+        &answer,
+        d.answered_by.as_deref().unwrap_or("the user"),
+    )
+    .await
+    {
+        tracing::warn!(decision = %d.id, error = %e, "could not tell the coordinator a decision was answered");
+    }
 }
 
 /// What the engine is sent for `answer` to `d`, then the user's reason. A
