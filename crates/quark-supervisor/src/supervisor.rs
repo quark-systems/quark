@@ -1497,6 +1497,30 @@ impl Supervisor {
         Ok(())
     }
 
+    /// Record `url` as one of the task's pull requests, found by someone
+    /// other than its worker (such as on the forge, by its branch). The
+    /// task's state does not change. `false` when the task already has it,
+    /// or has ended.
+    pub async fn record_pull_request(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        url: &str,
+    ) -> Result<bool> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let Some(record) = self.ledger.states().get(project, task) else {
+            return Ok(false);
+        };
+        if record.state.is_finished() || record.pull_requests.iter().any(|p| p == url) {
+            return Ok(false);
+        }
+        self.transition(project, task, TaskEvent::PullRequest { url: url.into() })
+            .await?;
+        Ok(true)
+    }
+
     /// Give a finished task's worktree back. Refused while the task is
     /// still open; a worktree with uncommitted or unpushed work is kept and
     /// reported, never discarded. A done task with a pull request landed
