@@ -976,8 +976,16 @@ impl Accounts {
                 .cloned()
         });
 
+        let own = least_busy(
+            accounts
+                .iter()
+                .filter(|a| owns(a, owner.as_deref()) && ready(a)),
+        );
         let chosen = match (sticky, pool) {
             (Some(a), _) => a.id.clone(),
+            // The work's owner signs in as themselves: their own ready sign-in
+            // goes before any account the Cluster or machine has.
+            (None, None) if own.is_some() => own.map(|a| a.id.clone()).unwrap_or_default(),
             (None, None) => {
                 let id = default_account_id(h.id());
                 // A token account, or the org's agent on a Quark Cluster, is there
@@ -1146,6 +1154,7 @@ impl Accounts {
             .into_iter()
             .filter(|a| a.harness == h.id() && usable(a, owner.as_deref()))
             .map(|a| quark_dispatch::PoolAccount {
+                own: owns(&a, owner.as_deref()),
                 ready: ready(&a),
                 disabled: !a.enabled,
                 env: env_of(h.as_ref(), &a).into_iter().collect(),
@@ -1510,6 +1519,10 @@ fn standing(
 /// the first listed.
 /// Whether work in a Project owned by `owner` may run under `a`: an account
 /// with no owner is for every Project, a person's own only for theirs.
+fn owns(a: &Account, owner: Option<&str>) -> bool {
+    owner.is_some_and(|o| a.owner.as_ref().is_some_and(|w| w.user_id == o))
+}
+
 fn usable(a: &Account, owner: Option<&str>) -> bool {
     a.owner
         .as_ref()

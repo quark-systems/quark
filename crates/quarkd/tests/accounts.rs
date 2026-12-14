@@ -1642,3 +1642,53 @@ async fn a_persons_own_account_runs_only_their_projects_work() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_projects_owner_signs_its_agents_in_as_themselves() {
+    let s = setup();
+    let dir = s.claude_dir("ada");
+    let ada = add(&s, json!({"harness": "claude-code", "config_dir": dir})).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    s.accounts
+        .set_owner(
+            &ada,
+            quark_systems::AccountOwner {
+                user_id: "usr_ada".into(),
+                name: "ada".into(),
+            },
+        )
+        .await
+        .unwrap();
+    s.quota.set(&dir, reading("claude", 80.0));
+    s.accounts.refresh_quota(None).await.unwrap();
+    let (adas, nobodys) = (project(&s, "adas").await, project(&s, "nobodys").await);
+    s.store
+        .set_project_owner(
+            &adas,
+            &quarkd::store::ProjectOwner::from_github("usr_ada", None, "1", "ada"),
+        )
+        .unwrap();
+    let lease = |p: &str| {
+        let (p, accounts) = (p.to_string(), s.accounts.clone());
+        async move {
+            accounts
+                .lease(&Holder::Coordinator(p), &agent(None))
+                .await
+                .unwrap()
+                .unwrap()
+                .account_id
+        }
+    };
+    // With no pool, the owner's own sign-in goes before the default login.
+    assert_eq!(lease(&adas).await, ada);
+    assert_eq!(lease(&nobodys).await, "default-claude-code");
+    // Workers choose the same way: the owner's account is marked as theirs.
+    let pool = s
+        .accounts
+        .pool_accounts("claude-code", Some(&adas))
+        .await
+        .unwrap();
+    assert!(pool.iter().any(|a| a.id == ada && a.own), "{pool:?}");
+}
