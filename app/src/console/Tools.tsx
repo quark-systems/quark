@@ -1,11 +1,15 @@
 // Console: Tools. Every kind of tool the org's projects use, managed in one place, a section for each
-// kind: agents (which are allowed, and how people sign in to each), source control (the GitHub App),
-// issue trackers and clouds. People always sign in to a tool as themselves; the org holds no key.
+// kind: agents (which are allowed, and how people sign in to each), source control (the GitHub App)
+// and issue trackers. Only what works in a project is shown. People always sign in to a tool as
+// themselves; the org holds no key.
 import { AGENTS } from "../agentCatalog";
 import React, { useCallback, useEffect, useState } from "react";
 import { api, type AgentPolicy, type CloudOrg, type OrgGitHub } from "./api";
 import { Button, StatePill } from "./parts";
 import { Section } from "./Settings";
+
+/** The agents that can run in a project, each with only the ways it can sign in there. */
+export const PROJECT_AGENTS = AGENTS.filter((a) => a.onCluster?.subscription || a.onCluster?.api_key);
 
 /** The org's policy for an agent; with none set, it is allowed either way. */
 export function policyFor(policies: AgentPolicy[], harness: string): AgentPolicy {
@@ -45,16 +49,15 @@ export function Tools({ org }: { org: CloudOrg }) {
           <table className="c-table" data-testid="agent-policies">
             <thead><tr><th style={{ width: 180 }}>Agent</th><th style={{ width: 170 }}>Use</th><th>Ways to sign in</th></tr></thead>
             <tbody>
-              {AGENTS.map((a) => {
+              {PROJECT_AGENTS.map((a) => {
                 const p = policyFor(policies ?? [], a.harness);
-                const check = (field: "subscription" | "api_key", label: string) => (
+                const check = (field: "subscription" | "api_key", label: string) => a.onCluster?.[field] ? (
                   <label className="c-check">
                     <input type="checkbox" checked={p.allowed && p[field]} disabled={!admin || busy || !p.allowed || !policies}
                       onChange={(e) => setPolicy({ ...p, [field]: e.target.checked })} />
                     <span>{label}</span>
-                    {!a.onCluster?.[field] && <span className="ink-3 small" title="People can't sign in this way in a project yet">not in projects yet</span>}
                   </label>
-                );
+                ) : null;
                 return (
                   <tr key={a.harness} className={p.allowed ? undefined : "dim"}>
                     <td><span className="name">{a.name}</span></td>
@@ -112,18 +115,11 @@ export function Tools({ org }: { org: CloudOrg }) {
         ]} />
       </Section>
 
-      <Section title="Clouds" sub="Cloud command lines agents may use in a project, each signed in as the person who started the work.">
-        <Catalog rows={[
-          { name: "AWS", what: "aws, and tools that use it such as terraform", how: "Each person · SSO", state: "Not in projects yet" },
-          { name: "Google Cloud", what: "gcloud", how: "Each person · sign-in", state: "Not in projects yet" },
-          { name: "Azure", what: "az", how: "Each person · sign-in", state: "Not in projects yet" },
-        ]} />
-      </Section>
     </>
   );
 }
 
-/** A section's tools as a read-only table, for kinds the console can't manage yet. */
+/** A section's tools as a read-only table: each is set up per Project, in the Quark app. */
 function Catalog({ rows }: { rows: { name: string; what: string; how: string; state: string }[] }) {
   return (
     <div className="c-table-box">

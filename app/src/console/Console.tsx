@@ -16,11 +16,12 @@ import { Tools } from "./Tools";
 
 const NEW_ORG = "__new_org";
 
-const NAV: { page: Page; label: string; icon: IconName }[] = [
+/** The nav, with Settings for the org's admins only. */
+const NAV: { page: Page; label: string; icon: IconName; admin?: boolean }[] = [
   { page: "clusters", label: "Projects", icon: "repository" },
   { page: "people", label: "People", icon: "id-card" },
   { page: "tools", label: "Tools", icon: "library" },
-  { page: "settings", label: "Settings", icon: "shield-check" },
+  { page: "settings", label: "Settings", icon: "shield-check", admin: true },
   { page: "you", label: "You", icon: "compass" },
 ];
 
@@ -73,7 +74,7 @@ export function Console() {
     <div className="c-shell">
       <nav className="c-nav" aria-label="Quark Cloud">
         <div className="c-nav-head"><Mark />{org && <span className="label" style={{ marginLeft: "auto" }} data-testid="my-role">{ROLE_WORD[shownRole(org)]}</span>}</div>
-        {NAV.map((n) => (
+        {NAV.filter((n) => !n.admin || org?.role === "admin").map((n) => (
           <a key={n.page} className="c-nav-item" aria-current={route.page === n.page ? "page" : undefined} {...link(n.page, org?.id ?? null)}>
             <Icon name={n.icon} size={16} />{n.label}
           </a>
@@ -103,7 +104,10 @@ export function Console() {
           <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
         )}
         {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
-        {me && org && route.page === "settings" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
+        {me && org && route.page === "settings" && org.role !== "admin" && (
+          <Clusters key={org.id} org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+        )}
+        {me && org && route.page === "settings" && org.role === "admin" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
           changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }} />}
         {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
         {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
