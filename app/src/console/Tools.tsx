@@ -1,4 +1,4 @@
-// Console: Tools. Every kind of tool the org's Clusters use, managed in one place, a section for each
+// Console: Tools. Every kind of tool the org's projects use, managed in one place, a section for each
 // kind: agents (which are allowed, and how people sign in to each), source control (the GitHub App),
 // issue trackers and clouds. People always sign in to a tool as themselves; the org holds no key.
 import { AGENTS } from "../agentCatalog";
@@ -37,7 +37,7 @@ export function Tools({ org }: { org: CloudOrg }) {
 
   return (
     <>
-      <header className="c-head"><h1 className="title">Tools</h1><span className="ink-3">What agents in {org.name}'s Clusters can use, and how people sign in to each</span></header>
+      <header className="c-head"><h1 className="title">Tools</h1><span className="ink-3">What agents in {org.name}'s projects can use, and how people sign in to each</span></header>
       {err && <div className="c-error" role="alert">{err}</div>}
 
       <Section title="Agents" sub="They run coordinators and workers. Choose which agents people in the org may use, and the ways they may sign in to each. Everyone signs in as themselves in the Quark app; the org never holds a key.">
@@ -52,7 +52,7 @@ export function Tools({ org }: { org: CloudOrg }) {
                     <input type="checkbox" checked={p.allowed && p[field]} disabled={!admin || busy || !p.allowed || !policies}
                       onChange={(e) => setPolicy({ ...p, [field]: e.target.checked })} />
                     <span>{label}</span>
-                    {!a.onCluster?.[field] && <span className="ink-3 small" title="People can't sign in this way on a Cluster yet">not on Clusters yet</span>}
+                    {!a.onCluster?.[field] && <span className="ink-3 small" title="People can't sign in this way in a project yet">not in projects yet</span>}
                   </label>
                 );
                 return (
@@ -76,10 +76,10 @@ export function Tools({ org }: { org: CloudOrg }) {
             </tbody>
           </table>
         </div>
-        {admin && <span className="small ink-3">An allowed agent keeps at least one way to sign in. Each Cluster picks up a change within five minutes and refuses what it no longer allows.</span>}
+        {admin && <span className="small ink-3">An allowed agent keeps at least one way to sign in. Each project picks up a change within five minutes and refuses what it no longer allows.</span>}
       </Section>
 
-      <Section title="Source control" sub="GitHub, through the Quark GitHub App on the team's GitHub account. Clusters get hour-long tokens from it for the org's repositories; nobody pastes a token.">
+      <Section title="Source control" sub="GitHub, through the Quark GitHub App on the team's GitHub account. Projects get hour-long tokens from it for the org's repositories; nobody pastes a token.">
         {!gh && <span className="ink-3">Loading…</span>}
         {gh && !gh.ready && <span className="ink-3">This Quark Cloud has no GitHub App set up yet. Whoever runs it sets one up first.</span>}
         {gh?.ready && (
@@ -89,7 +89,7 @@ export function Tools({ org }: { org: CloudOrg }) {
                 ? <><StatePill state="done" label="Connected" /><span className="ink-2">Linked to <strong>{gh.installation.account}</strong></span></>
                 : <><StatePill state="needs" label="Not connected" /><span className="ink-2">Agents can't reach the org's repositories yet.</span></>}
               {admin && gh.installation && <Button variant="ghost" small disabled={busy} style={{ marginLeft: "auto" }}
-                onClick={() => { if (window.confirm(`Unlink ${gh.installation!.account}? Agents in ${org.name}'s Clusters lose access to its repositories.`)) void act(() => api.unlinkGitHub(org.id)); }}>Unlink</Button>}
+                onClick={() => { if (window.confirm(`Unlink ${gh.installation!.account}? Agents in ${org.name}'s projects lose access to its repositories.`)) void act(() => api.unlinkGitHub(org.id)); }}>Unlink</Button>}
             </div>
             {admin && (
               <div className="c-row">
@@ -112,11 +112,11 @@ export function Tools({ org }: { org: CloudOrg }) {
         ]} />
       </Section>
 
-      <Section title="Clouds" sub="Cloud command lines agents may use in a Cluster, each signed in as the person who started the work.">
+      <Section title="Clouds" sub="Cloud command lines agents may use in a project, each signed in as the person who started the work.">
         <Catalog rows={[
-          { name: "AWS", what: "aws, and tools that use it such as terraform", how: "Each person · SSO", state: "Not on Clusters yet" },
-          { name: "Google Cloud", what: "gcloud", how: "Each person · sign-in", state: "Not on Clusters yet" },
-          { name: "Azure", what: "az", how: "Each person · sign-in", state: "Not on Clusters yet" },
+          { name: "AWS", what: "aws, and tools that use it such as terraform", how: "Each person · SSO", state: "Not in projects yet" },
+          { name: "Google Cloud", what: "gcloud", how: "Each person · sign-in", state: "Not in projects yet" },
+          { name: "Azure", what: "az", how: "Each person · sign-in", state: "Not in projects yet" },
         ]} />
       </Section>
     </>

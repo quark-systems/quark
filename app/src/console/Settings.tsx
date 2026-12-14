@@ -77,10 +77,10 @@ export function Settings({ org, tools, changed }: {
       </Section>
       <Section title="Sign-in" sub="How people sign in and how long a session lasts.">
         <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Identity provider</span><span className="ink-2">GitHub</span></div>
-        <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Session</span><span className="ink-2">30 days unused; access changes reach every Cluster within 15 minutes</span></div>
+        <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Session</span><span className="ink-2">30 days unused; access changes reach every project within 15 minutes</span></div>
       </Section>
       {owner && (
-        <Section title="Delete this org" sub="Delete its Clusters first, on Clusters. Then the org, its people's access, invitations, GitHub link and tool settings go with it.">
+        <Section title="Delete this org" sub="Delete its projects first, on Projects. Then the org, its people's access, invitations, GitHub link and tool settings go with it.">
           <div className="c-row"><Button variant="danger" disabled={busy} onClick={remove} data-testid="delete-org">Delete {org.name}</Button></div>
         </Section>
       )}

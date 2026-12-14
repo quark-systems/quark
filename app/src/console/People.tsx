@@ -52,11 +52,11 @@ export function People({ org, me }: { org: CloudOrg; me: string }) {
         <h1 className="title">People</h1>
         {members && <span className="ink-3">{n} {n === 1 ? "person" : "people"}{invites && invites.length ? ` · ${invites.length} invited` : ""}</span>}
       </header>
-      <p className="ink-3" style={{ maxWidth: 720 }}>Viewers read, members work, admins run the org's Clusters, people and tools, and owners also name and delete the org. A change reaches every Cluster within 15 minutes.</p>
+      <p className="ink-3" style={{ maxWidth: 720 }}>Viewers read, members work, admins run the org's projects, people and tools, and owners also name and delete the org. A change reaches every project within 15 minutes.</p>
       {err && <div className="c-error" role="alert">{err}</div>}
       <div className="c-table-box">
         <table className="c-table" data-testid="members">
-          <thead><tr><th>Person</th><th style={{ width: 180 }}>Role</th><th style={{ width: 140 }}>Clusters</th>{admin && <th style={{ width: 110 }} aria-label="Actions" />}</tr></thead>
+          <thead><tr><th>Person</th><th style={{ width: 180 }}>Role</th><th style={{ width: 140 }}>Projects</th>{admin && <th style={{ width: 110 }} aria-label="Actions" />}</tr></thead>
           <tbody>
             {(members ?? []).map((m) => (
               <tr key={m.user.id} data-testid="member">

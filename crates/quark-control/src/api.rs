@@ -765,7 +765,7 @@ fn org_update(u: crate::db::OrgUpdate) -> ApiResult<StatusCode> {
         OrgUpdate::HasClusters => Err(ApiError::new(
             StatusCode::CONFLICT,
             "has_clusters",
-            "delete the org's Clusters first",
+            "delete the org's projects first",
         )),
     }
 }
