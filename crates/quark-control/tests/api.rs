@@ -1054,15 +1054,38 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
         .unwrap()
         .clone();
 
-    // The first visit makes their org and links the App on their own account;
-    // with no Quark Cluster to make Clusters in, it says Quark isn't ready.
+    // The first visit makes nothing: it asks them to set up an org.
     let (s, _, _, body) = browse(&r, "/", std::slice::from_ref(&session)).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("Quark isn"), "{body}");
+    assert!(body.contains("Set up your org"), "{body}");
     let t = sign_in(&r, &who).await;
     let at = t["access_token"].as_str().unwrap();
     let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    assert_eq!(me["orgs"], json!([]), "{me}");
+
+    // Making it (from the page's own origin) makes them its owner and links
+    // the App on their own account; with no Quark Cluster to make Clusters
+    // in, the org's page says Quark isn't ready.
+    let (s, to) = browser_form(
+        &r,
+        "/orgs",
+        std::slice::from_ref(&session),
+        "name=Ada%27s+team",
+    )
+    .await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
     let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        (
+            me["orgs"][0]["name"].as_str(),
+            me["orgs"][0]["owner"].as_bool()
+        ),
+        (Some("Ada's team"), Some(true))
+    );
+    assert_eq!(to, Some(format!("/?org={org}")));
+    let (_, _, _, body) = browse(&r, &format!("/?org={org}"), std::slice::from_ref(&session)).await;
+    assert!(body.contains("Quark isn"), "{body}");
     let (s, gh, _) = call(&r, "GET", &format!("/v1/orgs/{org}/github"), Some(at), None).await;
     assert_eq!(s, StatusCode::OK, "{gh}");
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
@@ -1084,6 +1107,33 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     assert_eq!(res.status(), StatusCode::SEE_OTHER);
     let (_, _, _, after) = browse(&r, "/", &[session]).await;
     assert!(after.contains("Continue with GitHub"), "{after}");
+}
+
+/// A browser's form `POST` from Quark Cloud's own pages; returns the status
+/// and the Location.
+async fn browser_form(
+    r: &axum::Router,
+    path: &str,
+    cookies: &[String],
+    form: &str,
+) -> (StatusCode, Option<String>) {
+    let res = r
+        .clone()
+        .oneshot(
+            Request::post(path)
+                .header("cookie", cookies.join("; "))
+                .header("origin", URL)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(form.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let to = res
+        .headers()
+        .get("location")
+        .map(|v| v.to_str().unwrap().to_string());
+    (res.status(), to)
 }
 
 /// A browser's `POST` with cookies and an `Origin`; returns the status, the
@@ -1275,7 +1325,7 @@ async fn the_console_works_from_a_browser_and_an_invitation_link_joins_the_org()
     )
     .await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    assert_eq!(to.as_deref(), Some("/"));
+    assert_eq!(to, Some(format!("/?org={org}")));
     let (_, _, _, body) = browse(&r, &format!("/invite/{code}"), &[]).await;
     assert!(body.contains("can't be used"), "a used invitation: {body}");
 
@@ -1755,7 +1805,9 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
     let cookies = [session];
 
-    // The first visit starts the Personal Cluster; the make fails in the background.
+    // Their new org's first visit starts its Cluster; the make fails in the background.
+    let (_, to) = browser_form(&r, "/orgs", &cookies, "name=Broken").await;
+    assert!(to.unwrap().starts_with("/?org="));
     let (_, _, _, body) = browse(&r, "/", &cookies).await;
     assert!(body.contains("Getting Quark ready"), "{body}");
     let mut failed = String::new();
@@ -1791,7 +1843,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
     let (s, to, _) = browser_post(&r, "/start-again", &cookies, Some(URL)).await;
     assert_eq!(s, StatusCode::SEE_OTHER);
-    assert_eq!(to.as_deref(), Some("/"));
+    assert!(to.unwrap().starts_with("/?org="));
     for _ in 0..100 {
         if cluster.deleted.lock().unwrap().len() == 2 {
             break;
@@ -2413,4 +2465,88 @@ async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
         .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn an_invited_person_joins_from_set_up_and_picks_between_orgs() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ann = sign_in(&r, &person()).await;
+    let at = ann["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Inviters"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let bob = person();
+    let login = bob.split_once(':').unwrap().1.to_string();
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "member", "login": login})),
+    )
+    .await;
+    let id = inv["id"].as_str().unwrap().to_string();
+    // A link invitation for anyone isn't listed: only the link joins with it.
+    call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "viewer"})),
+    )
+    .await;
+
+    let (session, _) = browser_sign_in(&r, &bob, &[]).await;
+    let cookies = [session];
+    let (_, _, _, body) = browse(&r, "/", &cookies).await;
+    assert!(
+        body.contains("Set up your org") && body.contains("Join Inviters"),
+        "{body}"
+    );
+    assert_eq!(body.matches("/join\"").count(), 1, "{body}");
+
+    // Someone else can't use Bob's invitation by its id.
+    let (eve, _) = browser_sign_in(&r, &person(), &[]).await;
+    let (_, _, _, refused) = browse(&r, "/", std::slice::from_ref(&eve)).await;
+    assert!(!refused.contains("Join Inviters"), "{refused}");
+    let (s, _) = browser_form(&r, &format!("/invitations/{id}/join"), &[eve], "").await;
+    assert_eq!(s, StatusCode::OK, "the not-for-you page");
+
+    let (s, to) = browser_form(&r, &format!("/invitations/{id}/join"), &cookies, "").await;
+    assert_eq!(
+        (s, to),
+        (StatusCode::SEE_OTHER, Some(format!("/?org={org}")))
+    );
+
+    // With an org of his own too, `/` asks which to open.
+    let (s, _) = browser_form(&r, "/orgs", &cookies, "name=Bob+solo").await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
+    let (_, _, _, body) = browse(&r, "/", &cookies).await;
+    assert!(
+        body.contains("Choose an org") && body.contains("Inviters") && body.contains("Bob solo"),
+        "{body}"
+    );
+    assert!(
+        body.contains("You're a member") && body.contains("You're an owner"),
+        "{body}"
+    );
+
+    // Opening one is remembered: the next `/` opens it without asking.
+    let (_, set, _, _) = browse(&r, &format!("/?org={org}"), &cookies).await;
+    let last = set
+        .iter()
+        .find(|c| c.starts_with("quark_cloud_org="))
+        .expect("remembered")
+        .clone();
+    let (_, _, _, body) = browse(&r, "/", &[cookies[0].clone(), last]).await;
+    assert!(!body.contains("Choose an org"), "{body}");
 }

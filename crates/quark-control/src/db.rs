@@ -1040,13 +1040,55 @@ impl Db {
     /// Accept an invitation for `user`. An existing member keeps the higher
     /// of their role and the invitation's.
     pub async fn accept_invitation(&self, code_hash: &str, user: &User) -> anyhow::Result<Accept> {
+        self.accept_where("code_hash = $1", code_hash, user).await
+    }
+
+    /// Accept an invitation by its id: only one that names `user`'s GitHub
+    /// login, so a person can join from Quark Cloud without the link.
+    pub async fn accept_invitation_for_me(&self, id: &str, user: &User) -> anyhow::Result<Accept> {
+        if user.login.is_none() {
+            return Ok(Accept::NotForYou);
+        }
+        self.accept_where("id = $1 AND login IS NOT NULL", id, user)
+            .await
+    }
+
+    /// The invitations still waiting that name `login`, newest first.
+    pub async fn invitations_for_login(&self, login: &str) -> anyhow::Result<Vec<Waiting>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT i.id, o.id, o.name, i.role, u.name FROM invitations i
+                   JOIN orgs o ON o.id = i.org_id JOIN users u ON u.id = i.created_by
+                  WHERE lower(i.login) = lower($1) AND i.accepted_at IS NULL AND i.expires_at > now()
+                  ORDER BY i.expires_at DESC",
+                &[&login],
+            )
+            .await?;
+        rows.into_iter()
+            .map(|r| {
+                Ok(Waiting {
+                    id: r.get(0),
+                    org_id: r.get(1),
+                    org_name: r.get(2),
+                    role: role_of(&r, 3)?,
+                    invited_by: r.get(4),
+                })
+            })
+            .collect()
+    }
+
+    async fn accept_where(&self, which: &str, key: &str, user: &User) -> anyhow::Result<Accept> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
         let Some(r) = tx
             .query_opt(
-                "SELECT id, org_id, role, login FROM invitations
-                  WHERE code_hash = $1 AND accepted_at IS NULL AND expires_at > now() FOR UPDATE",
-                &[&code_hash],
+                &format!(
+                    "SELECT id, org_id, role, login FROM invitations
+                      WHERE {which} AND accepted_at IS NULL AND expires_at > now() FOR UPDATE"
+                ),
+                &[&key],
             )
             .await?
         else {
@@ -1389,6 +1431,15 @@ pub struct Offer {
     pub org_name: String,
     pub role: Role,
     pub login: Option<String>,
+    pub invited_by: String,
+}
+
+/// An invitation that names the signed-in person, waiting for them.
+pub struct Waiting {
+    pub id: String,
+    pub org_id: String,
+    pub org_name: String,
+    pub role: Role,
     pub invited_by: String,
 }
 

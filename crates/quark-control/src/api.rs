@@ -38,6 +38,8 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/web/token", post(crate::web::token))
         .route("/v1/auth/web/session", post(crate::web::session_token))
         .route("/start-again", post(crate::web::start_again))
+        .route("/orgs", post(crate::web::create_org))
+        .route("/invitations/{id}/join", post(crate::web::join_waiting))
         .route(
             "/device",
             get(crate::web::device).post(crate::web::approve_device),
