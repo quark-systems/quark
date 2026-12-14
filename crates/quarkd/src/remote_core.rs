@@ -140,7 +140,7 @@ impl RemoteConfig {
 // ---- which action a request is ------------------------------------------
 
 /// One row of the route policy: requests with one of `methods` whose path
-/// matches `path` (`{x}` is any one segment, a trailing `*` any rest) need
+/// matches `path` (`{x}` is any one segment, `{x}:verb` one ending in `:verb`, a trailing `*` any rest) need
 /// `action`.
 struct Rule {
     methods: &'static [&'static str],
@@ -167,7 +167,8 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
     rule(W, "/v1/dispatch/defaults", Action::Admin),
     rule(W, "/v1/harness-defaults", Action::Admin),
-    rule(W, "/v1/harnesses:validate", Action::Admin),
+    // Checking a coordinator choice changes nothing; the New project screen asks before it creates.
+    rule(POST, "/v1/harnesses:validate", Action::Steer),
     rule(W, "/v1/imports/*", Action::Admin),
     rule(W, "/v1/personas/*", Action::Admin),
     rule(W, "/v1/projects/{id}/persona", Action::Admin),
@@ -182,6 +183,11 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/setup/*", Action::Admin),
     rule(W, "/v1/update/*", Action::Admin),
     rule(W, "/v1/coordinators/{id}/agent", Action::Admin),
+    // Every member starts their own Projects, which run under their own sign-ins
+    // (api/owners.rs), and may set one up again when its clone failed; changing
+    // or removing a Project stays admin.
+    rule(POST, "/v1/projects", Action::Steer),
+    rule(POST, "/v1/projects/{id}:provision", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.
@@ -239,6 +245,12 @@ fn path_matches(pattern: &str, path: &str) -> bool {
                 let last = rest_ok && want.clone().next().is_none();
                 let ok = if w.starts_with('{') && w.ends_with('}') {
                     !g.is_empty()
+                } else if let Some((_, verb)) = w.strip_prefix('{').and_then(|w| w.split_once("}:"))
+                {
+                    // `{id}:verb`: any one segment ending in `:verb`.
+                    g.strip_suffix(verb)
+                        .and_then(|g| g.strip_suffix(':'))
+                        .is_some_and(|id| !id.is_empty())
                 } else if last {
                     g.starts_with(w)
                 } else {
@@ -1085,7 +1097,7 @@ mod tests {
             ("POST", "/v1/projects/p1/dispatch:reset", Admin),
             ("PUT", "/v1/dispatch/defaults", Admin),
             ("PUT", "/v1/harness-defaults", Admin),
-            ("POST", "/v1/harnesses:validate", Admin),
+            ("POST", "/v1/harnesses:validate", Steer),
             ("POST", "/v1/imports/firstmate", Admin),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),
@@ -1100,7 +1112,9 @@ mod tests {
             ("POST", "/v1/setup/s1", Admin),
             ("POST", "/v1/update/install", Admin),
             ("PUT", "/v1/coordinators/c1/agent", Admin),
-            ("POST", "/v1/projects", Admin),
+            ("POST", "/v1/projects", Steer),
+            ("POST", "/v1/projects/p1:provision", Steer),
+            ("PATCH", "/v1/projects/p1", Admin),
             ("DELETE", "/v1/projects/p1", Admin),
             ("POST", "/v1/decisions/d1", Answer),
             ("POST", "/v1/projects/p1/memory/proposals/m1", Answer),

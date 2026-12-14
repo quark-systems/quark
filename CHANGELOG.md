@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- On a team Cluster every member starts their own Projects (and retries a failed setup); changing or deleting a Project
+  stays admin. Before, only admins could, so the developer welcome's "Start your first project" ended in a 403.
+- A new Project on a Cluster opens on "Getting <name> ready": signed in as you, its repository, connecting an agent,
+  and a first issue. A clone the Cluster's egress refused says the org hasn't linked GitHub yet, in plain words.
+
 - `just kind-up` leaves everything running: it moves Cluster cores and workspaces to the new images, then serves
   quark8s (localhost:8090) and Quark Cloud (quark.localhost:8091) in the background, after stopping earlier serving
   and any port-forwards a killed run left behind. `just kind-close` stops it; `--no-migrate`/`--no-serve` opt out.

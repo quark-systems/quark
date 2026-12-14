@@ -209,25 +209,27 @@ async fn roles_decide_what_a_request_may_change() {
     let admin = g.token(Role::Admin, DP);
     let make = json!({"name": "p", "workspace": "/nowhere"});
 
-    // Making a Project is admin work.
+    // A member starts their own Projects; a viewer starts none; removing one is admin work.
     assert_eq!(
         g.call("POST", "/v1/projects", Some(&viewer), Some(make.clone()))
             .await
             .0,
         StatusCode::FORBIDDEN
     );
+    for who in [&member, &admin] {
+        let (s, _) = g
+            .call("POST", "/v1/projects", Some(who), Some(make.clone()))
+            .await;
+        assert!(
+            s != StatusCode::FORBIDDEN && s != StatusCode::UNAUTHORIZED,
+            "{s}"
+        );
+    }
     assert_eq!(
-        g.call("POST", "/v1/projects", Some(&member), Some(make.clone()))
+        g.call("DELETE", "/v1/projects/p1", Some(&member), None)
             .await
             .0,
         StatusCode::FORBIDDEN
-    );
-    let (s, _) = g
-        .call("POST", "/v1/projects", Some(&admin), Some(make))
-        .await;
-    assert!(
-        s != StatusCode::FORBIDDEN && s != StatusCode::UNAUTHORIZED,
-        "{s}"
     );
 
     // Agent sign-ins are each person's own: a viewer adds none, a member
