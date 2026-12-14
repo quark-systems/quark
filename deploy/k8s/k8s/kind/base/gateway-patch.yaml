@@ -44,8 +44,8 @@ spec:
               value: quark8s-kind-realtime
             - name: GITHUB_TOKEN_KMS_KEY
               value: alias/quark8s-kind
-            - name: WORKSPACE_CAP # = workerpool.yaml: one worker, two 4 GiB workspaces
-              value: "2"
+            - name: WORKSPACE_CAP # = workerpool.yaml: one worker, three 3 GiB workspaces
+              value: "3"
             - name: PERSONA_GROUPS # kind.py replaces it with .env's QUARK8S_PERSONAS
               value: quark8s_profile_engineering=engineering
             # Quark Clusters (services/workspace-gateway/clusters.go): Quark Cloud's cluster API and people's /dp/<id>/

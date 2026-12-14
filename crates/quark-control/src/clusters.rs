@@ -84,6 +84,9 @@ pub struct ClusterState {
     pub state: String,
     /// Whether it runs the newest image; `None` when that can't be told.
     pub current: Option<bool>,
+    /// Why its last wake failed, within the last minute (a full Quark Cluster).
+    #[serde(default)]
+    pub wake_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,6 +191,7 @@ impl Clusters for Gateway {
         Ok(v["state"].as_str().map(|s| ClusterState {
             state: s.to_string(),
             current: v["current"].as_bool(),
+            wake_error: v["wake_error"].as_str().map(str::to_string),
         }))
     }
 

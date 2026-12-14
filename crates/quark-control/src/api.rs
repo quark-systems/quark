@@ -1030,10 +1030,11 @@ async fn org_fleet(
         };
         let state = state.flatten();
         let current = state.as_ref().and_then(|s| s.current);
+        let wake_error = state.as_ref().and_then(|s| s.wake_error.clone());
         let state = state.map(|s| s.state);
         out.insert(
             id,
-            json!({"state": state, "current": current, "worker_hosts": hosts}),
+            json!({"state": state, "current": current, "wake_error": wake_error, "worker_hosts": hosts}),
         );
     }
     Ok(Json(json!({"reachable": reachable, "clusters": out})))

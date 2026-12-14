@@ -65,6 +65,9 @@ export function clusterRow(c: CloudCluster, live: LiveCluster | undefined, membe
   const seen = c.last_seen ? Date.parse(c.last_seen) : NaN;
   const reporting = isFinite(seen) && now - seen < REPORTING_WITHIN_MS;
   const state = live?.state ?? null;
+  if (live?.wake_error) {
+    return { ...base, state: "failed", stateLabel: "Can't wake", filter: "attention", used: when(c.last_seen, now), problem: live.wake_error };
+  }
   if (state === "suspended") {
     return { ...base, state: "idle", stateLabel: "Asleep", filter: "asleep", used: when(c.last_seen, now) };
   }
