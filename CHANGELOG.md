@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- The console's Tools page manages every kind of tool in one place, a section for each: Agents
+  (moved from Settings), Source control (the GitHub App, moved from Settings), Issue trackers and
+  Clouds. Settings keeps how people sign in.
+
 - A welcome on a Cluster's home for someone who hasn't started a project there yet: pick one of
   the org's repositories, or paste any Git URL, and go on to New project; or download the desktop
   app. A Cluster no longer opens Setup's machine checks on its own: its machine is its admins' to

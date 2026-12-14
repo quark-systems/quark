@@ -10,6 +10,7 @@ import { clusterHref, pageHref, readRoute, type Page } from "./route";
 import { Clusters } from "./Clusters";
 import { People } from "./People";
 import { Settings } from "./Settings";
+import { Tools } from "./Tools";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "projects", label: "Projects", icon: "repository" },
@@ -19,9 +20,8 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "settings", label: "Settings", icon: "shield-check" },
 ];
 
-const LATER: Record<"projects" | "tools", string> = {
+const LATER: Record<"projects", string> = {
   projects: "Every project in the org's Clusters, with who works on it. Coming next.",
-  tools: "The tools catalog: what agents in the org's Clusters may use. Coming with phase 7.",
 };
 
 export function Console() {
@@ -93,8 +93,9 @@ export function Console() {
           <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link("clusters", org.id)} />
         )}
         {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
-        {me && org && route.page === "settings" && <Settings key={org.id} org={org} />}
-        {me && org && (route.page === "projects" || route.page === "tools") && (
+        {me && org && route.page === "settings" && <Settings key={org.id} org={org} tools={link("tools", org.id)} />}
+        {me && org && route.page === "tools" && <Tools key={org.id} org={org} />}
+        {me && org && route.page === "projects" && (
           <>
             <header className="c-head"><h1 className="title">{NAV.find((n) => n.page === route.page)!.label}</h1></header>
             <p className="ink-3" style={{ maxWidth: 640 }}>{LATER[route.page]}</p>
