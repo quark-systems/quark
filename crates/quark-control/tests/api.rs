@@ -467,7 +467,9 @@ async fn sign_in_org_data_plane_and_tokens() {
     )
     .await;
     assert_eq!(s, StatusCode::FORBIDDEN);
-    let (_, tok, _) = call(
+    // A project's runtime is its owner's alone: someone else in the org gets
+    // no token for it, and its owner runs it as its admin.
+    let (s, _, _) = call(
         &r,
         "POST",
         "/v1/tokens",
@@ -475,7 +477,16 @@ async fn sign_in_org_data_plane_and_tokens() {
         Some(json!({"data_plane": dp})),
     )
     .await;
-    assert_eq!(tok["role"], "viewer");
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, tok, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(tok["role"], "admin");
 
     // The last admin can't step down or leave.
     let ada_id = ada["user"]["id"].as_str().unwrap();

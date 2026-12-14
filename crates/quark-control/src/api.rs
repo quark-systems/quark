@@ -1207,6 +1207,14 @@ pub(crate) async fn user_token(
         .role_in(&dp.org_id, user_id)
         .await?
         .ok_or_else(|| ApiError::not_found("data plane"))?;
+    // A project's runtime is its owner's alone (multi-person projects come
+    // later): they run it as its admin. One made before projects had owners
+    // is its org's admins'.
+    let role = match dp.created_by.as_deref() {
+        Some(owner) if owner == user_id => Role::Admin,
+        None if role == Role::Admin => Role::Admin,
+        _ => return Err(ApiError::not_found("data plane")),
+    };
     // Their GitHub account, so the cluster stamps their commits with it.
     let github = match app.db.identity_of(user_id, "github").await? {
         Some((id, Some(login))) => Some((id, login)),

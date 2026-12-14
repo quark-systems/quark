@@ -99,6 +99,8 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
 
   const mine = cluster.created_by === me;
   const can = org.role === "admin" || mine;
+  // A project's runtime is its owner's alone; one from before projects had owners is its admins'.
+  const enter = mine || (!cluster.created_by && org.role === "admin");
   const asleep = live?.state === "suspended";
   const hosts: WorkerHost[] = live?.worker_hosts ?? [];
   const act = async (what: string, f: () => Promise<unknown>, done: string) => {
@@ -132,7 +134,7 @@ export function ClusterPage({ org, id, me, back }: { org: CloudOrg; id: string; 
         <StatePill state={row.state} label={row.stateLabel} />
         <span className="ink-3">{cluster.version ?? "version not reported"} · Owner {row.owner}</span>
         <div className="actions">
-          {cluster.status === "active" && <a className="qs-btn qs-btn-secondary" href={`/dp/${encodeURIComponent(id)}/`}>Open</a>}
+          {cluster.status === "active" && enter && <a className="qs-btn qs-btn-secondary" href={`/dp/${encodeURIComponent(id)}/`}>Open</a>}
           {can && cluster.region === "cluster" && cluster.status === "active" && !asleep && (
             <Button disabled={!!busy} onClick={() => void act("sleep", () => api.suspendCluster(org.id, id), "Asleep. It wakes when someone opens it or a task needs it.")}>
               {busy === "sleep" ? "Putting to sleep…" : "Put to sleep"}
