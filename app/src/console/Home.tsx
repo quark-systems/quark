@@ -3,7 +3,7 @@
 // member's: an agent, then a first project). After that: what needs an admin, the person's own
 // projects and agents, and for admins the org's month in three figures.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { AgentRow, Banner, BrandMark, Button, ButtonLink, EmptyState, QuarkLoader, SetupList, StatePill, StatTile, useToast, type SetupStep } from "../ui";
+import { AgentRow, Banner, ProductMark, Button, ButtonLink, EmptyState, QuarkLoader, SetupList, StatePill, StatTile, useToast, type SetupStep } from "../ui";
 import { AGENTS } from "../agentCatalog";
 import { api, ownerId, type OrgSetupState, type AgentPolicy, type CloudCluster, type CloudOrg, type CloudUser, type Fleet, type MyAgent, type OrgGitHub, type OrgInvitation, type OrgMember, type OrgProject, type Usage } from "./api";
 import { adminNeeds, adminSteps, memberSteps, setupDone, type HomeStep } from "./homeSteps";
@@ -171,7 +171,7 @@ export function Home({ org, user, link, runtimeHref }: { org: CloudOrg; user: Cl
               : admin ? "Projects can run once you have connected an agent of your own." : "Two things to do before your first project."}
           </p>
         </div>
-        {view.done && <Button kind="primary" disabled={quark.starting} onClick={() => void quark.open()} data-testid="home-open-quark">{quark.starting ? "Starting Quark…" : <><BrandMark size={16} plain />Open Quark</>}</Button>}
+        {view.done && <Button kind="primary" disabled={quark.starting} onClick={() => void quark.open()} data-testid="home-open-quark">{quark.starting ? "Starting Quark…" : <><ProductMark size={16} plain />Open Quark</>}</Button>}
       </header>
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
       {quark.error && <Banner tone="danger" title="Quark didn't open.">{quark.error}</Banner>}

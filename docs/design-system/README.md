@@ -52,7 +52,7 @@ Quark Systems makes the tools that run AI software factories. Every mark is a **
 - **Quark:** two units at work and a third in the opening. Drawn in `quark`.
 - **Gluon:** a closed inner cell holding one unit, for work kept inside the rules. Drawn in `gluon`.
 
-Use the `-on-dark` or `-on-light` file for the theme. Below 24px (nav tiles, favicons, the menu bar) use the `-small` drawing, which has a thicker frame and fewer, larger figures. Lockups pair the mark with the lowercase wordmark in IBM Plex Sans SemiBold, already outlined. A new product keeps the cut-corner cell and stroke weight and adds one figure made from the same parts. Never close or round the cut corner, and never draw a product's figure in another product's color. The SVG masters also live in the quark repo under `docs/brand/`.
+Use the `-on-dark` or `-on-light` file for the theme. Below 24px (the navigation's brand row, favicons, the menu bar) use the `-small` drawing, which has a thicker frame and fewer, larger figures. Lockups pair the mark with the lowercase wordmark in IBM Plex Sans SemiBold, already outlined. A new product keeps the cut-corner cell and stroke weight and adds one figure made from the same parts. Never close or round the cut corner, and never draw a product's figure in another product's color. The SVG masters also live in the quark repo under `docs/brand/`.
 
 Raster versions (app icons, web and touch icons, avatars and social previews) are in the `Images` assets.
 

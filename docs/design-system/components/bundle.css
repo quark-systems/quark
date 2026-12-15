@@ -54,7 +54,7 @@ body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f
 .qs-callout-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; }
 
 /* ProductMark */
-.qs-mark { display: inline-flex; align-items: center; gap: var(--space-8); font-weight: 600; font-size: 14px; color: var(--ink); }
+.qs-mark { display: inline-flex; align-items: center; gap: 9px; font-weight: 600; font-size: 14px; color: var(--ink); }
 .qs-mark-tile { width: 22px; height: 22px; border-radius: 6px; display: inline-flex; align-items: center; justify-content: center; color: var(--on-fill); flex: none; }
 .qs-mark-quark .qs-mark-tile { background: var(--quark); } .qs-mark-gluon .qs-mark-tile { background: var(--gluon); }
 .qs-mark-quark-systems .qs-mark-tile { background: var(--ink); color: var(--bg); }

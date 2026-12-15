@@ -12,7 +12,7 @@ page lists every merged pull request.
 
 - The Quark mark is back in the console. The nav opens with the mark and Quark Cloud, linking to Home; both Open
   Quark controls carry the mark; and tab titles end with Quark Cloud. The sign-in pages and the app's left list
-  show the same plain mark, from one shared part (`BrandMark`).
+  show the same plain mark, from one shared part (`ProductMark`, bare by default in the design system too).
 - A Project on a Quark Cluster chooses one of its org's cloud accounts its owner may use
   (`GET|PUT /v1/projects/{id}/cloud-account`), and its agents get AWS credentials for it: the core serves them on
   loopback (`AWS_CONTAINER_CREDENTIALS_FULL_URI`, with a token for that Project only), an hour at a time from Quark
