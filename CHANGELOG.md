@@ -17,6 +17,16 @@ page lists every merged pull request.
   invitation each; an email is a label, since Quark Cloud sends no mail. Invitations list `email` and `state`
   (`invited`, or `expired` for 30 days). `POST .../invitations/{id}/link` gives an invitation a new link. A person
   removed from an org has their runtime there stopped and kept for 30 days, or given back if they rejoin.
+- The console's People and Projects pages use what Quark Cloud now reports. People shows the agents each person
+  connected, invites by GitHub username or email (each gets a link to send; Quark Cloud sends no mail), and makes a
+  new link for an invitation whose link was lost or expired. Projects shows whether a project is working, needs you
+  or is idle, its repositories and agents, when a removed person's project is kept until, and deletes a project of
+  your own after you type its name.
+- The console's People and Projects pages are rebuilt. People lists members with their role, projects and last
+  activity, changes roles from a menu with Undo, and removes, leaves, invites and withdraws through dialogs, with
+  invitation links shown to copy once. Projects lists Quark projects with owner, state, repositories and last
+  activity, filters to yours or those needing attention, and opens a details panel that a link can point at. New
+  shared parts `Drawer` and `Facts`.
 - The console has a Home page and a new frame. Home shows setup steps until an org is ready (GitHub, agents, your own
   agent), then what needs an admin, your projects and your agents. The nav shows only the pages your role can use, the
   org switcher and Create an org sit at the top, and your account, appearance and Sign out sit under your name. Tools

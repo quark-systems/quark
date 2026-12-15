@@ -11,7 +11,13 @@ export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
 export interface LiveCluster { state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null }
 /** A Quark project of the org, as its runtime last reported it. */
-export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: CloudUser | null }
+/** What a project is doing, as its runtime last reported it: idle once it has said nothing for three minutes. */
+export type ProjectActivity = "working" | "needs_you" | "idle";
+/** `kept_until`: its owner was removed from the org; it is kept, stopped, until then. */
+export interface OrgProject {
+  id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: CloudUser | null;
+  created_at?: string | null; activity?: ProjectActivity | null; last_active?: string | null; agents?: string[]; repositories?: string[]; kept_until?: string | null;
+}
 /** The id of a project's owner: Quark Cloud names them as a person, and before the redesign by id alone. */
 export function ownerId(p: { owner: unknown }): string | null {
   const o = p.owner as { id?: string } | string | null | undefined;
@@ -100,7 +106,13 @@ export const api = {
   deleteOrg: (o: string) => call<null>("DELETE", org(o)),
   removeMember: (o: string, user: string) => call<null>("DELETE", `${org(o)}/members/${encodeURIComponent(user)}`),
   invitations: (o: string) => call<{ invitations: OrgInvitation[] }>("GET", `${org(o)}/invitations`).then((r) => r.invitations),
-  invite: (o: string, role: OrgRole, login?: string) => call<NewInvitation>("POST", `${org(o)}/invitations`, { role, login: login || null }),
+  /** One link for each GitHub username and email, or one link anyone can use when both are empty. */
+  invite: async (o: string, role: OrgRole, logins: string[] = [], emails: string[] = []): Promise<NewInvitation[]> => {
+    if (logins.length + emails.length === 0) return [await call<NewInvitation>("POST", `${org(o)}/invitations`, { role })];
+    return (await call<{ invitations: NewInvitation[] }>("POST", `${org(o)}/invitations`, { role, logins, emails })).invitations;
+  },
+  /** A new link for an invitation, since a link can't be read back. The old one stops working. */
+  renewInvitation: (o: string, id: string) => call<NewInvitation>("POST", `${org(o)}/invitations/${encodeURIComponent(id)}/link`),
   revokeInvitation: (o: string, id: string) => call<null>("DELETE", `${org(o)}/invitations/${encodeURIComponent(id)}`),
   setup: (o: string) => call<OrgSetupState>("GET", `${org(o)}/setup`),
   markSetup: (o: string, step: "agents_chosen" | "invite_skipped") => call<null>("PUT", `${org(o)}/setup/${step}`),
@@ -133,6 +145,22 @@ export const api = {
   },
   setAgentPolicy: (o: string, p: AgentPolicy) =>
     call<AgentPolicy>("PUT", `${org(o)}/agent-policies/${encodeURIComponent(p.harness)}`, { allowed: p.allowed, subscription: p.subscription, api_key: p.api_key }),
+  /**
+   * Deletes a project of the person's own. Only its runtime can, so this wakes it and asks again while it starts.
+   * "archived": Quark kept it instead (it was still being set up, had work that hadn't landed, or an agent wouldn't stop).
+   */
+  deleteProject: async (runtime: string, project: string, name: string): Promise<"deleted" | "archived"> => {
+    const url = `/dp/${encodeURIComponent(runtime)}/v1/projects/${encodeURIComponent(project)}`;
+    for (let tries = 0; ; tries++) {
+      const r = await fetch(url, { method: "DELETE", credentials: "same-origin", headers: { "X-Quark-Wake": "1", Accept: "application/json", "Content-Type": "application/json" }, body: JSON.stringify({ confirm_name: name }) });
+      if (r.status === 204) return "deleted";
+      const v = await r.json().catch(() => null) as { error?: { message?: string; code?: string } } | null;
+      // A 502 with an error body is the runtime's own answer (an agent couldn't be stopped); without one, it is still waking.
+      if (r.status === 409 || (r.status === 502 && v?.error)) return "archived";
+      if (r.status >= 502 && r.status <= 504 && tries < 24) { await new Promise((ok) => setTimeout(ok, 5000)); continue; }
+      throw new Error(v?.error?.message ?? (r.status >= 502 ? "Your projects didn't wake in time. Try again." : `Quark answered ${r.status}.`));
+    }
+  },
   suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),
   upgradeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/upgrade`),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),

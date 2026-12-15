@@ -132,3 +132,4 @@ export type { OrgRole } from "./RolePicker";
 export { StatTile, UsageBar } from "./Stat";
 export { EmptyState } from "./EmptyState";
 export { addTokens, avatarSrc, initials, inviteeKind, middleTruncate, setupProgress, splitTokens, typedMatches } from "./text";
+export { Drawer, Facts } from "./Drawer";

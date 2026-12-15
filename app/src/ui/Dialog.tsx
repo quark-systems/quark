@@ -21,8 +21,8 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
   children?: React.ReactNode;
   /** What follows from the action, one line each, with real counts. */
   consequences?: React.ReactNode[];
-  /** The button that leaves things as they are, in words: "Keep Leo". Forms say "Cancel". */
-  keep: string;
+  /** The button that leaves things as they are, in words: "Keep Leo". Forms say "Cancel". Left out only when there is nothing to keep (a result to read, closed with Done). */
+  keep?: string;
   /** The button that acts; it repeats the verb and the name: "Remove Leo". */
   action: string;
   /** The action button's words while it runs: "Removing…". */
@@ -35,8 +35,8 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
   typeToConfirm?: string;
   /** False while a form is not ready to send. */
   canAct?: boolean;
-  /** Does it. The dialog closes when this resolves, and stays open with the reason when it throws. */
-  onAction: () => void | Promise<void>;
+  /** Does it. The dialog closes when this resolves, and stays open with the reason when it throws. Resolving to false keeps it open (the caller shows a next step in it). */
+  onAction: () => void | boolean | Promise<void | boolean>;
   testid?: string;
 }) {
   const [busy, setBusy] = useState(false);
@@ -63,9 +63,9 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
     if (!ready || busy) return;
     setBusy(true); setError(null);
     try {
-      await onAction();
+      const stay = (await onAction()) === false;
       setBusy(false);
-      onOpenChange(false);
+      if (!stay) onOpenChange(false);
     } catch (err) {
       setError(errText(err)); setBusy(false);
     }
@@ -121,8 +121,8 @@ export function Dialog({ open, onOpenChange, title, children, consequences, keep
               </div>
               {error && <div className="px-5 pt-3"><Banner tone="danger" title={`${action} didn't work.`}>{error}</Banner></div>}
               <div className="flex items-center justify-end gap-2 px-5 pt-4 pb-5">
-                <Button ref={keepRef} kind="secondary" disabled={busy} onClick={() => close(false)}
-                  data-testid={testid ? `${testid}-keep` : undefined}>{keep}</Button>
+                {keep && <Button ref={keepRef} kind="secondary" disabled={busy} onClick={() => close(false)}
+                  data-testid={testid ? `${testid}-keep` : undefined}>{keep}</Button>}
                 <Button type="submit" kind={danger ? "danger" : "primary"} disabled={!ready || busy} aria-busy={busy || undefined}
                   data-testid={testid ? `${testid}-action` : undefined}>
                   {busy && <Spinner />}{busy ? running ?? action : action}

@@ -10,9 +10,11 @@ export type OrgRole = "viewer" | "member" | "admin";
 /** `avatar_url`: their GitHub picture, from sign-in. */
 export interface CloudUser { id: string; name: string; login?: string | null; avatar_url?: string | null }
 export interface CloudOrg { id: string; name: string; role: OrgRole; slug?: string; owner?: boolean }
-export interface OrgMember { user: CloudUser; role: OrgRole; owner?: boolean }
-export interface OrgInvitation { id: string; role: OrgRole; login?: string | null; invited_by: CloudUser; expires_at: string }
-export interface NewInvitation { id: string; code: string; role: OrgRole; expires_at: string | null }
+/** `agents`, `projects`, `last_active`: for admins on every row, for others on their own row only. */
+export interface OrgMember { user: CloudUser; role: OrgRole; owner?: boolean; agents?: string[]; projects?: number; last_active?: string | null }
+/** `email` only labels the link: Quark Cloud sends no mail. Expired invitations stay listed for 30 days. */
+export interface OrgInvitation { id: string; role: OrgRole; login?: string | null; email?: string | null; state?: "invited" | "expired"; invited_by: CloudUser; expires_at: string }
+export interface NewInvitation { id: string; code: string; role: OrgRole; login?: string | null; email?: string | null; expires_at: string | null }
 export interface CloudCluster {
   id: string;
   name: string;
