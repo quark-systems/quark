@@ -29,6 +29,11 @@ page lists every merged pull request.
   invitation each; an email is a label, since Quark Cloud sends no mail. Invitations list `email` and `state`
   (`invited`, or `expired` for 30 days). `POST .../invitations/{id}/link` gives an invitation a new link. A person
   removed from an org has their runtime there stopped and kept for 30 days, or given back if they rejoin.
+- The console's Your account page is rebuilt, and with it every console page is on the shared parts. It shows your
+  profile, your agents, your GitHub connection, the devices you are signed in on (sign out one, or everywhere else)
+  and your orgs with your projects in each. Connecting an agent is one dialog, on Home and on Your account alike:
+  paste the token or key, it is checked, and a refusal is said beside the field. The console's old stylesheet and
+  parts are removed.
 - The console's Usage and Org settings pages are rebuilt. Usage shows the month's runtime hours, how many runtimes
   are awake and usage by person, downloads the month as CSV, and opens a panel for one runtime (state, projects,
   awake time over the last 14 days) with Put to sleep, Upgrade and Delete, and Try waking again for one that

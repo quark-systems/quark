@@ -7,16 +7,6 @@ import { api, ApiError, type CloudCluster, type CloudOrg, type OrgInvitation, ty
 import { GitHubMark } from "./Connections";
 import { PageHead, SectionHead } from "./kit";
 
-/** A titled card on a page not yet rebuilt (Your account). */
-export function Section({ title, sub, children }: { title: string; sub: string; children: React.ReactNode }) {
-  return (
-    <section className="c-card" aria-label={title} style={{ maxWidth: 820 }}>
-      <div><h2 className="heading">{title}</h2><p className="small ink-3">{sub}</p></div>
-      {children}
-    </section>
-  );
-}
-
 /** What a short name may be: 2 to 39 lower case letters, digits and single dashes. */
 /** Why a short name was refused, with the free one Quark Cloud suggests when it is taken. */
 export function slugRefusal(e: unknown): string {

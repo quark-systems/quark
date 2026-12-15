@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { pageFor, pageHref, readRoute, routeHref, runtimeHref } from "./route";
-import { deviceWord } from "./You";
+import { deviceWord } from "./Account";
 
 describe("console routes", () => {
   it("reads a page and the org", () => {

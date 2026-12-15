@@ -11,6 +11,7 @@ import { clusterRow, hours, when } from "./model";
 import type { Page } from "./route";
 import { mine, quarkHref, useOpenQuark } from "./runtime";
 import { AGENT_CONSENTS, policyFor, PROJECT_AGENTS, VENDOR } from "./Agents";
+import { MyAgents } from "./MyAgents";
 
 type LinkProps = { href: string; onClick: (e: React.MouseEvent) => void };
 
@@ -121,20 +122,8 @@ export function Home({ org, user, link, runtimeHref }: { org: CloudOrg; user: Cl
     </div>
   );
 
-  /** The person's own agents among those the org allows. */
-  const myAgentRows = (
-    <div className="rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line" data-testid="home-my-agents">
-      {view.allowed.map((a) => {
-        const saved = data.myAgents.find((m) => (KIND_HARNESS[m.kind] ?? m.kind) === a.harness);
-        const p = policyFor(data.policies, a.harness);
-        return <AgentRow key={a.harness} mode="person" harness={a.harness} name={a.name} state={saved ? "connected" : "none"}
-          status={saved ? `Connected with your ${way(a.harness, p)}${saved.since ? ` · since ${new Date(saved.since).toLocaleDateString(undefined, { month: "short", day: "numeric" })}` : ""}` : `Use your own ${way(a.harness, p)}`}
-          onConnect={() => link("account").onClick({ preventDefault() {}, button: 0 } as React.MouseEvent)}
-          onDisconnect={() => link("account").onClick({ preventDefault() {}, button: 0 } as React.MouseEvent)} />;
-      })}
-      {view.allowed.length === 0 && <EmptyState title="No agents are allowed yet">{admin ? "Turn one on under Agents." : `An admin of ${org.name} chooses which agents are allowed.`}</EmptyState>}
-    </div>
-  );
+  /** The person's own agents among those the org allows: connected and disconnected right here. */
+  const myAgentRows = <MyAgents policies={data.policies} org={org.name} onChange={() => void load()} testid="home-my-agents" />;
 
   const stepAction = (s: HomeStep): { action?: React.ReactNode; detail?: React.ReactNode; href?: string } => {
     if (s.id === "github") {
