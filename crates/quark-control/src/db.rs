@@ -66,6 +66,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "015_people_and_projects",
         include_str!("../migrations/015_people_and_projects.sql"),
     ),
+    (
+        "016_github_detail",
+        include_str!("../migrations/016_github_detail.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -348,18 +352,25 @@ impl Db {
     pub async fn set_org_github(
         &self,
         org_id: &str,
-        link: Option<(i64, &str)>,
+        link: Option<GitHubLink<'_>>,
     ) -> anyhow::Result<bool> {
-        let (id, account) = match link {
-            Some((i, a)) => (Some(i), Some(a)),
-            None => (None, None),
+        let (id, account, kind, by) = match link {
+            Some(l) => (
+                Some(l.installation),
+                Some(l.account),
+                Some(l.kind),
+                Some(l.by),
+            ),
+            None => (None, None, None, None),
         };
         match self
             .conn()
             .await?
             .execute(
-                "UPDATE orgs SET github_installation = $2, github_account = $3 WHERE id = $1",
-                &[&org_id, &id, &account],
+                "UPDATE orgs SET github_installation = $2, github_account = $3, github_account_kind = $4,
+                        github_linked_by = $5, github_linked_at = CASE WHEN $2::bigint IS NULL THEN NULL ELSE now() END
+                  WHERE id = $1",
+                &[&org_id, &id, &account, &kind, &by],
             )
             .await
         {
@@ -369,6 +380,71 @@ impl Db {
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Who linked the org's installation, when, and the account's kind.
+    pub async fn org_github_detail(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Option<(Option<String>, Option<User>, Option<OffsetDateTime>)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                &format!(
+                    "SELECT o.github_account_kind, u.id, u.name, u.login, {}, o.github_linked_at
+                       FROM orgs o LEFT JOIN users u ON u.id = o.github_linked_by
+                      WHERE o.id = $1 AND o.github_installation IS NOT NULL",
+                    avatar_sql("u.id")
+                ),
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| {
+            let by = r.get::<_, Option<String>>(1).map(|id| User {
+                id,
+                name: r.get(2),
+                login: r.get(3),
+                avatar_url: r.get(4),
+            });
+            (r.get(0), by, r.get(5))
+        }))
+    }
+
+    /// Each agent kind's members of `org` who signed in to it themselves:
+    /// (kind, user, set_at), by kind then name.
+    pub async fn org_person_agents(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Vec<(String, User, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                &format!(
+                    "SELECT a.kind, u.id, u.name, u.login, {}, a.set_at
+                       FROM person_agents a JOIN memberships m ON m.user_id = a.user_id AND m.org_id = $1
+                       JOIN users u ON u.id = a.user_id
+                      ORDER BY a.kind, lower(u.name)",
+                    avatar_sql("u.id")
+                ),
+                &[&org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| {
+                (
+                    r.get(0),
+                    User {
+                        id: r.get(1),
+                        name: r.get(2),
+                        login: r.get(3),
+                        avatar_url: r.get(4),
+                    },
+                    r.get(5),
+                )
+            })
+            .collect())
     }
 
     /// The agents `org` provides: (kind, hint), by kind.
@@ -2061,6 +2137,15 @@ pub struct ReportedProject {
     pub agents: Option<Vec<String>>,
     #[serde(default)]
     pub repositories: Option<Vec<String>>,
+}
+
+/// An installation to link an org to, and who links it.
+pub struct GitHubLink<'a> {
+    pub installation: i64,
+    pub account: &'a str,
+    /// `User` or `Organization`.
+    pub kind: &'a str,
+    pub by: &'a str,
 }
 
 /// A Quark project of an org, with the runtime it lives in.

@@ -80,6 +80,12 @@ pub trait GitHubApp: Send + Sync {
     async fn bot(&self) -> anyhow::Result<Option<Bot>> {
         Ok(None)
     }
+
+    /// How many repositories an installation can reach. `None` when it is
+    /// not known.
+    async fn repository_count(&self, _installation: i64) -> anyhow::Result<Option<i64>> {
+        Ok(None)
+    }
 }
 
 /// No App configured: nothing to link, no tokens.
@@ -263,6 +269,22 @@ impl GitHubApp for App {
             }
         }
         Ok(out)
+    }
+
+    async fn repository_count(&self, installation: i64) -> anyhow::Result<Option<i64>> {
+        #[derive(Deserialize)]
+        struct Page {
+            total_count: i64,
+        }
+        let t = self.token(installation).await?;
+        let p: Page = self
+            .get("/installation/repositories?per_page=1", &t.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        Ok(Some(p.total_count))
     }
 
     async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken> {

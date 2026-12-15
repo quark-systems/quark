@@ -1532,11 +1532,42 @@ async fn org_github(
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
     let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
-    let installation = app
-        .db
-        .org_github(&org)
-        .await?
-        .map(|(id, account)| json!({"id": id, "account": account}));
+    let installation = match app.db.org_github(&org).await? {
+        Some((id, account)) => {
+            let (kind, by, at) = app
+                .db
+                .org_github_detail(&org)
+                .await?
+                .unwrap_or((None, None, None));
+            // Best effort: GitHub may be slow or down.
+            let repositories = match tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                app.github.repository_count(id),
+            )
+            .await
+            {
+                Ok(Ok(n)) => n,
+                _ => None,
+            };
+            let manage_url = match kind.as_deref() {
+                Some("Organization") => Some(format!(
+                    "https://github.com/organizations/{account}/settings/installations/{id}"
+                )),
+                Some(_) => Some(format!("https://github.com/settings/installations/{id}")),
+                None => None,
+            };
+            Some(json!({
+                "id": id,
+                "account": account,
+                "account_kind": kind,
+                "repositories": repositories,
+                "installed_by": by,
+                "installed_at": at.and_then(|t| t.format(&time::format_description::well_known::Rfc3339).ok()),
+                "manage_url": manage_url,
+            }))
+        }
+        None => None,
+    };
     if !app.github.ready() {
         return Ok(Json(
             json!({"ready": false, "installation": installation, "linkable": []}),
@@ -1590,7 +1621,15 @@ async fn link_github(
     };
     if !app
         .db
-        .set_org_github(&org, Some((i.id, &i.account)))
+        .set_org_github(
+            &org,
+            Some(crate::db::GitHubLink {
+                installation: i.id,
+                account: &i.account,
+                kind: &i.kind,
+                by: &who.sub,
+            }),
+        )
         .await?
     {
         return Err(ApiError::new(
@@ -1623,10 +1662,32 @@ async fn agent_policies(
     Path(org): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
-    require_role(&app, &org, &who.sub, Role::Viewer).await?;
-    Ok(Json(
-        json!({"policies": app.db.agent_policies(&org).await?}),
-    ))
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    // Who in the org signed in to each agent themselves: a count for
+    // everyone, and the people for admins.
+    let mut connections = serde_json::Map::new();
+    for (kind, user, at) in app.db.org_person_agents(&org).await? {
+        let (harness, method) = match kind.as_str() {
+            "claude" => ("claude-code", "subscription"),
+            other => (other, "api_key"),
+        };
+        let entry = connections
+            .entry(harness.to_string())
+            .or_insert_with(|| json!({"connected": 0}));
+        entry["connected"] = json!(entry["connected"].as_i64().unwrap_or(0) + 1);
+        if role == Role::Admin {
+            let person = json!({"user": user, "method": method,
+                "connected_at": at.format(&time::format_description::well_known::Rfc3339).ok()});
+            match entry.get_mut("people").and_then(|p| p.as_array_mut()) {
+                Some(people) => people.push(person),
+                None => entry["people"] = json!([person]),
+            }
+        }
+    }
+    Ok(Json(json!({
+        "policies": app.db.agent_policies(&org).await?,
+        "connections": connections,
+    })))
 }
 
 #[derive(Deserialize)]

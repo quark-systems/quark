@@ -808,6 +808,19 @@ async fn an_org_links_its_github_installation_and_its_core_takes_tokens() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "{l}");
+    // The org's GitHub says who linked it, when, and where to manage it.
+    let (_, g, _) = call(&r, "GET", &format!("/v1/orgs/{org}/github"), Some(at), None).await;
+    let i = &g["installation"];
+    assert!(
+        i["installed_by"]["id"].is_string() && i["installed_at"].is_string(),
+        "{g}"
+    );
+    assert_eq!(i["account_kind"], "User");
+    assert_eq!(
+        i["manage_url"],
+        format!("https://github.com/settings/installations/{mine}")
+    );
+    assert_eq!(i["repositories"], Value::Null, "the fake App doesn't say");
 
     // The core takes a token for it; a person's token can't.
     let (s, t, _) = call(&r, "POST", &mint, Some(&ct), None).await;
@@ -2973,6 +2986,25 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"][0]["kind"], "claude");
+    // The org sees who connected each agent: the count for anyone, the people for admins.
+    let policies = format!("/v1/orgs/{org}/agent-policies");
+    let (_, v, _) = call(&r, "GET", &policies, Some(at), None).await;
+    let c = &v["connections"]["claude-code"];
+    assert_eq!(c["connected"], 1, "{v}");
+    assert_eq!(
+        (
+            c["people"][0]["user"]["id"].as_str(),
+            c["people"][0]["method"].as_str()
+        ),
+        (Some(bob_id.as_str()), Some("subscription"))
+    );
+    let (_, v, _) = call(&r, "GET", &policies, Some(bt), None).await;
+    assert_eq!(
+        v["connections"]["claude-code"],
+        json!({"connected": 1}),
+        "{v}"
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"][0]["hint"], "wxyz");
     assert!(!v.to_string().contains("abcd"), "{v}");
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
