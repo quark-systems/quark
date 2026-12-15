@@ -6,6 +6,7 @@ import { Badge, Banner, Button, ButtonLink, Dialog, Icon, PersonMark, StatePill,
 import { api, ApiError, currentSession, ownerId, type CloudOrg, type CloudUser, type Identity, type SignedIn } from "./api";
 import { GitHubMark } from "./Connections";
 import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
+import { MyTrackers } from "./Trackers";
 import { MyAgents } from "./MyAgents";
 import { ROLE_WORD, shownRole } from "./People";
 
@@ -87,7 +88,7 @@ export function Account({ user, orgs, open, changed, createOrg }: {
 
       <section id="connections" className="flex scroll-mt-6 flex-col gap-2.5" aria-labelledby="acc-connections">
         <SectionHead id="acc-connections" note="Services agents use as you.">Your connections</SectionHead>
-        <div className="rounded-l border border-line bg-surface-1" data-testid="my-connections">
+        <div className="rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line" data-testid="my-connections">
           <div className="flex min-h-[60px] flex-wrap items-center gap-x-3 gap-y-2 px-4 py-2.5">
             <span className="grid size-7 flex-none place-items-center"><GitHubMark /></span>
             <div className="flex min-w-[200px] flex-1 flex-col">
@@ -96,6 +97,7 @@ export function Account({ user, orgs, open, changed, createOrg }: {
             </div>
             <StatePill state="done" label="Connected" />
           </div>
+          <MyTrackers />
         </div>
       </section>
 
