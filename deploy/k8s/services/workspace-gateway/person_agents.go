@@ -150,6 +150,7 @@ func (c *clusters) clusterPersonAgents(ctx context.Context, dp string) ([]string
 //   - DELETE .../agents/<kind> {"clusters": [dp]}: removes it, likewise
 //   - DELETE .../clusters {"clusters": [dp]}: the person left those runtimes' org, so their sign-ins stop going into
 //     them
+//   - PUT .../clusters {"clusters": [dp]}: they came back, so the runtimes they kept are theirs again
 func (c *clusters) managePersonAgent(w http.ResponseWriter, r *http.Request) {
 	if !c.authorized(r) {
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "Quark Cloud's token is required")
@@ -237,8 +238,8 @@ func (c *clusters) managePersonAgent(w http.ResponseWriter, r *http.Request) {
 }
 
 func (c *clusters) releasePersonClusters(w http.ResponseWriter, r *http.Request, person string) {
-	if r.Method != http.MethodDelete {
-		clusterError(w, http.StatusMethodNotAllowed, "method", "DELETE")
+	if r.Method != http.MethodDelete && r.Method != http.MethodPut {
+		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT or DELETE")
 		return
 	}
 	var body struct {
@@ -257,14 +258,20 @@ func (c *clusters) releasePersonClusters(w http.ResponseWriter, r *http.Request,
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
 	defer cancel()
 	for _, dp := range body.Clusters {
-		if err := c.people.ReleaseCluster(ctx, dp, person); err != nil {
-			slog.Error("release cluster", "dp", dp, "err", err)
-			clusterError(w, http.StatusBadGateway, "store", "the runtime couldn't be released")
+		var err error
+		if r.Method == http.MethodPut {
+			err = c.people.SetClusterOwner(ctx, dp, person)
+		} else {
+			err = c.people.ReleaseCluster(ctx, dp, person)
+		}
+		if err != nil {
+			slog.Error("person cluster", "dp", dp, "method", r.Method, "err", err)
+			clusterError(w, http.StatusBadGateway, "store", "the runtime's owner couldn't be recorded")
 			return
 		}
 		c.resyncCore(ctx, dp)
 	}
-	slog.Info("person released clusters", "person", person, "clusters", len(body.Clusters))
+	slog.Info("person clusters", "person", person, "method", r.Method, "clusters", len(body.Clusters))
 	w.WriteHeader(http.StatusNoContent)
 }
 

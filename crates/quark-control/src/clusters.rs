@@ -53,6 +53,11 @@ pub trait Clusters: Send + Sync {
     async fn release_runtimes(&self, _user: &str, _clusters: &[String]) -> anyhow::Result<()> {
         Ok(())
     }
+    /// `user` rejoined the org of `clusters`, the runtimes they kept: their
+    /// sign-ins go into them again.
+    async fn reclaim_runtimes(&self, _user: &str, _clusters: &[String]) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// Passes a core's call about its Cluster's worker hosts to the Quark
     /// Cluster: `method` on `/_clusters/<dp>/machines<path>`. Returns the
     /// Quark Cluster's status and JSON body (`null` for none).
@@ -144,6 +149,29 @@ impl Gateway {
 
     fn at(&self, data_plane: &str) -> String {
         format!("{}/_clusters/{data_plane}", self.url)
+    }
+
+    /// Tells the Quark Cluster which of `user`'s runtimes their sign-ins go
+    /// into: PUT gives `clusters` back to them, DELETE releases them.
+    async fn person_clusters(
+        &self,
+        method: reqwest::Method,
+        user: &str,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .request(method, format!("{}/_people/{user}/clusters", self.url))
+            .json(&serde_json::json!({"clusters": clusters}))
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
     }
 }
 
@@ -306,19 +334,13 @@ impl Clusters for Gateway {
     }
 
     async fn release_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
-        let res = self
-            .http
-            .delete(format!("{}/_people/{user}/clusters", self.url))
-            .json(&serde_json::json!({"clusters": clusters}))
-            .bearer_auth(&self.token)
-            .send()
+        self.person_clusters(reqwest::Method::DELETE, user, clusters)
             .await
-            .context("reaching the Quark Cluster")?;
-        let status = res.status();
-        if !status.is_success() {
-            anyhow::bail!("the Quark Cluster answered {status}");
-        }
-        Ok(())
+    }
+
+    async fn reclaim_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
+        self.person_clusters(reqwest::Method::PUT, user, clusters)
+            .await
     }
 
     async fn machines(

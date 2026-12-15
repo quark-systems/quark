@@ -129,8 +129,16 @@ func TestPersonAgentsReachTheirOwnersRuntimes(t *testing.T) {
 		!slices.Equal(f.prov.egress, []string{"dp-new/core quark-core kiro=false", "dp-other/core quark-core kiro=false"}) {
 		t.Fatalf("after release: %v %v", store.owners, f.prov.egress)
 	}
-	if w := f.do("PUT", "/_people/usr_1/clusters", "svc-token", `{"clusters":[]}`); w.Code != 405 {
-		t.Fatalf("release method: %d", w.Code)
+	// They come back: the runtime they kept is theirs again.
+	f.prov.egress = nil
+	if w := f.do("PUT", "/_people/usr_1/clusters", "svc-token", `{"clusters":["dp_new"]}`); w.Code != 204 {
+		t.Fatalf("reclaim: %d %s", w.Code, w.Body)
+	}
+	if store.owners["dp_new"] != "usr_1" || !slices.Equal(f.prov.egress, []string{"dp-new/core quark-core kiro=false people=kiro"}) {
+		t.Fatalf("after reclaim: %v %v", store.owners, f.prov.egress)
+	}
+	if w := f.do("POST", "/_people/usr_1/clusters", "svc-token", `{"clusters":[]}`); w.Code != 405 {
+		t.Fatalf("clusters method: %d", w.Code)
 	}
 	f.c.people = nil
 	if w := f.do("GET", "/_people/usr_1/agents", "svc-token", ""); w.Code != 404 {

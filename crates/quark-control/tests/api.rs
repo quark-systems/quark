@@ -1465,6 +1465,7 @@ struct EgressCluster {
     owners: std::sync::Mutex<Vec<(String, String)>>, // (data plane, owner)
     people: std::sync::Mutex<Vec<AgentCall>>,        // (user, kind, key, clusters)
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    reclaimed: std::sync::Mutex<Vec<(String, Vec<String>)>>,
 }
 
 #[async_trait]
@@ -1522,6 +1523,13 @@ impl quark_control::clusters::Clusters for EgressCluster {
     }
     async fn release_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
         self.released
+            .lock()
+            .unwrap()
+            .push((user.into(), clusters.to_vec()));
+        Ok(())
+    }
+    async fn reclaim_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
+        self.reclaimed
             .lock()
             .unwrap()
             .push((user.into(), clusters.to_vec()));
@@ -3511,6 +3519,29 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"], json!([]));
+
+    // Bob comes back: his kept runtime is his again, at the edge too.
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "member", "login": login})),
+    )
+    .await;
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        cluster.reclaimed.lock().unwrap().as_slice(),
+        &[(bob_id.clone(), vec![bobs.clone()])]
+    );
 }
 
 /// Someone signed in who belongs to no org.

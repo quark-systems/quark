@@ -225,6 +225,9 @@ page lists every merged pull request.
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
 
 ### Fixed
+
+- Someone removed from an org who is invited back gets the runtime they kept with their own agent sign-ins in it again;
+  before, the Quark Cluster's edge still treated it as nobody's.
 - When you answer a decision that stands in for a worker's question, the coordinator now hears about it as
   an FYI (who answered, the question and the answer). Before, only the worker got the answer, so the
   coordinator could tell you the question was still open.

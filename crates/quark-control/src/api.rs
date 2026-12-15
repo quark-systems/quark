@@ -1168,7 +1168,19 @@ async fn accept_invitation(
         .accept_invitation(&secret::hash(&r.code), &user)
         .await?
     {
-        Accept::Joined { org_id } => Ok(Json(json!({"org": org_id}))),
+        Accept::Joined { org_id } => {
+            // Someone who comes back gets the runtimes they kept, and their
+            // sign-ins go into them again.
+            if let Some(clusters) = &app.clusters {
+                let theirs = app.db.runtimes_of(&user.id, Some(&org_id)).await?;
+                if !theirs.is_empty() {
+                    if let Err(e) = clusters.reclaim_runtimes(&user.id, &theirs).await {
+                        tracing::warn!(org = %org_id, user = %user.id, error = %format!("{e:#}"), "the Quark Cluster didn't give a returning person their runtimes");
+                    }
+                }
+            }
+            Ok(Json(json!({"org": org_id})))
+        }
         Accept::Unknown => Err(ApiError::not_found("invitation")),
         Accept::NotForYou => Err(ApiError::new(
             StatusCode::FORBIDDEN,
