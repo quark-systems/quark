@@ -34,8 +34,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use quark_dispatch::local::LocalReading;
 use quark_systems::{
-    Account, AccountAvailability, AccountChange, AccountChanged, AccountQuota, AgentConfig,
-    AuthState, CreateAccount, EventType, ProviderQuota, QuotaState, QuotaWindow, UpdateAccount,
+    Account, AccountAvailability, AccountChange, AccountChanged, AccountQuota, AccountSource,
+    AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState, QuotaWindow,
+    UpdateAccount,
 };
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
@@ -319,6 +320,65 @@ impl Accounts {
         self
     }
 
+    /// Whether this is a data plane's core.
+    pub fn is_core(&self) -> bool {
+        self.on_core
+    }
+
+    /// The token or key account `a` keeps here, to hand to its owner's
+    /// account on Quark Cloud ([`crate::person_agents::move_kept`]). `None`
+    /// for an account that keeps none.
+    pub async fn kept_secret(&self, a: &Account) -> Result<Option<String>> {
+        let service = if a.token {
+            credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN)
+        } else if a.api_key && !a.default {
+            key_service(&a.id)
+        } else {
+            return Ok(None);
+        };
+        self.secrets
+            .get(&service)
+            .await
+            .map(Some)
+            .map_err(|e| AccountError::Invalid(format!("could not read the kept sign-in: {e}")))
+    }
+
+    /// Makes token or key account `a` its owner's account sign-in in place
+    /// ([`crate::person_agents::move_kept`]): what it keeps becomes
+    /// `placeholder`, and it takes `label`. Its pools and running work stay.
+    pub async fn keep_with_account(
+        &self,
+        a: &Account,
+        placeholder: &str,
+        label: &str,
+    ) -> Result<Account> {
+        let kept = if a.token {
+            self.credentials
+                .set(
+                    credentials::ACCOUNT,
+                    &a.id,
+                    credentials::HOST_TOKEN,
+                    placeholder,
+                )
+                .await
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        } else {
+            self.secrets.set(&key_service(&a.id), placeholder).await
+        };
+        kept.map_err(|e| {
+            AccountError::Invalid(format!("could not replace the kept sign-in: {e}"))
+        })?;
+        self.update(
+            &a.id,
+            UpdateAccount {
+                label: Some(label.into()),
+                pools: None,
+            },
+        )
+        .await
+    }
+
     pub fn with_secrets(mut self, secrets: Arc<dyn SecretStore>) -> Self {
         self.credentials = Arc::new(Credentials::new(self.store.clone(), secrets.clone()));
         self.secrets = secrets;
@@ -468,6 +528,7 @@ impl Accounts {
                     created_at: None,
                     token: false,
                     owner: None,
+                    source: (self.on_core && keyed).then_some(AccountSource::Runtime),
                 });
             }
             for r in added {
@@ -521,6 +582,13 @@ impl Accounts {
                     host_token: host_token(&r.id),
                     token: r.is_token(),
                     owner: owners.get(&r.id).cloned(),
+                    source: (self.on_core && (keyed || r.is_token())).then(|| {
+                        if r.label == crate::person_agents::LABEL {
+                            AccountSource::Account
+                        } else {
+                            AccountSource::Runtime
+                        }
+                    }),
                 });
             }
         }
@@ -976,11 +1044,22 @@ impl Accounts {
                 .cloned()
         });
 
+        // Of the owner's own, the sign-in kept with their account on Quark
+        // Cloud goes before one still kept in the runtime.
+        let with_account = |a: &&Account| a.source == Some(AccountSource::Account);
         let own = least_busy(
             accounts
                 .iter()
-                .filter(|a| owns(a, owner.as_deref()) && ready(a)),
-        );
+                .filter(|a| owns(a, owner.as_deref()) && ready(a))
+                .filter(with_account),
+        )
+        .or_else(|| {
+            least_busy(
+                accounts
+                    .iter()
+                    .filter(|a| owns(a, owner.as_deref()) && ready(a)),
+            )
+        });
         let chosen = match (sticky, pool) {
             (Some(a), _) => a.id.clone(),
             // The work's owner signs in as themselves: their own ready sign-in

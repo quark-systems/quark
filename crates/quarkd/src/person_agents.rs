@@ -112,6 +112,34 @@ pub fn edge_tracker(kind: &str) -> Option<OwnerTracker> {
         .cloned()
 }
 
+static EDGE_OWNER: std::sync::RwLock<Option<OwnerRef>> = std::sync::RwLock::new(None);
+
+/// Records whose sign-ins the edge adds to this runtime's requests, as
+/// Quark Cloud last said. `None` off a Quark Cluster.
+pub fn set_edge_owner(owner: Option<OwnerRef>) {
+    *EDGE_OWNER.write().unwrap_or_else(|e| e.into_inner()) = owner;
+}
+
+/// Whether Quark Cloud keeps this runtime's owner's sign-in for `harness`
+/// with their account: one kept in the runtime itself is then refused
+/// ([`KEPT_WITH_ACCOUNT`]).
+pub fn kept_with_account(harness: &str) -> bool {
+    kept_with(
+        harness,
+        EDGE_OWNER
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref(),
+    )
+}
+
+fn kept_with(harness: &str, edge_owner: Option<&OwnerRef>) -> bool {
+    kind_of(harness).is_some() && edge_owner.is_some()
+}
+
+/// The error code for a sign-in the runtime won't keep itself.
+pub const KEPT_WITH_ACCOUNT: &str = "kept_with_account";
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 pub struct OwnerRef {
     pub id: String,
@@ -226,6 +254,147 @@ pub async fn reconcile(
     Ok(changes)
 }
 
+/// How Quark Cloud answered a sign-in handed to the owner's account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Moved {
+    /// It is now the owner's sign-in of that kind.
+    Kept,
+    /// The owner already keeps one of that kind; theirs stands.
+    Exists,
+    /// Not taken (the org doesn't allow it, the runtime has no owner on
+    /// Quark Cloud, or an older Quark Cloud): the runtime keeps its copy.
+    Refused,
+}
+
+/// Hands a sign-in to the owner's account on Quark Cloud
+/// ([`crate::remote_core::Core::move_owner_agent`]).
+#[async_trait::async_trait]
+pub trait MoveTo: Send + Sync {
+    async fn move_owner_agent(&self, kind: &str, key: &str) -> anyhow::Result<Moved>;
+}
+
+/// Whether `a` is a sign-in `owner` kept in the runtime itself, from before
+/// sign-ins lived with a person's account: a token or key account of theirs
+/// for a harness Quark Cloud keeps sign-ins for.
+pub fn runtime_kept(a: &quark_systems::Account, owner: &OwnerRef) -> bool {
+    !a.default
+        && (a.api_key || a.token)
+        && !kept(a)
+        && a.team_id.is_none()
+        && kind_of(&a.harness).is_some()
+        && a.owner.as_ref().is_some_and(|w| w.user_id == owner.id)
+}
+
+/// Moves the owner's runtime-kept sign-ins to their account on Quark Cloud.
+///
+/// A kind they don't keep there yet is handed to Quark Cloud. The account
+/// then becomes their account's sign-in in place: its kept secret is
+/// replaced with the placeholder the edge swaps, so the real one leaves the
+/// runtime while its pools and the work running under it stay. Where the
+/// account's sign-in for that agent is here already, the runtime's own is
+/// removed instead (once its work finishes), its pools passed on. One Quark
+/// Cloud won't take stays as it is.
+///
+/// Returns `agents` with the kinds now kept, for [`reconcile`], and the
+/// changes made, for the log.
+pub async fn move_kept(
+    accounts: &Accounts,
+    mut agents: OwnerAgents,
+    to: &dyn MoveTo,
+) -> anyhow::Result<(OwnerAgents, Vec<String>)> {
+    let mut changes = Vec::new();
+    let Some(owner) = agents.owner.clone() else {
+        return Ok((agents, changes));
+    };
+    let theirs = |k: &quark_systems::Account, harness: &str| {
+        kept(k)
+            && !k.removing
+            && k.harness == harness
+            && k.owner.as_ref().is_some_and(|w| w.user_id == owner.id)
+    };
+    for a in accounts.list().await? {
+        if !runtime_kept(&a, &owner) || a.removing {
+            continue;
+        }
+        let Some(kind) = kind_of(&a.harness) else {
+            continue;
+        };
+        if !agents.agents.iter().any(|k| k == kind) {
+            let secret = match accounts.kept_secret(&a).await {
+                Ok(Some(s)) if !s.starts_with(PLACEHOLDER) => s,
+                Ok(_) => continue,
+                Err(e) => {
+                    tracing::warn!(account = %a.id, error = %e, "the runtime's sign-in stays: it could not be read");
+                    continue;
+                }
+            };
+            match to.move_owner_agent(kind, &secret).await {
+                Ok(Moved::Kept) => {
+                    changes.push(format!(
+                        "handed {} for {} to the owner's account",
+                        a.id, a.harness
+                    ));
+                }
+                Ok(Moved::Exists) => {}
+                Ok(Moved::Refused) => {
+                    tracing::debug!(account = %a.id, kind, "Quark Cloud didn't take the runtime's sign-in");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::warn!(account = %a.id, kind, error = %format!("{e:#}"), "moving the runtime's sign-in failed; next time");
+                    continue;
+                }
+            }
+            agents.agents.push(kind.into());
+        }
+        // Read again: an earlier account of this agent may just have become
+        // the account's sign-in.
+        let have = accounts.list().await?;
+        match have.iter().find(|k| theirs(k, &a.harness)) {
+            Some(k) => {
+                let mut pools = k.pools.clone();
+                for p in &a.pools {
+                    if !pools.contains(p) {
+                        pools.push(p.clone());
+                    }
+                }
+                if pools != k.pools {
+                    accounts
+                        .update(
+                            &k.id,
+                            quark_systems::UpdateAccount {
+                                label: None,
+                                pools: Some(pools),
+                            },
+                        )
+                        .await?;
+                }
+                if accounts.remove_when_idle(&a.id).await? {
+                    changes.push(format!(
+                        "removed the runtime's own {} for {}",
+                        a.id, a.harness
+                    ));
+                } else {
+                    changes.push(format!(
+                        "removing the runtime's own {} for {} once idle",
+                        a.id, a.harness
+                    ));
+                }
+            }
+            None => {
+                accounts
+                    .keep_with_account(&a, &placeholder(&owner.id), LABEL)
+                    .await?;
+                changes.push(format!(
+                    "{} for {} now signs in with the owner's account",
+                    a.id, a.harness
+                ));
+            }
+        }
+    }
+    Ok((agents, changes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +408,21 @@ mod tests {
         assert_eq!(harness_of("bob"), Some(("bob", Way::ApiKey)));
         assert_eq!(harness_of("kiro"), Some(("kiro", Way::ApiKey)));
         assert_eq!(harness_of("anthropic"), None);
+    }
+
+    #[test]
+    fn a_runtime_whose_owner_quark_cloud_knows_keeps_no_sign_in_of_its_own() {
+        let owner = OwnerRef {
+            id: "usr_1".into(),
+            name: "Dana".into(),
+        };
+        for h in ["claude-code", "bob", "kiro"] {
+            assert!(kept_with(h, Some(&owner)), "{h}");
+            // Off a Quark Cluster, or before Quark Cloud has said whose it is.
+            assert!(!kept_with(h, None), "{h}");
+        }
+        // Agents Quark Cloud keeps no sign-in for stay the runtime's own.
+        assert!(!kept_with("codex", Some(&owner)));
     }
 
     #[test]

@@ -87,7 +87,7 @@
             }
           },
           "409": {
-            "description": "The directory is already an account",
+            "description": "The directory is already an account; or, on a Quark Cluster, a token or key for an agent whose sign-in is kept with the person's account on Quark Cloud (`kept_with_account`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -10785,6 +10785,17 @@
             "type": "boolean",
             "description": "The account is removed once the work running under it finishes."
           },
+          "source": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AccountSource",
+                "description": "On a Quark Cluster, where a sign-in's secret is kept. `None` anywhere\nelse, and for an account that keeps none."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "team_id": {
             "type": [
               "string",
@@ -11247,6 +11258,14 @@
             "description": "No enabled account is left for it: one of `options` must be chosen."
           }
         }
+      },
+      "AccountSource": {
+        "type": "string",
+        "description": "Where a sign-in on a Quark Cluster keeps its token or key.",
+        "enum": [
+          "account",
+          "runtime"
+        ]
       },
       "AccountUse": {
         "type": "object",

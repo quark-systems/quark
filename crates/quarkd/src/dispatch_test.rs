@@ -508,6 +508,7 @@ default:
             removing: false,
             host_token: None,
             token: false,
+            source: None,
             owner: None,
         }
     }

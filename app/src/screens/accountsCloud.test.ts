@@ -18,4 +18,8 @@ describe("sign-ins kept in a runtime", () => {
     expect(runtimeSignIns([account({ health: { state: "not_configured" } })])).toEqual({});
     expect(runtimeSignIns([account({ token: false, host_token: null })])).toEqual({});
   });
+  it("leaves out one the person's account already signs in", () => {
+    expect(runtimeSignIns([account({ source: "account" })])).toEqual({});
+    expect(runtimeSignIns([account({ source: "runtime" })])).toEqual({ claude: { hint: "…bgAA" } });
+  });
 });

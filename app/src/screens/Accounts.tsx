@@ -43,14 +43,15 @@ function CloudAgents({ accounts }: { accounts: Account[] }) {
 
 /**
  * Sign-ins kept inside this runtime (a token or key account that is on and configured), by agent
- * kind. An earlier Quark kept a person's sign-in there; it still works, so Your agents says so
- * for any agent the person's account has no sign-in for.
+ * kind. An earlier Quark kept a person's sign-in there; it still works, and the runtime moves it
+ * to their account by itself, so until then Your agents says so for any agent the person's
+ * account has no sign-in for. One the account already signs in (`source: "account"`) is not one.
  */
 export function runtimeSignIns(accounts: Account[]): Record<string, RuntimeSignIn | undefined> {
   const out: Record<string, RuntimeSignIn | undefined> = {};
   for (const m of MY_AGENTS) {
     const a = accounts.find((x) => x.harness === m.harness && x.enabled !== false && !x.removing
-      && (x.token || x.api_key) && x.health?.state === "configured");
+      && (x.token || x.api_key) && x.source !== "account" && x.health?.state === "configured");
     if (a) out[m.kind] = { hint: a.host_token?.hint ? `…${a.host_token.hint.replace(/^…/, "")}` : null };
   }
   return out;
@@ -328,16 +329,23 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           </button>
         )}
       </div>
-      {onCloud && a.token && (
+      {onCloud && a.token && a.source === "account" && (
+        <div className="account-host-token" data-testid={`account-token-${a.id}`}>
+          <span className="faint">Token</span>
+          <span>Kept with your Quark Cloud account.</span>
+          <span className="faint">Replace or disconnect it under Your agents above.</span>
+        </div>
+      )}
+      {onCloud && a.token && a.source !== "account" && (
         // On Quark Cloud a sign-in is kept with the person's account, not in a runtime: nothing to replace here.
         <div className="account-host-token" data-testid={`runtime-token-${a.id}`}>
           <span className="faint">Token</span>
           <span>{a.host_token ? `Kept in this runtime, ends in ${a.host_token.hint}.` : "Kept in this runtime."}
             {a.host_token && <> <Button disabled={!!a.removing} onClick={() => setForgetting(true)} data-testid={`runtime-token-forget-${a.id}`}>Forget</Button></>}</span>
-          <span className="faint">An earlier Quark kept sign-ins inside a runtime. They are now kept with your Quark Cloud account: save this one under Your agents above, then forget it here.</span>
+          <span className="faint">An earlier Quark kept sign-ins inside a runtime. They are now kept with your Quark Cloud account, and this one moves there by itself within five minutes.</span>
           <Dialog open={forgetting} onOpenChange={setForgetting} danger testid="runtime-token-forget"
             title="Forget the token kept in this runtime?" keep="Keep it" action="Forget token" running="Forgetting…"
-            consequences={["Agents in this runtime stop signing in with it.", "They carry on only if you have saved a sign-in to your account under Your agents.", "The token itself is deleted here and can't be recovered."]}
+            consequences={["Agents in this runtime stop signing in with it.", "They carry on only if your account has a sign-in for this agent under Your agents.", "The token itself is deleted here and can't be recovered."]}
             onAction={async () => { await api.clearHostToken(a.id); setAccounts(await api.accounts()); }} />
         </div>
       )}

@@ -26,7 +26,7 @@ export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | unde
       typeof saved.projects === "number" && `used by ${saved.projects} ${saved.projects === 1 ? "project" : "projects"}`,
       !allowed && org && `not allowed in ${org}`].filter(Boolean).join(" · ");
   }
-  if (here) return `Connected in this runtime${here.hint ? ` with a ${a.command ? "token" : "key"} ending ${here.hint}` : ""} · not saved to your account yet`;
+  if (here) return `Connected in this runtime${here.hint ? ` with a ${a.command ? "token" : "key"} ending ${here.hint}` : ""} · moving to your account`;
   return allowed ? `Use your own ${a.what}` : `${org ?? "This org"} doesn't allow it`;
 }
 
@@ -112,7 +112,7 @@ function ConnectAgent({ agent, client, onClose, connected, moving = false }: {
     return (
       <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="agent-connected" title={`${name} is connected`} action="Done" onAction={() => {}}>
         Connected with your {agent.what}. Every project you run can use it. You can disconnect it any time from Your account.
-        {moving && " You can now forget the older token kept in this runtime, under Advanced."}
+        {moving && " The runtime drops the older one it kept within five minutes."}
       </Dialog>
     );
   }
@@ -137,7 +137,7 @@ function ConnectAgent({ agent, client, onClose, connected, moving = false }: {
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="connect-agent" title={moving ? `Save ${name} to your account` : `Connect ${name}`} keep="Cancel"
       action={state === "error" ? "Try again" : moving ? "Save to your account" : `Connect ${name}`} running="Saving…" canAct={secret.trim().length > 0} onAction={send}>
-      {moving && <p className="m-0">{name} already works here, from a sign-in kept inside this runtime by an earlier Quark. Sign-ins are now kept with your Quark Cloud account instead. Quark never shows a kept {agent.command ? "token" : "key"} again, so it can't copy that one across: paste a new one.</p>}
+      {moving && <p className="m-0">{name} already works here, from a sign-in kept inside this runtime by an earlier Quark. Sign-ins are now kept with your Quark Cloud account instead, and that one moves there by itself within five minutes. To save one now, paste a new {agent.command ? "token" : "key"}.</p>}
       <p className="m-0 text-dim">Quark uses your own {agent.what} for your projects. It is stored sealed, and only your projects can use it.</p>
       {agent.command && (
         <div className="flex flex-col gap-1.5">

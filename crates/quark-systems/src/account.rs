@@ -99,6 +99,23 @@ pub struct Account {
     /// Project may use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<AccountOwner>,
+    /// On a Quark Cluster, where a sign-in's secret is kept. `None` anywhere
+    /// else, and for an account that keeps none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AccountSource>,
+}
+
+/// Where a sign-in on a Quark Cluster keeps its token or key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSource {
+    /// With the person's account on Quark Cloud (`/v1/me/agents`): the
+    /// runtime holds a placeholder the Quark Cluster's edge replaces.
+    Account,
+    /// In the runtime itself, from before sign-ins lived with the person's
+    /// account. Moved to their account and then removed; new ones are
+    /// refused.
+    Runtime,
 }
 
 /// The person an account belongs to.
