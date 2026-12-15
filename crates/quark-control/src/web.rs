@@ -314,7 +314,17 @@ async fn link_own_github(app: &App, org: &str, user_id: &str) {
             .into_iter()
             .find(|i| i.kind == "User" && i.account.eq_ignore_ascii_case(&person.login));
         if let Some(i) = own {
-            app.db.set_org_github(org, Some((i.id, &i.account))).await?;
+            app.db
+                .set_org_github(
+                    org,
+                    Some(crate::db::GitHubLink {
+                        installation: i.id,
+                        account: &i.account,
+                        kind: &i.kind,
+                        by: user_id,
+                    }),
+                )
+                .await?;
         }
         Ok(())
     }

@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's API for the console's Agents and Connections pages: `GET .../agent-policies` adds `connections`, how
+  many people in the org signed in to each agent themselves (and, for admins, who, how and when);
+  `GET .../github` adds who linked the installation and when, how many repositories it reaches, and where to
+  manage it on GitHub.
 - Quark Cloud's API for the console's People and Projects pages. Each project row adds `created_at`, `activity`
   (`working`, `needs_you` or `idle`, as its runtime last reported), `last_active`, `agents` (harness ids),
   `repositories` (`owner/name`, never a URL) and `kept_until`. Admins, and each person for their own row, see a
