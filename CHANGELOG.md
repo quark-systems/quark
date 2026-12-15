@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's sign-in pages follow the console's new design. Signing in says what Quark gets from GitHub; a first
+  visit names the org, or lists the invitations waiting for you; an invitation shows who is joining, as what and
+  until when; and connecting a device shows the device's name and its code to check before you connect it.
 - Quark Cloud's API for Your account: `GET /v1/me/agents` adds each sign-in's `harness`, `method` and `projects`
   (how many of your projects use it); `GET /v1/orgs/slug-available?slug=` checks an org slug as it is typed; a
   browser's sign-in is named for what it is, such as "Chrome on macOS", in your sessions.

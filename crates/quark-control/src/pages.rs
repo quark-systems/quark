@@ -1,7 +1,8 @@
 //! Quark Cloud's own browser pages: sign-in, getting a Cluster ready,
 //! invitation links and device sign-in. They follow the Quark Systems design
-//! tokens (the "Quark Cloud user journeys" boards): a centred card on the
-//! page background, dark by default and light when the system asks for it.
+//! tokens and the console redesign's sign-in boards (F1 sign in, A0 name your
+//! org, F3 invitations waiting, M1 invitation, F4 device): a centred card on
+//! the page background, dark by default and light when the system asks for it.
 //! Every value put into a page goes through [`escape`].
 
 use axum::response::Html;
@@ -16,87 +17,189 @@ pub fn escape(s: &str) -> String {
 }
 
 /// The Quark mark and word, as the app's favicon draws it.
-const MARK: &str = r##"<div class="mark"><span class="tile"><svg viewBox="0 0 100 100" width="15" height="15" aria-hidden="true"><path d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><circle cx="40" cy="60" r="11" fill="currentColor"/><circle cx="80" cy="20" r="13" fill="currentColor"/></svg></span><span>Quark</span></div>"##;
+const MARK: &str = r##"<div class="mark"><span class="tile"><svg viewBox="0 0 100 100" width="15" height="15" aria-hidden="true"><path d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><circle cx="40" cy="60" r="11" fill="currentColor"/><circle cx="80" cy="20" r="13" fill="currentColor"/></svg></span><span>Quark Cloud</span></div>"##;
 
 const STYLE: &str = r#"
-:root{--bg:#131418;--bg-nav:#18191d;--bg-field:#1a1b1f;--bg-raised:#1f2025;--line:#26272c;--line-row:#222328;
+:root{--bg:#131418;--bg-nav:#18191d;--bg-field:#1a1b1f;--bg-raised:#1f2025;--line:#26272c;--line-row:#2a2b31;
 --line-control:#2c2d33;--line-strong:#3a3b42;--ink:#e4e5e8;--ink-2:#d4d5d9;--ink-3:#a1a2a8;--ink-4:#8d8e95;
---on-fill:#0b1220;--action:#4a9cf6;--link:#7dd3fc;--ok:#4ade80;--ok-line:#1f4d33;--busy:#60a5fa;--busy-line:#2a4566;
---danger:#f87171;--danger-ink:#fda4af;--danger-line:#5a2a2f;--quark:#4a9cf6;
+--on-fill:#0b1220;--action:#4a9cf6;--link:#7dd3fc;--ok:#4ade80;--ok-line:#1f4d33;
+--danger:#f87171;--danger-ink:#fda4af;--danger-line:#5a2a2f;--quark:#4a9cf6;--q-r:#f06a6a;--q-g:#5fd39a;
 --font-sans:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Inter,Ubuntu,"Helvetica Neue",sans-serif;
 --font-mono:"JetBrains Mono",ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;color-scheme:dark}
 @media (prefers-color-scheme:light){:root{--bg:#f6f6f8;--bg-nav:#fff;--bg-field:#fff;--bg-raised:#f1f1f4;--line:#e1e2e7;
---line-row:#ebebef;--line-control:#c9cad1;--line-strong:#b4b5bd;--ink:#17181c;--ink-2:#2e2f35;--ink-3:#50515a;--ink-4:#64656e;
---on-fill:#fff;--action:#1b66c9;--link:#0b62a3;--ok:#157a3a;--ok-line:#a7dcb8;--busy:#2459d6;--busy-line:#b9d3f3;
---danger:#c8221f;--danger-ink:#b3123a;--danger-line:#f0c2c8;--quark:#1b66c9;color-scheme:light}}
+--line-row:#e1e2e7;--line-control:#c9cad1;--line-strong:#b4b5bd;--ink:#17181c;--ink-2:#2e2f35;--ink-3:#50515a;--ink-4:#64656e;
+--on-fill:#fff;--action:#1b66c9;--link:#0b62a3;--ok:#157a3a;--ok-line:#a7dcb8;
+--danger:#c8221f;--danger-ink:#b3123a;--danger-line:#f0c2c8;--quark:#1b66c9;--q-r:#c8221f;--q-g:#157a3a;color-scheme:light}}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:32px;background:var(--bg);
-color:var(--ink);font:13px/1.55 var(--font-sans)}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:20px;padding:32px;
+background:var(--bg);color:var(--ink);font:13px/1.55 var(--font-sans)}
 a{color:var(--link)}a:hover{color:var(--ink)}
-.card{width:420px;max-width:100%;background:var(--bg-nav);border:1px solid var(--line);border-radius:12px;padding:36px 32px;
-display:flex;flex-direction:column;gap:14px;align-items:center;text-align:center}
-.card.wide{width:560px;padding:32px;align-items:stretch;text-align:left}
+.card{width:440px;max-width:100%;background:var(--bg-nav);border:1px solid var(--line);border-radius:12px;padding:32px;
+display:flex;flex-direction:column;gap:16px}
+.card.center{align-items:center;text-align:center}
 .mark{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--ink)}
 .tile{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;background:var(--quark);color:var(--on-fill)}
-h1{font-size:20px;line-height:1.3;font-weight:600;margin:0}
-h2{font-size:15px;line-height:1.4;font-weight:600;margin:0}
-p{margin:0}.muted{color:var(--ink-3)}.soft{color:var(--ink-2)}.small{font-size:12px;line-height:1.45}
+h1{font-size:20px;line-height:1.3;font-weight:600;margin:0;overflow-wrap:anywhere}
+h2{font-size:15px;line-height:1.4;font-weight:600;margin:0;overflow-wrap:anywhere}
+p{margin:0}.muted{color:var(--ink-3)}.small{font-size:12px;line-height:1.45}
+.head{display:flex;flex-direction:column;gap:4px}
 .label{font-size:11px;line-height:1.4;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--ink-4)}
 .button{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:34px;padding:0 14px;border-radius:8px;
-border:1px solid transparent;font:500 13px/1 var(--font-sans);cursor:pointer;text-decoration:none;white-space:nowrap}
-.button:focus-visible{outline:2px solid var(--action);outline-offset:2px}
+border:1px solid transparent;font:500 13px/1 var(--font-sans);cursor:pointer;text-decoration:none;white-space:nowrap;max-width:100%}
+.button span{overflow:hidden;text-overflow:ellipsis}
+.button:focus-visible,.linkish:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--action);outline-offset:2px;border-radius:4px}
+.button:focus-visible{border-radius:8px}
 .primary{background:var(--action);color:var(--on-fill);font-weight:600}.primary:hover{color:var(--on-fill);filter:brightness(1.08)}
-.ghost{background:transparent;color:var(--ink-3);border-color:transparent}.ghost:hover{background:var(--bg-raised)}
-.secondary{background:var(--bg-raised);color:var(--ink);border-color:var(--line-control)}
+.secondary{background:var(--bg-raised);color:var(--ink);border-color:var(--line-control)}.secondary:hover{border-color:var(--line-strong)}
 .full{width:100%}
-.divider{width:100%;border-top:1px solid var(--line);padding-top:14px}
-.pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border:1px solid var(--line-strong);border-radius:999px;font-size:12px;color:var(--ink-2);white-space:nowrap}
+.divider{width:100%;border-top:1px solid var(--line);padding-top:16px}
+summary{cursor:pointer;color:var(--link)}
+.pill{display:inline-flex;align-items:center;gap:6px;height:22px;padding:0 8px;border:1px solid var(--line-strong);border-radius:999px;font-size:12px;color:var(--ink-2);white-space:nowrap;align-self:flex-start}
+.center .pill{align-self:center}
 .pill::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--ink-4)}
 .pill.failed{border-color:var(--danger-line)}.pill.failed::before{border-radius:2px;background:var(--danger)}
-.pill.busy{border-color:var(--busy-line)}.pill.busy::before{background:var(--busy);animation:pulse 1.6s infinite}
 .pill.done{border-color:var(--ok-line)}.pill.done::before{background:var(--ok)}
-@keyframes pulse{0%{box-shadow:0 0 0 0 color-mix(in srgb,var(--busy) 55%,transparent)}70%{box-shadow:0 0 0 6px transparent}100%{box-shadow:0 0 0 0 transparent}}
-@media (prefers-reduced-motion:reduce){.pill.busy::before{animation:none}}
-.steps{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:14px}
-.steps li{position:relative;padding-left:22px;display:flex;flex-direction:column;gap:2px;color:var(--ink-3)}
-.steps li::before{content:"";position:absolute;left:0;top:5px;width:8px;height:8px;border-radius:50%;border:2px solid var(--idle,#3f4046)}
-.steps li.done{color:var(--ink)}.steps li.done::before{border-color:var(--ok)}
-.steps li.busy{color:var(--ink)}.steps li.busy::before{border-color:var(--busy);background:var(--busy);animation:pulse 1.6s infinite}
-@media (prefers-reduced-motion:reduce){.steps li.busy::before{animation:none}}
-.offer{display:flex;flex-direction:column;gap:10px;padding:14px;border-radius:10px;background:var(--bg-raised)}
-.row{display:flex;align-items:center;gap:10px;min-width:0}.row form{margin:0}
-.row .end{margin-left:auto}
-.icon{width:14px;height:14px;flex:none;color:var(--ink-3)}
+.box{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:var(--bg-raised)}
+.box>*{padding:12px 14px}.box>*+*{border-top:1px solid var(--line-row)}
+.row{display:flex;align-items:center;gap:10px;min-width:0}.row form{margin:0;width:auto}
+.row .grow{flex:1;min-width:0;display:flex;flex-direction:column}
+.row .grow>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .end{margin-left:auto;flex:none}
+.face{position:relative;flex:none;width:32px;height:32px;border-radius:50%;background:var(--line-strong);color:var(--ink);
+display:inline-flex;align-items:center;justify-content:center;font-size:11px;font-weight:600;overflow:hidden}
+.face.org{border-radius:8px}
+.face.big{width:44px;height:44px;font-size:14px;border-radius:10px}
+.face img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.gets{list-style:none;margin:0;padding:0;display:flex;flex-direction:column;gap:6px;color:var(--ink-2)}
+.gets li{position:relative;padding-left:18px}
+.gets li::before{content:"";position:absolute;left:2px;top:7px;width:6px;height:6px;border-radius:50%;background:var(--ok)}
 form{margin:0;width:100%}
+.stack{display:flex;flex-direction:column;gap:6px}
 .field{width:100%;height:38px;padding:0 12px;border:1px solid var(--line-control);border-radius:8px;background:var(--bg-field);
 color:var(--ink);font:500 15px/1 var(--font-mono);letter-spacing:.12em;text-align:center;text-transform:uppercase}
 .field:focus{outline:2px solid var(--action);outline-offset:1px}
+.field[aria-invalid]{border-color:var(--danger)}
 .field.text{font:400 14px/1 var(--font-sans);letter-spacing:0;text-align:left;text-transform:none}
+.code{font:600 22px/1.2 var(--font-mono);letter-spacing:.14em;text-align:center;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--bg-field)}
+.error{color:var(--danger-ink)}
 .linkish{background:none;border:0;padding:0;font:inherit;color:var(--link);cursor:pointer;text-decoration:underline}
+.linkish:hover{color:var(--ink)}
+.foot{display:flex;align-items:center;gap:6px;color:var(--ink-3);font-size:12px}.foot form{width:auto}
+.actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.stage{position:relative;width:132px;height:132px;margin:4px auto}
+.stage svg{position:absolute;inset:30px;color:var(--quark)}
+.base{opacity:.22}.frame{stroke-dasharray:24 76;animation:trace 1.8s linear infinite}
+.orbit{position:absolute;inset:0;animation:spin 3.2s linear infinite}
+.orbit.b{animation-duration:4.4s;animation-direction:reverse;inset:10px}
+.orbit.c{animation-duration:5.6s;inset:-4px}
+.q{position:absolute;top:0;left:50%;width:10px;height:10px;margin-left:-5px;border-radius:50%;background:currentColor;box-shadow:0 0 12px currentColor}
+.q.r{color:var(--q-r)}.q.g{color:var(--q-g)}.q.b{color:var(--quark)}
+.dot{transform-box:fill-box;transform-origin:center;animation:beat 1.6s ease-in-out infinite}.dot.two{animation-delay:.8s}
+.bar{width:200px;max-width:100%;height:3px;border-radius:2px;background:var(--line);overflow:hidden}
+.bar i{display:block;height:100%;width:40%;background:linear-gradient(90deg,transparent,var(--quark),transparent);animation:sweep 1.4s ease-in-out infinite}
+@keyframes trace{from{stroke-dashoffset:0}to{stroke-dashoffset:-100}}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes beat{50%{transform:scale(1.25)}}
+@keyframes sweep{from{transform:translateX(-100%)}to{transform:translateX(250%)}}
+@media (prefers-reduced-motion:reduce){*{animation:none!important}.frame{stroke-dasharray:none}}
 "#;
 
-/// A whole page: `title` for the tab, `body` the card's markup.
-pub fn page(title: &str, body: &str) -> Html<String> {
+/// A whole page: `title` for the tab, `class` for the card (" center" or
+/// none), `body` the card's markup, `foot` what sits under the card (who is
+/// signed in).
+fn page_with(title: &str, class: &str, body: &str, foot: &str) -> Html<String> {
     Html(format!(
         r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title} · Quark Cloud</title><link rel="icon" href="data:image/svg+xml,{icon}"><style>{STYLE}</style></head>
-<body><main class="card{wide}">{body}</main></body></html>"#,
+<body><main class="card{class}">{body}</main>{foot}</body></html>"#,
         title = escape(title),
         icon = FAVICON,
-        wide = if body.contains("data-wide") {
-            " wide"
-        } else {
-            ""
-        },
     ))
+}
+
+/// A short page that says one thing, centred.
+pub fn page(title: &str, body: &str) -> Html<String> {
+    page_with(title, " center", body, "")
 }
 
 const FAVICON: &str = "%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Cpath d='M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40' fill='none' stroke='%234a9cf6' stroke-width='15'/%3E%3Ccircle cx='40' cy='60' r='11' fill='%234a9cf6'/%3E%3Ccircle cx='80' cy='20' r='13' fill='%234a9cf6'/%3E%3C/svg%3E";
 
-fn continue_with_github(full: bool) -> String {
+const GITHUB: &str = r#"<svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>"#;
+
+fn continue_with_github() -> String {
     format!(
-        r#"<a class="button primary{}" href="/auth/web/start">Continue with GitHub</a>"#,
-        if full { " full" } else { "" }
+        r#"<a class="button primary full" href="/auth/web/start">{GITHUB}Continue with GitHub</a>"#
+    )
+}
+
+/// A person as a page names them: their GitHub picture beside their name.
+#[derive(Clone, Copy)]
+pub struct Person<'a> {
+    pub name: &'a str,
+    pub login: Option<&'a str>,
+    pub avatar_url: Option<&'a str>,
+}
+
+impl<'a> From<&'a crate::db::User> for Person<'a> {
+    fn from(u: &'a crate::db::User) -> Self {
+        Person {
+            name: &u.name,
+            login: u.login.as_deref(),
+            avatar_url: u.avatar_url.as_deref(),
+        }
+    }
+}
+
+impl Person<'_> {
+    /// "@dana-okafor", or their name without a GitHub login. Escaped.
+    fn handle(&self) -> String {
+        match self.login {
+            Some(l) => format!("@{}", escape(l)),
+            None => escape(self.name),
+        }
+    }
+}
+
+/// Up to two letters that stand for a name: "Acme Robotics" is "AR".
+fn initials(name: &str) -> String {
+    name.split(|c: char| !c.is_alphanumeric())
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+/// A person's mark: their GitHub picture over their initials, which show
+/// while it loads and when it can't.
+fn face(p: &Person) -> String {
+    let img = match p.avatar_url {
+        Some(url) if url.starts_with("https://") => format!(
+            r#"<img src="{}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">"#,
+            escape(url)
+        ),
+        _ => String::new(),
+    };
+    format!(
+        r#"<span class="face" aria-hidden="true">{}{img}</span>"#,
+        escape(&initials(p.name)),
+    )
+}
+
+/// An org's mark: its initials on a tile.
+fn org_face(name: &str, big: bool) -> String {
+    format!(
+        r#"<span class="face org{}" aria-hidden="true">{}</span>"#,
+        if big { " big" } else { "" },
+        escape(&initials(name)),
+    )
+}
+
+/// Under the card: who is signed in, and signing out.
+fn signed_in_foot(me: &Person) -> String {
+    format!(
+        r#"<div class="foot" data-testid="signed-in"><span>Signed in as {}</span><span aria-hidden="true">·</span>
+<form method="post" action="/auth/web/logout"><button class="linkish" type="submit">Sign out</button></form></div>"#,
+        me.handle()
     )
 }
 
@@ -108,16 +211,20 @@ pub fn sign_in(test_people: bool) -> Html<String> {
     } else {
         String::new()
     };
-    page(
+    page_with(
         "Sign in",
+        "",
         &format!(
-            r#"{MARK}<h1>Sign in to Quark Cloud</h1>
-<p class="muted">Agents for your projects, in the cloud. Your GitHub account is your Quark account.</p>
-{}
-<p class="small muted">New here? Continuing creates your account. Quark sees the repositories you choose to share with it, and nothing else.</p>
-<div class="divider"><a class="small" href="/device">Signing in another device? Enter its code</a></div>{test}"#,
-            continue_with_github(false)
+            r#"{MARK}<div class="head"><h1>Sign in to Quark Cloud</h1>
+<p class="muted">Quark uses your GitHub account to know who you are.</p></div>
+{button}
+<div class="box" data-testid="what-quark-gets"><div class="stack"><span class="label">What Quark gets from GitHub</span>
+<ul class="gets"><li>Your name, username and picture.</li><li>Nothing else. No access to your repositories or organizations.</li></ul>
+<p class="small muted">Repository access is granted later and separately, by an admin, for the repositories they choose.</p></div></div>
+<div class="divider small"><a href="/device">Signing in another device? Enter its code</a></div>{test}"#,
+            button = continue_with_github()
         ),
+        "",
     )
 }
 
@@ -125,10 +232,10 @@ pub fn sign_in(test_people: bool) -> Html<String> {
 /// `login` fills the name in, such as the login an invitation is for.
 fn test_person_form(login: Option<&str>) -> String {
     format!(
-        r#"<form class="divider" method="get" action="/auth/web/test" data-testid="test-person">
+        r#"<form class="divider stack" method="get" action="/auth/web/test" data-testid="test-person">
 <p class="small muted">Testing on this machine: sign in as a made-up person, such as someone you invited.</p>
 <div class="row"><input class="field text" name="login" placeholder="dana" value="{}" pattern="[A-Za-z0-9\-]{{1,39}}" spellcheck="false" aria-label="Test person's name" required>
-<button class="button" type="submit">Sign in as a test person</button></div></form>"#,
+<button class="button secondary" type="submit">Sign in as a test person</button></div></form>"#,
         escape(login.unwrap_or(""))
     )
 }
@@ -142,24 +249,25 @@ pub fn sign_in_unfinished() -> Html<String> {
 <h2>GitHub didn't send you back</h2>
 <p class="muted">The sign-in was cancelled or took longer than ten minutes. Nothing was changed. Try again.</p>
 {}"#,
-            continue_with_github(false)
+            continue_with_github()
         ),
     )
 }
 
+/// The Quark loading animation (the app's `QuarkLoader`): the mark with its
+/// quarks in orbit.
+const LOADER: &str = r##"<div class="stage" aria-hidden="true"><div class="orbit"><span class="q r"></span></div><div class="orbit b"><span class="q g"></span></div><div class="orbit c"><span class="q b"></span></div>
+<svg viewBox="0 0 100 100"><path class="base" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><path class="frame" pathLength="100" d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><circle class="dot" cx="40" cy="60" r="11" fill="currentColor"/><circle class="dot two" cx="80" cy="20" r="13" fill="currentColor"/></svg></div>"##;
+
 /// The person's first Cluster is being made; the page reloads itself.
-/// Laid out as the setup steps of the getting-ready board.
 pub fn getting_ready(login: &str) -> Html<String> {
     page(
         "Getting Quark ready",
         &format!(
-            r#"<span data-wide hidden></span>{MARK}<div><h1>Getting Quark ready</h1>
-<p class="muted">You can close this tab now: this keeps going in Quark Cloud.</p></div>
-<ol class="steps">
-<li class="done"><span>Signed in as {who}</span></li>
-<li class="busy"><span>Making your space in Quark Cloud</span><span class="small muted">Made once, for all your cloud projects. Usually a minute or two.</span></li>
-<li><span>Open Quark</span><span class="small muted">This page moves on by itself when it's ready</span></li>
-</ol>"#,
+            r#"{LOADER}<h1>Getting Quark ready</h1>
+<p class="muted" role="status">Making a place for your projects to run. This happens once and usually takes a minute or two.</p>
+<div class="bar" aria-hidden="true"><i></i></div>
+<p class="small muted">Signed in as {who}. Quark opens by itself when it's ready, and this keeps going if you close the tab.</p>"#,
             who = escape(login),
         ),
     )
@@ -179,53 +287,69 @@ pub fn could_not_start(org: &str) -> Html<String> {
     )
 }
 
-/// Invitations that name the person, each joined with one press.
-fn waiting_list(waiting: &[crate::db::Waiting], heading: &str) -> String {
-    if waiting.is_empty() {
-        return String::new();
+/// "a member", "an admin". A viewer joins as a member does.
+fn role_phrase(role: quark_auth::Role) -> &'static str {
+    match role {
+        quark_auth::Role::Admin => "an admin",
+        quark_auth::Role::Member | quark_auth::Role::Viewer => "a member",
     }
+}
+
+/// Invitations that name the person, each joined with one press.
+fn waiting_list(waiting: &[crate::db::Waiting]) -> String {
     let rows: String = waiting
         .iter()
         .map(|w| {
             format!(
-                r#"<div class="row"><span class="soft"><strong>{org}</strong>: {by} invited you as {role}</span>
-<form method="post" action="/invitations/{id}/join" class="end" style="width:auto"><button class="button secondary" type="submit">Join {org}</button></form></div>"#,
+                r#"<div class="row">{face}<span class="grow"><strong>{org}</strong><span class="small muted">{by} invited you as {role}</span></span>
+<form method="post" action="/invitations/{id}/join" class="end"><button class="button secondary" type="submit" aria-label="Join {org}">Join</button></form></div>"#,
+                face = org_face(&w.org_name, false),
                 org = escape(&w.org_name),
                 by = escape(&w.invited_by),
-                role = match w.role {
-                    quark_auth::Role::Admin => "an admin",
-                    quark_auth::Role::Member => "a member",
-                    quark_auth::Role::Viewer => "a viewer",
-                },
+                role = role_phrase(w.role),
                 id = escape(&w.id),
             )
         })
         .collect();
-    format!(
-        r#"<div class="offer" data-testid="waiting"><span class="label">{heading}</span>{rows}</div>"#
-    )
+    format!(r#"<div class="box" data-testid="waiting">{rows}</div>"#)
 }
 
-fn new_org_form(name: &str, button: &str) -> String {
-    format!(
-        r#"<form method="post" action="/orgs" data-testid="new-org"><div class="row"><input class="field text" name="name" value="{}" maxlength="100" placeholder="Acme" aria-label="Org name" required>
-<button class="button primary" type="submit">{button}</button></div></form>"#,
-        escape(name)
-    )
+fn new_org_form() -> &'static str {
+    r#"<form class="stack" method="post" action="/orgs" data-testid="new-org"><label class="stack"><strong>Org name</strong>
+<input class="field text" name="name" maxlength="100" placeholder="Acme Robotics" autocomplete="organization" required></label>
+<p class="small muted">Use your company or team name. You can change it later.</p>
+<button class="button primary full" type="submit" style="margin-top:8px">Create org</button></form>"#
 }
 
-/// `/` for someone in no org yet: set one up, or join one that invited them.
-pub fn set_up(login: &str, waiting: &[crate::db::Waiting]) -> Html<String> {
-    let invited = waiting_list(waiting, "You've been invited");
-    page(
-        "Set up your org",
+/// `/` for someone in no org yet: join one that invited them, or name
+/// their own.
+pub fn set_up(me: &Person, waiting: &[crate::db::Waiting]) -> Html<String> {
+    let foot = signed_in_foot(me);
+    let form = new_org_form();
+    if waiting.is_empty() {
+        return page_with(
+            "Name your org",
+            "",
+            &format!(
+                r#"{MARK}<div class="head"><h1>Name your org</h1>
+<p class="muted">An org holds your projects, the people you invite and the agents you allow. You will be its owner.</p></div>
+{form}
+<p class="divider small muted">Were you invited to an org? Open the link in your invitation instead, or ask an admin for a new one.</p>"#
+            ),
+            &foot,
+        );
+    }
+    page_with(
+        "You have been invited",
+        "",
         &format!(
-            r#"<span data-wide hidden></span>{MARK}<h1>Set up your org</h1>
-<p class="muted">An org holds your team's projects, people and tools. You'll be its owner, and you can invite people as soon as it's made.</p>
-{invited}{form}
-<p class="small muted">Joining a team that uses Quark? Open the invitation link they sent you instead.</p>"#,
-            form = new_org_form(login, "Create org"),
+            r#"{MARK}<div class="head"><h1>You have been invited</h1>
+<p class="muted">Join an org you were invited to, or start your own.</p></div>
+{invited}
+<details class="divider"><summary class="small">Not what you are here for? Create an org instead</summary><div style="padding-top:14px">{form}</div></details>"#,
+            invited = waiting_list(waiting),
         ),
+        &foot,
     )
 }
 
@@ -238,27 +362,37 @@ pub struct OrgChoice<'a> {
 }
 
 /// `/` for someone in more than one org: which one to open.
-pub fn choose_org(orgs: &[OrgChoice], waiting: &[crate::db::Waiting]) -> Html<String> {
+pub fn choose_org(me: &Person, orgs: &[OrgChoice], waiting: &[crate::db::Waiting]) -> Html<String> {
     let rows: String = orgs
         .iter()
         .map(|o| {
             format!(
-                r#"<div class="row"><a class="soft" href="/?org={id}"><strong>{name}</strong></a><span class="small muted">You're {role}</span><a class="button secondary end" href="/?org={id}">Open</a></div>"#,
+                r#"<div class="row">{face}<span class="grow"><strong>{name}</strong><span class="small muted">You're {role}</span></span><a class="button secondary end" href="/?org={id}" aria-label="Open {name}">Open</a></div>"#,
+                face = org_face(o.name, false),
                 id = escape(o.id),
                 name = escape(o.name),
                 role = escape(o.role),
             )
         })
         .collect();
-    page(
+    let invited = if waiting.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="stack"><span class="label">You have also been invited to</span>{}</div>"#,
+            waiting_list(waiting)
+        )
+    };
+    page_with(
         "Choose an org",
+        "",
         &format!(
-            r#"<span data-wide hidden></span>{MARK}<h1>Choose an org</h1>
-<div class="offer" data-testid="orgs"><span class="label">Your orgs</span>{rows}</div>
-{invited}<details><summary class="small">Create another org</summary>{form}</details>"#,
-            invited = waiting_list(waiting, "Also invited"),
-            form = new_org_form("", "Create org"),
+            r#"{MARK}<h1>Choose an org</h1>
+<div class="box" data-testid="orgs">{rows}</div>
+{invited}<details class="divider"><summary class="small">Create another org</summary><div style="padding-top:14px">{form}</div></details>"#,
+            form = new_org_form(),
         ),
+        &signed_in_foot(me),
     )
 }
 
@@ -291,83 +425,115 @@ pub struct InviteView<'a> {
     pub code: &'a str,
     pub org: &'a str,
     pub invited_by: &'a str,
-    pub role: &'a str,
+    pub role: quark_auth::Role,
     /// The GitHub login the invitation is for, when it names one.
     pub for_login: Option<&'a str>,
-    /// The signed-in person's login; `None` when nobody is signed in.
-    pub signed_in_as: Option<&'a str>,
-    pub people: usize,
-    pub github: bool,
-    pub agents: &'a [String],
+    /// The signed-in person; `None` when nobody is signed in.
+    pub me: Option<Person<'a>>,
+    /// When the invitation stops working.
+    pub expires: Option<time::OffsetDateTime>,
     /// Signed out, also offer signing in as a test person (this machine only).
     pub test_people: bool,
 }
 
+/// "Dec 20".
+fn day(t: time::OffsetDateTime) -> String {
+    let month = match t.month() {
+        time::Month::January => "Jan",
+        time::Month::February => "Feb",
+        time::Month::March => "Mar",
+        time::Month::April => "Apr",
+        time::Month::May => "May",
+        time::Month::June => "Jun",
+        time::Month::July => "Jul",
+        time::Month::August => "Aug",
+        time::Month::September => "Sep",
+        time::Month::October => "Oct",
+        time::Month::November => "Nov",
+        time::Month::December => "Dec",
+    };
+    format!("{month} {}", t.day())
+}
+
 pub fn invitation(v: &InviteView) -> Html<String> {
     let org = escape(v.org);
-    let who = v
-        .signed_in_as
-        .or(v.for_login)
-        .map(|l| format!("<strong>{}</strong>", escape(l)))
-        .unwrap_or_else(|| "you".into());
-    let mut offers = Vec::new();
-    if !v.agents.is_empty() {
-        offers.push(format!(
-            r#"<div class="row">{}<span class="soft">{org}'s agents, already signed in: {} on {org}'s account</span></div>"#,
-            ICON_AGENT,
-            escape(&v.agents.join(", "))
-        ));
-    }
-    if v.github {
-        offers.push(format!(
-            r#"<div class="row">{}<span class="soft">{org}'s repositories on GitHub, through the Quark GitHub App</span></div>"#,
-            ICON_REPO
-        ));
-    }
-    let people = match v.people {
-        0 | 1 => "just you so far".to_string(),
-        n => format!("shared with {n} people"),
+    let code = escape(v.code);
+    let gets = match v.role {
+        quark_auth::Role::Admin => [
+            "Create and run your own projects in Quark.".to_string(),
+            format!("Invite people, and choose the agents and connections {org} allows."),
+            format!("See {org}'s projects and usage."),
+        ],
+        _ => [
+            "Create and run your own projects in Quark.".to_string(),
+            format!("Use the agents {org} allows, signed in with your own accounts."),
+            "Your projects are private to you.".to_string(),
+        ],
     };
-    offers.push(format!(
-        r#"<div class="row">{ICON_CLOUD}<span class="soft">The {org} team space, {people}</span></div>"#
-    ));
-    let actions = match v.signed_in_as {
-        None => format!(
-            r#"<div class="row">{}<span class="small muted end">Sign in first; you come back here to join.</span></div>{}"#,
-            continue_with_github(false),
-            if v.test_people {
-                test_person_form(v.for_login)
+    let gets: String = gets.iter().map(|g| format!("<li>{g}</li>")).collect();
+    // An invitation that names a GitHub account is only for that account.
+    let for_other = match (v.for_login, &v.me) {
+        (Some(f), Some(me)) => !me.login.is_some_and(|l| l.eq_ignore_ascii_case(f)),
+        _ => false,
+    };
+    let (who, action) = match &v.me {
+        None => (
+            String::new(),
+            format!(
+                r#"{}<p class="small muted">Sign in to join. You come back here afterwards.</p>{}"#,
+                continue_with_github(),
+                if v.test_people {
+                    test_person_form(v.for_login)
+                } else {
+                    String::new()
+                }
+            ),
+        ),
+        Some(me) => {
+            let row = format!(
+                r#"<div class="box" data-testid="invitee"><div class="row">{face}<span class="grow"><strong>{name}</strong><span class="small muted">{on}</span></span>
+<form method="post" action="/auth/web/logout?next=/invite/{code}" class="end"><button class="linkish small" type="submit">Not you?</button></form></div></div>"#,
+                face = face(me),
+                name = escape(me.name),
+                on = match me.login {
+                    Some(l) => format!("@{} on GitHub", escape(l)),
+                    None => "Signed in".to_string(),
+                },
+            );
+            let action = if for_other {
+                format!(
+                    r#"<p class="small error" role="alert">This invitation is for @{} on GitHub. Switch to that account to join.</p>
+<form method="post" action="/auth/web/logout?next=/invite/{code}"><button class="button primary full" type="submit">Switch account</button></form>"#,
+                    escape(v.for_login.unwrap_or_default()),
+                )
             } else {
-                String::new()
-            }
-        ),
-        Some(login) => format!(
-            r#"<div class="row"><form method="post" action="/invite/{code}" style="width:auto"><button class="button primary" type="submit">Join {org}</button></form>
-<a class="button ghost" href="/">Decline</a>
-<form method="post" action="/auth/web/logout?next=/invite/{code}" class="end" style="width:auto"><span class="small muted">Not {login}? <button class="linkish small" type="submit">Switch account</button></span></form></div>"#,
-            code = escape(v.code),
-            login = escape(login),
-        ),
+                format!(
+                    r#"<form method="post" action="/invite/{code}"><button class="button primary full" type="submit"><span>Join {org}</span></button></form>"#
+                )
+            };
+            (row, action)
+        }
     };
-    let for_note = match (v.for_login, v.signed_in_as) {
-        (Some(f), Some(s)) if !f.eq_ignore_ascii_case(s) => format!(
-            r#"<p class="small" style="color:var(--danger-ink)">This invitation is for GitHub user {}. Switch to that account to join.</p>"#,
-            escape(f)
-        ),
-        _ => String::new(),
+    let note = match (v.for_login.is_some(), v.expires.map(day)) {
+        (true, Some(d)) => format!("This invitation is for you only and expires on {d}."),
+        (true, None) => "This invitation is for you only.".to_string(),
+        (false, Some(d)) => format!("This invitation works once and expires on {d}."),
+        (false, None) => "This invitation works once.".to_string(),
     };
-    page(
-        &format!("Join {} on Quark Cloud", v.org),
+    page_with(
+        &format!("Join {}", v.org),
+        "",
         &format!(
-            r#"<span data-wide hidden></span>{MARK}<h1>Join {org} on Quark Cloud</h1>
-<p class="soft">{inviter} invited {who} to {org} as {role}.</p>
-<div class="offer"><span class="label">With {org} you get</span>{offers}</div>
-<p class="small muted">Your own projects stay yours. {org}'s admins see {org}'s projects and usage, not your personal ones.</p>
-{for_note}{actions}"#,
+            r#"{MARK}<div class="row">{tile}<span class="grow"><span class="muted">{inviter} invited you to</span><h1 style="white-space:normal">{org}</h1></span></div>
+{who}
+<div class="stack"><strong>You will join as {role}</strong><ul class="gets">{gets}</ul></div>
+{action}
+<p class="small muted">{note}</p>"#,
+            tile = org_face(v.org, true),
             inviter = escape(v.invited_by),
-            role = escape(v.role),
-            offers = offers.join(""),
+            role = role_phrase(v.role),
         ),
+        "",
     )
 }
 
@@ -406,84 +572,229 @@ pub fn invitation_not_for_you() -> Html<String> {
     )
 }
 
+/// What `/device` shows.
+pub enum DeviceView<'a> {
+    /// Nobody is signed in: sign in first, then come back.
+    SignedOut,
+    /// Asking for the code the other device shows; `error` says why the
+    /// last one didn't work.
+    Enter {
+        code: &'a str,
+        error: Option<&'a str>,
+    },
+    /// A device is waiting on this code: who it would sign in as, and where.
+    Confirm {
+        /// The code as the device shows it, "BCDF-GHJK".
+        code: &'a str,
+        /// The device's own name, "Quark for Mac".
+        device: &'a str,
+        me: Person<'a>,
+        /// The org the person works in, when they are in one.
+        org: Option<&'a str>,
+    },
+}
+
 /// `/device`: approve another device's sign-in by the code it shows.
-pub fn device(code: &str, error: Option<&str>, signed_in: bool) -> Html<String> {
-    let err = error
-        .map(|e| {
-            format!(
-                r#"<p class="small" style="color:var(--danger-ink)">{}</p>"#,
-                escape(e)
-            )
-        })
-        .unwrap_or_default();
-    let form = if signed_in {
-        format!(
-            r#"<form method="post" action="/device" style="display:flex;flex-direction:column;gap:12px">
-<input class="field" name="code" value="{}" placeholder="BCDF-GHJK" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" aria-label="Code from your other device" autofocus required>
-<button class="button primary full" type="submit">Sign in that device</button></form>"#,
-            escape(code)
-        )
-    } else {
-        continue_with_github(true)
-    };
-    page(
-        "Sign in another device",
-        &format!(
-            r#"{MARK}<h1>Sign in another device</h1>
-<p class="muted">Enter the eight-letter code your other device shows. It signs in as you.</p>
-{err}{form}
-<p class="small muted">Only enter a code from a device of your own, one you just asked to sign in.</p>"#
+pub fn device(view: &DeviceView) -> Html<String> {
+    match view {
+        DeviceView::SignedOut => page_with(
+            "Sign in another device",
+            "",
+            &format!(
+                r#"{MARK}<div class="head"><h1>Sign in another device</h1>
+<p class="muted">Sign in here first. Then you check the code your other device shows and connect it.</p></div>
+{}"#,
+                continue_with_github()
+            ),
+            "",
         ),
-    )
+        DeviceView::Enter { code, error } => page_with(
+            "Sign in another device",
+            "",
+            &format!(
+                r#"{MARK}<div class="head"><h1>Sign in another device</h1>
+<p class="muted">Enter the eight-letter code your other device shows.</p></div>
+<form class="stack" method="get" action="/device">
+<input class="field" name="code" value="{code}" placeholder="BCDF-GHJK" autocomplete="one-time-code" autocapitalize="characters" spellcheck="false" aria-label="Code from your other device"{invalid} autofocus required>
+{err}<button class="button primary full" type="submit" style="margin-top:8px">Continue</button></form>
+<p class="small muted">Only enter a code from a device of your own, one you just asked to sign in.</p>"#,
+                code = escape(code),
+                invalid = if error.is_some() {
+                    r#" aria-invalid="true" aria-describedby="code-error""#
+                } else {
+                    ""
+                },
+                err = error
+                    .map(|e| format!(
+                        r#"<p class="small error" id="code-error" role="alert">{}</p>"#,
+                        escape(e)
+                    ))
+                    .unwrap_or_default(),
+            ),
+            "",
+        ),
+        DeviceView::Confirm {
+            code,
+            device,
+            me,
+            org,
+        } => {
+            let device = escape(device);
+            let code = escape(code);
+            let on = match (me.login, org) {
+                (Some(l), Some(o)) => format!("@{} · {}", escape(l), escape(o)),
+                (Some(l), None) => format!("@{}", escape(l)),
+                (None, Some(o)) => escape(o),
+                (None, None) => "Signed in".to_string(),
+            };
+            page_with(
+                "Connect a device",
+                "",
+                &format!(
+                    r#"{MARK}<div class="head"><span class="label">A device wants to sign in as you</span><h1>Connect {device}?</h1></div>
+<div class="stack"><span class="small muted">Check this code matches the one on your device</span><div class="code" data-testid="device-code">{code}</div></div>
+<div class="box"><div class="row">{face}<span class="grow"><strong>{name}</strong><span class="small muted">{on}</span></span>
+<form method="post" action="/auth/web/logout" class="end"><button class="linkish small" type="submit">Not you?</button></form></div></div>
+<ul class="gets"><li>It can open your projects and act as you in Quark Cloud.</li><li>You can sign it out any time from Your account, under Devices.</li></ul>
+<form method="post" action="/device" class="actions"><input type="hidden" name="code" value="{code}">
+<a class="button secondary" href="/">Don't connect</a><button class="button primary" type="submit"><span>Connect {device}</span></button></form>
+<p class="small muted">Only approve if you started this yourself, just now. The code stops working ten minutes after your device showed it.</p>"#,
+                    face = face(me),
+                    name = escape(me.name),
+                ),
+                "",
+            )
+        }
+    }
 }
 
 pub fn device_done(device: &str) -> Html<String> {
     page(
-        "Device signed in",
+        "Device connected",
         &format!(
-            r#"{MARK}<span class="pill done">Signed in</span>
-<h2>{} is signed in</h2>
-<p class="muted">You can go back to it now. Sign it out from that device whenever you like.</p>"#,
+            r#"{MARK}<span class="pill done">Connected</span>
+<h2>{} is connected</h2>
+<p class="muted">You can go back to it now. Sign it out any time from <a href="/console/account">Your account</a>, under Devices.</p>"#,
             escape(device)
         ),
     )
 }
 
-const ICON_AGENT: &str = r#"<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="5.5" r="2.75" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M2.75 14c.6-2.6 2.7-4 5.25-4s4.65 1.4 5.25 4" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>"#;
-const ICON_REPO: &str = r#"<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M3.5 2.5h8a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm0 8h9M5.5 2.5v8" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>"#;
-const ICON_CLOUD: &str = r#"<svg class="icon" viewBox="0 0 16 16" aria-hidden="true"><path d="M4.5 12.5h7a3 3 0 0 0 .4-5.97A4 4 0 0 0 4.2 7.6 2.5 2.5 0 0 0 4.5 12.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>"#;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn invitation_text_is_escaped() {
-        let agents = vec!["<b>x</b>".to_string()];
-        let html = invitation(&InviteView {
+    fn dana() -> Person<'static> {
+        Person {
+            name: "Dana <Okafor>",
+            login: Some("dana-okafor"),
+            avatar_url: Some("https://avatars.githubusercontent.com/u/1?v=4&s=64"),
+        }
+    }
+
+    fn invite<'a>(me: Option<Person<'a>>, for_login: Option<&'a str>) -> InviteView<'a> {
+        let expires = time::Date::from_calendar_date(2026, time::Month::December, 20)
+            .expect("a date")
+            .midnight()
+            .assume_utc();
+        InviteView {
             code: "inv_abc",
             org: "A&B <Co>",
             invited_by: "\"Eve\"",
-            role: "a member",
-            for_login: None,
-            signed_in_as: Some("matt"),
-            people: 3,
-            github: true,
-            agents: &agents,
+            role: quark_auth::Role::Member,
+            for_login,
+            me,
+            expires: Some(expires),
             test_people: false,
-        })
-        .0;
+        }
+    }
+
+    #[test]
+    fn invitation_text_is_escaped() {
+        let html = invitation(&invite(Some(dana()), Some("dana-okafor"))).0;
         assert!(html.contains("A&amp;B &lt;Co&gt;"));
-        assert!(html.contains("&quot;Eve&quot;"));
-        assert!(!html.contains("<b>x</b>"));
-        assert!(html.contains("shared with 3 people"));
+        assert!(html.contains("&quot;Eve&quot; invited you to"));
+        assert!(html.contains("Dana &lt;Okafor&gt;"));
+        assert!(!html.contains("<Okafor>"));
+        assert!(html.contains("u/1?v=4&amp;s=64"));
+    }
+
+    #[test]
+    fn invitation_says_who_joins_as_what_and_until_when() {
+        let html = invitation(&invite(Some(dana()), Some("Dana-Okafor"))).0;
+        assert!(html.contains("@dana-okafor on GitHub"));
+        assert!(html.contains("You will join as a member"));
+        assert!(html.contains(r#"action="/invite/inv_abc""#));
+        assert!(html.contains("for you only and expires on Dec 20."));
+        let open = invitation(&invite(Some(dana()), None)).0;
+        assert!(open.contains("works once and expires on Dec 20."));
+    }
+
+    #[test]
+    fn invitation_for_another_account_offers_switching_not_joining() {
+        let html = invitation(&invite(Some(dana()), Some("priya-nair"))).0;
+        assert!(html.contains("This invitation is for @priya-nair on GitHub"));
+        assert!(html.contains("Switch account"));
+        assert!(!html.contains(r#"action="/invite/inv_abc""#));
+    }
+
+    #[test]
+    fn invitation_signed_out_asks_for_sign_in() {
+        let html = invitation(&invite(None, None)).0;
+        assert!(html.contains("Continue with GitHub"));
+        assert!(!html.contains(r#"action="/invite/inv_abc""#));
     }
 
     #[test]
     fn device_page_asks_for_sign_in_first() {
-        assert!(device("", None, false).0.contains("Continue with GitHub"));
-        let signed = device("bcdf-ghjk", Some("No <code>"), true).0;
+        assert!(device(&DeviceView::SignedOut)
+            .0
+            .contains("Continue with GitHub"));
+        let signed = device(&DeviceView::Enter {
+            code: "bcdf-ghjk",
+            error: Some("No <code>"),
+        })
+        .0;
         assert!(signed.contains(r#"value="bcdf-ghjk""#));
         assert!(signed.contains("No &lt;code&gt;"));
+    }
+
+    #[test]
+    fn device_page_names_the_device_before_connecting_it() {
+        let html = device(&DeviceView::Confirm {
+            code: "BCDF-GHJK",
+            device: "Quark <Mac>",
+            me: dana(),
+            org: Some("Acme"),
+        })
+        .0;
+        assert!(html.contains("Connect Quark &lt;Mac&gt;?"));
+        assert!(html.contains(r#"name="code" value="BCDF-GHJK""#));
+        assert!(html.contains("@dana-okafor · Acme"));
+    }
+
+    #[test]
+    fn first_visit_names_an_org_or_shows_who_invited() {
+        let me = dana();
+        assert!(set_up(&me, &[]).0.contains("Name your org"));
+        let waiting = [crate::db::Waiting {
+            id: "inv_1".into(),
+            org_id: "org_1".into(),
+            org_name: "Acme Robotics".into(),
+            role: quark_auth::Role::Viewer,
+            invited_by: "Dana".into(),
+        }];
+        let html = set_up(&me, &waiting).0;
+        assert!(html.contains("You have been invited"));
+        assert!(html.contains(">AR<"));
+        assert!(html.contains("Dana invited you as a member"));
+        assert!(html.contains("Signed in as @dana-okafor"));
+    }
+
+    #[test]
+    fn initials_are_two_letters_at_most() {
+        assert_eq!(initials("Acme Robotics Ltd"), "AR");
+        assert_eq!(initials("mattsanchez"), "M");
+        assert_eq!(initials("  "), "");
     }
 }

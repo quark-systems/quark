@@ -417,7 +417,7 @@ pub async fn home(
     };
     let Some(org) = chosen else {
         if orgs.is_empty() {
-            return Ok(pages::set_up(who(&user), &waiting).into_response());
+            return Ok(pages::set_up(&(&user).into(), &waiting).into_response());
         }
         let list: Vec<pages::OrgChoice> = orgs
             .iter()
@@ -431,7 +431,7 @@ pub async fn home(
                 },
             })
             .collect();
-        return Ok(pages::choose_org(&list, &waiting).into_response());
+        return Ok(pages::choose_org(&(&user).into(), &list, &waiting).into_response());
     };
     let mut page = open_org(&app, &user, org).await?;
     if q.org.is_some() && last != Some(org.id.as_str()) {
@@ -503,10 +503,6 @@ fn mine(d: &DataPlane, user_id: &str, org: &crate::db::Org) -> bool {
 /// What a person's runtime is called: theirs, by name.
 pub fn runtime_name(user: &crate::db::User) -> String {
     api::clamp(&format!("{}'s runtime", user.name.trim()), 100)
-}
-
-fn who(user: &crate::db::User) -> &str {
-    user.login.as_deref().unwrap_or(&user.name)
 }
 
 #[derive(Deserialize)]
@@ -761,28 +757,14 @@ pub async fn invitation(
         Some(id) => app.db.user(&id).await?,
         None => None,
     };
-    let people = app.db.members(&o.org_id).await?.len();
-    let github = app.db.org_github(&o.org_id).await?.is_some();
-    let agents: Vec<String> = app
-        .db
-        .org_agents(&o.org_id)
-        .await?
-        .into_iter()
-        .map(|(kind, _)| agent_name(&kind))
-        .collect();
-    let signed_in_as = me
-        .as_ref()
-        .map(|u| u.login.clone().unwrap_or_else(|| u.name.clone()));
     let html = pages::invitation(&pages::InviteView {
         code: &code,
         org: &o.org_name,
         invited_by: &o.invited_by,
-        role: role_word(o.role),
+        role: o.role,
         for_login: o.login.as_deref(),
-        signed_in_as: signed_in_as.as_deref(),
-        people,
-        github,
-        agents: &agents,
+        me: me.as_ref().map(Into::into),
+        expires: Some(o.expires_at),
         test_people: app.idp.test_people(),
     });
     if me.is_none() {
@@ -798,16 +780,6 @@ pub async fn invitation(
     Ok(html.into_response())
 }
 
-/// An org agent's kind as people know it.
-fn agent_name(kind: &str) -> String {
-    match kind {
-        "anthropic" => "Claude Code".into(),
-        "bob" => "Bob".into(),
-        "kiro" => "Kiro".into(),
-        other => other.into(),
-    }
-}
-
 #[derive(Deserialize)]
 pub struct DeviceQuery {
     code: Option<String>,
@@ -821,16 +793,61 @@ pub async fn device(
     Query(q): Query<DeviceQuery>,
 ) -> ApiResult<Response> {
     let code = q.code.unwrap_or_default();
-    if session_user(&app, &headers).await?.is_none() {
+    let Some(user_id) = session_user(&app, &headers).await? else {
         let back = set_cookie(&app, NEXT_COOKIE, "/device", "/", PKCE_TTL_SECS);
         return Ok((
             [(header::SET_COOKIE, back)],
-            pages::device(&code, None, false),
+            pages::device(&pages::DeviceView::SignedOut),
         )
             .into_response());
+    };
+    if code.trim().is_empty() {
+        return Ok(pages::device(&pages::DeviceView::Enter {
+            code: "",
+            error: None,
+        })
+        .into_response());
     }
-    Ok(pages::device(&code, None, true).into_response())
+    // A code that is waiting: say which device it is before connecting it.
+    let Some(shown) = crate::secret::normalize_user_code(&code) else {
+        return Ok(pages::device(&pages::DeviceView::Enter {
+            code: &code,
+            error: Some(CODE_SHAPE),
+        })
+        .into_response());
+    };
+    let Some((device, _)) = app.db.pending_device(&secret::hash(&shown)).await? else {
+        return Ok(pages::device(&pages::DeviceView::Enter {
+            code: &code,
+            error: Some(CODE_NOT_WAITING),
+        })
+        .into_response());
+    };
+    let user = app
+        .db
+        .user(&user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    // The org they work in: the one they opened last, or their only one.
+    let orgs = app.db.orgs_of(&user_id).await?;
+    let last = cookie(&headers, ORG_COOKIE);
+    let org = match last.and_then(|id| orgs.iter().find(|o| o.id == id)) {
+        Some(o) => Some(o),
+        None if orgs.len() == 1 => orgs.first(),
+        None => None,
+    };
+    Ok(pages::device(&pages::DeviceView::Confirm {
+        code: &shown,
+        device: &device,
+        me: (&user).into(),
+        org: org.map(|o| o.name.as_str()),
+    })
+    .into_response())
 }
+
+const CODE_SHAPE: &str = "A code is eight letters, like BCDF-GHJK.";
+const CODE_NOT_WAITING: &str =
+    "That code isn't waiting to sign in. It may have expired: ask the device for a new one.";
 
 #[derive(Deserialize)]
 pub struct DeviceForm {
@@ -850,11 +867,10 @@ pub async fn approve_device(
         return Ok(Redirect::to("/device").into_response());
     };
     let Ok(hash) = api::user_code_hash(&f.code) else {
-        return Ok(pages::device(
-            &f.code,
-            Some("A code is eight letters, like BCDF-GHJK."),
-            true,
-        )
+        return Ok(pages::device(&pages::DeviceView::Enter {
+            code: &f.code,
+            error: Some(CODE_SHAPE),
+        })
         .into_response());
     };
     match app.db.approve_device(&hash, &user_id).await? {
@@ -862,11 +878,10 @@ pub async fn approve_device(
             tracing::info!(user = %user_id, device = %device, "device sign-in approved");
             Ok(pages::device_done(&device).into_response())
         }
-        None => Ok(pages::device(
-            &f.code,
-            Some("That code isn't waiting to sign in. It may have expired: ask the device for a new one."),
-            true,
-        )
+        None => Ok(pages::device(&pages::DeviceView::Enter {
+            code: &f.code,
+            error: Some(CODE_NOT_WAITING),
+        })
         .into_response()),
     }
 }

@@ -1478,7 +1478,7 @@ impl Db {
             .conn()
             .await?
             .query_opt(
-                "SELECT o.name, i.role, i.login, u.name, o.id
+                "SELECT o.name, i.role, i.login, u.name, o.id, i.expires_at
                    FROM invitations i JOIN orgs o ON o.id = i.org_id JOIN users u ON u.id = i.created_by
                   WHERE i.code_hash = $1 AND i.accepted_at IS NULL AND i.expires_at > now()",
                 &[&code_hash],
@@ -1491,6 +1491,7 @@ impl Db {
                 role: role_of(&r, 1)?,
                 login: r.get(2),
                 invited_by: r.get(3),
+                expires_at: r.get(5),
             })
         })
         .transpose()
@@ -2057,6 +2058,7 @@ pub struct Offer {
     pub role: Role,
     pub login: Option<String>,
     pub invited_by: String,
+    pub expires_at: OffsetDateTime,
 }
 
 /// An invitation that names the signed-in person, waiting for them.

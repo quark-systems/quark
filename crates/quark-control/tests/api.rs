@@ -1115,7 +1115,7 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
     // The first visit makes nothing: it asks them to set up an org.
     let (s, _, _, body) = browse(&r, "/", std::slice::from_ref(&session)).await;
     assert_eq!(s, StatusCode::OK);
-    assert!(body.contains("Set up your org"), "{body}");
+    assert!(body.contains("Name your org"), "{body}");
     let t = sign_in(&r, &who).await;
     let at = t["access_token"].as_str().unwrap();
     let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
@@ -1352,7 +1352,9 @@ async fn the_console_works_from_a_browser_and_an_invitation_link_joins_the_org()
     let (s, set, _, body) = browse(&r, &format!("/invite/{code}"), &[]).await;
     assert_eq!(s, StatusCode::OK);
     assert!(
-        body.contains("Join Console on Quark Cloud") && body.contains("as a member"),
+        body.contains("invited you to")
+            && body.contains(">Console</h1>")
+            && body.contains("as a member"),
         "{body}"
     );
     let pending = set
@@ -2072,7 +2074,9 @@ async fn the_device_page_signs_another_device_in_from_a_browser() {
     assert_eq!(to.as_deref(), Some("/device"));
     let cookies = [session];
     let (_, _, _, body) = browse(&r, &format!("/device?code={user_code}"), &cookies).await;
+    // The code is waiting: the page names the device before it is connected.
     assert!(body.contains(&format!("value=\"{user_code}\"")), "{body}");
+    assert!(body.contains("Connect Quark CLI on box?"), "{body}");
 
     // Another origin can't approve; a wrong code says so; the right one signs it in.
     let (s, _) = form_post(
@@ -2091,7 +2095,7 @@ async fn the_device_page_signs_another_device_in_from_a_browser() {
         "{body}"
     );
     let (_, body) = form_post(&r, "/device", &cookies, URL, &format!("code={user_code}")).await;
-    assert!(body.contains("Quark CLI on box is signed in"), "{body}");
+    assert!(body.contains("Quark CLI on box is connected"), "{body}");
     let (s, v, _) = call(
         &r,
         "POST",
@@ -2754,7 +2758,7 @@ async fn an_invited_person_joins_from_set_up_and_picks_between_orgs() {
     let cookies = [session];
     let (_, _, _, body) = browse(&r, "/", &cookies).await;
     assert!(
-        body.contains("Set up your org") && body.contains("Join Inviters"),
+        body.contains("You have been invited") && body.contains("Join Inviters"),
         "{body}"
     );
     assert_eq!(body.matches("/join\"").count(), 1, "{body}");
