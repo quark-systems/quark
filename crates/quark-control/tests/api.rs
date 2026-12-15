@@ -3157,7 +3157,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         (Some("subscription"), Some("claude-code"))
     );
     assert!(
-        v["agents"][0]["projects"].is_i64() && v["agents"][0]["state"].is_null(),
+        v["agents"][0]["projects"].is_i64() && v["agents"][0]["state"] == "ok",
         "{v}"
     );
     assert!(!v.to_string().contains("abcd"), "{v}");
@@ -3471,6 +3471,47 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     )
     .await;
     assert_eq!(s, StatusCode::OK, "members read the org's agent policies");
+
+    // His agent refuses his sign-in: it is broken until he saves it again.
+    let rfc = &time::format_description::well_known::Rfc3339;
+    let now = time::OffsetDateTime::now_utc().format(rfc).unwrap();
+    let refused = |kind: &str, since: &str| {
+        let mut b = beat(Value::Null);
+        b["refused_sign_ins"] = json!([{"kind": kind, "since": since}]);
+        b
+    };
+    let hb = format!("/v1/data-planes/{bobs}/heartbeat");
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &hb,
+        Some(&bob_core),
+        Some(refused("nope", &now)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &hb,
+        Some(&bob_core),
+        Some(refused("claude", &now)),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["state"], "broken", "{v}");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(bt),
+        Some(json!({"key": "sk-ant-oat01-newerkey"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["state"], "ok", "{v}");
 
     // Bob leaves: his runtime is released at the edge, and its core no longer
     // offers his sign-ins.

@@ -1008,13 +1008,18 @@ fn log_apply(
     }
 }
 
+/// How an unhealthy worker's task note about a refused sign-in begins.
+const AUTH_REASON: &str = "The worker's agent needs signing in again: its sign-in was refused";
+
 /// What an unhealthy worker's task says about a refused sign-in.
 pub(crate) fn auth_reason(message: Option<&str>) -> String {
     let said = message.map(|m| format!(" ({m})")).unwrap_or_default();
-    format!(
-        "The worker's agent needs signing in again: its sign-in was refused{said}. \
-         Sign the account in, then relaunch the worker."
-    )
+    format!("{AUTH_REASON}{said}. Sign the account in, then relaunch the worker.")
+}
+
+/// Whether a task's note is [`auth_reason`]'s.
+pub(crate) fn is_auth_reason(note: &str) -> bool {
+    note.starts_with(AUTH_REASON)
 }
 
 fn parse_rfc3339(ts: &str) -> Option<std::time::SystemTime> {

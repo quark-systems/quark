@@ -70,6 +70,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "016_github_detail",
         include_str!("../migrations/016_github_detail.sql"),
     ),
+    (
+        "017_refused_sign_ins",
+        include_str!("../migrations/017_refused_sign_ins.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -658,6 +662,25 @@ impl Db {
             .await?
             .iter()
             .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// The kinds of `user_id`'s own sign-ins that an agent in one of their
+    /// runtimes refused after the sign-in was last saved.
+    pub async fn refused_sign_ins(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT DISTINCT r.kind FROM runtime_refused_sign_ins r
+                   JOIN data_planes d ON d.id = r.data_plane_id
+                   JOIN person_agents a ON a.user_id = d.created_by AND a.kind = r.kind
+                  WHERE d.created_by = $1 AND d.status = 'active' AND r.since > a.set_at",
+                &[&user_id],
+            )
+            .await?
+            .iter()
+            .map(|r| r.get(0))
             .collect())
     }
 
@@ -1776,6 +1799,26 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(refused) = &beat.refused_sign_ins {
+            tx.execute(
+                "DELETE FROM runtime_refused_sign_ins WHERE data_plane_id = $1",
+                &[&id],
+            )
+            .await?;
+            let rfc = &time::format_description::well_known::Rfc3339;
+            for r in refused {
+                let Ok(at) = OffsetDateTime::parse(&r.since, rfc) else {
+                    continue;
+                };
+                tx.execute(
+                    "INSERT INTO runtime_refused_sign_ins (data_plane_id, kind, since)
+                     SELECT $1, $2, $3 FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id, kind) DO UPDATE SET since = GREATEST(runtime_refused_sign_ins.since, EXCLUDED.since)",
+                    &[&id, &r.kind, &at],
+                )
+                .await?;
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -2167,6 +2210,18 @@ pub struct Heartbeat {
     /// The Quark projects in the runtime; `None` from a core too old to say.
     #[serde(default)]
     pub projects: Option<Vec<ReportedProject>>,
+    /// The owner's own sign-ins that their agents refused; `None` from a core
+    /// too old to say.
+    #[serde(default)]
+    pub refused_sign_ins: Option<Vec<RefusedSignIn>>,
+}
+
+/// One of the owner's own sign-ins that an agent in the runtime refused.
+#[derive(Debug, Clone, serde::Deserialize, Serialize, PartialEq, Eq)]
+pub struct RefusedSignIn {
+    pub kind: String,
+    /// When the newest worker stopped on it (RFC 3339).
+    pub since: String,
 }
 
 /// A Quark project as its runtime's core reports it.

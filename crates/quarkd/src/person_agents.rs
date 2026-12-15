@@ -56,6 +56,13 @@ pub fn harness_of(kind: &str) -> Option<(&'static str, Way)> {
     }
 }
 
+/// The kind of sign-in a harness uses: [`harness_of`] the other way round.
+pub fn kind_of(harness: &str) -> Option<&'static str> {
+    ["claude", "bob", "kiro"]
+        .into_iter()
+        .find(|k| harness_of(k).is_some_and(|(h, _)| h == harness))
+}
+
 /// Whether `a` is an account this module keeps.
 pub fn kept(a: &quark_systems::Account) -> bool {
     a.label == LABEL && !a.default && (a.api_key || a.token)
