@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Shared controls for the console redesign in `app/src/ui`, each in the component catalogue: `Dialog` (replaces
+  browser confirm and prompt boxes), `ToastProvider`, `Banner`, `AgentRow`, `SetupList`, `SecretField`, `CopyField`,
+  `TokenInput`, `RolePicker`, `PersonMark`, `StatTile`, `UsageBar`, `EmptyState` and `Spinner`. `Menu` items can be
+  marked as removing something and carry a second line.
 - The design system has a standard loading screen, `QuarkLoader`: the app's waking animation as a reference
   component with guidelines ([docs/design-system](docs/design-system/components/QuarkLoader/README.md)).
 - An org admin accepts IBM Bob's license once, on the console's Tools page under Agreements, after reading it as
