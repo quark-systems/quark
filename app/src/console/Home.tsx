@@ -10,13 +10,12 @@ import { adminNeeds, adminSteps, memberSteps, setupDone, type HomeStep } from ".
 import { clusterRow, hours, when } from "./model";
 import type { Page } from "./route";
 import { mine, quarkHref, useOpenQuark } from "./runtime";
-import { AGENT_CONSENTS, policyFor, PROJECT_AGENTS } from "./Tools";
+import { AGENT_CONSENTS, policyFor, PROJECT_AGENTS, VENDOR } from "./Agents";
 
 type LinkProps = { href: string; onClick: (e: React.MouseEvent) => void };
 
 /** The harness a person's stored agent connection is for. */
 const KIND_HARNESS: Record<string, string> = { claude: "claude-code", kiro: "kiro", bob: "bob" };
-const VENDOR: Record<string, string> = { "claude-code": "Anthropic", kiro: "AWS", bob: "IBM", codex: "OpenAI" };
 
 /** How people connect an agent, in words: "their own Claude subscription". */
 function way(harness: string, p: AgentPolicy): string {
@@ -139,10 +138,10 @@ export function Home({ org, user, link, runtimeHref }: { org: CloudOrg; user: Cl
 
   const stepAction = (s: HomeStep): { action?: React.ReactNode; detail?: React.ReactNode; href?: string } => {
     if (s.id === "github") {
-      if (s.state === "done") return { href: link("settings").href };
+      if (s.state === "done") return { href: link("connections").href };
       if (s.state === "current") return { action: data.github?.install_url
         ? <ButtonLink kind="primary" href={data.github.install_url} data-testid="setup-github">Connect GitHub</ButtonLink>
-        : <ButtonLink kind="primary" {...link("settings")}>Connect GitHub</ButtonLink> };
+        : <ButtonLink kind="primary" {...link("connections")}>Connect GitHub</ButtonLink> };
     }
     if (s.id === "agents") {
       if (s.state === "done") return { href: link("agents").href };

@@ -29,6 +29,11 @@ page lists every merged pull request.
   invitation each; an email is a label, since Quark Cloud sends no mail. Invitations list `email` and `state`
   (`invited`, or `expired` for 30 days). `POST .../invitations/{id}/link` gives an invitation a new link. A person
   removed from an org has their runtime there stopped and kept for 30 days, or given back if they rejoin.
+- The console's Agents page is rebuilt and Connections is a page of its own. Agents has one switch per agent with the
+  ways people may sign in beside it; turning on IBM Bob asks you to accept its license once for the org, and turning
+  off an agent people use says who is affected first. Where Quark Cloud reports it, each agent shows how many people
+  connected it and who. Connections holds GitHub (connect, choose repositories, use another account, disconnect) and
+  the issue trackers that come with it.
 - The console's People and Projects pages use what Quark Cloud now reports. People shows the agents each person
   connected, invites by GitHub username or email (each gets a link to send; Quark Cloud sends no mail), and makes a
   new link for an invitation whose link was lost or expired. Projects shows whether a project is working, needs you
