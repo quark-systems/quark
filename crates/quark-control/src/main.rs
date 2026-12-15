@@ -66,6 +66,10 @@ struct Args {
     /// provider takes them from here), so its cores get only a placeholder.
     #[arg(long, env = "QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS")]
     clusters_github_egress: bool,
+    /// The AWS role the Quark Cluster's edge runs as, which orgs' AWS roles
+    /// trust (terraform's org_roles_principal_arn). Unset: no AWS accounts.
+    #[arg(long, env = "QUARK_CONTROL_AWS_PRINCIPAL")]
+    aws_principal: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -301,7 +305,8 @@ async fn main() -> anyhow::Result<()> {
     ) {
         (Some(url), Some(token)) => Some(Arc::new(
             quark_control::clusters::Gateway::new(&url, &token, args.clusters_github_egress)
-                .context("the Quark Cluster")?,
+                .context("the Quark Cluster")?
+                .with_aws_principal(args.aws_principal.clone()),
         )),
         _ => None,
     };

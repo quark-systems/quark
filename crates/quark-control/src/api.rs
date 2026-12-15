@@ -120,6 +120,31 @@ pub fn router(app: Arc<App>) -> Router {
             put(give_agent_consent),
         )
         .route(
+            "/v1/orgs/{org}/aws/setup",
+            get(crate::cloud_accounts::aws_setup),
+        )
+        .route(
+            "/v1/orgs/{org}/cloud-accounts",
+            get(crate::cloud_accounts::list).post(crate::cloud_accounts::add),
+        )
+        .route(
+            "/v1/orgs/{org}/cloud-accounts/check",
+            post(crate::cloud_accounts::check_new),
+        )
+        .route(
+            "/v1/orgs/{org}/cloud-accounts/{id}",
+            patch(crate::cloud_accounts::update).delete(crate::cloud_accounts::remove),
+        )
+        .route(
+            "/v1/orgs/{org}/cloud-accounts/{id}/check",
+            post(crate::cloud_accounts::check),
+        )
+        .route("/v1/me/cloud-accounts", get(crate::cloud_accounts::mine))
+        .route(
+            "/v1/data-planes/{dp}/cloud-accounts/{id}/credentials",
+            post(crate::cloud_accounts::core_credentials),
+        )
+        .route(
             "/v1/orgs/{org}/trackers",
             get(crate::trackers::org_trackers),
         )
@@ -1629,7 +1654,7 @@ async fn register(
 }
 
 /// The core's own token, checked against the key it registered.
-async fn core_caller(app: &App, headers: &HeaderMap, dp: &str) -> ApiResult<DataPlane> {
+pub(crate) async fn core_caller(app: &App, headers: &HeaderMap, dp: &str) -> ApiResult<DataPlane> {
     let d = app
         .db
         .data_plane(dp)
@@ -2317,7 +2342,7 @@ async fn core_owner_agents(
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = core_caller(&app, &headers, &dp).await?;
-    let none = || Json(json!({"owner": null, "agents": [], "trackers": []}));
+    let none = || Json(json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []}));
     let Some(owner) = d.created_by.as_deref() else {
         return Ok(none());
     };
@@ -2338,10 +2363,12 @@ async fn core_owner_agents(
         .map(|(kind, _, _)| kind)
         .collect();
     let trackers = crate::trackers::owner_trackers(&app, &d.org_id, owner).await?;
+    let cloud_accounts = crate::cloud_accounts::owner_accounts(&app, &d.org_id, owner).await?;
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
         "trackers": trackers,
+        "cloud_accounts": cloud_accounts,
     })))
 }
 

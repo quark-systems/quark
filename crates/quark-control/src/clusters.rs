@@ -48,6 +48,22 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<()> {
         anyhow::bail!("this Quark Cluster keeps no one's agents")
     }
+    /// The AWS role orgs' roles must trust, when the Quark Cluster can
+    /// assume them.
+    fn aws_principal(&self) -> Option<String> {
+        None
+    }
+
+    /// Assumes an org's AWS role with the Quark Cluster's own identity.
+    async fn assume_role(
+        &self,
+        _role_arn: &str,
+        _external_id: &str,
+        _session: &str,
+    ) -> anyhow::Result<Assumed> {
+        anyhow::bail!("this Quark Cluster assumes no AWS roles")
+    }
+
     /// Turns `org`'s issue tracker `kind` on at `host` (`None`: off) at the
     /// Quark Cluster's edge: its runtimes `clusters` add their owners' own
     /// sign-ins to requests to that host.
@@ -144,6 +160,9 @@ pub struct Gateway {
     token: String,
     github_egress: bool,
     http: reqwest::Client,
+    /// The AWS role orgs' roles trust: the one the Quark Cluster's edge
+    /// runs as. None: orgs can't add AWS accounts.
+    aws_principal: Option<String>,
 }
 
 impl Gateway {
@@ -156,7 +175,14 @@ impl Gateway {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(300))
                 .build()?,
+            aws_principal: None,
         })
+    }
+
+    /// The AWS role the Quark Cluster's edge assumes orgs' roles as.
+    pub fn with_aws_principal(mut self, arn: Option<String>) -> Self {
+        self.aws_principal = arn.filter(|a| !a.is_empty());
+        self
     }
 
     fn at(&self, data_plane: &str) -> String {
@@ -345,6 +371,34 @@ impl Clusters for Gateway {
         Ok(())
     }
 
+    fn aws_principal(&self) -> Option<String> {
+        self.aws_principal.clone()
+    }
+
+    async fn assume_role(
+        &self,
+        role_arn: &str,
+        external_id: &str,
+        session: &str,
+    ) -> anyhow::Result<Assumed> {
+        let res = self
+            .http
+            .post(format!("{}/_aws/assume", self.url))
+            .bearer_auth(&self.token)
+            .json(
+                &serde_json::json!({"role_arn": role_arn, "external_id": external_id,
+                "session": session, "seconds": 3600}),
+            )
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        match res.status() {
+            s if s.is_success() => Ok(Assumed::Credentials(res.json().await?)),
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY => Ok(Assumed::Refused),
+            s => anyhow::bail!("the Quark Cluster answered {s}"),
+        }
+    }
+
     async fn set_org_tracker(
         &self,
         org: &str,
@@ -410,4 +464,15 @@ impl Clusters for Gateway {
         };
         Ok((status, body))
     }
+}
+
+/// What AWS said when the Quark Cluster assumed an org's role.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Assumed {
+    /// The container-credentials answer: `AccessKeyId`, `SecretAccessKey`,
+    /// `Token`, `Expiration`.
+    Credentials(serde_json::Value),
+    /// AWS refused: the role doesn't trust Quark, or not with the org's
+    /// external id.
+    Refused,
 }

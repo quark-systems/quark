@@ -189,6 +189,10 @@ spec:
             - name: QUARK_CONTROL_CLUSTERS_TOKEN
               valueFrom:
                 secretKeyRef: {name: quark-cluster-api, key: token, optional: true}
+            # Orgs' AWS accounts trust this role (the gateway's own identity in production; terraform's
+            # org_roles_principal_arn). On kind the gateway's STS is moto, which assumes any role.
+            - name: QUARK_CONTROL_AWS_PRINCIPAL
+              value: arn:aws:iam::123456789012:role/quark8s-kind-workspace-gateway
           ports:
             - containerPort: 8080
           readinessProbe:

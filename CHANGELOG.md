@@ -10,6 +10,14 @@ page lists every merged pull request.
 
 ### Added
 
+- AWS accounts for an org on Quark Cloud, with no keys kept. An admin creates a role in the org's account that trusts
+  the Quark Cluster's own AWS identity with the org's external id (`GET /v1/orgs/{org}/aws/setup` gives the trust
+  policy), and adds it (`/v1/orgs/{org}/cloud-accounts`, checked by assuming it), for everyone or only people chosen.
+  A runtime's core gets an hour's credentials for an account its owner may use
+  (`POST /v1/data-planes/{dp}/cloud-accounts/{id}/credentials`), and an account AWS refuses shows as `refused` until
+  it is checked again. `QUARK_CONTROL_AWS_PRINCIPAL` names the role; the gateway's role may assume orgs' roles with a
+  `quark-org_*` external id.
+
 - Jira and Linear as an org's issue trackers on Quark Cloud. An admin turns Jira on with the org's site (checked to be a
   Jira Cloud site) or Linear with its workspace (`GET/PUT/DELETE /v1/orgs/{org}/trackers[/{kind}]`,
   `GET .../trackers/jira/check?site=`), and each person signs in as themselves on Your account

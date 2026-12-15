@@ -108,6 +108,7 @@ type clusters struct {
 	githubEgress bool
 	agents       orgAgentStore    // org-provided agents (org_agents.go); nil keeps none
 	people       personAgentStore // people's own agents (person_agents.go); nil keeps none
+	roles        roleAssumer      // orgs' AWS roles (aws_roles.go); nil assumes none
 	workers      *clusterWorkers  // worker hosts (cluster_workers.go); nil runs none
 	egressSynced map[string]bool  // dp -> its egress policy was put since this gateway started
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
@@ -224,6 +225,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.manageOrgAgent(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_people/"):
 		c.managePersonAgent(w, r)
+	case r.URL.Path == awsAssumePath:
+		c.assumeRole(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
