@@ -106,6 +106,9 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/agent-policies/{harness}",
             axum::routing::put(set_agent_policy),
         )
+        .route("/v1/orgs/{org}/setup", get(org_setup))
+        .route("/v1/orgs/{org}/setup/{step}", put(mark_setup))
+        .route("/v1/orgs/{org}/summary", get(org_summary))
         .route("/v1/orgs/{org}/agent-consents", get(agent_consents))
         .route(
             "/v1/orgs/{org}/agent-consents/{harness}/{consent}",
@@ -1552,6 +1555,55 @@ async fn set_agent_policy(
     Ok(Json(p))
 }
 
+/// Where the org's admins are in setting it up, for the console's Home:
+/// GitHub linked, agents reviewed, people invited (or inviting skipped), and
+/// how many projects it has. Admin.
+async fn org_setup(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<crate::db::OrgSetup>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    Ok(Json(app.db.org_setup(&org).await?))
+}
+
+/// Marks a setup step done that the org itself can't show: `agents_chosen`
+/// (the admin reviewed the agents and kept the defaults) or `invite_skipped`.
+/// Admin.
+async fn mark_setup(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, step)): Path<(String, String)>,
+) -> ApiResult<StatusCode> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let step = match step.as_str() {
+        "agents_chosen" => crate::db::SetupStep::AgentsChosen,
+        "invite_skipped" => crate::db::SetupStep::InviteSkipped,
+        _ => return Err(ApiError::not_found("setup step")),
+    };
+    app.db.mark_setup(&org, step).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The org at a glance: its admins (whom a member asks for things) and how
+/// many people, open invitations, people with their own sign-ins, and
+/// projects it has. Any member; the counts are an admin's only.
+async fn org_summary(
+    State(app): St,
+    headers: HeaderMap,
+    Path(org): Path<String>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    let s = app.db.org_summary(&org).await?;
+    if role != Role::Admin {
+        return Ok(Json(json!({"admins": s.admins})));
+    }
+    Ok(Json(serde_json::to_value(s).map_err(anyhow::Error::from)?))
+}
+
 /// The one-time agreements an org's admin may accept for every runtime in
 /// the org, by harness and consent id (keep in step with the harnesses'
 /// manifests: `[[launch.consents]]`).
@@ -1601,15 +1653,19 @@ fn org_agent_list(agents: Vec<(String, String)>) -> serde_json::Value {
 }
 
 /// The org's Quark projects, as their runtimes last reported them, each with
-/// its runtime and owner. Any member.
+/// its runtime and owner. An admin sees all; anyone else, their own.
 async fn org_projects(
     State(app): St,
     headers: HeaderMap,
     Path(org): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
-    require_role(&app, &org, &who.sub, Role::Viewer).await?;
-    Ok(Json(json!({"projects": app.db.org_projects(&org).await?})))
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    // Admins see every project; anyone else, the ones in their own runtime.
+    let only_of = (role != Role::Admin).then_some(who.sub.as_str());
+    Ok(Json(
+        json!({"projects": app.db.org_projects(&org, only_of).await?}),
+    ))
 }
 
 /// The agents an org provides: kinds and hints, never keys. Any member.
@@ -1761,6 +1817,42 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
 /// Keeps a sign-in for the signed-in person, used in every project runtime
 /// they own. The key goes to the Quark Cluster's edge and nowhere else:
 /// Quark Cloud keeps its last four characters.
+/// A person may keep a sign-in of an agent only when one of their orgs
+/// allows that agent and that way of signing in (a Claude token is a
+/// subscription; Bob and Kiro keys are API keys). Someone in no org yet may.
+async fn person_agent_allowed(app: &App, user: &str, kind: &str) -> ApiResult<()> {
+    let (harness, subscription) = match kind {
+        "claude" => ("claude-code", true),
+        other => (other, false),
+    };
+    let orgs = app.db.orgs_of(user).await?;
+    if orgs.is_empty() {
+        return Ok(());
+    }
+    for o in &orgs {
+        let policies = app.db.agent_policies(&o.id).await?;
+        let ok = match policies.iter().find(|p| p.harness == harness) {
+            None => true,
+            Some(p) => {
+                p.allowed
+                    && if subscription {
+                        p.subscription
+                    } else {
+                        p.api_key
+                    }
+            }
+        };
+        if ok {
+            return Ok(());
+        }
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "agent_not_allowed",
+        "none of your orgs allows this agent, or signing in to it this way",
+    ))
+}
+
 async fn set_my_agent(
     State(app): St,
     headers: HeaderMap,
@@ -1769,6 +1861,7 @@ async fn set_my_agent(
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     person_agent_kind(&kind)?;
+    person_agent_allowed(&app, &who.sub, &kind).await?;
     let key = r.key.trim();
     if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
         return Err(ApiError::bad(

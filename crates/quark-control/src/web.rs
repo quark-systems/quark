@@ -384,7 +384,8 @@ pub async fn home(
     Ok(page)
 }
 
-/// `/` once the org is known: its Cluster, or why there isn't one yet.
+/// `/` once the org is known: the console until the org is set up and the
+/// person has a project, then their runtime, which holds their projects.
 async fn open_org(
     app: &Arc<App>,
     user: &crate::db::User,
@@ -393,6 +394,24 @@ async fn open_org(
     let user_id = &user.id;
     if org.role == quark_auth::Role::Admin {
         link_own_github(app, &org.id, user_id).await;
+    }
+    let console = || Redirect::to(&format!("/console/?org={}", org.id)).into_response();
+    // The console until the org is set up (for its admins) and the person has
+    // a project: Home there walks them through both, and New project starts
+    // their runtime.
+    if org.role == quark_auth::Role::Admin {
+        let s = app.db.org_setup(&org.id).await?;
+        if !(s.github_connected && s.agents_chosen && (s.invited || s.invite_skipped)) {
+            return Ok(console());
+        }
+    }
+    if app
+        .db
+        .org_projects(&org.id, Some(user_id))
+        .await?
+        .is_empty()
+    {
+        return Ok(console());
     }
     let planes = app.db.data_planes_of(&org.id).await?;
     // Only the person's own projects decide what `/` shows: a colleague's
@@ -409,20 +428,8 @@ async fn open_org(
     if own.iter().any(|d| d.status == "failed") {
         return Ok(pages::could_not_start(&org.id).into_response());
     }
-    // None of their own. A viewer starts nothing: the org's projects are on
-    // its Projects page.
-    if org.role == quark_auth::Role::Viewer {
-        if !planes.is_empty() {
-            return Ok(Redirect::to(&format!("/console/?org={}", org.id)).into_response());
-        }
-        return Ok(pages::nothing_yet(&org.name).into_response());
-    }
-    if app.clusters.is_none() {
-        return Ok(pages::not_ready().into_response());
-    }
-    // Everyone else gets their own runtime, which holds all their projects.
-    start_cluster(app, &org.id, &runtime_name(user), user_id).await?;
-    Ok(starting(user).into_response())
+    // Their projects' runtime is gone: the console, where New project starts another.
+    Ok(console())
 }
 
 /// Whether `d` is `user_id`'s own project. One made before projects had

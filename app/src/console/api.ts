@@ -11,7 +11,7 @@ export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
 export interface LiveCluster { state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null }
 /** A Quark project of the org, as its runtime last reported it. */
-export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: string | null }
+export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: CloudUser | null }
 /** The id of a project's owner: Quark Cloud names them as a person, and before the redesign by id alone. */
 export function ownerId(p: { owner: unknown }): string | null {
   const o = p.owner as { id?: string } | string | null | undefined;

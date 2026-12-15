@@ -1095,16 +1095,20 @@ async fn a_browser_signs_in_and_its_first_visit_links_their_github() {
         (Some("Ada's team"), Some(true))
     );
     assert_eq!(to, Some(format!("/?org={org}")));
-    let (_, _, _, body) = browse(&r, &format!("/?org={org}"), std::slice::from_ref(&session)).await;
-    assert!(body.contains("Quark isn"), "{body}");
+    // Its owner goes to the console to set it up.
+    let (s, _, loc, _) = browse(&r, &format!("/?org={org}"), std::slice::from_ref(&session)).await;
+    assert_eq!(
+        (s, loc),
+        (StatusCode::SEE_OTHER, Some(format!("/console/?org={org}")))
+    );
     let (s, gh, _) = call(&r, "GET", &format!("/v1/orgs/{org}/github"), Some(at), None).await;
     assert_eq!(s, StatusCode::OK, "{gh}");
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
     assert_eq!(gh["installation"]["id"], json!(mine), "{gh}");
 
     // The session cookie works again (it isn't spent), until sign-out.
-    let (_, _, _, again) = browse(&r, "/", std::slice::from_ref(&session)).await;
-    assert!(again.contains("Quark isn"), "{again}");
+    let (s, _, _, _) = browse(&r, "/", std::slice::from_ref(&session)).await;
+    assert_eq!(s, StatusCode::SEE_OTHER);
     let res = r
         .clone()
         .oneshot(
@@ -1888,24 +1892,33 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
     let cookies = [session];
 
-    // Their new org's first visit starts its Cluster; the make fails in the background.
+    // Their runtime starts from the console (New project); the make fails in the background.
     let (_, to) = browser_form(&r, "/orgs", &cookies, "name=Broken").await;
     assert!(to.unwrap().starts_with("/?org="));
-    let (_, _, _, body) = browse(&r, "/", &cookies).await;
-    assert!(body.contains("Getting Quark ready"), "{body}");
-    let mut failed = String::new();
+    let ada = sign_in(&r, &who).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    let org = me["orgs"][0]["id"].as_str().unwrap().to_string();
+    let planes = format!("/v1/orgs/{org}/data-planes");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &planes,
+        Some(at),
+        Some(json!({"name": "Ada's runtime", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let mut failed = false;
     for _ in 0..100 {
-        let (_, _, _, body) = browse(&r, "/", &cookies).await;
-        if body.contains("couldn") {
-            failed = body;
+        let (_, list, _) = call(&r, "GET", &planes, Some(at), None).await;
+        if list["data_planes"][0]["status"] == "failed" {
+            failed = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    assert!(
-        failed.contains("Try again"),
-        "the failure is shown: {failed}"
-    );
+    assert!(failed, "the failure is recorded");
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
     assert_eq!(
         cluster.deleted.lock().unwrap().len(),
@@ -1913,10 +1926,11 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         "what was made is undone"
     );
 
-    // Refreshing doesn't make more.
+    // Opening Quark Cloud makes no more: the console shows it.
     for _ in 0..3 {
-        let (_, _, _, body) = browse(&r, "/", &cookies).await;
-        assert!(body.contains("Try again"));
+        let (s, _, loc, _) = browse(&r, "/", &cookies).await;
+        assert_eq!(s, StatusCode::SEE_OTHER);
+        assert!(loc.unwrap().starts_with("/console/"));
     }
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
 
@@ -1936,10 +1950,6 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 2);
 
     // The failed ones don't show as the person's Clusters any more, beyond the latest.
-    let ada = sign_in(&r, &who).await;
-    let at = ada["access_token"].as_str().unwrap();
-    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
-    let org = me["orgs"][0]["id"].as_str().unwrap();
     let (_, list, _) = call(
         &r,
         "GET",
@@ -3067,10 +3077,28 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         .iter()
         .map(|p| p["name"].as_str().unwrap())
         .collect();
+    // A member sees the projects in their own runtime; an admin sees all.
+    assert_eq!(names, ["Selah"]);
+    assert_eq!(v["projects"][0]["runtime"], bobs.as_str());
+    assert_eq!(v["projects"][0]["owner"]["id"], bob_id.as_str());
+    assert!(v["projects"][0]["owner"]["name"].is_string(), "{v}");
+    assert!(v["projects"][0]["owner"].get("avatar_url").is_some(), "{v}");
+    assert_eq!(v["projects"][0]["repos"], 2);
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/projects"),
+        Some(at),
+        None,
+    )
+    .await;
+    let names: Vec<_> = v["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
     assert_eq!(names, ["alpha", "Selah"]);
-    assert_eq!(v["projects"][1]["runtime"], bobs.as_str());
-    assert_eq!(v["projects"][1]["owner"], bob_id.as_str());
-    assert_eq!(v["projects"][1]["repos"], 2);
     let (s, _, _) = call(
         &r,
         "POST",
@@ -3091,6 +3119,70 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     )
     .await;
     assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Home: the org's setup (admins) and summary (admins whom members ask).
+    let setup = format!("/v1/orgs/{org}/setup");
+    let (s, v, _) = call(&r, "GET", &setup, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["invited"], true, "{v}");
+    assert_eq!(v["invite_skipped"], false);
+    assert_eq!(v["agents_chosen"], false);
+    assert!(v["projects"].as_i64().unwrap() >= 1, "{v}");
+    let (s, _, _) = call(&r, "GET", &setup, Some(bt), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a member has no setup to see");
+    for step in ["agents_chosen", "invite_skipped"] {
+        let (s, _, _) = call(&r, "PUT", &format!("{setup}/{step}"), Some(at), None).await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+    }
+    let (s, _, _) = call(&r, "PUT", &format!("{setup}/nonsense"), Some(at), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, v, _) = call(&r, "GET", &setup, Some(at), None).await;
+    assert_eq!(
+        (v["agents_chosen"].clone(), v["invite_skipped"].clone()),
+        (json!(true), json!(true))
+    );
+    let summary = format!("/v1/orgs/{org}/summary");
+    let (_, v, _) = call(&r, "GET", &summary, Some(at), None).await;
+    assert_eq!(v["admins"][0]["id"], ada_id.as_str(), "{v}");
+    assert!(
+        v["people"].as_i64().is_some() && v["projects"].as_i64().is_some(),
+        "{v}"
+    );
+    let (_, v, _) = call(&r, "GET", &summary, Some(bt), None).await;
+    assert_eq!(v["admins"][0]["id"], ada_id.as_str(), "{v}");
+    assert!(
+        v.get("people").is_none(),
+        "a member sees only the admins: {v}"
+    );
+    // An agent the org doesn't allow can't be signed in to.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/kiro"),
+        Some(at),
+        Some(json!({"allowed": false, "subscription": false, "api_key": false})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(bt),
+        Some(json!({"key": "kiro-key-long-enough"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["code"], "agent_not_allowed", "{v}");
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "members read the org's agent policies");
 
     // Bob leaves: his runtime is released at the edge, and its core no longer
     // offers his sign-ins.

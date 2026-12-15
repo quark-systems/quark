@@ -58,6 +58,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "013_agent_consents",
         include_str!("../migrations/013_agent_consents.sql"),
     ),
+    (
+        "014_org_setup",
+        include_str!("../migrations/014_org_setup.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -418,6 +422,82 @@ impl Db {
         Ok(())
     }
 
+    /// The org's setup as Home shows it.
+    pub async fn org_setup(&self, org_id: &str) -> anyhow::Result<OrgSetup> {
+        let r = self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT
+                   EXISTS (SELECT 1 FROM orgs o WHERE o.id = $1 AND o.github_installation IS NOT NULL),
+                   COALESCE((SELECT agents_chosen FROM org_setup WHERE org_id = $1), false)
+                     OR EXISTS (SELECT 1 FROM org_agent_policies p WHERE p.org_id = $1),
+                   EXISTS (SELECT 1 FROM invitations i WHERE i.org_id = $1)
+                     OR (SELECT count(*) FROM memberships m WHERE m.org_id = $1) > 1,
+                   COALESCE((SELECT invite_skipped FROM org_setup WHERE org_id = $1), false),
+                   (SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                     WHERE d.org_id = $1)",
+                &[&org_id],
+            )
+            .await?;
+        Ok(OrgSetup {
+            github_connected: r.get(0),
+            agents_chosen: r.get(1),
+            invited: r.get(2),
+            invite_skipped: r.get(3),
+            projects: r.get(4),
+        })
+    }
+
+    /// Marks a setup step done: `agents_chosen` or `invite_skipped`.
+    pub async fn mark_setup(&self, org_id: &str, step: SetupStep) -> anyhow::Result<()> {
+        let sql = match step {
+            SetupStep::AgentsChosen => {
+                "INSERT INTO org_setup (org_id, agents_chosen) VALUES ($1, true)
+                 ON CONFLICT (org_id) DO UPDATE SET agents_chosen = true"
+            }
+            SetupStep::InviteSkipped => {
+                "INSERT INTO org_setup (org_id, invite_skipped) VALUES ($1, true)
+                 ON CONFLICT (org_id) DO UPDATE SET invite_skipped = true"
+            }
+        };
+        self.conn().await?.execute(sql, &[&org_id]).await?;
+        Ok(())
+    }
+
+    /// The org at a glance for any member: its admins, and how many people,
+    /// open invitations, people with a sign-in of their own, and projects.
+    pub async fn org_summary(&self, org_id: &str) -> anyhow::Result<OrgSummary> {
+        let admins = self
+            .members(org_id)
+            .await?
+            .into_iter()
+            .filter(|m| m.role == Role::Admin)
+            .map(|m| m.user)
+            .collect();
+        let r = self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT
+                   (SELECT count(*) FROM memberships WHERE org_id = $1),
+                   (SELECT count(*) FROM invitations WHERE org_id = $1 AND accepted_at IS NULL AND expires_at > now()),
+                   (SELECT count(DISTINCT m.user_id) FROM memberships m JOIN person_agents a ON a.user_id = m.user_id
+                     WHERE m.org_id = $1),
+                   (SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                     WHERE d.org_id = $1)",
+                &[&org_id],
+            )
+            .await?;
+        Ok(OrgSummary {
+            admins,
+            people: r.get(0),
+            invited: r.get(1),
+            connected_people: r.get(2),
+            projects: r.get(3),
+        })
+    }
+
     /// The one-time agreements the org's admins accepted, first given first.
     pub async fn agent_consents(&self, org_id: &str) -> anyhow::Result<Vec<AgentConsent>> {
         let rows = self
@@ -565,12 +645,19 @@ impl Db {
         let row = self
             .conn()
             .await?
-            .query_opt("SELECT id, name, login FROM users WHERE id = $1", &[&id])
+            .query_opt(
+                &format!(
+                    "SELECT id, name, login, {} FROM users WHERE id = $1",
+                    avatar_sql("users.id")
+                ),
+                &[&id],
+            )
             .await?;
         Ok(row.map(|r| User {
             id: r.get(0),
             name: r.get(1),
             login: r.get(2),
+            avatar_url: r.get(3),
         }))
     }
 
@@ -1009,8 +1096,11 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT u.id, u.name, u.login, m.role, m.owner FROM memberships m JOIN users u ON u.id = m.user_id
-                  WHERE m.org_id = $1 ORDER BY m.created_at",
+                &format!(
+                    "SELECT u.id, u.name, u.login, m.role, m.owner, {} FROM memberships m JOIN users u ON u.id = m.user_id
+                      WHERE m.org_id = $1 ORDER BY m.created_at",
+                    avatar_sql("u.id")
+                ),
                 &[&org_id],
             )
             .await?;
@@ -1021,6 +1111,7 @@ impl Db {
                         id: r.get(0),
                         name: r.get(1),
                         login: r.get(2),
+                        avatar_url: r.get(5),
                     },
                     role: role_of(&r, 3)?,
                     owner: r.get(4),
@@ -1172,10 +1263,13 @@ impl Db {
             .conn()
             .await?
             .query(
-                "SELECT i.id, i.role, i.login, u.id, u.name, u.login, i.expires_at
-                   FROM invitations i JOIN users u ON u.id = i.created_by
-                  WHERE i.org_id = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
-                  ORDER BY i.expires_at DESC",
+                &format!(
+                    "SELECT i.id, i.role, i.login, u.id, u.name, u.login, i.expires_at, {}
+                       FROM invitations i JOIN users u ON u.id = i.created_by
+                      WHERE i.org_id = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+                      ORDER BY i.expires_at DESC",
+                    avatar_sql("u.id")
+                ),
                 &[&org_id],
             )
             .await?;
@@ -1189,6 +1283,7 @@ impl Db {
                         id: r.get(3),
                         name: r.get(4),
                         login: r.get(5),
+                        avatar_url: r.get(7),
                     },
                     expires_at: r.get(6),
                 })
@@ -1496,16 +1591,25 @@ impl Db {
     }
 
     /// The org's Quark projects, each with its runtime and owner, by name.
-    pub async fn org_projects(&self, org_id: &str) -> anyhow::Result<Vec<OrgProject>> {
+    /// The org's Quark projects; with `only_of`, only those in that person's runtimes.
+    pub async fn org_projects(
+        &self,
+        org_id: &str,
+        only_of: Option<&str>,
+    ) -> anyhow::Result<Vec<OrgProject>> {
         Ok(self
             .conn()
             .await?
             .query(
-                "SELECT p.project_id, p.name, p.status, p.repos, p.updated_at, d.id, d.created_by
-                   FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
-                  WHERE d.org_id = $1
-                  ORDER BY lower(p.name), p.project_id",
-                &[&org_id],
+                &format!(
+                    "SELECT p.project_id, p.name, p.status, p.repos, p.updated_at, d.id, u.id, u.name, u.login, {}
+                       FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                       LEFT JOIN users u ON u.id = d.created_by
+                      WHERE d.org_id = $1 AND ($2::text IS NULL OR d.created_by = $2)
+                      ORDER BY lower(p.name), p.project_id",
+                    avatar_sql("u.id")
+                ),
+                &[&org_id, &only_of],
             )
             .await?
             .iter()
@@ -1516,7 +1620,12 @@ impl Db {
                 repos: r.get(3),
                 updated_at: r.get(4),
                 runtime: r.get(5),
-                owner: r.get(6),
+                owner: r.get::<_, Option<String>>(6).map(|id| User {
+                    id,
+                    name: r.get(7),
+                    login: r.get(8),
+                    avatar_url: r.get(9),
+                }),
             })
             .collect())
     }
@@ -1608,6 +1717,16 @@ pub struct User {
     pub id: String,
     pub name: String,
     pub login: Option<String>,
+    /// Their GitHub avatar, from the GitHub account they sign in with; none without one.
+    pub avatar_url: Option<String>,
+}
+
+/// SQL for the avatar of the user whose id is `$col`: GitHub serves it by the account's numeric id.
+fn avatar_sql(col: &str) -> String {
+    format!(
+        "(SELECT 'https://avatars.githubusercontent.com/u/' || i.subject || '?v=4' FROM identities i
+           WHERE i.user_id = {col} AND i.provider = 'github' AND i.subject ~ '^[0-9]+$' LIMIT 1)"
+    )
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -1725,6 +1844,34 @@ pub enum Spend {
 }
 
 /// Whether an org allows an agent, and the ways its people may sign in to it.
+/// Where an org's admins are in setting it up.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgSetup {
+    pub github_connected: bool,
+    pub agents_chosen: bool,
+    pub invited: bool,
+    pub invite_skipped: bool,
+    pub projects: i64,
+}
+
+/// A setup step the console marks done itself.
+#[derive(Debug, Clone, Copy)]
+pub enum SetupStep {
+    AgentsChosen,
+    InviteSkipped,
+}
+
+/// The org at a glance.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgSummary {
+    pub admins: Vec<User>,
+    pub people: i64,
+    pub invited: i64,
+    /// Members with at least one agent sign-in of their own.
+    pub connected_people: i64,
+    pub projects: i64,
+}
+
 /// A one-time agreement an org's admin accepted for an agent.
 #[derive(Debug, Clone, Serialize)]
 pub struct AgentConsent {
@@ -1798,7 +1945,7 @@ pub struct OrgProject {
     pub updated_at: String,
     pub runtime: String,
     /// Who owns the runtime, and so the project.
-    pub owner: Option<String>,
+    pub owner: Option<User>,
 }
 
 #[cfg(test)]
