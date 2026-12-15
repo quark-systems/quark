@@ -7,7 +7,8 @@ import { isHostedPage, remoteConnection } from "./api/client";
 import { remoteAvailable } from "./remote";
 
 export type OrgRole = "viewer" | "member" | "admin";
-export interface CloudUser { id: string; name: string; login?: string | null }
+/** `avatar_url`: their GitHub picture, from sign-in. */
+export interface CloudUser { id: string; name: string; login?: string | null; avatar_url?: string | null }
 export interface CloudOrg { id: string; name: string; role: OrgRole; slug?: string; owner?: boolean }
 export interface OrgMember { user: CloudUser; role: OrgRole; owner?: boolean }
 export interface OrgInvitation { id: string; role: OrgRole; login?: string | null; invited_by: CloudUser; expires_at: string }

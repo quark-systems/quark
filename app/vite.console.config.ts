@@ -3,10 +3,11 @@
 // bundle: `npm run build:console` writes dist-console/, which the desktop app never ships.
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
+import tailwindcss from "@tailwindcss/vite";
 
 export default defineConfig({
   base: "/console/",
-  plugins: [react()],
+  plugins: [react(), tailwindcss()],
   clearScreen: false,
   // `npm run dev:console` proxies the API to a running Quark Cloud (QUARK_CLOUD, default the local kind one).
   server: {

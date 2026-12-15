@@ -1,125 +1,211 @@
-// The admin console: Quark Cloud's own web app for an org's Clusters, people, tools and settings,
-// across all of the org's Clusters. Laid out as the "Admin console" boards: a left nav with the org
-// and the signed-in person at its foot, and one page beside it.
+// The console: Quark Cloud's own web app for an org. The org is the frame (its switcher sits at
+// the top of the nav) and the person is separate (their row sits at the foot). The nav shows only
+// the pages the person's role can use: a member sees Home and Projects; admins and owners also
+// see People, Agents, Usage and Org settings.
 import React, { useCallback, useEffect, useState } from "react";
-import { Icon, type IconName } from "../ui/Icon";
+import { Banner, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
+import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { You } from "./You";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
-import { Mark } from "./parts";
 import { ClusterPage } from "./ClusterPage";
-import { clusterHref, pageHref, readRoute, type Page } from "./route";
+import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type Page, type Route } from "./route";
 import { Clusters } from "./Clusters";
+import { Home } from "./Home";
 import { People } from "./People";
 import { Settings } from "./Settings";
-import { ROLE_WORD, shownRole } from "./People";
 import { Tools } from "./Tools";
+import { useOpenQuark } from "./runtime";
 
-const NEW_ORG = "__new_org";
-
-/** The nav, with Settings for the org's admins only. */
-const NAV: { page: Page; label: string; icon: IconName; admin?: boolean }[] = [
-  { page: "clusters", label: "Projects", icon: "repository" },
-  { page: "people", label: "People", icon: "id-card" },
-  { page: "tools", label: "Tools", icon: "library" },
-  { page: "settings", label: "Settings", icon: "shield-check", admin: true },
-  { page: "you", label: "You", icon: "compass" },
+const NAV: { page: Page; label: string; icon: IconName }[] = [
+  { page: "home", label: "Home", icon: "home" },
+  { page: "projects", label: "Projects", icon: "repository" },
+  { page: "people", label: "People", icon: "people" },
+  { page: "agents", label: "Agents", icon: "worker" },
+  { page: "usage", label: "Usage", icon: "usage" },
+  { page: "settings", label: "Org settings", icon: "settings" },
 ];
+const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", usage: "Usage", settings: "Org settings", account: "Your account" };
+
+/** A person's role in an org, in one word. Owner stands above admin; roles the console no longer offers read as Member. */
+export function roleWord(o: { role: string; owner?: boolean }): string {
+  return o.owner ? "Owner" : o.role === "admin" ? "Admin" : "Member";
+}
+
+/** Signs this browser out. Quark Cloud clears the session and sends the browser to its sign-in page. */
+function signOut() {
+  const f = document.createElement("form");
+  f.method = "post";
+  f.action = "/auth/web/logout";
+  document.body.appendChild(f);
+  f.submit();
+}
+
+const ROW = "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-m border-0 bg-transparent px-2 text-left font-sans text-control text-fg hover:bg-selection focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent";
+
+function OrgMark({ name }: { name: string }) {
+  return <span aria-hidden="true" className="grid size-[26px] flex-none place-items-center rounded-s bg-accent-soft text-xs font-semibold text-fg">{initials(name)}</span>;
+}
 
 export function Console() {
   const [route, setRoute] = useState(readRoute);
   const [me, setMe] = useState<{ user: CloudUser; orgs: CloudOrg[] } | null>(null);
   const [err, setErr] = useState<string | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [newName, setNewName] = useState("");
+  const theme = useThemePreference();
 
   useEffect(() => {
     const onPop = () => setRoute(readRoute());
     addEventListener("popstate", onPop);
     return () => removeEventListener("popstate", onPop);
   }, []);
-  const loadMe = useCallback(() => {
-    api.me().then((m) => {
-      // No org yet (new, or left or deleted their last): setting one up is on Quark Cloud's own page.
-      if (m.orgs.length === 0) location.assign("/");
-      else setMe(m);
-    }).catch((e) => {
-      if (e instanceof SignedOut) location.assign(location.pathname);
-      else setErr(e instanceof Error ? e.message : String(e));
-    });
-  }, []);
-  useEffect(loadMe, [loadMe]);
+  const loadMe = useCallback(() => api.me().then((m) => {
+    // No org yet (new, or left or deleted their last): setting one up is on Quark Cloud's own page.
+    if (m.orgs.length === 0) location.assign("/");
+    else setMe(m);
+  }).catch((e) => {
+    if (e instanceof SignedOut) location.assign(location.pathname);
+    else setErr(e instanceof Error ? e.message : String(e));
+  }), []);
+  useEffect(() => { void loadMe(); }, [loadMe]);
 
-  const go = useCallback((page: Page, org: string | null) => {
-    history.pushState(null, "", pageHref(page, org));
-    setRoute({ page, org, cluster: null });
-  }, []);
-  const openCluster = useCallback((id: string, org: string | null) => {
-    history.pushState(null, "", clusterHref(id, org));
-    setRoute(readRoute());
+  const go = useCallback((next: Route) => {
+    history.pushState(null, "", routeHref(next));
+    setRoute(next);
   }, []);
   const link = (page: Page, org: string | null) => ({
     href: pageHref(page, org),
     onClick: (e: React.MouseEvent) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
       e.preventDefault();
-      go(page, org);
+      go({ page, org, runtime: null });
     },
   });
 
   const orgs = me?.orgs ?? [];
   // A link to an org you aren't in says so, rather than quietly showing another org.
   const notIn = !!me && !!route.org && !orgs.some((o) => o.id === route.org);
-  const org = notIn ? undefined : orgs.find((o) => o.id === route.org) ?? orgs.find((o) => o.role === "admin") ?? orgs[0];
   const fallback = orgs.find((o) => o.role === "admin") ?? orgs[0];
+  const org = notIn ? undefined : orgs.find((o) => o.id === route.org) ?? fallback;
+  const admin = org?.role === "admin";
+  // A member who follows a link to an admin page lands on Home: there are no greyed pages.
+  const page = org ? pageFor(route.page, admin) : route.page;
+  const runtime = page === "usage" ? route.runtime : null;
+
+  // The address bar shows the page's name as it is now: an old link, or a page the role doesn't have, is rewritten.
   useEffect(() => {
-    if (!route.cluster) document.title = `${NAV.find((n) => n.page === route.page)?.label ?? "Console"} · Quark Cloud`;
-  }, [route.page, route.cluster]);
+    if (!me) return;
+    const want = routeHref({ page, org: route.org, runtime });
+    if (location.pathname + location.search !== want) history.replaceState(null, "", want);
+  }, [me, page, route.org, runtime]);
+  useEffect(() => { document.title = `${TITLE[page]} · ${org?.name ?? "Quark Cloud"}`; }, [page, org?.name]);
+
+  const orgGroups: MenuGroup[] = [
+    { label: "Your orgs", actions: orgs.map((o) => ({
+      label: o.name, description: roleWord(o), icon: o.id === org?.id ? <Icon name="check" size={14} /> : undefined, testid: `org-${o.id}`,
+      onSelect: () => go({ page: page === "account" ? "home" : page, org: o.id, runtime: null }),
+    })) },
+    // The menu hands focus back to its button as it closes; the dialog opens after that, so it can return focus there.
+    { actions: [{ label: "Create an org…", icon: <Icon name="plus" size={14} />, testid: "org-create", onSelect: () => { setNewName(""); setTimeout(() => setCreating(true), 0); } }] },
+  ];
+  const personGroups: MenuGroup[] = [
+    { actions: [{ label: "Your account", testid: "person-account", onSelect: () => go({ page: "account", org: org?.id ?? route.org, runtime: null }) }] },
+    { label: "Appearance", value: theme, onChange: (v) => setThemePreference(v as ThemePreference),
+      options: [{ value: "system", label: "System" }, { value: "light", label: "Light" }, { value: "dark", label: "Dark" }] },
+    { actions: [{ label: "Sign out", testid: "person-sign-out", onSelect: signOut }] },
+  ];
+
+  if (!me) {
+    return (
+      <div className="grid h-full place-items-center bg-bg p-6 font-sans text-control text-fg">
+        {err ? <div className="w-full max-w-[480px]"><Banner tone="danger" title="Quark Cloud didn't answer." action={<Button onClick={() => { setErr(null); void loadMe(); }}>Try again</Button>}>{err}</Banner></div>
+          : <QuarkLoader title="Opening the console" />}
+      </div>
+    );
+  }
 
   return (
-    <div className="c-shell">
-      <nav className="c-nav" aria-label="Quark Cloud">
-        <div className="c-nav-head"><Mark />{org && <span className="label" style={{ marginLeft: "auto" }} data-testid="my-role">{ROLE_WORD[shownRole(org)]}</span>}</div>
-        {NAV.filter((n) => !n.admin || org?.role === "admin").map((n) => (
-          <a key={n.page} className="c-nav-item" aria-current={route.page === n.page ? "page" : undefined} {...link(n.page, org?.id ?? null)}>
+    <div className="flex h-full min-h-[600px] bg-bg font-sans text-control text-fg" data-testid="console">
+      <nav className="flex w-[248px] flex-none flex-col gap-0.5 border-r border-line bg-surface-1 px-2.5 py-3" aria-label={org ? org.name : "Quark Cloud"}>
+        <Menu label="Orgs" groups={orgGroups} trigger={
+          <button type="button" className={cx(ROW, "mb-2 h-12")} aria-label={org ? `${org.name}, ${roleWord(org)}. Switch org` : "Choose an org"} data-testid="org-switcher">
+            <OrgMark name={org?.name ?? "?"} />
+            <span className="flex min-w-0 flex-1 flex-col">
+              <span className="truncate font-semibold" data-testid="org-name">{org?.name ?? "Choose an org"}</span>
+              {org && <span className="truncate text-xs text-dim" data-testid="my-role">{roleWord(org)}</span>}
+            </span>
+            <Icon name="chevron-down" size={12} className="text-dim" />
+          </button>} />
+        {org && page !== "account" && NAV.filter((n) => admin || !ADMIN_PAGES.includes(n.page)).map((n) => (
+          <a key={n.page} {...link(n.page, org.id)} aria-current={page === n.page ? "page" : undefined} data-testid={`nav-${n.page}`}
+            className="flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent aria-[current=page]:bg-selection-strong aria-[current=page]:font-medium aria-[current=page]:text-fg">
             <Icon name={n.icon} size={16} />{n.label}
           </a>
         ))}
-        <div className="c-nav-foot">
-          <select aria-label="Org" value={org?.id ?? ""} data-testid="org-switcher" onChange={(e) => {
-            if (e.target.value !== NEW_ORG) { go(route.page, e.target.value); return; }
-            const name = window.prompt("Name the new org. You'll be its owner.")?.trim();
-            if (!name) { e.target.value = org?.id ?? ""; return; }
-            api.createOrg(name).then((o) => { loadMe(); go("settings", o.id); })
-              .catch((x) => setErr(x instanceof Error ? x.message : String(x)));
-          }}>
-            {orgs.map((o) => <option key={o.id} value={o.id}>{o.name}</option>)}
-            <option value={NEW_ORG}>New org…</option>
-          </select>
-          <span className="me">{me ? me.user.login ?? me.user.name : ""}</span>
+        {org && page === "account" && (
+          <a {...link("home", org.id)} className="flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg" data-testid="nav-back">
+            <Icon name="chevron-right" size={12} className="rotate-180" />Back to {org.name}
+          </a>
+        )}
+        <div className="mt-auto flex flex-col gap-0.5 border-t border-line pt-2">
+          {org && <OpenQuark org={org} user={me.user} />}
+          <Menu label="You" groups={personGroups} trigger={
+            <button type="button" className={cx(ROW, "h-12")} aria-label={`${me.user.name}. Your account, appearance and sign out`} data-testid="person-menu">
+              <PersonMark name={me.user.name} login={me.user.login} avatarUrl={me.user.avatar_url} />
+              <span className="flex min-w-0 flex-1 flex-col">
+                <span className="truncate font-medium">{me.user.name}</span>
+                {me.user.login && <span className="truncate text-xs text-dim">@{me.user.login}</span>}
+              </span>
+              <Icon name="more" size={14} className="text-dim" />
+            </button>} />
         </div>
       </nav>
       <main className="c-main">
-        {err && <div className="c-error" role="alert">{err}</div>}
-        {!me && !err && <p className="ink-3">Loading…</p>}
-        {notIn && route.page !== "you" && (
-          <p className="ink-3" data-testid="not-in-org">You aren't in the org this link is for. Ask one of its admins to invite you
-            {fallback && <>, or go to <a {...link(route.page, fallback.id)}>{fallback.name}</a></>}.</p>
+        {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+        {notIn && page !== "account" && (
+          <div data-testid="not-in-org">
+            <Banner title="You aren't in the org this link is for." action={fallback && <Button onClick={() => go({ page: "home", org: fallback.id, runtime: null })}>Go to {fallback.name}</Button>}>
+              Ask one of its admins to invite you.
+            </Banner>
+          </div>
         )}
-        {me && !org && !notIn && <p className="ink-3">You aren't in an org yet. Open <a href="/">Quark Cloud</a> to make one.</p>}
-        {me && org && route.page === "clusters" && !route.cluster && (
-          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
+        {org && page === "home" && <Home key={org.id} org={org} user={me.user} link={(p) => link(p, org.id)} runtimeHref={(id) => runtimeHref(id, org.id)} />}
+        {org && page === "projects" && (
+          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => runtimeHref(id, org.id)} open={(id) => go({ page: "usage", org: org.id, runtime: id })} />
         )}
-        {me && org && route.page === "clusters" && route.cluster && (
-          <ClusterPage key={route.cluster} org={org} id={route.cluster} me={me.user.id} back={link(org.role === "admin" ? "settings" : "clusters", org.id)} />
+        {org && page === "people" && <People key={org.id} org={org} me={me.user.id} />}
+        {org && page === "agents" && <Tools key={org.id} org={org} me={me.user.id} />}
+        {org && page === "usage" && !runtime && (
+          <>
+            <header className="c-head"><h1 className="title">Usage</h1></header>
+            <Clusters key={`rt-${org.id}`} view="runtimes" org={org} me={me.user.id} href={(id) => runtimeHref(id, org.id)} open={(id) => go({ page: "usage", org: org.id, runtime: id })} />
+          </>
         )}
-        {me && org && route.page === "people" && <People key={org.id} org={org} me={me.user.id} />}
-        {me && org && route.page === "settings" && org.role !== "admin" && (
-          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />
-        )}
-        {me && org && route.page === "settings" && org.role === "admin" && <Settings key={org.id} org={org} tools={link("tools", org.id)}
-          changed={(deleted) => { if (deleted) go("clusters", null); loadMe(); }}
-          runtimes={<Clusters key={`rt-${org.id}`} view="runtimes" org={org} me={me.user.id} href={(id) => clusterHref(id, org.id)} open={(id) => openCluster(id, org.id)} />} />}
-        {me && org && route.page === "tools" && <Tools key={org.id} org={org} me={me.user.id} />}
-        {me && route.page === "you" && <You user={me.user} orgs={orgs} open={(id) => go("clusters", id)} changed={loadMe} />}
+        {org && page === "usage" && runtime && <ClusterPage key={runtime} org={org} id={runtime} me={me.user.id} back={link("usage", org.id)} />}
+        {org && page === "settings" && <Settings key={org.id} org={org} tools={link("agents", org.id)}
+          changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
+        {page === "account" && <You user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()} />}
       </main>
+      <Dialog open={creating} onOpenChange={setCreating} form title="Create an org" testid="create-org"
+        keep="Cancel" action={newName.trim() ? `Create ${newName.trim()}` : "Create org"} running="Creating…" canAct={newName.trim().length > 0}
+        onAction={async () => { const o = await api.createOrg(newName.trim()); await loadMe(); go({ page: "home", org: o.id, runtime: null }); }}>
+        <Field label="Org name" hint="Shown to everyone you invite. You can change it later.">
+          <TextInput value={newName} maxLength={80} onChange={(e) => setNewName(e.target.value)} />
+        </Field>
+      </Dialog>
     </div>
+  );
+}
+
+/** The way from the console into the Quark app, at the foot of the nav. */
+function OpenQuark({ org, user }: { org: CloudOrg; user: CloudUser }) {
+  const quark = useOpenQuark(org, user);
+  return (
+    <>
+      <button type="button" className={cx(ROW, "h-[34px] px-2.5 text-dim hover:text-fg")} disabled={quark.starting} onClick={() => void quark.open()} data-testid="open-quark">
+        {quark.starting ? <Spinner /> : <Icon name="open" size={16} />}{quark.starting ? "Starting Quark…" : "Open Quark"}
+      </button>
+      {quark.error && <div className="px-1 pb-1"><Banner tone="danger" title="Quark didn't open.">{quark.error}</Banner></div>}
+    </>
   );
 }

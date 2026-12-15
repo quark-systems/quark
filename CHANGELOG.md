@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- The console has a Home page and a new frame. Home shows setup steps until an org is ready (GitHub, agents, your own
+  agent), then what needs an admin, your projects and your agents. The nav shows only the pages your role can use, the
+  org switcher and Create an org sit at the top, and your account, appearance and Sign out sit under your name. Tools
+  is now Agents, You is Your account and runtimes moved from Settings to Usage; old links still open the right page.
 - Shared controls for the console redesign in `app/src/ui`, each in the component catalogue: `Dialog` (replaces
   browser confirm and prompt boxes), `ToastProvider`, `Banner`, `AgentRow`, `SetupList`, `SecretField`, `CopyField`,
   `TokenInput`, `RolePicker`, `PersonMark`, `StatTile`, `UsageBar`, `EmptyState` and `Spinner`. `Menu` items can be
