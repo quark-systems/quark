@@ -5,6 +5,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Badge, Banner, Button, ButtonLink, Dialog, IconButton, Icon, Menu, QuarkLoader, StatePill, useToast } from "../ui";
 import { api, type CloudOrg, type OrgGitHub } from "./api";
 import { PageHead, SectionHead } from "./kit";
+import { OrgTrackers } from "./Trackers";
 
 /** GitHub's mark (Octicons, MIT). */
 export function GitHubMark({ size = 22 }: { size?: number }) {
@@ -115,6 +116,7 @@ export function Connections({ org }: { org: CloudOrg }) {
             status={linked ? "Comes with GitHub. Nothing else to connect." : "Comes with GitHub. Connect GitHub above to use it."}>
             <Badge>{linked ? "Always on" : "Needs GitHub"}</Badge>
           </ServiceRow>
+          <OrgTrackers org={org} />
         </div>
       </section>
 

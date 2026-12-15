@@ -21,6 +21,9 @@ page lists every merged pull request.
   (`GET /v1/me/agents` `state`, else `ok`; `null` for agents whose refusals Quark doesn't notice yet) until you save it
   again: a project runtime's heartbeat now reports the sign-ins its blocked workers were refused.
 
+- Jira and Linear in the console. An admin turns each on for the org on Connections with its Jira site or Linear
+  workspace, and sees who has connected. Each person connects their own account once in Your account, by pasting an
+  API token or key that is checked first, so agents read and update issues as them.
 - Quark Cloud's sign-in pages follow the console's new design. Signing in says what Quark gets from GitHub; a first
   visit names the org, or lists the invitations waiting for you; an invitation shows who is joining, as what and
   until when; and connecting a device shows the device's name and its code to check before you connect it.

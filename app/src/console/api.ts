@@ -48,6 +48,15 @@ export interface GitHubInstallation {
   repositories?: number | null; installed_by?: CloudUser | null; installed_at?: string | null; manage_url?: string | null;
 }
 export interface OrgGitHub { ready: boolean; install_url?: string; installation: GitHubInstallation | null; linkable: GitHubInstallation[] }
+export type TrackerKind = "jira" | "linear";
+/** The org's choice for one issue tracker. `people` (admins): who connected their own account. */
+export interface OrgTracker {
+  kind: TrackerKind; on: boolean; site?: string | null; workspace?: string | null;
+  connected?: number; members?: number; projects?: number | null; since?: string | null;
+  people?: { user: CloudUser; connected_at?: string | null }[];
+}
+/** One of the person's own tracker sign-ins: never the token. `orgs`: where their orgs use it. */
+export interface MyTracker { kind: TrackerKind; hint?: string; email?: string | null; since?: string | null; orgs?: { org: string; site?: string | null; workspace?: string | null }[] }
 /** Whether the org allows an agent, and how its people may sign in to it. No entry: allowed, either way. */
 export interface AgentPolicy {
   harness: string; allowed: boolean; subscription: boolean; api_key: boolean;
@@ -137,6 +146,14 @@ export const api = {
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
   sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
   endSession: (id: string) => call<null>("DELETE", `/v1/me/sessions/${encodeURIComponent(id)}`),
+  trackers: (o: string) => call<{ trackers: OrgTracker[] }>("GET", `${org(o)}/trackers`).then((r) => r.trackers),
+  /** Turns a tracker on for the org, or moves it: Quark Cloud checks the Jira site exists first. */
+  setTracker: (o: string, kind: TrackerKind, place: string) => call<OrgTracker>("PUT", `${org(o)}/trackers/${kind}`, kind === "jira" ? { site: place } : { workspace: place }),
+  removeTracker: (o: string, kind: TrackerKind) => call<null>("DELETE", `${org(o)}/trackers/${kind}`),
+  myTrackers: () => call<{ trackers: MyTracker[]; available: TrackerKind[]; ready: boolean }>("GET", "/v1/me/trackers"),
+  /** Checked with the tracker before it is kept: `refused`, `check_failed` or `tracker_off` when not. */
+  setMyTracker: (kind: TrackerKind, body: { email?: string; token: string }) => call<null>("PUT", `/v1/me/trackers/${kind}`, body),
+  removeMyTracker: (kind: TrackerKind) => call<null>("DELETE", `/v1/me/trackers/${kind}`),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
   setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
