@@ -3041,7 +3041,9 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     // Each runtime reports its Quark projects; the org lists them by name,
     // each with its runtime and owner. A later beat replaces the list.
     let beat = |projects: Value| json!({"address": "https://core.test/x", "version": "0.4.1", "epoch": 1, "nodes": 0, "projects": projects});
-    let selah = json!({"id": "prj_s", "name": "Selah", "status": "ready", "repos": 2, "updated_at": "2026-12-14T00:00:00Z"});
+    let selah = json!({"id": "prj_s", "name": "Selah", "status": "ready", "repos": 2, "updated_at": "2026-12-14T00:00:00Z",
+        "created_at": "2026-12-01T00:00:00Z", "activity": "working", "last_active": "2026-12-14T01:00:00Z",
+        "agents": ["claude-code", "kiro"], "repositories": ["acme/app", "tool"]});
     let alpha = json!({"id": "prj_a", "name": "alpha", "status": "provisioning", "repos": 0, "updated_at": "2026-12-14T00:00:00Z"});
     for (core, dp, ps) in [
         (
@@ -3084,6 +3086,13 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     assert!(v["projects"][0]["owner"]["name"].is_string(), "{v}");
     assert!(v["projects"][0]["owner"].get("avatar_url").is_some(), "{v}");
     assert_eq!(v["projects"][0]["repos"], 2);
+    let p = &v["projects"][0];
+    assert_eq!(p["activity"], "working", "{v}");
+    assert_eq!(p["agents"], json!(["claude-code", "kiro"]));
+    assert_eq!(p["repositories"], json!(["acme/app", "tool"]));
+    assert_eq!(p["created_at"], "2026-12-01T00:00:00Z");
+    assert_eq!(p["last_active"], "2026-12-14T01:00:00Z");
+    assert_eq!(p["kept_until"], Value::Null);
     let (_, v, _) = call(
         &r,
         "GET",
@@ -3099,6 +3108,99 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         .map(|p| p["name"].as_str().unwrap())
         .collect();
     assert_eq!(names, ["alpha", "Selah"]);
+    // A core too old to say reports no activity.
+    assert_eq!(v["projects"][0]["activity"], Value::Null, "{v}");
+    assert_eq!(v["projects"][0]["agents"], json!([]));
+
+    // People: what each uses is for admins and the person themself.
+    let members = format!("/v1/orgs/{org}/members");
+    let (_, v, _) = call(&r, "GET", &members, Some(at), None).await;
+    let bob_row = v["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["user"]["id"] == bob_id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(bob_row["projects"], 1, "{v}");
+    assert!(
+        bob_row["agents"].is_array() && bob_row["last_active"].is_string(),
+        "{bob_row}"
+    );
+    let (_, v, _) = call(&r, "GET", &members, Some(bt), None).await;
+    for m in v["members"].as_array().unwrap() {
+        let mine = m["user"]["id"] == bob_id.as_str();
+        assert_eq!(m.get("projects").is_some(), mine, "{m}");
+    }
+
+    // Invitations for several people at once; an email is only a label.
+    let invitations = format!("/v1/orgs/{org}/invitations");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &invitations,
+        Some(at),
+        Some(
+            json!({"role": "member", "logins": ["@cy", "cy", " "], "emails": ["dee@example.com"]}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    let made = v["invitations"].as_array().unwrap().clone();
+    assert_eq!(made.len(), 2, "duplicates and blanks are dropped: {v}");
+    assert_eq!(
+        (made[0]["login"].as_str(), made[1]["email"].as_str()),
+        (Some("cy"), Some("dee@example.com"))
+    );
+    assert!(made.iter().all(|m| m["code"].is_string()));
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &invitations,
+        Some(at),
+        Some(json!({"role": "member", "emails": ["nope"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (_, v, _) = call(&r, "GET", &invitations, Some(at), None).await;
+    let dee = v["invitations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["email"] == "dee@example.com")
+        .unwrap()
+        .clone();
+    assert_eq!(dee["state"], "invited", "{v}");
+    // A new link for it: the old code stops working.
+    let old = made[1]["code"].as_str().unwrap().to_string();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("{invitations}/{}/link", dee["id"].as_str().unwrap()),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_ne!(v["code"].as_str().unwrap(), old);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{invitations}/{}/link", dee["id"].as_str().unwrap()),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("{invitations}/inv_nope/link"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
     let (s, _, _) = call(
         &r,
         "POST",
@@ -3208,6 +3310,23 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     )
     .await;
     assert_eq!(v, json!({"owner": null, "agents": []}));
+    // His runtime is stopped and kept for 30 days; admins still see his projects.
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/projects"),
+        Some(at),
+        None,
+    )
+    .await;
+    let kept = v["projects"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["name"] == "Selah")
+        .unwrap()
+        .clone();
+    assert!(kept["kept_until"].is_string(), "{kept}");
 
     // Taking it away reaches the edge, with no runtimes left to change.
     let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/claude", Some(bt), None).await;

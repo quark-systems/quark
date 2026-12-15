@@ -62,6 +62,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "014_org_setup",
         include_str!("../migrations/014_org_setup.sql"),
     ),
+    (
+        "015_people_and_projects",
+        include_str!("../migrations/015_people_and_projects.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1097,7 +1101,13 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT u.id, u.name, u.login, m.role, m.owner, {} FROM memberships m JOIN users u ON u.id = m.user_id
+                    "SELECT u.id, u.name, u.login, m.role, m.owner, {},
+                            ARRAY(SELECT CASE a.kind WHEN 'claude' THEN 'claude-code' ELSE a.kind END
+                                    FROM person_agents a WHERE a.user_id = u.id ORDER BY a.kind),
+                            (SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                              WHERE d.org_id = $1 AND d.created_by = u.id),
+                            (SELECT max(t.created_at) FROM refresh_tokens t WHERE t.user_id = u.id)
+                       FROM memberships m JOIN users u ON u.id = m.user_id
                       WHERE m.org_id = $1 ORDER BY m.created_at",
                     avatar_sql("u.id")
                 ),
@@ -1115,6 +1125,9 @@ impl Db {
                     },
                     role: role_of(&r, 3)?,
                     owner: r.get(4),
+                    agents: Some(r.get(6)),
+                    projects: Some(r.get(7)),
+                    last_active: r.get(8),
                 })
             })
             .collect()
@@ -1142,7 +1155,19 @@ impl Db {
         user_id: &str,
         by_owner: bool,
     ) -> anyhow::Result<MemberChange> {
-        self.change_member(org_id, user_id, None, by_owner).await
+        let done = self.change_member(org_id, user_id, None, by_owner).await?;
+        if matches!(done, MemberChange::Done) {
+            // Their runtimes here are kept for 30 days, then may be deleted.
+            self.conn()
+                .await?
+                .execute(
+                    "UPDATE data_planes SET kept_until = now() + interval '30 days'
+                      WHERE org_id = $1 AND created_by = $2 AND status <> 'deleted'",
+                    &[&org_id, &user_id],
+                )
+                .await?;
+        }
+        Ok(done)
     }
 
     /// Make a member an owner (and so an admin), or stop them being one.
@@ -1235,11 +1260,13 @@ impl Db {
         Ok(MemberChange::Done)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_invitation(
         &self,
         org_id: &str,
         role: Role,
         login: Option<&str>,
+        email: Option<&str>,
         code_hash: &str,
         created_by: &str,
         expires_at: OffsetDateTime,
@@ -1248,25 +1275,48 @@ impl Db {
         self.conn()
             .await?
             .execute(
-                "INSERT INTO invitations (id, org_id, role, login, code_hash, created_by, expires_at)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                &[&id, &org_id, &role.as_str(), &login, &code_hash, &created_by, &expires_at],
+                "INSERT INTO invitations (id, org_id, role, login, email, code_hash, created_by, expires_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                &[&id, &org_id, &role.as_str(), &login, &email, &code_hash, &created_by, &expires_at],
             )
             .await?;
         Ok(id)
     }
 
-    /// The org's invitations that nobody has accepted and that haven't
-    /// expired, newest first.
+    /// Gives an unaccepted invitation a new code and a new expiry; the old
+    /// code stops working. False when there is no such invitation.
+    pub async fn renew_invitation(
+        &self,
+        org_id: &str,
+        id: &str,
+        code_hash: &str,
+        expires_at: OffsetDateTime,
+    ) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .execute(
+                "UPDATE invitations SET code_hash = $3, expires_at = $4
+                  WHERE org_id = $1 AND id = $2 AND accepted_at IS NULL",
+                &[&org_id, &id, &code_hash, &expires_at],
+            )
+            .await?
+            == 1)
+    }
+
+    /// The org's invitations that nobody has accepted: open ones, and those
+    /// that expired in the last 30 days. Newest first.
     pub async fn invitations(&self, org_id: &str) -> anyhow::Result<Vec<Invitation>> {
         let rows = self
             .conn()
             .await?
             .query(
                 &format!(
-                    "SELECT i.id, i.role, i.login, u.id, u.name, u.login, i.expires_at, {}
+                    "SELECT i.id, i.role, i.login, u.id, u.name, u.login, i.expires_at, {}, i.email,
+                            i.expires_at <= now()
                        FROM invitations i JOIN users u ON u.id = i.created_by
-                      WHERE i.org_id = $1 AND i.accepted_at IS NULL AND i.expires_at > now()
+                      WHERE i.org_id = $1 AND i.accepted_at IS NULL
+                        AND i.expires_at > now() - interval '30 days'
                       ORDER BY i.expires_at DESC",
                     avatar_sql("u.id")
                 ),
@@ -1286,6 +1336,12 @@ impl Db {
                         avatar_url: r.get(7),
                     },
                     expires_at: r.get(6),
+                    email: r.get(8),
+                    state: if r.get::<_, bool>(9) {
+                        "expired"
+                    } else {
+                        "invited"
+                    },
                 })
             })
             .collect()
@@ -1413,6 +1469,12 @@ impl Db {
         tx.execute(
             "UPDATE invitations SET accepted_by = $2, accepted_at = now() WHERE id = $1",
             &[&inv_id, &user.id],
+        )
+        .await?;
+        // Someone who comes back gets their kept runtime back.
+        tx.execute(
+            "UPDATE data_planes SET kept_until = NULL WHERE org_id = $1 AND created_by = $2",
+            &[&org_id, &user.id],
         )
         .await?;
         tx.commit().await?;
@@ -1565,12 +1627,27 @@ impl Db {
             .await?;
             for p in projects {
                 tx.execute(
-                    "INSERT INTO runtime_projects (data_plane_id, project_id, name, status, repos, updated_at)
-                     SELECT $1, $2, $3, $4, $5, $6 FROM data_planes WHERE id = $1 AND status = 'active'
+                    "INSERT INTO runtime_projects (data_plane_id, project_id, name, status, repos, updated_at,
+                                                   created_at, activity, last_active, agents, repositories)
+                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM data_planes WHERE id = $1 AND status = 'active'
                      ON CONFLICT (data_plane_id, project_id) DO UPDATE
                         SET name = EXCLUDED.name, status = EXCLUDED.status, repos = EXCLUDED.repos,
-                            updated_at = EXCLUDED.updated_at",
-                    &[&id, &p.id, &p.name, &p.status, &p.repos, &p.updated_at],
+                            updated_at = EXCLUDED.updated_at, created_at = EXCLUDED.created_at,
+                            activity = EXCLUDED.activity, last_active = EXCLUDED.last_active,
+                            agents = EXCLUDED.agents, repositories = EXCLUDED.repositories",
+                    &[
+                        &id,
+                        &p.id,
+                        &p.name,
+                        &p.status,
+                        &p.repos,
+                        &p.updated_at,
+                        &p.created_at,
+                        &p.activity.as_deref().filter(|a| ["working", "needs_you", "idle"].contains(a)),
+                        &p.last_active,
+                        &p.agents,
+                        &p.repositories,
+                    ],
                 )
                 .await?;
             }
@@ -1602,7 +1679,14 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT p.project_id, p.name, p.status, p.repos, p.updated_at, d.id, u.id, u.name, u.login, {}
+                    "SELECT p.project_id, p.name, p.status, p.repos, p.updated_at, d.id, u.id, u.name, u.login, {},
+                            p.created_at,
+                            -- Nothing works in a runtime that has stopped reporting.
+                            CASE WHEN p.activity = 'working'
+                                  AND (d.last_seen IS NULL OR d.last_seen < now() - interval '3 minutes')
+                                 THEN 'idle' ELSE p.activity END,
+                            p.last_active, coalesce(p.agents, '{{}}'), coalesce(p.repositories, '{{}}'),
+                            d.kept_until
                        FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
                        LEFT JOIN users u ON u.id = d.created_by
                       WHERE d.org_id = $1 AND ($2::text IS NULL OR d.created_by = $2)
@@ -1626,6 +1710,12 @@ impl Db {
                     login: r.get(8),
                     avatar_url: r.get(9),
                 }),
+                created_at: r.get(10),
+                activity: r.get(11),
+                last_active: r.get(12),
+                agents: r.get(13),
+                repositories: r.get(14),
+                kept_until: r.get(15),
             })
             .collect())
     }
@@ -1786,6 +1876,29 @@ pub struct Member {
     pub user: User,
     pub role: Role,
     pub owner: bool,
+    /// The agents they have signed in to themselves (harness ids). Shown to
+    /// admins and to the person.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<Vec<String>>,
+    /// Projects in their runtime in this org.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projects: Option<i64>,
+    /// When they last signed in or their session was renewed.
+    #[serde(
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_active: Option<OffsetDateTime>,
+}
+
+impl Member {
+    /// Leaves out what only admins and the person see.
+    pub fn private(mut self) -> Self {
+        self.agents = None;
+        self.projects = None;
+        self.last_active = None;
+        self
+    }
 }
 
 /// An invitation still waiting to be accepted. Its code is never shown again.
@@ -1798,6 +1911,10 @@ pub struct Invitation {
     pub invited_by: User,
     #[serde(with = "time::serde::rfc3339")]
     pub expires_at: OffsetDateTime,
+    /// Who it was sent to, when made for an email address: a label only.
+    pub email: Option<String>,
+    /// `invited` or `expired`.
+    pub state: &'static str,
 }
 
 pub enum MemberChange {
@@ -1933,6 +2050,17 @@ pub struct ReportedProject {
     #[serde(default)]
     pub repos: i32,
     pub updated_at: String,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    /// `working`, `needs_you` or `idle`.
+    #[serde(default)]
+    pub activity: Option<String>,
+    #[serde(default)]
+    pub last_active: Option<String>,
+    #[serde(default)]
+    pub agents: Option<Vec<String>>,
+    #[serde(default)]
+    pub repositories: Option<Vec<String>>,
 }
 
 /// A Quark project of an org, with the runtime it lives in.
@@ -1946,6 +2074,19 @@ pub struct OrgProject {
     pub runtime: String,
     /// Who owns the runtime, and so the project.
     pub owner: Option<User>,
+    pub created_at: Option<String>,
+    /// `working`, `needs_you` or `idle`, as the runtime last reported; null
+    /// when it hasn't said.
+    pub activity: Option<String>,
+    pub last_active: Option<String>,
+    /// Harness ids.
+    pub agents: Vec<String>,
+    /// `owner/name` for GitHub, else the repository's name.
+    pub repositories: Vec<String>,
+    /// Set when its owner left the org: the runtime is stopped and kept
+    /// until then.
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub kept_until: Option<OffsetDateTime>,
 }
 
 #[cfg(test)]

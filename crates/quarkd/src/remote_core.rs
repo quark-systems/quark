@@ -616,10 +616,11 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 let s = store.clone();
-                let projects = match tokio::task::spawn_blocking(move || s.list_projects()).await {
-                    Ok(Ok(p)) => p.iter().map(ProjectSummary::of).collect(),
-                    _ => Vec::new(),
-                };
+                let projects =
+                    match tokio::task::spawn_blocking(move || project_summaries(&s)).await {
+                        Ok(Ok(p)) => p,
+                        _ => Vec::new(),
+                    };
                 if let Err(e) = self.heartbeat(0, &projects).await {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
@@ -637,6 +638,16 @@ pub struct ProjectSummary {
     pub status: String,
     pub repos: usize,
     pub updated_at: String,
+    pub created_at: String,
+    /// `working` (a worker runs), `needs_you` (something waits on a person)
+    /// or `idle`.
+    pub activity: &'static str,
+    /// The newest change to it, its workers, decisions or pull requests.
+    pub last_active: String,
+    /// The harnesses it uses: its coordinator's and its workers'.
+    pub agents: Vec<String>,
+    /// Its repositories: `owner/name` for GitHub, else their names.
+    pub repositories: Vec<String>,
 }
 
 impl ProjectSummary {
@@ -647,8 +658,112 @@ impl ProjectSummary {
             status: p.status.as_str().into(),
             repos: p.repos.len(),
             updated_at: p.updated_at.clone(),
+            created_at: p.created_at.clone(),
+            activity: "idle",
+            last_active: p.updated_at.clone(),
+            agents: p.agent_config.iter().map(|a| a.harness.clone()).collect(),
+            repositories: p.repos.iter().map(repository_name).collect(),
         }
     }
+}
+
+/// `owner/name` for a GitHub repository, else its short name. Never the URL
+/// itself: it may be a local path or carry a token.
+fn repository_name(r: &quark_systems::RepoSource) -> String {
+    let u = r.url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let u = match u.split_once("://") {
+        Some((_, rest)) => rest.rsplit_once('@').map_or(rest, |(_, h)| h),
+        None => u.rsplit_once('@').map_or(u, |(_, h)| h),
+    };
+    if let Some(rest) = u
+        .strip_prefix("github.com/")
+        .or_else(|| u.strip_prefix("github.com:"))
+    {
+        let parts: Vec<_> = rest.split('/').collect();
+        if parts.len() == 2 && parts.iter().all(|p| !p.is_empty()) {
+            return rest.to_string();
+        }
+    }
+    r.name
+        .clone()
+        .unwrap_or_else(|| u.rsplit(['/', ':']).next().unwrap_or_default().to_string())
+}
+
+#[cfg(test)]
+mod repository_name_tests {
+    use super::repository_name;
+    use quark_systems::RepoSource;
+
+    fn of(url: &str, name: Option<&str>) -> String {
+        repository_name(&RepoSource {
+            url: url.into(),
+            name: name.map(Into::into),
+        })
+    }
+
+    #[test]
+    fn names_a_repository_without_its_url() {
+        assert_eq!(of("https://github.com/acme/app.git", None), "acme/app");
+        assert_eq!(of("git@github.com:acme/app.git", Some("x")), "acme/app");
+        assert_eq!(
+            of(
+                "https://x-access-token:ghs_secret@github.com/acme/app",
+                None
+            ),
+            "acme/app"
+        );
+        assert_eq!(
+            of("https://user:pw@gitlab.example/team/tool.git", None),
+            "tool"
+        );
+        assert_eq!(of("/Users/someone/src/tool", None), "tool");
+        assert_eq!(of("/Users/someone/src/tool", Some("mine")), "mine");
+    }
+}
+
+/// Every Project with what is happening in it, as `GET /v1/status` folds it.
+fn project_summaries(s: &crate::store::Store) -> anyhow::Result<Vec<ProjectSummary>> {
+    let projects = s.list_projects()?;
+    let mut tasks = Vec::new();
+    for p in &projects {
+        tasks.extend(s.list_tasks(&p.id)?);
+    }
+    let mut decisions = s.list_decisions(Some(quark_systems::DecisionState::Open))?;
+    decisions.extend(s.list_decisions(Some(quark_systems::DecisionState::Answered))?);
+    let prs = s.list_pull_requests(None, None)?;
+    let view = crate::status::fold(
+        &projects,
+        &tasks,
+        &decisions,
+        &prs,
+        time::OffsetDateTime::now_utc(),
+    );
+    Ok(projects
+        .iter()
+        .map(|p| {
+            let mut out = ProjectSummary::of(p);
+            if let Some(v) = view.projects.iter().find(|v| v.id == p.id) {
+                out.activity = if v.attention > 0 || v.counts.needs_you > 0 {
+                    "needs_you"
+                } else if v.counts.busy > 0 {
+                    "working"
+                } else {
+                    "idle"
+                };
+                if !v.last_activity.is_empty() {
+                    out.last_active = v.last_activity.clone();
+                }
+            }
+            for t in tasks.iter().filter(|t| t.project_id == p.id) {
+                if let Some(h) = &t.harness {
+                    if !out.agents.contains(h) {
+                        out.agents.push(h.clone());
+                    }
+                }
+            }
+            out
+        })
+        .collect())
 }
 
 /// The org's GitHub installation token, from the control plane.
