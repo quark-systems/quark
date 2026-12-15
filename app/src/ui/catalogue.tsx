@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, BrandMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -677,6 +677,19 @@ export const CATALOGUE: CatalogueEntry[] = [
         <PersonMark name="Matt Sanchez" login="mattsanchez" />
         <PersonMark name="Sam Rivera" />
         <PersonMark name="Sam Rivera" size={18} />
+      </div>
+    ),
+  },
+  {
+    name: "BrandMark",
+    when: "Say which product this is: once per screen at the top of the nav, and inside a control that opens Quark. Never as an org's or a person's picture, and never recoloured to show a state.",
+    contract: "size (under 24 it is the small drawing); word (the name beside it: Quark Cloud in the console, Quark in the app); plain to take the surrounding text colour on a filled button; label only when no word stands beside it.",
+    example: () => (
+      <div className="flex flex-wrap items-center gap-5 text-control">
+        <BrandMark word="Quark Cloud" />
+        <BrandMark size={16} label="Quark" />
+        <BrandMark size={32} label="Quark" />
+        <Button kind="primary"><BrandMark size={16} plain />Open Quark</Button>
       </div>
     ),
   },

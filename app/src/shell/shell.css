@@ -1,7 +1,7 @@
 /* The shell's regions: left list | center (| work pane, per screen). */
 .left-list { grid-row: 1; width: var(--left-list-width); background: var(--surface-1); border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
 .ll-head { display: flex; align-items: center; gap: 8px; padding: 12px 12px 8px 14px; }
-.ll-logo { width: 22px; height: 22px; border-radius: var(--radius-s); background: var(--accent); color: var(--on-tone); display: inline-flex; align-items: center; justify-content: center; font: 600 12px var(--sans); }
+.ll-logo { flex: none; }
 .ll-brand { flex: 1; font: 600 14px var(--sans); color: var(--fg); text-decoration: none; }
 .ll-new { width: 30px; height: 30px; border-radius: var(--radius-m); border: 1px solid var(--line-2); background: var(--surface-2); color: var(--fg); display: inline-flex; align-items: center; justify-content: center; }
 .ll-new:hover { background: var(--selection); }

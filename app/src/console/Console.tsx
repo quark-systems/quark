@@ -3,7 +3,7 @@
 // the pages the person's role can use: a member sees Home and Projects; admins and owners also
 // see People, Agents, Connections, Usage and Org settings.
 import React, { useCallback, useEffect, useState } from "react";
-import { Banner, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
+import { Banner, BrandMark, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { Account, ACCOUNT_SECTIONS } from "./Account";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
@@ -101,7 +101,7 @@ export function Console() {
     // Only the page's name is corrected; what a page adds to its own address (an open drawer) stays.
     if (location.pathname !== want.split("?")[0]) history.replaceState(null, "", want);
   }, [me, page, route.org, runtime]);
-  useEffect(() => { document.title = `${TITLE[page]} · ${org?.name ?? "Quark Cloud"}`; }, [page, org?.name]);
+  useEffect(() => { document.title = [TITLE[page], org?.name, "Quark Cloud"].filter(Boolean).join(" · "); }, [page, org?.name]);
 
   const orgGroups: MenuGroup[] = [
     { label: "Your orgs", actions: orgs.map((o) => ({
@@ -130,6 +130,11 @@ export function Console() {
   return (
     <div className="flex h-full min-h-[600px] bg-bg font-sans text-control text-fg" data-testid="console">
       <nav className="flex w-[248px] flex-none flex-col gap-0.5 border-r border-line bg-surface-1 px-2.5 py-3" aria-label={org ? org.name : "Quark Cloud"}>
+        <a {...(org ? link("home", org.id) : { href: "/console/" })} aria-label="Quark Cloud, Home" data-testid="brand"
+          className="flex h-9 flex-none items-center rounded-m px-[9px] no-underline hover:bg-selection focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent">
+          <BrandMark word="Quark Cloud" />
+        </a>
+        <div className="mt-1.5 mb-2 h-px flex-none bg-line" />
         <Menu label="Orgs" groups={orgGroups} trigger={
           <button type="button" className={cx(ROW, "mb-2 h-12")} aria-label={org ? `${org.name}, ${roleWord(org)}. Switch org` : "Choose an org"} data-testid="org-switcher">
             <OrgMark name={org?.name ?? "?"} />
@@ -210,7 +215,8 @@ function OpenQuark({ org, user }: { org: CloudOrg; user: CloudUser }) {
   return (
     <>
       <button type="button" className={cx(ROW, "h-[34px] px-2.5 text-dim hover:text-fg")} disabled={quark.starting} onClick={() => void quark.open()} data-testid="open-quark">
-        {quark.starting ? <Spinner /> : <Icon name="open" size={16} />}{quark.starting ? "Starting Quark…" : "Open Quark"}
+        {quark.starting ? <Spinner /> : <BrandMark size={16} />}{quark.starting ? "Starting Quark…" : "Open Quark"}
+        {!quark.starting && <Icon name="open" size={14} className="ml-auto text-faint" />}
       </button>
       {quark.error && <div className="px-1 pb-1"><Banner tone="danger" title="Quark didn't open.">{quark.error}</Banner></div>}
     </>

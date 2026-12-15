@@ -17,7 +17,7 @@ pub fn escape(s: &str) -> String {
 }
 
 /// The Quark mark and word, as the app's favicon draws it.
-const MARK: &str = r##"<div class="mark"><span class="tile"><svg viewBox="0 0 100 100" width="15" height="15" aria-hidden="true"><path d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><circle cx="40" cy="60" r="11" fill="currentColor"/><circle cx="80" cy="20" r="13" fill="currentColor"/></svg></span><span>Quark Cloud</span></div>"##;
+const MARK: &str = r##"<div class="mark"><svg viewBox="0 0 100 100" width="20" height="20" aria-hidden="true"><path d="M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40" fill="none" stroke="currentColor" stroke-width="15" stroke-linejoin="round"/><circle cx="40" cy="60" r="11" fill="currentColor"/><circle cx="80" cy="20" r="13" fill="currentColor"/></svg><span>Quark Cloud</span></div>"##;
 
 const STYLE: &str = r#"
 :root{--bg:#131418;--bg-nav:#18191d;--bg-field:#1a1b1f;--bg-raised:#1f2025;--line:#26272c;--line-row:#2a2b31;
@@ -37,8 +37,8 @@ a{color:var(--link)}a:hover{color:var(--ink)}
 .card{width:440px;max-width:100%;background:var(--bg-nav);border:1px solid var(--line);border-radius:12px;padding:32px;
 display:flex;flex-direction:column;gap:16px}
 .card.center{align-items:center;text-align:center}
-.mark{display:inline-flex;align-items:center;gap:8px;font-size:14px;font-weight:600;color:var(--ink)}
-.tile{width:22px;height:22px;border-radius:6px;display:inline-flex;align-items:center;justify-content:center;background:var(--quark);color:var(--on-fill)}
+.mark{display:inline-flex;align-items:center;gap:9px;font-size:14px;font-weight:600;color:var(--ink)}
+.mark svg{color:var(--quark);flex:none}
 h1{font-size:20px;line-height:1.3;font-weight:600;margin:0;overflow-wrap:anywhere}
 h2{font-size:15px;line-height:1.4;font-weight:600;margin:0;overflow-wrap:anywhere}
 p{margin:0}.muted{color:var(--ink-3)}.small{font-size:12px;line-height:1.45}
