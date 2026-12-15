@@ -1,7 +1,7 @@
 // The console: Quark Cloud's own web app for an org. The org is the frame (its switcher sits at
 // the top of the nav) and the person is separate (their row sits at the foot). The nav shows only
 // the pages the person's role can use: a member sees Home and Projects; admins and owners also
-// see People, Agents, Usage and Org settings.
+// see People, Agents, Connections, Usage and Org settings.
 import React, { useCallback, useEffect, useState } from "react";
 import { Banner, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
@@ -14,7 +14,8 @@ import { Home } from "./Home";
 import { People } from "./People";
 import { Projects } from "./Projects";
 import { Settings } from "./Settings";
-import { Tools } from "./Tools";
+import { Agents } from "./Agents";
+import { Connections } from "./Connections";
 import { useOpenQuark } from "./runtime";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
@@ -22,10 +23,11 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "projects", label: "Projects", icon: "repository" },
   { page: "people", label: "People", icon: "people" },
   { page: "agents", label: "Agents", icon: "worker" },
+  { page: "connections", label: "Connections", icon: "link" },
   { page: "usage", label: "Usage", icon: "usage" },
   { page: "settings", label: "Org settings", icon: "settings" },
 ];
-const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", usage: "Usage", settings: "Org settings", account: "Your account" };
+const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", settings: "Org settings", account: "Your account" };
 
 /** A person's role in an org, in one word. Owner stands above admin; roles the console no longer offers read as Member. */
 export function roleWord(o: { role: string; owner?: boolean }): string {
@@ -174,7 +176,8 @@ export function Console() {
         {org && page === "home" && <Home key={org.id} org={org} user={me.user} link={(p) => link(p, org.id)} runtimeHref={(id) => runtimeHref(id, org.id)} />}
         {org && page === "projects" && <Projects key={org.id} org={org} user={me.user} usageHref={(id) => runtimeHref(id, org.id)} />}
         {org && page === "people" && <People key={org.id} org={org} me={me.user.id} left={() => { go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
-        {org && page === "agents" && <Tools key={org.id} org={org} me={me.user.id} />}
+        {org && page === "agents" && <Agents key={org.id} org={org} me={me.user.id} />}
+        {org && page === "connections" && <Connections key={org.id} org={org} />}
         {org && page === "usage" && !runtime && (
           <>
             <header className="c-head"><h1 className="title">Usage</h1></header>

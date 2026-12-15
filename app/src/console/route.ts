@@ -1,14 +1,14 @@
 // The console's pages live under /console/: /console/ (Home), /console/projects, /console/people,
-// /console/agents, /console/usage, /console/settings and /console/account, with the org in ?org=.
+// /console/agents, /console/connections, /console/usage, /console/settings and /console/account, with the org in ?org=.
 // Plain history navigation, so a page can be linked and reloaded. Addresses from before the
 // redesign still open the page that took their place: /console/tools is Agents, /console/you is
 // Your account, and a runtime's old page (/console/projects/<id>, /console/clusters/<id>) is under
 // Usage, the one place a runtime is named.
-export type Page = "home" | "projects" | "people" | "agents" | "usage" | "settings" | "account";
-export const PAGES: Page[] = ["home", "projects", "people", "agents", "usage", "settings", "account"];
+export type Page = "home" | "projects" | "people" | "agents" | "connections" | "usage" | "settings" | "account";
+export const PAGES: Page[] = ["home", "projects", "people", "agents", "connections", "usage", "settings", "account"];
 
 /** The pages only an org's admins and owners see. A member is never shown a page they can't use. */
-export const ADMIN_PAGES: Page[] = ["people", "agents", "usage", "settings"];
+export const ADMIN_PAGES: Page[] = ["people", "agents", "connections", "usage", "settings"];
 
 export interface Route { page: Page; org: string | null; runtime: string | null }
 
