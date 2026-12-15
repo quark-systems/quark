@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's API for Your account: `GET /v1/me/agents` adds each sign-in's `harness`, `method` and `projects`
+  (how many of your projects use it); `GET /v1/orgs/slug-available?slug=` checks an org slug as it is typed; a
+  browser's sign-in is named for what it is, such as "Chrome on macOS", in your sessions.
 - Quark Cloud's API for the console's Usage and Org settings pages: `GET .../usage?month=YYYY-MM` for any month, with
   `previous_awake_hours_to_date` and each runtime's `last_awake`; `POST .../data-planes/{id}/wake` starts waking a
   runtime (202, or 409 `no_room` when the Quark Cluster is full); the fleet's `wake_error_since`; a taken slug

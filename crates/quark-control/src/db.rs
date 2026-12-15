@@ -661,6 +661,30 @@ impl Db {
             .collect())
     }
 
+    /// How many projects in `user_id`'s runtimes use `harness`.
+    pub async fn projects_using(&self, user_id: &str, harness: &str) -> anyhow::Result<i64> {
+        Ok(self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                  WHERE d.created_by = $1 AND d.status = 'active' AND $2 = ANY(p.agents)",
+                &[&user_id, &harness],
+            )
+            .await?
+            .get(0))
+    }
+
+    /// Whether an org slug is free.
+    pub async fn slug_free(&self, slug: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt("SELECT 1 FROM orgs WHERE slug = $1", &[&slug])
+            .await?
+            .is_none())
+    }
+
     pub async fn set_person_agent(
         &self,
         user_id: &str,

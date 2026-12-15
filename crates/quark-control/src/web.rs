@@ -60,6 +60,43 @@ fn set_cookie(app: &App, name: &str, value: &str, path: &str, max_age: u64) -> S
     format!("{name}={value}; Path={path}; Max-Age={max_age}; HttpOnly; SameSite=Lax{secure}")
 }
 
+/// A browser's sign-in as its person reads it, such as "Chrome on macOS",
+/// from its User-Agent; "Web browser" when it says nothing useful.
+pub fn browser_name(headers: &HeaderMap) -> String {
+    let ua = headers
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let browser = if ua.contains("Edg/") {
+        "Edge"
+    } else if ua.contains("Firefox/") {
+        "Firefox"
+    } else if ua.contains("Chrome/") || ua.contains("CriOS/") {
+        "Chrome"
+    } else if ua.contains("Safari/") {
+        "Safari"
+    } else {
+        return "Web browser".into();
+    };
+    let os = if ua.contains("iPhone") || ua.contains("iPad") {
+        Some("iOS")
+    } else if ua.contains("Android") {
+        Some("Android")
+    } else if ua.contains("Mac OS X") || ua.contains("Macintosh") {
+        Some("macOS")
+    } else if ua.contains("Windows") {
+        Some("Windows")
+    } else if ua.contains("Linux") {
+        Some("Linux")
+    } else {
+        None
+    };
+    match os {
+        Some(os) => format!("{browser} on {os}"),
+        None => browser.into(),
+    }
+}
+
 /// The signed-in person of a browser session cookie.
 pub async fn session_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<String>> {
     let Some(token) = cookie(headers, SESSION_COOKIE) else {
@@ -68,10 +105,11 @@ pub async fn session_user(app: &App, headers: &HeaderMap) -> ApiResult<Option<St
     Ok(app.db.peek_refresh(&secret::hash(token)).await?)
 }
 
-pub async fn start(State(app): St) -> ApiResult<Response> {
+pub async fn start(State(app): St, headers: HeaderMap) -> ApiResult<Response> {
     let verifier = secret::token("pv");
     let challenge = secret::pkce_challenge(&verifier);
-    let to = api::begin_login(&app, &done_url(&app), None, &challenge, "browser").await?;
+    let device = browser_name(&headers);
+    let to = api::begin_login(&app, &done_url(&app), None, &challenge, &device).await?;
     Ok((
         [(
             header::SET_COOKIE,
@@ -90,7 +128,11 @@ pub struct TestPersonQuery {
 /// Signs the browser in as a made-up test person, when this Quark Cloud
 /// allows them (on this machine only): the same sign-in as GitHub's, with
 /// the test person's code in place of GitHub's.
-pub async fn test_person(State(app): St, Query(q): Query<TestPersonQuery>) -> ApiResult<Response> {
+pub async fn test_person(
+    State(app): St,
+    headers: HeaderMap,
+    Query(q): Query<TestPersonQuery>,
+) -> ApiResult<Response> {
     if !app.idp.test_people() {
         return Err(ApiError::not_found("page"));
     }
@@ -102,7 +144,14 @@ pub async fn test_person(State(app): St, Query(q): Query<TestPersonQuery>) -> Ap
     }
     let verifier = secret::token("pv");
     let challenge = secret::pkce_challenge(&verifier);
-    let state = api::begin_login_state(&app, &done_url(&app), None, &challenge, "browser").await?;
+    let state = api::begin_login_state(
+        &app,
+        &done_url(&app),
+        None,
+        &challenge,
+        &browser_name(&headers),
+    )
+    .await?;
     let mut to =
         url::Url::parse(&api::callback_url(&app)).map_err(|_| ApiError::bad("callback"))?;
     to.query_pairs_mut()
@@ -904,5 +953,28 @@ mod tests {
             &secret::token("pv"),
             &secret::pkce_challenge(&v)
         ));
+    }
+}
+
+#[cfg(test)]
+mod browser_name_tests {
+    use super::*;
+
+    fn named(ua: &str) -> String {
+        let mut h = HeaderMap::new();
+        h.insert(header::USER_AGENT, ua.parse().unwrap());
+        browser_name(&h)
+    }
+
+    #[test]
+    fn a_browser_is_named_as_people_read_it() {
+        assert_eq!(named("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"), "Chrome on macOS");
+        assert_eq!(named("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"), "Edge on Windows");
+        assert_eq!(named("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"), "Safari on iOS");
+        assert_eq!(
+            named("Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0"),
+            "Firefox on Linux"
+        );
+        assert_eq!(named("curl/8"), "Web browser");
     }
 }
