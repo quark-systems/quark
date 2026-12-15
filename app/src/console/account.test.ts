@@ -8,6 +8,12 @@ describe("a person's agent, in one line", () => {
     expect(myAgentLine(claude, undefined, true)).toBe("Use your own Claude subscription");
     expect(myAgentLine(claude, undefined, false, "Acme Robotics")).toBe("Acme Robotics doesn't allow it");
   });
+  it("says when it works from a sign-in kept only in this runtime", () => {
+    expect(myAgentLine(claude, undefined, true, undefined, { hint: "…bgAA" })).toBe("Connected in this runtime with a token ending …bgAA · moving to your account");
+    expect(myAgentLine(claude, undefined, true, undefined, {})).toBe("Connected in this runtime · moving to your account");
+    // A sign-in kept with the account wins.
+    expect(myAgentLine(claude, { kind: "claude", hint: "", since: null }, true, undefined, { hint: "…bgAA" })).toBe("Connected with your Claude subscription");
+  });
   it("says how it is connected, and only what is known", () => {
     expect(myAgentLine(claude, { kind: "claude", hint: "", since: null }, true)).toBe("Connected with your Claude subscription");
     expect(myAgentLine(claude, { kind: "claude", hint: "", since: null, projects: 1 }, true)).toBe("Connected with your Claude subscription · used by 1 project");

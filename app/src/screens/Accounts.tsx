@@ -12,12 +12,12 @@ import {
   availabilityMeta, dispositionKey, dispositionText, groupByHarness, healthMeta, loginHint, parsePools, placeText, POOL_RE,
   ownerText, proposedDispositions, quotaCls, quotaText, usageText, waysFor, whereText,
 } from "../accounts";
-import { Button, FormError, Select, Toggle } from "../ui";
+import { Button, Dialog, FormError, Select, Toggle } from "../ui";
 import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "../store";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
-import { MyAgents } from "../console/MyAgents";
+import { MY_AGENTS, MyAgents, type RuntimeSignIn } from "../console/MyAgents";
 import { cloud, onCluster } from "../cloud";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 
@@ -25,19 +25,36 @@ import { WaitingForQuark } from "../ui/QuarkLoader";
  * On Quark Cloud, the person's agents: the same list as the console's Your account, kept by Quark Cloud.
  * Their projects pick a change up within five minutes.
  */
-function CloudAgents() {
+function CloudAgents({ accounts }: { accounts: Account[] }) {
   const [policies, setPolicies] = useState<AgentPolicy[] | undefined>(undefined);
   useEffect(() => {
     let live = true;
     void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
     return () => { live = false; };
   }, []);
+  const here = useMemo(() => runtimeSignIns(accounts), [accounts]);
   return (
     <section className="flex flex-col gap-2" data-testid="cloud-agents">
-      <MyAgents client={cloud} policies={policies} onChange={() => { void loadAccounts().catch(() => {}); }} />
+      <MyAgents client={cloud} policies={policies} here={here} onChange={() => { void loadAccounts().catch(() => {}); }} />
       <p className="m-0 text-s text-dim">You connect each agent once, with your own account. Your projects pick up a change within five minutes.</p>
     </section>
   );
+}
+
+/**
+ * Sign-ins kept inside this runtime (a token or key account that is on and configured), by agent
+ * kind. An earlier Quark kept a person's sign-in there; it still works, and the runtime moves it
+ * to their account by itself, so until then Your agents says so for any agent the person's
+ * account has no sign-in for. One the account already signs in (`source: "account"`) is not one.
+ */
+export function runtimeSignIns(accounts: Account[]): Record<string, RuntimeSignIn | undefined> {
+  const out: Record<string, RuntimeSignIn | undefined> = {};
+  for (const m of MY_AGENTS) {
+    const a = accounts.find((x) => x.harness === m.harness && x.enabled !== false && !x.removing
+      && (x.token || x.api_key) && x.source !== "account" && x.health?.state === "configured");
+    if (a) out[m.kind] = { hint: a.host_token?.hint ? `…${a.host_token.hint.replace(/^…/, "")}` : null };
+  }
+  return out;
 }
 
 export function Accounts() {
@@ -119,7 +136,7 @@ export function Accounts() {
           <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
         ) : (
           <div className="accounts">
-            {onCluster() && <CloudAgents />}
+            {onCluster() && <CloudAgents accounts={accounts} />}
             {err && <div className="form-error">{err}</div>}
             {onCluster() ? (
               // Quota, pools and worker hosts work as before; adding and removing happens above.
@@ -153,6 +170,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
   const [pools, setPools] = useState(a.pools.join(", "));
   const [busy, setBusy] = useState(false);
   const [change, setChange] = useState<AccountChangeAction | null>(null);
+  const [forgetting, setForgetting] = useState(false);
   const enabled = a.enabled !== false;
   const standing = availabilityMeta(a);
   const parsed = parsePools(pools);
@@ -311,7 +329,27 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           </button>
         )}
       </div>
-      {keychainEnabled && harness?.host_token_env && (
+      {onCloud && a.token && a.source === "account" && (
+        <div className="account-host-token" data-testid={`account-token-${a.id}`}>
+          <span className="faint">Token</span>
+          <span>Kept with your Quark Cloud account.</span>
+          <span className="faint">Replace or disconnect it under Your agents above.</span>
+        </div>
+      )}
+      {onCloud && a.token && a.source !== "account" && (
+        // On Quark Cloud a sign-in is kept with the person's account, not in a runtime: nothing to replace here.
+        <div className="account-host-token" data-testid={`runtime-token-${a.id}`}>
+          <span className="faint">Token</span>
+          <span>{a.host_token ? `Kept in this runtime, ends in ${a.host_token.hint}.` : "Kept in this runtime."}
+            {a.host_token && <> <Button disabled={!!a.removing} onClick={() => setForgetting(true)} data-testid={`runtime-token-forget-${a.id}`}>Forget</Button></>}</span>
+          <span className="faint">An earlier Quark kept sign-ins inside a runtime. They are now kept with your Quark Cloud account, and this one moves there by itself within five minutes.</span>
+          <Dialog open={forgetting} onOpenChange={setForgetting} danger testid="runtime-token-forget"
+            title="Forget the token kept in this runtime?" keep="Keep it" action="Forget token" running="Forgetting…"
+            consequences={["Agents in this runtime stop signing in with it.", "They carry on only if your account has a sign-in for this agent under Your agents.", "The token itself is deleted here and can't be recovered."]}
+            onAction={async () => { await api.clearHostToken(a.id); setAccounts(await api.accounts()); }} />
+        </div>
+      )}
+      {keychainEnabled && harness?.host_token_env && !(onCloud && a.token) && (
         <div className="account-host-token">
           <span className="faint">{a.token ? "Token" : "Worker hosts"}</span>
           <KeptToken kept={a.host_token} what={a.token ? "token" : "host token"} testId={`host-token-${a.id}`}

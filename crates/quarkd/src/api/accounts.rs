@@ -92,6 +92,20 @@ pub struct AgentPolicies {
     pub policies: Vec<crate::agent_policies::AgentPolicy>,
 }
 
+/// On a Quark Cluster a person's sign-in to an agent lives with their
+/// account on Quark Cloud (its Your agents list), which signs every runtime
+/// of theirs in; the runtime keeps none of its own.
+fn ensure_kept_here(harness: &str) -> Result<(), ApiError> {
+    if crate::person_agents::kept_with_account(harness) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            crate::person_agents::KEPT_WITH_ACCOUNT,
+            "on Quark Cloud this sign-in is kept with your account: connect it under Your agents",
+        ));
+    }
+    Ok(())
+}
+
 fn ensure_keychain(rt: &DaemonRuntime) -> Result<(), ApiError> {
     if !rt.capabilities.keychain {
         return Err(ApiError::new(
@@ -180,7 +194,7 @@ pub async fn get(
     responses(
         (status = 201, body = Account),
         (status = 400, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "The directory is already an account")
+        (status = 409, body = ErrorBody, description = "The directory is already an account; or, on a Quark Cluster, a token or key for an agent whose sign-in is kept with the person's account on Quark Cloud (`kept_with_account`)")
     )
 )]
 pub async fn create(
@@ -202,6 +216,9 @@ pub async fn create(
             Way::Subscription
         },
     )?;
+    if keyed || input.token.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        ensure_kept_here(input.harness.trim())?;
+    }
     if keyed {
         ensure_keychain(&rt)?;
     }
@@ -325,6 +342,7 @@ pub async fn set_key(
     ensure_keychain(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::ApiKey)?;
+    ensure_kept_here(&harness)?;
     let account = state.accounts.set_default_key(&id, &input.api_key).await?;
     let accounts = state.accounts.clone();
     tokio::spawn(async move {
@@ -386,6 +404,7 @@ pub async fn set_host_token(
     ensure_keychain(&rt)?;
     let harness = state.accounts.get(&id).await?.harness;
     ensure_allowed(&harness, crate::agent_policies::Way::Subscription)?;
+    ensure_kept_here(&harness)?;
     Ok(Json(
         state.accounts.set_host_token(&id, &input.token).await?,
     ))
@@ -799,6 +818,7 @@ mod tests {
             removing: false,
             host_token: None,
             token: false,
+            source: None,
             owner: owner.map(|u| AccountOwner {
                 user_id: u.into(),
                 name: u.into(),

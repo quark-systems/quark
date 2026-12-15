@@ -1792,6 +1792,152 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
     assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
 }
 
+/// A sign-in the owner kept in the runtime itself moves to their account on
+/// Quark Cloud: handed over once, after which the account keeps only the
+/// placeholder the edge swaps, with its id and pools as they were. One of a
+/// kind they already keep there is switched without being sent; anyone
+/// else's, and one Quark Cloud won't take, stay.
+#[tokio::test]
+async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
+    use quarkd::person_agents::{
+        move_kept, reconcile, MoveTo, Moved, OwnerAgents, OwnerRef, LABEL, PLACEHOLDER,
+    };
+    struct Cloud {
+        answer: Moved,
+        got: std::sync::Mutex<Vec<(String, String)>>,
+    }
+    #[async_trait::async_trait]
+    impl MoveTo for Cloud {
+        async fn move_owner_agent(&self, kind: &str, key: &str) -> anyhow::Result<Moved> {
+            self.got.lock().unwrap().push((kind.into(), key.into()));
+            Ok(self.answer)
+        }
+    }
+    let cloud = |answer| Cloud {
+        answer,
+        got: Default::default(),
+    };
+    let s = setup_with(&[
+        "CLAUDE_CONFIG_DIR",
+        "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
+        "QUARK_SECRET_BOB_API_KEY",
+        "BOBSHELL_API_KEY",
+        "BOB_TEAM_ID",
+    ]);
+    exe(&s.dir.path().join("bin/bob"), "echo 2.1.0");
+    exe(&s.dir.path().join("bin/claude"), "echo 2.0.0");
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let claude = id(&add(
+        &s,
+        json!({"harness": "claude-code", "label": "Mine", "token": "sk-ant-oat01-runtimeAAAA", "pools": ["team"]}),
+    )
+    .await);
+    let bob = id(&add(&s, json!({"harness": "bob", "api_key": "bob_ak_mine5678"})).await);
+    let someone_elses = id(&add(&s, json!({"harness": "bob", "api_key": "bob_ak_other999"})).await);
+    for (account, user) in [
+        (&claude, "usr_1"),
+        (&bob, "usr_1"),
+        (&someone_elses, "usr_2"),
+    ] {
+        s.accounts
+            .set_owner(
+                account,
+                quark_systems::AccountOwner {
+                    user_id: user.into(),
+                    name: user.into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let of = |kinds: &[&str]| OwnerAgents {
+        owner: Some(OwnerRef {
+            id: "usr_1".into(),
+            name: "Dana".into(),
+        }),
+        agents: kinds.iter().map(|k| k.to_string()).collect(),
+        trackers: Vec::new(),
+        cloud_accounts: Vec::new(),
+    };
+
+    let token_of = |id: &str| {
+        let (secrets, service) = (
+            s.secrets.clone(),
+            quarkd::credentials::service("account", id, "host-token"),
+        );
+        async move { quark_supervisor::Secrets::get(secrets.as_ref(), &service).await }
+    };
+
+    // Quark Cloud won't take it (an older one, or the org doesn't allow it):
+    // everything stays as it is.
+    let no = cloud(Moved::Refused);
+    let (agents, changes) = move_kept(&s.accounts, of(&[]), &no).await.unwrap();
+    assert!(
+        agents.agents.is_empty() && changes.is_empty(),
+        "{changes:?}"
+    );
+    assert_eq!(s.accounts.get(&claude).await.unwrap().label, "Mine");
+    assert_eq!(token_of(&claude).await.unwrap(), "sk-ant-oat01-runtimeAAAA");
+
+    // The owner already keeps Bob with their account: only Claude is sent.
+    let yes = cloud(Moved::Kept);
+    let (agents, changes) = move_kept(&s.accounts, of(&["bob"]), &yes).await.unwrap();
+    assert_eq!(
+        *yes.got.lock().unwrap(),
+        vec![("claude".to_string(), "sk-ant-oat01-runtimeAAAA".to_string())]
+    );
+    assert_eq!(agents.agents, vec!["bob", "claude"]);
+    assert_eq!(changes.len(), 3, "{changes:?}");
+    // Both are the account's sign-ins now, under the ids they had: the real
+    // token and key are gone from the runtime.
+    for id in [&claude, &bob] {
+        let a = s.accounts.get(id).await.unwrap();
+        assert!(a.label == LABEL && !a.removing, "{a:?}");
+    }
+    assert_eq!(s.accounts.get(&claude).await.unwrap().pools, vec!["team"]);
+    assert!(token_of(&claude).await.unwrap().starts_with(PLACEHOLDER));
+    let key =
+        quark_supervisor::Secrets::get(s.secrets.as_ref(), &quarkd::accounts::key_service(&bob))
+            .await
+            .unwrap();
+    assert!(key.starts_with(PLACEHOLDER), "{key}");
+    assert_ne!(s.accounts.get(&someone_elses).await.unwrap().label, LABEL);
+    // Keeping the owner's sign-ins then has nothing to add.
+    let changes = reconcile(&s.accounts, &agents, &[]).await.unwrap();
+    assert!(changes.is_empty(), "{changes:?}");
+
+    // Nothing is sent twice.
+    let again = cloud(Moved::Kept);
+    let (_, changes) = move_kept(&s.accounts, of(&["bob", "claude"]), &again)
+        .await
+        .unwrap();
+    assert!(again.got.lock().unwrap().is_empty() && changes.is_empty());
+
+    // A second key of theirs for an agent the account already signs in to
+    // goes, its pools passed on.
+    let second = id(&add(
+        &s,
+        json!({"harness": "bob", "api_key": "bob_ak_second22", "pools": ["extra"]}),
+    )
+    .await);
+    s.accounts
+        .set_owner(
+            &second,
+            quark_systems::AccountOwner {
+                user_id: "usr_1".into(),
+                name: "usr_1".into(),
+            },
+        )
+        .await
+        .unwrap();
+    move_kept(&s.accounts, of(&["bob", "claude"]), &again)
+        .await
+        .unwrap();
+    assert!(again.got.lock().unwrap().is_empty());
+    assert!(s.accounts.get(&second).await.is_err());
+    assert_eq!(s.accounts.get(&bob).await.unwrap().pools, vec!["extra"]);
+}
+
 /// A Project chooses one of the org's cloud accounts its owner may use; one
 /// the owner may no longer use shows as unavailable.
 #[tokio::test]

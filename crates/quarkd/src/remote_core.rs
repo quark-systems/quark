@@ -693,6 +693,17 @@ fn refused_of(
     out
 }
 
+#[async_trait::async_trait]
+impl crate::person_agents::MoveTo for Core {
+    async fn move_owner_agent(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> anyhow::Result<crate::person_agents::Moved> {
+        Core::move_owner_agent(self, kind, key).await
+    }
+}
+
 #[cfg(test)]
 mod refused_tests {
     use super::{refused_of, RefusedSignIn};
@@ -1002,6 +1013,51 @@ impl Core {
         Ok(res.error_for_status()?.json().await?)
     }
 
+    /// Hands a sign-in the owner kept in this runtime to their account on
+    /// Quark Cloud, which keeps it at the Quark Cluster's edge
+    /// ([`crate::person_agents::move_kept`]).
+    pub async fn move_owner_agent(
+        &self,
+        kind: &str,
+        key: &str,
+    ) -> anyhow::Result<crate::person_agents::Moved> {
+        use crate::person_agents::Moved;
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/owner-agents/{kind}",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .json(&serde_json::json!({ "key": key }))
+            .send()
+            .await?;
+        let status = res.status();
+        if status.is_success() {
+            return Ok(Moved::Kept);
+        }
+        let code = res
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v["error"]["code"].as_str().map(str::to_string));
+        match (status, code.as_deref()) {
+            (StatusCode::CONFLICT, Some("exists")) => Ok(Moved::Exists),
+            // No owner on Quark Cloud, not allowed by the org, a key it
+            // won't take, or an older Quark Cloud without the route.
+            (
+                StatusCode::CONFLICT
+                | StatusCode::FORBIDDEN
+                | StatusCode::BAD_REQUEST
+                | StatusCode::NOT_FOUND
+                | StatusCode::METHOD_NOT_ALLOWED,
+                _,
+            ) => Ok(Moved::Refused),
+            _ => anyhow::bail!("Quark Cloud answered {status}"),
+        }
+    }
+
     /// An hour's credentials for one of the org's cloud accounts, for this
     /// runtime's owner's workers: the container-credentials answer. `None`
     /// when Quark Cloud refuses (the owner may not use it, or AWS refused).
@@ -1146,7 +1202,29 @@ impl Core {
                     Ok(agents) => {
                         crate::person_agents::set_edge_trackers(agents.trackers.clone());
                         crate::person_agents::set_cloud_accounts(agents.cloud_accounts.clone());
+                        crate::person_agents::set_edge_owner(agents.owner.clone());
                         let policies = crate::agent_policies::all();
+                        // A sign-in the owner kept in this runtime, from
+                        // before sign-ins lived with their account, moves
+                        // there.
+                        let agents = match crate::person_agents::move_kept(
+                            &accounts,
+                            agents.clone(),
+                            self.as_ref(),
+                        )
+                        .await
+                        {
+                            Ok((a, changes)) => {
+                                for c in changes {
+                                    tracing::info!(change = %c, "owner's sign-in");
+                                }
+                                a
+                            }
+                            Err(e) => {
+                                tracing::warn!(error = %format!("{e:#}"), "could not move the runtime's sign-ins");
+                                agents
+                            }
+                        };
                         match crate::person_agents::reconcile(&accounts, &agents, &policies).await {
                             Ok(changes) => {
                                 for c in changes {

@@ -696,7 +696,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "AgentRow",
     when: "List a coding agent: on the org's Agents page, in a person's own agents, and in the app's Your agents. One row per agent, in a bordered list.",
-    contract: "harness (its id; the vendor's mark and name come from it), status (one line that says how it is connected, never any part of a key). mode admin: on, onToggle, methods and onMethodChange (the last checked method can't be unchecked; an unavailable one is disabled with its reason). mode person: state none, connected or broken, onConnect, onDisconnect. mode coming: dimmed with a badge.",
+    contract: "harness (its id; the vendor's mark and name come from it), status (one line that says how it is connected, never any part of a key). mode admin: on, onToggle, methods and onMethodChange (the last checked method can't be unchecked; an unavailable one is disabled with its reason). mode person: state none, connected, broken, or here (it works, but the sign-in is kept only in this runtime: the button saves it to the person's account), onConnect, onDisconnect. mode coming: dimmed with a badge.",
     example: () => <AgentRowExample />,
   },
   {

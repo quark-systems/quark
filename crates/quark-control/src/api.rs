@@ -171,6 +171,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
         .route("/v1/data-planes/{dp}/owner-agents", get(core_owner_agents))
         .route(
+            "/v1/data-planes/{dp}/owner-agents/{kind}",
+            post(core_move_owner_agent),
+        )
+        .route(
             "/v1/data-planes/{dp}/agent-policies",
             get(core_agent_policies),
         )
@@ -2279,8 +2283,15 @@ async fn set_my_agent(
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     person_agent_kind(&kind)?;
-    person_agent_allowed(&app, &who.sub, &kind).await?;
-    let key = r.key.trim();
+    keep_person_agent(&app, &who.sub, &kind, &r.key).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Keeps `key` as `user`'s sign-in of `kind`: the key at the Quark Cluster's
+/// edge, its last four characters here.
+async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiResult<()> {
+    person_agent_allowed(app, user, kind).await?;
+    let key = key.trim();
     if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
         return Err(ApiError::bad(
             "the key must be one word of 8 to 4096 characters",
@@ -2291,7 +2302,7 @@ async fn set_my_agent(
         .as_ref()
         .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
     clusters
-        .set_person_agent(&who.sub, &kind, Some(key), &app.db.runtimes_of(&who.sub, None).await?)
+        .set_person_agent(user, kind, Some(key), &app.db.runtimes_of(user, None).await?)
         .await
         .map_err(|e| {
             tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's sign-in");
@@ -2305,7 +2316,53 @@ async fn set_my_agent(
         .into_iter()
         .rev()
         .collect();
-    app.db.set_person_agent(&who.sub, &kind, &hint).await?;
+    app.db.set_person_agent(user, kind, &hint).await?;
+    Ok(())
+}
+
+/// A runtime hands over a sign-in its owner kept in it, from before sign-ins
+/// lived with the person's account: it becomes the owner's sign-in of that
+/// kind, as if they had saved it themselves, and the runtime then drops its
+/// copy. Never replaces one the owner already keeps (409 `exists`: the
+/// runtime drops its copy all the same). 409 `no_owner` for a runtime whose
+/// sign-ins Quark Cloud doesn't keep.
+async fn core_move_owner_agent(
+    State(app): St,
+    headers: HeaderMap,
+    Path((dp, kind)): Path<(String, String)>,
+    Json(r): Json<OrgAgentRequest>,
+) -> ApiResult<StatusCode> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    person_agent_kind(&kind)?;
+    let no_owner = || {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_owner",
+            "Quark Cloud keeps no sign-ins for this runtime",
+        )
+    };
+    let owner = d.created_by.as_deref().ok_or_else(no_owner)?;
+    if d.region != "cluster"
+        || app.clusters.is_none()
+        || app.db.role_in(&d.org_id, owner).await?.is_none()
+    {
+        return Err(no_owner());
+    }
+    if app
+        .db
+        .person_agents(owner)
+        .await?
+        .iter()
+        .any(|(k, _, _)| *k == kind)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "exists",
+            "the owner already keeps a sign-in of this kind",
+        ));
+    }
+    keep_person_agent(&app, owner, &kind, &r.key).await?;
+    tracing::info!(data_plane = %d.id, kind = %kind, "a runtime's sign-in moved to its owner's account");
     Ok(StatusCode::NO_CONTENT)
 }
 

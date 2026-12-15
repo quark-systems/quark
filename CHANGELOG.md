@@ -272,6 +272,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- On Quark Cloud, Your agents no longer says Connect for an agent that already works from a sign-in kept inside the
+  runtime by an earlier Quark. It shows as connected in this runtime and moving to your account. Under Advanced such
+  a token can be forgotten but no longer replaced there: sign-ins are kept with the person's Quark Cloud account.
 - Someone removed from an org who is invited back gets the runtime they kept with their own agent sign-ins in it again;
   before, the Quark Cluster's edge still treated it as nobody's.
 - When you answer a decision that stands in for a worker's question, the coordinator now hears about it as
@@ -331,6 +334,14 @@ page lists every merged pull request.
 
 ### Changed
 
+- A runtime on a Quark Cluster keeps no agent sign-in of its own any more. A token or key its owner kept in it for
+  Claude Code, Kiro CLI or IBM Bob moves to their Quark Cloud account by itself, within five minutes of the runtime
+  starting: the core hands it to Quark Cloud (`POST /v1/data-planes/{dp}/owner-agents/{kind}`, never replacing one
+  they already keep there: 409 `exists`), and the account in the runtime then keeps only the placeholder the edge
+  swaps, under the same id and pools, so running work and dispatch rules carry on. Adding a token or key account, a
+  default account's key or a host token for those agents there is refused (409 `kept_with_account`). Accounts in
+  `GET /v1/accounts` say where their secret is kept (`source`: `account` or `runtime`), and the owner's work starts
+  under the account's sign-in before any still kept in the runtime.
 - Projects in `GET /v1/orgs/{org}/projects` are an admin's all and a member's own, and each project's `owner` is now
   a user (`id`, `name`, `login`, `avatar_url`) rather than an id. A personal sign-in for an agent none of your orgs
   allows is refused (403 `agent_not_allowed`). Opening Quark Cloud goes to the console until the org is set up (for

@@ -3298,6 +3298,95 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_ne!(s, StatusCode::OK);
 
+    // A runtime hands over a sign-in its owner kept in it: it becomes the
+    // owner's, as if they had saved it. One they keep already is never
+    // replaced, and no runtime hands one to another's owner.
+    let hand = |core: String, dp: String, kind: &'static str, key: &'static str| {
+        let r = r.clone();
+        async move {
+            let (s, v, _) = call(
+                &r,
+                "POST",
+                &format!("/v1/data-planes/{dp}/owner-agents/{kind}"),
+                Some(&core),
+                Some(json!({"key": key})),
+            )
+            .await;
+            (s, v["error"]["code"].as_str().map(str::to_string))
+        }
+    };
+    assert_eq!(
+        hand(
+            bob_core.clone(),
+            bobs.clone(),
+            "claude",
+            "sk-ant-oat01-fromruntime"
+        )
+        .await,
+        (StatusCode::CONFLICT, Some("exists".into()))
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["hint"], "wxyz");
+    assert_eq!(
+        hand(
+            ada_core.clone(),
+            bobs.clone(),
+            "kiro",
+            "ksk_fromruntime1234"
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        hand(
+            ada_core.clone(),
+            adas.clone(),
+            "anthropic",
+            "ksk_fromruntime1234"
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        hand(ada_core.clone(), adas.clone(), "kiro", "short")
+            .await
+            .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        hand(
+            ada_core.clone(),
+            adas.clone(),
+            "kiro",
+            "ksk_fromruntime1234"
+        )
+        .await,
+        (StatusCode::NO_CONTENT, None)
+    );
+    assert_eq!(
+        cluster.people.lock().unwrap().last().unwrap(),
+        &(
+            ada_id.clone(),
+            "kiro".to_string(),
+            Some("ksk_fromruntime1234".to_string()),
+            vec![adas.clone()]
+        )
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(
+        (
+            v["agents"][0]["kind"].as_str(),
+            v["agents"][0]["hint"].as_str()
+        ),
+        (Some("kiro"), Some("1234")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("fromruntime"), "{v}");
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/kiro", Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
     // Each runtime reports its Quark projects; the org lists them by name,
     // each with its runtime and owner. A later beat replaces the list.
     let beat = |projects: Value| json!({"address": "https://core.test/x", "version": "0.4.1", "epoch": 1, "nodes": 0, "projects": projects});
