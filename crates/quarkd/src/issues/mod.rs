@@ -617,23 +617,27 @@ mod tests {
         };
         crate::person_agents::set_edge_trackers(vec![crate::person_agents::OwnerTracker {
             kind: "jira".into(),
-            site: Some("acme.atlassian.net".into()),
+            site: Some("edge-test-only.atlassian.net".into()),
             workspace: None,
             email: Some("bob@acme.test".into()),
         }]);
         let placeholder = Some(crate::person_agents::TRACKER_PLACEHOLDER.to_string());
         assert_eq!(
-            token("jira", Some("acme.atlassian.net")).token().await,
+            token("jira", Some("edge-test-only.atlassian.net"))
+                .token()
+                .await,
             placeholder
         );
         assert_eq!(
-            token("jira", Some("other.atlassian.net")).token().await,
+            token("jira", Some("edge-test-other.atlassian.net"))
+                .token()
+                .await,
             None
         );
         assert_eq!(token("linear", None).token().await, None);
         assert_eq!(
-            jira::host_of("https://Acme.atlassian.net/").as_deref(),
-            Some("acme.atlassian.net")
+            jira::host_of("https://Edge-Test-Only.atlassian.net/").as_deref(),
+            Some("edge-test-only.atlassian.net")
         );
         crate::person_agents::set_edge_trackers(Vec::new());
     }
