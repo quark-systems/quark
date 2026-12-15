@@ -12,6 +12,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use base64::engine::general_purpose::STANDARD as B64STD;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
 use http_body_util::BodyExt;
@@ -96,8 +97,39 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         idp,
         github: Arc::new(FakeGitHub),
         clusters: None,
+        sites: Arc::new(FakeSites),
     });
     Some(quark_control::router(app))
+}
+
+/// An org's tracker turned on or off at the edge: org, kind, host, runtimes.
+type TrackerCall = (String, String, Option<String>, Vec<String>);
+
+/// Jira sites: acme is one, down can't be reached, any other is no site.
+struct FakeSites;
+
+#[async_trait]
+impl quark_control::trackers::Sites for FakeSites {
+    async fn jira_site(&self, host: &str) -> anyhow::Result<bool> {
+        match host {
+            "acme.atlassian.net" => Ok(true),
+            "down.atlassian.net" => anyhow::bail!("timed out"),
+            _ => Ok(false),
+        }
+    }
+    async fn signs_in(
+        &self,
+        _kind: &str,
+        host: &str,
+        _email: Option<&str>,
+        token: &str,
+    ) -> anyhow::Result<bool> {
+        anyhow::ensure!(
+            host == "acme.atlassian.net" || host == "api.linear.app",
+            "asked {host}"
+        );
+        Ok(!token.starts_with("refused"))
+    }
 }
 
 async fn call(
@@ -742,6 +774,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
         clusters: None,
+        sites: Arc::new(FakeSites),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
     let res = app
@@ -1468,6 +1501,7 @@ struct EgressCluster {
     people: std::sync::Mutex<Vec<AgentCall>>,        // (user, kind, key, clusters)
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     reclaimed: std::sync::Mutex<Vec<(String, Vec<String>)>>,
+    trackers: std::sync::Mutex<Vec<TrackerCall>>,
 }
 
 #[async_trait]
@@ -1530,6 +1564,21 @@ impl quark_control::clusters::Clusters for EgressCluster {
             .push((user.into(), clusters.to_vec()));
         Ok(())
     }
+    async fn set_org_tracker(
+        &self,
+        org: &str,
+        kind: &str,
+        host: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        self.trackers.lock().unwrap().push((
+            org.into(),
+            kind.into(),
+            host.map(Into::into),
+            clusters.to_vec(),
+        ));
+        Ok(())
+    }
     async fn reclaim_runtimes(&self, user: &str, clusters: &[String]) -> anyhow::Result<()> {
         self.reclaimed
             .lock()
@@ -1587,6 +1636,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
     }));
     let who = person();
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
@@ -1944,6 +1994,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
     }));
     let who = person();
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
@@ -2890,6 +2941,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
         clusters: Some(Arc::new(EgressCluster::default())),
+        sites: Arc::new(FakeSites),
     }));
     let ann = sign_in(&r, &person()).await;
     let at = ann["access_token"].as_str().unwrap();
@@ -3021,6 +3073,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -3472,6 +3525,237 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_eq!(s, StatusCode::OK, "members read the org's agent policies");
 
+    // Issue trackers: the org turns Jira on at its own site, Bob signs in to it
+    // as himself, and his runtime's core is told so.
+    let trackers = format!("/v1/orgs/{org}/trackers");
+    let (_, v, _) = call(&r, "GET", &trackers, Some(bt), None).await;
+    assert_eq!(
+        (
+            v["trackers"][0]["kind"].as_str(),
+            v["trackers"][0]["on"].as_bool()
+        ),
+        (Some("jira"), Some(false)),
+        "{v}"
+    );
+    let jira = format!("{trackers}/jira");
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/trackers/jira",
+        Some(bt),
+        Some(json!({"email": "bob@acme.test", "token": "ATATT3xFfGF0abcd"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::FORBIDDEN, Some("tracker_off"))
+    );
+    let (s, _, _) = call(&r, "PUT", &jira, Some(bt), Some(json!({"site": "acme"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "members don't turn trackers on");
+    for (site, want, code) in [
+        ("nope", StatusCode::UNPROCESSABLE_ENTITY, "site_not_found"),
+        ("down", StatusCode::BAD_GATEWAY, "check_failed"),
+        ("acme.example.com", StatusCode::BAD_REQUEST, "bad_request"),
+    ] {
+        let (s, v, _) = call(&r, "PUT", &jira, Some(at), Some(json!({"site": site}))).await;
+        assert_eq!(
+            (s, v["error"]["code"].as_str()),
+            (want, Some(code)),
+            "{site}"
+        );
+    }
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("{jira}/check?site=nope.atlassian.net"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({"site": "nope.atlassian.net", "valid": true, "found": false})
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("{jira}/check?site=https://evil.com"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(v["valid"], false);
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &jira,
+        Some(at),
+        Some(json!({"site": "https://Acme.atlassian.net/jira/software"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["site"].as_str()),
+        (StatusCode::OK, Some("acme.atlassian.net")),
+        "{v}"
+    );
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("{trackers}/linear"),
+        Some(at),
+        Some(json!({"workspace": "https://linear.app/acme/team/QRK"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["workspace"].as_str()),
+        (StatusCode::OK, Some("acme")),
+        "{v}"
+    );
+    {
+        let sent = cluster.trackers.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            (
+                sent[0].1.as_str(),
+                sent[0].2.as_deref(),
+                sent[1].2.as_deref()
+            ),
+            ("jira", Some("acme.atlassian.net"), Some("api.linear.app"))
+        );
+        assert!(
+            sent[0].3.contains(&bobs) && sent[0].3.contains(&adas),
+            "{sent:?}"
+        );
+    }
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/trackers/jira",
+        Some(bt),
+        Some(json!({"token": "ATATT3xFfGF0abcd"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "Jira needs the account's email");
+    let sent = cluster.people.lock().unwrap().len();
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/trackers/jira",
+        Some(bt),
+        Some(json!({"email": "bob@acme.test", "token": "refused-token"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("refused"))
+    );
+    assert_eq!(
+        cluster.people.lock().unwrap().len(),
+        sent,
+        "a refused token never reaches the edge"
+    );
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/trackers/jira",
+        Some(bt),
+        Some(json!({"email": "bob@acme.test", "token": "ATATT3xFfGF0abcd"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        cluster.people.lock().unwrap().last().unwrap(),
+        &(
+            bob_id.clone(),
+            "jira".to_string(),
+            Some(B64STD.encode("bob@acme.test:ATATT3xFfGF0abcd")),
+            vec![bobs.clone()]
+        )
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/trackers", Some(bt), None).await;
+    assert_eq!(
+        (
+            v["trackers"][0]["kind"].as_str(),
+            v["trackers"][0]["hint"].as_str(),
+            v["trackers"][0]["email"].as_str()
+        ),
+        (Some("jira"), Some("abcd"), Some("bob@acme.test")),
+        "{v}"
+    );
+    assert_eq!(
+        v["trackers"][0]["orgs"][0]["site"], "acme.atlassian.net",
+        "{v}"
+    );
+    assert!(!v.to_string().contains("ATATT"), "{v}");
+    // His agents' list is his agents only.
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert!(
+        v["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["kind"] != "jira"),
+        "{v}"
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&bob_core),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["trackers"],
+        json!([{"kind": "jira", "site": "acme.atlassian.net", "email": "bob@acme.test"}]),
+        "{v}"
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{adas}/owner-agents"),
+        Some(&ada_core),
+        None,
+    )
+    .await;
+    assert_eq!(v["trackers"], json!([]), "{v}");
+    let (_, v, _) = call(&r, "GET", &trackers, Some(at), None).await;
+    assert_eq!(
+        (
+            v["trackers"][0]["on"].as_bool(),
+            v["trackers"][0]["connected"].as_i64(),
+            v["trackers"][0]["members"].as_i64()
+        ),
+        (Some(true), Some(1), Some(2)),
+        "{v}"
+    );
+    assert_eq!(
+        v["trackers"][0]["people"][0]["user"],
+        bob_id.as_str(),
+        "{v}"
+    );
+    let (_, v, _) = call(&r, "GET", &trackers, Some(bt), None).await;
+    assert!(
+        v["trackers"][0].get("people").is_none(),
+        "only admins see who: {v}"
+    );
+    // Off: the edge stops adding sign-ins, and his core is told.
+    let (s, _, _) = call(&r, "DELETE", &jira, Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(cluster.trackers.lock().unwrap().last().unwrap().2, None);
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&bob_core),
+        None,
+    )
+    .await;
+    assert_eq!(v["trackers"], json!([]), "{v}");
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/trackers/jira", Some(bt), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(cluster.people.lock().unwrap().last().unwrap().2, None);
+
     // His agent refuses his sign-in: it is broken until he saves it again.
     let rfc = &time::format_description::well_known::Rfc3339;
     let now = time::OffsetDateTime::now_utc().format(rfc).unwrap();
@@ -3536,7 +3820,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         None,
     )
     .await;
-    assert_eq!(v, json!({"owner": null, "agents": []}));
+    assert_eq!(v, json!({"owner": null, "agents": [], "trackers": []}));
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
         &r,

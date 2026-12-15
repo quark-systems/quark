@@ -175,6 +175,9 @@ func TestPersonAgentEgressRules(t *testing.T) {
 		"kiro":   {kiroHosts, "Authorization", "Bearer "},
 	}
 	for _, kind := range personAgentKinds {
+		if slices.Contains(trackerKinds, kind) {
+			continue // trackers_test.go
+		}
 		for _, persona := range []string{coreTemplate, workerTemplate} {
 			pol, err := p.egressPolicy(ref, persona, egressOptions{PersonAgents: []string{kind}})
 			if err != nil {

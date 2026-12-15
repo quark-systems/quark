@@ -26,6 +26,8 @@ configMapGenerator:
       - ../../workspaces/egress-rules-person-agent-bob.yaml
       - ../../workspaces/egress-rules-person-agent-claude.yaml
       - ../../workspaces/egress-rules-person-agent-kiro.yaml
+      - ../../workspaces/egress-rules-person-tracker-jira.yaml
+      - ../../workspaces/egress-rules-person-tracker-linear.yaml
       # The dashboard's "what's new" (services/workspace-gateway/changelog.go).
       - ../../workspaces/changelog.yaml
       - ../../workspaces/image-versions.yaml

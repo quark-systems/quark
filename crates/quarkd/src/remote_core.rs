@@ -777,6 +777,8 @@ pub struct ProjectSummary {
     pub agents: Vec<String>,
     /// Its repositories: `owner/name` for GitHub, else their names.
     pub repositories: Vec<String>,
+    /// Its issue tracker: `beads`, `github`, `jira` or `linear`.
+    pub tracker: &'static str,
 }
 
 impl ProjectSummary {
@@ -792,6 +794,7 @@ impl ProjectSummary {
             last_active: p.updated_at.clone(),
             agents: p.agent_config.iter().map(|a| a.harness.clone()).collect(),
             repositories: p.repos.iter().map(repository_name).collect(),
+            tracker: "beads",
         }
     }
 }
@@ -882,6 +885,14 @@ fn project_summaries(s: &crate::store::Store) -> anyhow::Result<Vec<ProjectSumma
                 if !v.last_activity.is_empty() {
                     out.last_active = v.last_activity.clone();
                 }
+            }
+            if let Ok(t) = s.issue_tracking(&p.id) {
+                out.tracker = match t.provider {
+                    quark_systems::IssueProviderKind::Builtin => "beads",
+                    quark_systems::IssueProviderKind::Github => "github",
+                    quark_systems::IssueProviderKind::Jira => "jira",
+                    quark_systems::IssueProviderKind::Linear => "linear",
+                };
             }
             for t in tasks.iter().filter(|t| t.project_id == p.id) {
                 if let Some(h) = &t.harness {
@@ -1107,6 +1118,7 @@ impl Core {
                 // runtime's requests. A failed ask changes nothing.
                 match self.owner_agents().await {
                     Ok(agents) => {
+                        crate::person_agents::set_edge_trackers(agents.trackers.clone());
                         let policies = crate::agent_policies::all();
                         match crate::person_agents::reconcile(&accounts, &agents, &policies).await {
                             Ok(changes) => {

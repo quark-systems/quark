@@ -51,6 +51,17 @@ pub const AUTHORSHIP_PROPERTY: &str = "quark.authorship";
 type Listings = HashMap<String, (Instant, Vec<Issue>)>;
 static LISTED: LazyLock<Mutex<Listings>> = LazyLock::new(Default::default);
 
+/// A Jira site's host from its URL (`https://acme.atlassian.net/`), lowercased.
+pub fn host_of(site: &str) -> Option<String> {
+    let s = site.trim().to_ascii_lowercase();
+    let s = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(&s);
+    let host = s.split(['/', '?', '#']).next().unwrap_or_default();
+    (!host.is_empty()).then(|| host.to_string())
+}
+
 pub struct JiraIssues {
     site: String,
     project: String,

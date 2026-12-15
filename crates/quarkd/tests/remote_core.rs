@@ -421,6 +421,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         last_active: "2026-12-14T01:00:00Z".into(),
         agents: vec!["claude-code".into()],
         repositories: vec!["acme/app".into(), "tool".into()],
+        tracker: "jira",
     };
     let refused = remote_core::RefusedSignIn {
         kind: "claude",
@@ -438,6 +439,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
     assert_eq!(beat["projects"][0]["repos"], 2);
     assert_eq!(beat["projects"][0]["activity"], "needs_you");
     assert_eq!(beat["projects"][0]["repositories"][0], "acme/app");
+    assert_eq!(beat["projects"][0]["tracker"], "jira");
     assert_eq!(beat["epoch"], 1);
     assert_eq!(beat["nodes"], 2);
     assert_eq!(

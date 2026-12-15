@@ -313,6 +313,7 @@ async fn main() -> anyhow::Result<()> {
         idp,
         github,
         clusters,
+        sites: Arc::new(quark_control::trackers::AtlassianSites::new()?),
     });
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

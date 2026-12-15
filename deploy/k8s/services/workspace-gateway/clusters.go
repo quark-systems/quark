@@ -46,6 +46,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -464,7 +465,14 @@ func (c *clusters) coreEgress(ctx context.Context, dp string) (egressOptions, er
 	if err != nil {
 		return egressOptions{}, err
 	}
-	return egressOptions{ClusterGitHub: c.githubEgress, OrgAgents: withoutOverlap(agents, people), PersonAgents: people}, nil
+	trackers, err := c.clusterTrackers(ctx, dp, people)
+	if err != nil {
+		return egressOptions{}, err
+	}
+	// A tracker sign-in has no rules of its own: the org's tracker says where it goes.
+	signIns := slices.DeleteFunc(slices.Clone(people), func(k string) bool { return slices.Contains(trackerKinds, k) })
+	return egressOptions{ClusterGitHub: c.githubEgress, OrgAgents: withoutOverlap(agents, signIns), PersonAgents: signIns,
+		Trackers: trackers}, nil
 }
 
 // syncEgress gives a running core the egress policy this gateway makes, once per Cluster per gateway start: a core

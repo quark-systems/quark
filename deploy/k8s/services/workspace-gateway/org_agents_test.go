@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -11,14 +12,29 @@ import (
 
 // memOrgAgents is orgAgentStore in memory.
 type memOrgAgents struct {
-	orgs   map[string]string            // dp -> org
-	agents map[string]map[string]string // org -> kind -> key
+	orgs     map[string]string            // dp -> org
+	agents   map[string]map[string]string // org -> kind -> key
+	trackers map[string]map[string]string // org -> kind -> host
 }
 
 func newMemOrgAgents() *memOrgAgents {
-	return &memOrgAgents{orgs: map[string]string{}, agents: map[string]map[string]string{}}
+	return &memOrgAgents{orgs: map[string]string{}, agents: map[string]map[string]string{}, trackers: map[string]map[string]string{}}
 }
 
+func (m *memOrgAgents) SetTracker(_ context.Context, org, kind, host string) error {
+	if host == "" {
+		delete(m.trackers[org], kind)
+		return nil
+	}
+	if m.trackers[org] == nil {
+		m.trackers[org] = map[string]string{}
+	}
+	m.trackers[org][kind] = host
+	return nil
+}
+func (m *memOrgAgents) Trackers(_ context.Context, org string) (map[string]string, error) {
+	return maps.Clone(m.trackers[org]), nil
+}
 func (m *memOrgAgents) SetClusterOrg(_ context.Context, dp, org string) error {
 	m.orgs[dp] = org
 	return nil

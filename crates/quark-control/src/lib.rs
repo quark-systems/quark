@@ -13,6 +13,7 @@ pub mod github;
 pub mod idp;
 pub mod pages;
 pub mod secret;
+pub mod trackers;
 pub mod web;
 
 use std::sync::Arc;
@@ -49,6 +50,8 @@ pub struct App {
     /// The Quark Cluster that makes Clusters for Quark Cloud (workspace-gateway's
     /// cluster API); none: Clusters are deployed by hand and register with a code.
     pub clusters: Option<Arc<dyn clusters::Clusters>>,
+    /// Checks the Jira sites orgs point their trackers at.
+    pub sites: Arc<dyn trackers::Sites>,
 }
 
 impl App {
