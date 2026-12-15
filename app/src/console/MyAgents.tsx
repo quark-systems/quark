@@ -5,7 +5,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AGENTS } from "../agentCatalog";
 import { AgentRow, Banner, CopyField, Dialog, EmptyState, SecretField, Spinner, useToast } from "../ui";
-import { api, ApiError, type AgentPolicy, type MyAgent } from "./api";
+import { api, type AgentPolicy, type MyAgent } from "./api";
 import { policyFor, PROJECT_AGENTS } from "./Agents";
 
 /** What a person stores for each agent (quark-control PERSON_AGENT_KINDS), and how they get it. */
@@ -29,7 +29,17 @@ export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | unde
   return allowed ? `Use your own ${a.what}` : `${org ?? "This org"} doesn't allow it`;
 }
 
-export function MyAgents({ policies, org, onChange, testid = "my-agents" }: {
+/** Where a person's agents are kept: Quark Cloud's `/v1/me/agents`, reached from the console or from the Quark app. */
+export interface MyAgentsClient {
+  myAgents: () => Promise<{ agents: MyAgent[]; ready: boolean }>;
+  setMyAgent: (kind: string, key: string) => Promise<unknown>;
+  removeMyAgent: (kind: string) => Promise<unknown>;
+}
+
+/** Quark Cloud's `error.code` on a refusal, however the client carried it. */
+const codeOf = (e: unknown): string | null => (e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : null);
+
+export function MyAgents({ policies, org, onChange, testid = "my-agents", client = api }: {
   /** The org's choices, to leave out what it doesn't allow. Without them every agent is listed. */
   policies?: AgentPolicy[];
   /** The org those choices are for. */
@@ -37,6 +47,8 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents" }: {
   /** After connecting or disconnecting. */
   onChange?: (agents: MyAgent[]) => void;
   testid?: string;
+  /** The console's own calls unless the Quark app passes its own. */
+  client?: MyAgentsClient;
 }) {
   const toast = useToast();
   const [mine, setMine] = useState<{ agents: MyAgent[]; ready: boolean } | null>(null);
@@ -44,8 +56,8 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents" }: {
   const [connecting, setConnecting] = useState<(typeof MY_AGENTS)[number] | null>(null);
   const [leaving, setLeaving] = useState<(typeof MY_AGENTS)[number] | null>(null);
   const load = useCallback(async () => {
-    try { const m = await api.myAgents(); setMine(m); setErr(null); return m.agents; } catch (e) { setErr(e instanceof Error ? e.message : String(e)); return null; }
-  }, []);
+    try { const m = await client.myAgents(); setMine(m); setErr(null); return m.agents; } catch (e) { setErr(e instanceof Error ? e.message : String(e)); return null; }
+  }, [client]);
   useEffect(() => { void load(); }, [load]);
 
   if (err && !mine) return <Banner tone="danger" title="Your agents didn't load.">{err}</Banner>;
@@ -69,17 +81,17 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents" }: {
         })}
         {rows.length === 0 && <EmptyState title="No agents are allowed yet">{org ? `An admin of ${org} chooses which agents are allowed.` : "An admin chooses which agents are allowed."}</EmptyState>}
       </div>
-      {connecting && <ConnectAgent agent={connecting} onClose={() => setConnecting(null)} connected={changed} />}
+      {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} />}
       <Dialog open={!!leaving} onOpenChange={(o) => { if (!o) setLeaving(null); }} danger testid="disconnect-agent"
         title={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}?`} keep="Keep it connected" action={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}`} running="Disconnecting…"
         consequences={leaving ? ["Agents working with it now stop at their next step.", `Your projects cannot start new work with ${nameOf(leaving.harness)} until you connect again.`, "Quark deletes the stored sign-in."] : undefined}
-        onAction={async () => { if (!leaving) return; await api.removeMyAgent(leaving.kind); await changed(); toast(`${nameOf(leaving.harness)} is disconnected`); }} />
+        onAction={async () => { if (!leaving) return; await client.removeMyAgent(leaving.kind); await changed(); toast(`${nameOf(leaving.harness)} is disconnected`); }} />
     </>
   );
 }
 
 /** Connect one agent: paste, check, done. The same dialog reconnects one that stopped working. */
-function ConnectAgent({ agent, onClose, connected }: { agent: (typeof MY_AGENTS)[number]; onClose: () => void; connected: () => Promise<void> }) {
+function ConnectAgent({ agent, client, onClose, connected }: { agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void> }) {
   const name = nameOf(agent.harness);
   const [secret, setSecret] = useState("");
   const [state, setState] = useState<"idle" | "checking" | "error">("idle");
@@ -95,10 +107,10 @@ function ConnectAgent({ agent, onClose, connected }: { agent: (typeof MY_AGENTS)
   const send = async () => {
     setState("checking"); setRefused(null);
     try {
-      await api.setMyAgent(agent.kind, secret.trim());
+      await client.setMyAgent(agent.kind, secret.trim());
     } catch (e) {
       // Refused: say why beside the field and keep what was pasted out of sight until it is cleared or replaced.
-      const code = e instanceof ApiError ? e.code : null;
+      const code = codeOf(e);
       setRefused(code === "token_refused"
         ? `${agent.vendor} didn't accept this ${agent.command ? "token" : "key"}. It may have expired or been copied in part. ${agent.command ? "Run the command again and paste the new one." : "Make a new one and paste it."}`
         : code === "agent_not_allowed" ? `Your org doesn't allow ${name}, so it can't be connected.`
@@ -112,7 +124,7 @@ function ConnectAgent({ agent, onClose, connected }: { agent: (typeof MY_AGENTS)
   };
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="connect-agent" title={`Connect ${name}`} keep="Cancel"
-      action={state === "error" ? "Try again" : `Connect ${name}`} running={`Checking with ${agent.vendor}…`} canAct={secret.trim().length > 0} onAction={send}>
+      action={state === "error" ? "Try again" : `Connect ${name}`} running="Saving…" canAct={secret.trim().length > 0} onAction={send}>
       <p className="m-0 text-dim">Quark uses your own {agent.what} for your projects. It is stored sealed, and only your projects can use it.</p>
       {agent.command && (
         <div className="flex flex-col gap-1.5">

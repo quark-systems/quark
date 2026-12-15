@@ -17,19 +17,27 @@ import { isPaused, loadAccounts, setAccounts, useCapabilities, useStore } from "
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
 import { KeptToken } from "../components/KeptToken";
-import { ConnectAgent } from "./ConnectAgent";
-import { onCluster } from "../cloud";
+import { MyAgents } from "../console/MyAgents";
+import { cloud, onCluster } from "../cloud";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 
-/** On a Quark Cluster, Connect an agent with the org's agent policies. */
-function ClusterConnect({ harnesses, accounts, keychain }: { harnesses: HarnessInfo[]; accounts: Account[]; keychain: boolean }) {
-  const [policies, setPolicies] = useState<AgentPolicy[]>([]);
+/**
+ * On Quark Cloud, the person's agents: the same list as the console's Your account, kept by Quark Cloud.
+ * Their projects pick a change up within five minutes.
+ */
+function CloudAgents() {
+  const [policies, setPolicies] = useState<AgentPolicy[] | undefined>(undefined);
   useEffect(() => {
     let live = true;
     void api.agentPolicies().then((p) => { if (live) setPolicies(p); });
     return () => { live = false; };
   }, []);
-  return <ConnectAgent harnesses={harnesses} accounts={accounts} policies={policies} keychain={keychain} />;
+  return (
+    <section className="flex flex-col gap-2" data-testid="cloud-agents">
+      <MyAgents client={cloud} policies={policies} onChange={() => { void loadAccounts().catch(() => {}); }} />
+      <p className="m-0 text-s text-dim">You connect each agent once, with your own account. Your projects pick up a change within five minutes.</p>
+    </section>
+  );
 }
 
 export function Accounts() {
@@ -67,23 +75,8 @@ export function Accounts() {
     try { await loadAccounts(true); } catch (e) { setErr(errText(e)); } finally { setRefreshing(false); }
   };
 
-  return (
+  const lists = (
     <>
-      <div className="header">
-        <h1>Accounts</h1>
-        <span className="faint">Harness logins, pools and quota</span>
-        <span className="spacer" />
-        <button className="btn" onClick={refresh} disabled={refreshing || available === false}>
-          {refreshing ? "Reading quota…" : "Refresh quota"}
-        </button>
-      </div>
-      <div className="screen scroll">
-        {available === false ? (
-          <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
-        ) : (
-          <div className="accounts">
-            {onCluster() && <ClusterConnect harnesses={harnesses} accounts={accounts} keychain={caps.keychain} />}
-            {err && <div className="form-error">{err}</div>}
             {groups.map((g) => (
               <section key={g.harness} className="account-group" data-testid={`accounts-${g.harness}`}>
                 <h2>{g.name} <span className="count faint">{g.accounts.length}</span></h2>
@@ -94,7 +87,7 @@ export function Accounts() {
                   );
                 })()}
                 {g.accounts.map((a) => (
-                  <AccountRow key={a.id} account={a} onError={setErr}
+                  <AccountRow key={a.id} cloud={onCluster()} account={a} onError={setErr}
                     keyEnv={harnesses.find((h) => h.id === a.harness)?.key_env ?? null}
                     harness={harnesses.find((h) => h.id === a.harness)}
                     keychainEnabled={caps.keychain} />
@@ -104,10 +97,39 @@ export function Accounts() {
             {!groups.length && (
               <div className="empty">
                 {available === null ? (connected ? "Loading…" : <WaitingForQuark cluster={onCluster()} />)
-                  : onCluster() ? "You haven't connected an agent here yet."
+                  : onCluster() ? null
                   : "No harness is installed."}
               </div>
             )}
+    </>
+  );
+
+  return (
+    <>
+      <div className="header">
+        <h1>{onCluster() ? "Your agents" : "Accounts"}</h1>
+        <span className="faint">{onCluster() ? "The coding agents your projects use, signed in as you" : "Harness logins, pools and quota"}</span>
+        <span className="spacer" />
+        <button className="btn" onClick={refresh} disabled={refreshing || available === false}>
+          {refreshing ? "Reading quota…" : "Refresh quota"}
+        </button>
+      </div>
+      <div className="screen scroll">
+        {available === false ? (
+          <Unavailable what="Accounts" endpoint="GET /v1/accounts" />
+        ) : (
+          <div className="accounts">
+            {onCluster() && <CloudAgents />}
+            {err && <div className="form-error">{err}</div>}
+            {onCluster() ? (
+              // Quota, pools and worker hosts work as before; adding and removing happens above.
+              groups.length > 0 && (
+                <details className="accounts-advanced" data-testid="accounts-advanced">
+                  <summary>Advanced: quota, pools and worker hosts</summary>
+                  <div className="accounts-advanced-body">{lists}</div>
+                </details>
+              )
+            ) : lists}
             {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
           </div>
         )}
@@ -116,8 +138,10 @@ export function Accounts() {
   );
 }
 
-function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
+function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, cloud: onCloud = false }: {
   account: Account; onError: (e: string | null) => void;
+  /** On Quark Cloud the sign-in itself is kept by Quark Cloud: no key or removal here. */
+  cloud?: boolean;
   /** The harness's API key variable, when it signs in with keys. */
   keyEnv: string | null;
   harness?: HarnessInfo;
@@ -260,7 +284,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
       </div>
       <div className="account-actions">
         <span className="faint">{a.active_tasks} running</span>
-        {keyable && !keying && (a.api_key ? (
+        {keyable && !onCloud && !keying && (a.api_key ? (
           <button className="btn small" onClick={forgetKey} disabled={busy} data-testid="forget-key"
             title={`Sign in from quarkd's own environment (${keyEnv} or the harness's login) again`}>
             Forget key
@@ -280,7 +304,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled }: {
             <button className="btn small" type="button" onClick={() => { setKeying(false); setKey(""); }}>Cancel</button>
           </form>
         )}
-        {!a.default && !a.removing && (
+        {!a.default && !a.removing && !onCloud && (
           <button className="btn small" onClick={() => setChange("remove")} disabled={busy || change !== null}
             aria-label={`Remove ${a.label}`}>
             Remove
