@@ -81,10 +81,14 @@ pub trait HostPlace: Send + Sync {
     ) -> Result<Option<bool>>;
 }
 
+const AWS_CREDENTIALS_URI: &str = "AWS_CONTAINER_CREDENTIALS_FULL_URI";
+const AWS_CREDENTIALS_TOKEN: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
+
 /// A launch's environment as a worker host needs it: an account's config
 /// directory is this machine's, so it is dropped, references left for
 /// worker hosts (`QUARK_HOST_SECRET_<VAR>`, such as the account's host
-/// token) become ordinary ones, and the host's variables are added.
+/// token) become ordinary ones, AWS credentials served on this machine's
+/// loopback are dropped, and the host's variables are added.
 pub fn host_env(
     env: &mut BTreeMap<String, String>,
     manifest: &HarnessManifest,
@@ -92,6 +96,14 @@ pub fn host_env(
 ) {
     if let Some(var) = manifest.account.as_ref().and_then(|a| a.env.as_ref()) {
         env.remove(var);
+    }
+    // Credentials served on this machine's loopback aren't on the host's.
+    if env
+        .get(AWS_CREDENTIALS_URI)
+        .is_some_and(|u| u.starts_with("http://127.0.0.1"))
+    {
+        env.remove(AWS_CREDENTIALS_URI);
+        env.remove(AWS_CREDENTIALS_TOKEN);
     }
     let for_hosts: Vec<String> = env
         .keys()
@@ -181,6 +193,20 @@ mod tests {
             "keychain:quark/accounts/a/host-token"
         );
         assert!(!env.keys().any(|k| k.starts_with("QUARK_HOST_SECRET_")));
+    }
+
+    #[test]
+    fn a_host_launch_drops_credentials_served_on_this_machines_loopback() {
+        let m = &quark_harness::builtin()[0];
+        let mut env = BTreeMap::from([
+            (
+                AWS_CREDENTIALS_URI.to_string(),
+                "http://127.0.0.1:4242/aws/p1".to_string(),
+            ),
+            (AWS_CREDENTIALS_TOKEN.to_string(), "t".to_string()),
+        ]);
+        host_env(&mut env, m, BTreeMap::new());
+        assert!(env.is_empty(), "{env:?}");
     }
 
     #[test]

@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- A Project on a Quark Cluster chooses one of its org's cloud accounts its owner may use
+  (`GET|PUT /v1/projects/{id}/cloud-account`), and its agents get AWS credentials for it: the core serves them on
+  loopback (`AWS_CONTAINER_CREDENTIALS_FULL_URI`, with a token for that Project only), an hour at a time from Quark
+  Cloud, kept until 15 minutes before they expire. Workers on worker hosts don't get them yet.
 - AWS accounts for an org on Quark Cloud, with no keys kept. An admin creates a role in the org's account that trusts
   the Quark Cluster's own AWS identity with the org's external id (`GET /v1/orgs/{org}/aws/setup` gives the trust
   policy), and adds it (`/v1/orgs/{org}/cloud-accounts`, checked by assuming it), for everyone or only people chosen.

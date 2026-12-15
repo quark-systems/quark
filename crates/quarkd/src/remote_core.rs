@@ -1002,6 +1002,32 @@ impl Core {
         Ok(res.error_for_status()?.json().await?)
     }
 
+    /// An hour's credentials for one of the org's cloud accounts, for this
+    /// runtime's owner's workers: the container-credentials answer. `None`
+    /// when Quark Cloud refuses (the owner may not use it, or AWS refused).
+    pub async fn cloud_credentials(
+        &self,
+        account: &str,
+    ) -> anyhow::Result<Option<serde_json::Value>> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/cloud-accounts/{account}/credentials",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        match res.status() {
+            s if s.is_success() => Ok(Some(res.json().await?)),
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND | StatusCode::UNPROCESSABLE_ENTITY => {
+                Ok(None)
+            }
+            s => anyhow::bail!("Quark Cloud answered {s}"),
+        }
+    }
+
     /// The org's agent policies ([`crate::agent_policies`]); none from an
     /// older Quark Cloud.
     pub async fn agent_policies(
@@ -1119,6 +1145,7 @@ impl Core {
                 match self.owner_agents().await {
                     Ok(agents) => {
                         crate::person_agents::set_edge_trackers(agents.trackers.clone());
+                        crate::person_agents::set_cloud_accounts(agents.cloud_accounts.clone());
                         let policies = crate::agent_policies::all();
                         match crate::person_agents::reconcile(&accounts, &agents, &policies).await {
                             Ok(changes) => {

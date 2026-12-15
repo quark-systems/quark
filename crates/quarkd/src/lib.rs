@@ -16,6 +16,7 @@ pub mod chat;
 pub mod classifier;
 pub mod clear;
 pub mod clone_sync;
+pub mod cloud_credentials;
 pub mod cluster_machines;
 pub mod comment_threads;
 pub mod compaction;
@@ -277,6 +278,18 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                     .context("starting as a data-plane core")?;
             Some((Arc::new(core), http))
         }
+        None => None,
+    };
+    // A core's Projects' agents get AWS credentials for the account each
+    // chose: known before recovery or dispatch starts any agent.
+    let cloud = match &core {
+        Some((c, _)) => match cloud_credentials::prepare(&config.home, store.clone(), c.clone()) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                tracing::warn!(error = %format!("{e:#}"), "no AWS credentials for Projects' workers");
+                None
+            }
+        },
         None => None,
     };
     // Workers may also run on the hosts in `<home>/hosts.yaml`.
@@ -679,6 +692,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             )
         };
         remote_tasks.push(core.clone().spawn_heartbeats(state.store.clone()));
+        if let Some(c) = &cloud {
+            match cloud_credentials::serve(c.clone()).await {
+                Ok(t) => remote_tasks.push(t),
+                Err(e) => {
+                    tracing::warn!(error = %format!("{e:#}"), "no AWS credentials for Projects' workers")
+                }
+            }
+        }
         remote_tasks.push(
             core.clone()
                 .spawn_github(Arc::new(secrets::default_store())),

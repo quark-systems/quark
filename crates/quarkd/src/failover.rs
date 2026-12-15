@@ -249,7 +249,7 @@ impl Failover {
             model: None,
             effort: None,
             note,
-            account_env: lease.env.clone(),
+            account_env: with_cloud(&ws.project_id, lease.env.clone()),
         };
         self.engine.control(ws, engine_id, &action).await
     }
@@ -356,4 +356,11 @@ where
     tokio::task::spawn_blocking(f)
         .await
         .map_err(|e| StoreError::Invalid(e.to_string()))?
+}
+
+/// `env` and the AWS credentials of the Project's cloud account, if it chose
+/// one: a relaunch's environment replaces the one it started with.
+fn with_cloud(project: &str, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
+    env.extend(crate::cloud_credentials::env_for(project));
+    env
 }

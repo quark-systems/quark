@@ -744,8 +744,14 @@ impl RecordingSpawner {
 
 #[async_trait]
 impl Spawner for RecordingSpawner {
-    async fn spawn(&self, host: &HostId, request: SpawnRequest) -> quark_core::Result<()> {
+    async fn spawn(&self, host: &HostId, mut request: SpawnRequest) -> quark_core::Result<()> {
         let key = (request.project.clone(), request.task.clone());
+        // The Project's cloud account (on a worker host the supervisor drops
+        // it: this core's loopback isn't that host's).
+        request
+            .assignment
+            .env
+            .extend(crate::cloud_credentials::env_for(request.project.as_str()));
         let res = self.inner.spawn(host, request).await;
         if let Err(e) = &res {
             self.failures

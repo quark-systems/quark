@@ -4689,6 +4689,104 @@
         }
       }
     },
+    "/v1/projects/{id}/cloud-account": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's cloud account.",
+        "operationId": "get_cloud_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCloudAccount"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Choose the Project's cloud account. Agents started from now on get an\nhour's credentials for it at a time; running ones keep what they started\nwith.",
+        "operationId": "put_cloud_account",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChooseCloudAccount"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectCloudAccount"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "`not_allowed`: not an account the owner may use",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/credentials": {
       "get": {
         "tags": [
@@ -12448,6 +12546,18 @@
           "none"
         ]
       },
+      "ChooseCloudAccount": {
+        "type": "object",
+        "description": "Choose the Project's cloud account; null takes it away.",
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "ClearTask": {
         "type": "object",
         "description": "How to clear one finished worker.",
@@ -17888,6 +17998,31 @@
           }
         }
       },
+      "OwnerCloudAccount": {
+        "type": "object",
+        "description": "One of the org's cloud accounts the runtime's owner may use: a Project of\ntheirs may choose it, and its workers then get an hour's credentials.",
+        "required": [
+          "id",
+          "name",
+          "account",
+          "provider"
+        ],
+        "properties": {
+          "account": {
+            "type": "string",
+            "description": "The AWS account id."
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "provider": {
+            "type": "string"
+          }
+        }
+      },
       "Persona": {
         "type": "object",
         "description": "One persona pack, as the app needs it. Prompt fragments stay in the\ndaemon.",
@@ -18441,6 +18576,34 @@
             "items": {
               "$ref": "#/components/schemas/TriggerRule"
             }
+          }
+        }
+      },
+      "ProjectCloudAccount": {
+        "type": "object",
+        "description": "The Project's cloud account and the ones it may choose.",
+        "required": [
+          "accounts",
+          "unavailable"
+        ],
+        "properties": {
+          "account": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The chosen account's id; null when none is."
+          },
+          "accounts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/OwnerCloudAccount"
+            },
+            "description": "The org's accounts the Project's owner may use. Empty off a Quark\nCluster, or where the org has none."
+          },
+          "unavailable": {
+            "type": "boolean",
+            "description": "The chosen account is no longer one the owner may use: its agents get\nno credentials until another is chosen."
           }
         }
       },

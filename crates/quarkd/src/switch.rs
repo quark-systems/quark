@@ -264,6 +264,7 @@ impl Switches {
             .map_err(|e| format!("choosing an account: {e}"))?;
         env.push(crate::beads::agent_env(&self.home, &project.id));
         env.extend(crate::credentials::git_env(&self.store, &project.id));
+        env.extend(crate::cloud_credentials::env_for(&project.id));
         if s.kind == SwitchKind::Resume {
             match self
                 .engine
