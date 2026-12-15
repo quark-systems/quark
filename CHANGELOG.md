@@ -22,6 +22,9 @@ page lists every merged pull request.
   it is checked again. `QUARK_CONTROL_AWS_PRINCIPAL` names the role; the gateway's role may assume orgs' roles with a
   `quark-org_*` external id.
 
+- AWS accounts in the console. An admin adds an account on Connections by creating a role Quark may assume, which
+  is checked as its ARN is typed, and chooses who may use it. Agents get short-lived access and no key is stored.
+  An account AWS starts refusing says what to fix, and Your account lists the accounts your orgs let you use.
 - Jira and Linear as an org's issue trackers on Quark Cloud. An admin turns Jira on with the org's site (checked to be a
   Jira Cloud site) or Linear with its workspace (`GET/PUT/DELETE /v1/orgs/{org}/trackers[/{kind}]`,
   `GET .../trackers/jira/check?site=`), and each person signs in as themselves on Your account

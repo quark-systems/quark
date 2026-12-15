@@ -7,6 +7,7 @@ import { api, ApiError, currentSession, ownerId, type CloudOrg, type CloudUser, 
 import { GitHubMark } from "./Connections";
 import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
 import { MyTrackers } from "./Trackers";
+import { MyCloudAccounts } from "./CloudAccounts";
 import { MyAgents } from "./MyAgents";
 import { ROLE_WORD, shownRole } from "./People";
 
@@ -98,6 +99,7 @@ export function Account({ user, orgs, open, changed, createOrg }: {
             <StatePill state="done" label="Connected" />
           </div>
           <MyTrackers />
+          <MyCloudAccounts />
         </div>
       </section>
 
