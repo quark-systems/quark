@@ -37,6 +37,7 @@ const (
 type wake struct {
 	started, ended time.Time
 	err            error
+	failingSince   time.Time // when the run of failed wakes this one belongs to began; zero while none failed
 }
 
 // bareUpstream: the router or Quark answered 502/503/504 with no body, which a browser shows as a blank error page.
@@ -89,7 +90,7 @@ func (g *gateway) check(ctx context.Context, ref actorRef, mayWake bool) (ok, as
 		// None yet, or the last one failed a while ago: start one. Its error stays on the page until it ends.
 		if state == ateapi.ActorState_ACTOR_STATE_SUSPENDED {
 			if w, ok := g.wakes[ref]; !ok || (!w.ended.IsZero() && now.Sub(w.ended) >= wakeBackoff) {
-				g.wakes[ref] = wake{started: now, err: w.err}
+				g.wakes[ref] = wake{started: now, err: w.err, failingSince: w.failingSince}
 				go g.resume(ref)
 			}
 		}
@@ -111,7 +112,11 @@ func (g *gateway) resume(ref actorRef) {
 	defer g.mu.Unlock()
 	if err != nil {
 		slog.Warn("wake", "actor", ref.atespace+"/"+ref.name, "err", err, "took", time.Since(start).Round(time.Millisecond))
-		g.wakes[ref] = wake{started: start, ended: time.Now(), err: err}
+		since := g.wakes[ref].failingSince
+		if since.IsZero() {
+			since = start
+		}
+		g.wakes[ref] = wake{started: start, ended: time.Now(), err: err, failingSince: since}
 		return
 	}
 	slog.Info("wake", "actor", ref.atespace+"/"+ref.name, "took", time.Since(start).Round(time.Millisecond))

@@ -337,6 +337,40 @@ async fn sign_in_org_data_plane_and_tokens() {
         1,
         "{usage}"
     );
+    assert!(usage["clusters"][&dp]["last_awake"].is_string(), "{usage}");
+    assert_eq!(usage["previous_awake_hours_to_date"], 0.0);
+    let month = usage["month"].as_str().unwrap().to_string();
+    let (_, again, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/usage?month={month}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(again["clusters"], usage["clusters"]);
+    let (_, old, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/usage?month=2001-02"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (old["from"].as_str(), old["to"].as_str()),
+        (Some("2001-02-01"), Some("2001-02-28"))
+    );
+    assert_eq!(old["clusters"], json!({}));
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/usage?month=2001-13"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
     // Another core's key is refused.
     let rogue = Issuer::new(App::core_issuer(&dp), KeyPair::generate().unwrap())
         .core(
@@ -2543,20 +2577,82 @@ async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
         (StatusCode::CONFLICT, Some("has_clusters")),
         "{v}"
     );
-    assert!(call(
+    let _ = &dp;
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/summary"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(v["runtimes"], 1, "{v}");
+    // A taken slug comes back with one that's free.
+    let (_, other, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(bt),
+        Some(json!({"name": "Other"})),
+    )
+    .await;
+    let other = other["id"].as_str().unwrap().to_string();
+    let taken = format!("t{}", &other[other.len() - 8..]);
+    let (s, _, _) = call(
+        &r,
+        "PATCH",
+        &format!("/v1/orgs/{org}"),
+        Some(bt),
+        Some(json!({"slug": taken})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, v, _) = call(
+        &r,
+        "PATCH",
+        &format!("/v1/orgs/{other}"),
+        Some(bt),
+        Some(json!({"slug": taken})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("slug_taken")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["suggestion"], format!("{taken}-2"));
+    // Typing its name deletes it, runtimes and all, in one step.
+    let (s, v, _) = call(
         &r,
         "DELETE",
-        &format!("/v1/orgs/{org}/data-planes/{dp}"),
+        &format!("/v1/orgs/{org}"),
         Some(bt),
-        None
+        Some(json!({"confirm_name": "nope"})),
     )
-    .await
-    .0
-    .is_success());
+    .await;
     assert_eq!(
-        call(&r, "DELETE", &format!("/v1/orgs/{org}"), Some(bt), None)
-            .await
-            .0,
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("confirm_mismatch")),
+        "{v}"
+    );
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(bt), None).await;
+    let name = me["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["id"] == org.as_str())
+        .unwrap()["name"]
+        .clone();
+    assert_eq!(
+        call(
+            &r,
+            "DELETE",
+            &format!("/v1/orgs/{org}"),
+            Some(bt),
+            Some(json!({"confirm_name": name}))
+        )
+        .await
+        .0,
         StatusCode::NO_CONTENT
     );
     assert_eq!(

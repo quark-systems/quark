@@ -87,12 +87,29 @@ pub struct ClusterState {
     /// Why its last wake failed, within the last minute (a full Quark Cluster).
     #[serde(default)]
     pub wake_error: Option<String>,
+    /// When the wakes that keep failing began (RFC 3339).
+    #[serde(default)]
+    pub wake_error_since: Option<String>,
 }
+
+/// The Quark Cluster has no room to wake a runtime: others are awake.
+#[derive(Debug)]
+pub struct NoRoom;
+
+impl std::fmt::Display for NoRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the Quark Cluster has no room for it")
+    }
+}
+
+impl std::error::Error for NoRoom {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClusterAction {
     Suspend,
     Upgrade,
+    /// Start waking it now, without waiting for it.
+    Wake,
 }
 
 impl ClusterAction {
@@ -100,6 +117,7 @@ impl ClusterAction {
         match self {
             ClusterAction::Suspend => "suspend",
             ClusterAction::Upgrade => "upgrade",
+            ClusterAction::Wake => "wake",
         }
     }
 }
@@ -192,6 +210,7 @@ impl Clusters for Gateway {
             state: s.to_string(),
             current: v["current"].as_bool(),
             wake_error: v["wake_error"].as_str().map(str::to_string),
+            wake_error_since: v["wake_error_since"].as_str().map(str::to_string),
         }))
     }
 
@@ -206,6 +225,9 @@ impl Clusters for Gateway {
         let status = res.status();
         if !status.is_success() {
             let v: serde_json::Value = res.json().await.unwrap_or_default();
+            if v["error"]["code"] == "no_room" {
+                return Err(NoRoom.into());
+            }
             let why = v["error"]["message"].as_str().unwrap_or("");
             anyhow::bail!("the Quark Cluster answered {status}: {why}");
         }
