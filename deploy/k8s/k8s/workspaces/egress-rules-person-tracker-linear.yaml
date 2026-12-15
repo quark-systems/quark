@@ -1,0 +1,10 @@
+# A person's own Linear sign-in (a personal API key, saved on Quark Cloud's You page) for the project runtimes they own
+# in an org that turned Linear on (services/workspace-gateway/trackers.go): quarkd sends a placeholder key, and
+# atenet-egress puts the person's key in Authorization on Linear's API. github-credential-provider unseals it.
+rules:
+- https:
+    hostnames: [api.linear.app]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/linear

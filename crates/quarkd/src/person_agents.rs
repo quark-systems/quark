@@ -37,6 +37,49 @@ fn placeholder(owner: &str) -> String {
 pub struct OwnerAgents {
     pub owner: Option<OwnerRef>,
     pub agents: Vec<String>,
+    /// The issue trackers the owner signed in to that the org has on.
+    #[serde(default)]
+    pub trackers: Vec<OwnerTracker>,
+}
+
+/// An issue tracker the owner signed in to on Quark Cloud: the edge adds
+/// their token to this runtime's requests to its host, so a Project using
+/// it needs no token of its own.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct OwnerTracker {
+    /// `jira` or `linear`.
+    pub kind: String,
+    /// Jira: the org's site, as `acme.atlassian.net`.
+    #[serde(default)]
+    pub site: Option<String>,
+    /// Linear: the org's workspace.
+    #[serde(default)]
+    pub workspace: Option<String>,
+    /// Jira: the owner's Atlassian email.
+    #[serde(default)]
+    pub email: Option<String>,
+}
+
+/// What a Project sends as its Jira or Linear token when the edge adds the
+/// owner's own: never a real token.
+pub const TRACKER_PLACEHOLDER: &str = "quark-tracker-token-added-at-egress";
+
+static EDGE_TRACKERS: std::sync::RwLock<Vec<OwnerTracker>> = std::sync::RwLock::new(Vec::new());
+
+/// Records the trackers the edge signs this runtime in to, as Quark Cloud
+/// last said.
+pub fn set_edge_trackers(trackers: Vec<OwnerTracker>) {
+    *EDGE_TRACKERS.write().unwrap_or_else(|e| e.into_inner()) = trackers;
+}
+
+/// The tracker of `kind` the edge signs this runtime in to, if any.
+pub fn edge_tracker(kind: &str) -> Option<OwnerTracker> {
+    EDGE_TRACKERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .find(|t| t.kind == kind)
+        .cloned()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]

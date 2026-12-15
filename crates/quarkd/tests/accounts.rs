@@ -1730,6 +1730,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
             name: format!("{id} name"),
         }),
         agents: kinds.iter().map(|k| k.to_string()).collect(),
+        trackers: Vec::new(),
     };
 
     // Kiro isn't installed here.

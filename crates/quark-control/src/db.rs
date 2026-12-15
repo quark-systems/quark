@@ -74,6 +74,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "017_refused_sign_ins",
         include_str!("../migrations/017_refused_sign_ins.sql"),
     ),
+    (
+        "018_trackers",
+        include_str!("../migrations/018_trackers.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -730,6 +734,169 @@ impl Db {
             .await?
             .execute(
                 "DELETE FROM person_agents WHERE user_id = $1 AND kind = $2",
+                &[&user_id, &kind],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// How many people belong to the org.
+    pub async fn member_count(&self, org_id: &str) -> anyhow::Result<i64> {
+        Ok(self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM memberships WHERE org_id = $1",
+                &[&org_id],
+            )
+            .await?
+            .get(0))
+    }
+
+    /// The org's trackers that are on: `(kind, site, set_at)`.
+    pub async fn org_trackers(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Vec<(String, String, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT kind, site, set_at FROM org_trackers WHERE org_id = $1 ORDER BY kind",
+                &[&org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// Turns the org's tracker of `kind` on at `site`, or off (`None`).
+    pub async fn set_org_tracker(
+        &self,
+        org_id: &str,
+        kind: &str,
+        site: Option<&str>,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        let c = self.conn().await?;
+        match site {
+            Some(site) => {
+                c.execute(
+                    "INSERT INTO org_trackers (org_id, kind, site, set_by) VALUES ($1, $2, $3, $4)
+                     ON CONFLICT (org_id, kind) DO UPDATE
+                        SET site = EXCLUDED.site, set_by = EXCLUDED.set_by, set_at = now()",
+                    &[&org_id, &kind, &site, &by],
+                )
+                .await?
+            }
+            None => {
+                c.execute(
+                    "DELETE FROM org_trackers WHERE org_id = $1 AND kind = $2",
+                    &[&org_id, &kind],
+                )
+                .await?
+            }
+        };
+        Ok(())
+    }
+
+    /// How many of the org's members signed in to each tracker, and how
+    /// many of its projects use each: `kind -> (people, projects)`.
+    pub async fn org_tracker_use(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<std::collections::HashMap<String, (i64, i64)>> {
+        let c = self.conn().await?;
+        let mut out = std::collections::HashMap::new();
+        for r in c
+            .query(
+                "SELECT t.kind, count(*) FROM person_trackers t
+                   JOIN memberships m ON m.user_id = t.user_id AND m.org_id = $1
+                  GROUP BY t.kind",
+                &[&org_id],
+            )
+            .await?
+        {
+            out.entry(r.get::<_, String>(0)).or_insert((0, 0)).0 = r.get(1);
+        }
+        for r in c
+            .query(
+                "SELECT p.tracker, count(*) FROM runtime_projects p
+                   JOIN data_planes d ON d.id = p.data_plane_id
+                  WHERE d.org_id = $1 AND d.status = 'active' AND p.tracker IS NOT NULL
+                  GROUP BY p.tracker",
+                &[&org_id],
+            )
+            .await?
+        {
+            out.entry(r.get::<_, String>(0)).or_insert((0, 0)).1 = r.get(1);
+        }
+        Ok(out)
+    }
+
+    /// Who in the org signed in to each tracker: `(kind, user id, set_at)`.
+    pub async fn org_person_trackers(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Vec<(String, String, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT t.kind, t.user_id, t.set_at FROM person_trackers t
+                   JOIN memberships m ON m.user_id = t.user_id AND m.org_id = $1
+                  ORDER BY t.set_at",
+                &[&org_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// The trackers `user_id` signed in to: `(kind, hint, email, set_at)`.
+    pub async fn person_trackers(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Vec<(String, String, Option<String>, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT kind, hint, email, set_at FROM person_trackers WHERE user_id = $1 ORDER BY kind",
+                &[&user_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+            .collect())
+    }
+
+    pub async fn set_person_tracker(
+        &self,
+        user_id: &str,
+        kind: &str,
+        hint: &str,
+        email: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_trackers (user_id, kind, hint, email) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE
+                    SET hint = EXCLUDED.hint, email = EXCLUDED.email, set_at = now()",
+                &[&user_id, &kind, &hint, &email],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn delete_person_tracker(&self, user_id: &str, kind: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM person_trackers WHERE user_id = $1 AND kind = $2",
                 &[&user_id, &kind],
             )
             .await?;
@@ -1775,13 +1942,14 @@ impl Db {
             for p in projects {
                 tx.execute(
                     "INSERT INTO runtime_projects (data_plane_id, project_id, name, status, repos, updated_at,
-                                                   created_at, activity, last_active, agents, repositories)
-                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11 FROM data_planes WHERE id = $1 AND status = 'active'
+                                                   created_at, activity, last_active, agents, repositories, tracker)
+                     SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12 FROM data_planes WHERE id = $1 AND status = 'active'
                      ON CONFLICT (data_plane_id, project_id) DO UPDATE
                         SET name = EXCLUDED.name, status = EXCLUDED.status, repos = EXCLUDED.repos,
                             updated_at = EXCLUDED.updated_at, created_at = EXCLUDED.created_at,
                             activity = EXCLUDED.activity, last_active = EXCLUDED.last_active,
-                            agents = EXCLUDED.agents, repositories = EXCLUDED.repositories",
+                            agents = EXCLUDED.agents, repositories = EXCLUDED.repositories,
+                            tracker = EXCLUDED.tracker",
                     &[
                         &id,
                         &p.id,
@@ -1794,6 +1962,7 @@ impl Db {
                         &p.last_active,
                         &p.agents,
                         &p.repositories,
+                        &p.tracker.as_deref().filter(|t| ["github", "jira", "linear", "beads"].contains(t)),
                     ],
                 )
                 .await?;
@@ -2244,6 +2413,9 @@ pub struct ReportedProject {
     pub agents: Option<Vec<String>>,
     #[serde(default)]
     pub repositories: Option<Vec<String>>,
+    /// Its issue tracker: `github`, `jira`, `linear` or `beads`.
+    #[serde(default)]
+    pub tracker: Option<String>,
 }
 
 /// An installation to link an org to, and who links it.

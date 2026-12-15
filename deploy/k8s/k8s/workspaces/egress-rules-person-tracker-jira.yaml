@@ -1,0 +1,12 @@
+# A person's own Jira sign-in (an Atlassian API token with its account's email, saved on Quark Cloud's You page) for
+# the project runtimes they own in an org that turned Jira on (services/workspace-gateway/trackers.go). The org's Jira
+# site replaces the hostname below: quarkd sends a placeholder in Basic auth, and atenet-egress puts the person's
+# base64 "email:token" there. github-credential-provider unseals it for an actor of a runtime the person owns.
+rules:
+- https:
+    hostnames: [site.atlassian.net]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Basic "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/jira

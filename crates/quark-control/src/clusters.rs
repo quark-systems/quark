@@ -48,6 +48,18 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<()> {
         anyhow::bail!("this Quark Cluster keeps no one's agents")
     }
+    /// Turns `org`'s issue tracker `kind` on at `host` (`None`: off) at the
+    /// Quark Cluster's edge: its runtimes `clusters` add their owners' own
+    /// sign-ins to requests to that host.
+    async fn set_org_tracker(
+        &self,
+        _org: &str,
+        _kind: &str,
+        _host: Option<&str>,
+        _clusters: &[String],
+    ) -> anyhow::Result<()> {
+        anyhow::bail!("this Quark Cluster keeps no trackers")
+    }
     /// Stops adding `user`'s own sign-ins to `clusters`' requests: they no
     /// longer belong to the runtimes' org.
     async fn release_runtimes(&self, _user: &str, _clusters: &[String]) -> anyhow::Result<()> {
@@ -328,6 +340,36 @@ impl Clusters for Gateway {
         let status = res.status();
         if !status.is_success() {
             // Never the body: the request carried the key.
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
+    }
+
+    async fn set_org_tracker(
+        &self,
+        org: &str,
+        kind: &str,
+        host: Option<&str>,
+        clusters: &[String],
+    ) -> anyhow::Result<()> {
+        let url = format!("{}/_orgs/{org}/trackers/{kind}", self.url);
+        let req = match host {
+            Some(host) => self
+                .http
+                .put(url)
+                .json(&serde_json::json!({"host": host, "clusters": clusters})),
+            None => self
+                .http
+                .delete(url)
+                .json(&serde_json::json!({"clusters": clusters})),
+        };
+        let res = req
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())

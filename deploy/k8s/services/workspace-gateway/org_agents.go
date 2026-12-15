@@ -50,6 +50,10 @@ type orgAgentStore interface {
 	DeleteAgent(ctx context.Context, org, kind string) error
 	// Agents are the kinds the org provides, sorted.
 	Agents(ctx context.Context, org string) ([]string, error)
+	// SetTracker turns the org's tracker of kind on at host ("" turns it off): trackers.go.
+	SetTracker(ctx context.Context, org, kind, host string) error
+	// Trackers are the trackers the org has on: kind -> host.
+	Trackers(ctx context.Context, org string) (map[string]string, error)
 }
 
 // awsOrgAgents keeps ORG#<org> {agent_<kind>: ciphertext} and CLUSTER#<dp> {org} in the users table. The encryption
@@ -155,6 +159,10 @@ func (c *clusters) manageOrgAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/_orgs/"), "/")
+	if len(parts) == 3 && orgID.MatchString(parts[0]) && parts[1] == "trackers" {
+		c.manageOrgTracker(w, r, parts[0], parts[2])
+		return
+	}
 	if len(parts) < 2 || len(parts) > 3 || !orgID.MatchString(parts[0]) || parts[1] != "agents" {
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return

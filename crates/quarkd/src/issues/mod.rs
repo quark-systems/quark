@@ -299,6 +299,7 @@ impl Issues {
                 project_id: project_id.to_string(),
                 kind: crate::credentials::JIRA_TOKEN,
                 env: "JIRA_API_TOKEN",
+                edge: Some(("jira", jira::host_of(&j.site))),
             }),
         )
     }
@@ -312,6 +313,7 @@ impl Issues {
                 project_id: project_id.to_string(),
                 kind: crate::credentials::LINEAR_TOKEN,
                 env: "LINEAR_API_KEY",
+                edge: Some(("linear", None)),
             }),
         )
     }
@@ -380,13 +382,18 @@ impl github::TokenSource for ProjectGithubToken {
     }
 }
 
-/// A Project's Jira or Linear token: its own kept one (Keychain), else the
-/// environment variable (`JIRA_API_TOKEN`, `LINEAR_API_KEY`).
+/// A Project's Jira or Linear token: its own kept one (Keychain), else, on
+/// a Quark Cluster runtime whose owner signed in to the tracker on Quark
+/// Cloud, a placeholder the edge replaces with theirs, else the environment
+/// variable (`JIRA_API_TOKEN`, `LINEAR_API_KEY`).
 struct ProjectToken {
     credentials: Option<Arc<Credentials>>,
     project_id: String,
     kind: &'static str,
     env: &'static str,
+    /// The tracker's kind on Quark Cloud, and for Jira the Project's site's
+    /// host: the edge's sign-in is used only for the org's own site.
+    edge: Option<(&'static str, Option<String>)>,
 }
 
 #[async_trait]
@@ -395,6 +402,13 @@ impl github::TokenSource for ProjectToken {
         if let Some(c) = &self.credentials {
             if let Some(t) = c.project_token(&self.project_id, self.kind).await {
                 return Some(t);
+            }
+        }
+        if let Some((kind, host)) = &self.edge {
+            if let Some(t) = crate::person_agents::edge_tracker(kind) {
+                if host.is_none() || t.site.as_deref() == host.as_deref() {
+                    return Some(crate::person_agents::TRACKER_PLACEHOLDER.to_string());
+                }
             }
         }
         std::env::var(self.env)
@@ -589,5 +603,38 @@ mod tests {
         assert_eq!(d.priority, 2);
         assert_eq!(d.labels, ["ui"]);
         assert_eq!(d.blocked_by, ["qk-1"]);
+    }
+
+    #[tokio::test]
+    async fn the_edge_signs_in_only_to_the_orgs_own_tracker() {
+        use github::TokenSource;
+        let token = |kind: &'static str, host: Option<&str>| ProjectToken {
+            credentials: None,
+            project_id: "p".into(),
+            kind: "none",
+            env: "QUARK_TEST_NO_SUCH_TOKEN",
+            edge: Some((kind, host.map(Into::into))),
+        };
+        crate::person_agents::set_edge_trackers(vec![crate::person_agents::OwnerTracker {
+            kind: "jira".into(),
+            site: Some("acme.atlassian.net".into()),
+            workspace: None,
+            email: Some("bob@acme.test".into()),
+        }]);
+        let placeholder = Some(crate::person_agents::TRACKER_PLACEHOLDER.to_string());
+        assert_eq!(
+            token("jira", Some("acme.atlassian.net")).token().await,
+            placeholder
+        );
+        assert_eq!(
+            token("jira", Some("other.atlassian.net")).token().await,
+            None
+        );
+        assert_eq!(token("linear", None).token().await, None);
+        assert_eq!(
+            jira::host_of("https://Acme.atlassian.net/").as_deref(),
+            Some("acme.atlassian.net")
+        );
+        crate::person_agents::set_edge_trackers(Vec::new());
     }
 }

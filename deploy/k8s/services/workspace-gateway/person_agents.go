@@ -28,9 +28,10 @@ import (
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
-// personAgentKinds are the sign-ins a person can keep here, each with its own rules file. Keep in step with
+// personAgentKinds are the sign-ins a person can keep here: agents, each with its own rules file, and issue trackers
+// (trackers.go), whose rules a runtime gets only where its org has the tracker on. Keep in step with
 // github-credential-provider's personAgentKinds, quark-control's PERSON_AGENT_KINDS and quarkd's person_agents.
-var personAgentKinds = []string{"bob", "claude", "kiro"}
+var personAgentKinds = []string{"bob", "claude", "jira", "kiro", "linear"}
 
 // personID is quark-control's user id: usr_ and lowercase hex.
 var personID = regexp.MustCompile(`^usr_[a-z0-9]{1,58}$`)

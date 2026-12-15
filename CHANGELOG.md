@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- Jira and Linear as an org's issue trackers on Quark Cloud. An admin turns Jira on with the org's site (checked to be a
+  Jira Cloud site) or Linear with its workspace (`GET/PUT/DELETE /v1/orgs/{org}/trackers[/{kind}]`,
+  `GET .../trackers/jira/check?site=`), and each person signs in as themselves on Your account
+  (`/v1/me/trackers/{kind}`: a Jira API token with its email, or a Linear key). The token is sealed at the Quark
+  Cluster's edge and added only to their own runtimes' requests to the org's tracker host; Quark Cloud keeps none, and a
+  Project using that tracker needs no token of its own. Runtimes report each project's tracker, for the counts.
+
 - A Claude sign-in of yours that Claude Code refused (an expired token) shows as `broken` on Your account
   (`GET /v1/me/agents` `state`, else `ok`; `null` for agents whose refusals Quark doesn't notice yet) until you save it
   again: a project runtime's heartbeat now reports the sign-ins its blocked workers were refused.

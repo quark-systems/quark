@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -300,6 +301,9 @@ func (f *fakeProv) EgressPolicy(_ context.Context, ref actorRef, persona string,
 	}
 	if len(opts.PersonAgents) > 0 {
 		e += " people=" + strings.Join(opts.PersonAgents, ",")
+	}
+	for _, k := range slices.Sorted(maps.Keys(opts.Trackers)) {
+		e += " " + k + "=" + opts.Trackers[k]
 	}
 	f.egress = append(f.egress, e)
 	return f.egressErr

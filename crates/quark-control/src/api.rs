@@ -20,7 +20,7 @@ use crate::{
     LOGIN_STATE_TTL, REFRESH_TTL,
 };
 
-type St = State<Arc<App>>;
+pub(crate) type St = State<Arc<App>>;
 
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
@@ -119,6 +119,23 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/agent-consents/{harness}/{consent}",
             put(give_agent_consent),
         )
+        .route(
+            "/v1/orgs/{org}/trackers",
+            get(crate::trackers::org_trackers),
+        )
+        .route(
+            "/v1/orgs/{org}/trackers/jira/check",
+            get(crate::trackers::check_jira_site),
+        )
+        .route(
+            "/v1/orgs/{org}/trackers/{kind}",
+            put(crate::trackers::set_org_tracker).delete(crate::trackers::remove_org_tracker),
+        )
+        .route("/v1/me/trackers", get(crate::trackers::my_trackers))
+        .route(
+            "/v1/me/trackers/{kind}",
+            put(crate::trackers::set_my_tracker).delete(crate::trackers::remove_my_tracker),
+        )
         .route("/v1/orgs/{org}/agents", get(org_agents))
         .route("/v1/orgs/{org}/projects", get(org_projects))
         .route(
@@ -160,13 +177,16 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status,
             code,
             message: message.into(),
             suggestion: None,
         }
+    }
+    pub(crate) fn code(&self) -> &'static str {
+        self.code
     }
     fn with_suggestion(mut self, s: Option<String>) -> Self {
         self.suggestion = s;
@@ -240,7 +260,7 @@ fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
 }
 
 /// The signed-in person, from a session token.
-fn session(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
+pub(crate) fn session(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
     let v = Verifier {
         issuer: app.issuer.iss().into(),
         audience: app.issuer.iss().into(),
@@ -253,7 +273,7 @@ fn session(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
 
 /// The caller's role in `org`, refusing non-members and anyone below `min`.
 /// Non-members get 404, so org ids can't be probed.
-async fn require_role(app: &App, org: &str, user: &str, min: Role) -> ApiResult<Role> {
+pub(crate) async fn require_role(app: &App, org: &str, user: &str, min: Role) -> ApiResult<Role> {
     let role = app
         .db
         .role_in(org, user)
@@ -1090,7 +1110,7 @@ async fn create_invitation(
     Ok((StatusCode::CREATED, Json(json!({"invitations": made}))))
 }
 
-fn email_ok(e: &str) -> bool {
+pub(crate) fn email_ok(e: &str) -> bool {
     e.len() <= 254
         && !e.chars().any(char::is_whitespace)
         && e.split_once('@').is_some_and(|(a, d)| {
@@ -2038,7 +2058,7 @@ struct OrgAgentRequest {
 }
 
 /// The org's Clusters on the Quark Cluster, which use its agents at their edge.
-async fn org_clusters(app: &App, org: &str) -> anyhow::Result<Vec<String>> {
+pub(crate) async fn org_clusters(app: &App, org: &str) -> anyhow::Result<Vec<String>> {
     Ok(app
         .db
         .data_planes_of(org)
@@ -2297,7 +2317,7 @@ async fn core_owner_agents(
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = core_caller(&app, &headers, &dp).await?;
-    let none = || Json(json!({"owner": null, "agents": []}));
+    let none = || Json(json!({"owner": null, "agents": [], "trackers": []}));
     let Some(owner) = d.created_by.as_deref() else {
         return Ok(none());
     };
@@ -2317,9 +2337,11 @@ async fn core_owner_agents(
         .into_iter()
         .map(|(kind, _, _)| kind)
         .collect();
+    let trackers = crate::trackers::owner_trackers(&app, &d.org_id, owner).await?;
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
+        "trackers": trackers,
     })))
 }
 
