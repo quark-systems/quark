@@ -74,6 +74,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/invitations/accept", post(accept_invitation))
         .route("/v1/tokens", post(issue_token))
         // A member of the org; admin where the handler says.
+        .route("/v1/orgs/slug-available", get(slug_available))
         .route("/v1/orgs/{org}", patch(update_org).delete(delete_org))
         .route("/v1/orgs/{org}/members", get(members))
         .route(
@@ -782,6 +783,38 @@ async fn update_org(
 
 /// `DELETE /v1/orgs/{org}`: delete the org, once its Clusters are deleted.
 /// Owners only.
+#[derive(Deserialize)]
+struct SlugQuery {
+    slug: String,
+}
+
+/// `GET /v1/orgs/slug-available?slug=`: whether a slug is well formed and
+/// free, with a free one like it when it is taken. Anyone signed in.
+async fn slug_available(
+    State(app): St,
+    headers: HeaderMap,
+    Query(q): Query<SlugQuery>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = match session(&app, &headers) {
+        Ok(w) => Some(w.sub),
+        Err(_) => crate::web::session_user(&app, &headers).await?,
+    };
+    if who.is_none() {
+        return Err(ApiError::unauthorized("sign in first"));
+    }
+    let slug = q.slug.trim().to_ascii_lowercase();
+    let valid = crate::db::slug_ok(&slug);
+    let available = valid && app.db.slug_free(&slug).await?;
+    let suggestion = if valid && !available {
+        app.db.free_slug(&slug).await?
+    } else {
+        None
+    };
+    Ok(Json(
+        json!({"slug": slug, "valid": valid, "available": available, "suggestion": suggestion}),
+    ))
+}
+
 #[derive(Deserialize, Default)]
 struct DeleteOrg {
     /// The org's name, typed: deletes its runtimes too, in one step.
@@ -2097,13 +2130,24 @@ fn person_agent_kind(kind: &str) -> ApiResult<()> {
 async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
     let rfc = &time::format_description::well_known::Rfc3339;
-    let agents: Vec<_> = app
-        .db
-        .person_agents(&who.sub)
-        .await?
-        .into_iter()
-        .map(|(kind, hint, since)| json!({"kind": kind, "hint": hint, "since": since.format(rfc).ok()}))
-        .collect();
+    let mut agents = Vec::new();
+    for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
+        let (harness, method) = match kind.as_str() {
+            "claude" => ("claude-code", "subscription"),
+            other => (other, "api_key"),
+        };
+        let projects = app.db.projects_using(&who.sub, harness).await?;
+        agents.push(json!({
+            "kind": kind,
+            "harness": harness,
+            "method": method,
+            "hint": hint,
+            "since": since.format(rfc).ok(),
+            "projects": projects,
+            // Nothing tells Quark Cloud yet when a vendor refuses a key.
+            "state": serde_json::Value::Null,
+        }));
+    }
     Ok(Json(json!({
         "agents": agents,
         // Whether this Quark Cloud has an edge to keep them at.

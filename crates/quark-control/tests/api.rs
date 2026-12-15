@@ -2587,6 +2587,19 @@ async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
     )
     .await;
     assert_eq!(v["runtimes"], 1, "{v}");
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        "/v1/orgs/slug-available?slug=Bad--Slug",
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (v["valid"].as_bool(), v["available"].as_bool()),
+        (Some(false), Some(false)),
+        "{v}"
+    );
     // A taken slug comes back with one that's free.
     let (_, other, _) = call(
         &r,
@@ -2621,6 +2634,28 @@ async fn an_org_keeps_an_owner_who_alone_renames_or_deletes_it() {
         "{v}"
     );
     assert_eq!(v["error"]["suggestion"], format!("{taken}-2"));
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/slug-available?slug={taken}"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (v["available"].as_bool(), v["suggestion"].clone()),
+        (Some(false), json!(format!("{taken}-2"))),
+        "{v}"
+    );
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/slug-available?slug={taken}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
     // Typing its name deletes it, runtimes and all, in one step.
     let (s, v, _) = call(
         &r,
@@ -3102,6 +3137,17 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"][0]["hint"], "wxyz");
+    assert_eq!(
+        (
+            v["agents"][0]["method"].as_str(),
+            v["agents"][0]["harness"].as_str()
+        ),
+        (Some("subscription"), Some("claude-code"))
+    );
+    assert!(
+        v["agents"][0]["projects"].is_i64() && v["agents"][0]["state"].is_null(),
+        "{v}"
+    );
     assert!(!v.to_string().contains("abcd"), "{v}");
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
     assert_eq!(v["agents"], json!([]));
