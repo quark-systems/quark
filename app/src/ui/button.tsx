@@ -42,9 +42,10 @@ type Extra = { kind?: ButtonKind;
   wrap?: boolean };
 
 /** A button in one of four weights: primary (one per view), secondary, quiet, or danger. */
-export function Button({ kind = "secondary", wrap = false, className, children, ...props }: React.ButtonHTMLAttributes<HTMLButtonElement> & Extra) {
-  return <button type="button" onMouseEnter={wrap ? undefined : showFullTextWhenCut} {...props} className={buttonClass(kind, className, false, wrap)}>{label(children, wrap)}</button>;
-}
+export const Button = React.forwardRef<HTMLButtonElement, React.ButtonHTMLAttributes<HTMLButtonElement> & Extra>(
+  function Button({ kind = "secondary", wrap = false, className, children, ...props }, ref) {
+    return <button ref={ref} type="button" onMouseEnter={wrap ? undefined : showFullTextWhenCut} {...props} className={buttonClass(kind, className, false, wrap)}>{label(children, wrap)}</button>;
+  });
 
 /** A link styled as a Button, for actions that navigate (Cancel back to a list). */
 export function ButtonLink({ kind = "secondary", wrap = false, className, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement> & Extra) {

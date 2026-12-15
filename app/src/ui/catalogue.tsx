@@ -3,7 +3,8 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, inviteeKind } from ".";
+import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
   /** The export's name in `src/ui`. */
@@ -306,7 +307,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Menu",
     when: "Offer a few app-wide actions or one choice from a small set behind a button, such as the app menu's Appearance. Not for picking a form value (use Select).",
-    contract: "trigger is a button element with its own aria-label; label names the menu; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect). Groups are split by a line and may carry an uppercase label.",
+    contract: "trigger is a button element with its own aria-label; label names the menu; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect; description adds a second line, as on a choice; danger for removal, last in its own group and ending in … when a Dialog follows; disabled). Groups are split by a line and may carry an uppercase label.",
     example: () => <MenuExample />,
   },
   {
@@ -636,6 +637,117 @@ export const CATALOGUE: CatalogueEntry[] = [
     contract: "value (\"\" = harness default), onChange, choices ({ id, note? }), label, placeholder, loading, error (the list failed; Other still works). A value not in choices shows as custom.",
     example: () => <ModelPickerExample />,
   },
+  {
+    name: "Dialog",
+    when: "Ask a question that must be answered before anything else: removing a person, deleting an org, a short form such as Create an org. Use it instead of window.confirm and window.prompt, always.",
+    contract: "open, onOpenChange; title is the question and names the thing; children is one sentence (or the fields, with form); consequences lists what follows; keep and action are the two buttons in words (Keep Leo, Remove Leo), never OK, Yes or No; danger for removal; typeToConfirm makes the name be typed first; onAction may return a promise: the dialog shows running, closes when it resolves and stays open with the reason when it throws.",
+    example: () => <DialogExample />,
+  },
+  {
+    name: "Spinner",
+    when: "Show that one button or field is working, beside words that say what it is doing. For a whole page that is loading, use QuarkLoader.",
+    contract: "label names it when no words stand beside it. Still under reduced motion.",
+    example: () => <span className="inline-flex items-center gap-2 text-s text-dim"><Spinner />Checking</span>,
+  },
+  {
+    name: "Banner",
+    when: "Say something that is true about the page for as long as it is true: a runtime can't wake, a licence changed, GitHub is connected. For 'saved' after an action, toast instead.",
+    contract: "tone (danger, info, ok, neutral) sets the border and shape; title is the fact in bold; children is the reason in one sentence; action is one button. Not dismissible: remove it when its cause is gone. Danger is announced at once.",
+    example: () => (
+      <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 560 }}>
+        <Banner tone="danger" title="Leo Marsh's runtime can't wake." action={<Button>See usage</Button>}>No room on the cluster.</Banner>
+        <Banner tone="info" title="IBM changed the Bob license." action={<Button>Review license</Button>}>Accept it to keep Bob on.</Banner>
+        <Banner tone="ok" title="GitHub is connected.">12 repositories are available.</Banner>
+      </div>
+    ),
+  },
+  {
+    name: "ToastProvider",
+    when: "Confirm an action that saved at once (a switch, a role change, a rename, a copy), with Undo where it can be put back. Success only.",
+    contract: "Wrap the app once; viewportClassName places the corner. Inside, const toast = useToast(); toast(message, { undo }). One shows at a time for five seconds, paused while pointed at or focused.",
+    example: () => <ToastProvider><ToastExample /></ToastProvider>,
+  },
+  {
+    name: "PersonMark",
+    when: "Beside a person's full name, everywhere: tables, menus, the nav's foot. It is their GitHub avatar.",
+    contract: "name (for the initials shown while the picture loads or if it fails); avatarUrl from sign-in, or login; size 18, 24 or 40; label only when no name stands beside it.",
+    example: () => (
+      <div className="flex items-center gap-3 text-control">
+        <PersonMark name="Matt Sanchez" login="mattsanchez" size={40} />
+        <PersonMark name="Matt Sanchez" login="mattsanchez" />
+        <PersonMark name="Sam Rivera" />
+        <PersonMark name="Sam Rivera" size={18} />
+      </div>
+    ),
+  },
+  {
+    name: "AgentRow",
+    when: "List a coding agent: on the org's Agents page, in a person's own agents, and in the app's Your agents. One row per agent, in a bordered list.",
+    contract: "harness (its id; the vendor's mark and name come from it), status (one line that says how it is connected, never any part of a key). mode admin: on, onToggle, methods and onMethodChange (the last checked method can't be unchecked; an unavailable one is disabled with its reason). mode person: state none, connected or broken, onConnect, onDisconnect. mode coming: dimmed with a badge.",
+    example: () => <AgentRowExample />,
+  },
+  {
+    name: "SetupList",
+    when: "Lead someone through first-time setup in a fixed order, on Home. It leaves the page when every required step is done.",
+    contract: "steps in order: id, title, detail, state (done, current, todo), href (a done step links to its page), action (the current step's primary button, or Skip). Shows 'n of m done' and a bar.",
+    example: () => (
+      <div style={{ width: "100%", maxWidth: 560 }}>
+        <SetupList steps={[
+          { id: "org", title: "Create your org", detail: "Acme Robotics · you are the owner", state: "done", href: "#/catalogue" },
+          { id: "github", title: "Connect GitHub", detail: "Projects clone and open pull requests through the Quark GitHub App.", state: "current", action: <Button kind="primary">Connect GitHub</Button> },
+          { id: "agents", title: "Allow agents", detail: "Choose which coding agents people may use.", state: "todo" },
+          { id: "invite", title: "Invite people", detail: "Optional. You can do this any time.", state: "todo", action: <Button kind="quiet">Skip</Button> },
+        ]} />
+      </div>
+    ),
+  },
+  {
+    name: "SecretField",
+    when: "Paste an API key or token. The only field for secrets.",
+    contract: "value, onChange; label names what is pasted; state idle, checking, ok or error; error says what to do. Always masked with no reveal; never fill it from the server.",
+    example: () => <SecretFieldExample />,
+  },
+  {
+    name: "CopyField",
+    when: "Hand over a value to copy, such as an invitation link.",
+    contract: "value (copied whole), label, max characters shown (the middle is cut), onCopied. The button says Copied for two seconds.",
+    example: () => <div style={{ width: "100%", maxWidth: 360 }}><CopyField label="Invitation link" value="https://quark.example/join/7Hq2mT4vK9pLx2Wc8nRbZ1x9" /></div>,
+  },
+  {
+    name: "TokenInput",
+    when: "Take several short values in one box, such as the GitHub usernames and emails on an invitation.",
+    contract: "value (the tokens), onChange, valid (a bad token is outlined and kept, so count only good ones), label, placeholder. Enter, comma or space ends a token; a pasted list is split; Backspace removes the last.",
+    example: () => <TokenInputExample />,
+  },
+  {
+    name: "RolePicker",
+    when: "Choose a person's role in an org, when inviting or in a form. In a table row, use a Menu with the same ROLES.",
+    contract: "value, onChange; canGrantOwner shows the Owner card (owners only). The role words live in ROLES.",
+    example: () => <RolePickerExample />,
+  },
+  {
+    name: "StatTile",
+    when: "Show one figure at the top of the Usage page.",
+    contract: "label, value, context (one line that compares it to something). Never a made-up health number.",
+    example: () => <div style={{ width: "100%", maxWidth: 220 }}><StatTile label="Runtime hours" value="412 h" context="12% more than November" /></div>,
+  },
+  {
+    name: "UsageBar",
+    when: "Compare rows by amount in a usage table: hours per person or per project.",
+    contract: "used and max (the largest row) in one unit; value is the amount in words; label names it for screen readers. One colour: usage is not a state.",
+    example: () => (
+      <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 280 }}>
+        <UsageBar used={148} max={148} value="148 h" label="Runtime hours, Sam Rivera" />
+        <UsageBar used={16} max={148} value="16 h" label="Runtime hours, Leo Marsh" />
+      </div>
+    ),
+  },
+  {
+    name: "EmptyState",
+    when: "A list has nothing in it yet. A list filtered to nothing says so and offers Clear filters instead.",
+    contract: "title says what is missing; children is one line on what makes it appear; action is one button that does it.",
+    example: () => <EmptyState title="No projects yet" action={<Button>Open Quark</Button>}>Projects are created in Quark. Yours will show here with their state.</EmptyState>,
+  },
 ];
 
 function ToggleSample({ bare }: { bare?: boolean }) {
@@ -659,13 +771,13 @@ function SearchBoxExample() {
   ];
   const shown = all.filter((x) => x.label.toLowerCase().includes(q.trim().toLowerCase()))
     .map((x) => ({ ...x, label: <Highlight text={x.label} query={q} /> }));
-  return <div style={{ width: 420 }}><SearchBox value={q} onChange={setQ} label="Search settings" placeholder="Search settings" suggestions={shown} suggestionsLabel="Jump to" onPick={() => setQ("")} /></div>;
+  return <div style={{ width: "100%", maxWidth: 420 }}><SearchBox value={q} onChange={setQ} label="Search settings" placeholder="Search settings" suggestions={shown} suggestionsLabel="Jump to" onPick={() => setQ("")} /></div>;
 }
 
 function SectionNavExample() {
   const [at, setAt] = useState("general");
   return (
-    <div style={{ width: 240 }}>
+    <div style={{ width: "100%", maxWidth: 240 }}>
       <SectionNav label="Example sections" current={at} onPick={setAt} items={[
         { id: "general", label: "General", icon: "id-card", href: "#/catalogue" },
         { id: "repositories", label: "Repositories", icon: "repository", href: "#/catalogue" },
@@ -678,7 +790,7 @@ function SectionNavExample() {
 
 function ModelPickerExample() {
   const [m, setM] = useState("sonnet");
-  return <div style={{ width: 280 }}><ModelPicker label="Example model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet", note: "default" }, { id: "haiku" }]} /></div>;
+  return <div style={{ width: "100%", maxWidth: 280 }}><ModelPicker label="Example model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet", note: "default" }, { id: "haiku" }]} /></div>;
 }
 
 function CandidateEditorExample() {
@@ -688,7 +800,7 @@ function CandidateEditorExample() {
   const [p, setP] = useState<string | null>(null);
   const [f, setF] = useState<{ scope: string; min_percent: number } | null>({ scope: "all_models", min_percent: 5 });
   return (
-    <div style={{ width: 360 }} className="rounded-l border border-line bg-popover p-3">
+    <div style={{ width: "100%", maxWidth: 360 }} className="rounded-l border border-line bg-popover p-3">
       <CandidateEditor label="Example candidate" title="Candidate 1" harness={h} onHarness={setH}
         harnesses={[{ id: "claude-code", name: "Claude Code", mark: <CoordinatorMark size={14} /> }, { id: "codex", name: "Codex", mark: <CoordinatorMark size={14} /> }]}
         model={<ModelPicker label="Example candidate model" value={m} onChange={setM} choices={[{ id: "opus" }, { id: "sonnet" }]} />}
@@ -696,4 +808,87 @@ function CandidateEditorExample() {
         floor={f} scopes={[["all_models", "All models"], ["all_products", "All products"]]} onFloor={setF} onRemove={() => {}} />
     </div>
   );
+}
+
+function DialogExample() {
+  const [open, setOpen] = useState<"confirm" | "typed" | "form" | null>(null);
+  const [name, setName] = useState("");
+  const wait = () => new Promise<void>((r) => setTimeout(r, 900));
+  return (
+    <div className="flex flex-wrap gap-2">
+      <Button onClick={() => setOpen("confirm")}>Remove a person…</Button>
+      <Button onClick={() => setOpen("typed")}>Delete an org…</Button>
+      <Button onClick={() => setOpen("form")}>Create an org…</Button>
+      <Dialog open={open === "confirm"} onOpenChange={() => setOpen(null)} title="Remove Leo Marsh from Acme Robotics?" danger
+        keep="Keep Leo" action="Remove Leo" running="Removing…" onAction={wait}
+        consequences={["His 2 projects stop and are kept for 30 days.", "His agent connections stay with his own account."]}>
+        Leo loses access now.
+      </Dialog>
+      <Dialog open={open === "typed"} onOpenChange={() => setOpen(null)} title="Delete Acme Robotics?" danger typeToConfirm="Acme Robotics"
+        keep="Keep the org" action="Delete Acme Robotics" running="Deleting…" onAction={async () => { await wait(); throw new Error("This is only an example, so nothing was deleted."); }}>
+        This deletes the org, its 7 projects and all 5 runtimes. It cannot be undone.
+      </Dialog>
+      <Dialog open={open === "form"} onOpenChange={() => setOpen(null)} title="Create an org" form canAct={name.trim().length > 0}
+        keep="Cancel" action={name.trim() ? `Create ${name.trim()}` : "Create org"} running="Creating…" onAction={wait}>
+        <Field label="Org name" hint="Shown to everyone you invite. You can change it later.">
+          <TextInput value={name} onChange={(e) => setName(e.target.value)} />
+        </Field>
+      </Dialog>
+    </div>
+  );
+}
+
+function ToastExample() {
+  const toast = useToast();
+  return (
+    <div className="flex gap-2">
+      <Button onClick={() => toast("Org name saved")}>Save</Button>
+      <Button onClick={() => toast("Sam Rivera is now an admin", { undo: () => toast("Sam Rivera is a member again") })}>Change a role</Button>
+    </div>
+  );
+}
+
+function AgentRowExample() {
+  const [on, setOn] = useState(true);
+  const [methods, setMethods] = useState({ subscription: true, api_key: false });
+  const [state, setState] = useState<"none" | "connected" | "broken">("broken");
+  return (
+    <div className="rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line" style={{ width: "100%", maxWidth: 640 }}>
+      <AgentRow mode="admin" harness="claude-code" status="Anthropic · 4 of 5 people connected" on={on} onToggle={setOn}
+        methods={[{ id: "subscription", label: "Subscription", checked: methods.subscription }, { id: "api_key", label: "API key", checked: methods.api_key }]}
+        onMethodChange={(id, checked) => setMethods((m) => ({ ...m, [id]: checked }))} />
+      <AgentRow mode="person" harness="kiro" testid="agent-row-example-person" state={state}
+        status={state === "connected" ? "Connected with your API key · since Dec 12" : state === "broken" ? "AWS stopped accepting your key on Dec 14" : "Uses your own AWS API key"}
+        onConnect={() => setState("connected")} onDisconnect={() => setState("none")} />
+      <AgentRow mode="coming" harness="codex" status="OpenAI · Not on Quark Cloud yet" />
+    </div>
+  );
+}
+
+function SecretFieldExample() {
+  const [v, setV] = useState("");
+  const [state, setState] = useState<SecretState>("idle");
+  const change = (next: string) => {
+    setV(next);
+    if (!next) return setState("idle");
+    setState("checking");
+    setTimeout(() => setState(next.length > 8 ? "ok" : "error"), 900);
+  };
+  return (
+    <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 360 }}>
+      <SecretField label="Example key" value={v} onChange={change} state={state}
+        error="Anthropic didn't accept this. It may have expired. Create a new one and paste it again." />
+      {state === "ok" && <Button kind="quiet" onClick={() => change("")}>Start over</Button>}
+    </div>
+  );
+}
+
+function TokenInputExample() {
+  const [v, setV] = useState(["@sam-rivera", "jo@acme.example", "leo@"]);
+  return <div style={{ width: "100%", maxWidth: 420 }}><TokenInput label="People to invite" placeholder="GitHub usernames or emails" value={v} onChange={setV} valid={(t) => inviteeKind(t) !== null} /></div>;
+}
+
+function RolePickerExample() {
+  const [r, setR] = useState<OrgRole>("member");
+  return <div style={{ width: "100%", maxWidth: 420 }}><RolePicker value={r} onChange={setR} canGrantOwner /></div>;
 }

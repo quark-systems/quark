@@ -4,8 +4,11 @@ import React from "react";
 import { DropdownMenu } from "radix-ui";
 import { cx } from "./cx";
 
-export interface MenuOption { value: string; label: string; icon?: React.ReactNode }
-export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: () => void; detail?: React.ReactNode; testid?: string; muted?: boolean }
+/** `description` is a second line under the label: what a role may do. */
+export interface MenuOption { value: string; label: string; icon?: React.ReactNode; description?: string }
+export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: () => void; detail?: React.ReactNode; testid?: string; muted?: boolean;
+  /** Removes or deletes something. Put it last in its own group and end the label with … when a Dialog follows. */
+  danger?: boolean; description?: string; disabled?: boolean }
 /** A switch that stays in the menu: checked shows a tick, and picking it does not close the menu. */
 export interface MenuCheckbox { label: string; checked: boolean; onCheckedChange: (checked: boolean) => void; icon?: React.ReactNode; detail?: React.ReactNode; testid?: string }
 /** One group of the menu: a choice from a set (shown with a check), a switch with any actions under it, several switches, or a list of actions. */
@@ -17,6 +20,15 @@ export type MenuGroup = { label?: string } & (
 );
 
 const ITEM = "flex min-h-8 cursor-pointer select-none items-center gap-2.5 rounded-s px-2 text-control text-fg outline-none data-[highlighted]:bg-selection";
+/** A label with an optional second line. */
+function text(label: string, description?: string) {
+  return (
+    <span className="flex min-w-0 flex-1 flex-col py-1 wrap-anywhere">
+      <span>{label}</span>
+      {description && <span className="text-s text-dim">{description}</span>}
+    </span>
+  );
+}
 const ICON = "inline-flex w-4 shrink-0 justify-center text-dim";
 
 function Check() {
@@ -37,9 +49,10 @@ function checkboxItem(c: MenuCheckbox) {
 
 function item(a: MenuAction) {
   return (
-    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-dim")} onSelect={a.onSelect} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
-      <span className={ICON}>{a.icon}</span>
-      <span className="min-w-0 flex-1 wrap-anywhere">{a.label}</span>
+    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-dim", a.danger && "text-danger-fg", "data-[disabled]:cursor-default data-[disabled]:text-faint")}
+      onSelect={a.onSelect} disabled={a.disabled} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
+      <span className={cx(ICON, a.danger && "text-danger-fg")}>{a.icon}</span>
+      {text(a.label, a.description)}
       {a.detail && <span className="shrink-0 text-s text-dim">{a.detail}</span>}
     </DropdownMenu.Item>
   );
@@ -69,7 +82,7 @@ export function Menu({ trigger, groups, align = "start", label }: {
                     {g.options.map((o) => (
                       <DropdownMenu.RadioItem key={o.value} value={o.value} className={ITEM} onSelect={(e) => e.preventDefault()}>
                         <span className={ICON}>{o.icon}</span>
-                        <span className="min-w-0 flex-1 wrap-anywhere">{o.label}</span>
+                        {text(o.label, o.description)}
                         <DropdownMenu.ItemIndicator className="inline-flex text-fg"><Check /></DropdownMenu.ItemIndicator>
                       </DropdownMenu.RadioItem>
                     ))}
