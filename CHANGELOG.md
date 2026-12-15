@@ -18,6 +18,10 @@ page lists every merged pull request.
   browser confirm and prompt boxes), `ToastProvider`, `Banner`, `AgentRow`, `SetupList`, `SecretField`, `CopyField`,
   `TokenInput`, `RolePicker`, `PersonMark`, `StatTile`, `UsageBar`, `EmptyState` and `Spinner`. `Menu` items can be
   marked as removing something and carry a second line.
+- Quark Cloud's API for the console's Home: every user carries `avatar_url` (their GitHub avatar);
+  `GET /v1/orgs/{org}/setup` (admins) says what's left of setting the org up, and `PUT .../setup/agents_chosen` and
+  `.../setup/invite_skipped` mark those steps; `GET /v1/orgs/{org}/summary` gives the org's admins to anyone in it,
+  and its counts to admins.
 - The design system has a standard loading screen, `QuarkLoader`: the app's waking animation as a reference
   component with guidelines ([docs/design-system](docs/design-system/components/QuarkLoader/README.md)).
 - An org admin accepts IBM Bob's license once, on the console's Tools page under Agreements, after reading it as
@@ -239,6 +243,10 @@ page lists every merged pull request.
 
 ### Changed
 
+- Projects in `GET /v1/orgs/{org}/projects` are an admin's all and a member's own, and each project's `owner` is now
+  a user (`id`, `name`, `login`, `avatar_url`) rather than an id. A personal sign-in for an agent none of your orgs
+  allows is refused (403 `agent_not_allowed`). Opening Quark Cloud goes to the console until the org is set up (for
+  its admins) and you have a project, then to your runtime; it no longer starts a runtime by itself.
 - A runtime that can't wake says so. When the Quark Cluster is full, the waking page shows "Quark can't wake yet" and
   why, instead of "Almost there…", and the console shows it as "Can't wake" with the reason. On kind, the one worker
   now fits three 3 GiB workspaces instead of two 4 GiB ones, so one runtime with a worker host leaves room for

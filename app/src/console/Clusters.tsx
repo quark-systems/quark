@@ -58,7 +58,7 @@ export function Clusters({ org, me, myName, href, open, view = "projects" }: {
   const shown = rows.filter((r) => matches(r, filter, query));
   const nameOf = (id: string | null) => members.find((m) => m.user.id === id)?.user.name ?? "—";
   const q = query.trim().toLowerCase();
-  const shownProjects = (projects ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || nameOf(p.owner).toLowerCase().includes(q));
+  const shownProjects = (projects ?? []).filter((p) => !q || p.name.toLowerCase().includes(q) || (p.owner?.name ?? "").toLowerCase().includes(q));
   const count = (f: Filter) => rows.filter((r) => matches(r, f, "")).length;
   const awake = (list ?? []).filter((c) => c.status === "active").length;
 
@@ -154,11 +154,11 @@ export function Clusters({ org, me, myName, href, open, view = "projects" }: {
               return (
                 <tr key={`${p.runtime}/${p.id}`} data-testid="project">
                   <td title={p.id}><span className="name">{p.name}</span>{p.status !== "ready" && <span className="ink-3"> · {p.status}</span>}</td>
-                  <td className="ink-2">{p.owner === me ? "You" : nameOf(p.owner)}</td>
+                  <td className="ink-2">{p.owner?.id === me ? "You" : p.owner?.name ?? "—"}</td>
                   <td>{rt ? <StatePill state={rt.state} label={`${rt.name} · ${rt.stateLabel}`} /> : <span className="ink-3">—</span>}</td>
                   <td className="ink-2">{p.repos}</td>
                   <td className="ink-3">{when(p.updated_at)}</td>
-                  <td className="actions">{p.owner === me && list?.find((c) => c.id === p.runtime)?.status === "active" &&
+                  <td className="actions">{p.owner?.id === me && list?.find((c) => c.id === p.runtime)?.status === "active" &&
                     <a className="qs-btn qs-btn-secondary qs-btn-sm" href={`/dp/${encodeURIComponent(p.runtime)}/#/p/${encodeURIComponent(p.id)}`}>Open</a>}</td>
                 </tr>
               );
