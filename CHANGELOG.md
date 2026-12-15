@@ -272,6 +272,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- On Quark Cloud, Your agents no longer says Connect for an agent that already works from a sign-in kept inside the
+  runtime by an earlier Quark. It shows as connected in this runtime, with Save to your account. Under Advanced such
+  a token can be forgotten but no longer replaced there: sign-ins are kept with the person's Quark Cloud account.
 - Someone removed from an org who is invited back gets the runtime they kept with their own agent sign-ins in it again;
   before, the Quark Cluster's edge still treated it as nobody's.
 - When you answer a decision that stands in for a worker's question, the coordinator now hears about it as

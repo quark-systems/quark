@@ -19,15 +19,19 @@ const nameOf = (harness: string) => AGENTS.find((a) => a.harness === harness)?.n
 const dayOf = (ts: string) => new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
 /** One line on a person's agent: how it is connected, or what connecting takes. */
-export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined, allowed: boolean, org?: string): string {
+export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined, allowed: boolean, org?: string, here?: RuntimeSignIn): string {
   if (saved?.state === "broken") return `${a.vendor} stopped accepting your ${a.what}. Connect it again.`;
   if (saved) {
     return [`Connected with your ${a.what}`, saved.since && `since ${dayOf(saved.since)}`,
       typeof saved.projects === "number" && `used by ${saved.projects} ${saved.projects === 1 ? "project" : "projects"}`,
       !allowed && org && `not allowed in ${org}`].filter(Boolean).join(" · ");
   }
+  if (here) return `Connected in this runtime${here.hint ? ` with a ${a.command ? "token" : "key"} ending ${here.hint}` : ""} · not saved to your account yet`;
   return allowed ? `Use your own ${a.what}` : `${org ?? "This org"} doesn't allow it`;
 }
+
+/** A sign-in that an older Quark kept inside the person's runtime, before sign-ins were kept with their account. It still works there. */
+export interface RuntimeSignIn { hint?: string | null }
 
 /** Where a person's agents are kept: Quark Cloud's `/v1/me/agents`, reached from the console or from the Quark app. */
 export interface MyAgentsClient {
@@ -39,7 +43,7 @@ export interface MyAgentsClient {
 /** Quark Cloud's `error.code` on a refusal, however the client carried it. */
 const codeOf = (e: unknown): string | null => (e && typeof e === "object" && "code" in e && typeof e.code === "string" ? e.code : null);
 
-export function MyAgents({ policies, org, onChange, testid = "my-agents", client = api }: {
+export function MyAgents({ policies, org, onChange, testid = "my-agents", client = api, here }: {
   /** The org's choices, to leave out what it doesn't allow. Without them every agent is listed. */
   policies?: AgentPolicy[];
   /** The org those choices are for. */
@@ -49,6 +53,8 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
   testid?: string;
   /** The console's own calls unless the Quark app passes its own. */
   client?: MyAgentsClient;
+  /** By agent kind: sign-ins kept only in the runtime the Quark app is looking at. Shown as connected, with a way to save them to the account. */
+  here?: Record<string, RuntimeSignIn | undefined>;
 }) {
   const toast = useToast();
   const [mine, setMine] = useState<{ agents: MyAgent[]; ready: boolean } | null>(null);
@@ -67,7 +73,7 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
   const allowed = (harness: string) => !policies || policyFor(policies, harness).allowed;
   const saved = (kind: string) => mine.agents.find((m) => m.kind === kind);
   // What the org allows, and anything already connected even if the org has since turned it off.
-  const rows = MY_AGENTS.filter((a) => PROJECT_AGENTS.some((p) => p.harness === a.harness) && (allowed(a.harness) || saved(a.kind)));
+  const rows = MY_AGENTS.filter((a) => PROJECT_AGENTS.some((p) => p.harness === a.harness) && (allowed(a.harness) || saved(a.kind) || here?.[a.kind]));
   const changed = async () => { const now = await load(); if (now) onChange?.(now); };
 
   return (
@@ -75,13 +81,14 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
       <div className="rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line" data-testid={testid}>
         {rows.map((a) => {
           const s = saved(a.kind);
+          const local = s ? undefined : here?.[a.kind];
           return <AgentRow key={a.kind} mode="person" harness={a.harness} name={nameOf(a.harness)} testid={`my-agent-${a.kind}`}
-            state={s ? (s.state === "broken" ? "broken" : "connected") : "none"} status={myAgentLine(a, s, allowed(a.harness), org)}
+            state={s ? (s.state === "broken" ? "broken" : "connected") : local ? "here" : "none"} status={myAgentLine(a, s, allowed(a.harness), org, local)}
             onConnect={() => setConnecting(a)} onDisconnect={() => setLeaving(a)} />;
         })}
         {rows.length === 0 && <EmptyState title="No agents are allowed yet">{org ? `An admin of ${org} chooses which agents are allowed.` : "An admin chooses which agents are allowed."}</EmptyState>}
       </div>
-      {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} />}
+      {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} moving={!saved(connecting.kind) && !!here?.[connecting.kind]} />}
       <Dialog open={!!leaving} onOpenChange={(o) => { if (!o) setLeaving(null); }} danger testid="disconnect-agent"
         title={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}?`} keep="Keep it connected" action={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}`} running="Disconnecting…"
         consequences={leaving ? ["Agents working with it now stop at their next step.", `Your projects cannot start new work with ${nameOf(leaving.harness)} until you connect again.`, "Quark deletes the stored sign-in."] : undefined}
@@ -91,7 +98,11 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
 }
 
 /** Connect one agent: paste, check, done. The same dialog reconnects one that stopped working. */
-function ConnectAgent({ agent, client, onClose, connected }: { agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void> }) {
+function ConnectAgent({ agent, client, onClose, connected, moving = false }: {
+  agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
+  /** It already works from a sign-in kept in this runtime; this saves one to the account instead. */
+  moving?: boolean;
+}) {
   const name = nameOf(agent.harness);
   const [secret, setSecret] = useState("");
   const [state, setState] = useState<"idle" | "checking" | "error">("idle");
@@ -101,6 +112,7 @@ function ConnectAgent({ agent, client, onClose, connected }: { agent: (typeof MY
     return (
       <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="agent-connected" title={`${name} is connected`} action="Done" onAction={() => {}}>
         Connected with your {agent.what}. Every project you run can use it. You can disconnect it any time from Your account.
+        {moving && " You can now forget the older token kept in this runtime, under Advanced."}
       </Dialog>
     );
   }
@@ -123,8 +135,9 @@ function ConnectAgent({ agent, client, onClose, connected }: { agent: (typeof MY
     return false;
   };
   return (
-    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="connect-agent" title={`Connect ${name}`} keep="Cancel"
-      action={state === "error" ? "Try again" : `Connect ${name}`} running="Saving…" canAct={secret.trim().length > 0} onAction={send}>
+    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="connect-agent" title={moving ? `Save ${name} to your account` : `Connect ${name}`} keep="Cancel"
+      action={state === "error" ? "Try again" : moving ? "Save to your account" : `Connect ${name}`} running="Saving…" canAct={secret.trim().length > 0} onAction={send}>
+      {moving && <p className="m-0">{name} already works here, from a sign-in kept inside this runtime by an earlier Quark. Sign-ins are now kept with your Quark Cloud account instead. Quark never shows a kept {agent.command ? "token" : "key"} again, so it can't copy that one across: paste a new one.</p>}
       <p className="m-0 text-dim">Quark uses your own {agent.what} for your projects. It is stored sealed, and only your projects can use it.</p>
       {agent.command && (
         <div className="flex flex-col gap-1.5">

@@ -24,7 +24,8 @@ type Mode =
   /** The org's switch for this agent and the ways people may sign in. */
   | { mode: "admin"; on: boolean; onToggle: (on: boolean) => void; methods?: AgentMethod[]; onMethodChange?: (id: string, checked: boolean) => void; busy?: boolean }
   /** A person's own connection. */
-  | { mode: "person"; state: "none" | "connected" | "broken"; onConnect: () => void; onDisconnect: () => void; busy?: boolean }
+  /** `here`: it works, but the sign-in is kept only where the person is looking (one runtime), not with their account; `onConnect` saves it there. */
+  | { mode: "person"; state: "none" | "connected" | "broken" | "here"; onConnect: () => void; onDisconnect: () => void; busy?: boolean }
   /** Listed but not offered yet. */
   | { mode: "coming"; note?: string };
 
@@ -82,12 +83,14 @@ export function AgentRow(props: AgentRowProps) {
       )}
       {props.mode === "person" && (
         <div className="ml-auto flex flex-none items-center gap-2">
-          {props.state === "connected" && <StatePill state="done" label="Connected" />}
+          {(props.state === "connected" || props.state === "here") && <StatePill state="done" label="Connected" />}
           {props.state === "broken" && <StatePill state="failed" label="Needs you" />}
           {props.state === "connected"
             ? <Button kind="quiet" disabled={props.busy} onClick={props.onDisconnect} aria-label={`Disconnect ${name}`}>Disconnect</Button>
-            : <Button kind={props.state === "broken" ? "primary" : "secondary"} disabled={props.busy} onClick={props.onConnect}
-                aria-label={`${props.state === "broken" ? "Reconnect" : "Connect"} ${name}`}>{props.state === "broken" ? "Reconnect" : "Connect"}</Button>}
+            : props.state === "here"
+              ? <Button kind="secondary" disabled={props.busy} onClick={props.onConnect} aria-label={`Save ${name} to your account`}>Save to your account</Button>
+              : <Button kind={props.state === "broken" ? "primary" : "secondary"} disabled={props.busy} onClick={props.onConnect}
+                  aria-label={`${props.state === "broken" ? "Reconnect" : "Connect"} ${name}`}>{props.state === "broken" ? "Reconnect" : "Connect"}</Button>}
         </div>
       )}
       {props.mode === "coming" && <Badge>{props.note ?? "Coming"}</Badge>}
