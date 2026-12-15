@@ -675,7 +675,10 @@ async fn relaunch_account(
         .accounts
         .lease(&Holder::Task(id.to_string()), &config)
         .await?;
-    Ok(lease.map(|l| l.env).unwrap_or_default())
+    let mut env = lease.map(|l| l.env).unwrap_or_default();
+    // A relaunch's environment replaces the one the worker started with.
+    env.extend(crate::cloud_credentials::env_for(&project.id));
+    Ok(env)
 }
 
 #[derive(Debug, Deserialize, IntoParams)]

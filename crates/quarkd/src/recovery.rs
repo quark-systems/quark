@@ -273,6 +273,7 @@ impl CoordinatorRecovery {
             Ok(mut env) => {
                 env.push(crate::beads::agent_env(&self.home, &project.id));
                 env.extend(crate::credentials::git_env(&self.store, &project.id));
+                env.extend(crate::cloud_credentials::env_for(&project.id));
                 env
             }
             Err(e) => {

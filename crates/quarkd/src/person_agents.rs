@@ -40,6 +40,36 @@ pub struct OwnerAgents {
     /// The issue trackers the owner signed in to that the org has on.
     #[serde(default)]
     pub trackers: Vec<OwnerTracker>,
+    /// The org's cloud accounts the owner may use.
+    #[serde(default)]
+    pub cloud_accounts: Vec<OwnerCloudAccount>,
+}
+
+/// One of the org's cloud accounts the runtime's owner may use: a Project of
+/// theirs may choose it, and its workers then get an hour's credentials.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct OwnerCloudAccount {
+    pub id: String,
+    pub name: String,
+    /// The AWS account id.
+    pub account: String,
+    pub provider: String,
+}
+
+static CLOUD_ACCOUNTS: std::sync::RwLock<Vec<OwnerCloudAccount>> =
+    std::sync::RwLock::new(Vec::new());
+
+/// Records the cloud accounts the owner may use, as Quark Cloud last said.
+pub fn set_cloud_accounts(accounts: Vec<OwnerCloudAccount>) {
+    *CLOUD_ACCOUNTS.write().unwrap_or_else(|e| e.into_inner()) = accounts;
+}
+
+/// The cloud accounts the owner may use.
+pub fn cloud_accounts() -> Vec<OwnerCloudAccount> {
+    CLOUD_ACCOUNTS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// An issue tracker the owner signed in to on Quark Cloud: the edge adds

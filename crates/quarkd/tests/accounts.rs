@@ -1731,6 +1731,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         }),
         agents: kinds.iter().map(|k| k.to_string()).collect(),
         trackers: Vec::new(),
+        cloud_accounts: Vec::new(),
     };
 
     // Kiro isn't installed here.
@@ -1789,4 +1790,43 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         .unwrap();
     assert!(kept(&s).await.is_empty());
     assert!(s.accounts.get(mine["id"].as_str().unwrap()).await.is_ok());
+}
+
+/// A Project chooses one of the org's cloud accounts its owner may use; one
+/// the owner may no longer use shows as unavailable.
+#[tokio::test]
+async fn a_project_chooses_a_cloud_account_its_owner_may_use() {
+    let s = setup();
+    let pid = s
+        .store
+        .create_project(quark_systems::CreateProject {
+            name: "clouds".into(),
+            ..Default::default()
+        })
+        .unwrap()
+        .id;
+    let uri = format!("/v1/projects/{pid}/cloud-account");
+    let dev = quarkd::person_agents::OwnerCloudAccount {
+        id: "aws_dev".into(),
+        name: "Acme dev".into(),
+        account: "441809324821".into(),
+        provider: "aws".into(),
+    };
+    quarkd::person_agents::set_cloud_accounts(vec![dev]);
+    let (st, v) = call(&s.app, "GET", &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v["account"], Value::Null);
+    assert_eq!(v["accounts"][0]["name"], "Acme dev");
+    let (st, v) = call(&s.app, "PUT", &uri, Some(json!({"account": "aws_prod"}))).await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    let (st, v) = call(&s.app, "PUT", &uri, Some(json!({"account": "aws_dev"}))).await;
+    assert_eq!((st, &v["account"]), (StatusCode::OK, &json!("aws_dev")));
+    assert_eq!(v["unavailable"], false);
+    quarkd::person_agents::set_cloud_accounts(Vec::new());
+    let (_, v) = call(&s.app, "GET", &uri, None).await;
+    assert_eq!(v["unavailable"], true, "{v}");
+    let (st, v) = call(&s.app, "PUT", &uri, Some(json!({"account": null}))).await;
+    assert_eq!((st, &v["account"]), (StatusCode::OK, &Value::Null));
+    let (st, _) = call(&s.app, "GET", "/v1/projects/nope/cloud-account", None).await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
 }

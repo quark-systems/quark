@@ -99,6 +99,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0051_issue_tracking", additive),
     migration!("0052_decision_records", additive),
     migration!("0053_account_owners", additive),
+    migration!("0054_project_cloud_accounts", additive),
 ];
 
 /// The schema version a fully migrated database has.

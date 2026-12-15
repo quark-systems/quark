@@ -26,6 +26,7 @@ mod accounts;
 mod artifact_comments;
 mod artifacts;
 mod beads;
+mod cloud_accounts;
 mod collections;
 mod coordinator;
 mod credentials;

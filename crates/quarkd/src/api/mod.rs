@@ -7,6 +7,7 @@ mod attachments;
 pub(crate) mod automation;
 mod beads;
 mod clear;
+mod cloud_account;
 mod collections;
 mod credentials;
 mod dashboard;
@@ -105,6 +106,10 @@ struct Module {
 /// Every API module. A new group of endpoints gets its own module with an
 /// `Api` and a `router()`, and one line here.
 const MODULES: &[Module] = &[
+    Module {
+        router: cloud_account::router,
+        openapi: <cloud_account::Api as OpenApi>::openapi,
+    },
     Module {
         router: routes::router,
         openapi: <routes::Api as OpenApi>::openapi,
