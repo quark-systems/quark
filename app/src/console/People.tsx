@@ -3,6 +3,8 @@
 // saves at once and says so in a toast with Undo; anything that takes access away asks first.
 import React, { useCallback, useEffect, useState } from "react";
 import { Badge, Banner, Button, CopyField, Dialog, EmptyState, Field, Icon, IconButton, Menu, PersonMark, QuarkLoader, RolePicker, ROLES, StatePill, TokenInput, buttonClass, inviteeKind, useToast, type MenuGroup, type OrgRole as PickedRole } from "../ui";
+import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
+import { harnessMark } from "../components/WorkerCard/harnessMarks";
 import { api, ownerId, type CloudOrg, type NewInvitation, type OrgInvitation, type OrgMember, type OrgProject, type OrgRole } from "./api";
 import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
 
@@ -32,7 +34,18 @@ type Ask =
   | { kind: "remove"; member: OrgMember }
   | { kind: "leave" }
   | { kind: "owner"; member: OrgMember; to: PickedRole }
-  | { kind: "withdraw"; invitation: OrgInvitation };
+  | { kind: "withdraw"; invitation: OrgInvitation }
+  | { kind: "renew"; invitation: OrgInvitation };
+
+/** Who an invitation is for: "@ravi-shah", "jo@acme.example", or anyone. */
+export function invitee(i: { login?: string | null; email?: string | null }): string {
+  return i.login ? `@${i.login}` : i.email ?? "Anyone with the link";
+}
+
+/** A date 30 days on, as people read it: "Jan 14". A removed person's projects are kept until then. */
+export function keptUntil(now = Date.now()): string {
+  return new Date(now + 30 * 86_400_000).toLocaleDateString(undefined, { month: "short", day: "numeric" });
+}
 
 export function People({ org, me, left }: { org: CloudOrg; me: string; /** The person left the org. */ left?: () => void }) {
   const [members, setMembers] = useState<OrgMember[] | null>(null);
@@ -42,6 +55,7 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
   const [busy, setBusy] = useState<string | null>(null);
   const [ask, setAsk] = useState<Ask | null>(null);
   const [inviting, setInviting] = useState(false);
+  const [renewed, setRenewed] = useState<{ invitation: OrgInvitation; fresh: NewInvitation } | null>(null);
   const toast = useToast();
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
 
@@ -78,7 +92,9 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
       : <div className="grid flex-1 place-items-center"><QuarkLoader compact title="Loading people" /></div>;
   }
 
-  const owned = (id: string) => projects.filter((p) => ownerId(p) === id).length;
+  const owned = (id: string) => members.find((m) => m.user.id === id)?.projects ?? projects.filter((p) => ownerId(p) === id).length;
+  // Quark Cloud says which agents each person connected; one from before that leaves the column out.
+  const showAgents = members.some((m) => m.agents !== undefined);
   const owners = members.filter((m) => m.owner).length;
   const askName = ask && "member" in ask ? ask.member.user.name : "";
   const askFirst = askName.split(/\s+/)[0];
@@ -92,12 +108,11 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
       <section className="flex flex-col gap-2.5">
         <SectionHead count={members.length}>Members</SectionHead>
         <Table label={`Members of ${org.name}`} testid="members"
-          head={[{ label: "Person" }, { label: "Role" }, { label: "Projects" }, { label: "Last active" }, { label: "Actions", hidden: true }]}>
+          head={[{ label: "Person" }, { label: "Role" }, ...(showAgents ? [{ label: "Agents" }] : []), { label: "Projects" }, { label: "Last active" }, { label: "Actions", hidden: true }]}>
           {members.map((m) => {
             const mine = m.user.id === me;
             // Admins manage members and admins; only owners manage owners.
             const mayChange = !mine && (!!org.owner || !m.owner);
-            const last = (m as { last_active?: string | null }).last_active;
             const roleGroups: MenuGroup[] = [{ label: "Role", actions: ROLES.filter((r) => r.value !== "owner" || org.owner).map((r) => ({
               label: r.value === "owner" && !m.owner ? "Owner…" : r.label, description: r.short, testid: `role-${r.value}`,
               icon: picked(m) === r.value ? <Icon name="check" size={14} /> : undefined, onSelect: () => pickRole(m, r.value),
@@ -130,8 +145,15 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
                       </button>} />
                   ) : <span data-testid="member-role-fixed">{ROLE_WORD[shownRole(m)]}</span>}
                 </Td>
+                {showAgents && (
+                  <Td data-testid="member-agents">
+                    {m.agents?.length
+                      ? <span className="flex items-center gap-1.5" role="list" aria-label={`Agents ${m.user.name} connected`}>{m.agents.map((h) => <span key={h} role="listitem" className="grid size-5 place-items-center"><HarnessLogo harness={h} size={16} title={harnessMark(h).name} /></span>)}</span>
+                      : <span className="text-s text-dim">None connected</span>}
+                  </Td>
+                )}
                 <Td className="tabular-nums text-dim">{owned(m.user.id)}</Td>
-                <Td className="text-dim">{lastActive(last)}</Td>
+                <Td className="text-dim">{lastActive(m.last_active)}</Td>
                 <Td right>
                   {(mine || mayChange) && <Menu label={`Actions for ${m.user.name}`} align="end" groups={rowGroups}
                     trigger={<IconButton label={`Actions for ${m.user.name}`} data-testid="member-actions"><Icon name="more" size={16} /></IconButton>} />}
@@ -149,16 +171,20 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
           head={[{ label: "Invited" }, { label: "Role" }, { label: "Invited by" }, { label: "State" }, { label: "Expires" }, { label: "Actions", hidden: true }]}
           empty={invites.length === 0 ? <EmptyState title="No invitations waiting" action={<Button onClick={() => setInviting(true)}>Invite people</Button>}>People you invite show here until they join.</EmptyState> : undefined}>
           {invites.map((i) => {
-            const email = (i as { email?: string | null }).email;
-            const expired = Date.parse(i.expires_at) < Date.now();
+            const expired = i.state ? i.state === "expired" : Date.parse(i.expires_at) < Date.now();
             return (
               <tr key={i.id} data-testid="invitation">
-                <Td grow><span className="block truncate">{i.login ? `@${i.login}` : email ?? "Anyone with the link"}</span></Td>
+                <Td grow><span className="block truncate">{invitee(i)}</span></Td>
                 <Td>{ROLE_WORD[i.role]}</Td>
                 <Td><span className="flex items-center gap-2"><PersonMark size={18} name={i.invited_by.name} login={i.invited_by.login} avatarUrl={i.invited_by.avatar_url} />{i.invited_by.name}</span></Td>
                 <Td><StatePill state={expired ? "failed" : "queued"} label={expired ? "Expired" : "Invited"} /></Td>
-                <Td className="text-dim">{lastActive(i.expires_at).replace(/^—$/, "Never")}</Td>
-                <Td right><Button kind="quiet" className="h-7 px-2 text-s" onClick={() => setAsk({ kind: "withdraw", invitation: i })} aria-label={`Withdraw the invitation for ${i.login ? `@${i.login}` : email ?? "the link"}`}>Withdraw</Button></Td>
+                <Td className="text-dim">{expires(i.expires_at)}</Td>
+                <Td right>
+                  <span className="flex justify-end gap-1">
+                    <Button kind="quiet" className="h-7 px-2 text-s" onClick={() => setAsk({ kind: "renew", invitation: i })} data-testid="invitation-renew" aria-label={`New link for ${invitee(i)}`}>New link</Button>
+                    <Button kind="quiet" className="h-7 px-2 text-s" onClick={() => setAsk({ kind: "withdraw", invitation: i })} data-testid="invitation-withdraw" aria-label={`Withdraw the invitation for ${invitee(i)}`}>Withdraw</Button>
+                  </span>
+                </Td>
               </tr>
             );
           })}
@@ -168,7 +194,8 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
       <Dialog open={ask?.kind === "remove"} onOpenChange={() => setAsk(null)} danger testid="remove-member"
         title={`Remove ${askName} from ${org.name}?`} keep={`Keep ${askFirst}`} action={`Remove ${askFirst}`} running="Removing…"
         consequences={ask?.kind === "remove" ? [
-          owned(ask.member.user.id) > 0 ? `Their ${owned(ask.member.user.id) === 1 ? "project stops" : `${owned(ask.member.user.id)} projects stop`} and nobody can open ${owned(ask.member.user.id) === 1 ? "it" : "them"}. An admin can delete ${owned(ask.member.user.id) === 1 ? "it" : "them"} on Usage.` : "They have no projects here.",
+          owned(ask.member.user.id) > 0 ? `Their ${owned(ask.member.user.id) === 1 ? "project stops" : `${owned(ask.member.user.id)} projects stop`} and nobody can open ${owned(ask.member.user.id) === 1 ? "it" : "them"}. Admins still see ${owned(ask.member.user.id) === 1 ? "it" : "them"} on Projects, kept until ${keptUntil()}.` : "They have no projects here.",
+          "You can invite them again later.",
           "Their agent connections stay with their own account.",
         ] : undefined}
         onAction={async () => { if (ask?.kind !== "remove") return; await api.removeMember(org.id, ask.member.user.id); await load(); toast(`${ask.member.user.name} was removed from ${org.name}`); }}>
@@ -196,58 +223,92 @@ export function People({ org, me, left }: { org: CloudOrg; me: string; /** The p
           : `${askFirst} can no longer manage owners or delete the org.`}
       </Dialog>
       <Dialog open={ask?.kind === "withdraw"} onOpenChange={() => setAsk(null)} danger testid="withdraw-invitation"
-        title={ask?.kind === "withdraw" ? `Withdraw the invitation${ask.invitation.login ? ` for @${ask.invitation.login}` : ""}?` : ""}
+        title={ask?.kind === "withdraw" ? `Withdraw the invitation${ask.invitation.login || ask.invitation.email ? ` for ${invitee(ask.invitation)}` : ""}?` : ""}
         keep="Keep it" action="Withdraw invitation" running="Withdrawing…"
         onAction={async () => { if (ask?.kind !== "withdraw") return; await api.revokeInvitation(org.id, ask.invitation.id); await load(); toast("Invitation withdrawn"); }}>
         Its link stops working at once.
+      </Dialog>
+      <Dialog open={ask?.kind === "renew"} onOpenChange={() => setAsk(null)} testid="renew-invitation"
+        title={ask?.kind === "renew" ? `Make a new link${ask.invitation.login || ask.invitation.email ? ` for ${invitee(ask.invitation)}` : ""}?` : ""}
+        keep="Keep the old link" action="Make a new link" running="Making it…"
+        onAction={async () => {
+          if (ask?.kind !== "renew") return;
+          const fresh = await api.renewInvitation(org.id, ask.invitation.id);
+          await load();
+          // This dialog closes and hands focus back before the link is shown.
+          setTimeout(() => setRenewed({ invitation: ask.invitation, fresh }), 0);
+        }}>
+        A link can't be shown again after it is made. The link you sent before stops working, and the new one lasts 7 days.
+      </Dialog>
+      <Dialog open={!!renewed} onOpenChange={(o) => { if (!o) setRenewed(null); }} form testid="renewed-link" title="Send this link" action="Done" onAction={() => {}}>
+        {renewed && (
+          <>
+            <p className="m-0">It works once, for 7 days, and is shown only now. Quark Cloud doesn't send it for you.</p>
+            <Field label={invitee(renewed.invitation)}>
+              <CopyField label={`Invitation link for ${invitee(renewed.invitation)}`} value={invitationLink(location.origin, renewed.fresh.code)} max={52} testid="invite-link" />
+            </Field>
+          </>
+        )}
       </Dialog>
       <InviteDialog org={org} open={inviting} onOpenChange={setInviting} onInvited={() => void load()} />
     </div>
   );
 }
 
-/** Invite people by GitHub username, or make one link anyone can use. The links are shown once, to copy. */
+/** When an invitation stops working: "Tomorrow", "Dec 20", "Today, 4:10 PM", and the day it lapsed once it has. */
+export function expires(ts: string | null | undefined, now = Date.now()): string {
+  const t = ts ? Date.parse(ts) : NaN;
+  if (!isFinite(t)) return "Never";
+  const d = new Date(t), n = new Date(now);
+  if (d.toDateString() === n.toDateString()) return `Today, ${d.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}`;
+  if (d.toDateString() === new Date(now + 86_400_000).toDateString()) return "Tomorrow";
+  return d.toLocaleDateString(undefined, d.getFullYear() === n.getFullYear() ? { month: "short", day: "numeric" } : { month: "short", day: "numeric", year: "numeric" });
+}
+
+/** Invite people by GitHub username or email, or make one link anyone can use. The links are shown once, to copy: Quark Cloud sends no mail. */
 function InviteDialog({ org, open, onOpenChange, onInvited }: { org: CloudOrg; open: boolean; onOpenChange: (open: boolean) => void; onInvited: () => void }) {
   const [who, setWho] = useState<string[]>([]);
   const [role, setRole] = useState<PickedRole>("member");
-  const [made, setMade] = useState<{ who: string | null; inv: NewInvitation }[] | null>(null);
+  const [made, setMade] = useState<NewInvitation[] | null>(null);
   useEffect(() => { if (open) { setWho([]); setRole("member"); setMade(null); } }, [open]);
-  // Quark Cloud invites by GitHub username today; an email can't be matched to a sign-in yet.
-  const good = who.filter((t) => inviteeKind(t) === "github").map((t) => t.replace(/^@/, ""));
-  const bad = who.length - good.length;
+  const logins = who.filter((t) => inviteeKind(t) === "github").map((t) => t.trim().replace(/^@/, ""));
+  const emails = who.filter((t) => inviteeKind(t) === "email").map((t) => t.trim());
+  const good = logins.length + emails.length;
+  const bad = who.length - good;
   const send = async () => {
     const apiRole: OrgRole = role === "admin" || role === "owner" ? "admin" : "member";
-    const out: { who: string | null; inv: NewInvitation }[] = [];
-    if (good.length === 0) out.push({ who: null, inv: await api.invite(org.id, apiRole) });
-    for (const login of good) out.push({ who: login, inv: await api.invite(org.id, apiRole, login) });
-    setMade(out);
+    setMade(await api.invite(org.id, apiRole, logins, emails));
     onInvited();
     // The dialog stays open to hand over the links.
     return false;
   };
   if (made) {
+    const named = made.some((m) => m.login), mailed = made.some((m) => m.email);
     return (
-      <Dialog open={open} onOpenChange={onOpenChange} form testid="invite-links" title={made.length === 1 ? "Send this link" : "Send these links"}
+      <Dialog open={open} onOpenChange={onOpenChange} form testid="invite-links" title={made.length === 1 ? "Send this link" : `${made.length} links to send`}
         action="Done" onAction={() => {}}>
-        <p className="m-0">Each link works once, for 7 days, and is shown only now. {made.some((m) => m.who) ? "Only the named GitHub account can use its link." : "Anyone with this link can join."}</p>
+        <p className="m-0">
+          Quark Cloud doesn't send these for you. Each link works once, for 7 days, and is shown only now; New link on Invitations makes another.
+          {named && " A link for a GitHub username works only for that account."}{mailed && " A link for an email works for whoever opens it."}{!named && !mailed && " Anyone with this link can join."}
+        </p>
         {made.map((m) => (
-          <Field key={m.inv.id} label={m.who ? `@${m.who}` : "Anyone with the link"}>
-            <CopyField label={m.who ? `Invitation link for @${m.who}` : "Invitation link"} value={invitationLink(location.origin, m.inv.code)} max={52} testid="invite-link" />
+          <Field key={m.id} label={invitee(m)}>
+            <CopyField label={`Invitation link for ${invitee(m)}`} value={invitationLink(location.origin, m.code)} max={52} testid="invite-link" />
           </Field>
         ))}
       </Dialog>
     );
   }
   return (
-    <Dialog open={open} onOpenChange={onOpenChange} form testid="invite" title={`Invite people to ${org.name}`} keep="Cancel" running="Inviting…" canAct={bad === 0}
-      action={good.length === 0 ? "Make an invitation link" : `Invite ${good.length} ${good.length === 1 ? "person" : "people"}`}
+    <Dialog open={open} onOpenChange={onOpenChange} form testid="invite" title={`Invite people to ${org.name}`} keep="Cancel" running="Inviting…" canAct={bad === 0 && good <= 50}
+      action={good === 0 ? "Make an invitation link" : `Make ${good} ${good === 1 ? "invitation" : "invitations"}`}
       onAction={send}>
-      <Field label="GitHub usernames" group
-        hint="Each person gets a link only their GitHub account can use. Leave this empty to make one link anyone can use."
-        error={bad > 0 ? `${bad === 1 ? "One entry is" : `${bad} entries are`} not a GitHub username. Fix or remove ${bad === 1 ? "it" : "them"}.` : undefined}>
-        <TokenInput label="GitHub usernames" placeholder="@username, @another" value={who} onChange={setWho} valid={(t) => inviteeKind(t) === "github"} testid="invite-who" />
+      <Field label="GitHub usernames or emails" group
+        hint="Separate with a comma or a space. Each gets a link for you to send; they sign in with GitHub to join. Leave this empty to make one link anyone can use."
+        error={bad > 0 ? `${bad === 1 ? "One entry is" : `${bad} entries are`} not a GitHub username or an email. Fix or remove ${bad === 1 ? "it" : "them"}.` : good > 50 ? "Invite at most 50 people at a time." : undefined}>
+        <TokenInput label="GitHub usernames or emails" placeholder="@username, name@example.com" value={who} onChange={setWho} valid={(t) => inviteeKind(t) !== null} testid="invite-who" />
       </Field>
-      <Field label="Role" group>
+      <Field label="Role for these people" group>
         <RolePicker value={role} onChange={setRole} testid="invite-role" />
       </Field>
     </Dialog>

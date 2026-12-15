@@ -3,7 +3,9 @@
 // owner. A row opens a drawer with what is known about the project. The word "runtime" is not
 // used here; a project that can't run points to Usage.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Badge, Banner, Button, ButtonLink, Drawer, EmptyState, Facts, FilterChip, PersonMark, QuarkLoader, StatePill, type PillState } from "../ui";
+import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
+import { harnessMark } from "../components/WorkerCard/harnessMarks";
+import { Badge, Banner, Button, ButtonLink, Dialog, Drawer, EmptyState, Facts, FilterChip, PersonMark, QuarkLoader, StatePill, useToast, type PillState } from "../ui";
 import { api, ownerId, type CloudCluster, type CloudOrg, type CloudUser, type Fleet, type OrgMember, type OrgProject, type Usage } from "./api";
 import { Table, Td, PageHead, lastActive } from "./kit";
 import { clusterRow, hours, type ClusterRow } from "./model";
@@ -11,28 +13,29 @@ import { quarkHref, useOpenQuark } from "./runtime";
 
 type Filter = "all" | "yours" | "attention";
 
-/** What the server may say a project is doing, once it reports it. */
-type Activity = "working" | "needs_you" | "idle";
-
 export interface ProjectState { state: PillState; label: string; attention: boolean; problem?: string }
 
 /**
  * A project's state in one word. What stops it from running comes first (its runtime can't wake or
  * didn't start), then asleep, then what it is doing when Quark Cloud knows, else that it is running.
  */
-export function projectState(p: { status: string; activity?: string | null }, rt: ClusterRow | undefined): ProjectState {
+export function projectState(p: { status: string; activity?: string | null; kept_until?: string | null }, rt: ClusterRow | undefined): ProjectState {
+  // Its owner left the org: it is stopped and kept, whatever its runtime last said.
+  if (p.kept_until) return { state: "idle", label: "Kept", attention: false };
   if (rt?.filter === "attention") return { state: "failed", label: rt.stateLabel, attention: true, problem: rt.problem };
   if (p.status !== "ready") return { state: "queued", label: p.status.charAt(0).toUpperCase() + p.status.slice(1), attention: false };
   if (rt?.stateLabel === "Asleep") return { state: "idle", label: "Asleep", attention: false };
   if (rt?.stateLabel === "Starting" || rt?.stateLabel === "Waking") return { state: "queued", label: rt.stateLabel, attention: false };
-  const a = p.activity as Activity | null | undefined;
+  const a = p.activity;
   if (a === "needs_you") return { state: "needs", label: "Needs you", attention: true };
   if (a === "working") return { state: "busy", label: "Working", attention: false };
   if (a === "idle") return { state: "idle", label: "Idle", attention: false };
   return rt ? { state: rt.state, label: rt.stateLabel, attention: false } : { state: "idle", label: "Unknown", attention: false };
 }
 
-interface Row { p: OrgProject & { activity?: string | null; last_active?: string | null; created_at?: string | null; agents?: string[]; repositories?: string[] }; key: string; owner: CloudUser | null; mine: boolean; rt?: ClusterRow; st: ProjectState }
+const dayOf = (ts: string) => new Date(ts).toLocaleDateString(undefined, { dateStyle: "medium" });
+
+interface Row { p: OrgProject; key: string; owner: CloudUser | null; mine: boolean; rt?: ClusterRow; st: ProjectState }
 
 export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudUser; usageHref: (runtime: string) => string }) {
   const admin = org.role === "admin";
@@ -41,6 +44,8 @@ export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudU
   const [filter, setFilter] = useState<Filter>("all");
   const [open, setOpen] = useState<string | null>(() => new URLSearchParams(location.search).get("project"));
   const quark = useOpenQuark(org, user);
+  const toast = useToast();
+  const [deleting, setDeleting] = useState<Row | null>(null);
 
   const load = useCallback(async () => {
     try {
@@ -134,15 +139,17 @@ export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudU
       )}
 
       <Drawer open={!!sel} onOpenChange={(o) => { if (!o) show(null); }} kicker="Project" title={sel?.p.name ?? ""} testid="project-drawer"
-        footer={sel?.mine ? <ButtonLink kind="primary" href={openHref(sel)}>Open in Quark</ButtonLink> : undefined}>
+        footer={sel?.mine ? <><Button kind="danger" data-testid="project-delete" onClick={() => setDeleting(sel)}>Delete project…</Button><ButtonLink kind="primary" href={openHref(sel)}>Open in Quark</ButtonLink></> : undefined}>
         {sel && (
           <>
             {sel.st.problem && <Banner tone="danger" title={`${sel.st.label}.`} action={admin ? <ButtonLink href={usageHref(sel.p.runtime)}>See usage</ButtonLink> : undefined}>{sel.st.problem}</Banner>}
+            {sel.p.kept_until && <Banner tone="info" title={`Kept until ${dayOf(sel.p.kept_until)}.`}>Its owner is no longer in {org.name}, so it is stopped and nobody can open it. Inviting them again brings it back.</Banner>}
             <Facts rows={[
               ["Owner", sel.owner ? <span key="o" className="flex items-center gap-2"><PersonMark name={sel.owner.name} login={sel.owner.login} avatarUrl={sel.owner.avatar_url} />{sel.owner.name}{sel.mine && <Badge>You</Badge>}</span> : "—"],
               ["State", <StatePill key="s" state={sel.st.state} label={sel.st.label} />],
-              ["Repositories", sel.p.repositories?.length ? sel.p.repositories.join(", ") : String(sel.p.repos)],
-              ...(sel.p.created_at ? [["Created", new Date(sel.p.created_at).toLocaleDateString(undefined, { dateStyle: "medium" })] as [string, React.ReactNode]] : []),
+              ["Repositories", sel.p.repositories?.length ? <span key="r" className="flex flex-col gap-0.5 wrap-anywhere">{sel.p.repositories.map((r) => <span key={r}>{r}</span>)}</span> : String(sel.p.repos)],
+              ...(sel.p.agents?.length ? [["Agents used", <span key="a" className="flex flex-col gap-1">{sel.p.agents.map((h) => <span key={h} className="flex items-center gap-2"><HarnessLogo harness={h} size={16} title="" />{harnessMark(h).name}</span>)}</span>] as [string, React.ReactNode]] : []),
+              ...(sel.p.created_at ? [["Created", dayOf(sel.p.created_at)] as [string, React.ReactNode]] : []),
               ["Last active", lastActive(sel.p.last_active ?? sel.p.updated_at)],
               ...(admin && monthHours !== undefined && monthHours !== null ? [["This month", `${hours(monthHours)} awake, with ${sel.mine ? "your" : "the owner's"} other projects`] as [string, React.ReactNode]] : []),
             ]} />
@@ -156,6 +163,19 @@ export function Projects({ org, user, usageHref }: { org: CloudOrg; user: CloudU
           </>
         )}
       </Drawer>
+
+      <Dialog open={!!deleting} onOpenChange={(o) => { if (!o) setDeleting(null); }} danger testid="delete-project" typeToConfirm={deleting?.p.name}
+        title={`Delete ${deleting?.p.name ?? "this project"}?`} keep="Keep project" action="Delete project" running="Deleting…"
+        consequences={["Its agents stop, and the project and everything Quark holds for it are deleted.", "Work that hasn't been pushed is lost. If Quark finds any, it archives the project instead.", "Its repositories on GitHub are not touched."]}
+        onAction={async () => {
+          if (!deleting) return;
+          const out = await api.deleteProject(deleting.p.runtime, deleting.p.id, deleting.p.name);
+          show(null);
+          await load();
+          toast(out === "deleted" ? `${deleting.p.name} was deleted` : `${deleting.p.name} was archived, not deleted: it has work that hasn't landed or an agent that didn't stop. Open Quark to see it.`);
+        }}>
+        This can't be undone.
+      </Dialog>
     </div>
   );
 }

@@ -35,3 +35,9 @@ describe("lastActive", () => {
     expect(lastActive(null, now)).toBe("—");
   });
 });
+
+describe("a project whose owner left", () => {
+  it("is kept, whatever its runtime last said", () => {
+    expect(projectState({ status: "ready", activity: "working", kept_until: "2027-01-14T00:00:00Z" }, rt({}))).toEqual({ state: "idle", label: "Kept", attention: false });
+  });
+});
