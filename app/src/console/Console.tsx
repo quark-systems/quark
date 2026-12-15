@@ -12,6 +12,7 @@ import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type
 import { Clusters } from "./Clusters";
 import { Home } from "./Home";
 import { People } from "./People";
+import { Projects } from "./Projects";
 import { Settings } from "./Settings";
 import { Tools } from "./Tools";
 import { useOpenQuark } from "./runtime";
@@ -96,7 +97,8 @@ export function Console() {
   useEffect(() => {
     if (!me) return;
     const want = routeHref({ page, org: route.org, runtime });
-    if (location.pathname + location.search !== want) history.replaceState(null, "", want);
+    // Only the page's name is corrected; what a page adds to its own address (an open drawer) stays.
+    if (location.pathname !== want.split("?")[0]) history.replaceState(null, "", want);
   }, [me, page, route.org, runtime]);
   useEffect(() => { document.title = `${TITLE[page]} · ${org?.name ?? "Quark Cloud"}`; }, [page, org?.name]);
 
@@ -170,10 +172,8 @@ export function Console() {
           </div>
         )}
         {org && page === "home" && <Home key={org.id} org={org} user={me.user} link={(p) => link(p, org.id)} runtimeHref={(id) => runtimeHref(id, org.id)} />}
-        {org && page === "projects" && (
-          <Clusters key={org.id} org={org} me={me.user.id} myName={me.user.name} href={(id) => runtimeHref(id, org.id)} open={(id) => go({ page: "usage", org: org.id, runtime: id })} />
-        )}
-        {org && page === "people" && <People key={org.id} org={org} me={me.user.id} />}
+        {org && page === "projects" && <Projects key={org.id} org={org} user={me.user} usageHref={(id) => runtimeHref(id, org.id)} />}
+        {org && page === "people" && <People key={org.id} org={org} me={me.user.id} left={() => { go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {org && page === "agents" && <Tools key={org.id} org={org} me={me.user.id} />}
         {org && page === "usage" && !runtime && (
           <>

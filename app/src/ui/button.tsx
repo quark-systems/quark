@@ -53,9 +53,10 @@ export function ButtonLink({ kind = "secondary", wrap = false, className, childr
 }
 
 /** An icon-only button, 30px square. `label` names it for screen readers and shows as its tooltip. */
-export function IconButton({ label, kind = "quiet", className, children, ...props }: Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "aria-label"> & { label: string; kind?: ButtonKind }) {
-  return (
-    <button type="button" aria-label={label} title={props.title ?? label} {...props}
-      className={buttonClass(kind, className, true)}>{children}</button>
-  );
-}
+export const IconButton = React.forwardRef<HTMLButtonElement, Omit<React.ButtonHTMLAttributes<HTMLButtonElement>, "aria-label"> & { label: string; kind?: ButtonKind }>(
+  function IconButton({ label, kind = "quiet", className, children, ...props }, ref) {
+    return (
+      <button ref={ref} type="button" aria-label={label} title={props.title ?? label} {...props}
+        className={buttonClass(kind, className, true)}>{children}</button>
+    );
+  });

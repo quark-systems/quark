@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, inviteeKind } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -748,6 +748,18 @@ export const CATALOGUE: CatalogueEntry[] = [
     contract: "title says what is missing; children is one line on what makes it appear; action is one button that does it.",
     example: () => <EmptyState title="No projects yet" action={<Button>Open Quark</Button>}>Projects are created in Quark. Yours will show here with their state.</EmptyState>,
   },
+  {
+    name: "Drawer",
+    when: "Show the detail of one row of a list (a project, a person, a runtime) without leaving the list. For a question that must be answered, use Dialog.",
+    contract: "open, onOpenChange; title is the row's name and kicker its kind; children is the detail; footer holds actions that stay at the bottom; width (440). Escape, Close or a click outside closes it and focus returns to what opened it.",
+    example: () => <DrawerExample />,
+  },
+  {
+    name: "Facts",
+    when: "List what is known about one thing as label and value pairs, in a Drawer.",
+    contract: "rows of [label, value]; a value may be any element (a pill, a person).",
+    example: () => <div style={{ width: "100%", maxWidth: 360 }}><Facts rows={[["Owner", "Leo Marsh"], ["Repositories", "acme-robotics/label-printer"], ["Created", "Dec 9, 2026"]]} /></div>,
+  },
 ];
 
 function ToggleSample({ bare }: { bare?: boolean }) {
@@ -891,4 +903,17 @@ function TokenInputExample() {
 function RolePickerExample() {
   const [r, setR] = useState<OrgRole>("member");
   return <div style={{ width: "100%", maxWidth: 420 }}><RolePicker value={r} onChange={setR} canGrantOwner /></div>;
+}
+
+function DrawerExample() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <Button onClick={() => setOpen(true)}>Open a project's detail</Button>
+      <Drawer open={open} onOpenChange={setOpen} kicker="Project" title="Label printer" footer={<Button kind="danger">Delete project…</Button>}>
+        <Banner tone="danger" title="Can't wake.">No room on the cluster.</Banner>
+        <Facts rows={[["Owner", "Leo Marsh"], ["State", <StatePill key="s" state="failed" label="Can't wake" />], ["Last active", "Today, 2:14 PM"]]} />
+      </Drawer>
+    </>
+  );
 }
