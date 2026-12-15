@@ -201,6 +201,8 @@ pub fn from_person(e: &TranscriptEntry) -> bool {
     !(t.starts_with(ENGINE_NOTE)
         || is_wake(t)
         || t.starts_with('<')
+        // Kiro's notice that a background job the agent started has ended.
+        || t.starts_with("[JOB NOTIFICATION]")
         || t.starts_with("\u{2063}FIRSTMATE_OP:")
         || t.starts_with("FIRSTMATE_OP:"))
 }
@@ -414,6 +416,9 @@ mod tests {
         assert!(!from_person(&user("Engine note: Project memory: x")));
         assert!(!from_person(&user("<system-reminder>x</system-reminder>")));
         assert!(!from_person(&user("\u{2063}FIRSTMATE_OP: v1 watcher: x")));
+        assert!(!from_person(&user(
+            "[JOB NOTIFICATION]\n\nA background job you started has ended. This notification is from Kiro, not from the user."
+        )));
         // A person may start with "Wake up".
         assert!(from_person(&user("Wake up: the build is red")));
     }
