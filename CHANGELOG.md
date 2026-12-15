@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's API for the console's People and Projects pages. Each project row adds `created_at`, `activity`
+  (`working`, `needs_you` or `idle`, as its runtime last reported), `last_active`, `agents` (harness ids),
+  `repositories` (`owner/name`, never a URL) and `kept_until`. Admins, and each person for their own row, see a
+  member's `agents`, `projects` and `last_active`. `POST .../invitations` takes `logins` and `emails` and makes one
+  invitation each; an email is a label, since Quark Cloud sends no mail. Invitations list `email` and `state`
+  (`invited`, or `expired` for 30 days). `POST .../invitations/{id}/link` gives an invitation a new link. A person
+  removed from an org has their runtime there stopped and kept for 30 days, or given back if they rejoin.
 - The console has a Home page and a new frame. Home shows setup steps until an org is ready (GitHub, agents, your own
   agent), then what needs an admin, your projects and your agents. The nav shows only the pages your role can use, the
   org switcher and Create an org sit at the top, and your account, appearance and Sign out sit under your name. Tools

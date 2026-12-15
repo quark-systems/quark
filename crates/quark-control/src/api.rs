@@ -87,6 +87,10 @@ pub fn router(app: Arc<App>) -> Router {
         )
         .route("/v1/orgs/{org}/invitations/{id}", delete(revoke_invitation))
         .route(
+            "/v1/orgs/{org}/invitations/{id}/link",
+            post(renew_invitation),
+        )
+        .route(
             "/v1/orgs/{org}/data-planes",
             get(list_data_planes).post(create_data_plane),
         )
@@ -809,8 +813,22 @@ async fn members(
     Path(org): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
-    require_role(&app, &org, &who.sub, Role::Viewer).await?;
-    Ok(Json(json!({"members": app.db.members(&org).await?})))
+    let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
+    // What each person uses and does is for admins, and for the person.
+    let members: Vec<_> = app
+        .db
+        .members(&org)
+        .await?
+        .into_iter()
+        .map(|m| {
+            if role == Role::Admin || m.user.id == who.sub {
+                m
+            } else {
+                m.private()
+            }
+        })
+        .collect();
+    Ok(Json(json!({"members": members})))
 }
 
 #[derive(Deserialize)]
@@ -853,6 +871,15 @@ async fn remove_member(
         if let Err(e) = clusters.release_runtimes(&user, &theirs).await {
             tracing::warn!(org = %org, user = %user, error = %format!("{e:#}"), "the Quark Cluster didn't release the person's runtimes");
         }
+        // Stopped, and kept for 30 days.
+        for dp in &theirs {
+            if let Err(e) = clusters
+                .act(dp, crate::clusters::ClusterAction::Suspend)
+                .await
+            {
+                tracing::warn!(org = %org, data_plane = %dp, error = %format!("{e:#}"), "couldn't stop a removed person's runtime");
+            }
+        }
     }
     Ok(done)
 }
@@ -885,8 +912,23 @@ struct NewInvitation {
     /// Only this GitHub login may accept, when set.
     #[serde(default)]
     login: Option<String>,
+    /// One invitation for each of these GitHub logins; only that login may
+    /// accept it.
+    #[serde(default)]
+    logins: Vec<String>,
+    /// One invitation for each of these email addresses. A label only:
+    /// Quark Cloud sends no mail and knows nobody's email, so anyone with the
+    /// link may accept it.
+    #[serde(default)]
+    emails: Vec<String>,
 }
 
+/// The most invitations one request makes.
+const MAX_INVITATIONS: usize = 50;
+
+/// `POST /v1/orgs/{org}/invitations`: with `logins` or `emails`, one
+/// invitation for each, as `{invitations: [...]}`; with neither, one open
+/// link, as a single invitation. Each code is shown this once.
 async fn create_invitation(
     State(app): St,
     headers: HeaderMap,
@@ -895,25 +937,96 @@ async fn create_invitation(
 ) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
     let who = session(&app, &headers)?;
     require_role(&app, &org, &who.sub, Role::Admin).await?;
+    let clean = |v: &[String]| -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for x in v
+            .iter()
+            .map(|x| x.trim().trim_start_matches('@'))
+            .filter(|x| !x.is_empty())
+        {
+            if !out.iter().any(|o| o.eq_ignore_ascii_case(x)) {
+                out.push(x.to_string());
+            }
+        }
+        out
+    };
+    let (logins, emails) = (clean(&r.logins), clean(&r.emails));
+    if logins.len() + emails.len() > MAX_INVITATIONS {
+        return Err(ApiError::bad("at most 50 invitations at once"));
+    }
+    if let Some(bad) = emails.iter().find(|e| !email_ok(e)) {
+        return Err(ApiError::bad(format!("{bad} isn't an email address")));
+    }
+    let make = |login: Option<String>, email: Option<String>| {
+        let (app, org, sub) = (app.clone(), org.clone(), who.sub.clone());
+        async move {
+            let code = secret::token("inv");
+            let expires = OffsetDateTime::now_utc() + INVITATION_TTL;
+            let id = app
+                .db
+                .create_invitation(
+                    &org,
+                    r.role,
+                    login.as_deref(),
+                    email.as_deref(),
+                    &secret::hash(&code),
+                    &sub,
+                    expires,
+                )
+                .await?;
+            Ok::<_, ApiError>(json!({"id": id, "code": code, "role": r.role,
+                "login": login, "email": email,
+                "expires_at": expires.format(&time::format_description::well_known::Rfc3339).ok()}))
+        }
+    };
+    if logins.is_empty() && emails.is_empty() {
+        let login = r
+            .login
+            .as_deref()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(String::from);
+        return Ok((StatusCode::CREATED, Json(make(login, None).await?)));
+    }
+    let mut made = Vec::new();
+    for l in logins {
+        made.push(make(Some(l), None).await?);
+    }
+    for e in emails {
+        made.push(make(None, Some(e)).await?);
+    }
+    Ok((StatusCode::CREATED, Json(json!({"invitations": made}))))
+}
+
+fn email_ok(e: &str) -> bool {
+    e.len() <= 254
+        && !e.chars().any(char::is_whitespace)
+        && e.split_once('@').is_some_and(|(a, d)| {
+            !a.is_empty() && d.contains('.') && !d.starts_with('.') && !d.ends_with('.')
+        })
+}
+
+/// `POST /v1/orgs/{org}/invitations/{id}/link`: a new code for an invitation
+/// nobody has accepted, with a new expiry. Codes are kept only as hashes, so
+/// the old one can't be shown again; it stops working. Admins only.
+async fn renew_invitation(
+    State(app): St,
+    headers: HeaderMap,
+    Path((org, id)): Path<(String, String)>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    require_role(&app, &org, &who.sub, Role::Admin).await?;
     let code = secret::token("inv");
     let expires = OffsetDateTime::now_utc() + INVITATION_TTL;
-    let id = app
+    if !app
         .db
-        .create_invitation(
-            &org,
-            r.role,
-            r.login.as_deref().map(str::trim).filter(|l| !l.is_empty()),
-            &secret::hash(&code),
-            &who.sub,
-            expires,
-        )
-        .await?;
-    // The code is shown this once.
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"id": id, "code": code, "role": r.role,
-                    "expires_at": expires.format(&time::format_description::well_known::Rfc3339).ok()})),
-    ))
+        .renew_invitation(&org, &id, &secret::hash(&code), expires)
+        .await?
+    {
+        return Err(ApiError::not_found("invitation"));
+    }
+    Ok(Json(json!({"id": id, "code": code,
+        "expires_at": expires.format(&time::format_description::well_known::Rfc3339).ok()})))
 }
 
 async fn list_invitations(

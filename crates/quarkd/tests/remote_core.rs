@@ -416,6 +416,11 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         status: "ready".into(),
         repos: 2,
         updated_at: "2026-12-14T00:00:00Z".into(),
+        created_at: "2026-12-01T00:00:00Z".into(),
+        activity: "needs_you",
+        last_active: "2026-12-14T01:00:00Z".into(),
+        agents: vec!["claude-code".into()],
+        repositories: vec!["acme/app".into(), "tool".into()],
     };
     core.heartbeat(2, std::slice::from_ref(&selah))
         .await
@@ -423,6 +428,8 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
     let beat = cp.beats.lock().unwrap()[0].clone();
     assert_eq!(beat["projects"][0]["name"], "Selah");
     assert_eq!(beat["projects"][0]["repos"], 2);
+    assert_eq!(beat["projects"][0]["activity"], "needs_you");
+    assert_eq!(beat["projects"][0]["repositories"][0], "acme/app");
     assert_eq!(beat["epoch"], 1);
     assert_eq!(beat["nodes"], 2);
     assert_eq!(beat["address"], "https://core.test/dp_1");
