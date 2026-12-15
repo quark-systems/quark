@@ -2308,3 +2308,38 @@ test("opening a parked worker's terminal wakes it", async ({ page }) => {
   // Off the board again, so later tests see the demo as it was.
   for (const action of ["cancel", "clear"]) await page.request.post(`http://127.0.0.1:7392/v1/tasks/${encodeURIComponent(tid)}:${action}`);
 });
+
+test("cloud account: a project picks one its owner may use, and the setting is left out where there are none", async ({ page }) => {
+  await open(page, "#/");
+  const proj = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ name: "Cloud account check", repos: [{ url: "git@github.com:acme/web.git" }], agent_config: { harness: "claude-code" } }),
+  })).json());
+  // A daemon without the route: no setting.
+  await open(page, `#/p/${proj.id}/settings/repositories`);
+  await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
+  await expect(page.getByTestId("setting-cloud-account")).toHaveCount(0);
+
+  const accounts = [{ id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws" }, { id: "ca_2", name: "Acme prod", account: "441809320077", provider: "aws" }];
+  let account: string | null = null;
+  await page.route("**/v1/projects/*/cloud-account", async (route) => {
+    if (route.request().method() === "PUT") {
+      const want = (route.request().postDataJSON() as { account: string | null }).account;
+      if (want === "ca_2") return route.fulfill({ status: 422, json: { error: { code: "not_allowed", message: "not allowed" } } });
+      account = want;
+    }
+    return route.fulfill({ json: { account, accounts, unavailable: false } });
+  });
+  await page.reload();
+  const row = page.getByTestId("setting-cloud-account");
+  const pick = row.getByTestId("cloud-account-pick");
+  await expect(pick).toContainText("None");
+  await pick.click();
+  await page.getByRole("option", { name: "AWS · Acme prod (…0077)" }).click();
+  await expect(row).toContainText("This project's owner may not use that account.");
+  await pick.click();
+  await page.getByRole("option", { name: "AWS · Acme dev (…4821)" }).click();
+  await expect(pick).toContainText("AWS · Acme dev (…4821)");
+  await expect(row.getByTestId("setting-changed")).toBeVisible();
+  if (process.env.SHOTS) await row.screenshot({ path: `${process.env.SHOTS}/cloud-account.png` });
+});

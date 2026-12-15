@@ -1,7 +1,7 @@
 // What the filters know about each setting: whether it differs from what a new project starts with
 // ("Changed"), and whether something about it needs a look ("Needs attention"), read from what the
 // page loaded. A setting that has not loaded yet is neither.
-import type { Project, ProjectAutomation, ProjectPersona, ProjectSettings } from "../../api";
+import type { Project, ProjectAutomation, ProjectCloudAccount, ProjectPersona, ProjectSettings } from "../../api";
 import type { SettingState } from "./registry";
 
 export const DEFAULT_COMPACTION = { auto: true, at_percent: 70 };
@@ -32,4 +32,14 @@ export function settingStates(project: Project, s: ProjectSettings | null, a: Pr
     if (a.rules.length) set("trigger-rules", { changed: true });
   }
   return out;
+}
+
+/** Whether the Cloud account setting has anything to show: an account to pick, or one already picked. */
+export const hasCloudChoice = (c: ProjectCloudAccount) => c.accounts.length > 0 || !!c.account;
+/** The chosen account can no longer be used: the org removed it, or the project's owner may not use it any more. */
+export const cloudAccountLost = (c: ProjectCloudAccount) => !!c.account && (!!c.unavailable || !c.accounts.some((a) => a.id === c.account));
+
+export function cloudAccountState(c: ProjectCloudAccount | null): Record<string, SettingState> {
+  if (!c?.account) return {};
+  return { "cloud-account": { changed: true, ...(cloudAccountLost(c) ? { attention: "This project's cloud account can no longer be used" } : {}) } };
 }
