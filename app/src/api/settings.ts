@@ -25,6 +25,10 @@ export interface ProjectSettings {
   compaction: CompactionSettings;
   verification: VerificationSettings; dispatch: DispatchSummary; memory: MemorySummary;
 }
+/** A cloud account the project's owner may use: Quark assumes a role there for the project's agents. */
+export interface CloudAccountChoice { id: string; name: string; account: string; provider: string }
+/** `account`: the id of the one this project's agents work in, or none. `unavailable`: the chosen one can no longer be used. */
+export interface ProjectCloudAccount { account: string | null; accounts: CloudAccountChoice[]; unavailable?: unknown }
 export interface HoldoutChange { source: string; enabled: boolean }
 export interface UpdateProjectSettings {
   standing_approval?: boolean; holdout?: HoldoutChange[]; revision?: string | null; compaction?: CompactionSettings;
@@ -34,4 +38,9 @@ export const settingsApi = {
   projectSettings: (projectId: string) => req<ProjectSettings>("GET", `/v1/projects/${enc(projectId)}/settings`),
   updateProjectSettings: (projectId: string, u: UpdateProjectSettings) =>
     req<ProjectSettings>("PATCH", `/v1/projects/${enc(projectId)}/settings`, u),
+  /** Only on Quark Cloud: elsewhere the route is missing. */
+  projectCloudAccount: (projectId: string) => req<ProjectCloudAccount>("GET", `/v1/projects/${enc(projectId)}/cloud-account`),
+  /** Refused with `not_allowed` (422) for an account the project's owner may not use. */
+  setProjectCloudAccount: (projectId: string, account: string | null) =>
+    req<ProjectCloudAccount>("PUT", `/v1/projects/${enc(projectId)}/cloud-account`, { account }),
 };

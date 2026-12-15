@@ -5,7 +5,7 @@
 // and setting has its own link (#/p/<id>/settings/<group>/<setting>), so a link opens the group
 // with that setting outlined.
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, NotAvailable, ProjectAutomation, ProjectSettings } from "../../api";
+import { api, NotAvailable, ProjectAutomation, ProjectCloudAccount, ProjectSettings } from "../../api";
 import { go, href } from "../../nav";
 import { useProjectPersona } from "../../persona";
 import { useCapabilities, useStore } from "../../store";
@@ -14,7 +14,7 @@ import { Unavailable } from "../../components/Unavailable";
 import { Badge, Button, FilterChip, FormError, Highlight, Icon, SearchBox, SearchSuggestion, SectionNav, SettingGroup } from "../../ui";
 import { FILTERS, Filter, GROUPS, GroupId, groupOf, isGroup, passes, SETTINGS, settingById, SettingDef, suggest, visible } from "./registry";
 import { SettingRowFor, SettingsCtx } from "./rows";
-import { settingStates } from "./states";
+import { cloudAccountState, hasCloudChoice, settingStates } from "./states";
 import "../dashboard/settings.css";
 
 export function SettingsPage({ project: pid, group: groupParam, setting }: { project: string; group?: string; setting?: string }) {
@@ -34,7 +34,10 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
       .catch((e) => { if (e instanceof NotAvailable) setUnavailable(true); else setLoadErr(errText(e)); });
   };
   const reloadAutomation = () => api.projectAutomation(pid).then(setAutomation).catch(() => undefined);
-  useEffect(() => { void reload(); void reloadAutomation(); }, [pid, connected]);
+  // Only Quark Cloud has cloud accounts, and only some people may use one: with nothing to pick, the setting is left out.
+  const [cloud, setCloud] = useState<ProjectCloudAccount | null>(null);
+  const reloadCloud = () => api.projectCloudAccount(pid).then((c) => setCloud(hasCloudChoice(c) ? c : null)).catch(() => setCloud(null));
+  useEffect(() => { void reload(); void reloadAutomation(); void reloadCloud(); }, [pid, connected]);
 
   const [query, setQuery] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
@@ -53,21 +56,21 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
     return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const states = useMemo(() => (project ? settingStates(project, settings, automation, persona) : {}), [project, settings, automation, persona]);
+  const states = useMemo(() => (project ? { ...settingStates(project, settings, automation, persona), ...cloudAccountState(cloud) } : {}), [project, settings, automation, persona, cloud]);
 
   if (!project) {
     return <div className="empty">{connected ? "This project does not exist on the daemon." : "Waiting for the daemon…"}</div>;
   }
 
   const results = query.trim() !== "" || filter !== "all";
-  const availableSettings = keychain ? SETTINGS : SETTINGS.filter((d) => d.id !== "github-token");
+  const availableSettings = SETTINGS.filter((d) => (d.id !== "github-token" || keychain) && (d.id !== "cloud-account" || cloud));
   const shown = results ? visible(query, filter, states, availableSettings) : availableSettings.filter((d) => d.group === group);
   const byGroup = (g: GroupId) => shown.filter((d) => d.group === g);
   const matching = visible(query, "all", states, availableSettings);
   const count = (f: Filter) => matching.filter((d) => passes(d, states[d.id], f)).length;
 
   const ctx: SettingsCtx = {
-    pid, project, settings, setSettings, reload, automation, setAutomation, reloadAutomation, inGroup: !results,
+    pid, project, settings, setSettings, reload, automation, setAutomation, reloadAutomation, cloud, setCloud, inGroup: !results,
   };
   const clear = () => { setQuery(""); setFilter("all"); };
   const jump = (g: GroupId, s?: string) => { clear(); go({ name: "settings", project: pid, group: g, ...(s ? { setting: s } : {}) }); };

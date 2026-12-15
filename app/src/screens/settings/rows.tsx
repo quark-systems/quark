@@ -3,7 +3,7 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCredentials, ProjectSettings, SourceVerification,
+  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectCredentials, ProjectSettings, SourceVerification,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
@@ -13,6 +13,7 @@ import { HideProject } from "../../components/HideProject";
 import { KeptToken } from "../../components/KeptToken";
 import { MergeTargets } from "../../components/MergeTargets";
 import { PersonaPicker } from "../../components/PersonaPicker";
+import { ProjectCloudAccountPicker } from "../../components/ProjectCloudAccount";
 import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
@@ -34,6 +35,9 @@ export interface SettingsCtx {
   automation: ProjectAutomation | null;
   setAutomation: (a: ProjectAutomation) => void;
   reloadAutomation: () => Promise<void>;
+  /** The project's cloud account and the ones its owner may use; null where there is nothing to pick. */
+  cloud: ProjectCloudAccount | null;
+  setCloud: (c: ProjectCloudAccount) => void;
   /** Shown inside its group rather than as a search result: wide editors open in full. */
   inGroup: boolean;
 }
@@ -73,6 +77,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
 
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
+  "cloud-account": ({ ctx }) => (ctx.cloud ? { control: <ProjectCloudAccountPicker pid={ctx.pid} cloud={ctx.cloud} onChange={ctx.setCloud} /> } : {}),
   "issue-sync": ({ ctx }) => ({ children: <IssueSync project={ctx.project} /> }),
   "github-token": ({ ctx }) => ({ children: <GithubToken pid={ctx.pid} /> }),
 

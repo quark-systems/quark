@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { GROUPS, SETTINGS, matches, suggest, visible } from "./registry";
-import { settingStates } from "./states";
+import { cloudAccountLost, cloudAccountState, hasCloudChoice, settingStates } from "./states";
+import { cloudChoiceLabel } from "../../components/ProjectCloudAccount";
 import type { Project, ProjectAutomation, ProjectSettings } from "../../api";
 
 describe("settings registry", () => {
@@ -61,5 +62,25 @@ describe("settingStates", () => {
     expect(st.hide.changed).toBe(true);
     expect(st.compaction.changed).toBe(true);
     expect(st.away.changed).toBe(true);
+  });
+});
+
+describe("a project's cloud account", () => {
+  const dev = { id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws" };
+  it("is offered only when there is something to pick or something picked", () => {
+    expect(hasCloudChoice({ account: null, accounts: [] })).toBe(false);
+    expect(hasCloudChoice({ account: null, accounts: [dev] })).toBe(true);
+    expect(hasCloudChoice({ account: "ca_9", accounts: [] })).toBe(true);
+  });
+  it("needs attention once the chosen account is gone or refused to the owner", () => {
+    expect(cloudAccountLost({ account: "ca_1", accounts: [dev] })).toBe(false);
+    expect(cloudAccountLost({ account: "ca_1", accounts: [dev], unavailable: true })).toBe(true);
+    expect(cloudAccountLost({ account: "ca_9", accounts: [dev] })).toBe(true);
+    expect(cloudAccountState({ account: null, accounts: [dev] })).toEqual({});
+    expect(cloudAccountState({ account: "ca_1", accounts: [dev] })).toEqual({ "cloud-account": { changed: true } });
+    expect(cloudAccountState({ account: "ca_9", accounts: [dev] })["cloud-account"].attention).toMatch(/no longer be used/);
+  });
+  it("names an account so two can be told apart", () => {
+    expect(cloudChoiceLabel(dev)).toBe("AWS · Acme dev (…4821)");
   });
 });

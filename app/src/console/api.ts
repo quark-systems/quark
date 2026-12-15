@@ -141,6 +141,16 @@ export interface SignedIn { id: string; device: string; since: string; last: str
 /** `state` "broken": the vendor last refused it, so it has to be connected again. `projects`: how many of the person's projects use it. */
 export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null }
 
+/** What an admin needs to make the role Quark assumes in their AWS account. */
+export interface AwsSetup { principal: string; external_id: string; trust_policy: unknown; create_role_url?: string }
+/** A cloud account agents can work in. Quark assumes a role there, so no key is ever stored. */
+/** `may_use`: the person asking may pick it for a project. `people`: who may, by user id; admins only. */
+export interface CloudAccount {
+  id: string; provider: "aws"; name: string; account: string; role_arn: string; everyone: boolean;
+  state: "working" | "refused"; checked_at?: string | null; may_use?: boolean; people?: string[];
+}
+export interface MyCloudAccount { org: string; org_name: string; id: string; name: string; account: string; provider: string; state: "working" | "refused" }
+
 export const api = {
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
@@ -154,6 +164,17 @@ export const api = {
   /** Checked with the tracker before it is kept: `refused`, `check_failed` or `tracker_off` when not. */
   setMyTracker: (kind: TrackerKind, body: { email?: string; token: string }) => call<null>("PUT", `/v1/me/trackers/${kind}`, body),
   removeMyTracker: (kind: TrackerKind) => call<null>("DELETE", `/v1/me/trackers/${kind}`),
+  /** 409 `not_configured` when this Quark Cloud has no AWS identity of its own: then no account can be added. */
+  awsSetup: (o: string) => call<AwsSetup>("GET", `${org(o)}/aws/setup`),
+  cloudAccounts: (o: string) => call<{ accounts: CloudAccount[]; coming: string[]; ready: boolean }>("GET", `${org(o)}/cloud-accounts`),
+  /** Tries to assume a role before it is saved. */
+  checkRole: (o: string, role_arn: string) => call<{ state: "working" | "refused" }>("POST", `${org(o)}/cloud-accounts/check`, { role_arn }),
+  addCloudAccount: (o: string, body: { name: string; account: string; role_arn: string; everyone: boolean; people?: string[] }) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts`, body),
+  updateCloudAccount: (o: string, id: string, body: { name?: string; everyone?: boolean; people?: string[] }) => call<CloudAccount>("PATCH", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}`, body),
+  removeCloudAccount: (o: string, id: string) => call<null>("DELETE", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}`),
+  /** Assumes the role again and answers the account as it now stands. */
+  checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),
+  myCloudAccounts: () => call<{ accounts: MyCloudAccount[] }>("GET", "/v1/me/cloud-accounts").then((r) => r.accounts),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
   setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
