@@ -78,7 +78,9 @@ export function Agents({ org, me }: { org: CloudOrg; me?: string }) {
     const license = AGENT_CONSENTS.find((c) => c.harness === a.harness);
     const accepted = !!license && !!data?.consents.some((c) => c.harness === a.harness && c.consent === license.consent);
     const people = p.people?.filter((x) => x.method) ?? null;
-    return { a, p, license, accepted, people, connected: p.connected ?? people?.length ?? null };
+    // Quark Cloud that reports connections does so for every agent it lists; one with no policy and no connections has none.
+    const reported = (data?.policies ?? []).some((x) => x.connected !== undefined);
+    return { a, p, license, accepted, people, connected: p.connected ?? people?.length ?? (reported ? 0 : null) };
   }), [data]);
 
   if (err && !data) return <Banner tone="danger" title="Agents didn't load." action={<Button onClick={() => void load()}>Try again</Button>}>{err}</Banner>;
@@ -187,21 +189,21 @@ function WhoIsConnected({ people, line }: { people: AgentPerson[]; line: string 
   );
 }
 
-/** Accepting an agent's license for the org, then turning the agent on. Its text comes from Quark Cloud, or from the admin's own runtime where Quark Cloud doesn't hold it. */
+/** Accepting an agent's license for the org, then turning the agent on. Its text exists only with the agent, so it is read from the admin's own runtime, which wakes for it. */
 function LicenseDialog({ org, item, runtime, onClose, accepted }: {
   org: CloudOrg; item: (typeof AGENT_CONSENTS)[number]; runtime?: string; onClose: () => void; accepted: () => Promise<void>;
 }) {
-  const [license, setLicense] = useState<AgentLicense | null | "loading">("loading");
+  const [license, setLicense] = useState<AgentLicense | null | "loading">(runtime ? "loading" : null);
+  const [why, setWhy] = useState<string | null>(null);
   const [agree, setAgree] = useState(false);
   useEffect(() => {
+    if (!runtime) return;
     let live = true;
-    void (async () => {
-      let l = await api.agentLicense(org.id, item.harness, item.consent);
-      if (!l?.summary && !l?.text && runtime) l = await api.runtimeConsent(runtime, item.harness, item.consent).then((c) => c.text ? { title: c.title, text: c.text } : l, () => l);
-      if (live) setLicense(l?.summary || l?.text ? l : null);
-    })();
+    api.runtimeConsent(runtime, item.harness, item.consent)
+      .then((c) => { if (live) setLicense(c.text ? { title: c.title, text: c.text } : null); })
+      .catch((e) => { if (live) { setLicense(null); setWhy(e instanceof Error ? e.message : String(e)); } });
     return () => { live = false; };
-  }, [org.id, item, runtime]);
+  }, [item, runtime]);
   const readable = license !== "loading" && license !== null;
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="agent-license"
@@ -209,17 +211,14 @@ function LicenseDialog({ org, item, runtime, onClose, accepted }: {
       canAct={readable && agree} onAction={accepted}>
       <div className="flex flex-col gap-3">
         <p className="m-0 text-dim">{item.vendor} asks each org to accept its license once. Quark records that you accepted it and applies it for everyone, so nobody is asked again.</p>
-        {license === "loading" && <Spinner label={`Getting the ${item.title}`} />}
+        {license === "loading" && <Spinner label={`Getting the ${item.title}. If your projects are asleep this takes up to a minute`} />}
         {license === null && <Banner tone="info" title={`The ${item.title} can't be shown yet.`}>
-          {runtime ? "Your runtime had no copy of it to show. Try again in a minute." : "Its text comes with the agent in your runtime, and you have none yet. Create a project first, then turn the agent on here."}
+          {runtime ? (why ?? "Your projects had no copy of it to show.") + " Try again in a minute." : `Its text comes with ${item.short} where your projects run, and you have no project yet. Create a project first, then turn ${item.short} on here.`}
         </Banner>}
         {readable && (
           <div className="flex flex-col gap-1.5 rounded-m border border-line bg-surface-1 p-3" data-testid="agent-license-text">
             <span className="font-semibold">{license.title || item.title}</span>
-            {(license.version || license.date) && <span className="text-s text-dim">{[license.version && `Version ${license.version}`, license.date && `dated ${day(license.date)}`].filter(Boolean).join(", ")}</span>}
-            {license.summary && <p className="m-0 text-s">{license.summary}</p>}
-            {license.text && <pre tabIndex={0} aria-label={item.title} className="m-0 max-h-[220px] overflow-auto font-sans text-s whitespace-pre-wrap text-dim">{license.text}</pre>}
-            {license.url && <a className="text-s text-link no-underline hover:underline hover:underline-offset-3" href={license.url} target="_blank" rel="noreferrer">Read the full license</a>}
+            <pre tabIndex={0} aria-label={item.title} className="m-0 max-h-[240px] overflow-auto font-sans text-s whitespace-pre-wrap text-dim">{license.text}</pre>
           </div>
         )}
         <label className={`flex items-center gap-2 ${readable ? "cursor-pointer" : "opacity-50"}`}>

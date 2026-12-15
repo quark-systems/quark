@@ -32,12 +32,12 @@ export interface AgentConsent { harness: string; consent: string; by: string; by
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
 export interface Usage { from: string; to: string; clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[] }> }
-export interface GitHubInstallation { id: number; account: string; kind?: string }
-/** `manage_url`: GitHub's page for choosing the repositories the App may reach. */
-export interface OrgGitHub {
-  ready: boolean; install_url?: string; installation: GitHubInstallation | null; linkable: GitHubInstallation[];
+/** `manage_url`: GitHub's page for choosing the repositories the App may reach. The detail is only on the org's linked installation. */
+export interface GitHubInstallation {
+  id: number; account: string; kind?: string; account_kind?: string | null;
   repositories?: number | null; installed_by?: CloudUser | null; installed_at?: string | null; manage_url?: string | null;
 }
+export interface OrgGitHub { ready: boolean; install_url?: string; installation: GitHubInstallation | null; linkable: GitHubInstallation[] }
 /** Whether the org allows an agent, and how its people may sign in to it. No entry: allowed, either way. */
 export interface AgentPolicy {
   harness: string; allowed: boolean; subscription: boolean; api_key: boolean;
@@ -47,8 +47,21 @@ export interface AgentPolicy {
   people?: AgentPerson[];
 }
 export interface AgentPerson { user: CloudUser; method: "subscription" | "api_key" | null; connected_at?: string | null }
-/** An agent's license as Quark Cloud holds it, to read before accepting it for the org. */
-export interface AgentLicense { title: string; version?: string | null; date?: string | null; summary?: string | null; text?: string | null; url?: string | null }
+/** An agent's license, to read before accepting it for the org. */
+export interface AgentLicense { title: string; text: string }
+
+/**
+ * Policies with each agent's connections folded in. Where Quark Cloud reports connections at all, an agent
+ * without a key has none; an agent the org set no policy for gets the default one (allowed, either way).
+ */
+export function withConnections(policies: AgentPolicy[], connections: Record<string, { connected: number; people?: AgentPerson[] }> | undefined): AgentPolicy[] {
+  if (!connections) return policies;
+  const out = policies.map((p) => ({ ...p, connected: connections[p.harness]?.connected ?? 0, people: connections[p.harness]?.people }));
+  for (const [harness, c] of Object.entries(connections)) {
+    if (!out.some((p) => p.harness === harness)) out.push({ harness, allowed: true, subscription: true, api_key: true, connected: c.connected, people: c.people });
+  }
+  return out;
+}
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
 
@@ -138,11 +151,10 @@ export const api = {
   github: (o: string) => call<OrgGitHub>("GET", `${org(o)}/github`),
   linkGitHub: (o: string, installation_id: number) => call<unknown>("PUT", `${org(o)}/github`, { installation_id }),
   unlinkGitHub: (o: string) => call<null>("DELETE", `${org(o)}/github`),
-  agentPolicies: (o: string) => call<{ policies: AgentPolicy[] }>("GET", `${org(o)}/agent-policies`).then((r) => r.policies),
+  /** The org's choices, each with who connected the agent (`connections`, keyed by harness; an agent nobody connected has no key). */
+  agentPolicies: (o: string) => call<{ policies: AgentPolicy[]; connections?: Record<string, { connected: number; people?: AgentPerson[] }> }>("GET", `${org(o)}/agent-policies`)
+    .then((r) => withConnections(r.policies, r.connections)),
   agentConsents: (o: string) => call<{ consents: AgentConsent[] }>("GET", `${org(o)}/agent-consents`).then((r) => r.consents),
-  /** The license an agent asks an org to accept. Null where this Quark Cloud doesn't hold it. */
-  agentLicense: (o: string, harness: string, consent: string) =>
-    call<AgentLicense>("GET", `${org(o)}/agent-consents/${encodeURIComponent(harness)}/${encodeURIComponent(consent)}`).catch(() => null),
   giveAgentConsent: (o: string, harness: string, consent: string) =>
     call<{ consents: AgentConsent[] }>("PUT", `${org(o)}/agent-consents/${encodeURIComponent(harness)}/${encodeURIComponent(consent)}`).then((r) => r.consents),
   /** A harness's one-time agreement with its text, as the installed harness in a runtime of yours ships it. */

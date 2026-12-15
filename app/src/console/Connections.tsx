@@ -19,11 +19,11 @@ export function GitHubMark({ size = 22 }: { size?: number }) {
 export function githubLine(gh: OrgGitHub): string {
   const i = gh.installation;
   if (!i) return "";
-  const day = gh.installed_at ? new Date(gh.installed_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
+  const day = i.installed_at ? new Date(i.installed_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : null;
   return [
-    `${i.kind?.toLowerCase() === "user" ? "Account" : "Organization"} ${i.account}`,
-    typeof gh.repositories === "number" ? `${gh.repositories} ${gh.repositories === 1 ? "repository" : "repositories"}` : null,
-    gh.installed_by ? `installed by ${gh.installed_by.name}${day ? ` on ${day}` : ""}` : null,
+    `${(i.account_kind ?? i.kind)?.toLowerCase() === "user" ? "Account" : "Organization"} ${i.account}`,
+    typeof i.repositories === "number" ? `${i.repositories} ${i.repositories === 1 ? "repository" : "repositories"}` : null,
+    i.installed_by ? `installed by ${i.installed_by.name}${day ? ` on ${day}` : ""}` : null,
   ].filter(Boolean).join(" · ");
 }
 
@@ -89,7 +89,7 @@ export function Connections({ org }: { org: CloudOrg }) {
             {gh.ready && linked && (
               <>
                 <StatePill state="done" label="Connected" />
-                {(gh.manage_url ?? gh.install_url) && <ButtonLink href={(gh.manage_url ?? gh.install_url)!} target="_blank" rel="noreferrer" data-testid="github-repos">Choose repositories<Icon name="open" size={12} /></ButtonLink>}
+                {(linked?.manage_url ?? gh.install_url) && <ButtonLink href={(linked?.manage_url ?? gh.install_url)!} target="_blank" rel="noreferrer" data-testid="github-repos">Choose repositories<Icon name="open" size={12} /></ButtonLink>}
                 <Menu label="More for GitHub" align="end" groups={[
                   ...(linkable.length ? [{ label: "Use another account", actions: linkable.map((i) => ({ label: i.account, onSelect: () => void link(i.id, i.account) })) }] : []),
                   { actions: [{ label: "Disconnect GitHub…", danger: true, testid: "github-unlink", onSelect: () => setTimeout(() => setUnlinking(true), 0) }] },

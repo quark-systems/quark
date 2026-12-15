@@ -33,3 +33,19 @@ describe("who is connected", () => {
     expect(nameList(["A", "B", "C", "D", "E"])).toBe("A, B and 3 more");
   });
 });
+
+describe("connections folded into policies", () => {
+  it("leaves policies alone when Quark Cloud reports none", async () => {
+    const { withConnections } = await import("./api");
+    const p = [{ harness: "bob", allowed: false, subscription: true, api_key: true }];
+    expect(withConnections(p, undefined)).toBe(p);
+  });
+  it("counts 0 for an agent with no key, and adds the default policy for one the org never set", async () => {
+    const { withConnections } = await import("./api");
+    const out = withConnections([{ harness: "bob", allowed: false, subscription: true, api_key: true }], { "claude-code": { connected: 2 } });
+    expect(out).toEqual([
+      { harness: "bob", allowed: false, subscription: true, api_key: true, connected: 0, people: undefined },
+      { harness: "claude-code", allowed: true, subscription: true, api_key: true, connected: 2, people: undefined },
+    ]);
+  });
+});
