@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -928,6 +928,35 @@
     return h('span', { className: cx('qs-state', 'qs-state-' + st, p.className) }, h(StateShape, { state: st }), p.label || STATE_WORD[st]);
   }
 
+
+  // QuarkLoader: the one loading screen. The Quark mark's outline traces itself while three quarks orbit it,
+  // under a title and a line that changes every 2.6s (the last line stays). In the app: ui/QuarkLoader.tsx;
+  // the Cluster gateway's waking page draws the same art.
+  var QL_FRAME = 'M60 12 H36 Q12 12 12 36 V64 Q12 88 36 88 H64 Q88 88 88 64 V40';
+  var WAKING_LINES = ['Gathering your quarks…', 'Binding the gluons…', 'Restoring your projects…', 'Waking the coordinators…', 'Warming up the agents…', 'Almost there…'];
+  function QuarkLoader(p) {
+    var R = window.React, lines = p.lines || [], st = R.useState(0), i = st[0], setI = st[1];
+    R.useEffect(function () {
+      if (lines.length < 2) return;
+      var t = setInterval(function () { setI(function (n) { return Math.min(n + 1, lines.length - 1); }); }, 2600);
+      return function () { clearInterval(t); };
+    }, [lines.length]);
+    return h('div', { className: cx('qs-loader', p.compact && 'qs-loader-compact', p.overlay && 'qs-loader-overlay', p.className), role: 'status' },
+      h('div', { className: 'qs-loader-stage', 'aria-hidden': 'true' },
+        h('div', { className: 'qs-loader-orbit' }, h('span', { className: 'qs-loader-q qs-loader-q-r' })),
+        h('div', { className: 'qs-loader-orbit qs-loader-orbit-b' }, h('span', { className: 'qs-loader-q qs-loader-q-g' })),
+        h('div', { className: 'qs-loader-orbit qs-loader-orbit-c' }, h('span', { className: 'qs-loader-q qs-loader-q-b' })),
+        h('svg', { className: 'qs-loader-mark', viewBox: '0 0 100 100' },
+          h('path', { className: 'qs-loader-base', d: QL_FRAME }),
+          h('path', { className: 'qs-loader-frame', pathLength: 100, d: QL_FRAME }),
+          h('circle', { className: 'qs-loader-dot', cx: 40, cy: 60, r: 11 }),
+          h('circle', { className: 'qs-loader-dot qs-loader-dot-two', cx: 80, cy: 20, r: 13 }))),
+      h('div', { className: 'qs-loader-title' }, p.title),
+      lines.length ? h('div', { className: 'qs-loader-line', key: i }, lines[Math.min(i, lines.length - 1)]) : null,
+      p.compact ? null : h('div', { className: 'qs-loader-bar' }, h('i', null)),
+      p.note ? h('div', { className: 'qs-loader-note' }, p.note) : null);
+  }
+
   function Cite(p) {
     return h('a', { href: p.href || '#', className: 'qs-cite', 'aria-label': 'Source ' + p.n }, p.n);
   }
@@ -1183,6 +1212,7 @@
     StatePill: StatePill, CitedAnswer: CitedAnswer, Cite: Cite, SuggestionCard: SuggestionCard, BriefCard: BriefCard,
     QueuedNote: QueuedNote, StepRow: StepRow, Trail: Trail, ChatRow: ChatRow, DiscussButton: DiscussButton,
     Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow,
-    Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor
+    Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor,
+    QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES
   });
 })();

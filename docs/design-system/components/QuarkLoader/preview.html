@@ -1,0 +1,14 @@
+<!-- @dsCard group="Status" height=320 subtitle="Full, for a wait before the app frame; compact, for a page loading inside it" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>QuarkLoader preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-around', gap: '24px' } },
+    h(Q.QuarkLoader, { title: 'Waking Quark', lines: Q.WAKING_LINES, note: 'Nothing is lost while Quark sleeps.' }),
+    h(Q.QuarkLoader, { compact: true, title: 'Loading People' })));
+</script>
+</body>
+</html>

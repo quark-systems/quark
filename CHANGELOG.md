@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- The design system has a standard loading screen, `QuarkLoader`: the app's waking animation as a reference
+  component with guidelines ([docs/design-system](docs/design-system/components/QuarkLoader/README.md)).
 - An org admin accepts IBM Bob's license once, on the console's Tools page under Agreements, after reading it as
   Bob ships it in their runtime. Quark Cloud passes the acceptance to every runtime in the org with its agent
   policies, and each records it, so no worker on any host stops to ask.
