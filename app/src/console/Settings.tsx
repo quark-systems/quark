@@ -1,10 +1,13 @@
-// Console: Settings. The org itself (its name, its slug, its owners, deleting it) and its own
-// rules: how people sign in, and how long a session lasts. Tools (agents, GitHub, issue trackers,
-// clouds) have a page of their own.
-import React, { useEffect, useState } from "react";
-import { api, type CloudOrg, type OrgMember } from "./api";
-import { Button } from "./parts";
+// Console: Org settings (admins and owners). The org itself: its name and short name, who owns
+// it, how people sign in and join, and deleting it. Only owners change the name or delete the org;
+// admins read the page. Agents, connections and usage have pages of their own.
+import React, { useCallback, useEffect, useState } from "react";
+import { Badge, Banner, Button, ButtonLink, CopyField, Dialog, Field, PersonMark, QuarkLoader, TextInput, useToast } from "../ui";
+import { api, ApiError, type CloudCluster, type CloudOrg, type OrgInvitation, type OrgMember, type OrgProject } from "./api";
+import { GitHubMark } from "./Connections";
+import { PageHead, SectionHead } from "./kit";
 
+/** A titled card on a page not yet rebuilt (Your account). */
 export function Section({ title, sub, children }: { title: string; sub: string; children: React.ReactNode }) {
   return (
     <section className="c-card" aria-label={title} style={{ maxWidth: 820 }}>
@@ -14,83 +17,164 @@ export function Section({ title, sub, children }: { title: string; sub: string; 
   );
 }
 
-/** What a slug may be: 2 to 39 lower case letters, digits and single dashes. */
+/** What a short name may be: 2 to 39 lower case letters, digits and single dashes. */
+/** Why a short name was refused, with the free one Quark Cloud suggests when it is taken. */
+export function slugRefusal(e: unknown): string {
+  if (e instanceof ApiError && e.code === "slug_taken") {
+    const free = typeof e.more.suggestion === "string" ? e.more.suggestion : null;
+    return `Another org uses that short name.${free ? ` ${free} is free.` : ""}`;
+  }
+  return e instanceof Error ? e.message : String(e);
+}
+
 export function slugOk(s: string): boolean {
   return /^[a-z0-9]+(-[a-z0-9]+)*$/.test(s) && s.length >= 2 && s.length <= 39;
 }
 
-export function Settings({ org, tools, changed, runtimes }: {
+/** "7 projects", "1 runtime": a count with its noun. */
+export function count(n: number, one: string, many = `${one}s`): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+type Link = { href: string; onClick: (e: React.MouseEvent) => void };
+const box = "rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line";
+
+function Row({ title, children, action, mark, testid }: { title: React.ReactNode; children: React.ReactNode; action?: React.ReactNode; mark?: React.ReactNode; testid?: string }) {
+  return (
+    <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-2 px-4 py-3" data-testid={testid}>
+      {mark && <span className="grid size-7 flex-none place-items-center">{mark}</span>}
+      <div className="flex min-w-[220px] flex-1 flex-col gap-0.5">
+        <span className="font-semibold">{title}</span>
+        <span className="text-s text-dim wrap-anywhere">{children}</span>
+      </div>
+      {action && <div className="ml-auto flex flex-none flex-wrap items-center gap-2">{action}</div>}
+    </div>
+  );
+}
+
+export function Settings({ org, changed, people }: {
   org: CloudOrg;
-  /** The org's runtimes, with system health. */
-  runtimes?: React.ReactNode;
-  tools: { href: string; onClick: (e: React.MouseEvent) => void };
   /** The org was renamed or deleted: read the person's orgs again. */
   changed: (deleted: boolean) => void;
+  people: Link;
 }) {
-  const [name, setName] = useState(org.name);
-  const [slug, setSlug] = useState(org.slug ?? "");
-  const [members, setMembers] = useState<OrgMember[]>([]);
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
-  const [note, setNote] = useState<string | null>(null);
+  const toast = useToast();
   const owner = !!org.owner;
-  useEffect(() => { api.members(org.id).then(setMembers).catch(() => {}); }, [org.id]);
-  const owners = members.filter((m) => m.owner);
-  const dirty = name.trim() !== org.name || slug !== (org.slug ?? "");
+  const [name, setName] = useState(org.name);
+  const [data, setData] = useState<{ members: OrgMember[]; invitations: OrgInvitation[]; projects: OrgProject[]; runtimes: CloudCluster[] } | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const [renaming, setRenaming] = useState(false);
+  const [slug, setSlug] = useState(org.slug ?? "");
+  const [slugErr, setSlugErr] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const fail = (e: unknown) => setErr(e instanceof Error ? e.message : String(e));
 
-  const act = async (f: () => Promise<unknown>, done: string | null, deleted = false) => {
-    setBusy(true); setErr(null); setNote(null);
-    try { await f(); setNote(done); changed(deleted); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
-  };
-  const save = (e: React.FormEvent) => {
+  const load = useCallback(async () => {
+    try {
+      const quiet = <T,>(p: Promise<T>, d: T) => p.catch(() => d);
+      const [members, invitations, projects, runtimes] = await Promise.all([api.members(org.id), quiet(api.invitations(org.id), []), quiet(api.projects(org.id), []), quiet(api.clusters(org.id), [])]);
+      setData({ members, invitations, projects, runtimes }); setErr(null);
+    } catch (e) { fail(e); }
+  }, [org.id]);
+  useEffect(() => { void load(); }, [load]);
+  useEffect(() => { setName(org.name); }, [org.name]);
+
+  if (!data) {
+    return err ? <Banner tone="danger" title="Org settings didn't load." action={<Button onClick={() => void load()}>Try again</Button>}>{err}</Banner>
+      : <div className="grid flex-1 place-items-center"><QuarkLoader compact title="Loading org settings" /></div>;
+  }
+
+  const owners = data.members.filter((m) => m.owner);
+  const dirty = name.trim() !== org.name && name.trim().length > 0;
+  const saveName = async (e: React.FormEvent) => {
     e.preventDefault();
-    const change: { name?: string; slug?: string } = {};
-    if (name.trim() !== org.name) change.name = name.trim();
-    if (slug !== (org.slug ?? "")) change.slug = slug;
-    void act(() => api.updateOrg(org.id, change), "Saved.");
+    if (!dirty) return;
+    setSaving(true);
+    try { await api.updateOrg(org.id, { name: name.trim() }); changed(false); setErr(null); toast("Org name saved"); } catch (e2) { fail(e2); } finally { setSaving(false); }
   };
-  const remove = () => {
-    const typed = window.prompt(`Delete ${org.name} for everyone in it? Its people lose access, and its invitations, GitHub link and tool settings are deleted. This can't be undone.\n\nType the org's name to delete it.`);
-    if (typed === null) return;
-    if (typed.trim() !== org.name) { setErr("The name didn't match, so nothing was deleted."); return; }
-    void act(() => api.deleteOrg(org.id), null, true);
-  };
+  const runtimes = data.runtimes.length;
 
   return (
-    <>
-      <header className="c-head"><h1 className="title">Settings</h1><span className="ink-3">{org.name}</span></header>
-      <p className="ink-3" style={{ maxWidth: 820 }}>Agents, GitHub and the org's other tools are on <a {...tools}>Tools</a>.</p>
-      {err && <div className="c-error" role="alert">{err}</div>}
-      {note && <div className="c-note" role="status">{note}</div>}
-      <Section title="General" sub={owner ? "The org's name, and the name in its links." : "Only an owner changes these."}>
-        <form className="c-form" onSubmit={save} data-testid="org-general">
-          <label className="c-row"><span className="ink-3" style={{ width: 160 }}>Name</span>
-            <input className="c-field" style={{ width: 320 }} value={name} disabled={!owner || busy} maxLength={100}
-              onChange={(e) => setName(e.target.value)} aria-label="Org name" /></label>
-          <label className="c-row"><span className="ink-3" style={{ width: 160 }}>Slug</span>
-            <input className="c-field" style={{ width: 320 }} value={slug} disabled={!owner || busy} maxLength={39}
-              onChange={(e) => setSlug(e.target.value.toLowerCase())} aria-label="Org slug" aria-invalid={!!slug && !slugOk(slug)} /></label>
-          {owner && slug && !slugOk(slug) && <span className="small ink-3">2 to 39 lower case letters, digits and single dashes.</span>}
-          {owner && <div className="c-row"><Button variant="primary" type="submit" disabled={busy || !dirty || !name.trim() || !slugOk(slug)}>Save</Button></div>}
-        </form>
-      </Section>
-      <Section title="Owners" sub="Owners are admins who also name the org, make other owners and delete it. An org always keeps one. Change who owns it on People.">
-        <div className="c-row ink-2" data-testid="owners">{owners.length ? owners.map((m) => m.user.login ? `${m.user.name} (@${m.user.login})` : m.user.name).join(", ") : "Loading…"}</div>
-      </Section>
-      {runtimes && (
-        <Section title="Runtimes" sub="Where the org's projects run: one for each person, holding all their projects, only theirs to open. Each sleeps when idle and wakes on its next use.">
-          {runtimes}
-        </Section>
-      )}
-      <Section title="Sign-in" sub="How people sign in and how long a session lasts.">
-        <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Identity provider</span><span className="ink-2">GitHub</span></div>
-        <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Session</span><span className="ink-2">30 days unused; access changes reach every project within 15 minutes</span></div>
-      </Section>
+    <div className="flex w-full max-w-[820px] flex-col gap-6" data-testid="org-settings">
+      <PageHead title="Org settings" sub={`Name, sign-in and deleting ${org.name}.`} />
+      {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+      {!owner && <Banner tone="info" title="Only an owner changes these.">{owners.length ? `${owners.map((m) => m.user.name).join(", ")} can.` : "Ask an owner."}</Banner>}
+
+      <section className="flex flex-col gap-2.5" aria-labelledby="set-general">
+        <SectionHead id="set-general" note="How the org appears to its people.">General</SectionHead>
+        <div className={box}>
+          <form className="flex flex-wrap items-end gap-3 px-4 py-3" onSubmit={(e) => void saveName(e)} data-testid="org-general">
+            <div className="min-w-[240px] flex-1">
+              <Field label="Org name" hint="Shown in the nav and in invitations.">
+                <TextInput value={name} maxLength={100} disabled={!owner || saving} onChange={(e) => setName(e.target.value)} data-testid="org-name-input" />
+              </Field>
+            </div>
+            {owner && <Button type="submit" kind="primary" disabled={!dirty || saving} className="mb-[22px]" data-testid="org-name-save">{saving ? "Saving…" : "Save"}</Button>}
+          </form>
+          <Row title="Short name" testid="org-slug"
+            action={<><div className="w-[220px]"><CopyField label="Short name" value={org.slug ?? ""} max={26} /></div>{owner && <Button onClick={() => { setSlug(org.slug ?? ""); setSlugErr(null); setRenaming(true); }} data-testid="org-slug-change">Change…</Button>}</>}>
+            A short form of the org's name, for places a full name doesn't fit. No other org can use the same one.
+          </Row>
+          <Row title="Owners" testid="owners" action={<ButtonLink {...people}>Change on People</ButtonLink>}>
+            <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-control text-fg">
+              {owners.map((m) => <span key={m.user.id} className="flex items-center gap-1.5"><PersonMark size={18} name={m.user.name} login={m.user.login} avatarUrl={m.user.avatar_url} />{m.user.name}</span>)}
+            </span>
+            Owners are admins who also name the org, make other owners and delete it. An org always keeps one.
+          </Row>
+        </div>
+      </section>
+
+      <section className="flex flex-col gap-2.5" aria-labelledby="set-signin">
+        <SectionHead id="set-signin" note="How people prove who they are.">Sign-in</SectionHead>
+        <div className={box}>
+          <Row mark={<GitHubMark />} title="GitHub" action={<Badge>Always on</Badge>}>Everyone signs in to Quark Cloud with their GitHub account. A session lasts 30 days unused on each device.</Row>
+          <Row title="Who can join" action={<ButtonLink {...people}>See invitations</ButtonLink>} testid="who-can-join">
+            Only people with an invitation from an owner or admin.{data.invitations.length > 0 && ` ${count(data.invitations.length, "invitation")} waiting.`}
+          </Row>
+        </div>
+      </section>
+
       {owner && (
-        <Section title="Delete this org" sub="Delete its runtimes first, on Usage. Then the org, its people's access, invitations, GitHub link and tool settings go with it.">
-          <div className="c-row"><Button variant="danger" disabled={busy} onClick={remove} data-testid="delete-org">Delete {org.name}</Button></div>
-        </Section>
+        <section className="flex flex-col gap-2.5" aria-labelledby="set-delete">
+          <SectionHead id="set-delete" note="Owners only.">Delete</SectionHead>
+          <div className="rounded-l border border-red/40 bg-surface-1">
+            <Row title={`Delete ${org.name}`} testid="delete-org-row"
+              action={<Button kind="danger" onClick={() => setDeleting(true)} data-testid="delete-org">Delete org…</Button>}>
+              {`Deletes the org for everyone, with ${data.projects.length > 0 ? `its ${count(data.projects.length, "project")}, ` : "its "}${count(data.members.length, "membership")}, invitations and settings. GitHub repositories are not touched.`}
+            </Row>
+          </div>
+        </section>
       )}
-    </>
+
+      <Dialog open={renaming} onOpenChange={setRenaming} form testid="change-slug" title="Change the short name?" keep="Keep the short name" action="Change short name" running="Changing…"
+        canAct={slugOk(slug) && slug !== (org.slug ?? "")}
+        onAction={async () => {
+          try { await api.updateOrg(org.id, { slug }); } catch (e) {
+            // Taken, or refused: say so by the field and keep the dialog open.
+            setSlugErr(slugRefusal(e));
+            return false;
+          }
+          changed(false); toast("Short name changed");
+        }}>
+        <p className="m-0 text-dim">The short name stands for {org.name} wherever a full name doesn't fit, such as file names. No other org can use the same one.</p>
+        <Field label="New short name" hint="2 to 39 lower case letters, digits and single dashes." error={slugErr ?? (slug && !slugOk(slug) ? "That isn't a short name Quark can use." : undefined)}>
+          <TextInput value={slug} mono maxLength={39} invalid={!!slugErr || (!!slug && !slugOk(slug))} onChange={(e) => { setSlug(e.target.value.toLowerCase()); setSlugErr(null); }} data-testid="org-slug-input" />
+        </Field>
+      </Dialog>
+      <Dialog open={deleting} onOpenChange={setDeleting} danger testid="delete-org-dialog" typeToConfirm={org.name}
+        title={`Delete ${org.name}?`} keep="Keep the org" action={`Delete ${org.name}`} running="Deleting…"
+        consequences={[
+          data.projects.length > 0
+            ? `Its ${count(data.projects.length, "project")} ${data.projects.length === 1 ? "is" : "are"} deleted with ${data.projects.length === 1 ? "its" : "their"} files, tasks and history. Work that hasn't been pushed to GitHub is lost.`
+            : runtimes > 0 ? `Its ${count(runtimes, "runtime")} ${runtimes === 1 ? "is" : "are"} deleted. ${runtimes === 1 ? "It holds" : "They hold"} no projects.` : "It holds no projects.",
+          `Everyone loses access: its ${count(data.members.length, "membership")} and ${count(data.invitations.length, "invitation")} are deleted.`,
+          "Its agent choices, GitHub connection and settings are deleted.",
+          "GitHub repositories and people's own agent connections are not touched.",
+        ]}
+        onAction={async () => { await api.deleteOrg(org.id, org.name); changed(true); }}>
+        This can't be undone.
+      </Dialog>
+    </div>
   );
 }
