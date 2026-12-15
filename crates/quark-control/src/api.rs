@@ -1641,6 +1641,17 @@ async fn heartbeat(
     if let Some(a) = &b.address {
         address_ok(a)?;
     }
+    if let Some(rs) = &b.refused_sign_ins {
+        if rs.len() > 10
+            || !rs
+                .iter()
+                .all(|r| PERSON_AGENT_KINDS.contains(&r.kind.as_str()) && r.since.len() <= 64)
+        {
+            return Err(ApiError::bad(
+                "refused_sign_ins: each a sign-in kind and when",
+            ));
+        }
+    }
     if let Some(ps) = &b.projects {
         let fits = |v: &str, n: usize| !v.is_empty() && v.len() <= n;
         if ps.len() > 1000
@@ -2143,6 +2154,9 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
     let who = session(&app, &headers)?;
     let rfc = &time::format_description::well_known::Rfc3339;
     let mut agents = Vec::new();
+    // A sign-in an agent refused since it was saved is broken; the runtimes
+    // say so in their heartbeats.
+    let refused = app.db.refused_sign_ins(&who.sub).await?;
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
@@ -2156,8 +2170,14 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
             "hint": hint,
             "since": since.format(rfc).ok(),
             "projects": projects,
-            // Nothing tells Quark Cloud yet when a vendor refuses a key.
-            "state": serde_json::Value::Null,
+            // Only Claude Code's refusals are noticed on a runtime (its
+            // transcript says `authentication_failed`); other agents' state
+            // is unknown.
+            "state": match (kind.as_str(), refused.contains(&kind)) {
+                ("claude", true) => json!("broken"),
+                ("claude", false) => json!("ok"),
+                _ => serde_json::Value::Null,
+            },
         }));
     }
     Ok(Json(json!({

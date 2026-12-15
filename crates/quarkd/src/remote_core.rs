@@ -580,7 +580,12 @@ impl Core {
 
     /// One heartbeat to the control plane, with the Projects this runtime
     /// holds, for Quark Cloud's console to list (never their contents).
-    pub async fn heartbeat(&self, nodes: i32, projects: &[ProjectSummary]) -> anyhow::Result<()> {
+    pub async fn heartbeat(
+        &self,
+        nodes: i32,
+        projects: &[ProjectSummary],
+        refused: &[RefusedSignIn],
+    ) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
             self.cfg.control_plane.trim_end_matches('/'),
@@ -601,6 +606,7 @@ impl Core {
                 "epoch": self.info.epoch as i64,
                 "nodes": nodes,
                 "projects": projects,
+                "refused_sign_ins": refused,
             }))
             .send()
             .await?
@@ -616,17 +622,140 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 let s = store.clone();
-                let projects =
-                    match tokio::task::spawn_blocking(move || project_summaries(&s)).await {
-                        Ok(Ok(p)) => p,
-                        _ => Vec::new(),
-                    };
-                if let Err(e) = self.heartbeat(0, &projects).await {
+                let (projects, refused) = tokio::task::spawn_blocking(move || {
+                    (
+                        project_summaries(&s).unwrap_or_default(),
+                        refused_sign_ins(&s).unwrap_or_default(),
+                    )
+                })
+                .await
+                .unwrap_or_default();
+                if let Err(e) = self.heartbeat(0, &projects, &refused).await {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
             }
         })
+    }
+}
+
+/// One of the owner's own sign-ins (kept at the Quark Cluster's edge) that
+/// its agent refused: a worker using it stopped and waits for a person.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct RefusedSignIn {
+    /// The sign-in's kind on Quark Cloud: `claude`, `bob` or `kiro`.
+    pub kind: &'static str,
+    /// When the newest such worker stopped (its task's last change).
+    pub since: String,
+}
+
+/// The owner's sign-ins whose agents refused them, from the tasks a refused
+/// sign-in blocked. Quark Cloud shows such a sign-in as broken until it is
+/// saved again after `since`.
+fn refused_sign_ins(s: &crate::store::Store) -> anyhow::Result<Vec<RefusedSignIn>> {
+    let mut tasks = Vec::new();
+    for p in s.list_projects()? {
+        tasks.extend(s.list_tasks(&p.id)?);
+    }
+    Ok(refused_of(&s.account_rows()?, &tasks))
+}
+
+fn refused_of(
+    accounts: &[crate::store::AccountRow],
+    tasks: &[quark_systems::Task],
+) -> Vec<RefusedSignIn> {
+    let theirs: std::collections::HashMap<&str, &'static str> = accounts
+        .iter()
+        .filter(|a| a.label == crate::person_agents::LABEL)
+        .filter_map(|a| crate::person_agents::kind_of(&a.harness).map(|k| (a.id.as_str(), k)))
+        .collect();
+    let mut out: Vec<RefusedSignIn> = Vec::new();
+    for t in tasks {
+        let refused = t.state == quark_systems::TaskState::Blocked
+            && t.state_note
+                .as_deref()
+                .is_some_and(crate::projector::is_auth_reason);
+        let Some(kind) = t.account_id.as_deref().and_then(|a| theirs.get(a)) else {
+            continue;
+        };
+        if !refused {
+            continue;
+        }
+        match out.iter_mut().find(|r| r.kind == *kind) {
+            Some(r) if r.since < t.updated_at => r.since = t.updated_at.clone(),
+            Some(_) => {}
+            None => out.push(RefusedSignIn {
+                kind,
+                since: t.updated_at.clone(),
+            }),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod refused_tests {
+    use super::{refused_of, RefusedSignIn};
+    use crate::store::AccountRow;
+
+    fn account(id: &str, harness: &str, label: &str) -> AccountRow {
+        AccountRow {
+            id: id.into(),
+            harness: harness.into(),
+            label: label.into(),
+            config_dir: String::new(),
+            created_at: String::new(),
+            team_id: None,
+        }
+    }
+
+    fn task(account: &str, state: &str, note: Option<&str>, at: &str) -> quark_systems::Task {
+        serde_json::from_value(serde_json::json!({
+            "id": "t", "project_id": "p", "title": "T", "kind": null,
+            "state": state, "state_note": note, "harness": "claude-code", "pull_request_url": null,
+            "account_id": account, "created_at": at, "updated_at": at,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn only_the_owners_own_refused_sign_ins_are_reported() {
+        let refused = crate::projector::auth_reason(Some("OAuth token has expired"));
+        let accounts = [
+            account("acc_mine", "claude-code", crate::person_agents::LABEL),
+            account("acc_org", "claude-code", "Acme's key"),
+            account("acc_kiro", "kiro", crate::person_agents::LABEL),
+        ];
+        let tasks = [
+            task(
+                "acc_mine",
+                "blocked",
+                Some(&refused),
+                "2026-12-14T01:00:00Z",
+            ),
+            task(
+                "acc_mine",
+                "blocked",
+                Some(&refused),
+                "2026-12-14T03:00:00Z",
+            ),
+            // Blocked for something else, or the org's key: not theirs to fix.
+            task(
+                "acc_kiro",
+                "blocked",
+                Some("Waiting on CI"),
+                "2026-12-14T02:00:00Z",
+            ),
+            task("acc_org", "blocked", Some(&refused), "2026-12-14T02:00:00Z"),
+            task("acc_kiro", "running", None, "2026-12-14T02:00:00Z"),
+        ];
+        assert_eq!(
+            refused_of(&accounts, &tasks),
+            vec![RefusedSignIn {
+                kind: "claude",
+                since: "2026-12-14T03:00:00Z".into()
+            }]
+        );
     }
 }
 

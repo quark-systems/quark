@@ -422,9 +422,17 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         agents: vec!["claude-code".into()],
         repositories: vec!["acme/app".into(), "tool".into()],
     };
-    core.heartbeat(2, std::slice::from_ref(&selah))
-        .await
-        .unwrap();
+    let refused = remote_core::RefusedSignIn {
+        kind: "claude",
+        since: "2026-12-14T02:00:00Z".into(),
+    };
+    core.heartbeat(
+        2,
+        std::slice::from_ref(&selah),
+        std::slice::from_ref(&refused),
+    )
+    .await
+    .unwrap();
     let beat = cp.beats.lock().unwrap()[0].clone();
     assert_eq!(beat["projects"][0]["name"], "Selah");
     assert_eq!(beat["projects"][0]["repos"], 2);
@@ -432,6 +440,10 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
     assert_eq!(beat["projects"][0]["repositories"][0], "acme/app");
     assert_eq!(beat["epoch"], 1);
     assert_eq!(beat["nodes"], 2);
+    assert_eq!(
+        beat["refused_sign_ins"],
+        serde_json::json!([{"kind": "claude", "since": "2026-12-14T02:00:00Z"}])
+    );
     assert_eq!(beat["address"], "https://core.test/dp_1");
 
     // A restart reuses the key and registration, and bumps the epoch.
@@ -439,7 +451,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         .await
         .unwrap();
     assert_eq!(again.info.epoch, 2);
-    again.heartbeat(0, &[]).await.unwrap();
+    again.heartbeat(0, &[], &[]).await.unwrap();
     assert_eq!(cp.beats.lock().unwrap().len(), 2);
 
     // A fresh home with no code can't start.

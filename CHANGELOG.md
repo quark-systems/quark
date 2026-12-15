@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- A Claude sign-in of yours that Claude Code refused (an expired token) shows as `broken` on Your account
+  (`GET /v1/me/agents` `state`, else `ok`; `null` for agents whose refusals Quark doesn't notice yet) until you save it
+  again: a project runtime's heartbeat now reports the sign-ins its blocked workers were refused.
+
 - Quark Cloud's sign-in pages follow the console's new design. Signing in says what Quark gets from GitHub; a first
   visit names the org, or lists the invitations waiting for you; an invitation shows who is joining, as what and
   until when; and connecting a device shows the device's name and its code to check before you connect it.
