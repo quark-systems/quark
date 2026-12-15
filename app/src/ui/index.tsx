@@ -119,6 +119,7 @@ export type { BannerTone } from "./Banner";
 export { ToastProvider, useToast } from "./Toast";
 export type { ToastOptions } from "./Toast";
 export { PersonMark } from "./PersonMark";
+export { BrandMark } from "./BrandMark";
 export { AgentRow } from "./AgentRow";
 export type { AgentRowProps, AgentMethod } from "./AgentRow";
 export { SetupList } from "./SetupList";
