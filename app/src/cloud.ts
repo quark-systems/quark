@@ -5,6 +5,7 @@
 // token (`POST /v1/auth/web/session`) and calls the API directly.
 import { isHostedPage, remoteConnection } from "./api/client";
 import { remoteAvailable } from "./remote";
+import type { MyAgent } from "./console/api";
 
 export type OrgRole = "viewer" | "member" | "admin";
 /** `avatar_url`: their GitHub picture, from sign-in. */
@@ -83,7 +84,7 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
   if (r.status === 204) return null as T;
   const text = await r.text();
   const v = text ? JSON.parse(text) : null;
-  if (!r.ok) throw new Error(v?.error?.message ?? `Quark Cloud answered ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(v?.error?.message ?? `Quark Cloud answered ${r.status}`), { code: v?.error?.code ?? null });
   return v as T;
 }
 
@@ -100,6 +101,10 @@ export const cloud = {
   clusters: (o: string) => call<{ data_planes: CloudCluster[] }>("GET", `${org(o)}/data-planes`).then((r) => r.data_planes),
   createCluster: (o: string, name: string) => call<{ data_plane: CloudCluster }>("POST", `${org(o)}/data-planes`, { name, region: "cluster" }),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
+  /** The person's own agent sign-ins, kept at the Quark Cluster's edge: the same list the console's Your account shows. */
+  myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
+  setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
+  removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
 };
 
 /** Quark Cloud's admin console, a web app of its own at `/console/`. */

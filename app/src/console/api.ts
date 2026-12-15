@@ -129,7 +129,8 @@ export interface Identity { provider: string; login: string | null; since: strin
 /** One place the person is signed in. */
 export interface SignedIn { id: string; device: string; since: string; last: string }
 /** One of the person's own agent sign-ins, kept at the Quark Cluster's edge: never the key. */
-export interface MyAgent { kind: string; hint: string; since: string | null }
+/** `state` "broken": the vendor last refused it, so it has to be connected again. `projects`: how many of the person's projects use it. */
+export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null }
 
 export const api = {
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),

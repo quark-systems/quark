@@ -75,7 +75,7 @@ export function LeftList({ mod }: { mod: string }) {
         {!groups.length && <div className="ll-empty">No projects yet. <a href={href({ name: "new" })}>Create one</a>.</div>}
       </div>
       <div className="ll-foot">
-        <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title="Accounts"
+        <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title={cloudControl() ? "Your agents" : "Accounts"}
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><circle cx="12" cy="8" r="4" /><path d="M4 21c1.5-4 4.5-6 8-6s6.5 2 8 6" /></svg>} />
         {cloudControl() && (
           // The admin console is Quark Cloud's own web app, across all of an org's Clusters.

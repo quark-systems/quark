@@ -1,3 +1,0 @@
-/* The pages not yet rebuilt on the shared parts keep their old stylesheet, held in the base layer
-   so its element rules (a, button, h1) never outrank the utilities the shared parts are drawn with. */
-@import "./console.css" layer(base);

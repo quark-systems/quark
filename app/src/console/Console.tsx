@@ -5,7 +5,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Banner, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
-import { You } from "./You";
+import { Account, ACCOUNT_SECTIONS } from "./Account";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
 import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type Page, type Route } from "./route";
 import { Usage } from "./Usage";
@@ -145,10 +145,20 @@ export function Console() {
             <Icon name={n.icon} size={16} />{n.label}
           </a>
         ))}
-        {org && page === "account" && (
-          <a {...link("home", org.id)} className="flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg" data-testid="nav-back">
-            <Icon name="chevron-right" size={12} className="rotate-180" />Back to {org.name}
-          </a>
+        {page === "account" && (
+          <>
+            {org && (
+              <a {...link("home", org.id)} className="mb-1 flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent" data-testid="nav-back">
+                <Icon name="chevron-right" size={12} className="rotate-180" />Back to {org.name}
+              </a>
+            )}
+            <span className="px-2.5 pt-1 pb-1 text-xs font-semibold tracking-[0.04em] text-faint uppercase">Your account</span>
+            {ACCOUNT_SECTIONS.map((sec) => (
+              <a key={sec.id} href={`#${sec.id}`} data-testid={`nav-account-${sec.id}`}
+                onClick={(e) => { e.preventDefault(); document.getElementById(sec.id)?.scrollIntoView({ block: "start" }); document.getElementById(sec.id)?.querySelector("h2")?.setAttribute("tabindex", "-1"); (document.getElementById(sec.id)?.querySelector("h2") as HTMLElement | null)?.focus({ preventScroll: true }); }}
+                className="flex h-[34px] items-center rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent">{sec.label}</a>
+            ))}
+          </>
         )}
         <div className="mt-auto flex flex-col gap-0.5 border-t border-line pt-2">
           {org && <OpenQuark org={org} user={me.user} />}
@@ -163,7 +173,7 @@ export function Console() {
             </button>} />
         </div>
       </nav>
-      <main className="c-main">
+      <main className="flex min-w-0 flex-1 flex-col gap-[18px] overflow-auto px-7 py-[22px]">
         {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
         {notIn && page !== "account" && (
           <div data-testid="not-in-org">
@@ -180,7 +190,8 @@ export function Console() {
         {org && page === "usage" && <Usage key={org.id} org={org} user={me.user} runtime={runtime} show={(id) => go({ page: "usage", org: org.id, runtime: id })} />}
         {org && page === "settings" && <Settings key={org.id} org={org} people={link("people", org.id)}
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
-        {page === "account" && <You user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()} />}
+        {page === "account" && <Account user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()}
+          createOrg={() => { setNewName(""); setCreating(true); }} />}
       </main>
       <Dialog open={creating} onOpenChange={setCreating} form title="Create an org" testid="create-org"
         keep="Cancel" action={newName.trim() ? `Create ${newName.trim()}` : "Create org"} running="Creating…" canAct={newName.trim().length > 0}

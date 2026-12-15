@@ -679,6 +679,8 @@ body.resizing iframe, body.resizing .xterm { pointer-events: none; }
 
 /* Accounts (quark#23) */
 .accounts { max-width: 1040px; margin: 0 auto; padding: 16px 16px 40px; display: flex; flex-direction: column; gap: 18px; }
+.accounts-advanced > summary { cursor: pointer; color: var(--fg-dim); font-size: 12px; }
+.accounts-advanced-body { display: flex; flex-direction: column; gap: 18px; padding-top: 14px; }
 .account-group h2 { font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .08em; color: var(--fg-dim); margin: 0 0 6px; }
 .account-row { display: grid; grid-template-columns: minmax(0, 2.2fr) minmax(0, 1fr) minmax(0, 1.6fr) minmax(0, 1.6fr) auto; gap: 12px; align-items: start;
   background: var(--bg-2); border: 1px solid var(--line); border-radius: 6px; padding: 9px 11px; margin-bottom: 6px; }
