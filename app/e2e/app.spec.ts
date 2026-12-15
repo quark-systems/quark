@@ -231,6 +231,22 @@ test("coordinator chat: engine events show as one plain line, not raw XML", asyn
   await expect(stale).toContainText("Stop hook blocking error");
 });
 
+test("coordinator chat: a background job's end shows as a job card with its output one click away", async ({ page }) => {
+  await open(page, "#/p/website");
+  const chat = page.getByTestId("coordinator-chat");
+  const jobs = chat.getByTestId("job-card");
+  await expect(jobs).toHaveCount(2);
+  const done = jobs.filter({ hasText: "Run the page checks" });
+  await expect(done).toContainText("Finished");
+  await expect(done).toContainText("ran 1m06s");
+  const failed = jobs.filter({ hasText: "Build the preview deploy" });
+  await expect(failed).toContainText("Failed");
+  await expect(failed).toContainText("exit 1");
+  await expect(chat).not.toContainText("[JOB NOTIFICATION]");
+  await failed.getByRole("button").click();
+  await expect(failed).toContainText("error: missing env PREVIEW_TOKEN");
+});
+
 test("coordinator header: its agent, a context meter, compaction settings and Compact now", async ({ page }) => {
   await open(page, "#/p/website");
   const chat = page.getByTestId("coordinator-chat");

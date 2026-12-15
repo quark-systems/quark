@@ -31,6 +31,26 @@ export interface EngineEvent {
   items?: WakeItem[];
   /** A catch up, status report or wrap up you asked for (or the engine did). */
   command?: CommandNote;
+  /** A background job the agent started that has ended. */
+  job?: BackgroundJob;
+}
+
+/** A background job's end, as the harness reported it to the agent. */
+export interface BackgroundJob {
+  /** The harness that ran it, which sent the notice: `Kiro`, `Claude Code`. */
+  from: string;
+  /** What the agent said the job does. */
+  description: string;
+  /** `completed`, `failed`, `cancelled`, `stopped`, … as the harness names it. */
+  status: string;
+  tone: "ready" | "failed" | "idle";
+  exitCode?: number;
+  /** How long it ran, as the harness wrote it (`1m06s`). */
+  ranFor?: string;
+  /** What it printed, when the notice carries it. */
+  output?: string;
+  /** Where the harness left the output, when it did not carry it. */
+  outputFile?: string;
 }
 
 /** firstmate's operational-input prefix: U+2063 then `FIRSTMATE_OP: ` (bin/fm-operational-input.sh). */
@@ -55,6 +75,9 @@ export function engineEvent(text: string): EngineEvent | null {
   // `questions::NUDGE` in quark-coordinator, sent back by quarkd's Stop hook when a
   // reply asked something without filing it as a decision.
   if (/(^|\n|: )Quark decision check: /.test(t)) return { kind: "engine", title: "Reminded to ask with decisions", raw };
+
+  const job = kiroJob(t) ?? claudeJob(t);
+  if (job) return { kind: "background", title: jobTitle(job), raw, job };
 
   const native = nativeWake(t);
   if (native) return { ...native, raw };
@@ -93,6 +116,80 @@ export function engineEvent(text: string): EngineEvent | null {
     return { kind: "background", title: "Background task finished", raw };
   }
   return { kind: "engine", title: "Engine note", raw };
+}
+
+/** Kiro's notice that a background job ended (`[JOB NOTIFICATION]`, Kiro 3.10). */
+function kiroJob(t: string): BackgroundJob | null {
+  if (!t.startsWith("[JOB NOTIFICATION]")) return null;
+  const n = /<notification\b([^>]*)>([\s\S]*)<\/notification>/.exec(t);
+  const a = n ? attrs(n[1]) : {};
+  let output = n ? tagBody(n[2], "result") : null;
+  let exitCode = a.exitCode !== undefined && /^-?\d+$/.test(a.exitCode) ? Number(a.exitCode) : undefined;
+  if (output !== null) {
+    const code = /\n?Exit Code: (-?\d+)\s*$/.exec(output);
+    if (code) {
+      exitCode ??= Number(code[1]);
+      output = output.slice(0, code.index);
+    }
+    output = output.replace(/^\s*Output:\n?/, "").replace(/\s+$/, "");
+  }
+  const status = a.status ?? (exitCode === undefined ? "ended" : exitCode === 0 ? "completed" : "failed");
+  return {
+    from: "Kiro",
+    description: a.description?.trim() || "Background job",
+    status,
+    tone: jobTone(status, exitCode),
+    exitCode,
+    ranFor: a.ranFor,
+    output: output || undefined,
+  };
+}
+
+/** Claude Code's `<task-notification>` for a background command, with any pointer to its output after it. */
+function claudeJob(t: string): BackgroundJob | null {
+  const m = /^<task-notification>([\s\S]*?)<\/task-notification>([\s\S]*)$/.exec(t);
+  if (!m) return null;
+  const rest = m[2].trim();
+  // Anything else after it (a reminder, or text a person typed) is read the old way.
+  if (rest && !/^Read the output file to retrieve the result: \S+$/.test(rest)) return null;
+  const summary = tagBody(m[1], "summary")?.trim();
+  if (!summary || summary === "Stop hook feedback") return null;
+  const tagStatus = tagBody(m[1], "status")?.trim();
+  const quoted = /^Background (?:command|task|shell command) "([\s\S]+)" (\w+)(?: \(exit code (-?\d+)\))?/.exec(summary);
+  const exitCode = quoted?.[3] !== undefined ? Number(quoted[3]) : undefined;
+  const status = tagStatus || quoted?.[2] || "ended";
+  return {
+    from: "Claude Code",
+    description: quoted?.[1] ?? summary,
+    status,
+    tone: jobTone(status, exitCode),
+    exitCode,
+    outputFile: tagBody(m[1], "output-file")?.trim() || undefined,
+  };
+}
+
+function jobTone(status: string, exitCode?: number): BackgroundJob["tone"] {
+  if (/^(failed|error|killed|timed?[ _-]?out)$/i.test(status) || (exitCode !== undefined && exitCode !== 0)) return "failed";
+  if (/^(completed|succeeded|success|done|ok)$/i.test(status)) return "ready";
+  return "idle";
+}
+
+/** The job's line in plain words: what it was and how it ended. */
+export function jobTitle(j: BackgroundJob): string {
+  const how = j.tone === "failed" ? "failed" : j.tone === "ready" ? "finished" : j.status;
+  return `Background job ${how}: ${clip(j.description, 100)}`;
+}
+
+/** The attributes of an XML-ish open tag, entities decoded. */
+function attrs(s: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const m of s.matchAll(/([\w-]+)="([^"]*)"/g)) out[m[1]] = unescapeXml(m[2]);
+  return out;
+}
+
+function unescapeXml(s: string): string {
+  return s.replace(/&(quot|apos|lt|gt|amp|#\d+);/g, (_, e: string) =>
+    e === "quot" ? '"' : e === "apos" ? "'" : e === "lt" ? "<" : e === "gt" ? ">" : e === "amp" ? "&" : String.fromCharCode(Number(e.slice(1))));
 }
 
 /** The needs a native wake names (`Need::as_str` in quark-coordinator), in the app's words. */

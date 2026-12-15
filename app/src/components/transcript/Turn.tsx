@@ -8,7 +8,7 @@ import { useStore } from "../../store";
 import { Button, StatusDot } from "../../ui";
 import { ago, workerNamed } from "../../util";
 import { rise, useTranscript } from "./context";
-import type { EngineEvent } from "./events";
+import type { BackgroundJob, EngineEvent } from "./events";
 import { useCopy, useElapsed, useNow } from "./hooks";
 import { Icon } from "./Icon";
 import { CommandCard } from "./CommandCard";
@@ -64,6 +64,7 @@ function EventRow({ event, id }: { event: EngineEvent; id: number }) {
   const [open, setOpen] = useState(false);
   if (event.items) return <WakeCard event={event} id={id} />;
   if (event.command) return <CommandCard note={event.command} id={id} raw={event.raw} />;
+  if (event.job) return <JobCard job={event.job} id={id} raw={event.raw} />;
   return (
     <div className={"tx-event tx-event-" + event.kind + rise(id, freshAfter)} data-testid="engine-event">
       <button className="tx-event-row" aria-expanded={open} onClick={() => setOpen(!open)} title="What the engine sent">
@@ -72,6 +73,36 @@ function EventRow({ event, id }: { event: EngineEvent; id: number }) {
         <Icon kind={open ? "chevron-down" : "chevron-right"} />
       </button>
       {open && <pre className="tx-detail">{event.raw.trim()}</pre>}
+    </div>
+  );
+}
+
+/** A background job the agent started has ended: what it ran, how it ended, and its output behind a toggle. */
+function JobCard({ job, id, raw }: { job: BackgroundJob; id: number; raw: string }) {
+  const { freshAfter } = useTranscript();
+  const [open, setOpen] = useState(false);
+  const failed = job.tone === "failed";
+  const label = failed ? "Failed" : job.tone === "ready" ? "Finished" : job.status[0].toUpperCase() + job.status.slice(1);
+  const lines = job.output ? job.output.split("\n").length : 0;
+  const facts = [
+    job.exitCode !== undefined && (failed || job.exitCode !== 0) ? `exit ${job.exitCode}` : null,
+    job.ranFor ? `ran ${job.ranFor}` : null,
+    job.output ? `${lines} ${lines === 1 ? "line" : "lines"} of output` : job.outputFile ? "output in a file" : "no output",
+  ].filter(Boolean);
+  return (
+    <div className={"tx-job" + (failed ? " failed" : "") + rise(id, freshAfter)} data-testid="job-card" data-status={job.status}>
+      <button className="tx-job-head" aria-expanded={open} onClick={() => setOpen(!open)}
+        title={job.output ? "Show what it printed" : `What ${job.from} sent`}>
+        <span className="tx-job-mark"><Icon kind="shell" /></span>
+        <span className="tx-job-body">
+          <span className="tx-job-kicker">Background job · from {job.from}</span>
+          <span className="tx-job-title">{job.description}</span>
+          <span className="tx-job-detail">{facts.join(" · ")}</span>
+        </span>
+        <span className="tx-job-status"><StatusDot tone={job.tone} label={label} />{label}</span>
+        <Icon kind={open ? "chevron-down" : "chevron-right"} />
+      </button>
+      {open && <pre className="tx-detail">{(job.output ?? (job.outputFile ? `Output: ${job.outputFile}` : raw)).trim()}</pre>}
     </div>
   );
 }

@@ -109,6 +109,21 @@
 a.tx-wake-worker:hover { text-decoration: underline; }
 .tx-wake .tx-detail { margin: 2px 0 0; }
 
+/* a background job the agent started has ended: what it ran, how it ended, its output behind a toggle */
+.tx-job { align-self: flex-start; width: min(100%, 560px); display: flex; flex-direction: column; gap: 4px; }
+.tx-job-head { display: flex; align-items: center; gap: 10px; width: 100%; padding: 8px 10px 8px 8px; border: 1px solid var(--line-2); border-radius: var(--radius-m); background: var(--surface-1); color: var(--fg); font: 13px var(--sans); text-align: left; cursor: pointer; }
+.tx-job-head:hover { background: var(--surface-2); }
+.tx-job-mark { flex: none; width: 28px; height: 28px; display: grid; place-items: center; border-radius: 8px; background: var(--bg-3); color: var(--fg-dim); }
+.tx-job.failed .tx-job-mark { color: var(--red); }
+.tx-job-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.tx-job-kicker { font-size: 11px; color: var(--fg-faint); }
+.tx-job-title { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-job-detail { font-size: 12px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx-job-status { flex: none; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--fg-dim); white-space: nowrap; }
+.tx-job.failed .tx-job-status { color: var(--red); }
+.tx-job-head > .tx-icon { flex: none; color: var(--fg-faint); }
+.tx-job .tx-detail { margin: 0; }
+
 /* footer: how long the agent worked, copy */
 .tx-footer { display: flex; align-items: center; gap: 5px; min-height: 20px; font-size: 12px; color: var(--fg-faint); }
 .tx-footer.listening { gap: 7px; }
