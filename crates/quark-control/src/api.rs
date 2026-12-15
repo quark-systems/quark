@@ -154,6 +154,8 @@ pub struct ApiError {
     status: StatusCode,
     code: &'static str,
     message: String,
+    /// What to try instead, such as a free slug.
+    suggestion: Option<String>,
 }
 
 impl ApiError {
@@ -162,7 +164,12 @@ impl ApiError {
             status,
             code,
             message: message.into(),
+            suggestion: None,
         }
+    }
+    fn with_suggestion(mut self, s: Option<String>) -> Self {
+        self.suggestion = s;
+        self
     }
     pub(crate) fn unauthorized(m: impl Into<String>) -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", m)
@@ -201,7 +208,12 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let mut r = (
             self.status,
-            Json(json!({"error": {"code": self.code, "message": self.message}})),
+            Json(match &self.suggestion {
+                Some(s) => {
+                    json!({"error": {"code": self.code, "message": self.message, "suggestion": s}})
+                }
+                None => json!({"error": {"code": self.code, "message": self.message}}),
+            }),
         )
             .into_response();
         if self.status == StatusCode::UNAUTHORIZED {
@@ -752,22 +764,69 @@ async fn update_org(
             "slug must be 2 to 39 lower case letters, digits and single dashes",
         ));
     }
-    org_update(
-        app.db
-            .update_org(&org, name.as_deref(), r.slug.as_deref())
-            .await?,
-    )
+    let done = app
+        .db
+        .update_org(&org, name.as_deref(), r.slug.as_deref())
+        .await?;
+    if let (crate::db::OrgUpdate::SlugTaken, Some(slug)) = (&done, r.slug.as_deref()) {
+        let suggestion = app.db.free_slug(slug).await?;
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "slug_taken",
+            "another org has that slug",
+        )
+        .with_suggestion(suggestion));
+    }
+    org_update(done)
 }
 
 /// `DELETE /v1/orgs/{org}`: delete the org, once its Clusters are deleted.
 /// Owners only.
+#[derive(Deserialize, Default)]
+struct DeleteOrg {
+    /// The org's name, typed: deletes its runtimes too, in one step.
+    #[serde(default)]
+    confirm_name: Option<String>,
+}
+
 async fn delete_org(
     State(app): St,
     headers: HeaderMap,
     Path(org): Path<String>,
+    body: Option<Json<DeleteOrg>>,
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     require_owner(&app, &org, &who.sub).await?;
+    let body = body.map(|Json(b)| b).unwrap_or_default();
+    if let Some(typed) = body.confirm_name.as_deref() {
+        let name = app
+            .db
+            .orgs_of(&who.sub)
+            .await?
+            .into_iter()
+            .find(|o| o.id == org)
+            .map(|o| o.name)
+            .ok_or_else(|| ApiError::not_found("org"))?;
+        if typed.trim() != name {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "confirm_mismatch",
+                "type the org's name exactly to delete it",
+            ));
+        }
+        // Its runtimes go first; memberships, invitations and the rest go with the org.
+        for dp in app.db.data_planes_of(&org).await? {
+            if dp.status == "deleted" {
+                continue;
+            }
+            app.db.delete_data_plane(&dp.id).await?;
+            if let (Some(c), "cluster") = (&app.clusters, dp.region.as_str()) {
+                if let Err(e) = c.delete(&dp.id).await {
+                    tracing::warn!(data_plane = %dp.id, error = %format!("{e:#}"), "the Quark Cluster didn't take the runtime away");
+                }
+            }
+        }
+    }
     org_update(app.db.delete_org(&org).await?)
 }
 
@@ -1147,47 +1206,98 @@ async fn org_fleet(
         let state = state.flatten();
         let current = state.as_ref().and_then(|s| s.current);
         let wake_error = state.as_ref().and_then(|s| s.wake_error.clone());
+        let wake_error_since = state.as_ref().and_then(|s| s.wake_error_since.clone());
         let state = state.map(|s| s.state);
         out.insert(
             id,
-            json!({"state": state, "current": current, "wake_error": wake_error, "worker_hosts": hosts}),
+            json!({"state": state, "current": current, "wake_error": wake_error,
+                   "wake_error_since": wake_error_since, "worker_hosts": hosts}),
         );
     }
     Ok(Json(json!({"reachable": reachable, "clusters": out})))
 }
 
-/// How long each of the org's Clusters was awake this month (UTC), in hours,
-/// in all and by day: what a Cluster costs is its awake time. Measured from
-/// its core's heartbeats (db `heartbeat`).
+#[derive(Deserialize)]
+struct UsageQuery {
+    /// `YYYY-MM`; this month when absent.
+    #[serde(default)]
+    month: Option<String>,
+}
+
+/// How long each of the org's Clusters was awake in a month (UTC), in
+/// hours, in all and by day: what a Cluster costs is its awake time.
+/// Measured from its core's heartbeats (db `heartbeat`). With the month
+/// before's hours up to the same day, to compare.
 async fn org_usage(
     State(app): St,
     headers: HeaderMap,
     Path(org): Path<String>,
+    Query(q): Query<UsageQuery>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let who = session(&app, &headers)?;
     require_role(&app, &org, &who.sub, Role::Viewer).await?;
     let today = OffsetDateTime::now_utc().date();
-    let from = today.replace_day(1).map_err(|e| anyhow::anyhow!(e))?;
+    let from = match q.month.as_deref() {
+        None | Some("") => today.replace_day(1).map_err(|e| anyhow::anyhow!(e))?,
+        Some(m) => {
+            let bad = || ApiError::bad("month must be YYYY-MM");
+            let (y, mo) = m.split_once('-').ok_or_else(bad)?;
+            let y: i32 = y.parse().map_err(|_| bad())?;
+            let mo: u8 = mo.parse().map_err(|_| bad())?;
+            let mo = time::Month::try_from(mo).map_err(|_| bad())?;
+            time::Date::from_calendar_date(y, mo, 1).map_err(|_| bad())?
+        }
+    };
+    let month_end = |d: time::Date| d.replace_day(d.month().length(d.year())).unwrap_or(d);
+    let to = month_end(from).min(today);
     let mut out: std::collections::BTreeMap<String, (i64, Vec<serde_json::Value>)> =
         Default::default();
-    for (dp, day, secs) in app.db.usage_of(&org, from).await? {
+    for (dp, day, secs) in app.db.usage_of(&org, from, to).await? {
         let e = out.entry(dp).or_default();
         e.0 += i64::from(secs);
         e.1.push(json!({"day": day.to_string(), "hours": f64::from(secs) / 3600.0}));
     }
+    // The month before, up to the same day of the month.
+    let prev_from = from
+        .previous_day()
+        .and_then(|d| d.replace_day(1).ok())
+        .unwrap_or(from);
+    let prev_to = prev_from
+        .replace_day(to.day().min(prev_from.month().length(prev_from.year())))
+        .unwrap_or(prev_from);
+    let previous: i64 = app
+        .db
+        .usage_of(&org, prev_from, prev_to)
+        .await?
+        .iter()
+        .map(|(_, _, s)| i64::from(*s))
+        .sum();
+    let last_seen: std::collections::HashMap<String, Option<OffsetDateTime>> = app
+        .db
+        .data_planes_of(&org)
+        .await?
+        .into_iter()
+        .map(|d| (d.id, d.last_seen))
+        .collect();
     let clusters: serde_json::Map<String, serde_json::Value> = out
         .into_iter()
         .map(|(dp, (secs, days))| {
+            let last = last_seen.get(&dp).copied().flatten().and_then(|t| {
+                t.format(&time::format_description::well_known::Rfc3339)
+                    .ok()
+            });
             (
                 dp,
-                json!({"awake_hours": secs as f64 / 3600.0, "days": days}),
+                json!({"awake_hours": secs as f64 / 3600.0, "days": days, "last_awake": last}),
             )
         })
         .collect();
     Ok(Json(json!({
+        "month": format!("{}-{:02}", from.year(), u8::from(from.month())),
         "from": from.to_string(),
-        "to": today.to_string(),
+        "to": to.to_string(),
         "clusters": clusters,
+        "previous_awake_hours_to_date": previous as f64 / 3600.0,
     })))
 }
 
@@ -1285,6 +1395,7 @@ async fn data_plane_action(
     let action = match action.as_str() {
         "suspend" => crate::clusters::ClusterAction::Suspend,
         "upgrade" => crate::clusters::ClusterAction::Upgrade,
+        "wake" => crate::clusters::ClusterAction::Wake,
         _ => return Err(ApiError::not_found("action")),
     };
     let found = app
@@ -1309,6 +1420,13 @@ async fn data_plane_action(
         }
     };
     clusters.act(&dp, action).await.map_err(|e| {
+        if e.downcast_ref::<crate::clusters::NoRoom>().is_some() {
+            return ApiError::new(
+                StatusCode::CONFLICT,
+                "no_room",
+                "the Quark Cluster has no room for it right now: other runtimes are awake",
+            );
+        }
         tracing::warn!(data_plane = %dp, ?action, error = %format!("{e:#}"), "the Quark Cluster didn't do it");
         ApiError::new(
             StatusCode::BAD_GATEWAY,
@@ -1316,7 +1434,12 @@ async fn data_plane_action(
             "the Quark Cluster didn't do it; try again",
         )
     })?;
-    Ok(StatusCode::NO_CONTENT)
+    // A wake has started, not finished.
+    Ok(if action == crate::clusters::ClusterAction::Wake {
+        StatusCode::ACCEPTED
+    } else {
+        StatusCode::NO_CONTENT
+    })
 }
 
 #[derive(Deserialize)]

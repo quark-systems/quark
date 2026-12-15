@@ -244,6 +244,9 @@ func TestFullClusterWakeShowsAsAFailure(t *testing.T) {
 	if p := g.wakeFailure(testRef); !strings.Contains(p, "other runtimes are awake") {
 		t.Fatalf("want the failure for the fleet, got %q", p)
 	}
+	if _, since, noRoom := g.wakeFailureDetail(testRef); !noRoom || since.IsZero() {
+		t.Fatalf("want no room, since a time; got %v %v", noRoom, since)
+	}
 	// A wake that didn't fail says nothing.
 	rec = httptest.NewRecorder()
 	wakingPage(rec, wake{})

@@ -10,6 +10,11 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud's API for the console's Usage and Org settings pages: `GET .../usage?month=YYYY-MM` for any month, with
+  `previous_awake_hours_to_date` and each runtime's `last_awake`; `POST .../data-planes/{id}/wake` starts waking a
+  runtime (202, or 409 `no_room` when the Quark Cluster is full); the fleet's `wake_error_since`; a taken slug
+  answers with `error.suggestion`; `DELETE /v1/orgs/{org}` with `{confirm_name}` deletes the org's runtimes too, in
+  one step; the summary counts `runtimes`.
 - Quark Cloud's API for the console's Agents and Connections pages: `GET .../agent-policies` adds `connections`, how
   many people in the org signed in to each agent themselves (and, for admins, who, how and when);
   `GET .../github` adds who linked the installation and when, how many repositories it reaches, and where to

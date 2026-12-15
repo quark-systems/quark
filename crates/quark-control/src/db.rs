@@ -516,7 +516,8 @@ impl Db {
                      OR (SELECT count(*) FROM memberships m WHERE m.org_id = $1) > 1,
                    COALESCE((SELECT invite_skipped FROM org_setup WHERE org_id = $1), false),
                    (SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
-                     WHERE d.org_id = $1)",
+                     WHERE d.org_id = $1),
+                   (SELECT count(*) FROM data_planes WHERE org_id = $1 AND status IN ('pending', 'active'))",
                 &[&org_id],
             )
             .await?;
@@ -565,7 +566,8 @@ impl Db {
                    (SELECT count(DISTINCT m.user_id) FROM memberships m JOIN person_agents a ON a.user_id = m.user_id
                      WHERE m.org_id = $1),
                    (SELECT count(*) FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
-                     WHERE d.org_id = $1)",
+                     WHERE d.org_id = $1),
+                   (SELECT count(*) FROM data_planes WHERE org_id = $1 AND status IN ('pending', 'active'))",
                 &[&org_id],
             )
             .await?;
@@ -575,6 +577,7 @@ impl Db {
             invited: r.get(1),
             connected_people: r.get(2),
             projects: r.get(3),
+            runtimes: r.get(4),
         })
     }
 
@@ -1059,6 +1062,26 @@ impl Db {
             role: Role::Admin,
             owner: true,
         })
+    }
+
+    /// A free slug like `slug`: it with `-2`, `-3`, … added. None when none
+    /// of the first few is free.
+    pub async fn free_slug(&self, slug: &str) -> anyhow::Result<Option<String>> {
+        let c = self.conn().await?;
+        for n in 2..=20 {
+            let base: String = slug.chars().take(39 - 1 - n.to_string().len()).collect();
+            let candidate = format!("{}-{n}", base.trim_end_matches('-'));
+            if !slug_ok(&candidate) {
+                continue;
+            }
+            if c.query_opt("SELECT 1 FROM orgs WHERE slug = $1", &[&candidate])
+                .await?
+                .is_none()
+            {
+                return Ok(Some(candidate));
+            }
+        }
+        Ok(None)
     }
 
     /// Rename an org or change its slug.
@@ -1801,6 +1824,7 @@ impl Db {
         &self,
         org_id: &str,
         from: time::Date,
+        to: time::Date,
     ) -> anyhow::Result<Vec<(String, time::Date, i32)>> {
         let rows = self
             .conn()
@@ -1808,9 +1832,9 @@ impl Db {
             .query(
                 "SELECT u.data_plane_id, u.day, u.awake_seconds FROM data_plane_usage u
                    JOIN data_planes d ON d.id = u.data_plane_id
-                  WHERE d.org_id = $1 AND u.day >= $2
+                  WHERE d.org_id = $1 AND u.day >= $2 AND u.day <= $3
                   ORDER BY u.day",
-                &[&org_id, &from],
+                &[&org_id, &from, &to],
             )
             .await?;
         Ok(rows
@@ -2063,6 +2087,8 @@ pub struct OrgSummary {
     /// Members with at least one agent sign-in of their own.
     pub connected_people: i64,
     pub projects: i64,
+    /// Runtimes made or being made.
+    pub runtimes: i64,
 }
 
 /// A one-time agreement an org's admin accepted for an agent.

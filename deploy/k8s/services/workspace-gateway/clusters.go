@@ -12,6 +12,8 @@ package main
 //	       current: whether the core runs its template's newest image (absent when that can't be told)
 //	DELETE /_clusters/<dp>  Bearer CLUSTER_API_TOKEN; its worker hosts go too
 //	POST   /_clusters/<dp>/suspend  put its worker hosts and core to sleep; it wakes on its next use
+//	POST   /_clusters/<dp>/wake     start waking its core: 202, or 409 no_room when there's no room for it
+//	       (GET's wake_error_since: when its run of failed wakes began)
 //	POST   /_clusters/<dp>/upgrade  move its core and worker hosts to the newest image (each cold-boots next)
 //	ANY    /_clusters/<dp>/machines/...  its worker hosts (cluster_workers.go)
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
@@ -258,15 +260,18 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	if sub == "machines" || strings.HasPrefix(sub, "machines/") {
 		c.serveMachines(w, r, dp, strings.TrimPrefix(sub, "machines"))
 		return
-	} else if sub == "suspend" || sub == "upgrade" {
+	} else if sub == "suspend" || sub == "upgrade" || sub == "wake" {
 		if r.Method != http.MethodPost {
 			clusterError(w, http.StatusMethodNotAllowed, "method", "POST")
 			return
 		}
-		if sub == "suspend" {
+		switch sub {
+		case "suspend":
 			c.suspend(w, r, dp)
-		} else {
+		case "upgrade":
 			c.upgrade(w, r, dp)
+		default:
+			c.wake(w, r, dp)
 		}
 		return
 	} else if sub != "" {
@@ -311,8 +316,11 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 			state = strings.ToLower(strings.TrimPrefix(s.String(), "ACTOR_STATE_"))
 		}
 		out := map[string]any{"state": state}
-		if p := c.g.wakeFailure(ref); p != "" && state != "running" {
+		if p, since, _ := c.g.wakeFailureDetail(ref); p != "" && state != "running" {
 			out["wake_error"] = p // the console shows it as a runtime that can't wake
+			if !since.IsZero() {
+				out["wake_error_since"] = since.UTC().Format(time.RFC3339)
+			}
 		}
 		if current, ok := c.onCurrentTemplate(r.Context(), ref, coreTemplate); ok {
 			out["current"] = current
@@ -382,6 +390,18 @@ func (c *clusters) suspend(w http.ResponseWriter, r *http.Request, dp string) {
 		}
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+// wake starts waking a Cluster's core and answers at once: 202, or 409 no_room while the Quark Cluster has no room
+// for it (its last wake, within the last minute, failed for that; it keeps trying on its own).
+func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
+	ref := clusterRef(dp)
+	c.g.check(r.Context(), ref, true)
+	if _, _, noRoom := c.g.wakeFailureDetail(ref); noRoom {
+		clusterError(w, http.StatusConflict, "no_room", "the Quark Cluster has no room for it right now: other runtimes are awake")
+		return
+	}
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // upgrade moves a Cluster's core and worker hosts to their templates' newest image, as `kind-migrate` does: each is
@@ -740,15 +760,21 @@ func wakeProblem(err error) string {
 	return "The last try failed (" + shortErr(err) + "). Trying again."
 }
 
-// wakeFailure is the error of the last wake of ref when it failed within the last minute, else "".
+// wakeFailure is the error of the last wake of ref when it failed within the last minute, else "", with when its
+// run of failures began and whether the Quark Cluster had no room for it.
 func (g *gateway) wakeFailure(ref actorRef) string {
+	p, _, _ := g.wakeFailureDetail(ref)
+	return p
+}
+
+func (g *gateway) wakeFailureDetail(ref actorRef) (problem string, since time.Time, noRoom bool) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	w, ok := g.wakes[ref]
 	if !ok || w.err == nil || (!w.ended.IsZero() && time.Since(w.ended) > time.Minute) {
-		return ""
+		return "", time.Time{}, false
 	}
-	return wakeProblem(w.err)
+	return wakeProblem(w.err), w.failingSince, status.Code(w.err) == codes.ResourceExhausted
 }
 
 // wakingPage is a page load while the core resumes: the Quark mark at play while it asks, every couple of seconds,
