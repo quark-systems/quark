@@ -7,9 +7,8 @@ import { Banner, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spi
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { You } from "./You";
 import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
-import { ClusterPage } from "./ClusterPage";
 import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type Page, type Route } from "./route";
-import { Clusters } from "./Clusters";
+import { Usage } from "./Usage";
 import { Home } from "./Home";
 import { People } from "./People";
 import { Projects } from "./Projects";
@@ -178,14 +177,8 @@ export function Console() {
         {org && page === "people" && <People key={org.id} org={org} me={me.user.id} left={() => { go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {org && page === "agents" && <Agents key={org.id} org={org} me={me.user.id} />}
         {org && page === "connections" && <Connections key={org.id} org={org} />}
-        {org && page === "usage" && !runtime && (
-          <>
-            <header className="c-head"><h1 className="title">Usage</h1></header>
-            <Clusters key={`rt-${org.id}`} view="runtimes" org={org} me={me.user.id} href={(id) => runtimeHref(id, org.id)} open={(id) => go({ page: "usage", org: org.id, runtime: id })} />
-          </>
-        )}
-        {org && page === "usage" && runtime && <ClusterPage key={runtime} org={org} id={runtime} me={me.user.id} back={link("usage", org.id)} />}
-        {org && page === "settings" && <Settings key={org.id} org={org} tools={link("agents", org.id)}
+        {org && page === "usage" && <Usage key={org.id} org={org} user={me.user} runtime={runtime} show={(id) => go({ page: "usage", org: org.id, runtime: id })} />}
+        {org && page === "settings" && <Settings key={org.id} org={org} people={link("people", org.id)}
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {page === "account" && <You user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()} />}
       </main>

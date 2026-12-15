@@ -29,6 +29,11 @@ page lists every merged pull request.
   invitation each; an email is a label, since Quark Cloud sends no mail. Invitations list `email` and `state`
   (`invited`, or `expired` for 30 days). `POST .../invitations/{id}/link` gives an invitation a new link. A person
   removed from an org has their runtime there stopped and kept for 30 days, or given back if they rejoin.
+- The console's Usage and Org settings pages are rebuilt. Usage shows the month's runtime hours, how many runtimes
+  are awake and usage by person, downloads the month as CSV, and opens a panel for one runtime (state, projects,
+  awake time over the last 14 days) with Put to sleep, Upgrade and Delete, and Try waking again for one that
+  can't wake; a runtime's old page now opens that panel. Org settings holds the name, short name and owners, how
+  people sign in and join, and deleting the org with its projects in one step by typing its name. No browser confirm or prompt box is left on these pages.
 - The console's Agents page is rebuilt and Connections is a page of its own. Agents has one switch per agent with the
   ways people may sign in beside it; turning on IBM Bob asks you to accept its license once for the org, and turning
   off an agent people use says who is affected first. Where Quark Cloud reports it, each agent shows how many people

@@ -9,7 +9,11 @@ export type { CloudCluster, CloudOrg, CloudUser, NewInvitation, OrgInvitation, O
 export interface WorkerHost { name: string; id?: string; state: string }
 /** What the Quark Cluster says about one Cluster right now; `state` null when it didn't answer. */
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
-export interface LiveCluster { state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null }
+/** `idle_minutes`: how long no agent has been working (null when asleep). */
+export interface LiveCluster {
+  state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null;
+  wake_error_since?: string | null; idle_minutes?: number | null; size?: { memory_bytes?: number | null; storage_bytes?: number | null } | null;
+}
 /** A Quark project of the org, as its runtime last reported it. */
 /** What a project is doing, as its runtime last reported it: idle once it has said nothing for three minutes. */
 export type ProjectActivity = "working" | "needs_you" | "idle";
@@ -29,9 +33,15 @@ export interface OrgSetupState { github_connected: boolean; agents_chosen: boole
 export interface OrgSummary { admins: CloudUser[]; people?: number; invited?: number; connected_people?: number; projects?: number }
 /** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */
 export interface AgentConsent { harness: string; consent: string; by: string; by_name: string; at: string }
-export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
+/** `capacity`: how many runtimes the cluster holds awake at once, and how many are. */
+export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster>; capacity?: { max_awake: number; awake: number } | null }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
-export interface Usage { from: string; to: string; clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[] }> }
+export interface Usage {
+  month?: string; from: string; to: string;
+  clusters: Record<string, { awake_hours: number; days: { day: string; hours: number }[]; storage_bytes?: number | null; last_awake?: string | null }>;
+  /** Last month's awake hours up to the same day and hour. */
+  previous_awake_hours_to_date?: number | null;
+}
 /** `manage_url`: GitHub's page for choosing the repositories the App may reach. The detail is only on the org's linked installation. */
 export interface GitHubInstallation {
   id: number; account: string; kind?: string; account_kind?: string | null;
@@ -64,6 +74,11 @@ export function withConnections(policies: AgentPolicy[], connections: Record<str
 }
 
 type Method = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+
+/** Quark Cloud refused a request: its message, the HTTP status, its `error.code` ("token_refused", "last_owner") and anything else it said. */
+export class ApiError extends Error {
+  constructor(message: string, public status: number, public code: string | null, public more: Record<string, unknown> = {}) { super(message); }
+}
 
 /** Signed out (the session lapsed): the console sends the browser to sign in again. */
 export class SignedOut extends Error {}
@@ -103,7 +118,7 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
   if (r.status === 204) return null as T;
   const text = await r.text();
   const v = text ? JSON.parse(text) : null;
-  if (!r.ok) throw new Error(v?.error?.message ?? `Quark Cloud answered ${r.status}`);
+  if (!r.ok) throw new ApiError(v?.error?.message ?? `Quark Cloud answered ${r.status}`, r.status, v?.error?.code ?? null, v?.error ?? {});
   return v as T;
 }
 
@@ -129,7 +144,8 @@ export const api = {
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),
   createOrg: (name: string) => call<CloudOrg>("POST", "/v1/orgs", { name }),
   updateOrg: (o: string, change: { name?: string; slug?: string }) => call<null>("PATCH", org(o), change),
-  deleteOrg: (o: string) => call<null>("DELETE", org(o)),
+  /** Deletes the org with its runtimes and their projects. Owners; the name has to match. */
+  deleteOrg: (o: string, name: string) => call<null>("DELETE", org(o), { confirm_name: name }),
   removeMember: (o: string, user: string) => call<null>("DELETE", `${org(o)}/members/${encodeURIComponent(user)}`),
   invitations: (o: string) => call<{ invitations: OrgInvitation[] }>("GET", `${org(o)}/invitations`).then((r) => r.invitations),
   /** One link for each GitHub username and email, or one link anyone can use when both are empty. */
@@ -189,6 +205,8 @@ export const api = {
       throw new Error(v?.error?.message ?? (r.status >= 502 ? "Your projects didn't wake in time. Try again." : `Quark answered ${r.status}.`));
     }
   },
+  /** Asks the cluster to wake a runtime again. Refused with `no_room` while the cluster holds as many awake as it can. */
+  wakeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/wake`),
   suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),
   upgradeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/upgrade`),
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
