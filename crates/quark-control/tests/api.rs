@@ -1502,6 +1502,7 @@ struct EgressCluster {
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     reclaimed: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     trackers: std::sync::Mutex<Vec<TrackerCall>>,
+    assumed: std::sync::Mutex<Vec<(String, String, String)>>,
 }
 
 #[async_trait]
@@ -1563,6 +1564,26 @@ impl quark_control::clusters::Clusters for EgressCluster {
             .unwrap()
             .push((user.into(), clusters.to_vec()));
         Ok(())
+    }
+    fn aws_principal(&self) -> Option<String> {
+        Some("arn:aws:iam::111122223333:role/quark-edge".into())
+    }
+    async fn assume_role(
+        &self,
+        role_arn: &str,
+        external_id: &str,
+        session: &str,
+    ) -> anyhow::Result<quark_control::clusters::Assumed> {
+        self.assumed
+            .lock()
+            .unwrap()
+            .push((role_arn.into(), external_id.into(), session.into()));
+        Ok(if role_arn.contains("Refused") {
+            quark_control::clusters::Assumed::Refused
+        } else {
+            quark_control::clusters::Assumed::Credentials(json!({"AccessKeyId": "ASIA1",
+                "SecretAccessKey": "s", "Token": "t", "Expiration": "2026-12-15T04:00:00Z"}))
+        })
     }
     async fn set_org_tracker(
         &self,
@@ -3756,6 +3777,211 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(cluster.people.lock().unwrap().last().unwrap().2, None);
 
+    // An AWS account: the org's role trusts Quark's edge with the org's
+    // external id; only the people allowed get credentials, for their own
+    // runtimes' workers.
+    let cloud = format!("/v1/orgs/{org}/cloud-accounts");
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/aws/setup"),
+        Some(bt),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, setup, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/aws/setup"),
+        Some(at),
+        None,
+    )
+    .await;
+    let ext = setup["external_id"].as_str().unwrap().to_string();
+    assert!(ext.starts_with(&format!("quark-{org}-")), "{setup}");
+    assert_eq!(
+        setup["trust_policy"]["Statement"][0]["Condition"]["StringEquals"]["sts:ExternalId"],
+        ext.as_str()
+    );
+    let (_, again, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/aws/setup"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        again["external_id"],
+        ext.as_str(),
+        "one external id per org"
+    );
+    let (_, v, _) = call(
+        &r,
+        "POST",
+        &format!("{cloud}/check"),
+        Some(at),
+        Some(json!({"role_arn": "arn:aws:iam::441809324821:role/Refused"})),
+    )
+    .await;
+    assert_eq!(v["state"], "refused");
+    // A role in Quark's own AWS account may trust it with no external id.
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("{cloud}/check"),
+        Some(at),
+        Some(json!({"role_arn": "arn:aws:iam::111122223333:role/Admin"})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("own_account")),
+        "{v}"
+    );
+    for (body, want) in [
+        (
+            json!({"name": "Ours", "account": "111122223333",
+            "role_arn": "arn:aws:iam::111122223333:role/Admin"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name": "Acme dev", "account": "4418 0932 4821",
+            "role_arn": "arn:aws:iam::999999999999:role/QuarkAgents"}),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            json!({"name": "Acme dev", "account": "4418 0932 4821",
+            "role_arn": "arn:aws:iam::441809324821:role/Refused"}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (s, v, _) = call(&r, "POST", &cloud, Some(at), Some(body)).await;
+        assert_eq!(s, want, "{v}");
+    }
+    let (s, dev, _) = call(
+        &r,
+        "POST",
+        &cloud,
+        Some(at),
+        Some(json!({"name": "Acme dev",
+        "account": "4418 0932 4821", "role_arn": "arn:aws:iam::441809324821:role/QuarkAgents"})),
+    )
+    .await;
+    assert_eq!(
+        (s, dev["state"].as_str()),
+        (StatusCode::CREATED, Some("working")),
+        "{dev}"
+    );
+    let (s, prod, _) = call(
+        &r,
+        "POST",
+        &cloud,
+        Some(at),
+        Some(json!({"name": "Acme production",
+        "account": "555566667777", "role_arn": "arn:aws:iam::555566667777:role/QuarkAgents",
+        "everyone": false, "people": [ada_id]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{prod}");
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &cloud,
+        Some(at),
+        Some(json!({"name": "Acme dev",
+        "account": "555566667777", "role_arn": "arn:aws:iam::555566667777:role/Other"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    let (_, v, _) = call(&r, "GET", &cloud, Some(bt), None).await;
+    assert_eq!(v["accounts"].as_array().unwrap().len(), 2, "{v}");
+    assert!(v["accounts"][0].get("people").is_none(), "{v}");
+    assert_eq!(
+        (
+            v["accounts"][0]["may_use"].as_bool(),
+            v["accounts"][1]["may_use"].as_bool()
+        ),
+        (Some(true), Some(false))
+    );
+    assert_eq!(v["coming"], json!(["gcp", "azure"]));
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{bobs}/owner-agents"),
+        Some(&bob_core),
+        None,
+    )
+    .await;
+    assert_eq!(v["cloud_accounts"].as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(v["cloud_accounts"][0]["name"], "Acme dev");
+    let dev_id = dev["id"].as_str().unwrap();
+    let prod_id = prod["id"].as_str().unwrap();
+    let creds =
+        |dp: &str, id: &str| format!("/v1/data-planes/{dp}/cloud-accounts/{id}/credentials");
+    let (s, v, _) = call(&r, "POST", &creds(&bobs, dev_id), Some(&bob_core), None).await;
+    assert_eq!(
+        (s, v["AccessKeyId"].as_str()),
+        (StatusCode::OK, Some("ASIA1")),
+        "{v}"
+    );
+    {
+        let assumed = cluster.assumed.lock().unwrap();
+        let last = assumed.last().unwrap();
+        assert_eq!(
+            (last.1.as_str(), last.2.starts_with("quark-")),
+            (ext.as_str(), true),
+            "{assumed:?}"
+        );
+    }
+    let (s, _, _) = call(&r, "POST", &creds(&bobs, prod_id), Some(&bob_core), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "Bob may not use production");
+    let (s, _, _) = call(&r, "POST", &creds(&adas, dev_id), Some(&bob_core), None).await;
+    assert_eq!(
+        s,
+        StatusCode::UNAUTHORIZED,
+        "a core asks only for its own runtime"
+    );
+    let (s, _, _) = call(&r, "POST", &creds(&adas, prod_id), Some(&ada_core), None).await;
+    assert_eq!(s, StatusCode::OK);
+    // Bob is allowed production; then everyone is taken off dev.
+    let (s, v, _) = call(
+        &r,
+        "PATCH",
+        &format!("{cloud}/{prod_id}"),
+        Some(at),
+        Some(json!({"people": [ada_id, bob_id]})),
+    )
+    .await;
+    assert_eq!(
+        (s, v["everyone"].as_bool()),
+        (StatusCode::OK, Some(false)),
+        "{v}"
+    );
+    let (s, _, _) = call(&r, "POST", &creds(&bobs, prod_id), Some(&bob_core), None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, v, _) = call(
+        &r,
+        "PATCH",
+        &format!("{cloud}/{dev_id}"),
+        Some(at),
+        Some(json!({"everyone": false})),
+    )
+    .await;
+    assert_eq!(v["people"], json!([]), "{v}");
+    let (s, _, _) = call(&r, "POST", &creds(&bobs, dev_id), Some(&bob_core), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (_, v, _) = call(&r, "GET", "/v1/me/cloud-accounts", Some(bt), None).await;
+    assert_eq!(v["accounts"].as_array().unwrap().len(), 1, "{v}");
+    let (s, _, _) = call(&r, "DELETE", &format!("{cloud}/{prod_id}"), Some(bt), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(&r, "DELETE", &format!("{cloud}/{dev_id}"), Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(&r, "POST", &creds(&bobs, dev_id), Some(&bob_core), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let prod_id = prod_id.to_string();
+
     // His agent refuses his sign-in: it is broken until he saves it again.
     let rfc = &time::format_description::well_known::Rfc3339;
     let now = time::OffsetDateTime::now_utc().format(rfc).unwrap();
@@ -3820,7 +4046,10 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         None,
     )
     .await;
-    assert_eq!(v, json!({"owner": null, "agents": [], "trackers": []}));
+    assert_eq!(
+        v,
+        json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []})
+    );
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
         &r,
@@ -3871,6 +4100,22 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         cluster.reclaimed.lock().unwrap().as_slice(),
         &[(bob_id.clone(), vec![bobs.clone()])]
     );
+    // Leaving took him off production's few: rejoining doesn't bring it back.
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/cloud-accounts"),
+        Some(at),
+        None,
+    )
+    .await;
+    let prod = v["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == prod_id.as_str())
+        .unwrap();
+    assert_eq!(prod["people"], json!([ada_id]), "{v}");
 }
 
 /// Someone signed in who belongs to no org.

@@ -7,6 +7,7 @@
 //! those (CRED-1).
 
 pub mod api;
+pub mod cloud_accounts;
 pub mod clusters;
 pub mod db;
 pub mod github;

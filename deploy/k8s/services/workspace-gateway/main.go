@@ -22,6 +22,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/kms"
+	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
@@ -305,6 +306,7 @@ func main() {
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
+		cl.roles = stsRoles{sts: sts.NewFromConfig(cfg)}
 		cl.active = idleStore
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		hosts, err1 := strconv.Atoi(env("CLUSTER_WORKER_HOSTS", "1"))

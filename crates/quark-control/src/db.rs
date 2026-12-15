@@ -78,6 +78,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "018_trackers",
         include_str!("../migrations/018_trackers.sql"),
     ),
+    (
+        "019_cloud_accounts",
+        include_str!("../migrations/019_cloud_accounts.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -835,6 +839,172 @@ impl Db {
         Ok(out)
     }
 
+    /// The external id the org's AWS roles trust, made on first ask.
+    pub async fn org_external_id(&self, org_id: &str) -> anyhow::Result<String> {
+        let c = self.conn().await?;
+        let made = format!(
+            "quark-{org_id}-{}",
+            crate::secret::token("x")
+                .trim_start_matches("x_")
+                .chars()
+                .filter(char::is_ascii_alphanumeric)
+                .take(20)
+                .collect::<String>()
+        );
+        c.execute(
+            "INSERT INTO org_aws (org_id, external_id) VALUES ($1, $2) ON CONFLICT (org_id) DO NOTHING",
+            &[&org_id, &made],
+        )
+        .await?;
+        Ok(c.query_one(
+            "SELECT external_id FROM org_aws WHERE org_id = $1",
+            &[&org_id],
+        )
+        .await?
+        .get(0))
+    }
+
+    /// The org's cloud accounts, oldest first.
+    pub async fn cloud_accounts(&self, org_id: &str) -> anyhow::Result<Vec<CloudAccount>> {
+        let c = self.conn().await?;
+        let rows = c
+            .query(
+                "SELECT a.id, a.org_id, a.provider, a.name, a.account, a.role_arn, a.everyone, a.state,
+                        a.checked_at, a.created_at,
+                        COALESCE(array_agg(p.user_id) FILTER (WHERE p.user_id IS NOT NULL), '{}')
+                   FROM cloud_accounts a LEFT JOIN cloud_account_people p ON p.account_id = a.id
+                  WHERE a.org_id = $1
+                  GROUP BY a.id ORDER BY a.created_at",
+                &[&org_id],
+            )
+            .await?;
+        Ok(rows.iter().map(CloudAccount::from_row).collect())
+    }
+
+    pub async fn cloud_account(
+        &self,
+        org_id: &str,
+        id: &str,
+    ) -> anyhow::Result<Option<CloudAccount>> {
+        Ok(self
+            .cloud_accounts(org_id)
+            .await?
+            .into_iter()
+            .find(|a| a.id == id))
+    }
+
+    /// Adds an org's cloud account; `None` when its name or role is already
+    /// one of the org's.
+    pub async fn add_cloud_account(
+        &self,
+        org_id: &str,
+        a: &NewCloudAccount<'_>,
+        by: &str,
+    ) -> anyhow::Result<Option<String>> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let id = crate::secret::id("aws");
+        let n = tx
+            .execute(
+                "INSERT INTO cloud_accounts (id, org_id, provider, name, account, role_arn, everyone, created_by)
+                 VALUES ($1, $2, 'aws', $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
+                &[&id, &org_id, &a.name, &a.account, &a.role_arn, &a.everyone, &by],
+            )
+            .await?;
+        if n == 0 {
+            return Ok(None);
+        }
+        for u in a.people {
+            tx.execute(
+                "INSERT INTO cloud_account_people (account_id, user_id)
+                 SELECT $1, user_id FROM memberships WHERE org_id = $2 AND user_id = $3
+                 ON CONFLICT DO NOTHING",
+                &[&id, &org_id, u],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(Some(id))
+    }
+
+    /// Changes who may use an account, or its name. False when the name is
+    /// another of the org's accounts'.
+    pub async fn update_cloud_account(
+        &self,
+        org_id: &str,
+        id: &str,
+        name: Option<&str>,
+        access: Option<(bool, &[String])>,
+    ) -> anyhow::Result<bool> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        if let Some(name) = name {
+            let taken = tx
+                .query_opt(
+                    "SELECT 1 FROM cloud_accounts WHERE org_id = $1 AND name = $2 AND id <> $3",
+                    &[&org_id, &name, &id],
+                )
+                .await?
+                .is_some();
+            if taken {
+                return Ok(false);
+            }
+            tx.execute(
+                "UPDATE cloud_accounts SET name = $3 WHERE org_id = $1 AND id = $2",
+                &[&org_id, &id, &name],
+            )
+            .await?;
+        }
+        if let Some((everyone, people)) = access {
+            tx.execute(
+                "UPDATE cloud_accounts SET everyone = $3 WHERE org_id = $1 AND id = $2",
+                &[&org_id, &id, &everyone],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM cloud_account_people WHERE account_id = $1",
+                &[&id],
+            )
+            .await?;
+            for u in people {
+                tx.execute(
+                    "INSERT INTO cloud_account_people (account_id, user_id)
+                     SELECT $1, user_id FROM memberships WHERE org_id = $2 AND user_id = $3
+                     ON CONFLICT DO NOTHING",
+                    &[&id, &org_id, u],
+                )
+                .await?;
+            }
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn delete_cloud_account(&self, org_id: &str, id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .execute(
+                "DELETE FROM cloud_accounts WHERE org_id = $1 AND id = $2",
+                &[&org_id, &id],
+            )
+            .await?
+            > 0)
+    }
+
+    /// Records whether AWS last let Quark assume the account's role.
+    pub async fn set_cloud_account_state(&self, id: &str, working: bool) -> anyhow::Result<()> {
+        let state = if working { "working" } else { "refused" };
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE cloud_accounts SET state = $2, checked_at = now() WHERE id = $1",
+                &[&id, &state],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Who in the org signed in to each tracker: `(kind, user id, set_at)`.
     pub async fn org_person_trackers(
         &self,
@@ -1562,6 +1732,14 @@ impl Db {
                 .await?
             }
             None => {
+                // Someone who leaves loses the org's accounts kept for them:
+                // rejoining doesn't bring a chosen few's access back.
+                tx.execute(
+                    "DELETE FROM cloud_account_people p USING cloud_accounts a
+                      WHERE p.account_id = a.id AND a.org_id = $1 AND p.user_id = $2",
+                    &[&org_id, &user_id],
+                )
+                .await?;
                 tx.execute(
                     "DELETE FROM memberships WHERE org_id = $1 AND user_id = $2",
                     &[&org_id, &user_id],
@@ -2368,6 +2546,54 @@ pub struct DataPlane {
     pub created_at: OffsetDateTime,
     /// The user who made it, when known.
     pub created_by: Option<String>,
+}
+
+/// An org's cloud account: a role in its AWS account Quark may assume.
+#[derive(Debug, Clone)]
+pub struct CloudAccount {
+    pub id: String,
+    pub org_id: String,
+    pub provider: String,
+    pub name: String,
+    pub account: String,
+    pub role_arn: String,
+    pub everyone: bool,
+    /// Who may use it when not everyone may.
+    pub people: Vec<String>,
+    pub state: String,
+    pub checked_at: OffsetDateTime,
+    pub created_at: OffsetDateTime,
+}
+
+impl CloudAccount {
+    fn from_row(r: &tokio_postgres::Row) -> Self {
+        Self {
+            id: r.get(0),
+            org_id: r.get(1),
+            provider: r.get(2),
+            name: r.get(3),
+            account: r.get(4),
+            role_arn: r.get(5),
+            everyone: r.get(6),
+            state: r.get(7),
+            checked_at: r.get(8),
+            created_at: r.get(9),
+            people: r.get(10),
+        }
+    }
+
+    /// Whether `user` (a member of the org) may use it.
+    pub fn allows(&self, user: &str) -> bool {
+        self.everyone || self.people.iter().any(|p| p == user)
+    }
+}
+
+pub struct NewCloudAccount<'a> {
+    pub name: &'a str,
+    pub account: &'a str,
+    pub role_arn: &'a str,
+    pub everyone: bool,
+    pub people: &'a [String],
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

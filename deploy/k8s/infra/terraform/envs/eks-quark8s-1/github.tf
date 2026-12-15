@@ -112,6 +112,28 @@ data "aws_iam_policy_document" "github_gateway" {
       values   = [local.ssh_keys_purpose]
     }
   }
+  # Orgs' AWS accounts (aws_roles.go): an org creates a role in its own account that trusts this role, with the
+  # external id Quark Cloud keeps for it (quark-org_...). Which roles is the orgs' choice, so the resource is any
+  # role. The external id protects only roles whose trust policy checks it: this role always sends the org's, so the
+  # condition is a second check (IfExists, so it can't deny every assume where AWS leaves the key out of the caller's
+  # own policy). A role in this account may trust the account without an external id, so none is assumed here
+  # (Quark Cloud refuses such roles too); this role itself comes from the cluster's OIDC provider, not AssumeRole.
+  statement {
+    sid       = "AssumeOrgRoles"
+    actions   = ["sts:AssumeRole"]
+    resources = ["arn:aws:iam::*:role/*"]
+    condition {
+      test     = "StringLikeIfExists"
+      variable = "sts:ExternalId"
+      values   = ["quark-org_*"]
+    }
+  }
+  statement {
+    sid       = "NoRolesInThisAccount"
+    effect    = "Deny"
+    actions   = ["sts:AssumeRole"]
+    resources = ["arn:aws:iam::${local.account_id}:role/*"]
+  }
 }
 
 # github-credential-provider: read the OAuth client (refresh), read tokens, write refreshed pairs and leases.
@@ -161,4 +183,9 @@ resource "aws_iam_role_policy" "github" {
 
 output "github_token_kms_key_arn" {
   value = aws_kms_key.github_tokens.arn
+}
+
+# The principal an org's AWS role trusts (Quark Cloud's QUARK_CONTROL_AWS_PRINCIPAL).
+output "org_roles_principal_arn" {
+  value = aws_iam_role.github["workspace-gateway"].arn
 }
