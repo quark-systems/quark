@@ -12,6 +12,15 @@ export interface WorkerHost { name: string; id?: string; state: string }
 export interface LiveCluster { state: string | null; current?: boolean | null; wake_error?: string | null; worker_hosts: WorkerHost[] | null }
 /** A Quark project of the org, as its runtime last reported it. */
 export interface OrgProject { id: string; name: string; status: string; repos: number; updated_at: string; runtime: string; owner: string | null }
+/** The id of a project's owner: Quark Cloud names them as a person, and before the redesign by id alone. */
+export function ownerId(p: { owner: unknown }): string | null {
+  const o = p.owner as { id?: string } | string | null | undefined;
+  return typeof o === "string" ? o : o?.id ?? null;
+}
+/** How far an org's first-time setup has got, for its admins. */
+export interface OrgSetupState { github_connected: boolean; agents_chosen: boolean; invited: boolean; invite_skipped: boolean; projects: number }
+/** An org in brief: its admins for everyone, and counts for admins. */
+export interface OrgSummary { admins: CloudUser[]; people?: number; invited?: number; connected_people?: number; projects?: number }
 /** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */
 export interface AgentConsent { harness: string; consent: string; by: string; by_name: string; at: string }
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster> }
@@ -93,6 +102,9 @@ export const api = {
   invitations: (o: string) => call<{ invitations: OrgInvitation[] }>("GET", `${org(o)}/invitations`).then((r) => r.invitations),
   invite: (o: string, role: OrgRole, login?: string) => call<NewInvitation>("POST", `${org(o)}/invitations`, { role, login: login || null }),
   revokeInvitation: (o: string, id: string) => call<null>("DELETE", `${org(o)}/invitations/${encodeURIComponent(id)}`),
+  setup: (o: string) => call<OrgSetupState>("GET", `${org(o)}/setup`),
+  markSetup: (o: string, step: "agents_chosen" | "invite_skipped") => call<null>("PUT", `${org(o)}/setup/${step}`),
+  summary: (o: string) => call<OrgSummary>("GET", `${org(o)}/summary`),
   projects: (o: string) => call<{ projects: OrgProject[] }>("GET", `${org(o)}/projects`).then((r) => r.projects),
   clusters: (o: string) => call<{ data_planes: CloudCluster[] }>("GET", `${org(o)}/data-planes`).then((r) => r.data_planes),
   fleet: (o: string) => call<Fleet>("GET", `${org(o)}/fleet`),

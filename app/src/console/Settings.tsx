@@ -87,7 +87,7 @@ export function Settings({ org, tools, changed, runtimes }: {
         <div className="c-row"><span className="ink-3" style={{ width: 160 }}>Session</span><span className="ink-2">30 days unused; access changes reach every project within 15 minutes</span></div>
       </Section>
       {owner && (
-        <Section title="Delete this org" sub="Delete its runtimes first, under Runtimes. Then the org, its people's access, invitations, GitHub link and tool settings go with it.">
+        <Section title="Delete this org" sub="Delete its runtimes first, on Usage. Then the org, its people's access, invitations, GitHub link and tool settings go with it.">
           <div className="c-row"><Button variant="danger" disabled={busy} onClick={remove} data-testid="delete-org">Delete {org.name}</Button></div>
         </Section>
       )}
