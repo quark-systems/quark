@@ -21,10 +21,14 @@ export interface BadgeProps { tone?: 'agent' | 'action' | 'neutral'; children: R
 export interface ProductMarkProps {
   /** Which brand mark: the cell with its product figure. quark-systems is the parent brand. */
   product: 'quark' | 'gluon' | 'quark-systems';
+  /** The words beside the mark when they are not the product's own name: "Quark Cloud" in the console. */
+  name?: string;
   /** Default true. false keeps the name for screen readers only. */
   showName?: boolean;
-  /** Default true: the mark in on-fill on a 22px product-colored tile. false: the bare mark in the product color. */
+  /** Default false: the bare mark in the product color. true: the mark in on-fill on a 22px product-colored tile, for a list of products. */
   tile?: boolean;
+  /** The bare mark's size, default 20. Keep it under 24; larger marks are the Logos SVGs. */
+  size?: number;
 }
 
 export interface OptionCardProps {

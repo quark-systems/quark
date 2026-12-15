@@ -39,11 +39,11 @@
   }
   function ProductMark(p) {
     var product = MARK_NAMES[p.product] ? p.product : 'gluon';
-    var name = MARK_NAMES[product];
-    var tile = p.tile !== false;
+    var name = p.name || MARK_NAMES[product];
+    var tile = p.tile === true;
     return h('span', { className: cx('qs-mark', 'qs-mark-' + product, !tile && 'qs-mark-bare') },
       tile ? h('span', { className: 'qs-mark-tile', 'aria-hidden': 'true' }, h(MarkGlyph, { product: product, size: 15 }))
-           : h('span', { className: 'qs-mark-glyph', 'aria-hidden': 'true' }, h(MarkGlyph, { product: product, size: 18 })),
+           : h('span', { className: 'qs-mark-glyph', 'aria-hidden': 'true' }, h(MarkGlyph, { product: product, size: p.size || 20 })),
       p.showName === false ? h('span', { className: 'qs-sr' }, name) : h('span', null, name));
   }
 
