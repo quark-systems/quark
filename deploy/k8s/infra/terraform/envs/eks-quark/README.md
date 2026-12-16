@@ -38,6 +38,12 @@ After the first apply, delegate `platform_hostname` from the parent domain by ad
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
 validate once that resolves.
 
+Substrate's only bootstrap owner is the ServiceAccount `ate-operators/quark-operator`
+(`k8s/eks/operator.yaml`), not upstream's shared `ate-system/ate-client`. Admin steps with
+`kubectl-ate` need its token: `kubectl create token quark-operator -n ate-operators
+--audience api.ate-system.svc --duration 10m > F`, then `--token-file F` (or
+`just ate_token_file=F ...`). `eks.py deploy` does this itself.
+
 Quark Cloud needs its own GitHub App, owned by whoever runs the deployment. Create it with
 the manifest flow, which sets the callback and permissions (`scripts/github_app_setup.py`):
 

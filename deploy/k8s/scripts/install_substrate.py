@@ -113,6 +113,10 @@ def main() -> int:
     p.add_argument("--rollout-timeout", default="10m")
     p.add_argument("--minimal", action="store_true", help="use bundled PostgreSQL on EBS")
     p.add_argument("--without-github", action="store_true", help="skip the GitHub credential provider")
+    p.add_argument(
+        "--bootstrap-owners",
+        help="comma-separated principals that are always Substrate global owners (default: upstream's ate-client SA)",
+    )
     a = p.parse_args()
 
     env0 = {
@@ -216,6 +220,7 @@ def main() -> int:
             "--ateapi-expected-jwt-issuer",
             tfo["cluster_oidc_issuer_url"],
             *postgres_args,
+            *(["--ateapi-authz-bootstrap-owners", a.bootstrap_owners] if a.bootstrap_owners else []),
             "--ingress-allowed-spiffe-ids",
             ",".join(INGRESS_SPIFFE_IDS),
             "--credential-provider",

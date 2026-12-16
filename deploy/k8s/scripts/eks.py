@@ -41,6 +41,7 @@ Needs terraform, kubectl, helm, docker (buildx), go, jq, yq, crane, just, aws an
 
 import argparse
 import base64
+import contextlib
 import importlib.util
 import json
 import os
@@ -297,6 +298,21 @@ def edge(inst: Instance) -> None:
 # ---- Substrate and databases
 
 
+OPERATOR_PRINCIPAL = "system:serviceaccount:ate-operators:quark-operator"  # k8s/eks/operator.yaml
+
+
+@contextlib.contextmanager
+def operator_token(inst: Instance):
+    """A 10-minute ate-api token for Substrate's operator (the only bootstrap owner), in a 0600 file removed after."""
+    tok = run(["kubectl", "--context", inst.cluster, "-n", "ate-operators", "create", "token", "quark-operator",
+               "--audience", "api.ate-system.svc", "--duration", "10m"], capture=True).strip()  # fmt: skip
+    with tempfile.TemporaryDirectory(prefix="ate-operator-") as d:
+        f = Path(d) / "token"
+        f.touch(mode=0o600)
+        f.write_text(tok)
+        yield f
+
+
 def substrate(inst: Instance) -> None:
     o = inst.out()
     s = str(ROOT / "scripts")
@@ -314,7 +330,9 @@ def substrate(inst: Instance) -> None:
     )
     run([f"{s}/bootstrap_substrate_db.py", "--context", inst.cluster, *inst.common(), *tf])
     run([f"{s}/egress_ca.py", "restore", "--context", inst.cluster, *inst.common()])
-    run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf])
+    apply_docs(inst, [d for d in yaml.safe_load_all((MANIFESTS / "operator.yaml").read_text()) if d])
+    run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf,
+         "--bootstrap-owners", OPERATOR_PRINCIPAL])  # fmt: skip
     run([f"{s}/egress_ca.py", "backup", "--context", inst.cluster, *inst.common()])
 
 
@@ -522,7 +540,8 @@ def deploy(inst: Instance) -> None:
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
     apply_docs(inst, [secret("quark-cluster-api", "agent-system", {"token": token})])
     apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
-    run(["just", f"cluster={inst.cluster}", "gateway-ate-owner"], cwd=ROOT)
+    with operator_token(inst) as tok:
+        run(["just", f"cluster={inst.cluster}", f"ate_token_file={tok}", "gateway-ate-owner"], cwd=ROOT)
 
     # 2. The edge's route to the gateway (edge applied the rest).
     edge_docs = yaml.safe_load_all(fill((MANIFESTS / "edge.yaml").read_text(), {
@@ -533,7 +552,9 @@ def deploy(inst: Instance) -> None:
     # 3. Quark Cloud.
     ca = urllib.request.urlopen(o["rds_ca_bundle_url"], timeout=30).read().decode()
     tele = telemetry_env(inst)
-    console.print("PostHog key set: telemetry on" if tele.get("POSTHOG_KEY") else "no PostHog key: telemetry off")
+    console.print(
+        "PostHog key set: telemetry on" if tele.get("POSTHOG_KEY") else "no PostHog key: telemetry off"
+    )
     text = fill((MANIFESTS / "cloud/quark-cloud.yaml").read_text(), {
         "EKS_QUARK_CONTROL_IMAGE": pinned["quark-cloud/quark-control"],
         "EKS_PUBLIC_URL": inst.url,
