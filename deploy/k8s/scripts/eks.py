@@ -308,13 +308,24 @@ def sm_put(inst: Instance, name: str, value: str, description: str) -> None:
 
 def github_app(inst: Instance, a: argparse.Namespace) -> None:
     """Quark Cloud's GitHub App for this deployment: sign-in (OAuth client) and cores' installation tokens (App id and
-    private key). Values only travel through files."""
-    value = {
-        "client-id": Path(a.client_id_file).read_text().strip(),
-        "client-secret": Path(a.client_secret_file).read_text().strip(),
-        "app-id": Path(a.app_id_file).read_text().strip(),
-        "app-key": Path(a.app_key_file).read_text(),
-    }
+    private key). Values only travel through files: the JSON `github_app_setup.py create --secret-file F --keep-key`
+    writes (--app-file), or one file per value."""
+    if a.app_file:
+        f = json.loads(Path(a.app_file).expanduser().read_text())
+        value = {
+            "client-id": f.get("client_id", ""),
+            "client-secret": f.get("client_secret", ""),
+            "app-id": str(f.get("app_id", "")),
+            "app-key": f.get("private_key_pem", ""),
+        }
+    else:
+        files = (a.client_id_file, a.client_secret_file, a.app_id_file, a.app_key_file)
+        if not all(files):
+            raise SystemExit("give --app-file, or all four of --client-id-file ... --app-key-file")
+        value = {
+            k: Path(p).expanduser().read_text().strip()
+            for k, p in zip(("client-id", "client-secret", "app-id", "app-key"), files, strict=True)
+        }
     if not all(value.values()):
         raise SystemExit("one of the GitHub App files is empty; nothing stored")
     sm_put(inst, f"{inst.cluster}/quark-cloud/github-app", json.dumps(value), "Quark Cloud's GitHub App")
@@ -517,8 +528,9 @@ def main() -> int:
                  "images", "deploy", "up"):  # fmt: skip
         sub.add_parser(name)
     gh = sub.add_parser("github-app", help="store Quark Cloud's GitHub App, from files")
+    gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
     for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
-        gh.add_argument(f"--{f}", required=True)
+        gh.add_argument(f"--{f}")
     a = p.parse_args()
     inst = Instance(a.instance)
     commands = {
