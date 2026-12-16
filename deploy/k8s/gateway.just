@@ -100,11 +100,11 @@ _gateway-ate-bin:
 # Make workspace-gateway a Substrate global owner (k8s/platform/workspace-gateway/ate-access-policy.yaml).
 gateway-ate-owner: _gateway-ate-bin
     {{gateway_ate}} --context {{cluster}} create access-policy --global -f k8s/platform/workspace-gateway/ate-access-policy.yaml \
-        || just _gateway-ate-set "$(yq -o json -I0 .bindings k8s/platform/workspace-gateway/ate-access-policy.yaml)"
+        || just cluster={{cluster}} _gateway-ate-set "$(yq -o json -I0 .bindings k8s/platform/workspace-gateway/ate-access-policy.yaml)"
 
 # Revoke it (the global policy can't be deleted, only emptied). Self-service create and pair stop working.
 gateway-ate-owner-revoke: _gateway-ate-bin
-    just _gateway-ate-set '[]'
+    just cluster={{cluster}} _gateway-ate-set '[]'
 
 # Replace the global policy's bindings; update needs the live metadata.uid/version as preconditions.
 [private]
