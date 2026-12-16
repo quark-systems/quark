@@ -29,6 +29,7 @@ client IP addresses.
 | --- | --- | --- |
 | `daemon_started` | usage | — |
 | `telemetry_level_changed` | usage | `from`, `to` |
+| `$ai_generation` | usage | One model's share of one agent turn, for PostHog LLM analytics: `$ai_trace_id` (the task's id, or `coordinator:<project id>`), `$ai_session_id` (project id), `$ai_span_name` (`worker` or `coordinator`), `$ai_model`, `$ai_provider`, `$ai_input_tokens` (not from the cache), `$ai_output_tokens`, `$ai_cache_read_input_tokens`, `$ai_cache_creation_input_tokens`, `$ai_total_cost_usd` (the harness's figure, else credits at their price, else API list price), `harness`, `calls`, `credits`, `credit_unit`, `context_percent`, `turn_started_at`. Never `$ai_input` or `$ai_output_choices` at this level. |
 
 Every event also carries `$lib` (`quarkd`), `$lib_version`, `os`, `arch` and
 `telemetry_level`.
