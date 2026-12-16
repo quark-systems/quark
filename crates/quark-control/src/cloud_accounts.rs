@@ -113,14 +113,24 @@ pub async fn aws_setup(
         "external_id": external_id,
         "trust_policy": {
             "Version": "2012-10-17",
-            "Statement": [{
-                "Effect": "Allow",
-                "Principal": {"AWS": principal},
-                // The Quark Cluster's own AWS identity (EKS Pod Identity)
-                // carries session tags, which AWS passes on with the role.
-                "Action": ["sts:AssumeRole", "sts:TagSession"],
-                "Condition": {"StringEquals": {"sts:ExternalId": external_id}},
-            }],
+            // Two statements: the Quark Cluster's own AWS identity (EKS Pod
+            // Identity) carries session tags, so AWS also checks
+            // sts:TagSession, and an sts:ExternalId condition never matches
+            // that check. TagSession alone grants nothing; the session still
+            // needs the AssumeRole statement, external id and all.
+            "Statement": [
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": principal},
+                    "Action": "sts:AssumeRole",
+                    "Condition": {"StringEquals": {"sts:ExternalId": external_id}},
+                },
+                {
+                    "Effect": "Allow",
+                    "Principal": {"AWS": principal},
+                    "Action": "sts:TagSession",
+                },
+            ],
         },
         "create_role_url": "https://console.aws.amazon.com/iam/home#/roles/create",
     })))
