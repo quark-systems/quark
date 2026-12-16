@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, type CloudAccount } from "./api";
-import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, cloudAccountLine, myCloudAccountLine, roleName } from "./CloudAccounts";
+import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, arnUnderPath, cloudAccountLine, myCloudAccountLine, roleName } from "./CloudAccounts";
 
 const account: CloudAccount = { id: "ca_1", provider: "aws", name: "Acme dev", account: "441809324821", role_arn: "arn:aws:iam::441809324821:role/team/QuarkAgents", everyone: true, state: "working" };
 const names = (ids: string[]) => ids.map((id) => ({ u1: "Dana Okafor", u2: "Sam Lee" })[id] ?? id);
@@ -38,5 +38,14 @@ describe("cloud accounts", () => {
   it("tells a person what an org lets them use", () => {
     expect(myCloudAccountLine({ org: "o1", org_name: "Acme Robotics", id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws", state: "working" }))
       .toBe("Acme dev (…4821) · through Acme Robotics, nothing to connect");
+  });
+});
+
+describe("roles in Quark Cloud's own account", () => {
+  it("must be in that account and under its agent path", () => {
+    expect(arnUnderPath("arn:aws:iam::022707028066:role/quark-agents/data", "022707028066", "/quark-agents/")).toBe(true);
+    expect(arnUnderPath("arn:aws:iam::022707028066:role/Admin", "022707028066", "/quark-agents/")).toBe(false);
+    expect(arnUnderPath("arn:aws:iam::022707028066:role/x/quark-agents/data", "022707028066", "/quark-agents/")).toBe(false);
+    expect(arnUnderPath("arn:aws:iam::441809324821:role/quark-agents/data", "022707028066", "/quark-agents/")).toBe(false);
   });
 });

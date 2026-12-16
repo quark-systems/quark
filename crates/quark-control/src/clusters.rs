@@ -64,6 +64,12 @@ pub trait Clusters: Send + Sync {
         None
     }
 
+    /// Whether org admins may add roles in the Quark Cluster's own AWS
+    /// account (under /quark-agents/, guarded at its edge).
+    fn aws_own_account_roles(&self) -> bool {
+        false
+    }
+
     /// Assumes an org's AWS role with the Quark Cluster's own identity.
     async fn assume_role(
         &self,
@@ -173,6 +179,9 @@ pub struct Gateway {
     /// The AWS role orgs' roles trust: the one the Quark Cluster's edge
     /// runs as. None: orgs can't add AWS accounts.
     aws_principal: Option<String>,
+    /// Org admins may add roles under /quark-agents/ in the Quark
+    /// Cluster's own AWS account; its edge guards every such session.
+    aws_own_account_roles: bool,
 }
 
 impl Gateway {
@@ -186,7 +195,14 @@ impl Gateway {
                 .timeout(Duration::from_secs(300))
                 .build()?,
             aws_principal: None,
+            aws_own_account_roles: false,
         })
+    }
+
+    /// Roles in the Quark Cluster's own AWS account (its edge has the guard).
+    pub fn with_aws_own_account_roles(mut self, on: bool) -> Self {
+        self.aws_own_account_roles = on;
+        self
     }
 
     /// The AWS role the Quark Cluster's edge assumes orgs' roles as.
@@ -408,6 +424,10 @@ impl Clusters for Gateway {
 
     fn aws_principal(&self) -> Option<String> {
         self.aws_principal.clone()
+    }
+
+    fn aws_own_account_roles(&self) -> bool {
+        self.aws_principal.is_some() && self.aws_own_account_roles
     }
 
     async fn assume_role(

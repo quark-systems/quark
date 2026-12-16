@@ -4,16 +4,22 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"testing"
 )
 
 type fakeRoles struct {
 	got []string
 	err error
+	// anyExternalID: the role's trust policy lets any external id in.
+	anyExternalID bool
 }
 
-func (f *fakeRoles) Assume(_ context.Context, role, extID, session string, seconds int32) (awsCredentials, error) {
-	f.got = append(f.got, role+" "+extID+" "+session)
+func (f *fakeRoles) Assume(_ context.Context, role, extID, session string, seconds int32, guard string) (awsCredentials, error) {
+	f.got = append(f.got, strings.TrimSpace(role+" "+extID+" "+session+" "+guard))
+	if extID == "quark-wrong-external-id" && !f.anyExternalID {
+		return awsCredentials{}, errRoleRefused
+	}
 	if f.err != nil {
 		return awsCredentials{}, f.err
 	}
@@ -63,5 +69,64 @@ func TestAssumeAnOrgsRole(t *testing.T) {
 	roles.err = errors.New("dial tcp: timeout")
 	if w := f.do("POST", awsAssumePath, "svc-token", ok); w.Code != 502 {
 		t.Fatalf("down: %d %s", w.Code, w.Body)
+	}
+}
+
+// Roles in Quark's own account: only under /quark-agents/, only when a wrong external id is refused, and always with
+// the guard as a session policy. Other accounts' roles are assumed as before.
+func TestOwnAccountRoles(t *testing.T) {
+	const guard = "arn:aws:iam::022707028066:policy/quark/eks-quark-agent-guard"
+	own, err := ownAccountFromGuard(guard)
+	if err != nil || own.id != "022707028066" {
+		t.Fatalf("own %+v %v", own, err)
+	}
+	if _, err := ownAccountFromGuard("arn:aws:iam::0227:policy/x"); err == nil {
+		t.Fatal("bad guard accepted")
+	}
+	for _, c := range []struct {
+		role      string
+		ok        bool
+		withGuard bool
+	}{
+		{"arn:aws:iam::441809324821:role/QuarkAgents", true, false},
+		{"arn:aws:iam::022707028066:role/quark-agents/data", true, true},
+		{"arn:aws:iam::022707028066:role/quark-agents/team/data", true, true},
+		{"arn:aws:iam::022707028066:role/eks-quark-workspace-gateway", false, false},
+		{"arn:aws:iam::022707028066:role/OrganizationAccountAccessRole", false, false},
+		{"arn:aws:iam::022707028066:role/x/quark-agents/data", false, false},
+	} {
+		g, ok, _ := ownAccountRule(own, c.role)
+		if ok != c.ok || (g == guard) != c.withGuard {
+			t.Errorf("%s: guard %q ok %v", c.role, g, ok)
+		}
+	}
+	// Off: no account is "own", so the gateway's IAM decides.
+	if _, ok, _ := ownAccountRule(ownAccount{}, "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway"); !ok {
+		t.Error("off: refused here instead of by IAM")
+	}
+
+	f := newClusterFixture(t, 200)
+	roles := &fakeRoles{}
+	f.c.roles, f.c.own = roles, own
+	body := func(role string) string {
+		return `{"role_arn":"` + role + `","external_id":"quark-org_1-abc","session":"quark-ada"}`
+	}
+	if w := f.do("POST", awsAssumePath, "svc-token", body("arn:aws:iam::022707028066:role/Admin")); w.Code != 422 || len(roles.got) != 0 {
+		t.Fatalf("outside the path: %d %v", w.Code, roles.got)
+	}
+	w := f.do("POST", awsAssumePath, "svc-token", body("arn:aws:iam::022707028066:role/quark-agents/data"))
+	if w.Code != 200 {
+		t.Fatalf("agent role: %d %s", w.Code, w.Body)
+	}
+	want := []string{
+		"arn:aws:iam::022707028066:role/quark-agents/data quark-wrong-external-id quark-check " + guard,
+		"arn:aws:iam::022707028066:role/quark-agents/data quark-org_1-abc quark-ada " + guard,
+	}
+	if strings.Join(roles.got, "|") != strings.Join(want, "|") {
+		t.Fatalf("asked %v", roles.got)
+	}
+	roles.got, roles.anyExternalID = nil, true
+	if w := f.do("POST", awsAssumePath, "svc-token", body("arn:aws:iam::022707028066:role/quark-agents/data")); w.Code != 422 || len(roles.got) != 1 {
+		t.Fatalf("any external id: %d %v", w.Code, roles.got)
 	}
 }

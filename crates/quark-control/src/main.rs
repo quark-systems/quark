@@ -70,6 +70,11 @@ struct Args {
     /// trust (terraform's org_roles_principal_arn). Unset: no AWS accounts.
     #[arg(long, env = "QUARK_CONTROL_AWS_PRINCIPAL")]
     aws_principal: Option<String>,
+    /// Org admins may add roles under /quark-agents/ in the Quark Cluster's
+    /// own AWS account (terraform allow_own_account_roles; its edge guards
+    /// every such session).
+    #[arg(long, env = "QUARK_CONTROL_AWS_OWN_ACCOUNT_ROLES")]
+    aws_own_account_roles: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -306,7 +311,8 @@ async fn main() -> anyhow::Result<()> {
         (Some(url), Some(token)) => Some(Arc::new(
             quark_control::clusters::Gateway::new(&url, &token, args.clusters_github_egress)
                 .context("the Quark Cluster")?
-                .with_aws_principal(args.aws_principal.clone()),
+                .with_aws_principal(args.aws_principal.clone())
+                .with_aws_own_account_roles(args.aws_own_account_roles),
         )),
         _ => None,
     };

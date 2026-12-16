@@ -52,3 +52,7 @@ spec:
               value: http://quark-control.quark-cloud.svc.cluster.local:8080
             - name: CLUSTER_GITHUB_EGRESS # cores get a placeholder; github-credential-provider adds the App token
               value: "1"
+            # Roles in this account under /quark-agents/ (terraform allow_own_account_roles): each session carries this
+            # guard policy (agent_guard.tf). Empty: no roles here.
+            - name: AWS_AGENT_GUARD_POLICY_ARN
+              value: "EKS_AGENT_GUARD_POLICY_ARN"

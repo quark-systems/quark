@@ -135,3 +135,9 @@ variable "waf_rate_limit" {
   type        = number
   default     = 3000
 }
+
+variable "allow_own_account_roles" {
+  description = "Let org admins add roles under /quark-agents/ in this account, guarded by agent_guard.tf"
+  type        = bool
+  default     = false
+}

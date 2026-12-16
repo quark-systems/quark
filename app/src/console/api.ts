@@ -155,7 +155,12 @@ export interface SignedIn { id: string; device: string; since: string; last: str
 export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null }
 
 /** What an admin needs to make the role Quark assumes in their AWS account. */
-export interface AwsSetup { principal: string; external_id: string; trust_policy: unknown; create_role_url?: string }
+/** `own_account`: org admins may also add a role in the AWS account Quark Cloud runs in, under `role_path` with
+ *  `role_tag`; Quark adds its guard to every such session. Absent unless the deployment allows it. */
+export interface AwsSetup {
+  principal: string; external_id: string; trust_policy: unknown; create_role_url?: string;
+  own_account?: { account: string; role_path: string; role_tag: Record<string, string> } | null;
+}
 /** A cloud account agents can work in. Quark assumes a role there, so no key is ever stored. */
 /** `may_use`: the person asking may pick it for a project. `people`: who may, by user id; admins only. */
 export interface CloudAccount {

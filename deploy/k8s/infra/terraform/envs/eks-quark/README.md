@@ -57,3 +57,13 @@ Then install it on the accounts and repos people's projects use. Only an org own
 org's installation in Quark Cloud (it checks with the Members: read permission above).
 
 `hibernate = true` removes the cluster, NAT and bastion and keeps data (RDS, DynamoDB, S3, KMS).
+
+Agents in this account (`allow_own_account_roles = true`): by default org admins can only add roles in other AWS
+accounts. With this on, they may also add a role in the account Quark Cloud runs in, so projects can use its services.
+The role must be under `/quark-agents/`, be tagged `QuarkAgentRole = true` (the gateway's IAM assumes no other role
+here), and require the org's external id (the gateway checks that a wrong one is refused). Give it whatever policies
+the projects need: the gateway adds the guard policy (`agent_guard.tf`, output `agent_guard_policy_arn`) to every such
+session, so whatever the role allows, an agent can't reach this deployment's resources, change IAM outside
+`/quark-agents/`, make roles or users without the guard as their boundary, assume other roles, or turn off CloudTrail.
+Use the trust policy the console's Add account dialog copies (two statements: AssumeRole with the external id, and
+TagSession).
