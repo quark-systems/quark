@@ -313,6 +313,11 @@ impl ProjectSetup {
             .start_window(&spec)
             .await
             .map_err(session_error)?;
+        quark_telemetry::capture(quark_telemetry::events::coordinator_started(
+            &ws.project_id,
+            &manifest.id,
+            resume && earlier,
+        ));
         write_record(command, &record(target))
     }
 

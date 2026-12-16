@@ -424,7 +424,7 @@ impl Store {
         if name.is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
         }
-        self.write(|tx, events| {
+        let project = self.write(|tx, events| {
             let now = now_rfc3339();
             let provisioning = !input.repos.is_empty();
             let project = Project {
@@ -477,7 +477,11 @@ impl Store {
                 serde_json::to_value(&project)?,
             )?;
             Ok(project)
-        })
+        })?;
+        quark_telemetry::capture(quark_telemetry::events::project_created(
+            project.repos.len(),
+        ));
+        Ok(project)
     }
 
     /// Moves a failed Project back to `provisioning` so it can be retried.

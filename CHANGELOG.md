@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- With telemetry on, more product events: `project_created`, `coordinator_started`, `pr_opened`, `pr_finished`,
+  `account_changed`, `artifact_published` and `worker_stalled`. Ids, counts, enums and durations only.
 - Telemetry's `content` level: tool spans carry the tool's input and output, and prompts and replies are sent as
   spans in the same trace, all passed through a secret scrubber and cut to 8,000 characters. Below `content` no text
   is sent.

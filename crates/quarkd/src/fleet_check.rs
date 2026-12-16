@@ -210,10 +210,12 @@ impl FleetCheck {
                     match self.supervisor.nudge(&q.project, &q.task, &message).await {
                         Ok(Nudge::Sent(_)) => {
                             tracing::info!(project = %q.project, task = %q.task, idle_secs = q.idle.as_secs(), "nudged a quiet worker");
+                            stalled(&q, "nudged");
                             done.push(Act::Nudge(q));
                         }
                         Ok(Nudge::Dialog(screen)) => {
                             if self.plan.dialog(&q, now) {
+                                stalled(&q, "dialog");
                                 self.wake(&q, None, Some(&screen)).await;
                                 done.push(Act::Wake {
                                     quiet: q,
@@ -227,6 +229,7 @@ impl FleetCheck {
                     }
                 }
                 Act::Wake { quiet, nudged } => {
+                    stalled(&quiet, "coordinator_woken");
                     let screen = self.supervisor.screen(&quiet.project, &quiet.task).await;
                     self.wake(&quiet, nudged, screen.ok().as_deref()).await;
                     done.push(Act::Wake { quiet, nudged });
@@ -263,6 +266,16 @@ impl FleetCheck {
             self.check().await;
         }
     }
+}
+
+/// `worker_stalled` for a quiet worker Quark acted on.
+fn stalled(q: &Quiet, action: &str) {
+    quark_telemetry::capture(quark_telemetry::events::worker_stalled(
+        q.task.as_str(),
+        q.project.as_str(),
+        action,
+        Some(q.idle.as_secs_f64()),
+    ));
 }
 
 #[cfg(test)]
