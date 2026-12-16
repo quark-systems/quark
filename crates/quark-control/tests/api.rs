@@ -3956,11 +3956,19 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         setup["trust_policy"]["Statement"][0]["Condition"]["StringEquals"]["sts:ExternalId"],
         ext.as_str()
     );
-    // Pod Identity sessions carry session tags, so the role must allow them.
+    // Pod Identity sessions carry session tags, so the role allows them in a
+    // statement of their own, without the external id.
     assert_eq!(
         setup["trust_policy"]["Statement"][0]["Action"],
-        json!(["sts:AssumeRole", "sts:TagSession"])
+        "sts:AssumeRole"
     );
+    assert_eq!(
+        setup["trust_policy"]["Statement"][1]["Action"],
+        "sts:TagSession"
+    );
+    assert!(setup["trust_policy"]["Statement"][1]
+        .get("Condition")
+        .is_none());
     let (_, again, _) = call(
         &r,
         "GET",
