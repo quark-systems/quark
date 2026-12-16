@@ -9,7 +9,7 @@ resources:
 # into AWS_CONTAINER_CREDENTIALS_FULL_URI + AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE.
 # The S3 settings go on the objectstore-plugin sidecar, not ate-api-server,
 # which exits if ATE_STORAGE_BACKEND is set on it.
-# AWS_REGION is set to us-east-1; template this value when deploying in other regions.
+# AWS_REGION us-east-1 is a default: scripts/install_substrate.py writes the install's --region over it.
 patches:
   - patch: |-
       apiVersion: apps/v1
