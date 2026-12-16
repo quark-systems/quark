@@ -29,15 +29,24 @@ scripts/eks.py --instance ~/deploy/my-quark state-bucket   # once
 scripts/eks.py --instance ~/deploy/my-quark init
 scripts/eks.py --instance ~/deploy/my-quark plan            # review it
 scripts/eks.py --instance ~/deploy/my-quark apply
-scripts/eks.py --instance ~/deploy/my-quark github-app --client-id-file ... --client-secret-file ... \
-    --app-id-file ... --app-key-file ...                    # Quark Cloud's GitHub App, once
+scripts/eks.py --instance ~/deploy/my-quark github-app --app-file ~/deploy/my-quark-app.json  # once, see below
 scripts/eks.py --instance ~/deploy/my-quark up              # cluster add-ons, Substrate, images, Quark Cloud
 scripts/eks.py --instance ~/deploy/my-quark plan && scripts/eks.py --instance ~/deploy/my-quark apply  # origin record
 ```
 
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
-validate once that resolves. Register `https://<platform_hostname>/v1/auth/github/callback`
-as the GitHub App's callback URL.
+validate once that resolves.
+
+Quark Cloud needs its own GitHub App, owned by whoever runs the deployment. Create it with
+the manifest flow, which sets the callback and permissions (`scripts/github_app_setup.py`):
+
+```sh
+scripts/github_app_setup.py create --name <unique-name> --keep-key --secret-file ~/deploy/my-quark-app.json \
+    --public-url https://<platform_hostname> --callback-path /v1/auth/github/callback \
+    --setup-url https://<platform_hostname>/ [--org <org>] [--private]
+```
+
+Then install it on the accounts and repos people's projects use.
 
 `hibernate = true` removes the cluster, NAT and bastion and keeps data (RDS, DynamoDB, S3, KMS).
