@@ -136,6 +136,7 @@ impl TranscriptTap {
             next.position.max(0) as u64,
             &entries,
         )?;
+        crate::ai_spans::report(project_id, &source, &entries);
         Ok(Polled {
             moved: true,
             ..Polled::default()
@@ -205,6 +206,7 @@ impl TranscriptTap {
                 batch.next_offset,
                 &entries,
             )?;
+            crate::ai_spans::report(project_id, &source, &entries);
         }
         if batch.rate_limit.is_some() {
             // The agent is about to be replaced: look for its new log.

@@ -232,6 +232,7 @@ impl Store {
         let out = f(&tx, &mut events)?;
         tx.commit()?;
         for event in events {
+            crate::product_events::observe(&event);
             // No receivers is fine: clients replay from the store.
             let _ = self.bus.send(event);
         }
