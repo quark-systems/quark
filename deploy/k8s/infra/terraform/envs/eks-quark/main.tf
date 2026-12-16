@@ -51,6 +51,10 @@ module "eks" {
   name               = var.cluster_name
   kubernetes_version = var.kubernetes_version
 
+  # Provider default_tags don't reach what EC2 launches (node instances, their volumes and ENIs); the module copies
+  # these into the launch templates' tag specifications.
+  tags = local.tags
+
   # No public API endpoint. Nodes reach the private one directly, operators through the bastion (bastion.tf).
   endpoint_private_access = true
   endpoint_public_access  = false

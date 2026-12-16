@@ -81,6 +81,7 @@ resource "aws_instance" "bastion" {
 
   root_block_device {
     encrypted = true
+    tags      = local.tags # default_tags don't reach block devices
   }
 
   tags = { Name = "${var.cluster_name}-bastion" } # scripts/eks_tunnel.py finds it by this
