@@ -193,10 +193,8 @@ spec:
             # org_roles_principal_arn). On kind the gateway's STS is moto, which assumes any role.
             - name: QUARK_CONTROL_AWS_PRINCIPAL
               value: arn:aws:iam::123456789012:role/quark8s-kind-workspace-gateway
-            # Product telemetry (docs/configuration/telemetry.md): off on a local cluster. Leave unset to let each
-            # org's telemetry policy decide for its runtimes and the console.
-            - name: QUARK_CONTROL_TELEMETRY
-              value: "off"
+            # Product telemetry (docs/configuration/telemetry.md) needs POSTHOG_KEY; a local cluster sets none,
+            # so telemetry is off and nothing about it is shown.
           ports:
             - containerPort: 8080
           readinessProbe:

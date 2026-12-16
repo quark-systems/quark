@@ -1208,6 +1208,9 @@ impl Core {
                     Ok(p) => {
                         if let Some(t) = quark_telemetry::global() {
                             t.set_org_level(p.as_ref().map(|p| p.level));
+                            t.set_deployed_key(
+                                p.as_ref().and_then(|p| p.key.clone().zip(p.host.clone())),
+                            );
                             t.set_owner(p.and_then(|p| p.user_id.zip(p.org_id)));
                         }
                     }
@@ -1694,4 +1697,10 @@ pub struct OrgTelemetry {
     pub user_id: Option<String>,
     #[serde(default)]
     pub org_id: Option<String>,
+    /// The PostHog key and host Quark Cloud was deployed with; none: it
+    /// collects nothing (and `level` is off).
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
 }

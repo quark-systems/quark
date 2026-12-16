@@ -110,16 +110,22 @@ analytics the same way, at the person's level in that org. Runtime images set
 `DO_NOT_TRACK` for the tools inside them; on a runtime, the org's policy
 decides for Quark instead.
 
-To collect nothing on a Quark Cloud you run, set `QUARK_CONTROL_TELEMETRY=off`
-on Quark Cloud: every runtime and the console then send nothing, and no org
-asks its members to agree.
+Telemetry on Quark Cloud is set up when it is deployed: set `POSTHOG_KEY` (and
+`POSTHOG_HOST`, PostHog's US cloud by default) in Quark Cloud's environment.
+Runtimes and the console send with that key, whatever their builds carry. With
+no key, telemetry is off for the whole Quark Cloud and none of it is shown:
+no policy in Org settings, no notice to agree to, no Telemetry section in Your
+account, and no Privacy item in the app. `QUARK_CONTROL_TELEMETRY=off` turns it
+off the same way while keeping the key set. On EKS, `scripts/eks.py deploy`
+reads the key from the instance's `telemetry.env` (`POSTHOG_KEY=…`,
+optional `POSTHOG_HOST=…`).
 
 ## Turn it off everywhere
 
 Any of these turns telemetry off, whatever the app says:
 
-- A build from source has no telemetry key and sends nothing. Only official
-  release builds carry one.
+- A build from source has no telemetry key and sends nothing, and the app
+  shows no Privacy item or ask. Only official release builds carry one.
 - `DO_NOT_TRACK=1` in quarkd's environment.
 - `QUARK_TELEMETRY=off` in quarkd's environment. `QUARK_TELEMETRY` sets the
   level outright (`off`, `usage` or `content`), over an org's policy too.

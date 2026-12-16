@@ -3,6 +3,7 @@
 // member is shown the org's telemetry notice when they join, and again when the required level
 // rises; until they agree to a required level, their projects don't open. Each person picks their
 // own level, inside the policy, on Your account. (docs/configuration/telemetry.md)
+// A Quark Cloud deployed without a PostHog key collects nothing, and none of this is shown.
 import React, { useCallback, useEffect, useState } from "react";
 import { Banner, Button, Dialog, Field, Select, useToast } from "../ui";
 import { applyTelemetry } from "../analytics";
@@ -10,13 +11,10 @@ import { LEVELS, levelLabel } from "../telemetryLevels";
 import { api, type CloudOrg, type OrgTelemetry, type TelemetryLevelName } from "./api";
 import { SectionHead } from "./kit";
 
-/** PostHog's US cloud, where Quark's analytics go. */
-const HOST = "https://us.i.posthog.com";
-
 /** Product analytics in the console, at the person's level in this org, as them in the org. */
 export function consoleAnalytics(t: OrgTelemetry, user: string, org: string) {
-  const level = t.enabled === false ? "off" : t.me.level;
-  applyTelemetry({ level, effective: level, limit: null, host: HOST, install_id: user }, { surface: "console", user, org });
+  const level = t.enabled && t.key ? t.me.level : "off";
+  applyTelemetry({ level, effective: level, limit: null, host: t.host ?? "", install_id: user, key: t.key ?? null }, { surface: "console", user, org });
 }
 
 const RANK: Record<TelemetryLevelName, number> = { off: 0, usage: 1, content: 2 };
@@ -54,6 +52,7 @@ export function TelemetryPolicy({ org }: { org: CloudOrg }) {
     api.telemetry(org.id).then((v) => { setT(v); setDraft(v.policy); }).catch((e) => setErr(e instanceof Error ? e.message : String(e)));
   }, [org.id]);
   if (!t || !draft) return err ? <Banner tone="danger" title="The telemetry policy didn't load.">{err}</Banner> : null;
+  if (!t.enabled) return null;
   const dirty = draft.default !== t.policy.default || draft.floor !== t.policy.floor || draft.max !== t.policy.max;
   const raises = RANK[draft.floor] > RANK[t.policy.floor];
   const pick = (k: "default" | "floor" | "max", label: string, hint: string) => (
@@ -77,7 +76,6 @@ export function TelemetryPolicy({ org }: { org: CloudOrg }) {
       <SectionHead id="set-telemetry" note="What this org's projects share with Quark to improve it.">Telemetry</SectionHead>
       <div className="flex flex-col gap-3 rounded-l border border-line bg-surface-1 px-4 py-3">
         {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
-        {t.enabled === false && <Banner tone="info" title="This Quark Cloud collects no telemetry.">Its operator turned telemetry off, so nothing is sent whatever the policy says.</Banner>}
         <div className="flex flex-wrap items-start gap-3">
           {pick("default", "Default", "What new members start at.")}
           {pick("floor", "Required", "The least anyone may choose. Members must agree to it to use the org.")}
@@ -113,7 +111,7 @@ export function TelemetryNotice({ org, user }: { org: CloudOrg; user: string }) 
     }).catch(() => {});
     return () => { live = false; };
   }, [org.id, user]);
-  if (!t) return null;
+  if (!t || !t.enabled) return null;
   const required = t.me.agreement_required;
   return (
     <>
@@ -142,7 +140,7 @@ export function MyTelemetry({ orgs }: { orgs: CloudOrg[] }) {
   const [err, setErr] = useState<string | null>(null);
   const load = useCallback(() => {
     void Promise.all(orgs.map((o) => api.telemetry(o.id).then((t) => [o.id, t] as const).catch(() => null)))
-      .then((rows) => setAll(Object.fromEntries(rows.filter((r): r is readonly [string, OrgTelemetry] => !!r))));
+      .then((rows) => setAll(Object.fromEntries(rows.filter((r): r is readonly [string, OrgTelemetry] => !!r && r[1].enabled))));
   }, [orgs]);
   useEffect(load, [load]);
   const choose = async (o: CloudOrg, v: string) => {
@@ -151,6 +149,7 @@ export function MyTelemetry({ orgs }: { orgs: CloudOrg[] }) {
       setAll((a) => ({ ...a, [o.id]: t })); setErr(null); toast(`Telemetry for ${o.name} saved`);
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
   };
+  if (Object.keys(all).length === 0) return null;
   return (
     <section id="telemetry" className="flex scroll-mt-6 flex-col gap-2.5" aria-labelledby="acc-telemetry" data-testid="my-telemetry">
       <SectionHead id="acc-telemetry" note="What your projects in each org share with Quark, within what the org allows.">Telemetry</SectionHead>

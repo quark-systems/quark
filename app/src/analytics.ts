@@ -5,7 +5,8 @@
 // same with text shown; password and key fields stay masked.
 //
 // The bundle that never loads external scripts is used, so the app's CSP (script-src 'self')
-// holds. Release builds set VITE_POSTHOG_KEY; a build from source has none and sends nothing.
+// holds. Release builds set VITE_POSTHOG_KEY; on Quark Cloud the key it was deployed with comes from
+// quarkd's status. With neither, nothing is sent and telemetry isn't shown.
 import type { PostHog } from "posthog-js";
 import type { TelemetryLevel, TelemetryStatus } from "./api";
 import { observeActions } from "./api/client";
@@ -62,8 +63,15 @@ export function urlPattern(u: string): string {
   return `${url.protocol}//${url.host}` + apiPattern(url.pathname) + (url.hash ? routePattern(url.hash) : "");
 }
 
+/** Whether telemetry can be sent at all: this build carries a key, or the Quark Cloud it runs on
+ * was deployed with one. Without either it is off and not shown anywhere. */
+export function canSend(status: TelemetryStatus | null): boolean {
+  return !!(KEY || status?.key);
+}
+
 async function apply(status: TelemetryStatus | null, who?: Who) {
-  const next: TelemetryLevel = KEY && status ? status.effective : "off";
+  const key = KEY || status?.key || undefined;
+  const next: TelemetryLevel = key && status ? status.effective : "off";
   if (next !== "off" && who && posthog && started) {
     posthog.identify(who.user);
     posthog.group("org", who.org);
@@ -78,7 +86,7 @@ async function apply(status: TelemetryStatus | null, who?: Who) {
   if (!posthog) posthog = (await import("posthog-js/no-external")).default as unknown as PostHog;
   if (!started) {
     started = true;
-    posthog.init(KEY!, {
+    posthog.init(key!, {
       api_host: status!.host,
       ...config(next),
       // One id for the install, shared with quarkd's events (no person profile for it), or the

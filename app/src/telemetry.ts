@@ -2,7 +2,7 @@
 // Privacy screen and the first-run ask, kept in step with analytics.ts. quarkd owns the choice.
 import { useSyncExternalStore } from "react";
 import { api, NotAvailable, type TelemetryLevel, type TelemetryStatus } from "./api";
-import { applyTelemetry, HAS_KEY } from "./analytics";
+import { applyTelemetry, canSend } from "./analytics";
 
 const ASKED = "quark.telemetry.asked";
 
@@ -17,6 +17,11 @@ function set(s: TelemetryStatus | null) {
 
 export function useTelemetry(): TelemetryStatus | null {
   return useSyncExternalStore((l) => { ls.add(l); return () => ls.delete(l); }, () => status);
+}
+
+/** Whether Privacy is offered at all: only where telemetry can be sent. */
+export function useTelemetryShown(): boolean {
+  return canSend(useTelemetry());
 }
 
 /** Reads the setting from quarkd. A quarkd without telemetry leaves it unknown. */
@@ -43,8 +48,8 @@ function asked(): boolean {
 /** Whether to ask once: this build can send, telemetry is off by the person's own default,
  * nothing in quarkd's environment decides it, and they haven't answered. On a Quark Cluster
  * the org's policy decides, so there is no ask. */
-export function shouldAsk(s: TelemetryStatus | null, answered = asked(), cluster = false, canSend = HAS_KEY): boolean {
-  if (!s || answered || cluster || !canSend) return false;
+export function shouldAsk(s: TelemetryStatus | null, answered = asked(), cluster = false, sends = canSend(s)): boolean {
+  if (!s || answered || cluster || !sends) return false;
   return s.level === "off" && (s.limit === null || s.limit === "no_key");
 }
 

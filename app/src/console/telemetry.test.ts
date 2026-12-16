@@ -3,6 +3,7 @@ import type { OrgTelemetry } from "./api";
 import { allowedLevels, noticeLines, policyOk } from "./Telemetry";
 
 const t = (policy: Partial<OrgTelemetry["policy"]>, level: OrgTelemetry["me"]["level"] = "usage"): OrgTelemetry => ({
+  enabled: true,
   policy: { default: "usage", floor: "off", max: "content", set_by: null, set_at: null, ...policy },
   me: { chosen: null, level, agreed: null, agreed_at: null, notice_due: true, agreement_required: false },
 });

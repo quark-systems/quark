@@ -89,6 +89,10 @@ pub struct TelemetryStatus {
     /// The random id events are sent under. It names this install, not the
     /// person.
     pub install_id: String,
+    /// The PostHog project key Quark Cloud gave this runtime, for the app it
+    /// serves to send with. Absent elsewhere: a release build carries its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
 }
 
 /// Change the telemetry level.
