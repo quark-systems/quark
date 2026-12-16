@@ -86,6 +86,20 @@ def run(
     return r.stdout or ""
 
 
+REGION_LINE = "              - name: AWS_REGION\n                value: us-east-1\n"
+
+
+def set_overlay_region(overlay: Path, region: str) -> None:
+    """The overlay's object-store plugins (atelet, ate-api-server) ship AWS_REGION=us-east-1. S3 answers 301 when the
+    region is wrong, so atelet can't fetch the gVisor asset and no worker takes actors: write the install's region."""
+    for name in ("atelet", "ate-api-server"):
+        k = overlay / name / "kustomization.yaml"
+        text = k.read_text()
+        if text.count(REGION_LINE) != 1:
+            raise SystemExit(f"{k}: expected one AWS_REGION us-east-1 entry to template")
+        k.write_text(text.replace(REGION_LINE, REGION_LINE.replace("us-east-1", region)))
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--profile", default="default")
@@ -144,6 +158,7 @@ def main() -> int:
     dst = work / "manifests/ate-install/aws"
     run(["rm", "-rf", str(dst)])
     run(["cp", "-R", str(SUBSTRATE / "overlay/aws"), str(dst)])
+    set_overlay_region(dst, a.region)
 
     # Throwaway Docker credentials for ECR. The other minimal registry modes pull the upstream public release.
     docker_config = tempfile.TemporaryDirectory(prefix="substrate-docker-")
