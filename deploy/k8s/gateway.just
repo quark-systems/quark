@@ -78,6 +78,9 @@ gateway-id-token-report since="24h":
 
 # The pinned release's kubectl-ate (k8s/substrate/release.json), shared with scripts/workspace.py; never an older cached build.
 gateway_ate := env_var("HOME") + "/.cache/quark8s/kubectl-ate-" + `jq -r '.commit[:7]' k8s/substrate/release.json`
+# A bearer token file for ate-api (`kubectl-ate --token-file`); empty acts as the shared ate-client identity.
+ate_token_file := ""
+_ate_auth := if ate_token_file != "" { "--token-file " + quote(ate_token_file) } else { "" }
 
 # Build the pinned release's kubectl-ate into ~/.cache/quark8s/ if missing (same commit check as scripts/workspace.py).
 [private]
@@ -99,18 +102,18 @@ _gateway-ate-bin:
 
 # Make workspace-gateway a Substrate global owner (k8s/platform/workspace-gateway/ate-access-policy.yaml).
 gateway-ate-owner: _gateway-ate-bin
-    {{gateway_ate}} --context {{cluster}} create access-policy --global -f k8s/platform/workspace-gateway/ate-access-policy.yaml \
-        || just cluster={{cluster}} _gateway-ate-set "$(yq -o json -I0 .bindings k8s/platform/workspace-gateway/ate-access-policy.yaml)"
+    {{gateway_ate}} --context {{cluster}} {{_ate_auth}} create access-policy --global -f k8s/platform/workspace-gateway/ate-access-policy.yaml \
+        || just cluster={{cluster}} ate_token_file={{ quote(ate_token_file) }} _gateway-ate-set "$(yq -o json -I0 .bindings k8s/platform/workspace-gateway/ate-access-policy.yaml)"
 
 # Revoke it (the global policy can't be deleted, only emptied). Self-service create and pair stop working.
 gateway-ate-owner-revoke: _gateway-ate-bin
-    just cluster={{cluster}} _gateway-ate-set '[]'
+    just cluster={{cluster}} ate_token_file={{ quote(ate_token_file) }} _gateway-ate-set '[]'
 
 # Replace the global policy's bindings; update needs the live metadata.uid/version as preconditions.
 [private]
 _gateway-ate-set bindings:
-    {{gateway_ate}} --context {{cluster}} get access-policy --global -o yaml | yq '.bindings = {{bindings}}' \
-        | {{gateway_ate}} --context {{cluster}} update access-policy --global -f -
+    {{gateway_ate}} --context {{cluster}} {{_ate_auth}} get access-policy --global -o yaml | yq '.bindings = {{bindings}}' \
+        | {{gateway_ate}} --context {{cluster}} {{_ate_auth}} update access-policy --global -f -
 
 # Register an existing workspace for an SSO email (admin; counts toward WORKSPACE_CAP). Example: jane.doe@example.org jane u-jane
 gateway-assign email user atespace actor="workspace": _aws-login

@@ -1,0 +1,24 @@
+# Substrate's operator identity on EKS. ate-api-server's --authz-bootstrap-owners names this ServiceAccount
+# (scripts/eks.py substrate), instead of upstream's default system:serviceaccount:ate-system:ate-client, which anyone
+# able to mint an ate-client token would hold as a global owner. eks.py mints a 10-minute token for it only to run
+# admin steps (`just ... ate_token_file=F gateway-ate-owner`). Nothing runs in this namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-operators
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: quark-operator
+  namespace: ate-operators
+automountServiceAccountToken: false
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: ate-operators
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
