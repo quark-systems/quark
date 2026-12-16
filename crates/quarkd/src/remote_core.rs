@@ -1117,11 +1117,7 @@ impl Core {
 
     /// The level the org's telemetry policy sets for this runtime's owner;
     /// `None` from an older Quark Cloud.
-    pub async fn telemetry_level(&self) -> anyhow::Result<Option<quark_systems::TelemetryLevel>> {
-        #[derive(serde::Deserialize)]
-        struct Policy {
-            level: quark_systems::TelemetryLevel,
-        }
+    pub async fn telemetry_level(&self) -> anyhow::Result<Option<OrgTelemetry>> {
         let res = self
             .http
             .get(format!(
@@ -1135,8 +1131,7 @@ impl Core {
         if res.status() == StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        let p: Policy = res.error_for_status()?.json().await?;
-        Ok(Some(p.level))
+        Ok(Some(res.error_for_status()?.json().await?))
     }
 
     fn machines_url(&self, rest: &str) -> String {
@@ -1210,9 +1205,10 @@ impl Core {
                 // The org's telemetry policy decides what this runtime
                 // sends. A failed ask keeps the last answer.
                 match self.telemetry_level().await {
-                    Ok(level) => {
+                    Ok(p) => {
                         if let Some(t) = quark_telemetry::global() {
-                            t.set_org_level(level);
+                            t.set_org_level(p.as_ref().map(|p| p.level));
+                            t.set_owner(p.and_then(|p| p.user_id.zip(p.org_id)));
                         }
                     }
                     Err(e) => {
@@ -1687,4 +1683,15 @@ mod tests {
         assert_eq!(next_epoch(dir.path()).unwrap(), 1);
         assert_eq!(next_epoch(dir.path()).unwrap(), 2);
     }
+}
+
+/// What Quark Cloud says about this runtime's telemetry: its owner's level in
+/// the org's policy, and whose events they are.
+#[derive(Debug, serde::Deserialize)]
+pub struct OrgTelemetry {
+    pub level: quark_systems::TelemetryLevel,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub org_id: Option<String>,
 }

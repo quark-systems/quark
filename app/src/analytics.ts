@@ -48,12 +48,26 @@ function config(l: TelemetryLevel) {
 
 /** Starts, changes or stops analytics to match quarkd's telemetry status. The library is only
  * loaded once a level above off is in effect. */
-export function applyTelemetry(status: TelemetryStatus | null) {
-  chain = chain.then(() => apply(status)).catch((e) => console.warn("analytics", e));
+export function applyTelemetry(status: TelemetryStatus | null, who?: Who) {
+  chain = chain.then(() => apply(status, who)).catch((e) => console.warn("analytics", e));
 }
 
-async function apply(status: TelemetryStatus | null) {
+/** A Quark Cloud person, for the console: events are theirs, grouped under the org (ids only). */
+export interface Who { surface: string; user: string; org: string }
+
+/** A page address with its ids hidden: the path as an API pattern, the hash as a route pattern. */
+export function urlPattern(u: string): string {
+  let url: URL;
+  try { url = new URL(u); } catch { return u; }
+  return `${url.protocol}//${url.host}` + apiPattern(url.pathname) + (url.hash ? routePattern(url.hash) : "");
+}
+
+async function apply(status: TelemetryStatus | null, who?: Who) {
   const next: TelemetryLevel = KEY && status ? status.effective : "off";
+  if (next !== "off" && who && posthog && started) {
+    posthog.identify(who.user);
+    posthog.group("org", who.org);
+  }
   if (next === level) return;
   const was = level;
   level = next;
@@ -67,8 +81,9 @@ async function apply(status: TelemetryStatus | null) {
     posthog.init(KEY!, {
       api_host: status!.host,
       ...config(next),
-      // One id for the install, shared with quarkd's events; no person profile for it.
-      bootstrap: { distinctID: status!.install_id },
+      // One id for the install, shared with quarkd's events (no person profile for it), or the
+      // Quark Cloud person in the console.
+      bootstrap: { distinctID: who?.user ?? status!.install_id },
       person_profiles: "identified_only",
       persistence: "localStorage",
       capture_pageview: false,
@@ -82,20 +97,15 @@ async function apply(status: TelemetryStatus | null) {
       before_send: (e) => {
         if (!e) return e;
         const p = e.properties ?? {};
-        // Hash routes carry ids; keep the screen, not which project.
-        for (const k of ["$current_url", "$pathname"]) {
-          if (typeof p[k] === "string") {
-            const u = p[k] as string;
-            const at = u.indexOf("#");
-            p[k] = (at >= 0 ? u.slice(0, at) : u) + routePattern(at >= 0 ? u.slice(at) : "");
-          }
-        }
+        // Paths and hash routes carry ids; keep the screen, not which org or project.
+        if (typeof p.$current_url === "string") p.$current_url = urlPattern(p.$current_url);
+        if (typeof p.$pathname === "string") p.$pathname = apiPattern(p.$pathname);
         if (level !== "content") delete p.$title;
         return e;
       },
     });
-    posthog.register({ surface: "app", telemetry_level: next });
-    screen(location.hash);
+    posthog.register({ surface: who?.surface ?? "app", telemetry_level: next });
+    if (who) { posthog.group("org", who.org); posthog.capture("$pageview"); } else screen(location.hash);
     return;
   }
   posthog.opt_in_capturing();
@@ -126,7 +136,7 @@ export function apiPattern(path: string): string {
   const bare = path.split(/[?#]/)[0];
   return bare
     .split("/")
-    .map((s, i) => (i === 0 || s === "" || /^(v\d+|[a-z][a-z-]{0,23})$/.test(s) ? s : ":id"))
+    .map((s, i) => (i === 0 || s === "" || /^(v\d+|[a-z][a-z.-]{0,23})$/.test(s) ? s : ":id"))
     .join("/");
 }
 

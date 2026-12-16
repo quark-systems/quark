@@ -188,7 +188,7 @@ export function Console() {
             </Banner>
           </div>
         )}
-        {org && <TelemetryNotice key={`notice-${org.id}`} org={org} />}
+        {org && <TelemetryNotice key={`notice-${org.id}`} org={org} user={me.user.id} />}
         {org && page === "home" && <Home key={org.id} org={org} user={me.user} link={(p) => link(p, org.id)} runtimeHref={(id) => runtimeHref(id, org.id)} />}
         {org && page === "projects" && <Projects key={org.id} org={org} user={me.user} usageHref={(id) => runtimeHref(id, org.id)} />}
         {org && page === "people" && <People key={org.id} org={org} me={me.user.id} left={() => { go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}

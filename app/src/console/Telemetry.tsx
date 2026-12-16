@@ -5,9 +5,19 @@
 // own level, inside the policy, on Your account. (docs/configuration/telemetry.md)
 import React, { useCallback, useEffect, useState } from "react";
 import { Banner, Button, Dialog, Field, Select, useToast } from "../ui";
+import { applyTelemetry } from "../analytics";
 import { LEVELS, levelLabel } from "../telemetryLevels";
 import { api, type CloudOrg, type OrgTelemetry, type TelemetryLevelName } from "./api";
 import { SectionHead } from "./kit";
+
+/** PostHog's US cloud, where Quark's analytics go. */
+const HOST = "https://us.i.posthog.com";
+
+/** Product analytics in the console, at the person's level in this org, as them in the org. */
+export function consoleAnalytics(t: OrgTelemetry, user: string, org: string) {
+  const level = t.enabled === false ? "off" : t.me.level;
+  applyTelemetry({ level, effective: level, limit: null, host: HOST, install_id: user }, { surface: "console", user, org });
+}
 
 const RANK: Record<TelemetryLevelName, number> = { off: 0, usage: 1, content: 2 };
 
@@ -67,6 +77,7 @@ export function TelemetryPolicy({ org }: { org: CloudOrg }) {
       <SectionHead id="set-telemetry" note="What this org's projects share with Quark to improve it.">Telemetry</SectionHead>
       <div className="flex flex-col gap-3 rounded-l border border-line bg-surface-1 px-4 py-3">
         {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+        {t.enabled === false && <Banner tone="info" title="This Quark Cloud collects no telemetry.">Its operator turned telemetry off, so nothing is sent whatever the policy says.</Banner>}
         <div className="flex flex-wrap items-start gap-3">
           {pick("default", "Default", "What new members start at.")}
           {pick("floor", "Required", "The least anyone may choose. Members must agree to it to use the org.")}
@@ -91,14 +102,17 @@ export function TelemetryPolicy({ org }: { org: CloudOrg }) {
  * past what they agreed to. Agreeing records it; while a required level isn't agreed to, Quark
  * Cloud opens none of their projects.
  */
-export function TelemetryNotice({ org }: { org: CloudOrg }) {
+export function TelemetryNotice({ org, user }: { org: CloudOrg; user: string }) {
   const [t, setT] = useState<OrgTelemetry | null>(null);
   const [open, setOpen] = useState(false);
   useEffect(() => {
     let live = true;
-    api.telemetry(org.id).then((v) => { if (live) { setT(v); setOpen(v.me.notice_due); } }).catch(() => {});
+    api.telemetry(org.id).then((v) => {
+      if (!live) return;
+      setT(v); setOpen(v.me.notice_due); consoleAnalytics(v, user, org.id);
+    }).catch(() => {});
     return () => { live = false; };
-  }, [org.id]);
+  }, [org.id, user]);
   if (!t) return null;
   const required = t.me.agreement_required;
   return (
@@ -112,7 +126,7 @@ export function TelemetryNotice({ org }: { org: CloudOrg }) {
       )}
       <Dialog open={open} onOpenChange={setOpen} testid="telemetry-notice" title={`What ${org.name} shares with Quark`}
         keep={required ? "Not now" : undefined} action={required ? "I agree" : "Got it"} running="Saving…"
-        onAction={async () => { setT(await api.agreeTelemetry(org.id)); }}>
+        onAction={async () => { const v = await api.agreeTelemetry(org.id); setT(v); consoleAnalytics(v, user, org.id); }}>
         <ul className="m-0 flex list-disc flex-col gap-1.5 pl-5 text-dim">
           {noticeLines(t).map((l, i) => <li key={i}>{l}</li>)}
         </ul>

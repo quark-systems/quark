@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud telemetry is sent as the person (their Quark Cloud user id) grouped under their org, from runtimes and
+  from the console, which now sends analytics at the person's level in each org. `QUARK_CONTROL_TELEMETRY=off` turns
+  it off for a whole Quark Cloud; the kind deploy sets it.
 - Quark Cloud org telemetry policy: admins set the default level, the level required to use the org and the highest
   allowed (Org settings). Members see the org's telemetry notice when they join and agree to it; a raised requirement
   asks again, and projects don't open until they agree. Each person picks their own level in Your account, and each
