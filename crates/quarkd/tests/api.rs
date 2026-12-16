@@ -1045,6 +1045,36 @@ async fn errors_use_the_error_body() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+/// Telemetry is off until chosen; the choice is kept, and a daemon whose
+/// telemetry never started (no key) has nothing in effect.
+#[tokio::test]
+async fn telemetry_level_is_off_until_chosen() {
+    let h = harness().await;
+    let (status, body) = call(&h.app, "GET", "/v1/telemetry", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["level"], "off");
+    assert_eq!(body["effective"], "off");
+
+    let (status, body) = call(
+        &h.app,
+        "PATCH",
+        "/v1/telemetry",
+        Some(json!({"level": "content"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["level"], "content");
+    assert_eq!(body["effective"], "off");
+    assert_eq!(body["limit"], "no_key");
+
+    let (_, body) = call(&h.app, "GET", "/v1/telemetry", None).await;
+    assert_eq!(body["level"], "content");
+
+    let (status, body) = call(&h.app, "GET", "/v1/telemetry/recent", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, json!([]));
+}
+
 /// The committed OpenAPI document is the frozen contract. Regenerate it with
 /// `cargo run -p quarkd -- openapi > api/openapi.json` after an API change.
 #[tokio::test]

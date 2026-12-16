@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Opt-in telemetry, off by default ([docs](docs/configuration/telemetry.md)). Levels are `off`, `usage` (product
+  events and AI usage metadata, no content) and `content`, set with `GET|PATCH /v1/telemetry`. `DO_NOT_TRACK`
+  turns it off, `QUARK_TELEMETRY` sets the level, and builds from source send nothing. `quarkd telemetry` and
+  `GET /v1/telemetry/recent` show every event recorded, sent or not.
 - The Quark mark is back in the console. The nav opens with the mark and Quark Cloud, linking to Home; both Open
   Quark controls carry the mark; and tab titles end with Quark Cloud. The sign-in pages and the app's left list
   show the same plain mark, from one shared part (`ProductMark`, bare by default in the design system too).

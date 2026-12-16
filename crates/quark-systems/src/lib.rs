@@ -33,6 +33,7 @@ mod settings;
 mod side_chat;
 mod status;
 mod task;
+mod telemetry;
 mod terminal;
 mod transcript;
 
@@ -61,6 +62,7 @@ pub use settings::*;
 pub use side_chat::*;
 pub use status::*;
 pub use task::*;
+pub use telemetry::*;
 pub use terminal::*;
 pub use transcript::*;
 

@@ -32,6 +32,7 @@ quark-verify = { path = "crates/quark-verify" }
 quark-persona = { path = "crates/quark-persona" }
 quark-client = { path = "crates/quark-client" }
 quark-coordinator = { path = "crates/quark-coordinator" }
+quark-telemetry = { path = "crates/quark-telemetry" }
 anyhow = "1.0"
 async-trait = "0.1"
 base64 = "0.22"

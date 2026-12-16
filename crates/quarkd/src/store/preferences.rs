@@ -53,3 +53,34 @@ impl Store {
         })
     }
 }
+
+impl Store {
+    /// The telemetry level the person chose; off when none is set.
+    pub fn telemetry_level(&self) -> Result<quark_systems::TelemetryLevel> {
+        self.read(|c| {
+            let level: Option<String> = c
+                .query_row(
+                    "SELECT telemetry_level FROM preferences WHERE id = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(level
+                .and_then(|l| quark_systems::TelemetryLevel::parse(&l))
+                .unwrap_or_default())
+        })
+    }
+
+    /// Stores the telemetry level the person chose.
+    pub fn set_telemetry_level(&self, level: quark_systems::TelemetryLevel) -> Result<()> {
+        self.write(|tx, _events| {
+            tx.execute(
+                "INSERT INTO preferences (id, telemetry_level, updated_at)
+                 VALUES (1, ?1, ?2)
+                 ON CONFLICT(id) DO UPDATE SET telemetry_level = ?1, updated_at = ?2",
+                params![level.as_str(), now_rfc3339()],
+            )?;
+            Ok(())
+        })
+    }
+}

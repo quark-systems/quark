@@ -1,0 +1,59 @@
+# Telemetry
+
+Quark can share how it is used, so we can see which features work and where
+people get stuck. It is **off** until you turn it on, and you can see every
+event it records.
+
+## Levels
+
+| Level | What is shared |
+| --- | --- |
+| `off` (default) | Nothing. |
+| `usage` | Product events and AI usage metadata: which features you use, models, token counts, cost, timings and tool kinds. Never prompts, outputs, code, file paths, commands or names. |
+| `content` | Everything in `usage`, plus prompts, outputs and tool input and output on AI events, after a secret scrubber removes keys and tokens. |
+
+Choose a level in the app under **Settings > Privacy**, or with
+`PATCH /v1/telemetry` (`{"level": "usage"}`).
+
+On Quark Cloud, your org's admin sets a default level, a level members can't
+go below, and the highest level allowed. You agree to it when you join.
+
+## What is sent
+
+Events go to PostHog's US cloud (`https://us.i.posthog.com`) under a random
+install id kept in `<home>/telemetry/install-id`. No person profile is kept
+for an install, no location is looked up, and the PostHog project discards
+client IP addresses.
+
+| Event | Level | Properties |
+| --- | --- | --- |
+| `daemon_started` | usage | — |
+| `telemetry_level_changed` | usage | `from`, `to` |
+
+Every event also carries `$lib` (`quarkd`), `$lib_version`, `os`, `arch` and
+`telemetry_level`.
+
+## See what was sent
+
+Every event Quark records, sent or not, is appended to
+`<home>/telemetry/recent.jsonl`. Print the latest:
+
+```sh
+quarkd telemetry --limit 20
+```
+
+or read `GET /v1/telemetry/recent`.
+
+## Turn it off everywhere
+
+Any of these turns telemetry off, whatever the app says:
+
+- A build from source has no telemetry key and sends nothing. Only official
+  release builds carry one.
+- `DO_NOT_TRACK=1` in quarkd's environment.
+- `QUARK_TELEMETRY=off` in quarkd's environment. `QUARK_TELEMETRY` sets the
+  level outright (`off`, `usage` or `content`); Quark Cloud uses it to apply
+  an org's policy to each runtime.
+
+To send to your own PostHog instead, set `QUARK_TELEMETRY_KEY` and
+`QUARK_TELEMETRY_HOST`.

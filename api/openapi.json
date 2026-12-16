@@ -10278,6 +10278,101 @@
         }
       }
     },
+    "/v1/telemetry": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "The telemetry level chosen and in effect.",
+        "operationId": "get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryStatus"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Choose the telemetry level. Takes effect at once.",
+        "operationId": "patch",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateTelemetry"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TelemetryStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/telemetry/recent": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "The events recorded most recently, sent or not, oldest first.",
+        "operationId": "recent",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many, newest last. Default 100.",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/TelemetryEvent"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/terminals/{id}": {
       "get": {
         "tags": [
@@ -21484,6 +21579,89 @@
           "unknown"
         ]
       },
+      "TelemetryEvent": {
+        "type": "object",
+        "description": "An event as Quark recorded it, whether or not it was sent.",
+        "required": [
+          "event",
+          "at",
+          "properties",
+          "sent"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "RFC 3339."
+          },
+          "event": {
+            "type": "string"
+          },
+          "properties": {
+            "type": "object"
+          },
+          "sent": {
+            "type": "boolean",
+            "description": "`false` when it was only recorded here (no key, or the queue was\nfull)."
+          }
+        }
+      },
+      "TelemetryLevel": {
+        "type": "string",
+        "description": "How much is shared. Ordered: each level shares everything the one\nbefore it does.",
+        "enum": [
+          "off",
+          "usage",
+          "content"
+        ]
+      },
+      "TelemetryLimit": {
+        "type": "string",
+        "description": "Why the level the person chose is not the one in effect.",
+        "enum": [
+          "do_not_track",
+          "environment",
+          "no_key"
+        ]
+      },
+      "TelemetryStatus": {
+        "type": "object",
+        "description": "The telemetry setting and what is in effect.",
+        "required": [
+          "level",
+          "effective",
+          "host",
+          "install_id"
+        ],
+        "properties": {
+          "effective": {
+            "$ref": "#/components/schemas/TelemetryLevel",
+            "description": "What is in effect: `level`, changed by `limit` when there is one."
+          },
+          "host": {
+            "type": "string",
+            "description": "Where events go, e.g. `https://us.i.posthog.com`."
+          },
+          "install_id": {
+            "type": "string",
+            "description": "The random id events are sent under. It names this install, not the\nperson."
+          },
+          "level": {
+            "$ref": "#/components/schemas/TelemetryLevel",
+            "description": "What the person chose."
+          },
+          "limit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TelemetryLimit",
+                "description": "Why `effective` differs from `level`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "Terminal": {
         "type": "object",
         "description": "A live terminal: a worker's or coordinator's session, streamed as\n`worker.output`, or a Project's plain shell, streamed on its own.",
@@ -22434,6 +22612,18 @@
           },
           "state": {
             "$ref": "#/components/schemas/State"
+          }
+        }
+      },
+      "UpdateTelemetry": {
+        "type": "object",
+        "description": "Change the telemetry level.",
+        "required": [
+          "level"
+        ],
+        "properties": {
+          "level": {
+            "$ref": "#/components/schemas/TelemetryLevel"
           }
         }
       },

@@ -35,6 +35,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Telemetry key, compiled into release builds only (docs/configuration/telemetry.md).
+  # Unset, the build sends nothing.
+  QUARK_POSTHOG_KEY: ${{ secrets.POSTHOG_KEY }}
 
 jobs:
   version:

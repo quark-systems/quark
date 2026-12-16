@@ -21,6 +21,19 @@ enum Command {
     Serve(Box<ServeArgs>),
     /// Print the OpenAPI document for the /v1 API.
     Openapi,
+    /// Print the telemetry events recorded most recently, sent or not:
+    /// exactly what left this machine (docs/configuration/telemetry.md).
+    Telemetry {
+        /// Quark home directory [default: $QUARK_HOME or ~/.quark]
+        #[arg(long)]
+        home: Option<PathBuf>,
+        /// How many events, newest last.
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Print as JSON lines.
+        #[arg(long)]
+        json: bool,
+    },
     /// Copy the home's databases to <home>/backups/pre-<label> (the updater
     /// does this before an update migrates them). Keeps the newest two.
     Backup {
@@ -578,6 +591,23 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
         }
         Command::Import { source } => import(source).await,
         Command::Connections { action } => quarkd::connections_cli::run(action).await,
+        Command::Telemetry { home, limit, json } => {
+            let home = home.unwrap_or_else(config::default_home);
+            let events = quark_telemetry::read_recent(&home, limit);
+            if events.is_empty() {
+                println!("No telemetry recorded in {}.", home.display());
+            }
+            for e in events {
+                if json {
+                    println!("{}", serde_json::to_string(&e)?);
+                } else {
+                    let sent = if e.sent { "sent" } else { "not sent" };
+                    println!("{} {} ({sent})", e.at, e.event);
+                    println!("  {}", serde_json::to_string(&e.properties)?);
+                }
+            }
+            Ok(())
+        }
         Command::Openapi => {
             print!("{}", quarkd::api::ApiDoc::json());
             Ok(())

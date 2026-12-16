@@ -1,0 +1,391 @@
+//! Opt-in product telemetry, sent to PostHog.
+//!
+//! Nothing is sent unless the person chose a [`TelemetryLevel`] above `off`,
+//! this build has a key (release builds set `QUARK_POSTHOG_KEY` at compile
+//! time; `QUARK_TELEMETRY_KEY` sets one at run time), and neither
+//! `DO_NOT_TRACK` nor `QUARK_TELEMETRY` lowers it.
+//!
+//! Events are built only by the constructors in [`events`], from typed
+//! values, so what can leave the machine is fixed in code and listed in
+//! `docs/configuration/telemetry.md`. Every event that passes the level check is also
+//! appended to `<home>/telemetry/recent.jsonl`, sent or not, so
+//! `quarkd telemetry show` prints exactly what left.
+//!
+//! One process-wide instance: [`init`] once at start, [`capture`] anywhere.
+//! Before [`init`] (and in tests) [`capture`] does nothing.
+
+pub mod events;
+mod recent;
+mod sender;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+
+use quark_systems::{TelemetryEvent, TelemetryLevel, TelemetryLimit, TelemetryStatus};
+use serde_json::{Map, Value};
+use tokio::sync::mpsc;
+
+pub use events::Event;
+pub use recent::read_recent;
+
+/// PostHog's US cloud ingestion host.
+pub const DEFAULT_HOST: &str = "https://us.i.posthog.com";
+
+/// How many events wait to be sent before new ones are dropped.
+const QUEUE: usize = 2048;
+
+/// Where telemetry goes and what the environment allows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// PostHog project key; `None` sends nothing.
+    pub key: Option<String>,
+    pub host: String,
+    /// A ceiling the environment sets, and why.
+    pub ceiling: Option<(TelemetryLevel, TelemetryLimit)>,
+    /// What this process is, sent as `$lib` (`quarkd`, `quark-cloud`).
+    pub lib: String,
+    pub version: String,
+}
+
+impl Config {
+    /// Reads the key, host and ceiling from the environment, falling back
+    /// to the key compiled into release builds.
+    pub fn from_env(lib: &str, version: &str) -> Self {
+        Self::from_vars(
+            lib,
+            version,
+            |k| std::env::var(k).ok(),
+            option_env!("QUARK_POSTHOG_KEY"),
+        )
+    }
+
+    fn from_vars(
+        lib: &str,
+        version: &str,
+        var: impl Fn(&str) -> Option<String>,
+        built_in: Option<&str>,
+    ) -> Self {
+        let nonempty = |v: Option<String>| v.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+        let key = nonempty(var("QUARK_TELEMETRY_KEY")).or(nonempty(built_in.map(str::to_owned)));
+        let host = nonempty(var("QUARK_TELEMETRY_HOST"))
+            .map(|h| h.trim_end_matches('/').to_owned())
+            .unwrap_or_else(|| DEFAULT_HOST.to_owned());
+        // DO_NOT_TRACK (https://consoledonottrack.com) wins over everything.
+        let dnt = nonempty(var("DO_NOT_TRACK")).is_some_and(|v| v != "0" && v != "false");
+        let ceiling = if dnt {
+            Some((TelemetryLevel::Off, TelemetryLimit::DoNotTrack))
+        } else {
+            nonempty(var("QUARK_TELEMETRY"))
+                .and_then(|v| TelemetryLevel::parse(&v))
+                .map(|l| (l, TelemetryLimit::Environment))
+        };
+        Self {
+            key,
+            host,
+            ceiling,
+            lib: lib.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+}
+
+/// The level in effect for `chosen`, and why it differs.
+pub fn effective(
+    config: &Config,
+    chosen: TelemetryLevel,
+) -> (TelemetryLevel, Option<TelemetryLimit>) {
+    let (level, limit) = match config.ceiling {
+        // QUARK_TELEMETRY sets the level outright, so a Cloud deploy needs
+        // no stored choice; DO_NOT_TRACK is always off.
+        Some((ceiling, TelemetryLimit::Environment)) => {
+            (ceiling, Some(TelemetryLimit::Environment))
+        }
+        Some((ceiling, why)) => (chosen.min(ceiling), (chosen > ceiling).then_some(why)),
+        None => (chosen, None),
+    };
+    if config.key.is_none() && level > TelemetryLevel::Off {
+        return (TelemetryLevel::Off, Some(TelemetryLimit::NoKey));
+    }
+    (level, limit)
+}
+
+struct Inner {
+    config: Config,
+    install_id: String,
+    dir: PathBuf,
+    chosen: Mutex<TelemetryLevel>,
+    tx: Option<mpsc::Sender<sender::Outgoing>>,
+}
+
+/// A telemetry client. Cheap to clone.
+#[derive(Clone)]
+pub struct Telemetry {
+    inner: Arc<Inner>,
+}
+
+static GLOBAL: OnceLock<Telemetry> = OnceLock::new();
+
+/// Starts the process-wide client under `home`, at the level the person
+/// chose. Must run inside a Tokio runtime. A second call is ignored.
+pub fn init(home: &Path, config: Config, chosen: TelemetryLevel) -> std::io::Result<Telemetry> {
+    let t = Telemetry::start(home, config, chosen)?;
+    let _ = GLOBAL.set(t.clone());
+    Ok(GLOBAL.get().cloned().unwrap_or(t))
+}
+
+/// The process-wide client, once [`init`] ran.
+pub fn global() -> Option<&'static Telemetry> {
+    GLOBAL.get()
+}
+
+/// Records `event` on the process-wide client, if there is one.
+pub fn capture(event: Event) {
+    if let Some(t) = GLOBAL.get() {
+        t.capture(event);
+    }
+}
+
+/// The level in effect on the process-wide client; `off` before [`init`].
+pub fn level() -> TelemetryLevel {
+    GLOBAL
+        .get()
+        .map_or(TelemetryLevel::Off, |t| t.status().effective)
+}
+
+impl Telemetry {
+    /// A client under `home`. Spawns the sender when there is a key.
+    pub fn start(home: &Path, config: Config, chosen: TelemetryLevel) -> std::io::Result<Self> {
+        let dir = home.join("telemetry");
+        std::fs::create_dir_all(&dir)?;
+        let install_id = install_id(&dir)?;
+        let tx = config.key.clone().map(|key| {
+            let (tx, rx) = mpsc::channel(QUEUE);
+            tokio::spawn(sender::run(rx, config.host.clone(), key));
+            tx
+        });
+        Ok(Self {
+            inner: Arc::new(Inner {
+                config,
+                install_id,
+                dir,
+                chosen: Mutex::new(chosen),
+                tx,
+            }),
+        })
+    }
+
+    pub fn set_level(&self, level: TelemetryLevel) {
+        *self.inner.chosen.lock().unwrap() = level;
+    }
+
+    pub fn status(&self) -> TelemetryStatus {
+        let chosen = *self.inner.chosen.lock().unwrap();
+        let (effective, limit) = effective(&self.inner.config, chosen);
+        TelemetryStatus {
+            level: chosen,
+            effective,
+            limit,
+            host: self.inner.config.host.clone(),
+            install_id: self.inner.install_id.clone(),
+        }
+    }
+
+    /// Records `event` when the level in effect allows it, and queues it to
+    /// send. Never blocks: a full queue drops the event.
+    pub fn capture(&self, event: Event) {
+        let chosen = *self.inner.chosen.lock().unwrap();
+        // What the person allowed, before a missing key: a build without
+        // one still records locally, so `telemetry show` works in dev.
+        let allowed = match self.inner.config.ceiling {
+            Some((c, TelemetryLimit::Environment)) => c,
+            Some((c, _)) => chosen.min(c),
+            None => chosen,
+        };
+        if event.level > allowed || allowed == TelemetryLevel::Off {
+            return;
+        }
+        let at = now_rfc3339();
+        let mut properties = event.properties;
+        properties.insert("$lib".into(), Value::from(self.inner.config.lib.clone()));
+        properties.insert(
+            "$lib_version".into(),
+            Value::from(self.inner.config.version.clone()),
+        );
+        properties.insert("os".into(), Value::from(std::env::consts::OS));
+        properties.insert("arch".into(), Value::from(std::env::consts::ARCH));
+        properties.insert("telemetry_level".into(), Value::from(allowed.as_str()));
+        // No location from the sender's address; the PostHog project also
+        // discards client IPs.
+        properties.insert("$geoip_disable".into(), Value::Bool(true));
+        properties.insert("$ip".into(), Value::Null);
+        if event.distinct_id.is_none() {
+            // An install is not a person: keep no person profile for it.
+            properties.insert("$process_person_profile".into(), Value::Bool(false));
+        }
+        let distinct_id = event
+            .distinct_id
+            .unwrap_or_else(|| self.inner.install_id.clone());
+        let sent = match &self.inner.tx {
+            Some(tx) => tx
+                .try_send(sender::Outgoing {
+                    event: event.name.to_owned(),
+                    distinct_id,
+                    timestamp: at.clone(),
+                    properties: properties.clone(),
+                })
+                .is_ok(),
+            None => false,
+        };
+        recent::append(
+            &self.inner.dir,
+            &TelemetryEvent {
+                event: event.name.to_owned(),
+                at,
+                properties,
+                sent,
+            },
+        );
+    }
+
+    /// The events recorded most recently, oldest first.
+    pub fn recent(&self, limit: usize) -> Vec<TelemetryEvent> {
+        read_recent(self.inner.dir.parent().unwrap_or(&self.inner.dir), limit)
+    }
+}
+
+/// The random id this install sends under, made on first use.
+fn install_id(dir: &Path) -> std::io::Result<String> {
+    let path = dir.join("install-id");
+    if let Ok(id) = std::fs::read_to_string(&path) {
+        let id = id.trim();
+        if !id.is_empty() {
+            return Ok(id.to_owned());
+        }
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::write(&path, format!("{id}\n"))?;
+    Ok(id)
+}
+
+fn now_rfc3339() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
+/// A property map, for the event constructors.
+pub(crate) fn props<const N: usize>(pairs: [(&str, Value); N]) -> Map<String, Value> {
+    pairs
+        .into_iter()
+        .filter(|(_, v)| !v.is_null())
+        .map(|(k, v)| (k.to_owned(), v))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cfg(vars: &[(&str, &str)], built_in: Option<&str>) -> Config {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_vars(
+            "quarkd",
+            "0.0.0",
+            |k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()),
+            built_in,
+        )
+    }
+
+    #[test]
+    fn source_builds_have_no_key_and_send_nothing() {
+        let c = cfg(&[], None);
+        assert_eq!(c.key, None);
+        assert_eq!(
+            effective(&c, TelemetryLevel::Content),
+            (TelemetryLevel::Off, Some(TelemetryLimit::NoKey))
+        );
+        assert_eq!(
+            effective(&c, TelemetryLevel::Off),
+            (TelemetryLevel::Off, None)
+        );
+    }
+
+    #[test]
+    fn the_chosen_level_holds_with_a_key() {
+        let c = cfg(&[], Some("phc_x"));
+        assert_eq!(c.host, DEFAULT_HOST);
+        assert_eq!(
+            effective(&c, TelemetryLevel::Usage),
+            (TelemetryLevel::Usage, None)
+        );
+    }
+
+    #[test]
+    fn do_not_track_turns_everything_off() {
+        let c = cfg(
+            &[("DO_NOT_TRACK", "1"), ("QUARK_TELEMETRY", "content")],
+            Some("k"),
+        );
+        assert_eq!(
+            effective(&c, TelemetryLevel::Content),
+            (TelemetryLevel::Off, Some(TelemetryLimit::DoNotTrack))
+        );
+        let c = cfg(&[("DO_NOT_TRACK", "0")], Some("k"));
+        assert_eq!(
+            effective(&c, TelemetryLevel::Usage).0,
+            TelemetryLevel::Usage
+        );
+    }
+
+    #[test]
+    fn quark_telemetry_sets_the_level_outright() {
+        let c = cfg(&[("QUARK_TELEMETRY", "off")], Some("k"));
+        assert_eq!(
+            effective(&c, TelemetryLevel::Content),
+            (TelemetryLevel::Off, Some(TelemetryLimit::Environment))
+        );
+        let c = cfg(&[("QUARK_TELEMETRY", "usage")], Some("k"));
+        assert_eq!(effective(&c, TelemetryLevel::Off).0, TelemetryLevel::Usage);
+    }
+
+    #[test]
+    fn a_run_time_key_and_host_win() {
+        let c = cfg(
+            &[
+                ("QUARK_TELEMETRY_KEY", "phc_mine"),
+                ("QUARK_TELEMETRY_HOST", "https://ph.example.com/"),
+            ],
+            Some("phc_built"),
+        );
+        assert_eq!(c.key.as_deref(), Some("phc_mine"));
+        assert_eq!(c.host, "https://ph.example.com");
+    }
+
+    #[tokio::test]
+    async fn events_below_the_level_are_recorded_and_others_dropped() {
+        let home = tempfile::tempdir().unwrap();
+        let t = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Off).unwrap();
+        t.capture(events::daemon_started());
+        assert!(t.recent(10).is_empty(), "off records nothing");
+
+        t.set_level(TelemetryLevel::Usage);
+        t.capture(events::daemon_started());
+        let r = t.recent(10);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].event, "daemon_started");
+        assert!(!r[0].sent, "no key: recorded, not sent");
+        assert_eq!(
+            r[0].properties["$process_person_profile"],
+            Value::Bool(false)
+        );
+        assert_eq!(r[0].properties["$geoip_disable"], Value::Bool(true));
+
+        // The install id stays put across restarts.
+        let id = t.status().install_id;
+        let again = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Off).unwrap();
+        assert_eq!(again.status().install_id, id);
+    }
+}
