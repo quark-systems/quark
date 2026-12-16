@@ -3050,6 +3050,12 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         StatusCode::NO_CONTENT,
         "its owner"
     );
+    let (s, anew, _) = start(bob.clone(), "cluster").await;
+    assert_eq!(
+        s,
+        StatusCode::CREATED,
+        "a deleted runtime doesn't count: its owner starts a new one: {anew}"
+    );
     let (s, again, _) = start(cy.clone(), "cluster").await;
     assert_eq!(s, StatusCode::CREATED);
     let theirs = format!(
