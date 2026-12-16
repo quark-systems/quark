@@ -50,3 +50,13 @@ describe("urlPattern", () => {
     expect(urlPattern("tauri://localhost/index.html#/p/prj_1/work")).toBe("tauri://localhost/index.html#/p/:project/work");
   });
 });
+
+describe("canSend", () => {
+  it("needs a key from the build or from the Quark Cloud a runtime belongs to", async () => {
+    const { canSend } = await import("./analytics");
+    const s = { level: "off", effective: "off", limit: null, host: "h", install_id: "i" } as const;
+    expect(canSend({ ...s })).toBe(false);
+    expect(canSend({ ...s, key: "phc_cloud" })).toBe(true);
+    expect(canSend(null)).toBe(false);
+  });
+});

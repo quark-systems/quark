@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Telemetry on Quark Cloud is deployment setup: Quark Cloud sends only when deployed with `POSTHOG_KEY` (on EKS, from
+  the instance's `telemetry.env`), and gives that key to its runtimes and the console. Without a key, telemetry is off
+  and hidden everywhere: no org policy, notice, Your account section or Privacy item. Builds without a key also hide
+  Privacy and the first-run ask.
 - Quark Cloud telemetry is sent as the person (their Quark Cloud user id) grouped under their org, from runtimes and
   from the console, which now sends analytics at the person's level in each org. `QUARK_CONTROL_TELEMETRY=off` turns
   it off for a whole Quark Cloud; the kind deploy sets it.

@@ -7,7 +7,11 @@
 //! member is shown the org's telemetry notice when they join; while the
 //! floor is above what they last agreed to, Quark Cloud gives them no token
 //! for their runtimes until they agree again. Each runtime's quarkd asks for
-//! its owner's level and sends at it.
+//! its owner's level and sends at it, with this Quark Cloud's key.
+//!
+//! All of it needs a PostHog key set when Quark Cloud is deployed
+//! (`POSTHOG_KEY`). Without one, telemetry is off everywhere and nothing about
+//! it is shown to anyone.
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -69,22 +73,37 @@ impl Policy {
     }
 }
 
-/// Whether this Quark Cloud collects telemetry at all: `QUARK_CONTROL_TELEMETRY=off` (or
-/// `DO_NOT_TRACK`) on Quark Cloud turns it off for every org, its runtimes and the console.
-pub fn enabled() -> bool {
-    let off = |k: &str| {
-        std::env::var(k).is_ok_and(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "no"
-            )
-        })
+/// The PostHog project key this Quark Cloud was deployed with (`POSTHOG_KEY`), and its host
+/// (`POSTHOG_HOST`, PostHog's US cloud by default). Without a key, telemetry is off for the
+/// whole Quark Cloud and none of it is shown: no policy, no notice, nothing to agree to.
+pub fn deploy_key() -> Option<(String, String)> {
+    let get = |k: &str| {
+        std::env::var(k)
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
     };
+    let key = get("POSTHOG_KEY")?;
+    let host = get("POSTHOG_HOST")
+        .map(|h| h.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| "https://us.i.posthog.com".into());
+    Some((key, host))
+}
+
+/// Whether this Quark Cloud collects telemetry: it was deployed with a key, and
+/// `QUARK_CONTROL_TELEMETRY=off` (or `DO_NOT_TRACK`) doesn't turn it off.
+pub fn enabled() -> bool {
+    let off = std::env::var("QUARK_CONTROL_TELEMETRY").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no"
+        )
+    });
     let dnt = std::env::var("DO_NOT_TRACK").is_ok_and(|v| {
         let v = v.trim();
         !v.is_empty() && v != "0" && v != "false"
     });
-    !off("QUARK_CONTROL_TELEMETRY") && !dnt
+    deploy_key().is_some() && !off && !dnt
 }
 
 pub(crate) async fn policy(app: &App, org: &str) -> anyhow::Result<Policy> {
@@ -128,9 +147,13 @@ async fn view(app: &App, org: &str, user: &str) -> ApiResult<Json<Value>> {
             .unwrap_or_default()
     };
     let on = enabled();
+    let (key, host) = deploy_key().filter(|_| on).unzip();
     Ok(Json(json!({
-        // Off for this whole Quark Cloud: nothing is collected, whatever the policy says.
+        // Off for this whole Quark Cloud (deployed without a key): nothing is collected or shown.
         "enabled": on,
+        // Where the console sends its own analytics.
+        "key": key,
+        "host": host,
         "policy": {
             "default": p.default_level,
             "floor": p.floor,
@@ -178,6 +201,13 @@ pub async fn set_policy(
 ) -> ApiResult<Json<Value>> {
     let who = session(&app, &headers)?;
     require_role(&app, &org, &who.sub, Role::Admin).await?;
+    if !enabled() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "telemetry_off",
+            "this Quark Cloud collects no telemetry",
+        ));
+    }
     for l in [&b.default, &b.floor, &b.max] {
         level_ok(l)?;
     }
@@ -256,13 +286,18 @@ pub async fn core_telemetry(
             .and_then(|m| m.level),
         None => None,
     };
-    let level = if enabled() {
+    let on = enabled();
+    let level = if on {
         p.level_for(chosen.as_deref())
     } else {
         "off"
     };
+    let (key, host) = deploy_key().filter(|_| on).unzip();
     Ok(Json(json!({
         "level": level,
+        // The runtime sends with Quark Cloud's key, whatever its build carries.
+        "key": key,
+        "host": host,
         "floor": p.floor,
         "max": p.max,
         // Events are the owner's, grouped under the org (ids only).

@@ -7,6 +7,7 @@ import { useCapabilities } from "../store";
 import { Menu } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { useUpdateStatus } from "../appUpdate";
+import { useTelemetryShown } from "../telemetry";
 import { setShowHidden, useShowHidden } from "./reveal";
 import { setGroupByCollection, useGroupByCollection } from "./grouping";
 
@@ -29,6 +30,7 @@ export function AppMenu() {
   const showHidden = useShowHidden();
   const byCollection = useGroupByCollection();
   const caps = useCapabilities();
+  const privacy = useTelemetryShown();
   const update = useUpdateStatus();
   const ready = caps.updates && update?.state === "ready" ? update.offer?.version : undefined;
   const tailActions = [
@@ -40,10 +42,11 @@ export function AppMenu() {
       label: "Setup", testid: "nav-setup", onSelect: () => go({ name: "setup" }),
       icon: svg(<><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>),
     },
-    {
+    // Only where telemetry can be sent: a build or Quark Cloud without a PostHog key shows none of it.
+    ...(privacy ? [{
       label: "Privacy", testid: "nav-privacy", onSelect: () => go({ name: "privacy" }),
       icon: svg(<><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z" /></>),
-    },
+    }] : []),
   ];
   return (
     <Menu label="App menu" groups={[

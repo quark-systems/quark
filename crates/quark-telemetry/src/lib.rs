@@ -144,7 +144,9 @@ struct Inner {
     org: Mutex<Option<TelemetryLevel>>,
     /// A Quark Cloud runtime's owner and org: (user id, org id).
     owner: Mutex<Option<(String, String)>>,
-    tx: Option<mpsc::Sender<sender::Outgoing>>,
+    tx: Mutex<Option<mpsc::Sender<sender::Outgoing>>>,
+    /// The key and host Quark Cloud gave a runtime, over the build's own.
+    deployed: Mutex<Option<(String, String)>>,
 }
 
 /// A telemetry client. Cheap to clone.
@@ -207,7 +209,8 @@ impl Telemetry {
                 chosen: Mutex::new(chosen),
                 org: Mutex::new(None),
                 owner: Mutex::new(None),
-                tx,
+                tx: Mutex::new(tx),
+                deployed: Mutex::new(None),
             }),
         })
     }
@@ -219,14 +222,57 @@ impl Telemetry {
     pub fn status(&self) -> TelemetryStatus {
         let chosen = *self.inner.chosen.lock().unwrap();
         let org = *self.inner.org.lock().unwrap();
-        let (effective, limit) = effective_in_org(&self.inner.config, chosen, org);
+        let config = self.config();
+        let (effective, limit) = effective_in_org(&config, chosen, org);
         TelemetryStatus {
             level: chosen,
             effective,
             limit,
-            host: self.inner.config.host.clone(),
+            host: config.host,
             install_id: self.inner.install_id.clone(),
+            key: self
+                .inner
+                .deployed
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|(k, _)| k.clone()),
         }
+    }
+
+    /// The configuration in effect: the build's, with the key and host
+    /// Quark Cloud gave a runtime in their place.
+    fn config(&self) -> Config {
+        let mut c = self.inner.config.clone();
+        if let Some((key, host)) = self.inner.deployed.lock().unwrap().clone() {
+            c.key = Some(key);
+            c.host = host;
+        }
+        c
+    }
+
+    /// The PostHog key and host the Quark Cloud this runtime belongs to was
+    /// deployed with. They replace the build's own and start sending; `None`
+    /// keeps the build's.
+    pub fn set_deployed_key(&self, deployed: Option<(String, String)>) {
+        let mut cur = self.inner.deployed.lock().unwrap();
+        if *cur == deployed {
+            return;
+        }
+        let mut tx = self.inner.tx.lock().unwrap();
+        *tx = match &deployed {
+            Some((key, host)) => {
+                let (t, rx) = mpsc::channel(QUEUE);
+                tokio::spawn(sender::run(rx, host.clone(), key.clone()));
+                Some(t)
+            }
+            None => self.inner.config.key.clone().map(|key| {
+                let (t, rx) = mpsc::channel(QUEUE);
+                tokio::spawn(sender::run(rx, self.inner.config.host.clone(), key));
+                t
+            }),
+        };
+        *cur = deployed;
     }
 
     /// What the person allowed, before a missing key: a build without one
@@ -234,7 +280,7 @@ impl Telemetry {
     pub fn allowed(&self) -> TelemetryLevel {
         let chosen = *self.inner.chosen.lock().unwrap();
         let org = *self.inner.org.lock().unwrap();
-        resolve(&self.inner.config, chosen, org).0
+        resolve(&self.config(), chosen, org).0
     }
 
     /// Sends events as this Quark Cloud user, grouped under their org,
@@ -289,7 +335,7 @@ impl Telemetry {
                 self.inner.install_id.clone()
             }
         };
-        let sent = match &self.inner.tx {
+        let sent = match &*self.inner.tx.lock().unwrap() {
             Some(tx) => tx
                 .try_send(sender::Outgoing {
                     event: event.name.to_owned(),
@@ -530,5 +576,23 @@ mod tests {
         let r = t.recent(10);
         assert_eq!(r[0].properties["$groups"]["org"], "org_1");
         assert!(!r[0].properties.contains_key("$process_person_profile"));
+    }
+
+    #[tokio::test]
+    async fn a_runtime_sends_with_the_key_quark_cloud_was_deployed_with() {
+        let home = tempfile::tempdir().unwrap();
+        let t = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Off).unwrap();
+        t.set_org_level(Some(TelemetryLevel::Usage));
+        assert_eq!(t.status().limit, Some(TelemetryLimit::NoKey));
+        t.set_deployed_key(Some(("phc_cloud".into(), "http://127.0.0.1:9".into())));
+        let s = t.status();
+        assert_eq!(s.effective, TelemetryLevel::Usage);
+        assert_eq!(s.key.as_deref(), Some("phc_cloud"));
+        assert_eq!(s.host, "http://127.0.0.1:9");
+        // Quark Cloud without a key: its policy says off, and nothing is sent.
+        t.set_deployed_key(None);
+        t.set_org_level(Some(TelemetryLevel::Off));
+        assert_eq!(t.status().effective, TelemetryLevel::Off);
+        assert_eq!(t.status().key, None);
     }
 }

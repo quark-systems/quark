@@ -16,6 +16,8 @@ repo, say). DIR holds:
   terraform.tfvars  the env's variables (example.tfvars); region, aws_profile, cluster_name and platform_hostname are
                     also read from it here
   backend.hcl       where Terraform keeps state (backend.hcl.example)
+  telemetry.env     optional: POSTHOG_KEY=<PostHog project key> and POSTHOG_HOST=<host> (default PostHog's US
+                    cloud). Without a key, Quark Cloud and its runtimes collect no telemetry and show none of it.
 
 Commands, in the order `up` runs them:
   state-bucket  create the versioned, encrypted, private S3 bucket backend.hcl names (once)
@@ -455,6 +457,21 @@ def signing_key(inst: Instance, image: str) -> str:
     return key
 
 
+def telemetry_env(inst: Instance) -> dict[str, str]:
+    """The instance's telemetry.env (KEY=VALUE lines, # comments): Quark Cloud's PostHog key and host. Absent or
+    without POSTHOG_KEY: telemetry is off."""
+    f = inst.dir / "telemetry.env"
+    if not f.is_file():
+        return {}
+    out = {}
+    for line in f.read_text().splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            out[k.strip()] = v.strip().strip('"').strip("'")
+    return out
+
+
 def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
     return {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
             "metadata": {"name": name, "namespace": namespace}, "stringData": data}  # fmt: skip
@@ -515,6 +532,8 @@ def deploy(inst: Instance) -> None:
 
     # 3. Quark Cloud.
     ca = urllib.request.urlopen(o["rds_ca_bundle_url"], timeout=30).read().decode()
+    tele = telemetry_env(inst)
+    console.print("PostHog key set: telemetry on" if tele.get("POSTHOG_KEY") else "no PostHog key: telemetry off")
     text = fill((MANIFESTS / "cloud/quark-cloud.yaml").read_text(), {
         "EKS_QUARK_CONTROL_IMAGE": pinned["quark-cloud/quark-control"],
         "EKS_PUBLIC_URL": inst.url,
@@ -531,7 +550,8 @@ def deploy(inst: Instance) -> None:
             "signing-key": signing_key(inst, pinned["quark-cloud/quark-control"]),
             "database-password": db["password"],
             "github-client-id": app["client-id"], "github-client-secret": app["client-secret"],
-            "github-app-id": app["app-id"], "github-app-key": app["app-key"]}),
+            "github-app-id": app["app-id"], "github-app-key": app["app-key"],
+            "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", "")}),
         secret("quark-cluster-api", "quark-cloud", {"token": token}),
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rds-ca", "namespace": "quark-cloud"},
          "data": {"ca.pem": ca}},

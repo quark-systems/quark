@@ -3,10 +3,13 @@ import { expect, test } from "@playwright/test";
 const open = (page: import("@playwright/test").Page, hash: string) => page.goto("/?daemon=http://127.0.0.1:7392" + hash);
 
 test("Privacy shows the level, changes it in quarkd, and lists what was recorded", async ({ page }) => {
+  // A build with no PostHog key (this one) sends nothing and doesn't offer Privacy in the menu.
   await open(page, "#/");
   await page.getByTestId("app-menu").click();
-  await page.getByTestId("nav-privacy").click();
-  await expect(page).toHaveURL(/#\/privacy/);
+  await expect(page.getByTestId("nav-setup")).toBeVisible();
+  await expect(page.getByTestId("nav-privacy")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await open(page, "#/privacy");
   const privacy = page.getByTestId("privacy");
   await expect(privacy.getByRole("radio", { name: /^Off/ })).toBeChecked();
 

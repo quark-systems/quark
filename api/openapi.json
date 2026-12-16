@@ -21646,6 +21646,13 @@
             "type": "string",
             "description": "The random id events are sent under. It names this install, not the\nperson."
           },
+          "key": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The PostHog project key Quark Cloud gave this runtime, for the app it\nserves to send with. Absent elsewhere: a release build carries its own."
+          },
           "level": {
             "$ref": "#/components/schemas/TelemetryLevel",
             "description": "What the person chose."

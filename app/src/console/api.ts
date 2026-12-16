@@ -36,8 +36,11 @@ export interface AgentConsent { harness: string; consent: string; by: string; by
 /** An org's telemetry policy and your own level in it (docs/configuration/telemetry.md). */
 export type TelemetryLevelName = "off" | "usage" | "content";
 export interface OrgTelemetry {
-  /** False when this Quark Cloud collects no telemetry at all. */
-  enabled?: boolean;
+  /** False when this Quark Cloud collects no telemetry (deployed without a PostHog key): show none of it. */
+  enabled: boolean;
+  /** The PostHog key and host Quark Cloud was deployed with, for the console's own analytics. */
+  key?: string | null;
+  host?: string | null;
   /** `default`: what members start at; `floor`: the least anyone may choose (agreeing to it is required); `max`: the most. */
   policy: { default: TelemetryLevelName; floor: TelemetryLevelName; max: TelemetryLevelName; set_by: string | null; set_at: string | null };
   /** `chosen`: your own pick (null: the org's default); `level`: what your projects send at. */

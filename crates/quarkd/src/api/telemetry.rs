@@ -20,6 +20,7 @@ fn status(chosen: TelemetryLevel) -> TelemetryStatus {
             limit: Some(TelemetryLimit::NoKey),
             host: quark_telemetry::DEFAULT_HOST.to_owned(),
             install_id: String::new(),
+            key: None,
         },
     }
 }

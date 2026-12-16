@@ -16,6 +16,8 @@ export interface TelemetryStatus {
   limit: TelemetryLimit | null;
   host: string;
   install_id: string;
+  /** The PostHog key Quark Cloud was deployed with, on a Cloud runtime. */
+  key?: string | null;
 }
 
 export interface TelemetryEvent {

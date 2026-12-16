@@ -4227,6 +4227,10 @@ async fn an_orgs_telemetry_policy_bounds_members_and_a_raised_floor_needs_agreei
         eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
         return;
     };
+    // Telemetry is on only for a Quark Cloud deployed with a PostHog key. No
+    // other test raises an org's required level, so setting it here changes
+    // nothing for them.
+    std::env::set_var("POSTHOG_KEY", "phc_test");
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
     let (_, o, _) = call(
@@ -4246,6 +4250,8 @@ async fn an_orgs_telemetry_policy_bounds_members_and_a_raised_floor_needs_agreei
     assert_eq!(v["policy"]["default"], "usage");
     assert_eq!(v["policy"]["floor"], "off");
     assert_eq!(v["policy"]["max"], "content");
+    assert_eq!(v["enabled"], true);
+    assert_eq!(v["key"], "phc_test");
     assert_eq!(v["me"]["level"], "usage");
     assert_eq!(v["me"]["notice_due"], true);
     assert_eq!(v["me"]["agreement_required"], false);
