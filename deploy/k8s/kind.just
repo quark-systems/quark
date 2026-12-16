@@ -113,7 +113,7 @@ kind-cloud-github-app name=env("QUARK_CLOUD_GITHUB_APP", "") org="" force="":
     remote=$(git remote get-url origin 2>/dev/null || true)
     home=$(printf '%s\n' "$remote" | sed -nE 's#^(https://|ssh://git@|git@)github\.com[:/](.+)$#https://github.com/\2#p' | sed 's#\.git$##')
     scripts/github_app_setup.py create --name "$name" --secret-file {{ quote(kind_cloud_github_app_file) }} --keep-key \
-        --public-url {{ quote(kind_cloud_url) }} --callback-path /v1/auth/github/callback \
+        --public-url {{ quote(kind_cloud_url) }} --callback-path /v1/auth/github/callback --org-members-read \
         --homepage "${home:-https://github.com}" --setup-url {{ quote(kind_cloud_url) }}/ \
         ${org:+--org "$org"} ${force:+--force}
     echo "Next: just kind-up, then just kind-open, and sign in at {{ kind_cloud_url }}"

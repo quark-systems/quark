@@ -82,7 +82,7 @@ Secret `agent-platform/github-app` (us-east-1) fields: `app_id`, `slug`, `name`,
 | `actions`       | read  | Read workflow runs, job logs and artifacts. Read-only, so agents cannot re-run or dispatch workflows.                                                                                                                                             |
 | `statuses`      | read  | Read commit statuses from CI systems that don't use check runs.                                                                                                                                                                                   |
 
-Deliberately **not** requested: `administration`, `secrets`, `variables`, `environments`, `deployments`, `packages`, `members` and everything at org level. Adding a permission later makes GitHub ask every installation owner (and re-prompt users) to accept the upgrade.
+Deliberately **not** requested: `administration`, `secrets`, `variables`, `environments`, `deployments`, `packages` and everything else at org level. Quark Cloud's App alone (`--org-members-read`) also asks for Organization > Members: read, to check that the person linking an org's installation owns that org. Adding a permission later makes GitHub ask every installation owner (and re-prompt users) to accept the upgrade.
 
 ## Installing and choosing repositories
 

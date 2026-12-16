@@ -48,11 +48,12 @@ Quark Cloud needs its own GitHub App, owned by whoever runs the deployment. Crea
 the manifest flow, which sets the callback and permissions (`scripts/github_app_setup.py`):
 
 ```sh
-scripts/github_app_setup.py create --name <unique-name> --keep-key --secret-file ~/deploy/my-quark-app.json \
+scripts/github_app_setup.py create --name <unique-name> --keep-key --secret-file ~/deploy/my-quark-app.json --org-members-read \
     --public-url https://<platform_hostname> --callback-path /v1/auth/github/callback \
     --setup-url https://<platform_hostname>/ [--org <org>] [--private]
 ```
 
-Then install it on the accounts and repos people's projects use.
+Then install it on the accounts and repos people's projects use. Only an org owner can link an
+org's installation in Quark Cloud (it checks with the Members: read permission above).
 
 `hibernate = true` removes the cluster, NAT and bastion and keeps data (RDS, DynamoDB, S3, KMS).
