@@ -630,7 +630,27 @@ pub async fn start_cluster(
         .db
         .create_data_plane(org, name, "cluster", &secret::hash(&code), Some(by))
         .await?;
-    let (app, id, org, owner) = (app.clone(), dp.id.clone(), org.to_string(), by.to_string());
+    provision_cluster(app, clusters, &dp.id, org, by, code);
+    Ok(dp)
+}
+
+/// Makes (or makes again) the Cluster `id` on the Quark Cluster in the
+/// background and hands its core `code`; a failure marks it failed and takes
+/// it away, unless its core registered meanwhile.
+pub fn provision_cluster(
+    app: &Arc<App>,
+    clusters: Arc<dyn crate::clusters::Clusters>,
+    id: &str,
+    org: &str,
+    owner: &str,
+    code: String,
+) {
+    let (app, id, org, owner) = (
+        app.clone(),
+        id.to_string(),
+        org.to_string(),
+        owner.to_string(),
+    );
     tokio::spawn(async move {
         if let Err(e) = clusters.provision(&id, &org, Some(&owner), &code).await {
             tracing::warn!(data_plane = %id, error = %format!("{e:#}"), "making the Cluster failed");
@@ -651,7 +671,6 @@ pub async fn start_cluster(
             }
         }
     });
-    Ok(dp)
 }
 
 #[derive(Deserialize)]

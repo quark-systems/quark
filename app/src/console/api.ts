@@ -264,6 +264,7 @@ export const api = {
     }
   },
   /** Asks the cluster to wake a runtime again. Refused with `no_room` while the cluster holds as many awake as it can. */
+  retryCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/retry`),
   wakeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/wake`),
   suspendCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/suspend`),
   upgradeCluster: (o: string, id: string) => call<null>("POST", `${org(o)}/data-planes/${encodeURIComponent(id)}/upgrade`),

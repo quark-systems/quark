@@ -4364,3 +4364,83 @@ async fn an_orgs_telemetry_policy_bounds_members_and_a_raised_floor_needs_agreei
     let (s, _, _) = call(&r, "GET", &path, eve["access_token"].as_str(), None).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+    }));
+    let me = sign_in(&r, &person()).await;
+    let at = me["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Retry"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "mine", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let first = code_for(&cluster, &dp).await;
+
+    let retry = format!("/v1/orgs/{org}/data-planes/{dp}/retry");
+    let (s, v, _) = call(&r, "POST", &retry, Some(at), None).await;
+    assert_eq!(s, StatusCode::ACCEPTED, "{v}");
+    let mut second = None;
+    for _ in 0..200 {
+        let codes = cluster.codes.lock().unwrap().clone();
+        let mine: Vec<_> = codes.iter().filter(|(d, _)| *d == dp).collect();
+        if mine.len() == 2 {
+            second = Some(mine[1].1.clone());
+            break;
+        }
+        drop(codes);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let second = second.expect("made again");
+    assert_ne!(first, second, "a new code");
+
+    let core_key = KeyPair::generate().unwrap();
+    let reg = |code: &str| json!({"code": code, "jwk": core_key.public(), "address": "https://core.test/dp", "version": "0.4.1"});
+    let at_reg = format!("/v1/data-planes/{dp}/register");
+    assert_eq!(
+        call(&r, "POST", &at_reg, None, Some(reg(&first))).await.0,
+        StatusCode::UNAUTHORIZED,
+        "the lost code no longer works"
+    );
+    let (s, v, _) = call(&r, "POST", &at_reg, None, Some(reg(&second))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v, _) = call(&r, "POST", &retry, Some(at), None).await;
+    assert_eq!(
+        (s, v["error"]["code"].as_str()),
+        (StatusCode::CONFLICT, Some("not_pending")),
+        "a registered runtime has nothing to retry: {v}"
+    );
+}
