@@ -16,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -60,7 +61,8 @@ func (s stsRoles) Assume(ctx context.Context, role, extID, session string, secon
 	if err != nil {
 		var api smithy.APIError
 		if errors.As(err, &api) && (api.ErrorCode() == "AccessDenied" || api.ErrorCode() == "AccessDeniedException") {
-			return awsCredentials{}, errRoleRefused
+			// AWS's message names what was denied (the trust policy, sts:TagSession, an SCP); keep it for the log.
+			return awsCredentials{}, fmt.Errorf("%w: %s", errRoleRefused, api.ErrorMessage())
 		}
 		return awsCredentials{}, err
 	}
@@ -107,7 +109,7 @@ func (c *clusters) assumeRole(w http.ResponseWriter, r *http.Request) {
 	creds, err := c.roles.Assume(ctx, req.RoleARN, req.ExternalID, req.Session, req.Seconds)
 	switch {
 	case errors.Is(err, errRoleRefused):
-		slog.Info("aws role refused", "role", req.RoleARN)
+		slog.Info("aws role refused", "role", req.RoleARN, "err", err)
 		clusterError(w, http.StatusUnprocessableEntity, "refused", "AWS refused the role")
 		return
 	case err != nil:

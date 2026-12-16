@@ -70,8 +70,9 @@ data "aws_iam_policy_document" "gateway" {
   # Orgs' AWS accounts (aws_roles.go): an org's role in its own account trusts this role with the external id Quark
   # Cloud keeps for it (quark-org_...). Never a role in this account.
   statement {
-    sid       = "AssumeOrgRoles"
-    actions   = ["sts:AssumeRole"]
+    sid = "AssumeOrgRoles"
+    # sts:TagSession too: Pod Identity sessions carry transitive session tags, which every AssumeRole passes on.
+    actions   = ["sts:AssumeRole", "sts:TagSession"]
     resources = ["arn:aws:iam::*:role/*"]
     condition {
       test     = "StringLikeIfExists"
@@ -82,7 +83,7 @@ data "aws_iam_policy_document" "gateway" {
   statement {
     sid       = "NoRolesInThisAccount"
     effect    = "Deny"
-    actions   = ["sts:AssumeRole"]
+    actions   = ["sts:AssumeRole", "sts:TagSession"]
     resources = ["arn:aws:iam::${local.account_id}:role/*"]
   }
 }
