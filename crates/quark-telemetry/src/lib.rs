@@ -16,6 +16,7 @@
 
 pub mod events;
 mod recent;
+pub mod scrub;
 mod sender;
 
 use std::path::{Path, PathBuf};
@@ -152,6 +153,12 @@ pub fn level() -> TelemetryLevel {
         .map_or(TelemetryLevel::Off, |t| t.status().effective)
 }
 
+/// The level events are recorded at on the process-wide client (see
+/// [`Telemetry::allowed`]); `off` before [`init`].
+pub fn recording() -> TelemetryLevel {
+    GLOBAL.get().map_or(TelemetryLevel::Off, Telemetry::allowed)
+}
+
 impl Telemetry {
     /// A client under `home`. Spawns the sender when there is a key.
     pub fn start(home: &Path, config: Config, chosen: TelemetryLevel) -> std::io::Result<Self> {
@@ -190,22 +197,29 @@ impl Telemetry {
         }
     }
 
-    /// Records `event` when the level in effect allows it, and queues it to
-    /// send. Never blocks: a full queue drops the event.
-    pub fn capture(&self, event: Event) {
+    /// What the person allowed, before a missing key: a build without one
+    /// still records locally, so `telemetry show` works in dev.
+    pub fn allowed(&self) -> TelemetryLevel {
         let chosen = *self.inner.chosen.lock().unwrap();
-        // What the person allowed, before a missing key: a build without
-        // one still records locally, so `telemetry show` works in dev.
-        let allowed = match self.inner.config.ceiling {
+        match self.inner.config.ceiling {
             Some((c, TelemetryLimit::Environment)) => c,
             Some((c, _)) => chosen.min(c),
             None => chosen,
-        };
+        }
+    }
+
+    /// Records `event` when the level in effect allows it, and queues it to
+    /// send. Never blocks: a full queue drops the event.
+    pub fn capture(&self, event: Event) {
+        let allowed = self.allowed();
         if event.level > allowed || allowed == TelemetryLevel::Off {
             return;
         }
         let at = now_rfc3339();
         let mut properties = event.properties;
+        if allowed >= TelemetryLevel::Content {
+            properties.extend(event.content);
+        }
         properties.insert("$lib".into(), Value::from(self.inner.config.lib.clone()));
         properties.insert(
             "$lib_version".into(),
@@ -387,5 +401,45 @@ mod tests {
         let id = t.status().install_id;
         let again = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Off).unwrap();
         assert_eq!(again.status().install_id, id);
+    }
+
+    #[tokio::test]
+    async fn content_goes_out_only_at_the_content_level_and_scrubbed() {
+        let home = tempfile::tempdir().unwrap();
+        let t = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Usage).unwrap();
+        let span = || {
+            events::ai_span(&events::ToolSpan {
+                trace_id: "tsk_c",
+                call_id: "c1",
+                kind: "shell",
+                ..Default::default()
+            })
+            .with_content("$ai_input_state", "export API_KEY=abc123 && ls")
+        };
+        let prompt = || {
+            events::ai_message(&events::Message {
+                trace_id: "tsk_c",
+                id: "1",
+                kind: "prompt",
+                text: "fix the login page",
+                ..Default::default()
+            })
+        };
+        t.capture(span());
+        t.capture(prompt());
+        let r = t.recent(10);
+        assert_eq!(r.len(), 1, "the prompt span needs the content level");
+        assert!(!r[0].properties.contains_key("$ai_input_state"));
+
+        t.set_level(TelemetryLevel::Content);
+        t.capture(span());
+        t.capture(prompt());
+        let r = t.recent(10);
+        assert_eq!(r.len(), 3);
+        let input = r[1].properties["$ai_input_state"].as_str().unwrap();
+        assert!(input.contains("API_KEY=[redacted]"), "{input}");
+        assert!(!input.contains("abc123"));
+        assert_eq!(r[2].properties["$ai_span_name"], "prompt");
+        assert_eq!(r[2].properties["$ai_input_state"], "fix the login page");
     }
 }

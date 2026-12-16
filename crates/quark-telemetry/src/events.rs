@@ -15,6 +15,9 @@ pub struct Event {
     pub(crate) properties: Map<String, Value>,
     /// Sent under this id instead of the install's (a Quark Cloud user).
     pub(crate) distinct_id: Option<String>,
+    /// Prompt, output or tool text, already scrubbed: added to the
+    /// properties only at the content level, dropped below it.
+    pub(crate) content: Map<String, Value>,
 }
 
 impl Event {
@@ -24,7 +27,31 @@ impl Event {
             level: TelemetryLevel::Usage,
             properties,
             distinct_id: None,
+            content: Map::new(),
         }
+    }
+
+    /// An event sent only at the content level.
+    fn content_only(name: &'static str, properties: Map<String, Value>) -> Self {
+        Self {
+            level: TelemetryLevel::Content,
+            ..Self::usage(name, properties)
+        }
+    }
+
+    /// Adds `text` under `key`, scrubbed of secrets and cut to length, sent
+    /// only when the content level is on.
+    pub fn with_content(mut self, key: &str, text: &str) -> Self {
+        if !text.is_empty() {
+            self.content
+                .insert(key.to_owned(), Value::from(crate::scrub::scrub(text)));
+        }
+        self
+    }
+
+    /// The content this event carries at the content level.
+    pub fn content(&self) -> &Map<String, Value> {
+        &self.content
     }
 
     pub fn name(&self) -> &'static str {
@@ -215,6 +242,38 @@ pub fn ai_span(t: &ToolSpan<'_>) -> Event {
             ("lines_removed", opt_u(t.deletions)),
         ]),
     )
+}
+
+/// One message in an agent's conversation, as an `$ai_span` that carries
+/// its text. Sent only at the content level.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Message<'a> {
+    pub trace_id: &'a str,
+    pub project_id: &'a str,
+    /// Unique within the trace (the transcript entry's position or id).
+    pub id: &'a str,
+    /// `prompt` (a person's input) or `reply` (the agent's text).
+    pub kind: &'a str,
+    pub text: &'a str,
+}
+
+/// `$ai_span` for one prompt or reply, its text scrubbed.
+pub fn ai_message(m: &Message<'_>) -> Event {
+    let key = if m.kind == "prompt" {
+        "$ai_input_state"
+    } else {
+        "$ai_output_state"
+    };
+    Event::content_only(
+        "$ai_span",
+        props([
+            ("$ai_trace_id", m.trace_id.into()),
+            ("$ai_session_id", m.project_id.into()),
+            ("$ai_span_id", format!("{}:{}", m.trace_id, m.id).into()),
+            ("$ai_span_name", m.kind.into()),
+        ]),
+    )
+    .with_content(key, m.text)
 }
 
 /// A tool name safe to send: built-in names as they are, any MCP tool as
