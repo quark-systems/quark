@@ -14,6 +14,7 @@ pub mod github;
 pub mod idp;
 pub mod pages;
 pub mod secret;
+pub mod telemetry;
 pub mod trackers;
 pub mod web;
 

@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud org telemetry policy: admins set the default level, the level required to use the org and the highest
+  allowed (Org settings). Members see the org's telemetry notice when they join and agree to it; a raised requirement
+  asks again, and projects don't open until they agree. Each person picks their own level in Your account, and each
+  runtime sends at its owner's level.
 - With telemetry on, more product events: `project_created`, `coordinator_started`, `pr_opened`, `pr_finished`,
   `account_changed`, `artifact_published` and `worker_stalled`. Ids, counts, enums and durations only. The app
   sends `app_action` for each change it makes through quarkd's API: method, route pattern with ids hidden, and

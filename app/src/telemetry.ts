@@ -48,17 +48,14 @@ export function shouldAsk(s: TelemetryStatus | null, answered = asked(), cluster
   return s.level === "off" && (s.limit === null || s.limit === "no_key");
 }
 
-export const LEVELS: { value: TelemetryLevel; label: string; description: string }[] = [
-  { value: "off", label: "Off", description: "Nothing is shared." },
-  { value: "usage", label: "Usage", description: "Which features you use, how screens are used with all text hidden, and AI usage: models, tokens, cost and timings. Never prompts, code, file paths or names." },
-  { value: "content", label: "Usage and content", description: "Usage, plus prompts, agent replies and tool output, and screens with their text shown. Keys and passwords are always hidden." },
-];
+export { LEVELS } from "./telemetryLevels";
 
 /** Why the level in effect differs from the chosen one, in a sentence. */
 export function limitText(s: TelemetryStatus): string | null {
   switch (s.limit) {
     case "do_not_track": return "DO_NOT_TRACK is set where quarkd runs, so nothing is shared.";
     case "environment": return `QUARK_TELEMETRY is set where quarkd runs, so the level is ${s.effective}.`;
+    case "org": return `Your organization's telemetry policy sets this project's level to ${s.effective}. Change your own level in the console, within what the org allows.`;
     case "no_key": return "This build of Quark has no telemetry key, so nothing is sent. Events are still listed below.";
     default: return null;
   }

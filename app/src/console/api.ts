@@ -33,6 +33,14 @@ export interface OrgSetupState { github_connected: boolean; agents_chosen: boole
 export interface OrgSummary { admins: CloudUser[]; people?: number; invited?: number; connected_people?: number; projects?: number }
 /** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */
 export interface AgentConsent { harness: string; consent: string; by: string; by_name: string; at: string }
+/** An org's telemetry policy and your own level in it (docs/configuration/telemetry.md). */
+export type TelemetryLevelName = "off" | "usage" | "content";
+export interface OrgTelemetry {
+  /** `default`: what members start at; `floor`: the least anyone may choose (agreeing to it is required); `max`: the most. */
+  policy: { default: TelemetryLevelName; floor: TelemetryLevelName; max: TelemetryLevelName; set_by: string | null; set_at: string | null };
+  /** `chosen`: your own pick (null: the org's default); `level`: what your projects send at. */
+  me: { chosen: TelemetryLevelName | null; level: TelemetryLevelName; agreed: TelemetryLevelName | null; agreed_at: string | null; notice_due: boolean; agreement_required: boolean };
+}
 /** `capacity`: how many runtimes the cluster holds awake at once, and how many are. */
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster>; capacity?: { max_awake: number; awake: number } | null }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
@@ -226,6 +234,12 @@ export const api = {
       await new Promise((ok) => setTimeout(ok, 5000));
     }
   },
+  telemetry: (o: string) => call<OrgTelemetry>("GET", `${org(o)}/telemetry`),
+  setTelemetryPolicy: (o: string, p: { default: TelemetryLevelName; floor: TelemetryLevelName; max: TelemetryLevelName }) =>
+    call<OrgTelemetry>("PUT", `${org(o)}/telemetry`, p),
+  /** null goes back to the org's default. */
+  setMyTelemetry: (o: string, level: TelemetryLevelName | null) => call<OrgTelemetry>("PUT", `${org(o)}/telemetry/me`, { level }),
+  agreeTelemetry: (o: string) => call<OrgTelemetry>("POST", `${org(o)}/telemetry/agree`),
   setAgentPolicy: (o: string, p: AgentPolicy) =>
     call<AgentPolicy>("PUT", `${org(o)}/agent-policies/${encodeURIComponent(p.harness)}`, { allowed: p.allowed, subscription: p.subscription, api_key: p.api_key }),
   /**

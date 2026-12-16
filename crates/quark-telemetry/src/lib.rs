@@ -95,19 +95,41 @@ pub fn effective(
     config: &Config,
     chosen: TelemetryLevel,
 ) -> (TelemetryLevel, Option<TelemetryLimit>) {
-    let (level, limit) = match config.ceiling {
-        // QUARK_TELEMETRY sets the level outright, so a Cloud deploy needs
-        // no stored choice; DO_NOT_TRACK is always off.
-        Some((ceiling, TelemetryLimit::Environment)) => {
-            (ceiling, Some(TelemetryLimit::Environment))
-        }
-        Some((ceiling, why)) => (chosen.min(ceiling), (chosen > ceiling).then_some(why)),
-        None => (chosen, None),
-    };
+    effective_in_org(config, chosen, None)
+}
+
+/// [`effective`], on a Quark Cloud runtime whose org's policy sets `org`.
+pub fn effective_in_org(
+    config: &Config,
+    chosen: TelemetryLevel,
+    org: Option<TelemetryLevel>,
+) -> (TelemetryLevel, Option<TelemetryLimit>) {
+    let (level, limit) = resolve(config, chosen, org);
     if config.key.is_none() && level > TelemetryLevel::Off {
         return (TelemetryLevel::Off, Some(TelemetryLimit::NoKey));
     }
     (level, limit)
+}
+
+/// The level allowed before a missing key is counted, and why it differs
+/// from `chosen`.
+fn resolve(
+    config: &Config,
+    chosen: TelemetryLevel,
+    org: Option<TelemetryLevel>,
+) -> (TelemetryLevel, Option<TelemetryLimit>) {
+    match (config.ceiling, org) {
+        // QUARK_TELEMETRY sets the level outright, so a deploy needs no
+        // stored choice; DO_NOT_TRACK is always off.
+        (Some((ceiling, TelemetryLimit::Environment)), _) => {
+            (ceiling, Some(TelemetryLimit::Environment))
+        }
+        (Some((ceiling, why)), _) if org.unwrap_or(chosen) > ceiling => (ceiling, Some(why)),
+        // On Quark Cloud the org's policy, with the member's own choice
+        // inside it, decides.
+        (_, Some(o)) => (o, (o != chosen).then_some(TelemetryLimit::Org)),
+        _ => (chosen, None),
+    }
 }
 
 struct Inner {
@@ -115,6 +137,8 @@ struct Inner {
     install_id: String,
     dir: PathBuf,
     chosen: Mutex<TelemetryLevel>,
+    /// Set by the org's policy on a Quark Cloud runtime.
+    org: Mutex<Option<TelemetryLevel>>,
     tx: Option<mpsc::Sender<sender::Outgoing>>,
 }
 
@@ -176,6 +200,7 @@ impl Telemetry {
                 install_id,
                 dir,
                 chosen: Mutex::new(chosen),
+                org: Mutex::new(None),
                 tx,
             }),
         })
@@ -187,7 +212,8 @@ impl Telemetry {
 
     pub fn status(&self) -> TelemetryStatus {
         let chosen = *self.inner.chosen.lock().unwrap();
-        let (effective, limit) = effective(&self.inner.config, chosen);
+        let org = *self.inner.org.lock().unwrap();
+        let (effective, limit) = effective_in_org(&self.inner.config, chosen, org);
         TelemetryStatus {
             level: chosen,
             effective,
@@ -201,11 +227,14 @@ impl Telemetry {
     /// still records locally, so `telemetry show` works in dev.
     pub fn allowed(&self) -> TelemetryLevel {
         let chosen = *self.inner.chosen.lock().unwrap();
-        match self.inner.config.ceiling {
-            Some((c, TelemetryLimit::Environment)) => c,
-            Some((c, _)) => chosen.min(c),
-            None => chosen,
-        }
+        let org = *self.inner.org.lock().unwrap();
+        resolve(&self.inner.config, chosen, org).0
+    }
+
+    /// The level the org's policy sets for this runtime's owner, on Quark
+    /// Cloud; `None` elsewhere. It wins over the stored choice.
+    pub fn set_org_level(&self, level: Option<TelemetryLevel>) {
+        *self.inner.org.lock().unwrap() = level;
     }
 
     /// Records `event` when the level in effect allows it, and queues it to
@@ -441,5 +470,28 @@ mod tests {
         assert!(!input.contains("abc123"));
         assert_eq!(r[2].properties["$ai_span_name"], "prompt");
         assert_eq!(r[2].properties["$ai_input_state"], "fix the login page");
+    }
+
+    #[test]
+    fn the_orgs_policy_decides_on_quark_cloud_but_not_over_the_environment() {
+        let c = cfg(&[], Some("k"));
+        assert_eq!(
+            effective_in_org(&c, TelemetryLevel::Off, Some(TelemetryLevel::Usage)),
+            (TelemetryLevel::Usage, Some(TelemetryLimit::Org))
+        );
+        assert_eq!(
+            effective_in_org(&c, TelemetryLevel::Usage, Some(TelemetryLevel::Usage)),
+            (TelemetryLevel::Usage, None)
+        );
+        let c = cfg(&[("QUARK_TELEMETRY", "off")], Some("k"));
+        assert_eq!(
+            effective_in_org(&c, TelemetryLevel::Off, Some(TelemetryLevel::Content)).0,
+            TelemetryLevel::Off
+        );
+        let c = cfg(&[("DO_NOT_TRACK", "1")], Some("k"));
+        assert_eq!(
+            effective_in_org(&c, TelemetryLevel::Off, Some(TelemetryLevel::Usage)),
+            (TelemetryLevel::Off, Some(TelemetryLimit::DoNotTrack))
+        );
     }
 }
