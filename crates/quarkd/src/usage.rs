@@ -507,16 +507,7 @@ mod tests {
 
     #[tokio::test]
     async fn turns_become_ai_generations_when_telemetry_is_on() {
-        let home = tempfile::tempdir().unwrap();
-        let config = quark_telemetry::Config {
-            key: None,
-            host: quark_telemetry::DEFAULT_HOST.into(),
-            ceiling: None,
-            lib: "quarkd".into(),
-            version: "test".into(),
-        };
-        let t = quark_telemetry::init(home.path(), config, quark_systems::TelemetryLevel::Usage)
-            .unwrap();
+        let t = crate::test_telemetry();
         let turn = TurnUsage {
             id: "u1".into(),
             at: Some("2026-12-16T00:00:00Z".into()),

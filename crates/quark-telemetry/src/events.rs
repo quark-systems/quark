@@ -172,6 +172,136 @@ pub fn ai_generation(g: &Generation<'_>) -> Event {
     )
 }
 
+/// One tool call an agent made, as PostHog LLM analytics' `$ai_span`.
+/// Metadata only: the tool's kind and name, never its input or output.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ToolSpan<'a> {
+    pub trace_id: &'a str,
+    pub project_id: &'a str,
+    pub call_id: &'a str,
+    /// `read`, `edit`, `write`, `shell`, `search`, `web`, `agent`, `plan`
+    /// or `other`.
+    pub kind: &'a str,
+    /// The harness's tool name (`Bash`, `apply_patch`), or `mcp` for any
+    /// MCP tool.
+    pub tool: Option<&'a str>,
+    pub is_error: bool,
+    /// Seconds from call to result, when both carry times.
+    pub latency: Option<f64>,
+    pub additions: Option<u32>,
+    pub deletions: Option<u32>,
+}
+
+/// `$ai_span` for one tool call.
+pub fn ai_span(t: &ToolSpan<'_>) -> Event {
+    let opt_u = |v: Option<u32>| v.map(Value::from).unwrap_or(Value::Null);
+    Event::usage(
+        "$ai_span",
+        props([
+            ("$ai_trace_id", t.trace_id.into()),
+            ("$ai_session_id", t.project_id.into()),
+            (
+                "$ai_span_id",
+                format!("{}:{}", t.trace_id, t.call_id).into(),
+            ),
+            ("$ai_span_name", t.kind.into()),
+            ("$ai_is_error", t.is_error.into()),
+            (
+                "$ai_latency",
+                t.latency.map(Value::from).unwrap_or(Value::Null),
+            ),
+            ("tool", t.tool.map(Value::from).unwrap_or(Value::Null)),
+            ("lines_added", opt_u(t.additions)),
+            ("lines_removed", opt_u(t.deletions)),
+        ]),
+    )
+}
+
+/// A tool name safe to send: built-in names as they are, any MCP tool as
+/// `mcp`, since its name carries the server a person set up.
+pub fn tool_name(name: &str) -> &str {
+    if name.starts_with("mcp__") || name.starts_with("mcp_") || name.contains("___") {
+        "mcp"
+    } else {
+        name
+    }
+}
+
+/// What is known of a worker when it starts or ends. No title or note.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Worker<'a> {
+    pub task_id: &'a str,
+    pub project_id: &'a str,
+    pub harness: Option<&'a str>,
+    pub model: Option<&'a str>,
+    /// `ship` or `scout`.
+    pub kind: Option<&'a str>,
+}
+
+impl Worker<'_> {
+    fn props(&self) -> Vec<(&'static str, Value)> {
+        let o = |v: Option<&str>| v.map(Value::from).unwrap_or(Value::Null);
+        vec![
+            ("harness", o(self.harness)),
+            ("model", o(self.model)),
+            ("task_kind", o(self.kind)),
+        ]
+    }
+}
+
+fn with(mut base: Map<String, Value>, more: Vec<(&'static str, Value)>) -> Map<String, Value> {
+    for (k, v) in more {
+        if !v.is_null() {
+            base.insert(k.to_owned(), v);
+        }
+    }
+    base
+}
+
+/// A worker was started.
+pub fn task_dispatched(w: &Worker<'_>) -> Event {
+    Event::usage("task_dispatched", with(props([]), w.props()))
+}
+
+/// A worker reached `done`, `failed` or `cancelled`: `worker_finished`, and
+/// the `$ai_trace` that closes its LLM trace.
+pub fn worker_finished(w: &Worker<'_>, end_state: &str, seconds: Option<f64>) -> [Event; 2] {
+    let secs = seconds.map(Value::from).unwrap_or(Value::Null);
+    let finished = Event::usage(
+        "worker_finished",
+        with(
+            props([
+                ("end_state", end_state.into()),
+                ("duration_s", secs.clone()),
+            ]),
+            w.props(),
+        ),
+    );
+    let trace = Event::usage(
+        "$ai_trace",
+        with(
+            props([
+                ("$ai_trace_id", w.task_id.into()),
+                ("$ai_session_id", w.project_id.into()),
+                ("$ai_span_name", "worker".into()),
+                ("$ai_latency", secs),
+                ("$ai_is_error", (end_state == "failed").into()),
+                ("end_state", end_state.into()),
+            ]),
+            w.props(),
+        ),
+    );
+    [finished, trace]
+}
+
+/// A person or the coordinator answered a decision.
+pub fn decision_answered(waited_s: Option<f64>) -> Event {
+    Event::usage(
+        "decision_answered",
+        props([("waited_s", waited_s.map(Value::from).unwrap_or(Value::Null))]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +347,25 @@ mod tests {
         assert_eq!(provider("gemini-3-pro", "antigravity"), "google");
         assert_eq!(provider("", "kiro"), "aws");
         assert_eq!(provider("premium-ide", "bob"), "ibm");
+    }
+
+    #[test]
+    fn spans_name_the_tool_kind_and_hide_mcp_servers() {
+        let e = ai_span(&ToolSpan {
+            trace_id: "tsk_1",
+            project_id: "prj_1",
+            call_id: "c1",
+            kind: "shell",
+            tool: Some(tool_name("Bash")),
+            latency: Some(1.5),
+            ..Default::default()
+        });
+        let p = e.properties();
+        assert_eq!(p["$ai_span_name"], "shell");
+        assert_eq!(p["tool"], "Bash");
+        assert_eq!(p["$ai_latency"], 1.5);
+        assert_eq!(tool_name("mcp__acme_crm__lookup"), "mcp");
+        assert!(!p.contains_key("$ai_input_state"));
     }
 
     #[test]

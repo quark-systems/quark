@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- With telemetry on, each tool call in a worker's or coordinator's transcript is sent as a PostHog `$ai_span` (kind,
+  tool name, error, timing, lines changed), a finished worker closes its trace with `$ai_trace`, and
+  `task_dispatched`, `worker_finished` and `decision_answered` product events are sent. No titles, notes or text.
 - With telemetry on, every agent turn Quark reads (workers and coordinators, every harness) is sent as a PostHog
   `$ai_generation`: model, provider, tokens, cache tokens and cost, grouped by task into traces. No prompts or output.
 - Privacy in the app menu: choose how much Quark shares (off, usage, or usage and content) and see the events it

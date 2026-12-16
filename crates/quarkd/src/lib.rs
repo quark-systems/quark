@@ -8,6 +8,7 @@ pub mod account_change;
 pub mod accounts;
 pub mod activity;
 pub mod agent_policies;
+pub mod ai_spans;
 pub mod api;
 pub mod artifacts;
 pub mod backup;
@@ -66,6 +67,7 @@ pub mod person_agents;
 pub mod pr_center;
 pub mod pr_conflicts;
 pub mod pr_discovery;
+pub mod product_events;
 pub mod project_repo;
 pub mod project_sources;
 pub mod projector;
@@ -867,4 +869,24 @@ async fn shutdown_signal() {
         _ = term => {}
     }
     tracing::info!("shutting down");
+}
+
+/// The process-wide telemetry client for tests, at `usage`, recording into a
+/// home kept for the whole test run (tests share the one global client).
+#[cfg(test)]
+pub(crate) fn test_telemetry() -> quark_telemetry::Telemetry {
+    static HOME: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let home = HOME.get_or_init(|| tempfile::tempdir().unwrap().keep());
+    quark_telemetry::init(
+        home,
+        quark_telemetry::Config {
+            key: None,
+            host: quark_telemetry::DEFAULT_HOST.into(),
+            ceiling: None,
+            lib: "quarkd".into(),
+            version: "test".into(),
+        },
+        quark_systems::TelemetryLevel::Usage,
+    )
+    .unwrap()
 }

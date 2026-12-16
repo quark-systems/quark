@@ -29,6 +29,11 @@ client IP addresses.
 | --- | --- | --- |
 | `daemon_started` | usage | — |
 | `telemetry_level_changed` | usage | `from`, `to` |
+| `task_dispatched` | usage | `harness`, `model`, `task_kind` |
+| `worker_finished` | usage | `end_state` (`done`, `failed`, `cancelled`), `duration_s`, `harness`, `model`, `task_kind` |
+| `decision_answered` | usage | `waited_s` |
+| `$ai_trace` | usage | Closes a worker's trace when it finishes: `$ai_trace_id` (task id), `$ai_session_id`, `$ai_latency` (seconds), `$ai_is_error` (failed), `end_state`, `harness`, `model` |
+| `$ai_span` | usage | One tool call from the worker's or coordinator's transcript: `$ai_trace_id`, `$ai_span_name` (tool kind: `read`, `edit`, `write`, `shell`, `search`, `web`, `agent`, `plan`, `other`), `tool` (the harness's tool name; any MCP tool is just `mcp`), `$ai_is_error`, `$ai_latency`, `lines_added`, `lines_removed`. Never the tool's input or output at this level. |
 | `$ai_generation` | usage | One model's share of one agent turn, for PostHog LLM analytics: `$ai_trace_id` (the task's id, or `coordinator:<project id>`), `$ai_session_id` (project id), `$ai_span_name` (`worker` or `coordinator`), `$ai_model`, `$ai_provider`, `$ai_input_tokens` (not from the cache), `$ai_output_tokens`, `$ai_cache_read_input_tokens`, `$ai_cache_creation_input_tokens`, `$ai_total_cost_usd` (the harness's figure, else credits at their price, else API list price), `harness`, `calls`, `credits`, `credit_unit`, `context_percent`, `turn_started_at`. Never `$ai_input` or `$ai_output_choices` at this level. |
 
 Every event also carries `$lib` (`quarkd`), `$lib_version`, `os`, `arch` and
