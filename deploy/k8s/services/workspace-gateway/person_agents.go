@@ -152,16 +152,21 @@ func (c *clusters) clusterPersonAgents(ctx context.Context, dp string) ([]string
 //   - DELETE .../clusters {"clusters": [dp]}: the person left those runtimes' org, so their sign-ins stop going into
 //     them
 //   - PUT .../clusters {"clusters": [dp]}: they came back, so the runtimes they kept are theirs again
+//   - PUT .../github: their GitHub sign-in (person_github.go)
 func (c *clusters) managePersonAgent(w http.ResponseWriter, r *http.Request) {
 	if !c.authorized(r) {
 		clusterError(w, http.StatusUnauthorized, "unauthorized", "Quark Cloud's token is required")
+		return
+	}
+	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/_people/"), "/")
+	if len(parts) == 2 && personID.MatchString(parts[0]) && parts[1] == "github" {
+		c.putPersonGitHub(w, r, parts[0]) // person_github.go
 		return
 	}
 	if c.people == nil {
 		clusterError(w, http.StatusNotFound, "not_found", "this Quark Cluster keeps no one's agents")
 		return
 	}
-	parts := strings.Split(strings.TrimPrefix(r.URL.Path, "/_people/"), "/")
 	if len(parts) == 2 && personID.MatchString(parts[0]) && parts[1] == "clusters" {
 		c.releasePersonClusters(w, r, parts[0])
 		return

@@ -15,6 +15,33 @@ pub struct Identity {
     /// A handle that may change, such as a GitHub login.
     pub login: Option<String>,
     pub name: String,
+    /// GitHub's App user token for the person, when the provider is a GitHub App
+    /// with expiring tokens: Quark Cloud hands it to the Quark Cluster's edge so
+    /// runtimes act as their owner on GitHub, and keeps none of it.
+    pub github: Option<GitHubUserToken>,
+}
+
+/// A GitHub App user-to-server token pair (expiring access + refresh).
+#[derive(Clone, PartialEq, Eq)]
+pub struct GitHubUserToken {
+    /// GitHub's numeric user id.
+    pub id: u64,
+    pub login: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    /// Seconds.
+    pub expires_in: u64,
+    pub refresh_token_expires_in: u64,
+}
+
+impl std::fmt::Debug for GitHubUserToken {
+    // Never the tokens.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitHubUserToken")
+            .field("id", &self.id)
+            .field("login", &self.login)
+            .finish_non_exhaustive()
+    }
 }
 
 #[async_trait]
@@ -76,6 +103,7 @@ impl IdentityProvider for TestPeople {
                     subject: format!("test-{login}"),
                     login: Some(login.to_string()),
                     name: format!("{login} (test)"),
+                    github: None,
                 })
             }
             None => self.0.identify(code, callback).await,
@@ -152,11 +180,6 @@ impl IdentityProvider for GitHub {
     }
 
     async fn identify(&self, code: &str, callback: &str) -> anyhow::Result<Identity> {
-        #[derive(Deserialize)]
-        struct TokenAnswer {
-            access_token: Option<String>,
-            error: Option<String>,
-        }
         let answer: TokenAnswer = self
             .http
             .post("https://github.com/login/oauth/access_token")
@@ -172,10 +195,10 @@ impl IdentityProvider for GitHub {
             .error_for_status()?
             .json()
             .await?;
-        let token = answer.access_token.ok_or_else(|| {
+        let token = answer.access_token.clone().ok_or_else(|| {
             anyhow::anyhow!(
                 "GitHub refused the code: {}",
-                answer.error.unwrap_or_default()
+                answer.error.clone().unwrap_or_default()
             )
         })?;
 
@@ -201,9 +224,33 @@ impl IdentityProvider for GitHub {
                 .name
                 .filter(|n| !n.trim().is_empty())
                 .unwrap_or_else(|| user.login.clone()),
+            github: user_token(&answer, user.id, &user.login),
             login: Some(user.login),
         })
     }
+}
+
+/// GitHub's answer to the code.
+#[derive(Deserialize)]
+struct TokenAnswer {
+    access_token: Option<String>,
+    refresh_token: Option<String>,
+    expires_in: Option<u64>,
+    refresh_token_expires_in: Option<u64>,
+    error: Option<String>,
+}
+
+/// The expiring token pair in GitHub's answer; `None` for an OAuth app or an App
+/// with "Expire user authorization tokens" off, whose tokens can't be refreshed.
+fn user_token(a: &TokenAnswer, id: u64, login: &str) -> Option<GitHubUserToken> {
+    Some(GitHubUserToken {
+        id,
+        login: login.to_string(),
+        access_token: a.access_token.clone()?,
+        refresh_token: a.refresh_token.clone().filter(|r| !r.is_empty())?,
+        expires_in: a.expires_in.filter(|&n| n > 0)?,
+        refresh_token_expires_in: a.refresh_token_expires_in.filter(|&n| n > 0)?,
+    })
 }
 
 /// A fixed person, signed in without asking anyone: for a Quark Cloud on
@@ -249,6 +296,7 @@ impl IdentityProvider for Dev {
             subject: format!("dev-{}", self.login),
             login: Some(self.login.clone()),
             name: self.login.clone(),
+            github: None,
         })
     }
 }
@@ -272,6 +320,34 @@ mod tests {
         assert_eq!(who.subject, "dev-matt");
         assert_eq!(who.login.as_deref(), Some("matt"));
         assert!(d.identify("gh-code", "").await.is_err());
+    }
+
+    #[test]
+    fn only_an_expiring_pair_is_kept() {
+        let a: TokenAnswer = serde_json::from_str(
+            r#"{"access_token":"ghu_a","expires_in":28800,"refresh_token":"ghr_b","refresh_token_expires_in":15897600,"token_type":"bearer","scope":""}"#,
+        )
+        .unwrap();
+        let t = user_token(&a, 42, "octo").unwrap();
+        assert_eq!((t.id, t.login.as_str()), (42, "octo"));
+        assert_eq!(
+            (t.access_token.as_str(), t.refresh_token.as_str()),
+            ("ghu_a", "ghr_b")
+        );
+        assert_eq!(
+            (t.expires_in, t.refresh_token_expires_in),
+            (28800, 15897600)
+        );
+        let d = format!("{t:?}");
+        assert!(
+            !d.contains("ghu_") && !d.contains("ghr_"),
+            "Debug shows no token"
+        );
+        // An OAuth app's (or non-expiring) token: nothing to keep.
+        let a: TokenAnswer =
+            serde_json::from_str(r#"{"access_token":"gho_a","token_type":"bearer","scope":""}"#)
+                .unwrap();
+        assert!(user_token(&a, 42, "octo").is_none());
     }
 
     #[test]

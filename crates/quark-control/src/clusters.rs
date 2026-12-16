@@ -48,6 +48,16 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<()> {
         anyhow::bail!("this Quark Cluster keeps no one's agents")
     }
+    /// Gives the person `user` their GitHub App user token at the Quark
+    /// Cluster's edge, which adds it to the GitHub requests of the runtimes
+    /// they own and refreshes it. Quark Cloud keeps none of it.
+    async fn set_person_github(
+        &self,
+        _user: &str,
+        _token: &crate::idp::GitHubUserToken,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
     /// The AWS role orgs' roles must trust, when the Quark Cluster can
     /// assume them.
     fn aws_principal(&self) -> Option<String> {
@@ -366,6 +376,31 @@ impl Clusters for Gateway {
         let status = res.status();
         if !status.is_success() {
             // Never the body: the request carried the key.
+            anyhow::bail!("the Quark Cluster answered {status}");
+        }
+        Ok(())
+    }
+
+    async fn set_person_github(
+        &self,
+        user: &str,
+        t: &crate::idp::GitHubUserToken,
+    ) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .put(format!("{}/_people/{user}/github", self.url))
+            .bearer_auth(&self.token)
+            .json(&serde_json::json!({
+                "login": t.login, "id": t.id,
+                "access_token": t.access_token, "refresh_token": t.refresh_token,
+                "expires_in": t.expires_in, "refresh_token_expires_in": t.refresh_token_expires_in,
+            }))
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status();
+        if !status.is_success() {
+            // Never the body: the request carried the tokens.
             anyhow::bail!("the Quark Cluster answered {status}");
         }
         Ok(())

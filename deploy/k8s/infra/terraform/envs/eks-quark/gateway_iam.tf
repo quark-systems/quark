@@ -6,10 +6,12 @@
 # Runtimes never see a key and hold no AWS credentials.
 locals {
   agent_namespace = "agent-system"
-  # Encryption-context purposes (services/workspace-gateway: clusters.go, org_agents.go, person_agents.go).
+  # Encryption-context purposes (services/workspace-gateway: clusters.go, org_agents.go, person_agents.go,
+  # person_github.go).
   cluster_secrets_purpose = "cluster-secrets-key"
   org_agent_purpose       = "org-agent-key"
   person_agent_purpose    = "person-agent-key"
+  github_token_purpose    = "github-user-token"
 }
 
 # Dedicated key so only these two roles (and the account admins) can ever decrypt sealed keys.
@@ -62,7 +64,7 @@ data "aws_iam_policy_document" "gateway" {
     condition {
       test     = "StringEquals"
       variable = "kms:EncryptionContext:purpose"
-      values   = [local.cluster_secrets_purpose, local.org_agent_purpose, local.person_agent_purpose]
+      values   = [local.cluster_secrets_purpose, local.org_agent_purpose, local.person_agent_purpose, local.github_token_purpose]
     }
   }
   # Orgs' AWS accounts (aws_roles.go): an org's role in its own account trusts this role with the external id Quark
@@ -99,6 +101,22 @@ data "aws_iam_policy_document" "provider" {
       test     = "StringEquals"
       variable = "kms:EncryptionContext:purpose"
       values   = [local.org_agent_purpose, local.person_agent_purpose]
+    }
+  }
+  # People's GitHub sign-ins (person_github.go): the provider refreshes them, so it writes back the new pair.
+  statement {
+    sid       = "RefreshGitHubSignIns"
+    actions   = ["dynamodb:UpdateItem"]
+    resources = [aws_dynamodb_table.gateway["users"].arn]
+  }
+  statement {
+    sid       = "SealGitHubSignIns"
+    actions   = ["kms:Encrypt", "kms:Decrypt"]
+    resources = [aws_kms_key.sealed.arn]
+    condition {
+      test     = "StringEquals"
+      variable = "kms:EncryptionContext:purpose"
+      values   = [local.github_token_purpose]
     }
   }
 }

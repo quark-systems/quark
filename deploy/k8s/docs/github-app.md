@@ -113,6 +113,17 @@ Do not send a `scope`; user-to-server token permissions come from the app and th
 Implemented in `services/workspace-gateway/github.go` (users open `/quark8s/github/connect`
 once) and `services/github-credential-provider` (injection through the egress gateway, refresh rotation).
 
+### Quark Cloud: runtimes act as their owner
+
+Quark Cloud's sign-in is the same flow (`/v1/auth/github/callback`). quark-control hands the user token pair to the
+gateway's `PUT /_people/<user>/github` and keeps none of it; the gateway seals it into the users table like
+`/github/callback` does, and the credential provider adds it to the GitHub requests of every runtime the person owns,
+refreshing it with Quark Cloud's App client (`QUARK_CLOUD_GITHUB_CLIENT_ID`/`_SECRET`). So a runtime reaches every repo
+its owner can reach where the App is installed, in any account, including orgs where they are a member with admin on
+some repos rather than an owner. A runtime whose owner has no token there (signed in before this, or the App's token
+expiration is off) falls back to its org's linked installation. Leave user-to-server token expiration on: without it
+there is no refresh token and Quark Cloud keeps nothing.
+
 ### Token expiry and refresh-token rotation
 
 User-to-server token expiration is **on by default for new apps**, and the manifest doesn't change it. Access tokens last 8 hours (`expires_in: 28800`). Refresh tokens last 6 months (`15897600`).

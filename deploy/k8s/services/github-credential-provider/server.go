@@ -48,6 +48,11 @@ type server struct {
 	clusters clusterTokens // a Quark Cluster's actors (cluster.go)
 	agents   orgAgents     // their org-provided agents (cluster.go); nil serves none
 	people   orgAgents     // their owners' own agents (cluster.go); nil serves none
+	// owners and ownerTokens: a runtime's GitHub requests act as its owner, with the GitHub App user token they gave
+	// Quark Cloud by signing in (workspace-gateway person_github.go), refreshed with Quark Cloud's App. A runtime whose
+	// owner has none falls back to its org's installation token (clusters). nil serves no owner tokens.
+	owners      clusterOwners
+	ownerTokens accessTokens
 }
 
 type apiKeys interface {
@@ -136,17 +141,49 @@ func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprov
 		slog.Warn("fetch denied: not for a Cluster", "dp", dp, "uri", uri)
 		return nil, status.Error(codes.NotFound, "no such credential for a Cluster")
 	}
+	if tok, ok := s.ownerGitHub(ctx, dp); ok {
+		slog.Debug("fetch", "dp", dp, "uri", uri, "as", "owner")
+		return githubSecret(uri, tok), nil
+	}
 	tok, err := s.clusters.Access(ctx, dp)
 	switch {
 	case errors.Is(err, errNotConnected):
-		slog.Info("fetch denied", "dp", dp, "uri", uri, "reason", "no GitHub installation linked")
-		return nil, status.Error(codes.NotFound, "the Cluster's org has no GitHub installation linked")
+		slog.Info("fetch denied", "dp", dp, "uri", uri, "reason", "no owner GitHub sign-in and no installation linked")
+		return nil, status.Error(codes.NotFound, "the runtime's owner has no GitHub sign-in here and its org no installation")
 	case err != nil:
 		slog.Error("fetch failed", "dp", dp, "uri", uri, "err", err)
 		return nil, status.Error(codes.Unavailable, "token unavailable")
 	}
 	slog.Debug("fetch", "dp", dp, "uri", uri)
 	return githubSecret(uri, tok), nil
+}
+
+// ownerGitHub is the runtime's owner's GitHub user token, when they keep one here. It reaches every repo they can
+// reach where Quark Cloud's App is installed, in any account; false falls back to the org's installation.
+func (s *server) ownerGitHub(ctx context.Context, dp string) (string, bool) {
+	if s.owners == nil || s.ownerTokens == nil {
+		return "", false
+	}
+	owner, err := s.owners.Owner(ctx, dp)
+	if err != nil {
+		slog.Warn("runtime owner", "dp", dp, "err", err)
+		return "", false
+	}
+	if owner == "" {
+		return "", false
+	}
+	tok, err := s.ownerTokens.Access(ctx, owner)
+	switch {
+	case errors.Is(err, errNotConnected):
+		return "", false
+	case errors.Is(err, errReauth):
+		slog.Info("owner github sign-in expired", "dp", dp, "owner", owner)
+		return "", false
+	case err != nil:
+		slog.Warn("owner github token", "dp", dp, "owner", owner, "err", err)
+		return "", false
+	}
+	return tok, true
 }
 
 func (s *server) fetchOrgAgent(ctx context.Context, dp, kind string) (*credprovider.FetchSecretResponse, error) {
