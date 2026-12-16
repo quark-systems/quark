@@ -40,6 +40,7 @@ mod setup;
 mod side_chats;
 mod status;
 mod task_issues;
+mod telemetry;
 mod terminals;
 mod update;
 
@@ -225,6 +226,10 @@ const MODULES: &[Module] = &[
     Module {
         router: preferences::router,
         openapi: <preferences::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: telemetry::router,
+        openapi: <telemetry::Api as OpenApi>::openapi,
     },
     Module {
         router: merge_targets::router,
