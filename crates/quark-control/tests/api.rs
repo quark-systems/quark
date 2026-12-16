@@ -45,6 +45,15 @@ impl IdentityProvider for FakeIdp {
             subject: subject.into(),
             login: Some(login.into()),
             name: format!("Person {login}"),
+            // GitHub App sign-in: an expiring user token pair.
+            github: Some(quark_control::idp::GitHubUserToken {
+                id: subject.parse().unwrap_or(1),
+                login: login.into(),
+                access_token: format!("ghu_{login}"),
+                refresh_token: format!("ghr_{login}"),
+                expires_in: 28800,
+                refresh_token_expires_in: 15897600,
+            }),
         })
     }
 }
@@ -1503,10 +1512,22 @@ struct EgressCluster {
     reclaimed: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     trackers: std::sync::Mutex<Vec<TrackerCall>>,
     assumed: std::sync::Mutex<Vec<(String, String, String)>>,
+    github: std::sync::Mutex<Vec<(String, String, String)>>, // (user, login, access token)
 }
 
 #[async_trait]
 impl quark_control::clusters::Clusters for EgressCluster {
+    async fn set_person_github(
+        &self,
+        user: &str,
+        t: &quark_control::idp::GitHubUserToken,
+    ) -> anyhow::Result<()> {
+        self.github
+            .lock()
+            .unwrap()
+            .push((user.into(), t.login.clone(), t.access_token.clone()));
+        Ok(())
+    }
     async fn provision(
         &self,
         data_plane: &str,
@@ -1761,6 +1782,35 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
     assert_ne!(s, StatusCode::OK);
     let (s, _, _) = call(&r, "POST", &mint, Some("not-the-token"), None).await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+
+    // Signing in handed the person's GitHub user token to the Quark
+    // Cluster's edge.
+    let login = who.split(':').nth(1).unwrap().to_string();
+    assert!(cluster
+        .github
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(u, l, t)| u == ada["user"]["id"].as_str().unwrap()
+            && *l == login
+            && *t == format!("ghu_{login}")));
+    // With no installation linked, the core still gets the placeholder: the
+    // egress adds the owner's own sign-in. The Quark Cluster gets none.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/orgs/{org}/github"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, t, _) = call(&r, "POST", &mint, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK, "{t}");
+    assert_eq!(t["token"], quark_control::api::EGRESS_GITHUB_TOKEN);
+    assert_eq!(t["account"], "");
+    let (s, _, _) = call(&r, "POST", &mint, Some("cluster-api-token"), None).await;
+    assert_eq!(s, StatusCode::CONFLICT);
 
     // The Cluster was made for its org.
     assert!(cluster

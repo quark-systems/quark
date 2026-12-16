@@ -1,5 +1,6 @@
-# github-credential-provider on EKS: Quark Clusters' installation tokens (from Quark Cloud) and their org and person
-# agent keys, sealed in DynamoDB with the gateway's KMS key. No quark8s GitHub App.
+# github-credential-provider on EKS: Quark Clusters' installation tokens (from Quark Cloud), their owners' GitHub
+# sign-ins (refreshed with Quark Cloud's App client) and their org and person agent keys, sealed in DynamoDB with the
+# gateway's KMS key. No quark8s GitHub App.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -24,3 +25,9 @@ spec:
             - name: CLUSTER_API_TOKEN
               valueFrom:
                 secretKeyRef: { name: quark-cluster-api, key: token }
+            - name: QUARK_CLOUD_GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef: { name: quark-cloud-github, key: client-id }
+            - name: QUARK_CLOUD_GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: quark-cloud-github, key: client-secret }

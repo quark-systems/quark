@@ -512,6 +512,13 @@ async fn auth_callback(
             &clamp(&who.name, 200),
         )
         .await?;
+    if let (Some(gh), Some(clusters)) = (&who.github, &app.clusters) {
+        // Best effort: sign-in works without it, and runtimes fall back to
+        // their org's installation.
+        if let Err(e) = clusters.set_person_github(&user.id, gh).await {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's GitHub sign-in");
+        }
+    }
     let one_time = secret::token("lc");
     app.db
         .put_login_code(
@@ -2631,23 +2638,31 @@ async fn github_token(
     if !app.github.ready() {
         return Err(github_off());
     }
-    let Some((installation, account)) = app.db.org_github(&d.org_id).await? else {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "not_linked",
-            "the org has no GitHub installation linked",
-        ));
-    };
     let at_egress = !from_cluster
         && d.region == "cluster"
         && app.clusters.as_ref().is_some_and(|c| c.github_at_egress());
-    let t = if at_egress {
+    let linked = app.db.org_github(&d.org_id).await?;
+    // At egress the core gets the placeholder even with no installation
+    // linked: the egress adds the runtime owner's own GitHub sign-in, which
+    // reaches every repo they can where the App is installed.
+    let (installation, account) = match linked {
+        Some((i, a)) => (Some(i), a),
+        None if at_egress => (None, String::new()),
+        None => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "not_linked",
+                "the org has no GitHub installation linked",
+            ))
+        }
+    };
+    let t = if let (false, Some(installation)) = (at_egress, installation) {
+        app.github.token(installation).await?
+    } else {
         github::InstallationToken {
             token: EGRESS_GITHUB_TOKEN.into(),
             expires_at: OffsetDateTime::now_utc() + std::time::Duration::from_secs(3600),
         }
-    } else {
-        app.github.token(installation).await?
     };
     // Commits go out as the App's bot; without it they still work, as
     // whoever the host's git names.

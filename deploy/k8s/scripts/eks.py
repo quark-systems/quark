@@ -538,7 +538,12 @@ def deploy(inst: Instance) -> None:
         if d["kind"] == "WorkerPool":
             d["spec"]["replicas"] = int(o["worker_warm_nodes"])
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
-    apply_docs(inst, [secret("quark-cluster-api", "agent-system", {"token": token})])
+    apply_docs(inst, [
+        secret("quark-cluster-api", "agent-system", {"token": token}),
+        # The provider refreshes people's GitHub sign-ins with Quark Cloud's App client.
+        secret("quark-cloud-github", "agent-system",
+               {"client-id": app["client-id"], "client-secret": app["client-secret"]}),
+    ])  # fmt: skip
     apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
     with operator_token(inst) as tok:
         run(["just", f"cluster={inst.cluster}", f"ate_token_file={tok}", "gateway-ate-owner"], cwd=ROOT)

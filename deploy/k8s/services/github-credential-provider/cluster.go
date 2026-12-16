@@ -158,6 +158,25 @@ type cachedOrgAgent struct {
 
 const orgAgentTTL = time.Minute
 
+// clusterOwners says whose a runtime is.
+type clusterOwners interface {
+	// Owner is the runtime's owner (CLUSTER#<dp> {owner}, workspace-gateway person_agents.go); "" when not recorded.
+	Owner(ctx context.Context, dp string) (string, error)
+}
+
+func (d *ddbOrgAgents) Owner(ctx context.Context, dp string) (string, error) {
+	out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, ConsistentRead: aws.Bool(true),
+		Key:                  map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: "CLUSTER#" + dp}},
+		ProjectionExpression: aws.String("#a"), ExpressionAttributeNames: map[string]string{"#a": "owner"}})
+	if err != nil {
+		return "", err
+	}
+	if v, ok := out.Item["owner"].(*types.AttributeValueMemberS); ok {
+		return v.Value, nil
+	}
+	return "", nil
+}
+
 func (d *ddbOrgAgents) Key(ctx context.Context, dp, kind string) (string, error) {
 	id := dp + "/" + kind
 	d.mu.Lock()

@@ -270,3 +270,69 @@ func TestFetchSecretPersonAgent(t *testing.T) {
 		t.Fatalf("no store: %v", c)
 	}
 }
+
+type fakeOwners map[string]string // dp -> owner
+
+func (f fakeOwners) Owner(_ context.Context, dp string) (string, error) {
+	if dp == "dp_broken" {
+		return "", errors.New("dynamodb down")
+	}
+	return f[dp], nil
+}
+
+// A runtime acts as its owner on GitHub when they keep a sign-in here, and as its org's installation otherwise.
+func TestFetchSecretOwnerGitHub(t *testing.T) {
+	dp, other := "dp_"+dpHex, "dp_ffffffffffffffffffffffffffffffff"
+	s := &server{tokens: fakeTokens{}, keys: fakeKeys{},
+		clusters:    fakeClusters{dp: "ghs_install", other: "ghs_other"},
+		owners:      fakeOwners{dp: "usr_1", other: "usr_2"},
+		ownerTokens: fakeTokens{"usr_1": "ghu_owner"}}
+	fetch := func(hexid, uri string) (string, codes.Code) {
+		r, err := s.FetchSecret(context.Background(), &credprovider.FetchSecretRequest{Uri: uri,
+			ActorSpiffeId: "spiffe://substrate-actor.local/actor/dp-" + hexid + "/core"})
+		return string(r.GetOpaqueBytes()), status.Code(err)
+	}
+	if got, c := fetch(dpHex, uriAPI); c != codes.OK || got != "ghu_owner" {
+		t.Fatalf("owner api: %q %v", got, c)
+	}
+	got, c := fetch(dpHex, uriGitBasic)
+	if dec, _ := base64.StdEncoding.DecodeString(got); c != codes.OK || string(dec) != "x-access-token:ghu_owner" {
+		t.Fatalf("owner git-basic: %q %v", dec, c)
+	}
+	// usr_2 keeps no sign-in: the installation.
+	if got, c := fetch(strings.Repeat("f", 32), uriAPI); c != codes.OK || got != "ghs_other" {
+		t.Fatalf("fallback: %q %v", got, c)
+	}
+	// A token store that fails falls back too, and so does an expired sign-in.
+	s.ownerTokens = fakeTokens{"usr_1": "ghu_owner", "broken": ""}
+	s.owners = fakeOwners{dp: "broken"}
+	if got, c := fetch(dpHex, uriAPI); c != codes.OK || got != "ghs_install" {
+		t.Fatalf("broken store: %q %v", got, c)
+	}
+	s.ownerTokens = reauthTokens{}
+	if got, c := fetch(dpHex, uriAPI); c != codes.OK || got != "ghs_install" {
+		t.Fatalf("reauth: %q %v", got, c)
+	}
+	// Neither: nothing.
+	s.clusters = fakeClusters{}
+	if _, c := fetch(dpHex, uriAPI); c != codes.NotFound {
+		t.Fatalf("neither: %v", c)
+	}
+}
+
+type reauthTokens struct{}
+
+func (reauthTokens) Access(context.Context, string) (string, error) { return "", errReauth }
+
+func TestClusterOwner(t *testing.T) {
+	db := &itemDDB{items: map[string]map[string]types.AttributeValue{
+		"CLUSTER#dp_a": {"owner": &types.AttributeValueMemberS{Value: "usr_1"}},
+		"CLUSTER#dp_b": {},
+	}}
+	a := &ddbOrgAgents{ddb: db, table: "t", now: time.Now, person: true}
+	for dp, want := range map[string]string{"dp_a": "usr_1", "dp_b": "", "dp_gone": ""} {
+		if got, err := a.Owner(context.Background(), dp); err != nil || got != want {
+			t.Errorf("%s: %q %v", dp, got, err)
+		}
+	}
+}

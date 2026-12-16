@@ -108,6 +108,7 @@ type clusters struct {
 	githubEgress bool
 	agents       orgAgentStore    // org-provided agents (org_agents.go); nil keeps none
 	people       personAgentStore // people's own agents (person_agents.go); nil keeps none
+	ghTokens     tokenStore       // people's GitHub sign-ins from Quark Cloud (person_github.go); nil keeps none
 	roles        roleAssumer      // orgs' AWS roles (aws_roles.go); nil assumes none
 	workers      *clusterWorkers  // worker hosts (cluster_workers.go); nil runs none
 	egressSynced map[string]bool  // dp -> its egress policy was put since this gateway started

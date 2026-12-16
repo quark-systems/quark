@@ -174,12 +174,24 @@ func main() {
 		users, wait = tok, tok.Wait
 	}
 	srv := grpc.NewServer(grpc.Creds(credentials.NewTLS(tlsCfg)))
-	var agents, people orgAgents
+	s := &server{tokens: users, keys: st, clusters: clusters}
 	if cloud != "" {
-		agents = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
-		people = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now, person: true}
+		s.agents = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
+		people := &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now, person: true}
+		s.people, s.owners = people, people
+		// Quark Cloud's GitHub App (not quark8s's): its user tokens, kept at sign-in, are refreshed with its own client.
+		if id, secret := os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_ID"), os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_SECRET"); id != "" && secret != "" {
+			gh := &githubOAuth{tokenURL: env("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),
+				clientID: id, clientSecret: secret, client: &http.Client{Timeout: 20 * time.Second}}
+			own := newTokens(st, gh, hex.EncodeToString(owner))
+			s.ownerTokens = own
+			prev := wait
+			wait = func() { prev(); own.Wait() }
+		} else {
+			slog.Warn("no QUARK_CLOUD_GITHUB_CLIENT_ID/SECRET: runtimes use their org's installation for GitHub")
+		}
 	}
-	credprovider.RegisterCredentialProviderServer(srv, &server{tokens: users, keys: st, clusters: clusters, agents: agents, people: people})
+	credprovider.RegisterCredentialProviderServer(srv, s)
 	lis, err := net.Listen("tcp", env("LISTEN_ADDR", ":50051"))
 	if err != nil {
 		slog.Error("listen", "err", err)
