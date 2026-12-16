@@ -1,0 +1,5 @@
+# Copy outside the repository and pass with: terraform init -backend-config=backend.hcl
+bucket  = "my-terraform-state"
+key     = "quark/eks-quark/terraform.tfstate"
+region  = "us-west-2"
+profile = "my-profile"
