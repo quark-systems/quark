@@ -34,7 +34,7 @@ Commands, in the order `up` runs them:
                 then Quark Cloud (k8s/eks/cloud)
   up            all of the above after `apply`, in order; safe to re-run
 
-Needs terraform, kubectl, helm, docker (buildx), go, jq, aws and the session-manager-plugin.
+Needs terraform, kubectl, helm, docker (buildx), go, jq, yq, crane, just, aws and the session-manager-plugin.
 """
 
 import argparse
@@ -68,7 +68,7 @@ _spec.loader.exec_module(kind)  # shared helpers: source hashes, Quark source st
 KARPENTER_VERSION = "1.15.3"  # supports Kubernetes 1.37 (karpenter.sh compatibility matrix)
 LBC_VERSION = "3.6.3"  # = edge.just
 ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
-ACTORS_PER_WORKER = 19  # 116 GiB / 6 GiB cores (platform/workerpool.yaml)
+ACTORS_PER_WORKER = 18  # 112 GiB / 6 GiB cores (platform/workerpool.yaml)
 CLUSTER_TEMPLATES = (
     "base",
     *kind.CLUSTER_TEMPLATES,
@@ -142,7 +142,18 @@ def run(cmd: list[str], *, capture: bool = False, stdin: str | None = None, cwd:
     return r.stdout if capture else ""
 
 
+def string_env(docs: list[dict]) -> None:
+    """Env values must be strings; a filled-in placeholder like WORKSPACE_CAP can come back from YAML as a number."""
+    for d in docs:
+        spec = d.get("spec", {}).get("template", {}).get("spec", {})
+        for c in spec.get("containers", []) if isinstance(spec, dict) else []:
+            for e in c.get("env", []):
+                if "value" in e and not isinstance(e["value"], str):
+                    e["value"] = str(e["value"])
+
+
 def apply_docs(inst: Instance, docs: list[dict]) -> None:
+    string_env(docs)
     run(inst.kc("apply", "-f", "-"), stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": docs}))
 
 

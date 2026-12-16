@@ -2,7 +2,8 @@
 # (karpenter.yaml): with no node free, Karpenter launches one for the pending pod, and removes it once empty.
 # The WorkerPool adds the ate.dev/sandboxClass toleration itself. replicas is the number of warm workers; eks.py
 # sets it from terraform output worker_warm_nodes (default 1). Sized like k8s/workspaces/workerpool.yaml
-# for an r8g.4xlarge (16 vCPU / 128 GiB), less what the node reserves.
+# for an r8g.4xlarge (16 vCPU / 128 GiB), less what the node reserves: Karpenter counts about 115.5 GiB usable
+# (VM overhead, kube-reserved, DaemonSets), so 112 GiB, not the managed pool's 116.
 apiVersion: v1
 kind: Namespace
 metadata:
@@ -26,8 +27,8 @@ spec:
       ate.dev/sandboxClass: gvisor
     resources:
       limits:
-        cpu: "76" # capacity, as k8s/workspaces/workerpool.yaml: 19 cores at 4 CPU
-        memory: 116Gi
+        cpu: "76" # capacity, as k8s/workspaces/workerpool.yaml: 18 cores at 4 CPU
+        memory: 112Gi
       requests:
         cpu: "12"
-        memory: 116Gi
+        memory: 112Gi
