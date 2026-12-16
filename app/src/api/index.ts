@@ -25,6 +25,7 @@ export * from "./hosts";
 export * from "./beads";
 export * from "./collections";
 export * from "./preferences";
+export * from "./telemetry";
 export * from "./imports";
 export * from "./setup";
 export * from "./update";
@@ -51,6 +52,7 @@ import { hostsApi } from "./hosts";
 import { beadsApi } from "./beads";
 import { collectionsApi } from "./collections";
 import { preferencesApi } from "./preferences";
+import { telemetryApi } from "./telemetry";
 import { importsApi } from "./imports";
 import { setupApi } from "./setup";
 import { updateApi } from "./update";
@@ -78,6 +80,7 @@ export const api = {
   ...beadsApi,
   ...collectionsApi,
   ...preferencesApi,
+  ...telemetryApi,
   ...importsApi,
   ...setupApi,
   ...updateApi,

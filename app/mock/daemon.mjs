@@ -1667,6 +1667,14 @@ function publishArtifact(pid, { name, title, kind, summary, slug, note, created_
 
 // ---------------------------------------------------------------- HTTP
 
+// Telemetry: off until chosen; this mock has no key, so nothing is ever "sent".
+let telemetryLevel = "off";
+const telemetryEvents = [];
+const telemetryStatus = () => ({
+  level: telemetryLevel, effective: "off", limit: telemetryLevel === "off" ? null : "no_key",
+  host: "https://us.i.posthog.com", install_id: "00000000-mock-install",
+});
+
 function send(res, status, body, type = "application/json") {
   res.writeHead(status, { "content-type": type, ...cors });
   res.end(body === undefined ? "" : type === "application/json" ? JSON.stringify(body) : body);
@@ -2794,6 +2802,17 @@ const server = http.createServer(async (req, res) => {
     acceptDraft(d, b);
     return send(res, 200, d);
   }
+  if (p === "/v1/telemetry" && req.method === "GET") return send(res, 200, telemetryStatus());
+  if (p === "/v1/telemetry" && req.method === "PATCH") {
+    const b = (await readJson(req)) ?? {};
+    if (!["off", "usage", "content"].includes(b.level)) return invalid(res, `no telemetry level ${JSON.stringify(b.level)}`);
+    if (b.level !== telemetryLevel) {
+      telemetryEvents.push({ event: "telemetry_level_changed", at: new Date().toISOString(), properties: { from: telemetryLevel, to: b.level }, sent: false });
+    }
+    telemetryLevel = b.level;
+    return send(res, 200, telemetryStatus());
+  }
+  if (p === "/v1/telemetry/recent" && req.method === "GET") return send(res, 200, telemetryLevel === "off" && !telemetryEvents.length ? [] : telemetryEvents);
   if (p === "/v1/personas" && req.method === "GET") return send(res, 200, { default: defaultPersona, packs: PERSONAS, errors: [] });
   if (p === "/v1/personas/default" && req.method === "PUT") {
     const b = (await readJson(req)) ?? {};

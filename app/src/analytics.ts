@@ -1,0 +1,117 @@
+// Product analytics in the app, sent to PostHog only at the level the person chose in quarkd
+// (docs/configuration/telemetry.md). Off: posthog-js is never started. Usage: autocapture with
+// element text masked, session replay with all text and inputs masked and terminals and
+// transcripts blocked, heatmaps, web vitals, exceptions, surveys and feature flags. Content: the
+// same with text shown; password and key fields stay masked.
+//
+// The bundle that never loads external scripts is used, so the app's CSP (script-src 'self')
+// holds. Release builds set VITE_POSTHOG_KEY; a build from source has none and sends nothing.
+import type { PostHog } from "posthog-js";
+import type { TelemetryLevel, TelemetryStatus } from "./api";
+import { parseRoute, ROUTES } from "./nav";
+
+const KEY: string | undefined = (import.meta.env.VITE_POSTHOG_KEY as string | undefined) || undefined;
+
+/** Parts of the screen that show code, terminals or agent transcripts: never recorded at `usage`. */
+export const BLOCK_AT_USAGE = ".xterm, [data-testid=transcript], [data-testid=terminal], [data-testid=diff]";
+
+/** Attributes that can hold names, paths or text the person wrote: never sent at `usage`. */
+const ATTRS_HELD_BACK = ["aria-label", "title", "href", "value", "placeholder", "alt", "src", "data-value", "data-name"];
+
+/** Whether this build can send at all: release builds carry a key, builds from source don't. */
+export const HAS_KEY = !!KEY;
+
+let posthog: PostHog | null = null;
+let started = false;
+let level: TelemetryLevel = "off";
+// Applied in order: loading the library is async, and a later status must not overtake an earlier one.
+let chain: Promise<void> = Promise.resolve();
+
+/** A hash like `#/p/prj_123/work` as its route pattern (`#/p/:project/work`): no ids, no names. */
+export function routePattern(hash: string): string {
+  const r = parseRoute(hash);
+  return "#/" + ROUTES[r.name];
+}
+
+function config(l: TelemetryLevel) {
+  const content = l === "content";
+  return {
+    mask_all_text: !content,
+    mask_all_element_attributes: false,
+    autocapture: { element_attribute_ignorelist: content ? [] : ATTRS_HELD_BACK },
+    session_recording: content
+      ? { maskAllInputs: false, maskInputOptions: { password: true }, blockSelector: "[data-secret]" }
+      : { maskAllInputs: true, maskTextSelector: "*", blockSelector: BLOCK_AT_USAGE },
+  };
+}
+
+/** Starts, changes or stops analytics to match quarkd's telemetry status. The library is only
+ * loaded once a level above off is in effect. */
+export function applyTelemetry(status: TelemetryStatus | null) {
+  chain = chain.then(() => apply(status)).catch((e) => console.warn("analytics", e));
+}
+
+async function apply(status: TelemetryStatus | null) {
+  const next: TelemetryLevel = KEY && status ? status.effective : "off";
+  if (next === level) return;
+  const was = level;
+  level = next;
+  if (next === "off") {
+    if (started && posthog) { posthog.stopSessionRecording(); posthog.opt_out_capturing(); }
+    return;
+  }
+  if (!posthog) posthog = (await import("posthog-js/no-external")).default as unknown as PostHog;
+  if (!started) {
+    started = true;
+    posthog.init(KEY!, {
+      api_host: status!.host,
+      ...config(next),
+      // One id for the install, shared with quarkd's events; no person profile for it.
+      bootstrap: { distinctID: status!.install_id },
+      person_profiles: "identified_only",
+      persistence: "localStorage",
+      capture_pageview: false,
+      capture_pageleave: false,
+      capture_exceptions: true,
+      capture_performance: true,
+      capture_dead_clicks: true,
+      enable_heatmaps: true,
+      disable_surveys: false,
+      disable_session_recording: false,
+      before_send: (e) => {
+        if (!e) return e;
+        const p = e.properties ?? {};
+        // Hash routes carry ids; keep the screen, not which project.
+        for (const k of ["$current_url", "$pathname"]) {
+          if (typeof p[k] === "string") {
+            const u = p[k] as string;
+            const at = u.indexOf("#");
+            p[k] = (at >= 0 ? u.slice(0, at) : u) + routePattern(at >= 0 ? u.slice(at) : "");
+          }
+        }
+        if (level !== "content") delete p.$title;
+        return e;
+      },
+    });
+    posthog.register({ surface: "app", telemetry_level: next });
+    screen(location.hash);
+    return;
+  }
+  posthog.opt_in_capturing();
+  posthog.set_config(config(next));
+  posthog.register({ telemetry_level: next });
+  if (was !== "off") { posthog.stopSessionRecording(); }
+  posthog.startSessionRecording();
+}
+
+/** Records the screen the person opened, by route pattern. */
+export function screen(hash: string) {
+  if (!started || !posthog || level === "off") return;
+  posthog.capture("$pageview", { screen: parseRoute(hash).name });
+}
+
+/** A named product event from the app. Properties are counts and enums only, never text. */
+export function track(event: string, properties?: Record<string, string | number | boolean>) {
+  if (!started || !posthog || level === "off") return;
+  posthog.capture(event, properties);
+}

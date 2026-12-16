@@ -10,10 +10,14 @@ import { goNextAttention, useAttention } from "./shell/NextAttention";
 import { parseRoute, useRoute } from "./nav";
 import { Palette } from "./Palette";
 import { checkFirstRun } from "./firstRun";
+import { chooseTelemetry, loadTelemetry, markAsked, shouldAsk, useTelemetry } from "./telemetry";
+import { screen } from "./analytics";
+import { onCluster } from "./cloud";
+import { go } from "./nav";
 import { api, connectionKind, remoteConnection } from "./api";
 import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateStatus } from "./appUpdate";
 import { UpdateBannerView } from "./screens/Updates";
-import { Button } from "./ui";
+import { Banner, Button } from "./ui";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
 
 
@@ -26,7 +30,8 @@ export function App() {
   const hasDock = route.name !== "project" && route.name !== "task" && route.name !== "sidechat";
   const health = useStore((s) => s.health);
   const caps = useCapabilities();
-  useEffect(() => { if (health) void checkFirstRun(); }, [health]);
+  useEffect(() => { if (health) { void checkFirstRun(); void loadTelemetry(); } }, [health]);
+  useEffect(() => { screen(location.hash); }, [route.name]);
   const latest = useRef({ queue, shells: caps.shells !== false });
   latest.current = { queue, shells: caps.shells !== false };
 
@@ -63,6 +68,7 @@ export function App() {
         <AuthExpiredBar />
         <WorkspaceAsleepBar />
         {health && caps.updates && <UpdateBar />}
+        {health && <TelemetryAsk />}
         <div className="main-stage">
           {caps.shells !== false && <ShellToggle />}
           <ScreenBoundary resetKey={JSON.stringify(route)}><RouteView /></ScreenBoundary>
@@ -143,4 +149,24 @@ function UpdateBar() {
   const dismiss = banner.action === "open" && last ? () => { markInstallSeen(last.started_at); setSeen(last.started_at); } : undefined;
   return <UpdateBannerView banner={banner} onDismiss={dismiss}
     onInstall={() => { api.installUpdate().then(setUpdateStatus, () => { location.hash = "#/updates"; }); }} />;
+}
+
+/** Asks once whether to share usage, until the person answers here or on Privacy. */
+function TelemetryAsk() {
+  const s = useTelemetry();
+  const route = useRoute();
+  const [, redraw] = useState(0);
+  if (route.name === "privacy" || !shouldAsk(s, undefined, onCluster())) return null;
+  return (
+    <div className="telemetry-ask" data-testid="telemetry-ask">
+      <Banner tone="info" title="Help improve Quark?"
+        action={<>
+          <Button kind="primary" onClick={() => void chooseTelemetry("usage")} data-testid="telemetry-ask-share">Share usage</Button>
+          <Button onClick={() => go({ name: "privacy" })}>Details</Button>
+          <Button onClick={() => { markAsked(); redraw((n) => n + 1); }} data-testid="telemetry-ask-no">Not now</Button>
+        </>}>
+        Share which features you use and AI usage totals. Never prompts, code or names. You can change it in Privacy.
+      </Banner>
+    </div>
+  );
 }

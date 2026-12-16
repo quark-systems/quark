@@ -33,6 +33,22 @@ client IP addresses.
 Every event also carries `$lib` (`quarkd`), `$lib_version`, `os`, `arch` and
 `telemetry_level`.
 
+## In the app
+
+The desktop app sends to the same PostHog project, under the same install id, only at the
+level in effect in quarkd. Off, the analytics library isn't even loaded.
+
+| PostHog feature | `usage` | `content` |
+| --- | --- | --- |
+| Autocapture (clicks, rage and dead clicks) | On; element text masked, and `aria-label`, `title`, `href`, `value`, `placeholder` left out | On, with text |
+| Session replay | On; all text and inputs masked, terminals, transcripts and diffs blocked | On, with text; password fields masked |
+| Screens viewed | By route pattern (`#/p/:project/work`), never ids or names | Same |
+| Heatmaps, web vitals, exceptions, surveys, feature flags | On | On |
+
+The first time a release build starts with telemetry off, the app asks once. **Settings**: the
+app menu's **Privacy** shows the level, why it differs when quarkd's environment decides, and
+the events recorded recently.
+
 ## See what was sent
 
 Every event Quark records, sent or not, is appended to

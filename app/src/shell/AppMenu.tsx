@@ -1,6 +1,6 @@
 // The app menu: the gear in the left list's head. It holds what belongs to the whole app rather
 // than one project: Appearance (System, Light, Dark), how projects are listed, the dispatch rules
-// every project follows until it has its own, Updates and Setup.
+// every project follows until it has its own, Updates, Setup and Privacy.
 import React from "react";
 import { go } from "../nav";
 import { useCapabilities } from "../store";
@@ -40,6 +40,10 @@ export function AppMenu() {
       label: "Setup", testid: "nav-setup", onSelect: () => go({ name: "setup" }),
       icon: svg(<><path d="M9 12l2 2 4-4" /><circle cx="12" cy="12" r="9" /></>),
     },
+    {
+      label: "Privacy", testid: "nav-privacy", onSelect: () => go({ name: "privacy" }),
+      icon: svg(<><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3z" /></>),
+    },
   ];
   return (
     <Menu label="App menu" groups={[
@@ -53,7 +57,7 @@ export function AppMenu() {
       { actions: tailActions },
     ]} trigger={
       <button type="button" className="ll-new ll-menu" aria-label={ready ? `App menu: update ${ready} ready` : "App menu"}
-        title={caps.updates ? "Appearance, projects, dispatch, updates and setup" : "Appearance, projects, dispatch and setup"} data-testid="app-menu">
+        title={caps.updates ? "Appearance, projects, dispatch, updates, setup and privacy" : "Appearance, projects, dispatch, setup and privacy"} data-testid="app-menu">
         {GEAR}
         {ready && <span className="ll-menu-dot" data-testid="ll-update-ready" />}
       </button>

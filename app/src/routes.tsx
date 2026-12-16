@@ -24,6 +24,7 @@ import { Overview } from "./screens/dashboard/Overview";
 import { Catalogue } from "./screens/Catalogue";
 import { Setup } from "./screens/Setup";
 import { Updates } from "./screens/Updates";
+import { Privacy } from "./screens/Privacy";
 import { ProjectFrame } from "./shell/ProjectHeader";
 
 type Screens = { [N in Route["name"]]: (r: Extract<Route, { name: N }>) => React.ReactNode };
@@ -58,6 +59,7 @@ export const SCREENS: Screens = {
   hosts: () => <Hosts />,
   setup: () => <Setup />,
   updates: (r) => <Updates key={r.action ?? ""} check={r.action === "check"} />,
+  privacy: () => <Privacy />,
   catalogue: () => <Catalogue />,
 };
 

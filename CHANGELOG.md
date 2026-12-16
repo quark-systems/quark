@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Privacy in the app menu: choose how much Quark shares (off, usage, or usage and content) and see the events it
+  recorded. Release builds ask once. At usage the app sends PostHog autocapture with text masked, masked session
+  replay (terminals, transcripts and diffs blocked), heatmaps, web vitals, exceptions and surveys; content shows
+  text. Off, the analytics library isn't loaded.
 - Opt-in telemetry, off by default ([docs](docs/configuration/telemetry.md)). Levels are `off`, `usage` (product
   events and AI usage metadata, no content) and `content`, set with `GET|PATCH /v1/telemetry`. `DO_NOT_TRACK`
   turns it off, `QUARK_TELEMETRY` sets the level, and builds from source send nothing. `quarkd telemetry` and
