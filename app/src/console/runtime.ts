@@ -2,7 +2,7 @@
 // projects and sleeps when idle. Open Quark goes to it; the first time, it is started and the
 // button waits for it. The word "runtime" stays out of what people read here.
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type CloudCluster, type CloudOrg } from "./api";
+import { api, ApiError, type CloudCluster, type CloudOrg } from "./api";
 
 /** The Quark app's address for a person's runtime, optionally at a place in it ("#/new"). */
 export function quarkHref(runtime: string, at = ""): string {
@@ -28,7 +28,10 @@ export function useOpenQuark(org: CloudOrg, me: { id: string; name: string }) {
       setStarting(true);
       if (!rt) {
         // Another tab may have started it since the list was read: that answer means "it exists", so wait for it.
-        await api.createCluster(org.id, `${me.name}'s runtime`).catch(() => {});
+        // Any other refusal ends the wait with Quark Cloud's message, instead of spinning.
+        await api.createCluster(org.id, `${me.name}'s runtime`).catch((e) => {
+          if (!(e instanceof ApiError && e.code === "has_runtime")) throw e;
+        });
       }
       for (let tries = 0; tries < 100 && alive.current; tries++) {
         rt = mine(await api.clusters(org.id), me.id);

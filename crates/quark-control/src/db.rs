@@ -1183,7 +1183,9 @@ impl Db {
     }
 
     /// The project runtimes on the Quark Cluster that `user_id` owns, in the
-    /// orgs they still belong to (in `org_id` only, when given).
+    /// orgs they still belong to (in `org_id` only, when given). A deleted
+    /// runtime is only a soft-deleted row: it doesn't count, so its owner can
+    /// start a new one.
     pub async fn runtimes_of(
         &self,
         user_id: &str,
@@ -1196,6 +1198,7 @@ impl Db {
                 "SELECT d.id FROM data_planes d
                    JOIN memberships m ON m.org_id = d.org_id AND m.user_id = d.created_by
                   WHERE d.created_by = $1 AND d.region = 'cluster'
+                    AND d.status <> 'deleted'
                     AND ($2::TEXT IS NULL OR d.org_id = $2)
                   ORDER BY d.id",
                 &[&user_id, &org_id],
