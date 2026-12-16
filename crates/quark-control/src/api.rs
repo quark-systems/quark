@@ -1503,9 +1503,10 @@ async fn data_plane_action(
     let who = session(&app, &headers)?;
     let role = require_role(&app, &org, &who.sub, Role::Viewer).await?;
     let action = match action.as_str() {
-        "suspend" => crate::clusters::ClusterAction::Suspend,
-        "upgrade" => crate::clusters::ClusterAction::Upgrade,
-        "wake" => crate::clusters::ClusterAction::Wake,
+        "suspend" => Some(crate::clusters::ClusterAction::Suspend),
+        "upgrade" => Some(crate::clusters::ClusterAction::Upgrade),
+        "wake" => Some(crate::clusters::ClusterAction::Wake),
+        "retry" => None,
         _ => return Err(ApiError::not_found("action")),
     };
     let found = app
@@ -1528,6 +1529,24 @@ async fn data_plane_action(
                 "this Cluster isn't on a Quark Cluster that Quark Cloud runs",
             ))
         }
+    };
+    let Some(action) = action else {
+        // `retry`: a Cluster still waiting for its core to register (its core
+        // restarted before it did, and lost its one-time code) is made again
+        // with a new code. A registered one has nothing to retry.
+        let code = secret::token("reg");
+        if found.status != "pending"
+            || !app.db.renew_registration(&dp, &secret::hash(&code)).await?
+        {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "not_pending",
+                "this Cluster isn't waiting to start",
+            ));
+        }
+        let owner = found.created_by.clone().unwrap_or_default();
+        crate::web::provision_cluster(&app, clusters.clone(), &dp, &org, &owner, code);
+        return Ok(StatusCode::ACCEPTED);
     };
     clusters.act(&dp, action).await.map_err(|e| {
         if e.downcast_ref::<crate::clusters::NoRoom>().is_some() {

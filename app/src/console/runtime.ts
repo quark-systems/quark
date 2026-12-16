@@ -14,6 +14,9 @@ export function mine(list: CloudCluster[], me: string): CloudCluster | undefined
   return list.find((c) => c.created_by === me);
 }
 
+/** How long a first start may take before Open Quark asks for it again. */
+const STUCK_MS = 3 * 60_000;
+
 export function useOpenQuark(org: CloudOrg, me: { id: string; name: string }) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,10 +36,17 @@ export function useOpenQuark(org: CloudOrg, me: { id: string; name: string }) {
           if (!(e instanceof ApiError && e.code === "has_runtime")) throw e;
         });
       }
+      let retried = false;
       for (let tries = 0; tries < 100 && alive.current; tries++) {
         rt = mine(await api.clusters(org.id), me.id);
         if (rt?.status === "active") { location.assign(quarkHref(rt.id, at)); return; }
         if (rt?.status === "failed") throw new Error("Quark couldn't start. Try again, or ask an admin to look at Usage.");
+        // Still starting long after a start takes: its first start was lost (it restarted before it was ready), so
+        // Quark Cloud starts it again, once per press.
+        if (rt?.status === "pending" && !retried && Date.now() - Date.parse(rt.created_at) > STUCK_MS) {
+          retried = true;
+          await api.retryCluster(org.id, rt.id).catch(() => {});
+        }
         await new Promise((ok) => setTimeout(ok, 3000));
       }
       if (alive.current) throw new Error("Quark is taking longer than usual to start. Try again in a minute.");
