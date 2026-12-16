@@ -2099,6 +2099,13 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
     }
     assert!(failed, "the failure is recorded");
     assert_eq!(cluster.provisions.load(Ordering::SeqCst), 1);
+    // Undone right after it is marked failed, in the same background task.
+    for _ in 0..100 {
+        if !cluster.deleted.lock().unwrap().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
     assert_eq!(
         cluster.deleted.lock().unwrap().len(),
         1,
