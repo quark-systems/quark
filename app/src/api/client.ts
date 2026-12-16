@@ -280,6 +280,12 @@ export function localReq<T>(method: string, path: string, body?: unknown): Promi
   return reqAt<T>(localDaemonUrl(), method, path, body);
 }
 
+let actionObserver: ((method: string, path: string, ok: boolean) => void) | null = null;
+/** Told of every daemon call `req` makes (product analytics counts the changes). */
+export function observeActions(fn: ((method: string, path: string, ok: boolean) => void) | null) {
+  actionObserver = fn;
+}
+
 async function reqAt<T>(
   base: string,
   method: string,
@@ -299,6 +305,7 @@ async function reqAt<T>(
     },
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
   });
+  actionObserver?.(method, path, r.ok);
   if (r.status === 401) {
     onAuthExpired?.();
   }

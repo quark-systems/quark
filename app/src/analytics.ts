@@ -8,6 +8,7 @@
 // holds. Release builds set VITE_POSTHOG_KEY; a build from source has none and sends nothing.
 import type { PostHog } from "posthog-js";
 import type { TelemetryLevel, TelemetryStatus } from "./api";
+import { observeActions } from "./api/client";
 import { parseRoute, ROUTES } from "./nav";
 
 const KEY: string | undefined = (import.meta.env.VITE_POSTHOG_KEY as string | undefined) || undefined;
@@ -115,3 +116,30 @@ export function track(event: string, properties?: Record<string, string | number
   if (!started || !posthog || level === "off") return;
   posthog.capture(event, properties);
 }
+
+/**
+ * An API path as a pattern: any segment that isn't a short lowercase word (an id, a name, a
+ * number, an encoded value) becomes `:id`, and the query is dropped.
+ * `/v1/projects/prj_1/tasks/tsk_2/messages?x=1` → `/v1/projects/:id/tasks/:id/messages`.
+ */
+export function apiPattern(path: string): string {
+  const bare = path.split(/[?#]/)[0];
+  return bare
+    .split("/")
+    .map((s, i) => (i === 0 || s === "" || /^(v\d+|[a-z][a-z-]{0,23})$/.test(s) ? s : ":id"))
+    .join("/");
+}
+
+/**
+ * One change the person made through the daemon's API (any call but a read), as `app_action`
+ * with the method, route pattern and whether it worked. Shows which features are used, with no
+ * ids, names or bodies.
+ */
+export function apiAction(method: string, path: string, ok: boolean) {
+  if (!started || !posthog || level === "off") return;
+  const m = method.toUpperCase();
+  if (m === "GET" || m === "HEAD" || m === "OPTIONS") return;
+  posthog.capture("app_action", { method: m, route: apiPattern(path), ok });
+}
+
+observeActions(apiAction);

@@ -67,6 +67,7 @@ level in effect in quarkd. Off, the analytics library isn't even loaded.
 | Autocapture (clicks, rage and dead clicks) | On; element text masked, and `aria-label`, `title`, `href`, `value`, `placeholder` left out | On, with text |
 | Session replay | On; all text and inputs masked, terminals, transcripts and diffs blocked | On, with text; password fields masked |
 | Screens viewed | By route pattern (`#/p/:project/work`), never ids or names | Same |
+| Changes made (`app_action`) | Every call the app makes to quarkd other than a read: `method`, `route` (the API path with ids, names and the query replaced, `/v1/projects/:id/tasks/:id/messages`), `ok`. Never the body. | Same |
 | Heatmaps, web vitals, exceptions, surveys, feature flags | On | On |
 
 The first time a release build starts with telemetry off, the app asks once. **Settings**: the

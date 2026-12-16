@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { limitText, shouldAsk } from "./telemetry";
-import { routePattern } from "./analytics";
+import { apiPattern, routePattern } from "./analytics";
 import type { TelemetryStatus } from "./api";
 
 const off: TelemetryStatus = { level: "off", effective: "off", limit: null, host: "https://us.i.posthog.com", install_id: "i" };
@@ -30,5 +30,16 @@ describe("routePattern", () => {
     expect(routePattern("#/p/prj_123/work")).toBe("#/p/:project/work");
     expect(routePattern("#/t/tsk_9")).toBe("#/t/:id");
     expect(routePattern("#/")).toBe("#/");
+  });
+});
+
+describe("apiPattern", () => {
+  it("keeps route words and hides ids, names and the query", () => {
+    expect(apiPattern("/v1/projects/prj_01ab/tasks/tsk_9/messages?x=secret"))
+      .toBe("/v1/projects/:id/tasks/:id/messages");
+    expect(apiPattern("/v1/settings/harness-defaults")).toBe("/v1/settings/harness-defaults");
+    expect(apiPattern("/v1/projects/prj_1/artifacts/bGlicmFyeS9wbGFuLm1k")).toBe("/v1/projects/:id/artifacts/:id");
+    expect(apiPattern("/v1/pull-requests/42/merge")).toBe("/v1/pull-requests/:id/merge");
+    expect(apiPattern("/v1/projects/My%20Plan")).toBe("/v1/projects/:id");
   });
 });
