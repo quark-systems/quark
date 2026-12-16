@@ -3951,6 +3951,8 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     )
     .await;
     let ext = setup["external_id"].as_str().unwrap().to_string();
+    // Roles in Quark's own account are a deployment's choice, off by default.
+    assert!(setup["own_account"].is_null(), "{setup}");
     assert!(ext.starts_with(&format!("quark-{org}-")), "{setup}");
     assert_eq!(
         setup["trust_policy"]["Statement"][0]["Condition"]["StringEquals"]["sts:ExternalId"],

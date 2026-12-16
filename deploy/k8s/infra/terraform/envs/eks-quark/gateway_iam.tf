@@ -68,7 +68,8 @@ data "aws_iam_policy_document" "gateway" {
     }
   }
   # Orgs' AWS accounts (aws_roles.go): an org's role in its own account trusts this role with the external id Quark
-  # Cloud keeps for it (quark-org_...). Never a role in this account.
+  # Cloud keeps for it (quark-org_...). In this account, only roles under /quark-agents/ and only with
+  # allow_own_account_roles (agent_guard.tf); the gateway adds the guard to each such session.
   statement {
     sid = "AssumeOrgRoles"
     # sts:TagSession too: Pod Identity sessions carry transitive session tags, which every AssumeRole passes on.
@@ -80,11 +81,21 @@ data "aws_iam_policy_document" "gateway" {
       values   = ["quark-org_*"]
     }
   }
+  # In this account, only roles an admin tagged as agent roles (and none without allow_own_account_roles): never
+  # Quark's own roles, nor any other role that trusts the account.
   statement {
-    sid       = "NoRolesInThisAccount"
+    sid       = "InThisAccountOnlyAgentRoles"
     effect    = "Deny"
     actions   = ["sts:AssumeRole", "sts:TagSession"]
     resources = ["arn:aws:iam::${local.account_id}:role/*"]
+    dynamic "condition" {
+      for_each = var.allow_own_account_roles ? [1] : []
+      content {
+        test     = "StringNotEquals"
+        variable = "aws:ResourceTag/${local.agent_role_tag}"
+        values   = ["true"]
+      }
+    }
   }
 }
 

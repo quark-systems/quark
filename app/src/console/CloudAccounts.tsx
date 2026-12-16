@@ -19,6 +19,9 @@ export function roleName(arn: string): string {
   const path = arn.split(":role/")[1] ?? arn;
   return path.split("/").pop() || arn;
 }
+/** Whether a role ARN is in `account` under `path` (a role in Quark's own account must be under /quark-agents/). */
+export const arnUnderPath = (typed: string, account: string, path: string) =>
+  typed.trim().startsWith(`arn:aws:iam::${account}:role${path}`);
 export const arnOk = (typed: string) => /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@\/-]+$/.test(typed.trim());
 
 /** One line on a cloud account: "Account …4821 · role QuarkAgents · everyone may use it". */
@@ -193,6 +196,11 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
   const toast = useToast();
   const [name, setName] = useState("");
   const [account, setAccount] = useState("");
+  /** "own": the AWS account Quark Cloud runs in, when the deployment allows it. */
+  const own = setup.own_account ?? null;
+  const [where, setWhere] = useState<"other" | "own">("other");
+  const inOwn = where === "own" && own !== null;
+  const accountTyped = inOwn ? own.account : account;
   const [arn, setArn] = useState("");
   const [check, setCheck] = useState<"idle" | "checking" | "working" | "refused" | "failed">("idle");
   /** Why Quark Cloud would not check this role at all (one in Quark's own account, say), in its words. */
@@ -203,7 +211,7 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
   const asked = useRef(0);
   // The live check: a moment after the ARN stops changing, ask Quark Cloud to assume the role.
   useEffect(() => {
-    if (!arnOk(arn)) { setCheck("idle"); return; }
+    if (!arnOk(arn) || (inOwn && !arnUnderPath(arn, own.account, own.role_path))) { setCheck("idle"); return; }
     const mine = ++asked.current;
     setCheck("checking");
     const t = setTimeout(() => {
@@ -211,37 +219,54 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
         (e) => { if (asked.current !== mine) return; setWhy(e instanceof ApiError && e.status === 400 ? e.message : null); setCheck("failed"); });
     }, 600);
     return () => clearTimeout(t);
-  }, [arn, org.id]);
-  const idWrong = account.trim().length > 0 && !accountOk(account);
-  const arnWrong = arn.trim().length > 0 && !arnOk(arn);
+  }, [arn, org.id, inOwn, own]);
+  const idWrong = !inOwn && account.trim().length > 0 && !accountOk(account);
+  const pathWrong = inOwn && arnOk(arn) && !arnUnderPath(arn, own.account, own.role_path);
+  const arnWrong = arn.trim().length > 0 && (!arnOk(arn) || pathWrong);
+  const tag = own ? Object.entries(own.role_tag).map(([k, v]) => `${k} = ${v}`).join(", ") : "";
 
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="cloud-add-dialog" title="Add an AWS account" keep="Cancel"
       action={name.trim() ? `Add ${name.trim()}` : "Add account"} running="Adding…"
-      canAct={name.trim().length > 0 && accountOk(account) && check === "working" && (everyone || people.length > 0)}
+      canAct={name.trim().length > 0 && accountOk(accountTyped) && !pathWrong && check === "working" && (everyone || people.length > 0)}
       onAction={async () => {
         setRefused(null);
-        try { await api.addCloudAccount(org.id, { name: name.trim(), account: accountDigits(account), role_arn: arn.trim(), everyone, ...(everyone ? {} : { people }) }); }
-        catch (e) { setRefused(accountRefusal(e, account)); return false; }
+        try { await api.addCloudAccount(org.id, { name: name.trim(), account: accountDigits(accountTyped), role_arn: arn.trim(), everyone, ...(everyone ? {} : { people }) }); }
+        catch (e) { setRefused(accountRefusal(e, accountTyped)); return false; }
         await added(name.trim());
       }}>
       <Field label="Name" hint="How people will see it when they pick an account for a project.">
         <TextInput value={name} maxLength={60} placeholder="Acme dev" onChange={(e) => setName(e.target.value)} data-testid="cloud-name" />
       </Field>
-      <Field label="AWS account ID" error={idWrong ? "An AWS account ID is 12 digits." : undefined}>
-        <TextInput value={account} mono inputMode="numeric" placeholder="4418 0932 4821" invalid={idWrong} onChange={(e) => setAccount(e.target.value)} data-testid="cloud-account-id" />
-      </Field>
+      {own && (
+        <Field label="Which AWS account" group>
+          <OptionCards name="which-account" value={where} onChange={(v) => { setWhere(v === "own" ? "own" : "other"); setArn(""); }}
+            options={[{ value: "other", label: "Another AWS account" }, { value: "own", label: `Quark Cloud's own account (${accountTail(own.account)})` }]} />
+        </Field>
+      )}
+      {!inOwn && (
+        <Field label="AWS account ID" error={idWrong ? "An AWS account ID is 12 digits." : undefined}>
+          <TextInput value={account} mono inputMode="numeric" placeholder="4418 0932 4821" invalid={idWrong} onChange={(e) => setAccount(e.target.value)} data-testid="cloud-account-id" />
+        </Field>
+      )}
       <div className="flex flex-col gap-2 rounded-m border border-line bg-surface-1 p-3">
         <b className="font-semibold">Create a role Quark may assume</b>
-        <span className="text-s text-dim">This opens AWS with a template that creates the role and trusts only {org.name} on Quark Cloud. You choose its permissions there.</span>
+        {inOwn ? (
+          <span className="text-s text-dim" data-testid="cloud-own-help">
+            Create it under <span className="font-mono">{own.role_path}</span>, tag it <span className="font-mono">{tag}</span>, and give it the permissions your projects need.
+            Quark adds its own guard to every session, so agents can use anything the role allows except Quark Cloud itself.
+          </span>
+        ) : (
+          <span className="text-s text-dim">This opens AWS with a template that creates the role and trusts only {org.name} on Quark Cloud. You choose its permissions there.</span>
+        )}
         <span className="flex flex-wrap items-center gap-2">
           <ButtonLink href={setup.create_role_url} target="_blank" rel="noreferrer" data-testid="cloud-create-role">Open AWS to create the role<Icon name="open" size={12} /></ButtonLink>
           <span className="text-s text-dim">or</span>
           <Button kind="quiet" onClick={() => void copyPolicy(setup, toast)} data-testid="cloud-copy-policy">copy the trust policy</Button>
         </span>
       </div>
-      <Field label="Role ARN" error={arnWrong ? "A role ARN looks like arn:aws:iam::441809324821:role/QuarkAgents." : undefined}>
-        <TextInput value={arn} mono placeholder="arn:aws:iam::441809324821:role/QuarkAgents" invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
+      <Field label="Role ARN" error={pathWrong && own ? `In Quark Cloud's own account the role must be under ${own.role_path}.` : arnWrong ? "A role ARN looks like arn:aws:iam::441809324821:role/QuarkAgents." : undefined}>
+        <TextInput value={arn} mono placeholder={inOwn ? `arn:aws:iam::${own.account}:role${own.role_path}Agents` : "arn:aws:iam::441809324821:role/QuarkAgents"} invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
           onChange={(e) => { setArn(e.target.value); setRefused(null); }} data-testid="cloud-arn" />
         <span className="min-h-5 text-s" role="status" data-testid="cloud-check">
           {check === "checking" && <Spinner label="Checking that Quark can assume this role" />}

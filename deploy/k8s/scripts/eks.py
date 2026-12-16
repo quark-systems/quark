@@ -512,6 +512,7 @@ def deploy(inst: Instance) -> None:
         "EKS_LEDGER_TABLE": tables["ledger"],
         "EKS_REALTIME_TABLE": tables["realtime"],
         "EKS_SEALED_KMS_KEY": o["sealed_kms_key_arn"],
+        "EKS_AGENT_GUARD_POLICY_ARN": o.get("agent_guard_policy_arn") or "",
         "EKS_WORKSPACE_CAP": str(int(o["worker_max_nodes"]) * ACTORS_PER_WORKER),
         "EKS_ECR_REGISTRY": o["ecr_registry"],
         "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
@@ -568,6 +569,7 @@ def deploy(inst: Instance) -> None:
         "EKS_DATABASE_NAME": db["dbname"],
         "EKS_DATABASE_USER": db["username"],
         "EKS_ORG_ROLES_PRINCIPAL": o["org_roles_principal_arn"],
+        "EKS_AWS_OWN_ACCOUNT_ROLES": "true" if o.get("agent_guard_policy_arn") else "false",
     })  # fmt: skip
     docs = [d for d in yaml.safe_load_all(text) if d]
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])

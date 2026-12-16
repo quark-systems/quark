@@ -145,6 +145,9 @@ spec:
             # Orgs' AWS accounts trust this role: the gateway's own (terraform output org_roles_principal_arn).
             - name: QUARK_CONTROL_AWS_PRINCIPAL
               value: EKS_ORG_ROLES_PRINCIPAL
+            # Org admins may add roles under /quark-agents/ in this account (terraform allow_own_account_roles).
+            - name: QUARK_CONTROL_AWS_OWN_ACCOUNT_ROLES
+              value: "EKS_AWS_OWN_ACCOUNT_ROLES"
             # Product telemetry (docs/configuration/telemetry.md): the PostHog project key and host from the
             # instance's telemetry.env (scripts/eks.py). No key: telemetry is off and nothing about it is shown.
             - name: POSTHOG_KEY

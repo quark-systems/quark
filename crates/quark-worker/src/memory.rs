@@ -191,11 +191,11 @@ mod tests {
                 "gates",
                 "Run the gates on the committed head.\nNot the tree.",
             ),
-            ("aws", "Use the apptio-dse profile."),
+            ("aws", "Use the dev-sandbox profile."),
         ]);
         assert_eq!(
             index(&m, MAX_INDEX_BYTES),
-            "- `aws`: Use the apptio-dse profile.\n- `gates`: Run the gates on the committed head.\n"
+            "- `aws`: Use the dev-sandbox profile.\n- `gates`: Run the gates on the committed head.\n"
         );
     }
 
@@ -213,12 +213,12 @@ mod tests {
 
     #[test]
     fn counts_what_was_shown_and_found() {
-        let m = mems(&[("gates", "Run the gates."), ("aws", "Profile apptio-dse.")]);
+        let m = mems(&[("gates", "Run the gates."), ("aws", "Profile dev-sandbox.")]);
         assert_eq!(shown(&index(&m, MAX_INDEX_BYTES)), 2);
         assert_eq!(shown("- `a`: x\n- …and 3 more; call\n## rule\n"), 2);
         assert_eq!(found(&m, Some("gates"), None), 1);
         assert_eq!(found(&m, Some("nope"), None), 0);
-        assert_eq!(found(&m, None, Some("APPTIO")), 1);
+        assert_eq!(found(&m, None, Some("SANDBOX")), 1);
         assert_eq!(found(&m, None, None), 2);
     }
 
@@ -234,13 +234,13 @@ mod tests {
     fn recall_by_key_by_query_and_whole() {
         let m = mems(&[
             ("gates", "Run the gates.\nAlways."),
-            ("aws", "Profile apptio-dse."),
+            ("aws", "Profile dev-sandbox."),
         ]);
         assert_eq!(recall(&m, Some("gates"), None), "Run the gates.\nAlways.");
         assert!(recall(&m, Some("nope"), None).starts_with("No memory is named `nope`"));
         assert_eq!(
-            recall(&m, None, Some("APPTIO")),
-            "## aws\n\nProfile apptio-dse."
+            recall(&m, None, Some("SANDBOX")),
+            "## aws\n\nProfile dev-sandbox."
         );
         assert!(recall(&m, None, Some("zzz")).starts_with("No memory mentions"));
         assert_eq!(recall(&m, None, None), index(&m, MAX_RECALL_BYTES));

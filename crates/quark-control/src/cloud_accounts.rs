@@ -25,9 +25,7 @@ fn rfc(t: time::OffsetDateTime) -> Option<String> {
         .ok()
 }
 
-/// Whether `role_arn` is in the Quark Cluster's own AWS account. Such a role
-/// may trust that account without an external id, so the org's external id
-/// wouldn't keep one org from using it: no org adds one.
+/// Whether `role_arn` is in the Quark Cluster's own AWS account.
 fn in_own_account(principal: &str, role_arn: &str) -> bool {
     let own = principal
         .strip_prefix("arn:aws:iam::")
@@ -36,12 +34,42 @@ fn in_own_account(principal: &str, role_arn: &str) -> bool {
     own.is_some() && own == role_account(role_arn)
 }
 
-fn own_account() -> ApiError {
-    ApiError::new(
-        StatusCode::BAD_REQUEST,
-        "own_account",
-        "role_arn: a role in your org's AWS account, not in Quark's",
-    )
+/// Where roles in the Quark Cluster's own account live; the edge assumes no
+/// other role there (deploy/k8s/infra/terraform/envs/eks-quark/agent_guard.tf).
+pub const AGENT_ROLE_PATH: &str = "/quark-agents/";
+/// The tag such a role carries, which the edge's IAM requires.
+pub const AGENT_ROLE_TAG: &str = "QuarkAgentRole";
+
+/// Whether an org may use `role_arn`, failing closed:
+/// - a role in another account: yes; the org's trust policy and external id
+///   guard it;
+/// - one in the Quark Cluster's own account, unless the deployment allows
+///   that: no, agents would work next to Quark's own resources;
+/// - one there outside /quark-agents/: no, those are Quark's own roles and
+///   the account's;
+/// - an agent role there: yes; the edge adds its guard to every session.
+fn role_allowed(principal: &str, own_account_roles: bool, role_arn: &str) -> ApiResult<()> {
+    if !in_own_account(principal, role_arn) {
+        return Ok(());
+    }
+    if !own_account_roles {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "own_account",
+            "role_arn: a role in your org's AWS account, not in Quark's",
+        ));
+    }
+    let path_ok = role_arn
+        .split_once(":role")
+        .is_some_and(|(_, name)| name.starts_with(AGENT_ROLE_PATH));
+    if !path_ok {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "agent_path",
+            format!("role_arn: a role in Quark's own AWS account must be under {AGENT_ROLE_PATH}"),
+        ));
+    }
+    Ok(())
 }
 
 /// An AWS role ARN, and the account it is in.
@@ -108,9 +136,18 @@ pub async fn aws_setup(
         .and_then(|c| c.aws_principal())
         .ok_or_else(no_aws)?;
     let external_id = app.db.org_external_id(&org).await?;
+    // The Quark Cluster's own account, when its admins may add roles there.
+    let own = app
+        .clusters
+        .as_ref()
+        .is_some_and(|c| c.aws_own_account_roles())
+        .then(|| principal.strip_prefix("arn:aws:iam::")?.split_once(':').map(|(a, _)| a))
+        .flatten()
+        .map(|account| json!({"account": account, "role_path": AGENT_ROLE_PATH, "role_tag": {AGENT_ROLE_TAG: "true"}}));
     Ok(Json(json!({
         "principal": principal,
         "external_id": external_id,
+        "own_account": own,
         "trust_policy": {
             "Version": "2012-10-17",
             // Two statements: the Quark Cluster's own AWS identity (EKS Pod
@@ -166,9 +203,7 @@ async fn check_role(app: &App, org: &str, role_arn: &str) -> ApiResult<bool> {
     let Some(principal) = clusters.aws_principal() else {
         return Err(no_aws());
     };
-    if in_own_account(&principal, role_arn) {
-        return Err(own_account());
-    }
+    role_allowed(&principal, clusters.aws_own_account_roles(), role_arn)?;
     let external_id = app.db.org_external_id(org).await?;
     match clusters
         .assume_role(role_arn, &external_id, "quark-check")
@@ -441,7 +476,13 @@ pub async fn core_credentials(
         return Err(forbidden());
     }
     let clusters = app.clusters.as_ref().ok_or_else(no_aws)?;
-    if in_own_account(&clusters.aws_principal().unwrap_or_default(), &a.role_arn) {
+    if role_allowed(
+        &clusters.aws_principal().unwrap_or_default(),
+        clusters.aws_own_account_roles(),
+        &a.role_arn,
+    )
+    .is_err()
+    {
         return Err(forbidden());
     }
     let login = app
@@ -487,7 +528,26 @@ pub async fn core_credentials(
 
 #[cfg(test)]
 mod tests {
-    use super::{account_id, role_account};
+    use super::{account_id, role_account, role_allowed};
+
+    #[test]
+    fn roles_in_quarks_own_account_only_under_the_agent_path_and_when_allowed() {
+        let p = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
+        let other = "arn:aws:iam::441809324821:role/QuarkAgents";
+        let agent = "arn:aws:iam::022707028066:role/quark-agents/data";
+        let quarks = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
+        let admin = "arn:aws:iam::022707028066:role/OrganizationAccountAccessRole";
+        let tucked = "arn:aws:iam::022707028066:role/x/quark-agents/data";
+        // Off: only other accounts.
+        assert!(role_allowed(p, false, other).is_ok());
+        assert!(role_allowed(p, false, agent).is_err());
+        // On: other accounts, and agent roles here.
+        assert!(role_allowed(p, true, other).is_ok());
+        assert!(role_allowed(p, true, agent).is_ok());
+        for r in [quarks, admin, tucked] {
+            assert!(role_allowed(p, true, r).is_err(), "{r}");
+        }
+    }
 
     #[test]
     fn roles_and_accounts_are_read_as_typed() {

@@ -308,6 +308,12 @@ func main() {
 		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.ghTokens = &awsTokenStore{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.roles = stsRoles{sts: sts.NewFromConfig(cfg)}
+		own, err := ownAccountFromGuard(os.Getenv("AWS_AGENT_GUARD_POLICY_ARN"))
+		if err != nil {
+			slog.Error("agent guard", "err", err)
+			os.Exit(2)
+		}
+		cl.own = own
 		cl.active = idleStore
 		cl.githubEgress = os.Getenv("CLUSTER_GITHUB_EGRESS") == "1"
 		hosts, err1 := strconv.Atoi(env("CLUSTER_WORKER_HOSTS", "1"))
