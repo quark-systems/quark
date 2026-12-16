@@ -361,6 +361,101 @@ pub fn decision_answered(waited_s: Option<f64>) -> Event {
     )
 }
 
+fn opt<T: Into<Value>>(v: Option<T>) -> Value {
+    v.map(Into::into).unwrap_or(Value::Null)
+}
+
+/// A Project was created. No name, path or repository.
+pub fn project_created(repos: usize) -> Event {
+    Event::usage("project_created", props([("repos", repos.into())]))
+}
+
+/// A Project's coordinator was launched.
+pub fn coordinator_started(project_id: &str, harness: &str, resumed: bool) -> Event {
+    Event::usage(
+        "coordinator_started",
+        props([
+            ("project_id", project_id.into()),
+            ("harness", harness.into()),
+            ("resumed", resumed.into()),
+        ]),
+    )
+}
+
+/// Quark began tracking a pull request an agent opened. `opened_by` is
+/// `worker` or `coordinator`. No title, repository or number.
+pub fn pr_opened(project_id: &str, provider: &str, opened_by: &str) -> Event {
+    Event::usage(
+        "pr_opened",
+        props([
+            ("project_id", project_id.into()),
+            ("provider", provider.into()),
+            ("opened_by", opened_by.into()),
+        ]),
+    )
+}
+
+/// What is known of a pull request when it merges or closes.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PrEnd<'a> {
+    pub project_id: &'a str,
+    pub provider: &'a str,
+    /// `merged` or `closed`.
+    pub state: &'a str,
+    pub open_s: Option<f64>,
+    pub additions: Option<u64>,
+    pub deletions: Option<u64>,
+    pub changed_files: Option<u64>,
+    /// Opened by a worker (a task), rather than a coordinator or a person.
+    pub by_worker: bool,
+}
+
+/// A tracked pull request merged or closed.
+pub fn pr_finished(p: &PrEnd<'_>) -> Event {
+    Event::usage(
+        "pr_finished",
+        props([
+            ("project_id", p.project_id.into()),
+            ("provider", p.provider.into()),
+            ("state", p.state.into()),
+            ("open_s", opt(p.open_s)),
+            ("lines_added", opt(p.additions)),
+            ("lines_removed", opt(p.deletions)),
+            ("changed_files", opt(p.changed_files)),
+            ("by_worker", p.by_worker.into()),
+        ]),
+    )
+}
+
+/// An agent account was added, changed, enabled, disabled or removed.
+/// `change` is the `account.changed` change; no account name or key.
+pub fn account_changed(change: &str) -> Event {
+    Event::usage("account_changed", props([("change", change.into())]))
+}
+
+/// An artifact was published to a Project's library. No title or path.
+pub fn artifact_published(project_id: &str) -> Event {
+    Event::usage(
+        "artifact_published",
+        props([("project_id", project_id.into())]),
+    )
+}
+
+/// A worker stopped making progress. `action` is what Quark did:
+/// `nudged`, `coordinator_woken`, `dialog` (a prompt on its screen) or
+/// `sign_in_refused` (marked unhealthy).
+pub fn worker_stalled(task_id: &str, project_id: &str, action: &str, idle_s: Option<f64>) -> Event {
+    Event::usage(
+        "worker_stalled",
+        props([
+            ("$ai_trace_id", task_id.into()),
+            ("project_id", project_id.into()),
+            ("action", action.into()),
+            ("idle_s", opt(idle_s)),
+        ]),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

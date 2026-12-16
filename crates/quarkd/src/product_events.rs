@@ -5,7 +5,10 @@
 //! titles, notes, questions or answers.
 
 use quark_systems::{Event, EventType, Task, TaskState};
-use quark_telemetry::events::{decision_answered, task_dispatched, worker_finished, Worker};
+use quark_telemetry::events::{
+    account_changed, artifact_published, decision_answered, task_dispatched, worker_finished,
+    Worker,
+};
 
 /// Looks at one committed event.
 pub fn observe(event: &Event) {
@@ -40,6 +43,16 @@ pub fn observe(event: &Event) {
                 .zip(at("answered_at"))
                 .and_then(|(a, b)| seconds_between(&a, &b));
             quark_telemetry::capture(decision_answered(waited));
+        }
+        EventType::AccountChanged => {
+            if let Some(change) = event.payload.get("change").and_then(|v| v.as_str()) {
+                quark_telemetry::capture(account_changed(change));
+            }
+        }
+        EventType::ArtifactPublished => {
+            if let Some(project) = &event.project_id {
+                quark_telemetry::capture(artifact_published(project));
+            }
         }
         _ => {}
     }
@@ -122,5 +135,37 @@ mod tests {
         assert_eq!(finished.properties["duration_s"], 600.0);
         let all = serde_json::to_string(&mine).unwrap();
         assert!(!all.contains("Secret") && !all.contains("secret"));
+    }
+
+    #[tokio::test]
+    async fn artifacts_and_account_changes_carry_no_names() {
+        let t = crate::test_telemetry();
+        let ev = |event_type, project_id: Option<&str>, payload| Event {
+            seq: 1,
+            project_id: project_id.map(str::to_owned),
+            event_type,
+            ts: "2026-12-16T00:10:00Z".into(),
+            payload,
+        };
+        observe(&ev(
+            EventType::ArtifactPublished,
+            Some("prj_art"),
+            json!({ "path": "library/secret-plan.md", "title": "Secret plan" }),
+        ));
+        observe(&ev(
+            EventType::AccountChanged,
+            None,
+            json!({ "account_id": "acc_secret", "change": "created" }),
+        ));
+        let r = t.recent(500);
+        let art = r
+            .iter()
+            .find(|e| e.event == "artifact_published" && e.properties["project_id"] == "prj_art")
+            .unwrap();
+        assert!(!serde_json::to_string(art).unwrap().contains("ecret"));
+        assert!(r
+            .iter()
+            .any(|e| e.event == "account_changed" && e.properties["change"] == "created"));
+        assert!(!serde_json::to_string(&r).unwrap().contains("acc_secret"));
     }
 }

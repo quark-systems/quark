@@ -295,6 +295,11 @@ impl Store {
                                 now_rfc3339()
                             ],
                         )?;
+                        quark_telemetry::capture(quark_telemetry::events::pr_opened(
+                            &project_id,
+                            r.provider,
+                            "worker",
+                        ));
                         emit_pr(tx, events, &id)?;
                     }
                 }
@@ -322,7 +327,7 @@ impl Store {
     /// `check.updated` and `review.updated` for each check and review that
     /// appeared or changed, then `pr.updated` when anything changed.
     pub fn apply_forge_pr(&self, id: &str, pr: &ForgePr) -> Result<PullRequest> {
-        self.write(|tx, events| {
+        let (new, ended) = self.write(|tx, events| {
             let old = get_pr(tx, id)?;
             let checks_state = pr.checks_state();
             tx.execute(
@@ -477,8 +482,13 @@ impl Store {
                     serde_json::to_value(&new)?,
                 )?;
             }
-            Ok(new)
-        })
+            let ended = new.state.is_final() && !old.state.is_final();
+            Ok((new, ended))
+        })?;
+        if ended {
+            quark_telemetry::capture(pr_finished(&new));
+        }
+        Ok(new)
     }
 
     /// Records why reading a pull request failed. Emits `pr.updated` only
@@ -1115,6 +1125,11 @@ fn record_coordinator_pr(
             now_rfc3339()
         ],
     )?;
+    quark_telemetry::capture(quark_telemetry::events::pr_opened(
+        project_id,
+        r.provider,
+        "coordinator",
+    ));
     emit_pr(tx, events, &id)
 }
 
@@ -1140,6 +1155,30 @@ fn emit_pr(tx: &Transaction, events: &mut Vec<quark_systems::Event>, id: &str) -
         EventType::PrUpdated,
         serde_json::to_value(&pr)?,
     )
+}
+
+/// `pr_finished` for a pull request that just merged or closed.
+fn pr_finished(pr: &PullRequest) -> quark_telemetry::Event {
+    use time::format_description::well_known::Rfc3339;
+    let at = |v: &Option<String>| {
+        v.as_deref()
+            .and_then(|s| time::OffsetDateTime::parse(s, &Rfc3339).ok())
+    };
+    let end = at(&pr.merged_at).or_else(|| at(&pr.closed_at));
+    let open_s = at(&pr.opened_at)
+        .zip(end)
+        .map(|(a, b)| (b - a).as_seconds_f64())
+        .filter(|s| *s >= 0.0);
+    quark_telemetry::events::pr_finished(&quark_telemetry::events::PrEnd {
+        project_id: &pr.project_id,
+        provider: &pr.provider,
+        state: pr.state.as_str(),
+        open_s,
+        additions: pr.additions,
+        deletions: pr.deletions,
+        changed_files: pr.changed_files,
+        by_worker: pr.task_id.is_some(),
+    })
 }
 
 fn same_apart_from_sync_time(a: &PullRequest, b: &PullRequest) -> bool {
@@ -1743,6 +1782,29 @@ mod tests {
         let needing = store.needing_worker().unwrap();
         assert_eq!(needing.len(), 1);
         assert_eq!(needing[0].pull_request.reviews.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_merge_is_reported_once_with_no_title() {
+        let t = crate::test_telemetry();
+        let (store, project) = store_with_pr();
+        let id = store.ensure_pull_requests().unwrap()[0].id.clone();
+        store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        store.apply_forge_pr(&id, &merged_pr()).unwrap();
+        let mine: Vec<_> = t
+            .recent(500)
+            .into_iter()
+            .filter(|e| {
+                e.properties
+                    .get("project_id")
+                    .is_some_and(|v| v == &project)
+            })
+            .collect();
+        assert_eq!(mine.iter().filter(|e| e.event == "pr_opened").count(), 1);
+        let ended: Vec<_> = mine.iter().filter(|e| e.event == "pr_finished").collect();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].properties["state"], "merged");
+        assert_eq!(ended[0].properties["by_worker"], true);
     }
 
     fn merged_pr() -> ForgePr {

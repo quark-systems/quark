@@ -642,7 +642,13 @@ impl Projector {
         };
         match res {
             Ok(true) if error.is_some() => {
-                tracing::warn!(project = %ws.project_id, task = %engine_id, "worker's agent sign-in was refused; marked unhealthy")
+                tracing::warn!(project = %ws.project_id, task = %engine_id, "worker's agent sign-in was refused; marked unhealthy");
+                quark_telemetry::capture(quark_telemetry::events::worker_stalled(
+                    engine_id,
+                    &ws.project_id,
+                    "sign_in_refused",
+                    None,
+                ))
             }
             Ok(true) => {
                 tracing::info!(project = %ws.project_id, task = %engine_id, "worker is working again; marked healthy")
