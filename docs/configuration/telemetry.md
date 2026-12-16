@@ -35,6 +35,17 @@ client IP addresses.
 | `$ai_trace` | usage | Closes a worker's trace when it finishes: `$ai_trace_id` (task id), `$ai_session_id`, `$ai_latency` (seconds), `$ai_is_error` (failed), `end_state`, `harness`, `model` |
 | `$ai_span` | usage | One tool call from the worker's or coordinator's transcript: `$ai_trace_id`, `$ai_span_name` (tool kind: `read`, `edit`, `write`, `shell`, `search`, `web`, `agent`, `plan`, `other`), `tool` (the harness's tool name; any MCP tool is just `mcp`), `$ai_is_error`, `$ai_latency`, `lines_added`, `lines_removed`. Never the tool's input or output at this level. |
 | `$ai_generation` | usage | One model's share of one agent turn, for PostHog LLM analytics: `$ai_trace_id` (the task's id, or `coordinator:<project id>`), `$ai_session_id` (project id), `$ai_span_name` (`worker` or `coordinator`), `$ai_model`, `$ai_provider`, `$ai_input_tokens` (not from the cache), `$ai_output_tokens`, `$ai_cache_read_input_tokens`, `$ai_cache_creation_input_tokens`, `$ai_total_cost_usd` (the harness's figure, else credits at their price, else API list price), `harness`, `calls`, `credits`, `credit_unit`, `context_percent`, `turn_started_at`. Never `$ai_input` or `$ai_output_choices` at this level. |
+| `$ai_span` (prompt, reply) | content | One person's prompt (`$ai_span_name` `prompt`, text in `$ai_input_state`) or agent reply (`reply`, text in `$ai_output_state`) from the transcript, in the same trace as its tool calls. |
+
+At `content`, each tool-call `$ai_span` also carries the tool's input in
+`$ai_input_state` and its output in `$ai_output_state`. All text sent at this
+level first passes through a secret scrubber: private keys, API keys and
+tokens (`sk-`, GitHub, AWS, Slack, PostHog, Google, GitLab), JWTs, `Bearer`
+and `Basic` credentials, passwords in URLs, and the values of variables whose
+names contain `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, `ACCESS_KEY`,
+`PRIVATE_KEY`, `CREDENTIAL` or `AUTH` become `[redacted]`. Each text is cut to
+8,000 characters. The scrubber catches common shapes, not every secret, which
+is why `content` is its own choice.
 
 Every event also carries `$lib` (`quarkd`), `$lib_version`, `os`, `arch` and
 `telemetry_level`.

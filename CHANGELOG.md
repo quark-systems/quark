@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Telemetry's `content` level: tool spans carry the tool's input and output, and prompts and replies are sent as
+  spans in the same trace, all passed through a secret scrubber and cut to 8,000 characters. Below `content` no text
+  is sent.
 - With telemetry on, each tool call in a worker's or coordinator's transcript is sent as a PostHog `$ai_span` (kind,
   tool name, error, timing, lines changed), a finished worker closes its trace with `$ai_trace`, and
   `task_dispatched`, `worker_finished` and `decision_answered` product events are sent. No titles, notes or text.
