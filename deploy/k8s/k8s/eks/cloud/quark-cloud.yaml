@@ -19,7 +19,8 @@ spec:
   podSelector: {}
   policyTypes: [Ingress]
 ---
-# Only the gateway (the front door, and Clusters' calls) and the credential provider (installation tokens) call it.
+# Only the gateway (the front door, and Clusters' calls), the credential provider (installation tokens) and cores
+# (through Substrate's egress proxy) call it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -40,6 +41,16 @@ spec:
               - key: app
                 operator: In
                 values: [workspace-gateway, github-credential-provider]
+      ports:
+        - port: 8080
+    # Cores register and heartbeat; their traffic leaves through Substrate's egress proxy.
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ate-system
+          podSelector:
+            matchLabels:
+              app: atenet-egress
       ports:
         - port: 8080
 ---
