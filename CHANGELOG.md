@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- With telemetry on, every agent turn Quark reads (workers and coordinators, every harness) is sent as a PostHog
+  `$ai_generation`: model, provider, tokens, cache tokens and cost, grouped by task into traces. No prompts or output.
 - Privacy in the app menu: choose how much Quark shares (off, usage, or usage and content) and see the events it
   recorded. Release builds ask once. At usage the app sends PostHog autocapture with text masked, masked session
   replay (terminals, transcripts and diffs blocked), heatmaps, web vitals, exceptions and surveys; content shows

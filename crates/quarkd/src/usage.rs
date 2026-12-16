@@ -258,6 +258,7 @@ impl UsageIngest {
         }
         let value = serde_json::to_string(&logs)?;
         self.log.append_batch(events, Some((name, value))).await?;
+        report_generations(project, task.as_ref(), agent, &turns);
         Ok((turns.len(), latest))
     }
 
@@ -410,6 +411,57 @@ fn read_new(
     Ok((logs, turns))
 }
 
+/// Each new turn's models as PostHog `$ai_generation` events, when telemetry
+/// is on (docs/configuration/telemetry.md). Metadata only.
+fn report_generations(
+    project: &ProjectId,
+    task: Option<&TaskId>,
+    agent: Agent,
+    turns: &[(impl AsRef<str>, TurnUsage)],
+) {
+    if quark_telemetry::global().is_none() {
+        return;
+    }
+    let trace = match task {
+        Some(t) => t.to_string(),
+        None => format!("coordinator:{project}"),
+    };
+    let project = project.to_string();
+    let agent = match agent {
+        Agent::Worker => "worker",
+        Agent::Coordinator => "coordinator",
+    };
+    for (harness, turn) in turns {
+        let turn_id = if turn.continued {
+            format!("{}+", turn.id)
+        } else {
+            turn.id.clone()
+        };
+        for m in &turn.models {
+            quark_telemetry::capture(quark_telemetry::events::ai_generation(
+                &quark_telemetry::events::Generation {
+                    trace_id: &trace,
+                    project_id: &project,
+                    turn_id: &turn_id,
+                    agent,
+                    harness: harness.as_ref(),
+                    model: &m.model,
+                    input_fresh: m.input.saturating_sub(m.cache_read + m.cache_write),
+                    output: m.output,
+                    cache_read: m.cache_read,
+                    cache_write: m.cache_write,
+                    calls: m.calls,
+                    cost_usd: crate::spend::cost(m),
+                    credits: m.credits,
+                    credit_unit: m.credit_unit.as_deref(),
+                    context_percent: turn.context_percent,
+                    started_at: turn.at.as_deref(),
+                },
+            ));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -451,6 +503,50 @@ mod tests {
         let dir = claude.join("projects").join(slug);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[tokio::test]
+    async fn turns_become_ai_generations_when_telemetry_is_on() {
+        let home = tempfile::tempdir().unwrap();
+        let config = quark_telemetry::Config {
+            key: None,
+            host: quark_telemetry::DEFAULT_HOST.into(),
+            ceiling: None,
+            lib: "quarkd".into(),
+            version: "test".into(),
+        };
+        let t = quark_telemetry::init(home.path(), config, quark_systems::TelemetryLevel::Usage)
+            .unwrap();
+        let turn = TurnUsage {
+            id: "u1".into(),
+            at: Some("2026-12-16T00:00:00Z".into()),
+            continued: false,
+            models: vec![ModelUsage {
+                model: "claude-sonnet-5-5".into(),
+                input: 1_000,
+                output: 200,
+                cache_read: 600,
+                cache_write: 100,
+                calls: 3,
+                ..Default::default()
+            }],
+            context: None,
+            context_percent: None,
+        };
+        let project: ProjectId = "prj_t".into();
+        let task: TaskId = "tsk_t".into();
+        report_generations(&project, Some(&task), Agent::Worker, &[("claude", turn)]);
+        let got: Vec<_> = t
+            .recent(50)
+            .into_iter()
+            .filter(|e| e.event == "$ai_generation" && e.properties["$ai_trace_id"] == "tsk_t")
+            .collect();
+        assert_eq!(got.len(), 1);
+        let p = &got[0].properties;
+        assert_eq!(p["$ai_input_tokens"], 300);
+        assert_eq!(p["$ai_session_id"], "prj_t");
+        assert_eq!(p["$ai_provider"], "anthropic");
+        assert!(p["$ai_total_cost_usd"].as_f64().unwrap() > 0.0);
     }
 
     #[tokio::test]
