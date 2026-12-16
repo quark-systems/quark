@@ -48,8 +48,7 @@ spec:
     sysctl --system
 
     --BOUNDARY--
-  tags:
-    Name: EKS_CLUSTER-gvisor
+  tags: EKS_TAGS_JSON # the deployment's tags (terraform output tags) plus Name; nodes, volumes and ENIs get them
 ---
 apiVersion: karpenter.sh/v1
 kind: NodePool

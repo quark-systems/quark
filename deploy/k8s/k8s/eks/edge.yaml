@@ -28,8 +28,8 @@ spec:
           # Only CloudFront may connect (edge.tf); the controller adds the rules from it to the Envoy pods.
           service.beta.kubernetes.io/aws-load-balancer-security-groups: EKS_EDGE_SG
           service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules: "true"
-          # Terraform (edge.tf) finds the NLB by this tag for the origin record.
-          service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: quark/edge=EKS_CLUSTER
+          # Terraform (edge.tf) finds the NLB by quark/edge for the origin record; the rest are the deployment's tags.
+          service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: quark/edge=EKS_CLUSTER,EKS_TAGS_CSV
 ---
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass

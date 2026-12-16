@@ -131,3 +131,9 @@ output "rds_security_group_id" {
 output "aws_profile" {
   value = var.aws_profile
 }
+
+# Tags on everything this deployment owns, including what Terraform doesn't create (Karpenter nodes, the NLB,
+# secrets and the state bucket scripts/eks.py makes).
+output "tags" {
+  value = local.tags
+}

@@ -117,6 +117,16 @@ class Instance:
         return ["--profile", self.profile, "--region", self.region]
 
 
+def tfvars_tags(text: str, cluster: str) -> dict[str, str]:
+    """The tags Terraform puts on everything (versions.tf locals.tags), from the tfvars, for what eks.py makes before
+    `terraform output tags` exists: Project, Owner, ManagedBy, Stack and the extra_tags block."""
+    tags = {"Project": "quark", "Owner": hcl_strings(text).get("owner", "quark"), "ManagedBy": "terraform",
+            "Stack": cluster}  # fmt: skip
+    if m := re.search(r"^\s*extra_tags\s*=\s*\{(.*?)\}", text, re.MULTILINE | re.DOTALL):
+        tags |= dict(re.findall(r'^\s*"?([\w.:/+=@-]+)"?\s*=\s*"([^"]*)"', m[1], re.MULTILINE))
+    return tags
+
+
 def hcl_strings(text: str) -> dict[str, str]:
     """Top-level `key = "value"` lines of a tfvars file (enough for the few this script reads)."""
     return dict(re.findall(r'^\s*([a-z_]+)\s*=\s*"([^"]*)"', text, re.MULTILINE))
@@ -134,6 +144,11 @@ def run(cmd: list[str], *, capture: bool = False, stdin: str | None = None, cwd:
 
 def apply_docs(inst: Instance, docs: list[dict]) -> None:
     run(inst.kc("apply", "-f", "-"), stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": docs}))
+
+
+def tags_csv(tags: dict[str, str]) -> str:
+    """k=v,k=v, as the AWS LB controller's additional-resource-tags annotation takes them."""
+    return ",".join(f"{k}={v}" for k, v in tags.items())
 
 
 def fill(text: str, values: dict[str, str]) -> str:
@@ -172,6 +187,10 @@ def state_bucket(inst: Instance) -> None:
         PublicAccessBlockConfiguration={k: True for k in (
             "BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")},
     )  # fmt: skip
+    tags = tfvars_tags(inst.tfvars.read_text(), inst.cluster) | {"ManagedBy": "eks.py"}
+    s3.put_bucket_tagging(
+        Bucket=bucket, Tagging={"TagSet": [{"Key": k, "Value": v} for k, v in tags.items()]}
+    )
 
 
 def tf_init(inst: Instance) -> None:
@@ -217,6 +236,7 @@ def karpenter(inst: Instance) -> None:
             "EKS_WORKER_DIRTY_BYTES": str(o["worker_dirty_bytes"]),
             "EKS_WORKER_INSTANCE_TYPES": json.dumps(types),
             "EKS_WORKER_CPU_LIMIT": str(int(o["worker_max_nodes"]) * 16),
+            "EKS_TAGS_JSON": json.dumps(o["tags"] | {"Name": f"{inst.cluster}-gvisor"}),
         },
     )
     apply_docs(inst, [d for d in yaml.safe_load_all(text) if d])
@@ -229,6 +249,7 @@ def edge(inst: Instance) -> None:
          "eks/aws-load-balancer-controller", "--version", LBC_VERSION, "-n", "kube-system",
          "-f", str(ROOT / "k8s/platform/edge/aws-load-balancer-controller.values.yaml"),
          "--set", f"clusterName={inst.cluster}", "--set", f"region={inst.region}", "--set", f"vpcId={o['vpc_id']}",
+         "--set-json", f"defaultTags={json.dumps(o['tags'])}",  # on every load balancer and group it makes
          "--wait"])  # fmt: skip
     run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "eg", "oci://docker.io/envoyproxy/gateway-helm",
          "--version", ENVOY_GATEWAY_VERSION, "-n", "envoy-gateway-system", "--create-namespace", "--wait"])  # fmt: skip
@@ -246,6 +267,7 @@ def edge(inst: Instance) -> None:
             "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
             "EKS_CLUSTER": inst.cluster,
             "EKS_HOSTNAME": inst.hostname,
+            "EKS_TAGS_CSV": tags_csv(o["tags"]),
         },
     )
     docs = [d for d in yaml.safe_load_all(text) if d]
@@ -302,7 +324,8 @@ def sm_put(inst: Instance, name: str, value: str, description: str) -> None:
         sm.put_secret_value(SecretId=name, SecretString=value)
     except sm.exceptions.ResourceNotFoundException:
         sm.create_secret(Name=name, Description=description, SecretString=value,
-                         KmsKeyId=inst.out()["sealed_kms_key_arn"])  # fmt: skip
+                         KmsKeyId=inst.out()["sealed_kms_key_arn"],
+                         Tags=[{"Key": k, "Value": v} for k, v in (inst.out()["tags"] | {"ManagedBy": "eks.py"}).items()])  # fmt: skip
     console.print(f"stored {name}")
 
 
@@ -476,7 +499,7 @@ def deploy(inst: Instance) -> None:
     # 2. The edge's route to the gateway (edge applied the rest).
     edge_docs = yaml.safe_load_all(fill((MANIFESTS / "edge.yaml").read_text(), {
         "EKS_EDGE_CERT_ARN": o["edge_acm_certificate_arn"], "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
-        "EKS_CLUSTER": inst.cluster, "EKS_HOSTNAME": inst.hostname}))  # fmt: skip
+        "EKS_CLUSTER": inst.cluster, "EKS_HOSTNAME": inst.hostname, "EKS_TAGS_CSV": tags_csv(o["tags"])}))  # fmt: skip
     apply_docs(inst, [d for d in edge_docs if d and d["kind"] == "HTTPRoute"])
 
     # 3. Quark Cloud.
