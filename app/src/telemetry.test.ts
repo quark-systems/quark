@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { limitText, shouldAsk } from "./telemetry";
-import { apiPattern, routePattern } from "./analytics";
+import { apiPattern, routePattern, urlPattern } from "./analytics";
 import type { TelemetryStatus } from "./api";
 
 const off: TelemetryStatus = { level: "off", effective: "off", limit: null, host: "https://us.i.posthog.com", install_id: "i" };
@@ -41,5 +41,12 @@ describe("apiPattern", () => {
     expect(apiPattern("/v1/projects/prj_1/artifacts/bGlicmFyeS9wbGFuLm1k")).toBe("/v1/projects/:id/artifacts/:id");
     expect(apiPattern("/v1/pull-requests/42/merge")).toBe("/v1/pull-requests/:id/merge");
     expect(apiPattern("/v1/projects/My%20Plan")).toBe("/v1/projects/:id");
+  });
+});
+
+describe("urlPattern", () => {
+  it("hides ids in the console's paths and the app's hash routes", () => {
+    expect(urlPattern("https://cloud.example/console/org_01ab/projects")).toBe("https://cloud.example/console/:id/projects");
+    expect(urlPattern("tauri://localhost/index.html#/p/prj_1/work")).toBe("tauri://localhost/index.html#/p/:project/work");
   });
 });

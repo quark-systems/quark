@@ -134,6 +134,8 @@ spec:
             # Orgs' AWS accounts trust this role: the gateway's own (terraform output org_roles_principal_arn).
             - name: QUARK_CONTROL_AWS_PRINCIPAL
               value: EKS_ORG_ROLES_PRINCIPAL
+            # Product telemetry (docs/configuration/telemetry.md): unset, each org's telemetry policy decides for
+            # its runtimes and the console. Set QUARK_CONTROL_TELEMETRY to "off" to collect nothing.
           ports:
             - containerPort: 8080
           readinessProbe:

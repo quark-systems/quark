@@ -120,11 +120,14 @@ fn resolve(
 ) -> (TelemetryLevel, Option<TelemetryLimit>) {
     match (config.ceiling, org) {
         // QUARK_TELEMETRY sets the level outright, so a deploy needs no
-        // stored choice; DO_NOT_TRACK is always off.
+        // stored choice.
         (Some((ceiling, TelemetryLimit::Environment)), _) => {
             (ceiling, Some(TelemetryLimit::Environment))
         }
-        (Some((ceiling, why)), _) if org.unwrap_or(chosen) > ceiling => (ceiling, Some(why)),
+        // DO_NOT_TRACK is the person's own wish, except on a Quark Cloud
+        // runtime: there the image sets it for the tools inside, and the
+        // org's policy, which the person agreed to, decides for Quark.
+        (Some((ceiling, why)), None) if chosen > ceiling => (ceiling, Some(why)),
         // On Quark Cloud the org's policy, with the member's own choice
         // inside it, decides.
         (_, Some(o)) => (o, (o != chosen).then_some(TelemetryLimit::Org)),
@@ -139,6 +142,8 @@ struct Inner {
     chosen: Mutex<TelemetryLevel>,
     /// Set by the org's policy on a Quark Cloud runtime.
     org: Mutex<Option<TelemetryLevel>>,
+    /// A Quark Cloud runtime's owner and org: (user id, org id).
+    owner: Mutex<Option<(String, String)>>,
     tx: Option<mpsc::Sender<sender::Outgoing>>,
 }
 
@@ -201,6 +206,7 @@ impl Telemetry {
                 dir,
                 chosen: Mutex::new(chosen),
                 org: Mutex::new(None),
+                owner: Mutex::new(None),
                 tx,
             }),
         })
@@ -229,6 +235,12 @@ impl Telemetry {
         let chosen = *self.inner.chosen.lock().unwrap();
         let org = *self.inner.org.lock().unwrap();
         resolve(&self.inner.config, chosen, org).0
+    }
+
+    /// Sends events as this Quark Cloud user, grouped under their org,
+    /// rather than as an anonymous install.
+    pub fn set_owner(&self, owner: Option<(String, String)>) {
+        *self.inner.owner.lock().unwrap() = owner;
     }
 
     /// The level the org's policy sets for this runtime's owner, on Quark
@@ -261,13 +273,22 @@ impl Telemetry {
         // discards client IPs.
         properties.insert("$geoip_disable".into(), Value::Bool(true));
         properties.insert("$ip".into(), Value::Null);
-        if event.distinct_id.is_none() {
-            // An install is not a person: keep no person profile for it.
-            properties.insert("$process_person_profile".into(), Value::Bool(false));
-        }
-        let distinct_id = event
-            .distinct_id
-            .unwrap_or_else(|| self.inner.install_id.clone());
+        // On a Quark Cloud runtime, events are its owner's, in their org.
+        let owner = self.inner.owner.lock().unwrap().clone();
+        let distinct_id = match (event.distinct_id, owner) {
+            (Some(id), _) => id,
+            (None, Some((user, org))) => {
+                properties
+                    .entry("$groups")
+                    .or_insert_with(|| serde_json::json!({ "org": org }));
+                user
+            }
+            (None, None) => {
+                // An install is not a person: keep no person profile for it.
+                properties.insert("$process_person_profile".into(), Value::Bool(false));
+                self.inner.install_id.clone()
+            }
+        };
         let sent = match &self.inner.tx {
             Some(tx) => tx
                 .try_send(sender::Outgoing {
@@ -488,10 +509,26 @@ mod tests {
             effective_in_org(&c, TelemetryLevel::Off, Some(TelemetryLevel::Content)).0,
             TelemetryLevel::Off
         );
+        // A runtime image sets DO_NOT_TRACK for its tools; the org decides for Quark.
         let c = cfg(&[("DO_NOT_TRACK", "1")], Some("k"));
         assert_eq!(
             effective_in_org(&c, TelemetryLevel::Off, Some(TelemetryLevel::Usage)),
+            (TelemetryLevel::Usage, Some(TelemetryLimit::Org))
+        );
+        assert_eq!(
+            effective_in_org(&c, TelemetryLevel::Usage, None),
             (TelemetryLevel::Off, Some(TelemetryLimit::DoNotTrack))
         );
+    }
+
+    #[tokio::test]
+    async fn a_cloud_runtimes_events_are_its_owners_in_their_org() {
+        let home = tempfile::tempdir().unwrap();
+        let t = Telemetry::start(home.path(), cfg(&[], None), TelemetryLevel::Usage).unwrap();
+        t.set_owner(Some(("usr_1".into(), "org_1".into())));
+        t.capture(events::daemon_started());
+        let r = t.recent(10);
+        assert_eq!(r[0].properties["$groups"]["org"], "org_1");
+        assert!(!r[0].properties.contains_key("$process_person_profile"));
     }
 }

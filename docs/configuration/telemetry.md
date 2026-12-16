@@ -104,7 +104,15 @@ Each project runtime's quarkd asks Quark Cloud for its owner's level every
 minute and sends at it (`GET /v1/data-planes/{id}/telemetry`); the app's
 Privacy screen shows that the org decides. The policy applies only to the
 org's Quark Cloud projects: projects on a person's own computer follow their
-own setting.
+own setting. A runtime's events are sent as its owner's Quark Cloud user id,
+grouped under the org's id (PostHog groups), and the console sends its
+analytics the same way, at the person's level in that org. Runtime images set
+`DO_NOT_TRACK` for the tools inside them; on a runtime, the org's policy
+decides for Quark instead.
+
+To collect nothing on a Quark Cloud you run, set `QUARK_CONTROL_TELEMETRY=off`
+on Quark Cloud: every runtime and the console then send nothing, and no org
+asks its members to agree.
 
 ## Turn it off everywhere
 

@@ -69,6 +69,24 @@ impl Policy {
     }
 }
 
+/// Whether this Quark Cloud collects telemetry at all: `QUARK_CONTROL_TELEMETRY=off` (or
+/// `DO_NOT_TRACK`) on Quark Cloud turns it off for every org, its runtimes and the console.
+pub fn enabled() -> bool {
+    let off = |k: &str| {
+        std::env::var(k).is_ok_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
+    };
+    let dnt = std::env::var("DO_NOT_TRACK").is_ok_and(|v| {
+        let v = v.trim();
+        !v.is_empty() && v != "0" && v != "false"
+    });
+    !off("QUARK_CONTROL_TELEMETRY") && !dnt
+}
+
 pub(crate) async fn policy(app: &App, org: &str) -> anyhow::Result<Policy> {
     Ok(app
         .db
@@ -86,7 +104,7 @@ pub(crate) async fn policy(app: &App, org: &str) -> anyhow::Result<Policy> {
 /// the floor is above what they last agreed to.
 pub(crate) async fn agreement_required(app: &App, org: &str, user: &str) -> anyhow::Result<bool> {
     let p = policy(app, org).await?;
-    if p.floor == "off" {
+    if p.floor == "off" || !enabled() {
         return Ok(false);
     }
     let m = app
@@ -109,7 +127,10 @@ async fn view(app: &App, org: &str, user: &str) -> ApiResult<Json<Value>> {
         t.format(&time::format_description::well_known::Rfc3339)
             .unwrap_or_default()
     };
+    let on = enabled();
     Ok(Json(json!({
+        // Off for this whole Quark Cloud: nothing is collected, whatever the policy says.
+        "enabled": on,
         "policy": {
             "default": p.default_level,
             "floor": p.floor,
@@ -119,12 +140,12 @@ async fn view(app: &App, org: &str, user: &str) -> ApiResult<Json<Value>> {
         },
         "me": {
             "chosen": m.level,
-            "level": p.level_for(m.level.as_deref()),
+            "level": if on { p.level_for(m.level.as_deref()) } else { "off" },
             "agreed": m.agreed,
             "agreed_at": m.agreed_at.map(rfc),
             // Never shown the notice, or the floor rose past what they agreed to.
-            "notice_due": m.agreed_at.is_none() || p.needs_agreement(m.agreed.as_deref()),
-            "agreement_required": p.needs_agreement(m.agreed.as_deref()),
+            "notice_due": on && (m.agreed_at.is_none() || p.needs_agreement(m.agreed.as_deref())),
+            "agreement_required": on && p.needs_agreement(m.agreed.as_deref()),
         },
     })))
 }
@@ -235,10 +256,18 @@ pub async fn core_telemetry(
             .and_then(|m| m.level),
         None => None,
     };
+    let level = if enabled() {
+        p.level_for(chosen.as_deref())
+    } else {
+        "off"
+    };
     Ok(Json(json!({
-        "level": p.level_for(chosen.as_deref()),
+        "level": level,
         "floor": p.floor,
         "max": p.max,
+        // Events are the owner's, grouped under the org (ids only).
+        "user_id": d.created_by,
+        "org_id": d.org_id,
     })))
 }
 
