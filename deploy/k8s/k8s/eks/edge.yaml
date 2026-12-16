@@ -1,0 +1,88 @@
+# The edge on EKS (Gateway API, Envoy Gateway): CloudFront + WAF (edge.tf) -> internet-facing NLB that admits only
+# CloudFront's origin-facing ranges (security group EKS_EDGE_SG) -> TLS again to Envoy -> workspace-gateway's
+# cluster listener :8090, which serves /dp/<id>/ and forwards every other path to Quark Cloud.
+# scripts/eks.py fills in the EKS_* values; `edge` there installs the AWS LB controller and Envoy Gateway first and
+# makes the self-signed edge-backend-tls Secret (the NLB doesn't verify its target's certificate).
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: edge
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: 2
+      envoyService:
+        type: LoadBalancer
+        loadBalancerClass: service.k8s.aws/nlb
+        annotations:
+          service.beta.kubernetes.io/aws-load-balancer-scheme: internet-facing
+          service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+          service.beta.kubernetes.io/aws-load-balancer-ssl-cert: EKS_EDGE_CERT_ARN
+          service.beta.kubernetes.io/aws-load-balancer-ssl-ports: "443"
+          service.beta.kubernetes.io/aws-load-balancer-backend-protocol: ssl
+          service.beta.kubernetes.io/aws-load-balancer-ssl-negotiation-policy: ELBSecurityPolicy-TLS13-1-2-2021-06
+          service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+          # Only CloudFront may connect (edge.tf); the controller adds the rules from it to the Envoy pods.
+          service.beta.kubernetes.io/aws-load-balancer-security-groups: EKS_EDGE_SG
+          service.beta.kubernetes.io/aws-load-balancer-manage-backend-security-group-rules: "true"
+          # Terraform (edge.tf) finds the NLB by this tag for the origin record.
+          service.beta.kubernetes.io/aws-load-balancer-additional-resource-tags: quark/edge=EKS_CLUSTER
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: edge
+  namespace: envoy-gateway-system
+spec:
+  gatewayClassName: envoy
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: edge
+  listeners:
+    # CloudFront talks HTTPS only (https-only origin), so there is no :80 listener.
+    - name: https
+      protocol: HTTPS
+      port: 443
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - name: edge-backend-tls
+      allowedRoutes:
+        namespaces:
+          from: Selector
+          selector:
+            matchExpressions:
+              - key: kubernetes.io/metadata.name
+                operator: In
+                values: [agent-system]
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: quark-cloud
+  namespace: agent-system
+spec:
+  parentRefs:
+    - name: edge
+      namespace: envoy-gateway-system
+      sectionName: https
+  hostnames:
+    - EKS_HOSTNAME # CloudFront forwards the viewer's Host (Managed-AllViewer)
+  rules:
+    - backendRefs:
+        - name: workspace-gateway-clusters
+          port: 8090
+      timeouts:
+        request: 0s # event streams and WebSockets stay open; CloudFront bounds idle reads

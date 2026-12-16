@@ -33,6 +33,10 @@ output "worker_instance_types" {
   value = var.worker_instance_types
 }
 
+output "worker_warm_nodes" {
+  value = var.worker_warm_nodes
+}
+
 output "worker_max_nodes" {
   value = var.worker_max_nodes
 }

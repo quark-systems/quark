@@ -1,0 +1,33 @@
+# The gVisor workers Quark Cluster cores and worker hosts run on. Each worker pod fills one Karpenter node
+# (karpenter.yaml): with no node free, Karpenter launches one for the pending pod, and removes it once empty.
+# The WorkerPool adds the ate.dev/sandboxClass toleration itself. replicas is the number of warm workers; eks.py
+# sets it from terraform output worker_warm_nodes (default 1). Sized like k8s/workspaces/workerpool.yaml
+# for an r8g.4xlarge (16 vCPU / 128 GiB), less what the node reserves.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: ate-workspaces
+---
+apiVersion: ate.dev/v1
+kind: WorkerPool
+metadata:
+  name: workspace
+  namespace: ate-workspaces
+  labels:
+    workload: workspace # the templates' workerSelector
+spec:
+  replicas: 1
+  # Pinned worker (k8s/substrate/release.json), mirrored into this account's ECR by `eks.py substrate`.
+  workerImage: EKS_ECR_REGISTRY/substrate/ateworker-gvisor@sha256:fd0c6a46d6c69d485856171e632906e774594bea9d00011a4d7038be3e084a2a
+  sandboxClasses:
+  - name: gvisor
+  template:
+    nodeSelector:
+      ate.dev/sandboxClass: gvisor
+    resources:
+      limits:
+        cpu: "76" # capacity, as k8s/workspaces/workerpool.yaml: 19 cores at 4 CPU
+        memory: 116Gi
+      requests:
+        cpu: "12"
+        memory: 116Gi

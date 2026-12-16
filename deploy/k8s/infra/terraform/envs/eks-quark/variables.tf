@@ -51,6 +51,12 @@ variable "worker_instance_types" {
   default     = ["r8g.4xlarge"]
 }
 
+variable "worker_warm_nodes" {
+  description = "gVisor worker nodes kept running while idle (the WorkerPool's replicas): 1 keeps the first wake fast, 0 costs nothing when nobody works."
+  type        = number
+  default     = 1
+}
+
 variable "worker_max_nodes" {
   description = "Most gVisor worker nodes Karpenter may run at once (a cost ceiling)."
   type        = number

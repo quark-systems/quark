@@ -1,0 +1,35 @@
+# Quark Clusters and the platform under them on EKS (infra/terraform/envs/eks-quark, scripts/eks.py). The same
+# services as k8s/kind/base + k8s/kind/provider, on real AWS: DynamoDB, KMS and Pod Identity instead of moto, and
+# Quark Cloud's GitHub App instead of quark8s's own (no oauth2-proxy, no quark8s workspaces, no Bedrock).
+# eks.py fills in the placeholders (images, tables, key, region, host) and adds the Cluster templates.
+# Render with --load-restrictor LoadRestrictionsNone (the workspace files live in k8s/workspaces).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../../platform/bedrock-finops-proxy/namespace.yaml # agent-system, with the ate.dev/api-access label
+  - ../../platform/workspace-gateway
+  - ../../platform/github-credential-provider
+  - ../../kind/base/clusters.yaml # the gateway's :8090 cluster listener and its Quark Cloud peers
+  - networkpolicy.yaml
+  - workerpool.yaml
+patches:
+  - path: gateway-patch.yaml
+  - path: provider-patch.yaml
+configMapGenerator:
+  - name: workspace-gateway-manifests
+    namespace: agent-system
+    behavior: replace
+    files:
+      # Open internet relayed by SNI, plus the rules Quark Clusters need (as on kind without quark8s's App).
+      - egress-policy.yaml=../../kind/base/egress-policy-passthrough.yaml
+      - ../../workspaces/egress-rules-cluster-github.yaml
+      - ../../workspaces/egress-rules-org-agent-anthropic.yaml
+      - ../../workspaces/egress-rules-org-agent-bob.yaml
+      - ../../workspaces/egress-rules-org-agent-kiro.yaml
+      - ../../workspaces/egress-rules-person-agent-bob.yaml
+      - ../../workspaces/egress-rules-person-agent-claude.yaml
+      - ../../workspaces/egress-rules-person-agent-kiro.yaml
+      - ../../workspaces/egress-rules-person-tracker-jira.yaml
+      - ../../workspaces/egress-rules-person-tracker-linear.yaml
+      - ../../workspaces/changelog.yaml
+      - ../../workspaces/image-versions.yaml

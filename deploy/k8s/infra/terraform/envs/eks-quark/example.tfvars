@@ -9,5 +9,6 @@ extra_tags = {
   Environment = "dev"
 }
 
-# One warm worker node keeps the first wake fast; Karpenter adds nodes up to this cap.
-worker_max_nodes = 3
+# One warm worker node keeps the first wake fast (0: nothing runs while idle); Karpenter adds nodes up to the cap.
+worker_warm_nodes = 1
+worker_max_nodes  = 3

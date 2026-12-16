@@ -1,0 +1,54 @@
+# workspace-gateway on EKS for Quark Clusters only: its :8090 cluster listener behind the edge (edge.yaml), real
+# DynamoDB and KMS through Pod Identity (gateway_iam.tf). No SSO listener traffic (nothing routes to :8080), no
+# quark8s GitHub App, no Prometheus. eks.py fills in the EKS_* values from Terraform.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: workspace-gateway
+  namespace: agent-system
+spec:
+  replicas: 2
+  template:
+    spec:
+      containers:
+        - name: gateway
+          ports:
+            - name: clusters
+              containerPort: 8090
+          env:
+            - name: AWS_REGION
+              value: EKS_REGION
+            # Required by the SSO listener's ID token check, which nothing reaches here (as on kind).
+            - name: OIDC_CLIENT_ID
+              value: quark-cloud-no-sso
+            - name: ID_TOKEN_ENFORCE
+              value: "false"
+            - name: PUBLIC_URL
+              value: EKS_PUBLIC_URL
+            - name: GITHUB_APP_SECRET_ID
+              $patch: delete
+            - name: PROMETHEUS_URL
+              $patch: delete
+            - name: USERS_TABLE
+              value: EKS_USERS_TABLE
+            - name: REQUESTS_TABLE
+              value: EKS_REQUESTS_TABLE
+            - name: LEDGER_TABLE
+              value: EKS_LEDGER_TABLE
+            - name: REALTIME_TABLE
+              value: EKS_REALTIME_TABLE
+            - name: GITHUB_TOKEN_KMS_KEY # also seals Clusters' secrets and org/person agent keys (CLUSTER_KMS_KEY)
+              value: EKS_SEALED_KMS_KEY
+            - name: WORKSPACE_CAP # eks.py: WorkerPool max x actors per worker
+              value: "EKS_WORKSPACE_CAP"
+            - name: PERSONA_GROUPS
+              value: ""
+            - name: CLUSTER_API_TOKEN
+              valueFrom:
+                secretKeyRef: { name: quark-cluster-api, key: token }
+            - name: QUARK_CLOUD_URL
+              value: EKS_PUBLIC_URL
+            - name: QUARK_CLOUD_INTERNAL_URL
+              value: http://quark-control.quark-cloud.svc.cluster.local:8080
+            - name: CLUSTER_GITHUB_EGRESS # cores get a placeholder; github-credential-provider adds the App token
+              value: "1"

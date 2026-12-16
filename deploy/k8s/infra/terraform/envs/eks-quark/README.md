@@ -20,15 +20,24 @@ What it creates:
   endpoint.
 
 Keep deployment-specific values (account profile, hostname, tags, state bucket) outside
-this repository, for example in a private deployment repo, and pass them in:
+this repository, for example in a private deployment repo: a directory with
+`terraform.tfvars` (see `example.tfvars`) and `backend.hcl` (see `backend.hcl.example`).
+`scripts/eks.py --instance <dir>` drives everything from it:
 
 ```sh
-terraform init -backend-config=/path/to/backend.hcl
-terraform apply -var-file=/path/to/my.tfvars
+scripts/eks.py --instance ~/deploy/my-quark state-bucket   # once
+scripts/eks.py --instance ~/deploy/my-quark init
+scripts/eks.py --instance ~/deploy/my-quark plan            # review it
+scripts/eks.py --instance ~/deploy/my-quark apply
+scripts/eks.py --instance ~/deploy/my-quark github-app --client-id-file ... --client-secret-file ... \
+    --app-id-file ... --app-key-file ...                    # Quark Cloud's GitHub App, once
+scripts/eks.py --instance ~/deploy/my-quark up              # cluster add-ons, Substrate, images, Quark Cloud
+scripts/eks.py --instance ~/deploy/my-quark plan && scripts/eks.py --instance ~/deploy/my-quark apply  # origin record
 ```
 
-See `example.tfvars` and `backend.hcl.example`. After the first apply, delegate
-`platform_hostname` from the parent domain by adding the `route53_name_servers` output as
-NS records at your DNS provider.
+After the first apply, delegate `platform_hostname` from the parent domain by adding the
+`route53_name_servers` output as NS records at your DNS provider; the ACM certificates
+validate once that resolves. Register `https://<platform_hostname>/v1/auth/github/callback`
+as the GitHub App's callback URL.
 
 `hibernate = true` removes the cluster, NAT and bastion and keeps data (RDS, DynamoDB, S3, KMS).
