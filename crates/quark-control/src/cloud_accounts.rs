@@ -116,7 +116,9 @@ pub async fn aws_setup(
             "Statement": [{
                 "Effect": "Allow",
                 "Principal": {"AWS": principal},
-                "Action": "sts:AssumeRole",
+                // The Quark Cluster's own AWS identity (EKS Pod Identity)
+                // carries session tags, which AWS passes on with the role.
+                "Action": ["sts:AssumeRole", "sts:TagSession"],
                 "Condition": {"StringEquals": {"sts:ExternalId": external_id}},
             }],
         },
