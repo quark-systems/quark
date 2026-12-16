@@ -72,6 +72,9 @@ PERMISSIONS = {
     "actions": "read",
     "statuses": "read",
 }
+# Quark Cloud links an org's installation only for an org owner, which it checks with GET /orgs/{org}/memberships/{user}:
+# that needs Organization > Members: read (--org-members-read). quark8s alone doesn't.
+ORG_MEMBERS = {"members": "read"}
 
 
 # ---------------------------------------------------------------- pure functions
@@ -94,6 +97,7 @@ def build_manifest(
     homepage: str | None = None,
     public: bool = True,
     callback_path: str = "/github/callback",
+    org_members: bool = False,
 ) -> dict:
     """Build the GitHub App manifest. `redirect_url` is the local callback of `create`.
 
@@ -117,7 +121,7 @@ def build_manifest(
         "public": public,
         "request_oauth_on_install": False,
         "setup_on_update": False,
-        "default_permissions": dict(PERMISSIONS),
+        "default_permissions": {**PERMISSIONS, **(ORG_MEMBERS if org_members else {})},
     }
     if setup_url:
         manifest["setup_url"] = setup_url
@@ -262,6 +266,7 @@ def manifest_from(args, base: str | None = None) -> dict:
         args.homepage,
         args.public,
         args.callback_path,
+        args.org_members,
     )
 
 
@@ -469,6 +474,9 @@ def cmd_selftest(args) -> int:
     assert build_manifest("n", urls, homepage="https://h.invalid")["url"] == "https://h.invalid"
     cloud = build_manifest("n", "http://quark.localhost:8091", callback_path="/v1/auth/github/callback")
     assert cloud["callback_urls"] == ["http://quark.localhost:8091/v1/auth/github/callback"]
+    assert "members" not in cloud["default_permissions"]
+    owners = build_manifest("n", "https://a.invalid", org_members=True)["default_permissions"]
+    assert owners["members"] == "read" and owners["contents"] == "write"
     dev = build_manifest("n", "http://localhost:8080")
     assert dev["callback_urls"] == ["http://localhost:8080/github/callback"]
     assert "hook_attributes" not in dev and "default_events" not in dev
@@ -557,6 +565,12 @@ def parse_args() -> argparse.Namespace:
         "--callback-path",
         default="/github/callback",
         help="Path of the OAuth callback on each --public-url.",
+    )
+    manifest_args.add_argument(
+        "--org-members-read",
+        dest="org_members",
+        action="store_true",
+        help="Also ask for Organization > Members: read, which Quark Cloud needs to see who owns an org.",
     )
     manifest_args.add_argument(
         "--private",
