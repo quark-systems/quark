@@ -1,0 +1,537 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.14,<3.15"
+# dependencies = [
+#     "boto3[crt]>=1.44.20",  # crt: needed for `aws login` (login_session) profiles
+#     "awscrt>=0.38.0",
+#     "pyyaml>=6.0.4",
+#     "rich>=15.0.0",
+# ]
+# ///
+
+"""Quark Cloud and its Quark Clusters on EKS (infra/terraform/envs/eks-quark, k8s/eks).
+
+Every command takes --instance DIR: a deployment's own settings, kept outside this repository (a private deployment
+repo, say). DIR holds:
+  terraform.tfvars  the env's variables (example.tfvars); region, aws_profile, cluster_name and platform_hostname are
+                    also read from it here
+  backend.hcl       where Terraform keeps state (backend.hcl.example)
+
+Commands, in the order `up` runs them:
+  state-bucket  create the versioned, encrypted, private S3 bucket backend.hcl names (once)
+  init          terraform init with backend.hcl
+  plan, apply   terraform plan -out tfplan, then apply it (apply never runs without a reviewed plan)
+  kubeconfig    kubectl context <cluster> through the SSM tunnel (scripts/eks_tunnel.py; the API is private)
+  karpenter     the Karpenter chart, and the gVisor NodePool (k8s/eks/karpenter.yaml)
+  edge          AWS Load Balancer Controller, Envoy Gateway and the edge Gateway (k8s/eks/edge.yaml). Then run
+                plan/apply again: the CloudFront origin record needs the NLB.
+  substrate     mirror the pinned Substrate images and gVisor assets, bootstrap its database, install it
+  cloud-db      Quark Cloud's database and login on the shared RDS
+  github-app    store Quark Cloud's GitHub App (sign-in and cores' repo tokens) in Secrets Manager, from files
+  images        build (linux/arm64) and push workspace-gateway, github-credential-provider, quark-control and the
+                workspace image the Cluster templates run, each once per source state
+  deploy        workspace-gateway, github-credential-provider, the WorkerPool and Cluster templates (k8s/eks/platform),
+                then Quark Cloud (k8s/eks/cloud)
+  up            all of the above after `apply`, in order; safe to re-run
+
+Needs terraform, kubectl, helm, docker (buildx), go, jq, aws and the session-manager-plugin.
+"""
+
+import argparse
+import base64
+import importlib.util
+import json
+import os
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+import urllib.request
+import zlib
+from pathlib import Path
+
+import boto3
+import yaml
+from rich.console import Console
+
+console = Console()
+
+ROOT = Path(__file__).resolve().parent.parent
+TF_DIR = ROOT / "infra/terraform/envs/eks-quark"
+MANIFESTS = ROOT / "k8s/eks"
+
+_spec = importlib.util.spec_from_file_location("kind", ROOT / "scripts/kind.py")
+kind = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(kind)  # shared helpers: source hashes, Quark source staging, templates
+
+KARPENTER_VERSION = "1.15.3"  # supports Kubernetes 1.37 (karpenter.sh compatibility matrix)
+LBC_VERSION = "3.6.3"  # = edge.just
+ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
+ACTORS_PER_WORKER = 19  # 116 GiB / 6 GiB cores (platform/workerpool.yaml)
+CLUSTER_TEMPLATES = (
+    "base",
+    *kind.CLUSTER_TEMPLATES,
+)  # base: the gateway won't start without its default persona
+SERVICES = {  # ECR repo -> build context (each has a Containerfile)
+    "platform/workspace-gateway": "services/workspace-gateway",
+    "platform/github-credential-provider": "services/github-credential-provider",
+}
+ARCH = "arm64"  # Graviton system and worker nodes (main.tf, karpenter.yaml)
+
+
+class Instance:
+    def __init__(self, path: str):
+        self.dir = Path(path).expanduser().resolve()
+        self.tfvars = self.dir / "terraform.tfvars"
+        self.backend = self.dir / "backend.hcl"
+        for f in (self.tfvars, self.backend):
+            if not f.is_file():
+                raise SystemExit(f"{f} is missing (see {TF_DIR}/example.tfvars and backend.hcl.example)")
+        v = hcl_strings(self.tfvars.read_text())
+        self.region = v.get("region") or sys.exit(f"{self.tfvars}: region is required")
+        self.profile = v.get("aws_profile", "default")
+        self.cluster = v.get("cluster_name", "eks-quark")
+        self.hostname = v.get("platform_hostname") or sys.exit(
+            f"{self.tfvars}: platform_hostname is required"
+        )
+        self.url = f"https://{self.hostname}"
+        self._out: dict | None = None
+        self.session = boto3.Session(profile_name=self.profile, region_name=self.region)
+        os.environ |= {
+            "AWS_PROFILE": self.profile,
+            "AWS_REGION": self.region,
+            "AWS_DEFAULT_REGION": self.region,
+        }
+
+    def out(self) -> dict:
+        if self._out is None:
+            raw = run(["terraform", f"-chdir={TF_DIR}", "output", "-json"], capture=True)
+            self._out = {k: v["value"] for k, v in json.loads(raw).items()}
+        return self._out
+
+    def kc(self, *args: str) -> list[str]:
+        return ["kubectl", "--context", self.cluster, *args]
+
+    def common(self) -> list[str]:
+        return ["--profile", self.profile, "--region", self.region]
+
+
+def hcl_strings(text: str) -> dict[str, str]:
+    """Top-level `key = "value"` lines of a tfvars file (enough for the few this script reads)."""
+    return dict(re.findall(r'^\s*([a-z_]+)\s*=\s*"([^"]*)"', text, re.MULTILINE))
+
+
+def run(cmd: list[str], *, capture: bool = False, stdin: str | None = None, cwd: Path | None = None) -> str:
+    console.print(f"[dim]$ {' '.join(cmd)}[/]")
+    r = subprocess.run(cmd, input=stdin, text=True, capture_output=capture, cwd=cwd, check=False)
+    if r.returncode:
+        if capture:
+            sys.stderr.write(r.stderr)
+        raise SystemExit(f"failed ({r.returncode}): {' '.join(cmd[:3])}")
+    return r.stdout if capture else ""
+
+
+def apply_docs(inst: Instance, docs: list[dict]) -> None:
+    run(inst.kc("apply", "-f", "-"), stdin=json.dumps({"apiVersion": "v1", "kind": "List", "items": docs}))
+
+
+def fill(text: str, values: dict[str, str]) -> str:
+    """Replaces the EKS_* placeholders, longest first; refuses to leave any."""
+    for k in sorted(values, key=len, reverse=True):
+        text = text.replace(k, values[k])
+    if left := sorted(set(re.findall(r"\bEKS_[A-Z_]+\b", text))):
+        raise SystemExit(f"placeholders left: {left}")
+    return text
+
+
+# ---- Terraform
+
+
+def state_bucket(inst: Instance) -> None:
+    b = hcl_strings(inst.backend.read_text())
+    bucket = b.get("bucket") or sys.exit(f"{inst.backend}: bucket is required")
+    s3 = inst.session.client("s3", region_name=b.get("region", inst.region))
+    try:
+        s3.head_bucket(Bucket=bucket)
+        console.print(f"{bucket} exists")
+    except s3.exceptions.ClientError:
+        region = b.get("region", inst.region)
+        kw = {} if region == "us-east-1" else {"CreateBucketConfiguration": {"LocationConstraint": region}}
+        s3.create_bucket(Bucket=bucket, **kw)
+        console.print(f"created {bucket}")
+    s3.put_bucket_versioning(Bucket=bucket, VersioningConfiguration={"Status": "Enabled"})
+    s3.put_bucket_encryption(
+        Bucket=bucket,
+        ServerSideEncryptionConfiguration={
+            "Rules": [{"ApplyServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}]
+        },
+    )
+    s3.put_public_access_block(
+        Bucket=bucket,
+        PublicAccessBlockConfiguration={k: True for k in (
+            "BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")},
+    )  # fmt: skip
+
+
+def tf_init(inst: Instance) -> None:
+    run(["terraform", f"-chdir={TF_DIR}", "init", "-reconfigure", f"-backend-config={inst.backend}"])
+
+
+def tf_plan(inst: Instance, hibernate: bool = False) -> None:
+    run(["terraform", f"-chdir={TF_DIR}", "plan", f"-var-file={inst.tfvars}", f"-var=hibernate={str(hibernate).lower()}",
+         "-out=tfplan"])  # fmt: skip
+
+
+def tf_apply(inst: Instance) -> None:
+    if not (TF_DIR / "tfplan").exists():
+        raise SystemExit("no tfplan: run `plan` first and review it")
+    run(["terraform", f"-chdir={TF_DIR}", "apply", "tfplan"])
+    (TF_DIR / "tfplan").unlink()
+
+
+# ---- Cluster add-ons
+
+
+def kubeconfig(inst: Instance) -> None:
+    run([str(ROOT / "scripts/eks_tunnel.py"), "kubeconfig", "--cluster", inst.cluster, *inst.common()])
+
+
+def karpenter(inst: Instance) -> None:
+    o = inst.out()
+    run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "karpenter",
+         "oci://public.ecr.aws/karpenter/karpenter", "--version", KARPENTER_VERSION, "-n", "kube-system",
+         "--set", f"settings.clusterName={inst.cluster}",
+         "--set", f"settings.interruptionQueue={o['karpenter_queue_name']}",
+         "--set", "serviceAccount.name=karpenter",
+         "--set", "controller.resources.requests.cpu=500m", "--set", "controller.resources.requests.memory=512Mi",
+         "--wait"])  # fmt: skip
+    types = o["worker_instance_types"]
+    # One worker pod per node, so the limit is nodes x the largest type's vCPUs (r8g.4xlarge: 16).
+    text = fill(
+        (MANIFESTS / "karpenter.yaml").read_text(),
+        {
+            "EKS_KARPENTER_NODE_ROLE": o["karpenter_node_role_name"],
+            "EKS_CLUSTER": inst.cluster,
+            "EKS_WORKER_DISK_GIB": str(o["worker_disk_gib"]),
+            "EKS_WORKER_DIRTY_BYTES": str(o["worker_dirty_bytes"]),
+            "EKS_WORKER_INSTANCE_TYPES": json.dumps(types),
+            "EKS_WORKER_CPU_LIMIT": str(int(o["worker_max_nodes"]) * 16),
+        },
+    )
+    apply_docs(inst, [d for d in yaml.safe_load_all(text) if d])
+
+
+def edge(inst: Instance) -> None:
+    o = inst.out()
+    run(["helm", "repo", "add", "eks", "https://aws.github.io/eks-charts", "--force-update"], capture=True)
+    run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "aws-load-balancer-controller",
+         "eks/aws-load-balancer-controller", "--version", LBC_VERSION, "-n", "kube-system",
+         "-f", str(ROOT / "k8s/platform/edge/aws-load-balancer-controller.values.yaml"),
+         "--set", f"clusterName={inst.cluster}", "--set", f"region={inst.region}", "--set", f"vpcId={o['vpc_id']}",
+         "--wait"])  # fmt: skip
+    run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "eg", "oci://docker.io/envoyproxy/gateway-helm",
+         "--version", ENVOY_GATEWAY_VERSION, "-n", "envoy-gateway-system", "--create-namespace", "--wait"])  # fmt: skip
+    if subprocess.run(inst.kc("-n", "envoy-gateway-system", "get", "secret", "edge-backend-tls"),
+                      capture_output=True, check=False).returncode:  # fmt: skip
+        with tempfile.TemporaryDirectory() as d:
+            run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "3650",
+                 "-subj", "/CN=edge.envoy-gateway-system", "-keyout", f"{d}/key", "-out", f"{d}/crt"], capture=True)  # fmt: skip
+            run(inst.kc("-n", "envoy-gateway-system", "create", "secret", "tls", "edge-backend-tls",
+                        f"--cert={d}/crt", f"--key={d}/key"))  # fmt: skip
+    text = fill(
+        (MANIFESTS / "edge.yaml").read_text(),
+        {
+            "EKS_EDGE_CERT_ARN": o["edge_acm_certificate_arn"],
+            "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
+            "EKS_CLUSTER": inst.cluster,
+            "EKS_HOSTNAME": inst.hostname,
+        },
+    )
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    # The route needs agent-system (deploy makes it); the Gateway and NLB come first.
+    apply_docs(inst, [d for d in docs if d["kind"] != "HTTPRoute"])
+    run(
+        inst.kc(
+            "-n", "envoy-gateway-system", "wait", "gateway/edge", "--for=condition=Programmed", "--timeout=5m"
+        )
+    )
+    console.print("[green]edge is up[/]: run `plan` and `apply` again for the CloudFront origin record")
+
+
+# ---- Substrate and databases
+
+
+def substrate(inst: Instance) -> None:
+    o = inst.out()
+    s = str(ROOT / "scripts")
+    tf = ["--tf-dir", str(TF_DIR)]
+    run([f"{s}/mirror_substrate.py", "images", "--apply", *inst.common()])
+    run(
+        [
+            f"{s}/mirror_substrate.py",
+            "gvisor",
+            "--apply",
+            *inst.common(),
+            "--assets-bucket",
+            o["substrate_assets_bucket"],
+        ]
+    )
+    run([f"{s}/bootstrap_substrate_db.py", "--context", inst.cluster, *inst.common(), *tf])
+    run([f"{s}/egress_ca.py", "restore", "--context", inst.cluster, *inst.common()])
+    run([f"{s}/install_substrate.py", "--context", inst.cluster, *inst.common(), *tf])
+    run([f"{s}/egress_ca.py", "backup", "--context", inst.cluster, *inst.common()])
+
+
+def cloud_db(inst: Instance) -> None:
+    run([str(ROOT / "scripts/bootstrap_substrate_db.py"), "--context", inst.cluster, *inst.common(),
+         "--tf-dir", str(TF_DIR), "--quark-cloud"])  # fmt: skip
+
+
+def sm_get(inst: Instance, name: str) -> str | None:
+    sm = inst.session.client("secretsmanager")
+    try:
+        return sm.get_secret_value(SecretId=name)["SecretString"]
+    except sm.exceptions.ResourceNotFoundException:
+        return None
+
+
+def sm_put(inst: Instance, name: str, value: str, description: str) -> None:
+    sm = inst.session.client("secretsmanager")
+    try:
+        sm.put_secret_value(SecretId=name, SecretString=value)
+    except sm.exceptions.ResourceNotFoundException:
+        sm.create_secret(Name=name, Description=description, SecretString=value,
+                         KmsKeyId=inst.out()["sealed_kms_key_arn"])  # fmt: skip
+    console.print(f"stored {name}")
+
+
+def github_app(inst: Instance, a: argparse.Namespace) -> None:
+    """Quark Cloud's GitHub App for this deployment: sign-in (OAuth client) and cores' installation tokens (App id and
+    private key). Values only travel through files."""
+    value = {
+        "client-id": Path(a.client_id_file).read_text().strip(),
+        "client-secret": Path(a.client_secret_file).read_text().strip(),
+        "app-id": Path(a.app_id_file).read_text().strip(),
+        "app-key": Path(a.app_key_file).read_text(),
+    }
+    if not all(value.values()):
+        raise SystemExit("one of the GitHub App files is empty; nothing stored")
+    sm_put(inst, f"{inst.cluster}/quark-cloud/github-app", json.dumps(value), "Quark Cloud's GitHub App")
+
+
+# ---- Images (linux/arm64, ECR; tags are immutable, so each is pushed once)
+
+
+def ecr_login(inst: Instance) -> str:
+    registry = inst.out()["ecr_registry"]
+    pw = inst.session.client("ecr").get_authorization_token()["authorizationData"][0]["authorizationToken"]
+    run(["docker", "login", "--username", "AWS", "--password-stdin", registry],
+        stdin=base64.b64decode(pw).decode().split(":", 1)[1], capture=True)  # fmt: skip
+    return registry
+
+
+def ecr_digest(inst: Instance, repo: str, tag: str) -> str | None:
+    ecr = inst.session.client("ecr")
+    try:
+        return ecr.describe_images(repositoryName=repo, imageIds=[{"imageTag": tag}])["imageDetails"][0][
+            "imageDigest"
+        ]
+    except ecr.exceptions.ImageNotFoundException:
+        return None
+
+
+def buildx(args: list[str], cwd: Path | None = None) -> None:
+    run(["docker", "buildx", "build", "--platform", f"linux/{ARCH}", "--build-arg", f"TARGETARCH={ARCH}", "--push",
+         *args], cwd=cwd)  # fmt: skip
+
+
+def images(inst: Instance) -> dict[str, str]:
+    """repo -> digest-pinned image, building and pushing what ECR doesn't have yet."""
+    registry = ecr_login(inst)
+    pinned: dict[str, str] = {}
+
+    def ensure(repo: str, tag: str, build) -> None:
+        if not (digest := ecr_digest(inst, repo, tag)):
+            build(f"{registry}/{repo}:{tag}")
+            digest = ecr_digest(inst, repo, tag) or sys.exit(f"{repo}:{tag} missing from ECR after the push")
+        pinned[repo] = f"{registry}/{repo}@{digest}"
+
+    for repo, src in SERVICES.items():
+        ensure(repo, f"{kind.source_tag(src)}-{ARCH}",
+               lambda ref, src=src: buildx(["-f", f"{src}/Containerfile", "-t", ref, src], cwd=ROOT))  # fmt: skip
+    commit, quark_tag = kind.quark_source()
+    version = kind.image_version(kind.CONTAINERFILE.read_text())
+    with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
+        kind.stage_quark_source(Path(staged))
+        ensure("quark-cloud/quark-control", f"{quark_tag}-{ARCH}",
+               lambda ref: buildx(["-f", f"{staged}/deploy/aws/control/Dockerfile", "-t", ref, staged]))  # fmt: skip
+        ensure("workspace/base", f"{version}-quark-{quark_tag}-{kind.source_tag('images/base')}-{ARCH}",
+               lambda ref: buildx(["--target", "base", "--build-context", f"quark-src={staged}",
+                                   "--build-arg", f"QUARK_COMMIT={commit}", "--build-arg", "QUARK_REF=checkout",
+                                   "-f", str(kind.CONTAINERFILE), "-t", ref, str(kind.CONTAINERFILE.parent)]))  # fmt: skip
+    return pinned
+
+
+def templates(image: str) -> dict[str, dict]:
+    """The Cluster templates (and the default persona) on this build's workspace image. Templates are immutable, so
+    the name carries the image version and a checksum of the template, as on kind."""
+    version = kind.image_version(kind.CONTAINERFILE.read_text())
+    found = {}
+    for persona in CLUSTER_TEMPLATES:
+        t = yaml.safe_load((kind.TEMPLATES / f"template-{persona}.yaml").read_text())
+        t["containers"][0]["image"] = image
+        body = json.dumps({k: v for k, v in t.items() if k != "metadata"}, sort_keys=True)
+        number = f"{kind.template_version(version)}{zlib.crc32(body.encode()) % 100_000:05d}"
+        t["metadata"]["name"] = f"workspace-{persona}-v{number}"
+        found[persona] = t
+    return found
+
+
+# ---- Deploy
+
+
+def cluster_api_token(inst: Instance) -> str:
+    """The token Quark Cloud calls the gateway's cluster API with: kept in Secrets Manager so a rebuilt cluster keeps it."""
+    name = f"{inst.cluster}/quark-cloud/cluster-api-token"
+    if not (token := sm_get(inst, name)):
+        token = secrets.token_urlsafe(32)
+        sm_put(inst, name, token, "Token Quark Cloud and workspace-gateway share (cluster API)")
+    return token
+
+
+def signing_key(inst: Instance, image: str) -> str:
+    name = f"{inst.cluster}/quark-cloud/signing-key"
+    if not (key := sm_get(inst, name)):
+        key = run(
+            ["docker", "run", "--rm", "--platform", f"linux/{ARCH}", image, "keygen"], capture=True
+        ).strip()
+        sm_put(inst, name, key, "Quark Cloud's token signing key")
+    return key
+
+
+def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
+    return {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+            "metadata": {"name": name, "namespace": namespace}, "stringData": data}  # fmt: skip
+
+
+def deploy(inst: Instance) -> None:
+    o = inst.out()
+    pinned = images(inst)
+    app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
+        "no GitHub App yet: run `github-app` first"
+    )
+    db = json.loads(sm_get(inst, o["quark_cloud_db_secret_arn"]) or "{}")
+    token = cluster_api_token(inst)
+    tables = o["gateway_tables"]
+    values = {
+        "EKS_REGION": inst.region,
+        "EKS_PUBLIC_URL": inst.url,
+        "EKS_USERS_TABLE": tables["users"],
+        "EKS_REQUESTS_TABLE": tables["requests"],
+        "EKS_LEDGER_TABLE": tables["ledger"],
+        "EKS_REALTIME_TABLE": tables["realtime"],
+        "EKS_SEALED_KMS_KEY": o["sealed_kms_key_arn"],
+        "EKS_WORKSPACE_CAP": str(int(o["worker_max_nodes"]) * ACTORS_PER_WORKER),
+        "EKS_ECR_REGISTRY": o["ecr_registry"],
+        "WORKSPACE_GATEWAY_IMAGE": pinned["platform/workspace-gateway"],
+        "GITHUB_PROVIDER_IMAGE": pinned["platform/github-credential-provider"],
+    }
+
+    # 1. The platform Quark Clusters run on (agent-system, ate-workspaces).
+    text = run(["kubectl", "kustomize", "--load-restrictor", "LoadRestrictionsNone", str(MANIFESTS / "platform")],
+               capture=True)  # fmt: skip
+    for k in ("WORKSPACE_GATEWAY_IMAGE", "GITHUB_PROVIDER_IMAGE"):
+        text = text.replace(k, values.pop(k))
+    docs = [d for d in yaml.safe_load_all(fill(text, values)) if d]
+    manifests = next(
+        d
+        for d in docs
+        if d["kind"] == "ConfigMap" and d["metadata"]["name"].startswith("workspace-gateway-manifests")
+    )
+    for persona, t in templates(pinned["workspace/base"]).items():
+        manifests["data"][f"template-{persona}.yaml"] = yaml.safe_dump(t)
+        egress = kind.TEMPLATES / f"egress-policy-{persona}.yaml"
+        if egress.exists():
+            manifests["data"][egress.name] = egress.read_text()
+    for d in docs:
+        if d["kind"] == "WorkerPool":
+            d["spec"]["replicas"] = int(o["worker_warm_nodes"])
+    apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
+    apply_docs(inst, [secret("quark-cluster-api", "agent-system", {"token": token})])
+    apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
+    run(["just", f"cluster={inst.cluster}", "gateway-ate-owner"], cwd=ROOT)
+
+    # 2. The edge's route to the gateway (edge applied the rest).
+    edge_docs = yaml.safe_load_all(fill((MANIFESTS / "edge.yaml").read_text(), {
+        "EKS_EDGE_CERT_ARN": o["edge_acm_certificate_arn"], "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
+        "EKS_CLUSTER": inst.cluster, "EKS_HOSTNAME": inst.hostname}))  # fmt: skip
+    apply_docs(inst, [d for d in edge_docs if d and d["kind"] == "HTTPRoute"])
+
+    # 3. Quark Cloud.
+    ca = urllib.request.urlopen(o["rds_ca_bundle_url"], timeout=30).read().decode()
+    text = fill((MANIFESTS / "cloud/quark-cloud.yaml").read_text(), {
+        "EKS_QUARK_CONTROL_IMAGE": pinned["quark-cloud/quark-control"],
+        "EKS_PUBLIC_URL": inst.url,
+        "EKS_DATABASE_HOST": db.get("host") or sys.exit("no Quark Cloud database login: terraform apply first"),
+        "EKS_DATABASE_PORT": str(db["port"]),
+        "EKS_DATABASE_NAME": db["dbname"],
+        "EKS_DATABASE_USER": db["username"],
+        "EKS_ORG_ROLES_PRINCIPAL": o["org_roles_principal_arn"],
+    })  # fmt: skip
+    docs = [d for d in yaml.safe_load_all(text) if d]
+    apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
+    apply_docs(inst, [
+        secret("quark-cloud", "quark-cloud", {
+            "signing-key": signing_key(inst, pinned["quark-cloud/quark-control"]),
+            "database-password": db["password"],
+            "github-client-id": app["client-id"], "github-client-secret": app["client-secret"],
+            "github-app-id": app["app-id"], "github-app-key": app["app-key"]}),
+        secret("quark-cluster-api", "quark-cloud", {"token": token}),
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rds-ca", "namespace": "quark-cloud"},
+         "data": {"ca.pem": ca}},
+    ])  # fmt: skip
+    apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
+    for ns, dep in [("agent-system", "workspace-gateway"), ("agent-system", "github-credential-provider"),
+                    ("quark-cloud", "quark-control")]:  # fmt: skip
+        run(inst.kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=5m"))
+    console.print(f"[green]Quark Cloud is up[/] at {inst.url}")
+
+
+def up(inst: Instance) -> None:
+    kubeconfig(inst)
+    karpenter(inst)
+    edge(inst)
+    substrate(inst)
+    cloud_db(inst)
+    deploy(inst)
+
+
+def main() -> int:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument(
+        "--instance", required=True, help="the deployment's settings directory (outside this repo)"
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+    for name in ("state-bucket", "init", "plan", "apply", "kubeconfig", "karpenter", "edge", "substrate", "cloud-db",
+                 "images", "deploy", "up"):  # fmt: skip
+        sub.add_parser(name)
+    gh = sub.add_parser("github-app", help="store Quark Cloud's GitHub App, from files")
+    for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
+        gh.add_argument(f"--{f}", required=True)
+    a = p.parse_args()
+    inst = Instance(a.instance)
+    commands = {
+        "state-bucket": state_bucket, "init": tf_init, "plan": tf_plan, "apply": tf_apply, "kubeconfig": kubeconfig,
+        "karpenter": karpenter, "edge": edge, "substrate": substrate, "cloud-db": cloud_db,
+        "images": lambda i: console.print(images(i)), "deploy": deploy, "up": up,
+    }  # fmt: skip
+    if a.cmd == "github-app":
+        github_app(inst, a)
+    else:
+        commands[a.cmd](inst)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

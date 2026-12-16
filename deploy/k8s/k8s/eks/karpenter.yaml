@@ -1,0 +1,88 @@
+# gVisor worker nodes from Karpenter (karpenter.tf): one node per WorkerPool worker pod (platform/workerpool.yaml),
+# launched when one is pending and removed once empty, so worker capacity follows the pool down to zero.
+# scripts/eks.py fills in the EKS_* values from Terraform and installs the Karpenter chart first.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata:
+  name: gvisor
+spec:
+  role: EKS_KARPENTER_NODE_ROLE
+  amiSelectorTerms:
+    - alias: al2023@latest
+  subnetSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: EKS_CLUSTER
+  securityGroupSelectorTerms:
+    - tags:
+        karpenter.sh/discovery: EKS_CLUSTER
+  metadataOptions: # IMDS only for the node itself: pods use Pod Identity
+    httpEndpoint: enabled
+    httpTokens: required
+    httpPutResponseHopLimit: 1
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: EKS_WORKER_DISK_GIBGi
+        volumeType: gp3
+        iops: 6000
+        throughput: 500
+        encrypted: true
+        deleteOnTermination: true
+  # Runs before nodeadm, as eks-quark8s-1's worker node group (agent-substrate/substrate#2994 byte-based dirty limits).
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+    --BOUNDARY
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    set -euo pipefail
+    mkdir -p /var/lib/ate && chmod 755 /var/lib/ate
+    cat > /etc/sysctl.d/99-ate-io.conf <<EOF
+    vm.dirty_background_bytes = 1073741824
+    vm.dirty_bytes = EKS_WORKER_DIRTY_BYTES
+    vm.dirty_expire_centisecs = 500
+    vm.dirty_writeback_centisecs = 100
+    EOF
+    sysctl --system
+
+    --BOUNDARY--
+  tags:
+    Name: EKS_CLUSTER-gvisor
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata:
+  name: gvisor
+spec:
+  template:
+    metadata:
+      labels:
+        ate.dev/sandboxClass: gvisor
+    spec:
+      nodeClassRef:
+        group: karpenter.k8s.aws
+        kind: EC2NodeClass
+        name: gvisor
+      taints:
+        - key: ate.dev/sandboxClass
+          value: gvisor
+          effect: NoSchedule
+      requirements:
+        - key: kubernetes.io/arch
+          operator: In
+          values: [arm64]
+        - key: karpenter.sh/capacity-type
+          operator: In
+          values: [on-demand]
+        - key: node.kubernetes.io/instance-type
+          operator: In
+          values: EKS_WORKER_INSTANCE_TYPES
+      # Cores and worker hosts suspend to S3 before a node goes; Karpenter never takes one with a worker on it.
+      expireAfter: Never
+  disruption:
+    consolidationPolicy: WhenEmpty
+    consolidateAfter: 10m
+  limits:
+    cpu: EKS_WORKER_CPU_LIMIT

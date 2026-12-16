@@ -1,0 +1,156 @@
+# Quark Cloud (quark-control) on EKS, in namespace quark-cloud, on the shared RDS (rds.tf; database and login made by
+# `scripts/eks.py cloud-db`). scripts/eks.py fills in the EKS_* values and creates before applying:
+#   Secret quark-cloud: signing-key, database-password, github-client-id/-secret, github-app-id/-key
+#     (from Secrets Manager: <cluster>/quark-cloud/postgres, /signing-key, /github-app)
+#   Secret quark-cluster-api: the token Quark Cloud and workspace-gateway share (also in agent-system)
+#   ConfigMap rds-ca: the RDS CA bundle (verify-full)
+# People reach it through the gateway's cluster listener (k8s/eks/edge.yaml), which forwards every path but /dp/.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: quark-cloud
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny-ingress
+  namespace: quark-cloud
+spec:
+  podSelector: {}
+  policyTypes: [Ingress]
+---
+# Only the gateway (the front door, and Clusters' calls) and the credential provider (installation tokens) call it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: quark-control
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: agent-system
+          podSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values: [workspace-gateway, github-credential-provider]
+      ports:
+        - port: 8080
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  selector:
+    app.kubernetes.io/name: quark-control
+  ports:
+    - port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: quark-control
+  namespace: quark-cloud
+spec:
+  replicas: 1 # as the pilot; more needs a check that no state lives only in memory
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: quark-control
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: quark-control
+    spec:
+      automountServiceAccountToken: false
+      affinity:
+        nodeAffinity: # system nodes only, never the gVisor workers
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: ate.dev/sandboxClass
+                    operator: DoesNotExist
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: quark-control
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: quark-control
+          image: EKS_QUARK_CONTROL_IMAGE
+          env:
+            - name: QUARK_CONTROL_URL # where people reach it
+              value: EKS_PUBLIC_URL
+            - name: QUARK_CONTROL_DATABASE_HOST
+              value: EKS_DATABASE_HOST
+            - name: QUARK_CONTROL_DATABASE_PORT
+              value: "EKS_DATABASE_PORT"
+            - name: QUARK_CONTROL_DATABASE_NAME
+              value: EKS_DATABASE_NAME
+            - name: QUARK_CONTROL_DATABASE_USER
+              value: EKS_DATABASE_USER
+            - name: QUARK_CONTROL_DATABASE_CA
+              value: /etc/rds-ca/ca.pem
+            - name: QUARK_CONTROL_DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: database-password}
+            - name: QUARK_CONTROL_SIGNING_KEY
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: signing-key}
+            - name: QUARK_CONTROL_GITHUB_CLIENT_ID # GitHub sign-in (the deployment's Quark Cloud GitHub App)
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-client-id}
+            - name: QUARK_CONTROL_GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-client-secret}
+            - name: QUARK_CONTROL_GITHUB_APP_ID # the same App: cores' installation tokens
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-app-id}
+            - name: QUARK_CONTROL_GITHUB_APP_KEY
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: github-app-key}
+            - name: QUARK_CONTROL_CLUSTERS_URL
+              value: http://workspace-gateway-clusters.agent-system.svc.cluster.local:8090
+            - name: QUARK_CONTROL_CLUSTERS_TOKEN
+              valueFrom:
+                secretKeyRef: {name: quark-cluster-api, key: token}
+            # Cores get a placeholder token; github-credential-provider adds the real one at egress.
+            - name: QUARK_CONTROL_CLUSTERS_GITHUB_EGRESS
+              value: "true"
+            # Orgs' AWS accounts trust this role: the gateway's own (terraform output org_roles_principal_arn).
+            - name: QUARK_CONTROL_AWS_PRINCIPAL
+              value: EKS_ORG_ROLES_PRINCIPAL
+          ports:
+            - containerPort: 8080
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8080}
+            periodSeconds: 5
+          resources:
+            requests: {cpu: 50m, memory: 64Mi}
+            limits: {memory: 256Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - name: rds-ca
+              mountPath: /etc/rds-ca
+              readOnly: true
+      volumes:
+        - name: rds-ca
+          configMap:
+            name: rds-ca

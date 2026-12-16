@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 # Fixed, so that both clusters' tunnels can be open at once.
-PORTS = {"eks-quark8s-1": 16443, "eks-quark8s-min-1": 16444}
+PORTS = {"eks-quark8s-1": 16443, "eks-quark8s-min-1": 16444, "eks-quark": 16445}
 STATE = Path.home() / ".cache/quark8s"
 ONLINE_TIMEOUT = 180  # a new bastion takes about a minute to register with SSM
 OPEN_TIMEOUT = 30

@@ -1,0 +1,26 @@
+# github-credential-provider on EKS: Quark Clusters' installation tokens (from Quark Cloud) and their org and person
+# agent keys, sealed in DynamoDB with the gateway's KMS key. No quark8s GitHub App.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: github-credential-provider
+  namespace: agent-system
+spec:
+  template:
+    spec:
+      containers:
+        - name: provider
+          env:
+            - name: AWS_REGION
+              value: EKS_REGION
+            - name: GITHUB_APP_SECRET_ID
+              $patch: delete
+            - name: USERS_TABLE
+              value: EKS_USERS_TABLE
+            - name: KMS_KEY_ID
+              value: EKS_SEALED_KMS_KEY
+            - name: QUARK_CLOUD_INTERNAL_URL
+              value: http://quark-control.quark-cloud.svc.cluster.local:8080
+            - name: CLUSTER_API_TOKEN
+              valueFrom:
+                secretKeyRef: { name: quark-cluster-api, key: token }

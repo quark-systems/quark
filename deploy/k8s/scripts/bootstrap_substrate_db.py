@@ -69,6 +69,26 @@ for u in OWNER RW; do
   PGUSER="$user" PGPASSWORD="$pw" psql -X -At -c \
     "select current_user, ssl, pg_has_role(current_user,'substrate_owner','member') as owner, pg_has_role(current_user,'substrate_readwrite','member') as rw from pg_stat_ssl where pid = pg_backend_pid()"
 done
+[ -n "${QC_USER:-}" ] || exit 0
+# Quark Cloud (--quark-cloud): its own login and database on the same RDS, owned by that login. CREATE DATABASE can't
+# run in a transaction, so this is a second psql.
+cat > /tmp/qc.sql <<'EOF'
+\set ON_ERROR_STOP 1
+\set qc_user `printenv QC_USER`
+\set qc_password `printenv QC_PW`
+\set qc_db `printenv QC_DB`
+SELECT format('CREATE ROLE %I LOGIN', :'qc_user')
+ WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = :'qc_user') \gexec
+SELECT format('ALTER ROLE %I PASSWORD %L', :'qc_user', :'qc_password') \gexec
+SELECT format('GRANT %I TO CURRENT_USER WITH SET TRUE', :'qc_user') \gexec
+SELECT format('CREATE DATABASE %I OWNER %I', :'qc_db', :'qc_user')
+ WHERE NOT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'qc_db') \gexec
+SELECT format('REVOKE ALL ON DATABASE %I FROM PUBLIC', :'qc_db') \gexec
+EOF
+psql -X -q -f /tmp/qc.sql
+echo "Quark Cloud database ready; verifying its login (sslmode=verify-full)"
+PGUSER="$QC_USER" PGPASSWORD="$QC_PW" PGDATABASE="$QC_DB" psql -X -At -c \
+  "select current_user, current_database(), ssl from pg_stat_ssl where pid = pg_backend_pid()"
 """
 
 
@@ -84,6 +104,11 @@ def main() -> int:
     p.add_argument("--tf-dir", default=str(ROOT / "infra/terraform/envs/eks-quark8s-1"))
     p.add_argument("--timeout", type=int, default=300, help="seconds")
     p.add_argument("--keep", action="store_true", help="do not delete the namespace afterwards")
+    p.add_argument(
+        "--quark-cloud",
+        action="store_true",
+        help="also create Quark Cloud's login and database (terraform output quark_cloud_db_secret_arn; eks-quark)",
+    )
     a = p.parse_args()
 
     tf = json.loads(
@@ -99,6 +124,10 @@ def main() -> int:
     owner = secret(tfo["rds_login_secret_arns"]["owner"])
     rw = secret(tfo["rds_login_secret_arns"]["readwrite"])
     ca = urllib.request.urlopen(tfo["rds_ca_bundle_url"], timeout=30).read().decode()
+    quark_cloud = {}
+    if a.quark_cloud:
+        qc = secret(tfo["quark_cloud_db_secret_arn"])
+        quark_cloud = {"QC_USER": qc["username"], "QC_PW": qc["password"], "QC_DB": qc["dbname"]}
 
     kc = ["kubectl", "--context", a.context]
     meta = {"namespace": NAMESPACE, "labels": {"app": JOB, "Project": "agent-platform"}}
@@ -118,6 +147,7 @@ def main() -> int:
                 "OWNER_PW": owner["password"],
                 "RW_USER": rw["username"],
                 "RW_PW": rw["password"],
+                **quark_cloud,
             },
         },
         {

@@ -1,0 +1,137 @@
+variable "region" {
+  type = string
+}
+
+variable "aws_profile" {
+  type    = string
+  default = "default"
+}
+
+variable "owner" {
+  type    = string
+  default = "quark"
+}
+
+variable "extra_tags" {
+  description = "Tags added to every resource, for example the ones an account's tag policy requires on new instances."
+  type        = map(string)
+  default     = {}
+}
+
+variable "hibernate" {
+  description = "true removes EKS (control plane, nodes, Pod Identity associations) and the NAT gateway; data stores, KMS, secrets, ECR, RDS and the VPC stay. Set by `just eks-sleep` / `just eks-wake`, not by hand."
+  type        = bool
+  default     = false
+}
+
+variable "cluster_name" {
+  type    = string
+  default = "eks-quark"
+}
+
+variable "kubernetes_version" {
+  type    = string
+  default = "1.37"
+}
+
+variable "vpc_cidr" {
+  type    = string
+  default = "10.44.0.0/16"
+}
+
+variable "system_instance_type" {
+  description = "Graviton (arm64) system nodes: Quark Cloud, the gateway, Substrate's control plane, Envoy, Karpenter."
+  type        = string
+  default     = "m8g.xlarge"
+}
+
+variable "worker_instance_types" {
+  description = "Instance types Karpenter may launch for gVisor worker nodes (arm64, on demand). One WorkerPool replica fills one node and holds about 19 runtimes."
+  type        = list(string)
+  default     = ["r8g.4xlarge"]
+}
+
+variable "worker_warm_nodes" {
+  description = "gVisor worker nodes kept running while idle (the WorkerPool's replicas): 1 keeps the first wake fast, 0 costs nothing when nobody works."
+  type        = number
+  default     = 1
+}
+
+variable "worker_max_nodes" {
+  description = "Most gVisor worker nodes Karpenter may run at once (a cost ceiling)."
+  type        = number
+  default     = 3
+}
+
+variable "worker_disk_gib" {
+  description = "Root volume for gVisor workers; holds /var/lib/ate (live durableDirs + node-local snapshots), sized for ~19 actors x (20 GiB live + 20 GiB snapshot) + headroom."
+  type        = number
+  default     = 800
+}
+
+variable "worker_dirty_bytes" {
+  description = "vm.dirty_bytes on gVisor workers: about 1/8 of node RAM (r8g.4xlarge = 128 GiB)."
+  type        = number
+  default     = 17179869184 # 16 GiB
+}
+
+variable "substrate_image_tag" {
+  description = "Substrate release whose images are mirrored into ECR (ATE_IMAGE_TAG)."
+  type        = string
+  default     = "v1.0.1"
+}
+
+variable "rds_instance_class" {
+  type    = string
+  default = "db.t4g.medium"
+}
+
+variable "rds_allocated_storage_gib" {
+  type    = number
+  default = 50
+}
+
+variable "substrate_db_name" {
+  type    = string
+  default = "substrate"
+}
+
+variable "substrate_owner_login" {
+  description = "LOGIN user created by setup.sql that owns the substrate schema (member of NOLOGIN role substrate_owner)."
+  type        = string
+  default     = "substrate_owner_login"
+}
+
+variable "substrate_readwrite_login" {
+  description = "LOGIN user created by setup.sql for runtime read/write (member of NOLOGIN role substrate_readwrite)."
+  type        = string
+  default     = "substrate_readwrite_login"
+}
+
+variable "quark_cloud_db_name" {
+  description = "Quark Cloud's database, in the same RDS instance as Substrate's."
+  type        = string
+  default     = "quark_cloud"
+}
+
+variable "quark_cloud_db_login" {
+  type    = string
+  default = "quark_cloud"
+}
+
+variable "substrate_db_secret_version" {
+  description = "Bump to regenerate the DB passwords / rewrite the secrets (e.g. after the RDS endpoint changes). Write-only secret values are only sent when this changes."
+  type        = number
+  default     = 1
+}
+
+variable "platform_hostname" {
+  description = "Where people reach Quark Cloud and their runtimes. Terraform creates a Route 53 zone for it; delegate it from the parent domain's DNS with the zone's NS records (output route53_name_servers)."
+  type        = string
+}
+
+variable "waf_rate_limit" {
+  description = "Requests per 5 minutes one IP may send before WAF blocks it."
+  type        = number
+  default     = 3000
+}

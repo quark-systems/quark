@@ -1,0 +1,51 @@
+# agent-system on EKS: default deny + DNS (as k8s/kind/base/networkpolicy.yaml, without moto), and the edge's Envoy
+# reaching the gateway's cluster listener. The services keep their own policies
+# (k8s/platform/workspace-gateway, github-credential-provider) and kind/base/clusters.yaml's Quark Cloud peers.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: agent-system
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-dns
+  namespace: agent-system
+spec:
+  podSelector: {}
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+---
+# The front door: CloudFront -> NLB -> Envoy (edge.yaml) -> the gateway's :8090, which serves /dp/<id>/ and forwards
+# everything else to Quark Cloud.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: workspace-gateway-edge
+  namespace: agent-system
+spec:
+  podSelector:
+    matchLabels:
+      app: workspace-gateway
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: envoy-gateway-system
+      ports:
+        - { port: 8090, protocol: TCP }
