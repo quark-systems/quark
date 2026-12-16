@@ -85,6 +85,27 @@ quarkd telemetry --limit 20
 
 or read `GET /v1/telemetry/recent`.
 
+## On Quark Cloud
+
+An org's admins set its telemetry policy in the console's **Org settings**:
+
+- **Default**: the level members start at. Quark Cloud's default is `usage`.
+- **Required**: the least anyone may choose. A member must agree to it before
+  Quark Cloud opens their projects in the org.
+- **Highest allowed**: the most anyone may choose.
+
+Every member sees the org's telemetry notice when they join, saying what their
+projects share, and agrees to it. When an admin raises the required level,
+everyone who agreed to less sees the notice again, and their projects don't
+open until they agree. Each person picks their own level, inside the policy,
+in **Your account > Telemetry**.
+
+Each project runtime's quarkd asks Quark Cloud for its owner's level every
+minute and sends at it (`GET /v1/data-planes/{id}/telemetry`); the app's
+Privacy screen shows that the org decides. The policy applies only to the
+org's Quark Cloud projects: projects on a person's own computer follow their
+own setting.
+
 ## Turn it off everywhere
 
 Any of these turns telemetry off, whatever the app says:
@@ -93,8 +114,7 @@ Any of these turns telemetry off, whatever the app says:
   release builds carry one.
 - `DO_NOT_TRACK=1` in quarkd's environment.
 - `QUARK_TELEMETRY=off` in quarkd's environment. `QUARK_TELEMETRY` sets the
-  level outright (`off`, `usage` or `content`); Quark Cloud uses it to apply
-  an org's policy to each runtime.
+  level outright (`off`, `usage` or `content`), over an org's policy too.
 
 To send to your own PostHog instead, set `QUARK_TELEMETRY_KEY` and
 `QUARK_TELEMETRY_HOST`.

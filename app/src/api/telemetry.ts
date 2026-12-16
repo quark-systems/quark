@@ -8,7 +8,7 @@ import { req } from "./client";
 export type TelemetryLevel = "off" | "usage" | "content";
 
 /** Why the level in effect differs from the one chosen. */
-export type TelemetryLimit = "do_not_track" | "environment" | "no_key";
+export type TelemetryLimit = "do_not_track" | "environment" | "org" | "no_key";
 
 export interface TelemetryStatus {
   level: TelemetryLevel;

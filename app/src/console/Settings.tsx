@@ -6,6 +6,7 @@ import { Badge, Banner, Button, ButtonLink, CopyField, Dialog, Field, PersonMark
 import { api, ApiError, type CloudCluster, type CloudOrg, type OrgInvitation, type OrgMember, type OrgProject } from "./api";
 import { GitHubMark } from "./Connections";
 import { PageHead, SectionHead } from "./kit";
+import { TelemetryPolicy } from "./Telemetry";
 
 /** What a short name may be: 2 to 39 lower case letters, digits and single dashes. */
 /** Why a short name was refused, with the free one Quark Cloud suggests when it is taken. */
@@ -87,7 +88,7 @@ export function Settings({ org, changed, people }: {
 
   return (
     <div className="flex w-full max-w-[820px] flex-col gap-6" data-testid="org-settings">
-      <PageHead title="Org settings" sub={`Name, sign-in and deleting ${org.name}.`} />
+      <PageHead title="Org settings" sub={`Name, sign-in, telemetry and deleting ${org.name}.`} />
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
       {!owner && <Banner tone="info" title="Only an owner changes these.">{owners.length ? `${owners.map((m) => m.user.name).join(", ")} can.` : "Ask an owner."}</Banner>}
 
@@ -124,6 +125,8 @@ export function Settings({ org, changed, people }: {
           </Row>
         </div>
       </section>
+
+      <TelemetryPolicy org={org} />
 
       {owner && (
         <section className="flex flex-col gap-2.5" aria-labelledby="set-delete">

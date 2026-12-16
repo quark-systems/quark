@@ -4214,3 +4214,141 @@ async fn eve_token(r: &axum::Router) -> String {
         .unwrap()
         .to_string()
 }
+
+#[tokio::test]
+async fn an_orgs_telemetry_policy_bounds_members_and_a_raised_floor_needs_agreeing() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Telemetry"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/telemetry");
+
+    // Nothing set: Quark Cloud's default, and the notice not yet shown.
+    let (s, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["policy"]["default"], "usage");
+    assert_eq!(v["policy"]["floor"], "off");
+    assert_eq!(v["policy"]["max"], "content");
+    assert_eq!(v["me"]["level"], "usage");
+    assert_eq!(v["me"]["notice_due"], true);
+    assert_eq!(v["me"]["agreement_required"], false);
+
+    // A runtime Ada owns, registered by its core.
+    let (_, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "tele", "region": "us-west-2"})),
+    )
+    .await;
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let reg = json!({"code": made["registration_code"], "jwk": KeyPair::generate().unwrap().public(),
+                     "address": "https://core.test/tele", "version": "0.5.0"});
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(reg),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Bob joins as an admin.
+    let who = person();
+    let login = who.split_once(':').unwrap().1.to_string();
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "admin", "login": login})),
+    )
+    .await;
+    let bob = sign_in(&r, &who).await;
+    let bt = bob["access_token"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(bt),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // A policy out of order is refused.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &path,
+        Some(bt),
+        Some(json!({"default": "off", "floor": "usage", "max": "content"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    // Bob requires usage: he agreed by setting it; Ada must agree first.
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &path,
+        Some(bt),
+        Some(json!({"default": "usage", "floor": "usage", "max": "usage"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["me"]["agreement_required"], false);
+    let (_, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(v["me"]["agreement_required"], true);
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+
+    // Outside the policy is refused; Ada agrees and gets her token.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{path}/me"),
+        Some(at),
+        Some(json!({"level": "off"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, v, _) = call(&r, "POST", &format!("{path}/agree"), Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["me"]["agreement_required"], false);
+    assert_eq!(v["me"]["notice_due"], false);
+    assert_eq!(v["me"]["agreed"], "usage");
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/tokens",
+        Some(at),
+        Some(json!({"data_plane": dp})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+
+    // Only an admin sets the policy; someone outside sees nothing.
+    let eve = sign_in(&r, &person()).await;
+    let (s, _, _) = call(&r, "GET", &path, eve["access_token"].as_str(), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}

@@ -1115,6 +1115,30 @@ impl Core {
         Ok((p.policies, p.consents))
     }
 
+    /// The level the org's telemetry policy sets for this runtime's owner;
+    /// `None` from an older Quark Cloud.
+    pub async fn telemetry_level(&self) -> anyhow::Result<Option<quark_systems::TelemetryLevel>> {
+        #[derive(serde::Deserialize)]
+        struct Policy {
+            level: quark_systems::TelemetryLevel,
+        }
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/telemetry",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        let p: Policy = res.error_for_status()?.json().await?;
+        Ok(Some(p.level))
+    }
+
     fn machines_url(&self, rest: &str) -> String {
         format!(
             "{}/v1/data-planes/{}/machines{rest}",
@@ -1181,6 +1205,18 @@ impl Core {
                     }
                     Err(e) => {
                         tracing::warn!(error = %format!("{e:#}"), "asking for the org's agent policies failed")
+                    }
+                }
+                // The org's telemetry policy decides what this runtime
+                // sends. A failed ask keeps the last answer.
+                match self.telemetry_level().await {
+                    Ok(level) => {
+                        if let Some(t) = quark_telemetry::global() {
+                            t.set_org_level(level);
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "asking for the org's telemetry policy failed")
                     }
                 }
                 // Every agent sign-in on a Cluster is a person's own; the org

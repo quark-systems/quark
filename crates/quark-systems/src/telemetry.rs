@@ -66,6 +66,10 @@ pub enum TelemetryLimit {
     /// `QUARK_TELEMETRY` is set in quarkd's environment (on Quark Cloud,
     /// by the org's telemetry policy).
     Environment,
+    /// The org's telemetry policy sets the level on this Quark Cloud
+    /// runtime: the member's own choice within the org's floor and highest
+    /// allowed level, or the org's default.
+    Org,
     /// This build has no telemetry key (a build from source), and none is
     /// set with `QUARK_TELEMETRY_KEY`, so nothing can be sent.
     NoKey,

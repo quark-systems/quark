@@ -9,12 +9,13 @@ import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
 import { MyTrackers } from "./Trackers";
 import { MyCloudAccounts } from "./CloudAccounts";
 import { MyAgents } from "./MyAgents";
+import { MyTelemetry } from "./Telemetry";
 import { ROLE_WORD, shownRole } from "./People";
 
 /** The sections of the page, in order: the nav links to each. */
 export const ACCOUNT_SECTIONS = [
   { id: "profile", label: "Profile" }, { id: "agents", label: "Your agents" }, { id: "connections", label: "Your connections" },
-  { id: "devices", label: "Devices" }, { id: "orgs", label: "Orgs" },
+  { id: "devices", label: "Devices" }, { id: "orgs", label: "Orgs" }, { id: "telemetry", label: "Telemetry" },
 ] as const;
 
 /** A device as sign-in recorded it, in words. */
@@ -137,6 +138,8 @@ export function Account({ user, orgs, open, changed, createOrg }: {
           ))}
         </Table>
       </section>
+
+      <MyTelemetry orgs={orgs} />
 
       <Dialog open={ask?.kind === "device"} onOpenChange={() => setAsk(null)} testid="sign-out-device"
         title={ask?.kind === "device" ? (ask.session.id === here ? "Sign out of Quark Cloud on this device?" : `Sign out of ${deviceWord(ask.session.device)}?`) : ""}

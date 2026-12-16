@@ -82,6 +82,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "019_cloud_accounts",
         include_str!("../migrations/019_cloud_accounts.sql"),
     ),
+    (
+        "020_telemetry",
+        include_str!("../migrations/020_telemetry.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -509,6 +513,111 @@ impl Db {
                     SET allowed = EXCLUDED.allowed, subscription = EXCLUDED.subscription,
                         api_key = EXCLUDED.api_key, set_by = EXCLUDED.set_by, set_at = now()",
                 &[&org_id, &p.harness, &p.allowed, &p.subscription, &p.api_key, &set_by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The org's telemetry policy, if an admin set one.
+    pub async fn telemetry_policy(
+        &self,
+        org_id: &str,
+    ) -> anyhow::Result<Option<TelemetryPolicyRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT t.default_level, t.floor, t.max, t.set_by, u.name, t.set_at
+                 FROM org_telemetry t LEFT JOIN users u ON u.id = t.set_by
+                 WHERE t.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| TelemetryPolicyRow {
+            default_level: r.get(0),
+            floor: r.get(1),
+            max: r.get(2),
+            set_by: r.get(3),
+            set_by_name: r.get(4),
+            set_at: r.get(5),
+        }))
+    }
+
+    pub async fn set_telemetry_policy(
+        &self,
+        org_id: &str,
+        default_level: &str,
+        floor: &str,
+        max: &str,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_telemetry (org_id, default_level, floor, max, set_by)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (org_id) DO UPDATE
+                    SET default_level = EXCLUDED.default_level, floor = EXCLUDED.floor,
+                        max = EXCLUDED.max, set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &default_level, &floor, &max, &by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// A member's own telemetry level and the notice they agreed to.
+    pub async fn member_telemetry(
+        &self,
+        org_id: &str,
+        user_id: &str,
+    ) -> anyhow::Result<Option<MemberTelemetry>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT telemetry_level, telemetry_agreed, telemetry_agreed_at FROM memberships
+                 WHERE org_id = $1 AND user_id = $2",
+                &[&org_id, &user_id],
+            )
+            .await?;
+        Ok(row.map(|r| MemberTelemetry {
+            level: r.get(0),
+            agreed: r.get(1),
+            agreed_at: r.get(2),
+        }))
+    }
+
+    /// Sets a member's own level; `None` goes back to the org's default.
+    pub async fn set_member_telemetry(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        level: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE memberships SET telemetry_level = $3 WHERE org_id = $1 AND user_id = $2",
+                &[&org_id, &user_id, &level],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records that a member read the org's telemetry notice and agreed to
+    /// the required level it named.
+    pub async fn agree_telemetry(
+        &self,
+        org_id: &str,
+        user_id: &str,
+        floor: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "UPDATE memberships SET telemetry_agreed = $3, telemetry_agreed_at = now()
+                 WHERE org_id = $1 AND user_id = $2",
+                &[&org_id, &user_id, &floor],
             )
             .await?;
         Ok(())
@@ -2517,6 +2626,25 @@ pub struct AgentConsent {
     pub by_name: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+}
+
+/// An org's stored telemetry policy.
+#[derive(Debug, Clone)]
+pub struct TelemetryPolicyRow {
+    pub default_level: String,
+    pub floor: String,
+    pub max: String,
+    pub set_by: Option<String>,
+    pub set_by_name: Option<String>,
+    pub set_at: OffsetDateTime,
+}
+
+/// A member's own telemetry level and the notice they agreed to.
+#[derive(Debug, Clone, Default)]
+pub struct MemberTelemetry {
+    pub level: Option<String>,
+    pub agreed: Option<String>,
+    pub agreed_at: Option<OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]

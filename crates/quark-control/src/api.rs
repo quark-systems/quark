@@ -111,6 +111,18 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/agent-policies/{harness}",
             axum::routing::put(set_agent_policy),
         )
+        .route(
+            "/v1/orgs/{org}/telemetry",
+            get(crate::telemetry::get_telemetry).put(crate::telemetry::set_policy),
+        )
+        .route(
+            "/v1/orgs/{org}/telemetry/me",
+            put(crate::telemetry::set_mine),
+        )
+        .route(
+            "/v1/orgs/{org}/telemetry/agree",
+            post(crate::telemetry::agree),
+        )
         .route("/v1/orgs/{org}/setup", get(org_setup))
         .route("/v1/orgs/{org}/setup/{step}", put(mark_setup))
         .route("/v1/orgs/{org}/summary", get(org_summary))
@@ -173,6 +185,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/data-planes/{dp}/owner-agents/{kind}",
             post(core_move_owner_agent),
+        )
+        .route(
+            "/v1/data-planes/{dp}/telemetry",
+            get(crate::telemetry::core_telemetry),
         )
         .route(
             "/v1/data-planes/{dp}/agent-policies",
@@ -1579,6 +1595,10 @@ pub(crate) async fn user_token(
         None if role == Role::Admin => Role::Admin,
         _ => return Err(ApiError::not_found("data plane")),
     };
+    // The org requires a telemetry level the person hasn't agreed to yet.
+    if crate::telemetry::agreement_required(app, &dp.org_id, user_id).await? {
+        return Err(crate::telemetry::agreement_refused());
+    }
     // Their GitHub account, so the cluster stamps their commits with it.
     let github = match app.db.identity_of(user_id, "github").await? {
         Some((id, Some(login))) => Some((id, login)),
