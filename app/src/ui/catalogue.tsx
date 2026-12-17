@@ -262,7 +262,7 @@ export const CATALOGUE: CatalogueEntry[] = [
     contract: "title, question?, icon?; children are SettingRows, divided by lines; id is the anchor a link scrolls to.",
     example: () => (
       <div style={{ width: 520 }}>
-        <SettingGroup title="Verification and merging" question="How does work ship?" icon="shield-check">
+        <SettingGroup title="Merging" question="How does work ship?" icon="shield-check">
           <SettingRow title="Merge pull requests when checks pass" help="The coordinator merges this project's pull requests as soon as they are green." control={<ToggleSample bare />} />
           <SettingRow title="Holdout tests" help="Hidden tests that run before a pull request can merge." tags={<Badge>Commits to project repo</Badge>} />
         </SettingGroup>
@@ -790,9 +790,9 @@ function FilterChipExample() {
 function SearchBoxExample() {
   const [q, setQ] = useState("");
   const all = [
-    { id: "merging", kind: "Section", label: "Verification and merging", detail: "How does work ship?" },
-    { id: "merge-when-green", kind: "Setting", label: "Merge pull requests when checks pass", detail: "Verification and merging" },
-    { id: "away", kind: "Setting", label: "What reaches you while away or quiet", detail: "Notifications and automation" },
+    { id: "merging", kind: "Section", label: "Merging", detail: "How does work ship?" },
+    { id: "merge-when-green", kind: "Setting", label: "Merge pull requests when checks pass", detail: "Merging" },
+    { id: "away", kind: "Setting", label: "What reaches you while away or quiet", detail: "Notifications" },
   ];
   const shown = all.filter((x) => x.label.toLowerCase().includes(q.trim().toLowerCase()))
     .map((x) => ({ ...x, label: <Highlight text={x.label} query={q} /> }));
@@ -806,8 +806,8 @@ function SectionNavExample() {
       <SectionNav label="Example sections" current={at} onPick={setAt} items={[
         { id: "general", label: "General", icon: "id-card", href: "#/catalogue" },
         { id: "repositories", label: "Repositories", icon: "repository", href: "#/catalogue" },
-        { id: "merging", label: "Verification and merging", icon: "shield-check", href: "#/catalogue", marked: true, markLabel: "Has changed settings" },
-        { id: "notifications", label: "Notifications and automation", icon: "bell", href: "#/catalogue", count: 2 },
+        { id: "merging", label: "Merging", icon: "shield-check", href: "#/catalogue", marked: true, markLabel: "Has changed settings" },
+        { id: "notifications", label: "Notifications", icon: "bell", href: "#/catalogue", count: 2 },
       ]} />
     </div>
   );

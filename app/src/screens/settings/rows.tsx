@@ -3,14 +3,13 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectCredentials, ProjectSettings, SourceVerification,
+  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, SourceVerification,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
 import { errText } from "../../util";
 import { ChangeAgent } from "../../components/ChangeAgent";
 import { HideProject } from "../../components/HideProject";
-import { KeptToken } from "../../components/KeptToken";
 import { MergeTargets } from "../../components/MergeTargets";
 import { PersonaPicker } from "../../components/PersonaPicker";
 import { ProjectCloudAccountPicker } from "../../components/ProjectCloudAccount";
@@ -18,7 +17,6 @@ import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectRepos } from "../../components/ProjectRepos";
-import { IssueSync } from "../dashboard/IssueSync";
 import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
@@ -78,8 +76,6 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
   "cloud-account": ({ ctx }) => (ctx.cloud ? { control: <ProjectCloudAccountPicker pid={ctx.pid} cloud={ctx.cloud} onChange={ctx.setCloud} /> } : {}),
-  "issue-sync": ({ ctx }) => ({ children: <IssueSync project={ctx.project} /> }),
-  "github-token": ({ ctx }) => ({ children: <GithubToken pid={ctx.pid} /> }),
 
   agent: ({ ctx }) => {
     const agent = ctx.settings?.agent_config ?? ctx.project.agent_config;
@@ -167,23 +163,6 @@ function Rename({ project }: { project: Project }) {
       {trimmed === "" && <FormError>A project needs a name.</FormError>}
       {err && <FormError>{err}</FormError>}
     </div>
-  );
-}
-
-function GithubToken({ pid }: { pid: string }) {
-  const connected = useStore((s) => s.connected);
-  const [creds, setCreds] = useState<ProjectCredentials | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    api.projectCredentials(pid).then(setCreds)
-      .catch((e) => { if (!(e instanceof NotAvailable)) setErr(errText(e)); });
-  }, [pid, connected]);
-  if (err) return <FormError>{err}</FormError>;
-  if (!creds) return null;
-  return (
-    <KeptToken kept={creds.github_token} what="GitHub token" testId="settings-github-token" placeholder="github_pat_…"
-      onSave={async (t) => setCreds(await api.setProjectGithubToken(pid, t))}
-      onForget={async () => setCreds(await api.clearProjectGithubToken(pid))} />
   );
 }
 

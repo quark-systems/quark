@@ -180,15 +180,15 @@ test("routes: project tabs, one Settings page, All projects home, and old links 
   await expect(tabs.getByRole("link", { name: "Pull requests" })).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("pr-state")).toHaveText("Open");
 
-  // Settings is one page of seven groups; the old Dispatch and Automation links open their groups.
+  // Settings is one page of eight one-word groups; the old Dispatch and Automation links open their groups.
   await page.getByTestId("nav-settings").click();
   const sections = page.getByRole("navigation", { name: "Settings sections" });
-  await expect(sections.getByRole("link")).toHaveText(["General", "Repositories", "Coordinator", "Dispatch", "Verification and merging",
-    "Notifications and automation", "Hide, archive or delete"]);
+  await expect(sections.getByRole("link")).toHaveText(["General", "Repositories", "Connections", "Coordinator", "Dispatch", "Merging",
+    "Notifications", "Lifecycle"]);
   await open(page, "#/p/quark/dispatch");
   await expect(page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: "Dispatch" })).toHaveAttribute("aria-current", "page");
   await open(page, "#/p/quark/automation");
-  await expect(page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: "Notifications and automation" })).toHaveAttribute("aria-current", "page");
+  await expect(page.getByRole("navigation", { name: "Settings sections" }).getByRole("link", { name: "Notifications" })).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("nav-settings")).toHaveAttribute("aria-current", "page");
 
   // All projects folds in the decisions inbox and the PR center.

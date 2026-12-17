@@ -1,10 +1,11 @@
-// What a project's Settings holds: seven groups in the order a project is set up (who it is, what it
-// works on, who runs it, who gets each task, how work ships, how it reaches you, how it ends), and
+// What a project's Settings holds: eight groups, each named in one word, in the order a project is set
+// up (who it is, what it works on, what outside services it uses, who runs it, who gets each task, how
+// work ships, how it reaches you, how it ends), and
 // every setting in them with the words search matches. The page renders each setting by its id;
 // this file is only the index, so the left list, search, suggestions and filters share one source.
 import type { IconName } from "../../ui";
 
-export type GroupId = "general" | "repositories" | "coordinator" | "dispatch" | "merging" | "notifications" | "lifecycle";
+export type GroupId = "general" | "repositories" | "connections" | "coordinator" | "dispatch" | "merging" | "notifications" | "lifecycle";
 
 export interface SettingsGroup {
   id: GroupId;
@@ -34,12 +35,13 @@ export interface SettingDef {
 
 export const GROUPS: SettingsGroup[] = [
   { id: "general", label: "General", question: "What is it called and how does it show?", icon: "id-card", keywords: "identity name look appearance" },
-  { id: "repositories", label: "Repositories", question: "What does it work on?", icon: "repository", keywords: "repo repos git code sources issues" },
+  { id: "repositories", label: "Repositories", question: "What does it work on?", icon: "repository", keywords: "repo repos git code sources" },
+  { id: "connections", label: "Connections", question: "What outside services does it use?", icon: "link", keywords: "connections integrations services issues tracker cloud aws accounts" },
   { id: "coordinator", label: "Coordinator", question: "Who runs it?", icon: "compass", keywords: "agent model harness context captain" },
   { id: "dispatch", label: "Dispatch", question: "Which agent gets each task?", icon: "fork", keywords: "workers routing assign rules" },
-  { id: "merging", label: "Verification and merging", question: "How does work ship?", icon: "shield-check", keywords: "merge merging ship gates checks pull request pr ci verify" },
-  { id: "notifications", label: "Notifications and automation", question: "When does it reach you, and what runs on its own?", icon: "bell", keywords: "notifications notify alerts away quiet triggers automation" },
-  { id: "lifecycle", label: "Hide, archive or delete", question: "How does it end?", icon: "archive", keywords: "lifecycle archive delete hide remove" },
+  { id: "merging", label: "Merging", question: "How does work ship?", icon: "shield-check", keywords: "verification merge merging ship gates checks pull request pr ci verify" },
+  { id: "notifications", label: "Notifications", question: "When does it reach you, and what runs on its own?", icon: "bell", keywords: "notifications notify alerts away quiet triggers automation automations" },
+  { id: "lifecycle", label: "Lifecycle", question: "How does it end?", icon: "archive", keywords: "lifecycle archive delete hide remove end" },
 ];
 
 export const SETTINGS: SettingDef[] = [
@@ -49,10 +51,8 @@ export const SETTINGS: SettingDef[] = [
   { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
-  { id: "issue-tracking", group: "repositories", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
-  { id: "cloud-account", group: "repositories", title: "Cloud account", help: "The cloud account this project's agents work in. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role deploy infrastructure gcp azure" },
-  { id: "issue-sync", group: "repositories", title: "Issue sync (being retired)", help: "Older per-repository sync rules between Beads and GitHub. Issue tracking above replaces them.", keywords: "github issues beads tracker sync legacy rules" },
-  { id: "github-token", group: "repositories", title: "GitHub token for worker hosts", help: "Workers on worker hosts clone, push and open pull requests with it. Kept in the Keychain, used by no other project.", keywords: "pat credential secret keychain auth push token" },
+  { id: "issue-tracking", group: "connections", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
+  { id: "cloud-account", group: "connections", title: "Cloud account", help: "The cloud account this project's agents work in. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role deploy infrastructure gcp azure" },
 
   { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },
   { id: "compaction", group: "coordinator", title: "Compact the conversation automatically", help: "Quark asks the coordinator to wrap up and save what it learned, then replaces its conversation with a summary.", keywords: "compaction context window summary tokens threshold percent" },

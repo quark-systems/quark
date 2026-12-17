@@ -93,14 +93,6 @@ export function activeRules(b: BeadsStatus | undefined): SyncRule[] {
   return (b?.sync_rules ?? []).filter((r) => r.enabled);
 }
 
-/** "Beads for this project · synced with o/a and o/b", without the sync time. */
-export function beadsWhere(b: BeadsStatus): string {
-  const on = activeRules(b).map((r) => r.repository);
-  const synced = on.length === 0 ? "not synced with any tracker"
-    : on.length <= 2 ? `synced with ${on.join(" and ")}` : `synced with ${on.length} trackers`;
-  return `Beads for this project · ${synced}`;
-}
-
 /** Whether a new issue labelled `labels` would be pushed by some rule. */
 export function pushedTo(b: BeadsStatus | undefined, labels: string[]): string[] {
   return activeRules(b).filter((r) => r.direction !== "pull" && labels.includes(r.label)).map((r) => r.repository);

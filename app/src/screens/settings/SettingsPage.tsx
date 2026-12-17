@@ -8,7 +8,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, NotAvailable, ProjectAutomation, ProjectCloudAccount, ProjectSettings } from "../../api";
 import { go, href } from "../../nav";
 import { useProjectPersona } from "../../persona";
-import { useCapabilities, useStore } from "../../store";
+import { useStore } from "../../store";
 import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { Badge, Button, FilterChip, FormError, Highlight, Icon, SearchBox, SearchSuggestion, SectionNav, SettingGroup } from "../../ui";
@@ -20,9 +20,10 @@ import "../dashboard/settings.css";
 export function SettingsPage({ project: pid, group: groupParam, setting }: { project: string; group?: string; setting?: string }) {
   const project = useStore((s) => s.projects[pid]);
   const connected = useStore((s) => s.connected);
-  const { keychain } = useCapabilities();
   const persona = useProjectPersona(pid);
-  const group: GroupId = isGroup(groupParam) ? groupParam : "general";
+  // A setting's link names its group; an older link may name the group it used to be in, so the setting wins.
+  const linked = setting ? settingById(setting) : undefined;
+  const group: GroupId = linked ? linked.group : isGroup(groupParam) ? groupParam : "general";
 
   const [settings, setSettings] = useState<ProjectSettings | null>(null);
   const [automation, setAutomation] = useState<ProjectAutomation | null>(null);
@@ -63,7 +64,7 @@ export function SettingsPage({ project: pid, group: groupParam, setting }: { pro
   }
 
   const results = query.trim() !== "" || filter !== "all";
-  const availableSettings = SETTINGS.filter((d) => (d.id !== "github-token" || keychain) && (d.id !== "cloud-account" || cloud));
+  const availableSettings = SETTINGS.filter((d) => d.id !== "cloud-account" || cloud);
   const shown = results ? visible(query, filter, states, availableSettings) : availableSettings.filter((d) => d.group === group);
   const byGroup = (g: GroupId) => shown.filter((d) => d.group === g);
   const matching = visible(query, "all", states, availableSettings);

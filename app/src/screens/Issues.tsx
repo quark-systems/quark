@@ -10,7 +10,7 @@ import { go, href } from "../nav";
 import { loadBeads, setBeads, setIssueSeed, useStore } from "../store";
 import { step } from "../inbox";
 import {
-  activeRules, beadsWhere, chipCounts, chipList, CHIPS, githubNumber, inChip, IssueChip, issueMeta, openBlockers, refState, startWorkerMessage, statusLabel,
+  chipCounts, chipList, CHIPS, githubNumber, inChip, IssueChip, issueMeta, openBlockers, refState, startWorkerMessage, statusLabel,
 } from "../issues";
 import { ago, errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
@@ -179,46 +179,19 @@ export function Issues({ project: pid, id }: { project: string; id?: string }) {
   );
 }
 
-/** What the issues sync with and when they last did, with Sync now (or a way to set sync up) and New issue. */
+/** Where the issues live, a way to change it, and New issue. */
 function BeadsStrip({ b, onNew }: { b: BeadsStatus; onNew: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [err, setErr] = useState<string | null>(null);
   // An external tracker holds the issues; Beads keeps only decisions then.
   const activity = useStore((s) => s.beadsActivity[b.project_id] ?? 0);
   const [tracker, setTracker] = useState<string | null>(null);
   useEffect(() => {
     void api.issueTracking(b.project_id).then((t) => setTracker(t.provider === "builtin" ? null : describe(t)), () => undefined);
   }, [b.project_id, activity]);
-  if (tracker) {
-    return (
-      <div className="beads-strip" data-testid="beads-strip">
-        <span className="beads-dot ok" aria-hidden="true" />
-        <span className="grow">Issues in {tracker} · decisions stay in Beads</span>
-        <a className="btn" href={href({ name: "settings", project: b.project_id, group: "repositories", setting: "issue-tracking" })} data-testid="issue-tracking-settings">Tracker settings</a>
-        <button type="button" className="btn primary" onClick={onNew} title="New issue (n)">
-          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
-          New issue
-        </button>
-      </div>
-    );
-  }
-  const sync = async () => {
-    setBusy(true); setErr(null);
-    try { setBeads(await api.syncBeads(b.project_id)); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
-  };
-  const failed = b.last_sync && !b.last_sync.ok;
   return (
     <div className="beads-strip" data-testid="beads-strip">
-      <span className={"beads-dot" + (b.last_sync?.ok ? " ok" : "")} aria-hidden="true" />
-      <span className="grow">
-        {beadsWhere(b)}
-        {b.last_sync && <> · last sync {ago(b.last_sync.at)}</>}
-        {failed && <span className="bad"> · {b.last_sync!.message}</span>}
-        {err && <span className="bad"> · {err}</span>}
-      </span>
-      {activeRules(b).length > 0
-        ? <button type="button" className="btn" onClick={() => void sync()} disabled={busy}>{busy ? "Syncing…" : "Sync now"}</button>
-        : <a className="btn" href={href({ name: "settings", project: b.project_id, group: "repositories", setting: "issue-sync" })} data-testid="beads-sync-settings">Sync settings</a>}
+      <span className="beads-dot ok" aria-hidden="true" />
+      <span className="grow">{tracker ? <>Issues in {tracker} · decisions stay in Beads</> : "Issues built in (Beads) for this project"}</span>
+      <a className="btn" href={href({ name: "settings", project: b.project_id, group: "connections", setting: "issue-tracking" })} data-testid="issue-tracking-settings">Tracker settings</a>
       <button type="button" className="btn primary" onClick={onNew} title="New issue (n)">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>
         New issue
@@ -250,7 +223,7 @@ function BeadsSetup({ b }: { b: BeadsStatus }) {
       <div className="u-title">{b.state === "setting_up" ? "Setting up Beads…" : "This project has no issues yet"}</div>
       {b.state === "setting_up" ? <div className="faint">{b.detail ?? "Starting"}</div> : (
         <>
-          <div className="faint">Quark keeps this project's issues and memory in one Beads database for the whole project, outside its repos. Syncing with an issue tracker is optional and set in Settings.</div>
+          <div className="faint">Quark keeps this project's issues and memory in one Beads database for the whole project, outside its repos. Keeping them in GitHub Issues, Jira or Linear instead is optional and set in Settings › Connections.</div>
           <div><button type="button" className="btn big primary" onClick={() => void setup()} disabled={busy}>{busy ? "Setting up…" : "Set up Beads"}</button></div>
         </>
       )}

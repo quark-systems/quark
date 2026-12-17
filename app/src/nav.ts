@@ -21,7 +21,7 @@ export const ROUTES = {
   overview: "p/:project/overview", // the Project dashboard's Overview tab: live status and what changed since you last looked
   settings: "p/:project/settings/:group?/:setting?", // Settings: one group of settings (General first), optionally with one setting outlined
   metrics: "p/:project/metrics", // the Project dashboard's Metrics tab: how the work has gone
-  automation: "p/:project/automation", // an older link to Settings › Notifications and automation
+  automation: "p/:project/automation", // an older link to Settings › Notifications
   task: "t/:id", // one worker, open in its project's Agents tab
   inbox: "inbox/:id?", // decisions inbox, optionally with one decision selected
   prs: "prs", // PR center
