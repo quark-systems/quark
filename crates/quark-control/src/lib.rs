@@ -18,6 +18,7 @@ pub mod secret;
 pub mod sign_in;
 pub mod telemetry;
 pub mod trackers;
+pub mod updates;
 pub mod web;
 
 use std::sync::Arc;

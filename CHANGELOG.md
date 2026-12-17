@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud admins choose how runtimes move to a new release on the console's Updates page: by hand, while each
+  runtime sleeps (it wakes on the newest release, nothing running stops), or in a weekly window set in their own time.
+  `GET|PUT /v1/orgs/{org}/updates`; quark-control upgrades due runtimes every five minutes.
 - Every build says exactly what it is. A build after a release reports `0.5.0+51.gdefcd16d17d2` (51 commits after
   0.5.0, at that commit, `.dirty` when built with uncommitted changes) in the status bar, `quarkd --version`,
   `/v1/health` (`build`, `commit`), Quark Cloud's `/healthz` and the version each Quark Cluster reports to Quark

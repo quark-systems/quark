@@ -33,6 +33,15 @@ export interface OrgSetupState { github_connected: boolean; agents_chosen: boole
 export interface OrgSummary { admins: CloudUser[]; people?: number; invited?: number; connected_people?: number; projects?: number }
 /** A one-time agreement an org admin accepted for every runtime in the org, such as IBM Bob's license. */
 export interface AgentConsent { harness: string; consent: string; by: string; by_name: string; at: string }
+/** How an org's runtimes move to a new Quark Cloud release (crates/quark-control/src/updates.rs): by hand, while
+ * each sleeps, or in a weekly window (`day` 0 = Sunday and `hour`, both UTC, lasting `window_hours`). */
+export type UpdateMode = "manual" | "asleep" | "weekly";
+export interface UpdatePolicy {
+  mode: UpdateMode; day: number; hour: number; window_hours: number;
+  /** False when this Quark Cloud runs no runtimes on a Quark Cluster: nothing to upgrade. */
+  available: boolean; set_by: string | null; set_at: string | null;
+}
+
 /** An org's telemetry policy and your own level in it (docs/configuration/telemetry.md). */
 export type TelemetryLevelName = "off" | "usage" | "content";
 export interface OrgTelemetry {
@@ -181,6 +190,8 @@ export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: bool
 export const api = {
   me: () => call<Me>("GET", "/v1/me"),
   /** Quark Cloud's releases, newest first, and the one running. */
+  updatePolicy: (o: string) => call<UpdatePolicy>("GET", `${org(o)}/updates`),
+  setUpdatePolicy: (o: string, p: { mode: UpdateMode; day?: number; hour?: number }) => call<UpdatePolicy>("PUT", `${org(o)}/updates`, p),
   releases: (limit = 30) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
   allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),

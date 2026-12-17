@@ -360,6 +360,7 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(quark_control::sign_in::GitHubLookup::new()?),
         )?,
     });
+    quark_control::updates::spawn(app.clone());
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     tracing::info!(listen = %args.listen, "quark-control serving");

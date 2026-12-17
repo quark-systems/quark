@@ -120,6 +120,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(crate::telemetry::get_telemetry).put(crate::telemetry::set_policy),
         )
         .route(
+            "/v1/orgs/{org}/updates",
+            get(crate::updates::get_policy).put(crate::updates::set_policy),
+        )
+        .route(
             "/v1/orgs/{org}/telemetry/me",
             put(crate::telemetry::set_mine),
         )
