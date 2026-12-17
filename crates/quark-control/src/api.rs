@@ -2949,6 +2949,8 @@ fn github_repo(s: &str) -> bool {
     let ok = |p: Option<&str>| {
         p.is_some_and(|p| {
             !p.is_empty()
+                && p != "."
+                && p != ".."
                 && p.len() <= 100
                 && p.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -3159,6 +3161,7 @@ mod tests {
     #[test]
     fn github_repos_are_owner_slash_name() {
         assert!(github_repo("acme/app.js"));
+        assert!(github_repo("acme/.github"));
         assert!(!github_repo("acme"));
         assert!(!github_repo("acme/app/x"));
         assert!(!github_repo("../x"));
