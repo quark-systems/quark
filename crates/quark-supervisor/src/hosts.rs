@@ -88,7 +88,8 @@ const AWS_CREDENTIALS_TOKEN: &str = "AWS_CONTAINER_AUTHORIZATION_TOKEN";
 /// directory is this machine's, so it is dropped, references left for
 /// worker hosts (`QUARK_HOST_SECRET_<VAR>`, such as the account's host
 /// token) become ordinary ones, AWS credentials served on this machine's
-/// loopback are dropped, and the host's variables are added.
+/// loopback give way to the host's own URI for them (through its relay), or
+/// are dropped when it has none, and the host's variables are added.
 pub fn host_env(
     env: &mut BTreeMap<String, String>,
     manifest: &HarnessManifest,
@@ -103,7 +104,6 @@ pub fn host_env(
         .is_some_and(|u| u.starts_with("http://127.0.0.1"))
     {
         env.remove(AWS_CREDENTIALS_URI);
-        env.remove(AWS_CREDENTIALS_TOKEN);
     }
     let for_hosts: Vec<String> = env
         .keys()
@@ -119,6 +119,9 @@ pub fn host_env(
     }
     for (k, v) in host {
         env.entry(k).or_insert(v);
+    }
+    if !env.contains_key(AWS_CREDENTIALS_URI) {
+        env.remove(AWS_CREDENTIALS_TOKEN);
     }
 }
 
@@ -207,6 +210,28 @@ mod tests {
         ]);
         host_env(&mut env, m, BTreeMap::new());
         assert!(env.is_empty(), "{env:?}");
+    }
+
+    #[test]
+    fn a_host_launch_takes_the_hosts_credentials_uri_and_keeps_the_token() {
+        let m = &quark_harness::builtin()[0];
+        let mut env = BTreeMap::from([
+            (
+                AWS_CREDENTIALS_URI.to_string(),
+                "http://127.0.0.1:4242/aws/p1".to_string(),
+            ),
+            (AWS_CREDENTIALS_TOKEN.to_string(), "t".to_string()),
+        ]);
+        let host = BTreeMap::from([(
+            AWS_CREDENTIALS_URI.to_string(),
+            "http://127.0.0.1:5151/v1/cloud-credentials/aws/p1".to_string(),
+        )]);
+        host_env(&mut env, m, host);
+        assert_eq!(
+            env[AWS_CREDENTIALS_URI],
+            "http://127.0.0.1:5151/v1/cloud-credentials/aws/p1"
+        );
+        assert_eq!(env[AWS_CREDENTIALS_TOKEN], "t");
     }
 
     #[test]

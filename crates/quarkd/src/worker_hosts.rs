@@ -530,6 +530,12 @@ impl quark_supervisor::HostPlace for Place {
         // A worker host has no git identity: commits carry the Project's
         // owner, else the core's App bot.
         env.extend(self.credentials.git_env(project.as_str()));
+        // AWS credentials, through the relay to this core's API.
+        if let Some(uri) =
+            crate::cloud_credentials::host_uri(project.as_str(), self.link.listen_port())
+        {
+            env.insert(crate::cloud_credentials::FULL_URI_ENV.into(), uri);
+        }
         env
     }
 

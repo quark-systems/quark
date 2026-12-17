@@ -12,8 +12,10 @@
 //! clients start asking again). The port and the secret the tokens come
 //! from outlast a restart, so a resumed worker's environment still works.
 //!
-//! Workers on worker hosts can't reach this core's loopback: they get no AWS
-//! credentials yet.
+//! Workers on worker hosts can't reach this core's loopback port. The same
+//! answer is also served on quarkd's own API under [`PREFIX`], which a
+//! worker host's relay forwards from its own loopback, so their environment
+//! names that instead ([`host_uri`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -41,6 +43,9 @@ const RENEW_BEFORE: Duration = Duration::from_secs(15 * 60);
 /// The loopback port credentials are served on; `QUARK_AWS_CREDENTIALS_PORT`
 /// sets another.
 pub const DEFAULT_PORT: u16 = 47181;
+
+/// Where quarkd's own API serves the same answer, for worker hosts.
+pub const PREFIX: &str = "/v1/cloud-credentials";
 
 /// Where credentials come from: Quark Cloud, for this runtime's owner.
 #[async_trait::async_trait]
@@ -92,12 +97,12 @@ impl CloudCredentials {
     }
 
     /// The environment a Project's agents start with: the endpoint and the
-    /// Project's token, when it chose an account. (Whether its owner may
-    /// still use it is Quark Cloud's to say, when credentials are asked for.)
+    /// Project's token. Every Project gets them, account or not, so an agent
+    /// started before the Project chose an account (or that outlives a
+    /// change) asks for whatever it uses now; the endpoint answers 404 while
+    /// it uses none. (Whether its owner may still use it is Quark Cloud's to
+    /// say, when credentials are asked for.)
     pub fn env_for(&self, project: &str) -> Vec<(String, String)> {
-        let Ok(Some(_)) = self.store.project_cloud_account(project) else {
-            return Vec::new();
-        };
         vec![
             (
                 FULL_URI_ENV.into(),
@@ -231,6 +236,15 @@ pub async fn serve(c: Arc<CloudCredentials>) -> anyhow::Result<tokio::task::Join
     }))
 }
 
+/// The credentials URI for a Project's workers on a worker host whose relay
+/// forwards its loopback `port` to quarkd's API; `None` where this core
+/// serves no credentials.
+pub fn host_uri(project: &str, port: u16) -> Option<String> {
+    SERVING
+        .get()
+        .map(|_| format!("http://127.0.0.1:{port}{PREFIX}/aws/{project}"))
+}
+
 /// The AWS environment a Project's agents start with, on a core serving
 /// credentials; none elsewhere.
 pub fn env_for(project: &str) -> Vec<(String, String)> {
@@ -270,7 +284,25 @@ mod tests {
             4242,
             key,
         ));
-        assert!(c.env_for("p1").is_empty(), "no account chosen");
+        // Before the Project chooses an account its agents already have the
+        // endpoint, which answers 404 until it does.
+        let early = c.env_for("p1");
+        assert_eq!(early[0].1, "http://127.0.0.1:4242/aws/p1");
+        {
+            use tower::ServiceExt;
+            let res = c
+                .clone()
+                .router()
+                .oneshot(
+                    axum::http::Request::get("/aws/p1")
+                        .header("Authorization", &early[1].1)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "no account chosen");
+        }
         store
             .set_project_cloud_account("p1", Some("aws_dev"))
             .unwrap();
@@ -278,7 +310,7 @@ mod tests {
             .set_project_cloud_account("p2", Some("aws_gone"))
             .unwrap();
         let env = c.env_for("p1");
-        assert_eq!(env[0].1, "http://127.0.0.1:4242/aws/p1");
+        assert_eq!(env, early, "the same environment once it chooses one");
         // After a restart: the same secret, so a resumed worker's token works.
         let again = secret(home.path()).unwrap();
         let c = Arc::new(CloudCredentials::new(

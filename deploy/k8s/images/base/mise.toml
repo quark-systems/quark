@@ -5,7 +5,9 @@
 # to ~/.rustup and ~/.cargo, which the durable home hides.
 # Not here on purpose: gcloud; kind, docker and podman (no container runtime in a gVisor actor; container builds run in CI).
 [tools]
-# ---- IT tools: author and validate infra. The workspace has no cloud credentials by default ----
+# ---- IT tools: author and validate infra. The workspace has no cloud credentials by default; a Project's chosen
+# cloud account reaches agents through the AWS container-credentials variables, which aws-cli reads ----
+aws-cli = "2.43.5"
 kubectl = "1.37.4"
 helm = "4.3.3"
 kustomize = "5.8.3"
