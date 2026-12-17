@@ -4732,7 +4732,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Choose the Project's cloud account. Agents started from now on get an\nhour's credentials for it at a time; running ones keep what they started\nwith.",
+        "summary": "Choose the Project's cloud account and its region there. Agents ask for\nan hour's credentials at a time, so every agent uses the account chosen\nnow; the region is set when an agent starts.",
         "operationId": "put_cloud_account",
         "parameters": [
           {
@@ -4761,6 +4761,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectCloudAccount"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`bad_region`: not an AWS region code",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
                 }
               }
             }
@@ -12662,9 +12672,15 @@
       },
       "ChooseCloudAccount": {
         "type": "object",
-        "description": "Choose the Project's cloud account; null takes it away.",
+        "description": "Choose the Project's cloud account (null takes it away) and its region\nthere (null or absent: the account's default).",
         "properties": {
           "account": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "region": {
             "type": [
               "string",
               "null"
@@ -18126,6 +18142,13 @@
             "type": "string",
             "description": "The AWS account id."
           },
+          "default_region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The region agents use in it unless the Project chooses another."
+          },
           "id": {
             "type": "string"
           },
@@ -18714,6 +18737,13 @@
               "$ref": "#/components/schemas/OwnerCloudAccount"
             },
             "description": "The org's accounts the Project's owner may use. Empty off a Quark\nCluster, or where the org has none."
+          },
+          "region": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The AWS region the Project chose for its account; null uses the\naccount's `default_region`. Agents started from now on get it."
           },
           "unavailable": {
             "type": "boolean",
