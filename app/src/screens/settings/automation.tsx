@@ -1,4 +1,4 @@
-// Settings › Notifications and automation: trigger rules (a condition, then an action) and what
+// Settings › Notifications: trigger rules (a condition, then an action) and what
 // reaches you while you are away or quiet (per kind of event: wake the coordinator, and how you
 // hear). Built from the shared form parts; the coordinator's inbox lives on the Agents tab.
 import React, { useEffect, useState } from "react";

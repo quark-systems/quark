@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { BeadsStatus, DraftIssue, Issue, IssueDraft, SyncRule } from "./api";
 import {
-  beadsWhere, chipCounts, chipList, defaultLabel, draftBlockers, githubNumber, githubRepo, pushedTo, issueMeta, openDraft, parseLabels, refState, scopeChoices, startWorkerMessage,
+  chipCounts, chipList, defaultLabel, draftBlockers, githubNumber, githubRepo, pushedTo, issueMeta, openDraft, parseLabels, refState, scopeChoices, startWorkerMessage,
 } from "./issues";
 
 const issue = (id: string, over: Partial<Issue> = {}): Issue => ({
@@ -85,12 +85,6 @@ describe("where memory and issues live", () => {
   const rule = (repository: string, extra: Partial<SyncRule> = {}): SyncRule =>
     ({ id: repository, tracker: "github", repository, direction: "both", label: defaultLabel(repository), enabled: true, ...extra });
   const ready: BeadsStatus = { project_id: "p1", state: "ready", dir: "/x", sync_rules: [] };
-  it("says the database is the project's and which trackers its rules sync with", () => {
-    expect(beadsWhere(ready)).toBe("Beads for this project · not synced with any tracker");
-    const two = { ...ready, sync_rules: [rule("o/a"), rule("o/b"), rule("o/c", { enabled: false })] };
-    expect(beadsWhere(two)).toBe("Beads for this project · synced with o/a and o/b");
-    expect(beadsWhere({ ...ready, sync_rules: [rule("o/a"), rule("o/b"), rule("o/c")] })).toBe("Beads for this project · synced with 3 trackers");
-  });
   it("pushes a new issue only through a rule whose label it carries", () => {
     const b = { ...ready, sync_rules: [rule("o/web"), rule("o/api", { direction: "pull" }), rule("o/off", { enabled: false })] };
     expect(pushedTo(b, ["repo:web", "bug"])).toEqual(["o/web"]);

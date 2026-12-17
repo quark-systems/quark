@@ -135,10 +135,6 @@ export const accountsApi = {
   setHostToken: (id: string, token: string) => req<Account>("PUT", `/v1/accounts/${enc(id)}/host-token`, { token }),
   clearHostToken: (id: string) => req<Account>("DELETE", `/v1/accounts/${enc(id)}/host-token`),
   projectCredentials: (projectId: string) => req<ProjectCredentials>("GET", `/v1/projects/${enc(projectId)}/credentials`),
-  /** Keeps the project's GitHub token for its workers on worker hosts. */
-  setProjectGithubToken: (projectId: string, token: string) =>
-    req<ProjectCredentials>("PUT", `/v1/projects/${enc(projectId)}/github-token`, { token }),
-  clearProjectGithubToken: (projectId: string) => req<ProjectCredentials>("DELETE", `/v1/projects/${enc(projectId)}/github-token`),
   /** The Atlassian API token for the Project's Jira issue tracker. */
   setProjectJiraToken: (projectId: string, token: string) =>
     req<ProjectCredentials>("PUT", `/v1/projects/${enc(projectId)}/jira-token`, { token }),

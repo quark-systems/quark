@@ -1328,10 +1328,10 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await page.getByTestId("nav-settings").click();
   await expect(page).toHaveURL(/#\/p\/quark\/settings$/);
 
-  // Seven groups down the left, General open first.
+  // Eight one-word groups down the left, General open first.
   const nav = page.getByTestId("settings-nav");
-  await expect(nav.getByRole("link")).toHaveText(["General", "Repositories", "Coordinator", "Dispatch", "Verification and merging",
-    "Notifications and automation", "Hide, archive or delete"]);
+  await expect(nav.getByRole("link")).toHaveText(["General", "Repositories", "Connections", "Coordinator", "Dispatch", "Merging",
+    "Notifications", "Lifecycle"]);
   await expect(page.getByTestId("settings-nav-general")).toHaveAttribute("aria-current", "page");
   await expect(page.getByTestId("setting-name")).toBeVisible();
   await expect(page.getByTestId("setting-holdout")).toHaveCount(0);
@@ -1340,7 +1340,7 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   const search = page.getByTestId("settings-search-input");
   await search.fill("merg");
   const suggestions = page.getByTestId("settings-search-suggestion");
-  await expect(suggestions.first()).toContainText("Verification and merging");
+  await expect(suggestions.first()).toContainText("Merging");
   await expect(suggestions.nth(1)).toContainText("Merge pull requests when checks pass");
   // While typing, the page shows every match across groups.
   await expect(page.getByTestId("settings-group-merging")).toBeVisible();
@@ -1409,30 +1409,17 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await expect(search).toBeFocused();
 });
 
-test("settings: the GitHub token requires Keychain support", async ({ page }) => {
-  const repositories = "#/p/quark/settings/repositories";
-  const token = page.getByTestId("setting-github-token");
-  const search = page.getByTestId("settings-search-input");
-  const suggestions = page.getByTestId("settings-search-suggestion");
-
-  await open(page, repositories);
-  await expect(token).toBeVisible();
-  await search.fill("keychain");
-  await expect(token).toBeVisible();
-  await expect(suggestions).toContainText("GitHub token for worker hosts");
-
-  await page.route("**/v1/health", async (route) => {
-    const response = await route.fetch();
-    const health = await response.json();
-    await route.fulfill({ response, json: { ...health, capabilities: { keychain: false } } });
-  });
-  await open(page, `${repositories}/github-token`);
-  await page.reload();
+test("settings: issue tracking and the cloud account live under Connections, not Repositories", async ({ page }) => {
+  await open(page, "#/p/quark/settings/repositories");
   await expect(page.getByTestId("settings-group-repositories")).toBeVisible();
-  await expect(token).toHaveCount(0);
-  await search.fill("keychain");
-  await expect(page.getByTestId("settings-none")).toBeVisible();
-  await expect(suggestions).toHaveCount(0);
+  await expect(page.getByTestId("setting-issue-tracking")).toHaveCount(0);
+  await expect(page.getByTestId("setting-issue-sync")).toHaveCount(0);
+  await expect(page.getByTestId("setting-github-token")).toHaveCount(0);
+
+  // An older link that names Repositories still opens the setting, in its new group.
+  await open(page, "#/p/quark/settings/repositories/issue-tracking");
+  await expect(page.getByTestId("settings-nav-connections")).toHaveAttribute("aria-current", "page");
+  await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
 });
 
 test("settings: repositories and local folders are added and removed after creation", async ({ page }) => {
@@ -1493,7 +1480,7 @@ test("metrics: the dashboard's Metrics tab shows how the work went and changes i
 
 test("automation: add and remove a rule, change what reaches you while away", async ({ page }) => {
   await open(page, "#/p/quark");
-  // Trigger rules and the away policy are in Settings › Notifications and automation; the old link still opens it.
+  // Trigger rules and the away policy are in Settings › Notifications; the old link still opens it.
   await open(page, "#/p/quark/automation");
   await expect(page.getByTestId("settings-nav-notifications")).toHaveAttribute("aria-current", "page");
 
@@ -1699,7 +1686,7 @@ test("issues: filter, see what an issue waits for, and start a worker once nothi
   await open(page, "#/p/quark");
   await page.getByTestId("nav-issues").click();
   await expect(page).toHaveURL(/#\/p\/quark\/issues$/);
-  await expect(page.getByTestId("beads-strip")).toContainText("Beads for this project · synced with quark-systems/quark · last sync");
+  await expect(page.getByTestId("beads-strip")).toContainText("Issues built in (Beads) for this project");
 
   // Ready work first, highest priority first; j moves the selection.
   const chips = page.getByRole("group", { name: "Filter issues" });
@@ -1852,51 +1839,18 @@ test("memory: keep a learning for all projects, and browse this project's Beads 
   await expect(page).toHaveURL(/#\/p\/quark\/issues\/qk-d14$/);
 });
 
-test("issue sync: a new project has its own Beads with no sync, until a rule turns it on", async ({ page }) => {
+test("issues: a new project keeps its issues built in, with a way to pick a tracker", async ({ page }) => {
   await open(page, "#/");
-  // The project gets its Beads database when it is created; nothing syncs with a tracker.
   const proj = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects", {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ name: "Sync check", repos: [{ url: "git@github.com:acme/web.git" }, { url: "git@github.com:acme/api.git" }], agent_config: { harness: "claude-code" } }),
+    body: JSON.stringify({ name: "Built in check", repos: [{ url: "git@github.com:acme/web.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
   await open(page, `#/p/${proj.id}/issues`);
-  await expect(page.getByTestId("beads-strip")).toContainText("Beads for this project · not synced with any tracker");
+  await expect(page.getByTestId("beads-strip")).toContainText("Issues built in (Beads) for this project");
   await expect(page.getByRole("button", { name: "Sync now" })).toHaveCount(0);
-
-  // Settings: one rule per repository, each with its own direction and label.
-  await page.getByTestId("beads-sync-settings").click();
-  await expect(page).toHaveURL(new RegExp(`#/p/${proj.id}/settings/repositories/issue-sync$`));
-  const sync = page.getByTestId("setting-issue-sync");
-  await expect(sync).toContainText("It is not synced with any issue tracker");
-  await sync.getByRole("button", { name: "Sync with acme/web" }).click();
-  await sync.getByRole("button", { name: "Sync with acme/api" }).click();
-  const rules = sync.getByTestId("sync-rule");
-  await expect(rules).toHaveCount(2);
-  await rules.nth(1).getByRole("combobox", { name: "Direction" }).click();
-  await page.getByRole("option", { name: "Pull issues in only" }).click();
-  await expect(rules.nth(1).getByLabel("Pushes new issues labelled")).toBeDisabled();
-  await expect(rules.nth(0).getByLabel("Pushes new issues labelled")).toHaveAttribute("placeholder", "repo:web");
-  await sync.getByTestId("sync-save").click();
-  await expect(sync.getByTestId("sync-save")).toHaveCount(0);
-  const saved = await page.evaluate(async (id) => (await fetch(`http://127.0.0.1:7392/v1/projects/${id}/beads`)).json(), proj.id);
-  expect(saved.sync_rules.map((r: { repository: string; direction: string; label: string }) => `${r.repository} ${r.direction} ${r.label}`))
-    .toEqual(["acme/web both repo:web", "acme/api pull repo:api"]);
-
-  // Issues now names what it syncs with and can sync on demand.
-  await open(page, `#/p/${proj.id}/issues`);
-  await expect(page.getByTestId("beads-strip")).toContainText("synced with acme/web and acme/api");
-  await page.getByRole("button", { name: "Sync now" }).click();
-  await expect(page.getByTestId("beads-strip")).toContainText("last sync");
-
-  // Turning a rule off keeps it but stops it running; removing them all turns sync off.
-  await open(page, `#/p/${proj.id}/settings/repositories`);
-  await rules.nth(0).getByLabel("On", { exact: true }).uncheck();
-  await sync.getByTestId("sync-save").click();
-  await expect(sync.getByTestId("sync-save")).toHaveCount(0);
-  await rules.nth(1).getByRole("button", { name: "Remove" }).click();
-  await rules.nth(0).getByRole("button", { name: "Remove" }).click();
-  await sync.getByTestId("sync-save").click();
-  await expect(sync).toContainText("It is not synced with any issue tracker");
+  await page.getByTestId("issue-tracking-settings").click();
+  await expect(page).toHaveURL(new RegExp(`#/p/${proj.id}/settings/connections/issue-tracking$`));
+  await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
 });
 
 test("issue tracking: a project switches to GitHub Issues after a preview", async ({ page }) => {
@@ -1905,10 +1859,9 @@ test("issue tracking: a project switches to GitHub Issues after a preview", asyn
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Tracker check", repos: [{ url: "git@github.com:acme/web.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
-  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  await open(page, `#/p/${proj.id}/settings/connections/issue-tracking`);
   const row = page.getByTestId("setting-issue-tracking");
   await expect(row.getByTestId("issue-tracking-current")).toContainText("Built in (Beads)");
-  await expect(page.getByTestId("issue-sync-retiring")).toBeVisible();
 
   await row.getByRole("radio", { name: /GitHub Issues/ }).click();
   await expect(row.getByLabel("GitHub repository")).toHaveValue("acme/web");
@@ -1918,7 +1871,6 @@ test("issue tracking: a project switches to GitHub Issues after a preview", asyn
   await row.getByTestId("issue-tracking-move").click();
   await expect(row.getByTestId("issue-tracking-current")).toContainText("GitHub Issues in acme/web");
   await expect(row.getByTestId("issue-tracking-health")).toContainText("Issues are kept in acme/web");
-  await expect(page.getByTestId("issue-sync-off")).toBeVisible();
 
   // Decision records are a setting of the same tracker: saved, nothing moves.
   await row.getByTestId("issue-tracking-record-decisions").check();
@@ -1948,7 +1900,7 @@ test("issue tracking: a project moves to a Jira project with its API token, then
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Jira check", repos: [{ url: "git@github.com:acme/jira.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
-  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  await open(page, `#/p/${proj.id}/settings/connections/issue-tracking`);
   const row = page.getByTestId("setting-issue-tracking");
   await row.getByRole("radio", { name: /Jira/ }).click();
   await row.getByLabel("Jira site").fill("https://acme.atlassian.net");
@@ -1983,7 +1935,7 @@ test("issue tracking: a project moves to a Linear team with its API key", async 
     method: "POST", headers: { "content-type": "application/json" },
     body: JSON.stringify({ name: "Linear check", repos: [{ url: "git@github.com:acme/linear.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
-  await open(page, `#/p/${proj.id}/settings/repositories/issue-tracking`);
+  await open(page, `#/p/${proj.id}/settings/connections/issue-tracking`);
   const row = page.getByTestId("setting-issue-tracking");
   await row.getByRole("radio", { name: /Linear/ }).click();
   await row.getByLabel("Team key").fill("eng");
@@ -2332,7 +2284,7 @@ test("cloud account: a project picks one its owner may use, and the setting is l
     body: JSON.stringify({ name: "Cloud account check", repos: [{ url: "git@github.com:acme/web.git" }], agent_config: { harness: "claude-code" } }),
   })).json());
   // A daemon without the route: no setting.
-  await open(page, `#/p/${proj.id}/settings/repositories`);
+  await open(page, `#/p/${proj.id}/settings/connections`);
   await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
   await expect(page.getByTestId("setting-cloud-account")).toHaveCount(0);
 
