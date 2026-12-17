@@ -1884,7 +1884,7 @@ const server = http.createServer(async (req, res) => {
   const m = (re) => re.exec(p);
   let r;
 
-  if (req.method === "GET" && p === "/v1/health") return send(res, 200, { status: "ok", version: "mock", engine: "mock", last_seq: seq });
+  if (req.method === "GET" && p === "/v1/health") return send(res, 200, { status: "ok", version: "0.5.0-beta.2", build: "0.5.0-beta.2+51.gdefcd16d17d2", commit: "defcd16d17d2", engine: "mock", last_seq: seq });
   if (p === "/v1/projects" && req.method === "GET") {
     const all = url.searchParams.get("include_archived") === "true";
     return send(res, 200, [...projects.values()].filter((x) => all || !x.archived_at));

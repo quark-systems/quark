@@ -1,0 +1,15 @@
+[package]
+name = "quark-build"
+description = "What a Quark build is: its version, the commit it was built from and whether that had uncommitted changes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+build = "build.rs"
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

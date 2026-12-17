@@ -8,6 +8,9 @@ WORKDIR /src/app
 COPY app/package.json app/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY docs/design-system /src/docs/design-system
+# What this build is (app/buildInfo.ts): the release from Cargo.toml, the commit from .quark-build, which the deploy
+# scripts write into their source copy (the bracket lets a plain checkout without it build too).
+COPY Cargo.toml .quark-buil[d] /src/
 COPY app ./
 RUN npx vite build -c vite.console.config.ts
 

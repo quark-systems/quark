@@ -191,7 +191,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     // Telemetry: off unless the person chose a level (docs/configuration/telemetry.md).
     match quark_telemetry::init(
         &config.home,
-        quark_telemetry::Config::from_env("quarkd", env!("CARGO_PKG_VERSION")),
+        quark_telemetry::Config::from_env("quarkd", quark_build::VERSION),
         store.telemetry_level().unwrap_or_default(),
     ) {
         Ok(t) => t.capture(quark_telemetry::events::daemon_started()),

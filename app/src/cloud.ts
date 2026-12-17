@@ -90,7 +90,11 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
 
 const org = (id: string) => `/v1/orgs/${encodeURIComponent(id)}`;
 
+/** Quark Cloud's own build (crates/quark-build), from `GET /healthz`; missing on Quark Clouds before it was reported. */
+export interface CloudHealth { ok: boolean; version: string; build?: { version: string; release: string; commit?: string; commits_after?: number; dirty?: boolean } }
+
 export const cloud = {
+  health: () => call<CloudHealth>("GET", "/healthz"),
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),

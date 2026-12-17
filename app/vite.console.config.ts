@@ -4,9 +4,12 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { buildInfo } from "./buildInfo.ts";
+import { fileURLToPath } from "node:url";
 
 export default defineConfig({
   base: "/console/",
+  define: { __QUARK_BUILD__: JSON.stringify(buildInfo(fileURLToPath(new URL(".", import.meta.url)))) },
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   // `npm run dev:console` proxies the API to a running Quark Cloud (QUARK_CLOUD, default the local kind one).

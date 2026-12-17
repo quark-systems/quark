@@ -10,6 +10,13 @@ page lists every merged pull request.
 
 ### Added
 
+- Every build says exactly what it is. A build after a release reports `0.5.0+51.gdefcd16d17d2` (51 commits after
+  0.5.0, at that commit, `.dirty` when built with uncommitted changes) in the status bar, `quarkd --version`,
+  `/v1/health` (`build`, `commit`), Quark Cloud's `/healthz` and the version each Quark Cluster reports to Quark
+  Cloud. Releases still read as their plain version. New crate `quark-build`; image builds pass the commit in
+  `.quark-build`.
+- About Quark in the app menu (and the status bar's version) shows the app's, quarkd's and, on a Quark Cluster, Quark
+  Cloud's versions, how far each is after its release with a link to what changed, and Copy details for bug reports.
 - Telemetry on Quark Cloud is deployment setup: Quark Cloud sends only when deployed with `POSTHOG_KEY` (on EKS, from
   the instance's `telemetry.env`), and gives that key to its runtimes and the console. Without a key, telemetry is off
   and hidden everywhere: no org policy, notice, Your account section or Privacy item. Builds without a key also hide

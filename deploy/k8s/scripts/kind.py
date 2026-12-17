@@ -640,9 +640,20 @@ def quark_source() -> tuple[str, str]:
     return commit, "src-" + h.hexdigest()[:12]
 
 
+def quark_build() -> str:
+    """What the checkout is, as `git describe --tags --long --abbrev=12` says it (`v0.5.0-51-gdefcd16d17d2`), with
+    `-dirty` when it has changed or new files: the image builds' source copy has no .git, so crates/quark-build and
+    app/buildInfo.ts read this from `.quark-build` instead."""
+    git = ["git", "-C", str(QUARK_ROOT)]
+    describe = [*git, "describe", "--tags", "--match", "v[0-9]*", "--long", "--abbrev=12", "--always"]
+    described = out(describe)[1].strip()
+    changed = run([*git, "status", "--porcelain", "--", *QUARK_PATHSPEC], capture=True).strip()
+    return described + ("-dirty" if changed else "")
+
+
 def stage_quark_source(dest: Path) -> None:
     """Copy the checkout's tracked and new files (what git would commit, nothing it ignores, nothing in this
-    directory) to dest."""
+    directory) to dest, with `.quark-build` saying which commit they are (quark_build)."""
     files = run(
         ["git", "-C", str(QUARK_ROOT), "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--",
          *QUARK_PATHSPEC],
@@ -656,6 +667,7 @@ def stage_quark_source(dest: Path) -> None:
         elif src.is_file():
             (dest / rel).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dest / rel)
+    (dest / ".quark-build").write_text(quark_build() + "\n")
 
 
 def workspace_image(env: dict, name: str, version: str) -> str:

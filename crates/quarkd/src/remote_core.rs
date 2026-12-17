@@ -563,7 +563,8 @@ impl Core {
             org: registered.org,
             control_plane: cfg.control_plane.clone(),
             epoch: next_epoch(home)?,
-            version: env!("CARGO_PKG_VERSION").into(),
+            // The full build, so Quark Cloud shows which commit each runtime runs.
+            version: quark_build::VERSION.into(),
         };
         Ok(Self {
             cfg,
@@ -1465,7 +1466,7 @@ async fn register(
             "code": code,
             "jwk": issuer.key().public(),
             "address": cfg.address,
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": quark_build::VERSION,
         }))
         .send()
         .await

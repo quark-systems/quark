@@ -6,7 +6,7 @@ use clap::{Parser, Subcommand};
 use quarkd::config::{self, Config, EngineKind};
 
 #[derive(Parser)]
-#[command(name = "quarkd", version, about = "Quark local control plane daemon")]
+#[command(name = "quarkd", version = quark_build::VERSION, about = "Quark local control plane daemon")]
 #[command(args_conflicts_with_subcommands = true)]
 struct Cli {
     #[command(subcommand)]
