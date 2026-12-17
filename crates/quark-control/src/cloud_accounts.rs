@@ -429,19 +429,28 @@ pub async fn mine(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_js
 }
 
 /// The accounts a runtime's owner may use, for its core: `[{id, name,
-/// account, provider}]`.
+/// account, provider, default_region}]`. `default_region` is the region
+/// agents use there unless the Project chooses another (null: none).
 pub async fn owner_accounts(
     app: &App,
     org: &str,
     owner: &str,
 ) -> anyhow::Result<Vec<serde_json::Value>> {
+    let region = |account: &str| {
+        app.clusters
+            .as_ref()
+            .and_then(|c| c.aws_default_region(account))
+    };
     Ok(app
         .db
         .cloud_accounts(org)
         .await?
         .iter()
         .filter(|a| a.allows(owner))
-        .map(|a| json!({"id": a.id, "name": a.name, "account": a.account, "provider": a.provider}))
+        .map(|a| {
+            json!({"id": a.id, "name": a.name, "account": a.account, "provider": a.provider,
+                "default_region": region(&a.account)})
+        })
         .collect())
 }
 

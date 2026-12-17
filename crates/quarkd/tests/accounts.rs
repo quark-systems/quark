@@ -1957,6 +1957,7 @@ async fn a_project_chooses_a_cloud_account_its_owner_may_use() {
         name: "Acme dev".into(),
         account: "441809324821".into(),
         provider: "aws".into(),
+        default_region: Some("us-west-2".into()),
     };
     quarkd::person_agents::set_cloud_accounts(vec![dev]);
     let (st, v) = call(&s.app, "GET", &uri, None).await;
@@ -1968,6 +1969,28 @@ async fn a_project_chooses_a_cloud_account_its_owner_may_use() {
     let (st, v) = call(&s.app, "PUT", &uri, Some(json!({"account": "aws_dev"}))).await;
     assert_eq!((st, &v["account"]), (StatusCode::OK, &json!("aws_dev")));
     assert_eq!(v["unavailable"], false);
+    assert_eq!(v["region"], Value::Null, "the account's default");
+    assert_eq!(v["accounts"][0]["default_region"], "us-west-2");
+    let (st, v) = call(
+        &s.app,
+        "PUT",
+        &uri,
+        Some(json!({"account": "aws_dev", "region": "eu-west-1"})),
+    )
+    .await;
+    assert_eq!((st, &v["region"]), (StatusCode::OK, &json!("eu-west-1")));
+    let (st, v) = call(
+        &s.app,
+        "PUT",
+        &uri,
+        Some(json!({"account": "aws_dev", "region": "eu-west-1; id"})),
+    )
+    .await;
+    assert_eq!(
+        (st, &v["error"]["code"]),
+        (StatusCode::BAD_REQUEST, &json!("bad_region")),
+        "{v}"
+    );
     quarkd::person_agents::set_cloud_accounts(Vec::new());
     let (_, v) = call(&s.app, "GET", &uri, None).await;
     assert_eq!(v["unavailable"], true, "{v}");

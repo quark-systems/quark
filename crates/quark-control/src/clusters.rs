@@ -70,6 +70,13 @@ pub trait Clusters: Send + Sync {
         false
     }
 
+    /// The AWS region a Project's agents default to in `account`: the Quark
+    /// Cluster's own region in its own account, the deployment's default
+    /// region in any other. A Project may choose another.
+    fn aws_default_region(&self, _account: &str) -> Option<String> {
+        None
+    }
+
     /// Assumes an org's AWS role with the Quark Cluster's own identity.
     async fn assume_role(
         &self,
@@ -182,6 +189,12 @@ pub struct Gateway {
     /// Org admins may add roles under /quark-agents/ in the Quark
     /// Cluster's own AWS account; its edge guards every such session.
     aws_own_account_roles: bool,
+    /// The region the Quark Cluster runs in, agents' default in its own
+    /// account.
+    aws_region: Option<String>,
+    /// Agents' default region in other accounts; the Cluster's own when
+    /// unset.
+    aws_other_region: Option<String>,
 }
 
 impl Gateway {
@@ -196,7 +209,18 @@ impl Gateway {
                 .build()?,
             aws_principal: None,
             aws_own_account_roles: false,
+            aws_region: None,
+            aws_other_region: None,
         })
+    }
+
+    /// The Quark Cluster's own AWS region, and the default region for
+    /// agents in other accounts (the Cluster's own when unset).
+    pub fn with_aws_regions(mut self, region: Option<String>, others: Option<String>) -> Self {
+        let set = |r: Option<String>| r.map(|r| r.trim().to_string()).filter(|r| !r.is_empty());
+        self.aws_region = set(region);
+        self.aws_other_region = set(others);
+        self
     }
 
     /// Roles in the Quark Cluster's own AWS account (its edge has the guard).
@@ -430,6 +454,21 @@ impl Clusters for Gateway {
         self.aws_principal.is_some() && self.aws_own_account_roles
     }
 
+    fn aws_default_region(&self, account: &str) -> Option<String> {
+        let own = self
+            .aws_principal
+            .as_deref()
+            .and_then(|p| p.split(':').nth(4))
+            .is_some_and(|a| a == account);
+        if own {
+            self.aws_region.clone()
+        } else {
+            self.aws_other_region
+                .clone()
+                .or_else(|| self.aws_region.clone())
+        }
+    }
+
     async fn assume_role(
         &self,
         role_arn: &str,
@@ -530,4 +569,35 @@ pub enum Assumed {
     /// AWS refused: the role doesn't trust Quark, or not with the org's
     /// external id.
     Refused,
+}
+
+#[cfg(test)]
+mod region_tests {
+    use super::*;
+
+    #[test]
+    fn agents_default_to_the_clusters_region_in_its_account_and_the_deployments_elsewhere() {
+        let g = Gateway::new("http://gw", "t", false)
+            .unwrap()
+            .with_aws_principal(Some("arn:aws:iam::022707028066:role/gw".into()))
+            .with_aws_regions(Some("us-west-2".into()), Some("us-east-1".into()));
+        assert_eq!(
+            g.aws_default_region("022707028066").as_deref(),
+            Some("us-west-2")
+        );
+        assert_eq!(
+            g.aws_default_region("440082503234").as_deref(),
+            Some("us-east-1")
+        );
+        let g = Gateway::new("http://gw", "t", false)
+            .unwrap()
+            .with_aws_principal(Some("arn:aws:iam::022707028066:role/gw".into()))
+            .with_aws_regions(Some("us-west-2".into()), Some(" ".into()));
+        assert_eq!(
+            g.aws_default_region("440082503234").as_deref(),
+            Some("us-west-2")
+        );
+        let none = Gateway::new("http://gw", "t", false).unwrap();
+        assert_eq!(none.aws_default_region("440082503234"), None);
+    }
 }

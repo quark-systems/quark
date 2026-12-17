@@ -52,7 +52,7 @@ export const SETTINGS: SettingDef[] = [
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
   { id: "issue-tracking", group: "connections", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
-  { id: "cloud-account", group: "connections", title: "Cloud account", help: "The cloud account this project's agents work in. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role deploy infrastructure gcp azure" },
+  { id: "cloud-account", group: "connections", title: "Cloud account", help: "The cloud account this project's agents work in, and their AWS region there. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role region deploy infrastructure gcp azure" },
 
   { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },
   { id: "compaction", group: "coordinator", title: "Compact the conversation automatically", help: "Quark asks the coordinator to wrap up and save what it learned, then replaces its conversation with a summary.", keywords: "compaction context window summary tokens threshold percent" },

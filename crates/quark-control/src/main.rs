@@ -75,6 +75,14 @@ struct Args {
     /// every such session).
     #[arg(long, env = "QUARK_CONTROL_AWS_OWN_ACCOUNT_ROLES")]
     aws_own_account_roles: bool,
+    /// The AWS region the Quark Cluster runs in: agents' default region in
+    /// its own account.
+    #[arg(long, env = "QUARK_CONTROL_AWS_REGION")]
+    aws_region: Option<String>,
+    /// Agents' default AWS region in other accounts (the Cluster's own when
+    /// unset). A Project may choose another.
+    #[arg(long, env = "QUARK_CONTROL_AWS_DEFAULT_REGION")]
+    aws_default_region: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -312,7 +320,8 @@ async fn main() -> anyhow::Result<()> {
             quark_control::clusters::Gateway::new(&url, &token, args.clusters_github_egress)
                 .context("the Quark Cluster")?
                 .with_aws_principal(args.aws_principal.clone())
-                .with_aws_own_account_roles(args.aws_own_account_roles),
+                .with_aws_own_account_roles(args.aws_own_account_roles)
+                .with_aws_regions(args.aws_region.clone(), args.aws_default_region.clone()),
         )),
         _ => None,
     };
