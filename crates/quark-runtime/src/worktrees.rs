@@ -143,6 +143,18 @@ git rev-list --count HEAD --not --remotes"#;
                 path.display()
             )));
         }
+        // Its checkpoint on origin goes with it (only if one was pushed from here).
+        let script = r#"cd "$1" 2>/dev/null || exit 0
+task=$(basename "$1")
+git rev-parse -q --verify "refs/quark/wip-pushed/$task" >/dev/null 2>&1 || exit 0
+git push -q --no-verify origin ":refs/quark/wip/$task" 2>/dev/null || true"#;
+        let _ = self
+            .remote
+            .run(
+                &Cmd::sh(script, [path.to_string_lossy().into_owned()])
+                    .timeout(Duration::from_secs(60)),
+            )
+            .await;
         self.remote
             .run(&Cmd::new(["rm", "-rf", &path.to_string_lossy()]))
             .await?
@@ -200,21 +212,31 @@ impl WorktreeProvider for CloneWorktrees {
         // token (on stdin) is refreshed on every get, and is removed when
         // none is kept; the clone's helper reads it only while it exists.
         let script = r#"set -e
-path="$1"; url="$2"; branch="$3"; base="$4"; tokens="$5"; has_token="$6"
+path="$1"; url="$2"; branch="$3"; base="$4"; tokens="$5"; has_token="$6"; task="$7"
 if [ "$has_token" = 1 ]; then
   (umask 077; mkdir -p "$(dirname "$tokens")"; cat > "$tokens")
 else
   rm -f "$tokens"
 fi
 helper='!f() { test "$1" = get || exit 0; test -f "'"$tokens"'" || exit 0; echo username=x-access-token; printf "password=%s\n" "$(cat "'"$tokens"'")"; }; f'
+fresh=0
 if [ ! -d "$path/.git" ]; then
   rm -rf "$path"
   mkdir -p "$(dirname "$path")"
   git -c "credential.https://github.com.helper=$helper" clone --quiet "$url" "$path"
+  fresh=1
 fi
 cd "$path"
 git config "credential.https://github.com.helper" "$helper"
-if git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+wip="refs/quark/wip-pushed/$task"
+if [ "$fresh" = 1 ] && git fetch --quiet origin "+refs/quark/wip/$task:$wip" 2>/dev/null; then
+  # The task's clone was lost with its host: carry on from its last checkpoint (checkpoints.rs in
+  # quarkd), its commits on the branch and its uncommitted files as they were.
+  git checkout --quiet -B "$branch" "$wip^"
+  git read-tree -u --reset "$wip"
+  git reset --quiet
+  echo restored
+elif git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
   git checkout --quiet "$branch"
 else
   if [ -z "$base" ]; then start=origin/HEAD
@@ -233,6 +255,7 @@ fi"#;
                         request.base.clone().unwrap_or_default(),
                         token_file.to_string_lossy().into_owned(),
                         if token.is_some() { "1" } else { "0" }.to_string(),
+                        request.task.to_string(),
                     ],
                 )
                 .stdin(token.unwrap_or_default().into_bytes())
@@ -539,6 +562,50 @@ mod tests {
             ReturnOutcome::Returned
         );
         assert!(!wt.path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_lost_clone_comes_back_from_its_checkpoint() {
+        let w = world();
+        let p = provider(&w);
+        let wt = p.get(&request(&w, None)).await.unwrap();
+        // A commit not pushed, then work not committed, then a checkpoint like quarkd's.
+        std::fs::write(wt.path.join("b.txt"), "b").unwrap();
+        git(&wt.path, &["add", "."]);
+        git(&wt.path, &["commit", "--quiet", "-m", "b"]);
+        let head = git(&wt.path, &["rev-parse", "HEAD"]);
+        std::fs::write(wt.path.join("a.txt"), "changed").unwrap();
+        std::fs::write(wt.path.join("c.txt"), "c").unwrap();
+        git(&wt.path, &["add", "."]);
+        git(&wt.path, &["commit", "--quiet", "-m", "checkpoint"]);
+        git(
+            &wt.path,
+            &["push", "--quiet", "origin", "HEAD:refs/quark/wip/t1"],
+        );
+
+        // The host loses it; taking it again restores it.
+        std::fs::remove_dir_all(&wt.path).unwrap();
+        let back = p.get(&request(&w, None)).await.unwrap();
+        assert_eq!(
+            git(&back.path, &["branch", "--show-current"]).trim(),
+            "quark/t1"
+        );
+        assert_eq!(git(&back.path, &["rev-parse", "HEAD"]), head);
+        assert_eq!(
+            std::fs::read_to_string(back.path.join("a.txt")).unwrap(),
+            "changed"
+        );
+        assert!(back.path.join("c.txt").is_file());
+        assert!(!git(&back.path, &["status", "--porcelain"])
+            .trim()
+            .is_empty());
+
+        // Gone for good: its checkpoint goes too.
+        p.discard_worktree(&back).await.unwrap();
+        let origin = w.repo.parent().unwrap().join("origin.git");
+        assert!(git(&origin, &["for-each-ref", "refs/quark"])
+            .trim()
+            .is_empty());
     }
 
     struct Tokens(Option<String>);
