@@ -78,7 +78,7 @@ _spec.loader.exec_module(kind)  # shared helpers: source hashes, Quark source st
 KARPENTER_VERSION = "1.15.3"  # supports Kubernetes 1.37 (karpenter.sh compatibility matrix)
 LBC_VERSION = "3.6.3"  # = edge.just
 ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
-ACTORS_PER_WORKER = 12  # 112 GiB over 6 GiB cores and 12 GiB worker hosts, about 9 GiB each (workerpool.yaml)
+ACTORS_PER_WORKER = 7  # 112 GiB over 6 GiB cores and 24 GiB worker hosts, about 15 GiB each (workerpool.yaml)
 CLUSTER_TEMPLATES = (
     "base",
     *kind.CLUSTER_TEMPLATES,

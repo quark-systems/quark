@@ -35,9 +35,10 @@ containers:
 resources:
   limits:
     cpuMillicores: 4000
-    # 12 GiB: a worker host runs several agents with their clones and builds, and a gVisor sandbox keeps its files
-    # in memory too. At 6 GiB four Claude Code workers got the host killed for memory, losing all its unsaved work.
-    memoryBytes: 12884901888 # 12 GiB
+    # 24 GiB: a worker host runs several agents with their clones and builds, and a gVisor sandbox keeps its files
+    # (the durableDir is a tmpfs) in memory too. 6 GiB and then 12 GiB hosts were killed for memory with their
+    # unsaved work; quarkd now places workers by the memory left (quark-dispatch admission.rs).
+    memoryBytes: 25769803776 # 24 GiB
 snapshotConfig:
   preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
   goldenSnapshotConfig:
