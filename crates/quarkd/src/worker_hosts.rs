@@ -1217,6 +1217,14 @@ impl Connection {
                     b.wake(name).await?;
                     Ok(())
                 }
+                // Killed under it (out of memory, its node gone): waking brings it back on its
+                // durable home, as a sleeping one would (a Quark Cluster reverts the crashed actor
+                // first). Without this a crashed host stayed down, and its workers with it.
+                MachineState::Failed => {
+                    tracing::warn!(host = %self.host.id, machine = name, "worker machine failed; waking it again");
+                    b.wake(name).await?;
+                    Ok(())
+                }
                 other => bail!("machine {name} is {other:?}"),
             },
         }

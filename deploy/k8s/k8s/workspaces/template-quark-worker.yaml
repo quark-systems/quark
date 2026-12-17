@@ -35,7 +35,9 @@ containers:
 resources:
   limits:
     cpuMillicores: 4000
-    memoryBytes: 6442450944 # 6 GiB
+    # 12 GiB: a worker host runs several agents with their clones and builds, and a gVisor sandbox keeps its files
+    # in memory too. At 6 GiB four Claude Code workers got the host killed for memory, losing all its unsaved work.
+    memoryBytes: 12884901888 # 12 GiB
 snapshotConfig:
   preferredFidelity: SNAPSHOT_FIDELITY_MEMORY
   goldenSnapshotConfig:
