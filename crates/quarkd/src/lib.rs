@@ -14,6 +14,7 @@ pub mod artifacts;
 pub mod backup;
 pub mod beads;
 pub mod chat;
+pub mod checkpoints;
 pub mod classifier;
 pub mod clear;
 pub mod clone_sync;
@@ -325,6 +326,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 workers: {
                     let s = n.supervisor.clone();
                     Arc::new(move |h: &quark_core::HostId| s.workers_on(h))
+                },
+                worktrees_on: {
+                    let s = n.supervisor.clone();
+                    Arc::new(move |h: &quark_core::HostId| s.worktrees_on(h))
                 },
                 nodes: match (&config.remote, &core) {
                     (Some(r), Some((c, _))) => Some(worker_hosts::NodeWiring {

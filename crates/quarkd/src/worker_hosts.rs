@@ -332,6 +332,8 @@ impl KeySource for KeychainKey {
 /// The workers on a host, as `(project, task)`.
 pub type WorkersOn =
     Arc<dyn Fn(&HostId) -> Vec<(quark_core::ProjectId, quark_core::TaskId)> + Send + Sync>;
+/// The worktrees of the workers on a host, as `(task, path)`: what is checkpointed.
+pub type WorktreesOn = Arc<dyn Fn(&HostId) -> Vec<(quark_core::TaskId, PathBuf)> + Send + Sync>;
 
 /// What connected hosts plug into.
 #[derive(Clone)]
@@ -356,6 +358,8 @@ pub struct Wiring {
     /// The workers placed on a host now, as `(project, task)`: its samples
     /// carry their share of it.
     pub workers: WorkersOn,
+    /// Workers' worktrees, checkpointed to their origin every few minutes.
+    pub worktrees_on: WorktreesOn,
     /// Set when this quarkd is a data plane's core: what EC2 nodes dial.
     pub nodes: Option<NodeWiring>,
 }
@@ -977,7 +981,19 @@ impl Connection {
     async fn watch(&self, rt: &dyn Exec, wake: &mut tokio::sync::watch::Receiver<u64>) {
         let mut degraded = false;
         let mut idle_since: Option<Instant> = None;
+        let mut last_checkpoint = Instant::now();
         loop {
+            // A worker host's files can be lost with it (a Quark Cluster's sandbox keeps them in
+            // memory until it sleeps), so each worker's work goes to its origin every few minutes.
+            if last_checkpoint.elapsed() >= crate::checkpoints::EVERY {
+                last_checkpoint = Instant::now();
+                crate::checkpoints::all(
+                    rt,
+                    &self.host.id,
+                    (self.wiring.worktrees_on)(&self.host.id),
+                )
+                .await;
+            }
             if let Some(after) = self.idle_after {
                 if (self.wiring.busy)(&self.host.id) {
                     idle_since = None;
@@ -995,6 +1011,20 @@ impl Connection {
             match sample(rt, &self.host.id).await {
                 Ok((mut s, writable, shares)) => {
                     s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                    // Close to its memory limit: save everyone's work now, in case it is killed.
+                    // Admission already sends it no more workers (quark-dispatch admission.rs).
+                    if s.memory_pressure >= HIGH_MEMORY
+                        && last_checkpoint.elapsed() >= Duration::from_secs(60)
+                    {
+                        tracing::warn!(host = %self.host.id, used = s.memory_used_bytes, total = s.memory_total_bytes, "worker host is short of memory; checkpointing its workers");
+                        last_checkpoint = Instant::now();
+                        crate::checkpoints::all(
+                            rt,
+                            &self.host.id,
+                            (self.wiring.worktrees_on)(&self.host.id),
+                        )
+                        .await;
+                    }
                     match quark_hosts::recorder::sample_event(&s) {
                         Ok(e) => {
                             if let Err(e) = self.wiring.log.append(e).await {
@@ -1316,6 +1346,9 @@ async fn relay_binary(home: &Path, target: &str, local: &dyn Exec) -> anyhow::Re
     std::fs::rename(&part, &path)?;
     Ok(std::fs::read(&path)?)
 }
+
+/// Share of its memory in use past which a worker host's workers are checkpointed at once.
+const HIGH_MEMORY: f64 = 0.8;
 
 /// How often a connected worker host is sampled.
 pub const SAMPLE_EVERY: Duration = Duration::from_secs(60);
