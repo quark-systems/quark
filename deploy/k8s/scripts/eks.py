@@ -33,8 +33,15 @@ Commands, in the order `up` runs them:
   images        build (linux/arm64) and push workspace-gateway, github-credential-provider, quark-control and the
                 workspace image the Cluster templates run, each once per source state
   deploy        workspace-gateway, github-credential-provider, the WorkerPool and Cluster templates (k8s/eks/platform),
-                then Quark Cloud (k8s/eks/cloud)
+                then Quark Cloud (k8s/eks/cloud), as a Quark Cloud release (below). Only from a clean checkout of a
+                commit on origin/main; --hotfix allows a commit that isn't on main (marked hotfix), never uncommitted
+                changes.
   up            all of the above after `apply`, in order; safe to re-run
+
+Releases: each deploy that changes what runs (another commit or other images) is a Quark Cloud release with a dated
+id, 2026.12.17.1 (UTC date, then a counter), its build (crates/quark-build), commit, images and the pull requests
+merged since the release before. It is kept in the ConfigMap quark-cloud/quark-cloud-release and handed to
+quark-control (QUARK_CONTROL_RELEASE), which records every release and serves them at /v1/releases.
 
 Needs terraform, kubectl, helm, docker (buildx), go, jq, yq, crane, just, aws and the session-manager-plugin.
 """
@@ -504,9 +511,11 @@ def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
             "metadata": {"name": name, "namespace": namespace}, "stringData": data}  # fmt: skip
 
 
-def deploy(inst: Instance) -> None:
+def deploy(inst: Instance, hotfix: bool = False) -> None:
+    hotfix = release_guard(hotfix)
     o = inst.out()
     pinned = images(inst)
+    rel = release(inst, pinned, hotfix)
     app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
         "no GitHub App yet: run `github-app` first"
     )
@@ -583,6 +592,7 @@ def deploy(inst: Instance) -> None:
         "EKS_AGENTS_DEFAULT_AWS_REGION": inst.agents_region,
         "EKS_SIGN_IN": inst.sign_in,
         "EKS_ADMINS": inst.admins,
+        "EKS_RELEASE_ID": rel["id"],
     })  # fmt: skip
     docs = [d for d in yaml.safe_load_all(text) if d]
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
@@ -596,21 +606,110 @@ def deploy(inst: Instance) -> None:
         secret("quark-cluster-api", "quark-cloud", {"token": token}),
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rds-ca", "namespace": "quark-cloud"},
          "data": {"ca.pem": ca}},
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": RELEASE_CM, "namespace": "quark-cloud"},
+         "data": {"release.json": json.dumps(rel)}},
     ])  # fmt: skip
     apply_docs(inst, [d for d in docs if d["kind"] != "Namespace"])
     for ns, dep in [("agent-system", "workspace-gateway"), ("agent-system", "github-credential-provider"),
                     ("quark-cloud", "quark-control")]:  # fmt: skip
         run(inst.kc("-n", ns, "rollout", "status", f"deployment/{dep}", "--timeout=5m"))
-    console.print(f"[green]Quark Cloud is up[/] at {inst.url}")
+    console.print(f"[green]Quark Cloud is up[/] at {inst.url}, release {rel['id']}")
 
 
-def up(inst: Instance) -> None:
+# ---- Releases
+
+RELEASE_CM = "quark-cloud-release"
+PR_TITLE = re.compile(r"^(?P<title>.*?)\s*\(#(?P<pr>\d+)\)\s*$")
+
+
+def git(*args: str) -> str:
+    return run(["git", "-C", str(kind.QUARK_ROOT), *args], capture=True).strip()
+
+
+def release_guard(hotfix: bool) -> bool:
+    """Refuses a checkout with uncommitted changes, and one whose commit isn't on origin/main unless hotfix. Returns
+    whether it is a hotfix (a commit not on main)."""
+    if git("status", "--porcelain", "--", *kind.QUARK_PATHSPEC):
+        sys.exit(
+            "uncommitted changes: Quark Cloud deploys only committed work. Commit and push it, or stash it."
+        )
+    run(["git", "-C", str(kind.QUARK_ROOT), "fetch", "-q", "origin", "main"])
+    on_main = subprocess.run(["git", "-C", str(kind.QUARK_ROOT), "merge-base", "--is-ancestor", "HEAD", "origin/main"],
+                             check=False).returncode == 0  # fmt: skip
+    if not on_main and not hotfix:
+        sys.exit(
+            "HEAD isn't on origin/main: merge it first, or deploy with --hotfix to mark the release a hotfix."
+        )
+    return not on_main
+
+
+def changes_between(previous: str | None, commit: str) -> list[dict]:
+    """The first-parent commits after previous up to commit, newest first, as {pr, title} (squash merges name their
+    pull request as `(#585)`). Nothing when previous isn't an ancestor (the first release, or after a hotfix)."""
+    if not previous:
+        return []
+    ok = subprocess.run(["git", "-C", str(kind.QUARK_ROOT), "merge-base", "--is-ancestor", previous, commit],
+                        check=False, capture_output=True).returncode == 0  # fmt: skip
+    if not ok:
+        return []
+    out = []
+    for subject in filter(
+        None, git("log", "--first-parent", "--format=%s", f"{previous}..{commit}").splitlines()
+    ):
+        m = PR_TITLE.match(subject)
+        out.append({"pr": int(m["pr"]), "title": m["title"]} if m else {"title": subject})
+    return out
+
+
+def next_release(previous: dict | None, commit: str, version: str, images: dict[str, str], now, hotfix: bool,
+                 deployed_by: str | None, changes) -> dict:  # fmt: skip
+    """The release this deploy is: the previous one when the commit and images are the same, else a new one dated
+    `now` (UTC), numbered after any release already made that day. `changes(previous_commit)` lists what's new."""
+    if previous and previous.get("commit") == commit and previous.get("images") == images:
+        return previous
+    day = now.strftime("%Y.%m.%d")
+    n = 1
+    if previous and previous.get("id", "").startswith(day + "."):
+        n = int(previous["id"].rsplit(".", 1)[1]) + 1
+    return {
+        "id": f"{day}.{n}", "version": version, "commit": commit, "previous": previous and previous["id"],
+        "deployed_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "deployed_by": deployed_by, "hotfix": hotfix,
+        "changes": changes(previous and previous.get("commit")), "images": images,
+    }  # fmt: skip
+
+
+def previous_release(inst: Instance) -> dict | None:
+    code, text = kind.out(inst.kc("-n", "quark-cloud", "get", "configmap", RELEASE_CM, "-o", "json"))
+    if code != 0:
+        return None
+    return json.loads(json.loads(text).get("data", {}).get("release.json") or "null")
+
+
+def release(inst: Instance, pinned: dict[str, str], hotfix: bool) -> dict:
+    import datetime
+
+    commit = git("rev-parse", "HEAD")
+    previous = previous_release(inst)
+    r = next_release(
+        previous, commit, kind.quark_build_version(), pinned, datetime.datetime.now(datetime.UTC), hotfix,
+        git("config", "user.name") or None, lambda prev: changes_between(prev, commit),
+    )  # fmt: skip
+    if r is previous:
+        console.print(f"same commit and images as release {r['id']}: no new release")
+    else:
+        console.print(f"release [bold]{r['id']}[/]: {r['version']}, {len(r['changes'])} pull requests since "
+                      f"{r['previous'] or 'the first release'}{' (hotfix)' if hotfix else ''}")  # fmt: skip
+    return r
+
+
+def up(inst: Instance, hotfix: bool = False) -> None:
+    release_guard(hotfix)  # before the long steps, so a dirty checkout stops at once
     kubeconfig(inst)
     karpenter(inst)
     edge(inst)
     substrate(inst)
     cloud_db(inst)
-    deploy(inst)
+    deploy(inst, hotfix)
 
 
 def main() -> int:
@@ -621,7 +720,9 @@ def main() -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("state-bucket", "init", "plan", "apply", "kubeconfig", "karpenter", "edge", "substrate", "cloud-db",
                  "images", "deploy", "up"):  # fmt: skip
-        sub.add_parser(name)
+        sp = sub.add_parser(name)
+        if name in ("deploy", "up"):
+            sp.add_argument("--hotfix", action="store_true", help="deploy a commit that isn't on origin/main")
     gh = sub.add_parser("github-app", help="store Quark Cloud's GitHub App, from files")
     gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
     for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
@@ -631,7 +732,8 @@ def main() -> int:
     commands = {
         "state-bucket": state_bucket, "init": tf_init, "plan": tf_plan, "apply": tf_apply, "kubeconfig": kubeconfig,
         "karpenter": karpenter, "edge": edge, "substrate": substrate, "cloud-db": cloud_db,
-        "images": lambda i: console.print(images(i)), "deploy": deploy, "up": up,
+        "images": lambda i: console.print(images(i)),
+        "deploy": lambda i: deploy(i, a.hotfix), "up": lambda i: up(i, a.hotfix),
     }  # fmt: skip
     if a.cmd == "github-app":
         github_app(inst, a)

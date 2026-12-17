@@ -9,6 +9,7 @@ import { Account, ACCOUNT_SECTIONS } from "./Account";
 import { api, SignedOut, type CloudOrg, type CloudUser, type Me } from "./api";
 import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type Page, type Route } from "./route";
 import { Usage } from "./Usage";
+import { Updates } from "./Updates";
 import { Home } from "./Home";
 import { People } from "./People";
 import { Projects } from "./Projects";
@@ -26,9 +27,10 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "agents", label: "Agents", icon: "worker" },
   { page: "connections", label: "Connections", icon: "link" },
   { page: "usage", label: "Usage", icon: "usage" },
+  { page: "updates", label: "Updates", icon: "download" },
   { page: "settings", label: "Org settings", icon: "settings" },
 ];
-const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", settings: "Org settings", account: "Your account", "sign-in": "Sign-in" };
+const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", updates: "Updates", settings: "Org settings", account: "Your account", "sign-in": "Sign-in" };
 
 /** A person's role in an org, in one word. Owner stands above admin; roles the console no longer offers read as Member. */
 export function roleWord(o: { role: string; owner?: boolean }): string {
@@ -205,6 +207,7 @@ export function Console() {
         {org && page === "people" && <People key={org.id} org={org} me={me.user.id} left={() => { go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {org && page === "agents" && <Agents key={org.id} org={org} me={me.user.id} />}
         {org && page === "connections" && <Connections key={org.id} org={org} />}
+        {org && page === "updates" && <Updates key={org.id} org={org} user={me.user} />}
         {org && page === "usage" && <Usage key={org.id} org={org} user={me.user} runtime={runtime} show={(id) => go({ page: "usage", org: org.id, runtime: id })} />}
         {org && page === "settings" && <Settings key={org.id} org={org} people={link("people", org.id)}
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}

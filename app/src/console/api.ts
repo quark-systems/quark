@@ -1,9 +1,9 @@
 // The console's calls to Quark Cloud's org API. The console is served by Quark Cloud itself, so it
 // trades the browser's session cookie for a short token (`POST /v1/auth/web/session`, same origin
 // only) and calls the API directly. Types are shared with the Quark app (../cloud.ts).
-import type { CloudCluster, CloudOrg, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole } from "../cloud";
+import type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole } from "../cloud";
 
-export type { CloudCluster, CloudOrg, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole };
+export type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole };
 
 /** A worker host as the Quark Cluster reports it. */
 export interface WorkerHost { name: string; id?: string; state: string }
@@ -180,6 +180,8 @@ export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: bool
 
 export const api = {
   me: () => call<Me>("GET", "/v1/me"),
+  /** Quark Cloud's releases, newest first, and the one running. */
+  releases: (limit = 30) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
   allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),
   disallowSignIn: (githubId: string) => call<null>("DELETE", `/v1/sign-in/people/${encodeURIComponent(githubId)}`),

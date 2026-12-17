@@ -1,12 +1,12 @@
 // The console's pages live under /console/: /console/ (Home), /console/projects, /console/people,
-// /console/agents, /console/connections, /console/usage, /console/settings and /console/account, with the org in ?org=.
+// /console/agents, /console/connections, /console/usage, /console/updates (everyone), /console/settings and /console/account, with the org in ?org=.
 // /console/sign-in is the deployment's own (who may sign in to this Quark Cloud), for its deployment admins only.
 // Plain history navigation, so a page can be linked and reloaded. Addresses from before the
 // redesign still open the page that took their place: /console/tools is Agents, /console/you is
 // Your account, and a runtime's old page (/console/projects/<id>, /console/clusters/<id>) is under
 // Usage, the one place a runtime is named.
-export type Page = "home" | "projects" | "people" | "agents" | "connections" | "usage" | "settings" | "account" | "sign-in";
-export const PAGES: Page[] = ["home", "projects", "people", "agents", "connections", "usage", "settings", "account", "sign-in"];
+export type Page = "home" | "projects" | "people" | "agents" | "connections" | "usage" | "updates" | "settings" | "account" | "sign-in";
+export const PAGES: Page[] = ["home", "projects", "people", "agents", "connections", "usage", "updates", "settings", "account", "sign-in"];
 
 /** The pages only an org's admins and owners see. A member is never shown a page they can't use. */
 export const ADMIN_PAGES: Page[] = ["people", "agents", "connections", "usage", "settings"];

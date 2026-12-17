@@ -26,6 +26,7 @@ export function buildText(b: BuildView): string {
 }
 
 export const commitUrl = (commit: string) => `${REPO_URL}/commit/${commit}`;
+export const prUrl = (n: number) => `${REPO_URL}/pull/${n}`;
 /** The changes merged since the release: GitHub's compare view. */
 export const changesUrl = (b: BuildView) => b.commit && b.commitsAfter ? `${REPO_URL}/compare/v${b.release}...${b.commit}` : null;
 export const releaseUrl = (b: BuildView) => `${REPO_URL}/releases/tag/v${b.release}`;

@@ -17,6 +17,14 @@ page lists every merged pull request.
   `.quark-build`.
 - About Quark in the app menu (and the status bar's version) shows the app's, quarkd's and, on a Quark Cluster, Quark
   Cloud's versions, how far each is after its release with a link to what changed, and Copy details for bug reports.
+- Quark Cloud releases: each EKS deploy that changes what runs is a release with a dated id (`2026.12.17.1`), its
+  build, commit, images and the pull requests merged since the release before. `eks.py deploy` refuses uncommitted
+  changes and commits not on origin/main (`--hotfix` allows the latter, marked hotfix). quark-control records each
+  release when it starts (`QUARK_CONTROL_RELEASE`), serves them at `GET /v1/releases` and names the current one in
+  `/healthz`.
+- Console Updates page (everyone): the running Quark Cloud release, the release history with its pull requests, and
+  which release each runtime runs, how far behind it is, and Upgrade with what the upgrade brings (admins for every
+  runtime, members for their own).
 - Telemetry on Quark Cloud is deployment setup: Quark Cloud sends only when deployed with `POSTHOG_KEY` (on EKS, from
   the instance's `telemetry.env`), and gives that key to its runtimes and the console. Without a key, telemetry is off
   and hidden everywhere: no org policy, notice, Your account section or Privacy item. Builds without a key also hide

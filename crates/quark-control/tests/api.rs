@@ -4703,3 +4703,58 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
 }
+
+#[tokio::test]
+async fn releases_are_recorded_once_and_listed_newest_first_to_people_signed_in() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url: std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap(),
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    // Ids far in the future, so other runs' releases sort below them.
+    let n = N.fetch_add(1, Ordering::SeqCst);
+    let release = |id: &str, at: &str, title: &str| -> quark_control::releases::Release {
+        serde_json::from_value(json!({
+            "id": format!("{id}-{n}"), "version": "0.5.0+1.gabc", "commit": "abc", "deployed_at": at,
+            "changes": [{"pr": 1, "title": title}], "images": {"quark-cloud/quark-control": "r@sha256:1"}
+        }))
+        .unwrap()
+    };
+    db.record_release(&release("2999.01.01.1", "2999-01-01T00:00:00Z", "first"))
+        .await
+        .unwrap();
+    db.record_release(&release("2999.01.01.2", "2999-01-01T01:00:00Z", "second"))
+        .await
+        .unwrap();
+    // Recorded once: starting again with the same release changes nothing.
+    db.record_release(&release("2999.01.01.2", "2999-01-01T01:00:00Z", "changed"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        call(&r, "GET", "/v1/releases", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let me = sign_in(&r, &person()).await;
+    let token = me["access_token"].as_str().unwrap();
+    let (s, v, _) = call(&r, "GET", "/v1/releases?limit=2", Some(token), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ids: Vec<&str> = v["releases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        ids,
+        [format!("2999.01.01.2-{n}"), format!("2999.01.01.1-{n}")]
+    );
+    assert_eq!(v["releases"][0]["changes"][0]["title"], "second");
+    assert_eq!(v["current"], Value::Null);
+}

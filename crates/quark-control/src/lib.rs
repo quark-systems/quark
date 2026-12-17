@@ -13,6 +13,7 @@ pub mod db;
 pub mod github;
 pub mod idp;
 pub mod pages;
+pub mod releases;
 pub mod secret;
 pub mod sign_in;
 pub mod telemetry;
