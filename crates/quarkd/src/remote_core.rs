@@ -930,6 +930,27 @@ pub struct GitHubToken {
     pub bot: Option<GitBot>,
 }
 
+/// Quark Cloud's answer to why a core can or can't push to a repository.
+#[derive(Deserialize, Debug, Clone, PartialEq)]
+pub struct GitHubAccess {
+    pub repo: String,
+    /// The credential, in words.
+    pub credential_text: String,
+    /// The Quark Cluster's edge replaces the token the runtime sends.
+    #[serde(default)]
+    pub at_edge: bool,
+    pub can_push: Option<bool>,
+    pub missing: Option<String>,
+    pub fix: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::credentials::GitHubAccessSource for Core {
+    async fn github_access(&self, repo: &str) -> anyhow::Result<Option<GitHubAccess>> {
+        Core::github_access(self, repo).await
+    }
+}
+
 /// A git identity: the GitHub App's bot user.
 #[derive(Deserialize, Clone, Debug, PartialEq)]
 pub struct GitBot {
@@ -963,6 +984,29 @@ impl Core {
             .await?;
         match res.status() {
             StatusCode::CONFLICT | StatusCode::SERVICE_UNAVAILABLE => Ok(None),
+            _ => Ok(Some(res.error_for_status()?.json().await?)),
+        }
+    }
+
+    /// Why this core can or can't push to `repo` (`owner/name` on
+    /// github.com): the credential it pushes with and what it lacks.
+    /// `None` from an older Quark Cloud or one with no GitHub App.
+    pub async fn github_access(&self, repo: &str) -> anyhow::Result<Option<GitHubAccess>> {
+        let res = self
+            .http
+            .post(format!(
+                "{}/v1/data-planes/{}/github-access",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .json(&serde_json::json!({ "repo": repo }))
+            .send()
+            .await?;
+        match res.status() {
+            StatusCode::NOT_FOUND
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::SERVICE_UNAVAILABLE => Ok(None),
             _ => Ok(Some(res.error_for_status()?.json().await?)),
         }
     }
@@ -1289,6 +1333,7 @@ impl Core {
         self: Arc<Self>,
         secrets: Arc<dyn SecretStore>,
     ) -> tokio::task::JoinHandle<()> {
+        crate::credentials::set_github_access(self.clone());
         tokio::spawn(async move {
             let mut git_set_up = false;
             loop {

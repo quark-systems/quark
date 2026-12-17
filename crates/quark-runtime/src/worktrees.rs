@@ -31,6 +31,12 @@ pub trait CloneCredentials: Send + Sync {
     /// The GitHub token `project`'s clones fetch and push with, when one
     /// is kept.
     async fn github_token(&self, project: &ProjectId) -> Option<String>;
+
+    /// Why GitHub refused `project`'s push to `origin`: the credential it
+    /// went out with and the permission it lacks. `None` when unknown.
+    async fn push_refused(&self, _project: &ProjectId, _origin: &str) -> Option<String> {
+        None
+    }
 }
 
 /// One clone per task under `~/.quark/work/<project>/<task>` on a host.
@@ -175,6 +181,23 @@ fn safe(s: &str) -> Result<&str> {
     }
 }
 
+/// The line of git's output that says why a push was refused.
+fn refusal_line<'a>(lines: impl Iterator<Item = &'a str>) -> Option<String> {
+    let lines: Vec<&str> = lines.map(str::trim).filter(|l| !l.is_empty()).collect();
+    lines
+        .iter()
+        .find(|l| l.contains("Permission to") || l.contains("denied") || l.contains("not granted"))
+        .or_else(|| lines.iter().find(|l| l.starts_with("fatal:")))
+        .or(lines.first())
+        .map(|l| {
+            l.trim_start_matches("remote:")
+                .trim()
+                .chars()
+                .take(300)
+                .collect()
+        })
+}
+
 /// A GitHub SSH remote as its HTTPS URL: a worker host has no SSH key for
 /// GitHub, and its git authenticates over HTTPS with the host's token.
 fn over_https(url: &str) -> String {
@@ -235,6 +258,7 @@ if [ "$fresh" = 1 ] && git fetch --quiet origin "+refs/quark/wip/$task:$wip" 2>/
   git checkout --quiet -B "$branch" "$wip^"
   git read-tree -u --reset "$wip"
   git reset --quiet
+  fresh=0
   echo restored
 elif git rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
   git checkout --quiet "$branch"
@@ -243,14 +267,29 @@ else
   elif git rev-parse --verify --quiet "origin/$base" >/dev/null; then start="origin/$base"
   else start="$base"; fi
   git checkout --quiet -b "$branch" "$start"
+fi
+# A new task's clone (not one restored from its checkpoint) checks that the task branch can be pushed before any work goes into it: a dry run
+# asks GitHub for push access without changing anything there. A refused clone is removed, so taking it
+# again (after the access is fixed) checks again.
+if [ "$fresh" = 1 ]; then
+  if ! out=$(GIT_TERMINAL_PROMPT=0 git push --dry-run --no-verify --quiet origin "HEAD:refs/heads/$branch" 2>&1); then
+    case "$out" in
+      *" 403"*|*"Permission to"*|*"denied to"*|*"not granted"*|*" 401"*|*"could not read Username"*|*"Authentication failed"*|*"Invalid username or token"*)
+        cd /; rm -rf "$path"
+        printf 'push-refused\n%s\n' "$out"
+        exit 0 ;;
+    esac
+    printf 'push-check-inconclusive\n%s\n' "$out"
+  fi
 fi"#;
-        self.remote
+        let out = self
+            .remote
             .run(
                 &Cmd::sh(
                     script,
                     [
                         path.to_string_lossy().into_owned(),
-                        url,
+                        url.clone(),
                         request.branch.clone(),
                         request.base.clone().unwrap_or_default(),
                         token_file.to_string_lossy().into_owned(),
@@ -267,6 +306,29 @@ fi"#;
                 request.repo.display(),
                 request.task
             ))?;
+        let text = out.stdout_str();
+        let mut lines = text.lines().skip_while(|l| !l.starts_with("push-"));
+        match lines.next() {
+            Some("push-refused") => {
+                let said = refusal_line(lines);
+                let why = match &self.credentials {
+                    Some(c) => c.push_refused(&request.project, &url).await,
+                    None => None,
+                };
+                return Err(CoreError::Refused(format!(
+                    "GitHub refuses pushes to {url}, so a worker could not push task branch {}{}. {}",
+                    request.branch,
+                    said.map(|s| format!(" (GitHub: {s})")).unwrap_or_default(),
+                    why.unwrap_or_else(|| format!(
+                        "The GitHub credential this Project pushes with needs Contents: write on {url}."
+                    )),
+                )));
+            }
+            Some("push-check-inconclusive") => {
+                tracing::warn!(task = %request.task, said = ?refusal_line(lines), "could not check that the task branch can be pushed");
+            }
+            _ => {}
+        }
         Ok(Worktree {
             id: path.to_string_lossy().into_owned(),
             path,
@@ -654,6 +716,50 @@ mod tests {
         let p = provider(&w).with_credentials(Arc::new(Tokens(None)));
         p.get(&request(&w, None)).await.unwrap();
         assert!(!file.exists());
+    }
+
+    struct Explains;
+
+    #[async_trait]
+    impl CloneCredentials for Explains {
+        async fn github_token(&self, _project: &ProjectId) -> Option<String> {
+            None
+        }
+        async fn push_refused(&self, _project: &ProjectId, _origin: &str) -> Option<String> {
+            Some(
+                "The push went out with the Project's GitHub token. Missing: Contents: write."
+                    .into(),
+            )
+        }
+    }
+
+    #[tokio::test]
+    async fn a_task_whose_branch_cant_be_pushed_is_refused_before_any_work() {
+        let w = world();
+        let origin = w.repo.parent().unwrap().join("origin.git");
+        // Pushes go somewhere that refuses them, the way GitHub words it; fetches still work.
+        git(
+            &w.home,
+            &[
+                "config",
+                "--file",
+                ".gitconfig",
+                "url./nonexistent/Permission to p1 denied/.pushInsteadOf",
+                &format!("{}/", origin.parent().unwrap().display()),
+            ],
+        );
+        let p = provider(&w).with_credentials(Arc::new(Explains));
+        let err = p.get(&request(&w, None)).await.unwrap_err().to_string();
+        assert!(err.contains("GitHub refuses pushes to"), "{err}");
+        assert!(err.contains("task branch quark/t1"), "{err}");
+        assert!(err.contains("Permission to p1 denied"), "{err}");
+        assert!(err.contains("Missing: Contents: write."), "{err}");
+        // The clone is gone, so taking it again checks again.
+        assert!(!w.home.join(".quark/work/p1/t1").exists());
+
+        // Access fixed: the task gets its clone.
+        std::fs::remove_file(w.home.join(".gitconfig")).unwrap();
+        assert!(p.get(&request(&w, None)).await.is_ok());
     }
 
     #[tokio::test]

@@ -86,6 +86,36 @@ pub trait GitHubApp: Send + Sync {
     async fn repository_count(&self, _installation: i64) -> anyhow::Result<Option<i64>> {
         Ok(None)
     }
+
+    /// What the App can do in `repo` (`owner/name`), and what GitHub
+    /// user `login` may do there. `None` when it can't be told.
+    async fn repo_reach(
+        &self,
+        _repo: &str,
+        _login: Option<&str>,
+    ) -> anyhow::Result<Option<RepoReach>> {
+        Ok(None)
+    }
+}
+
+/// What the App can do in one repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoReach {
+    /// Not installed on the repository's owner, or its installation there
+    /// leaves the repository out: none of the App's tokens reach it, so
+    /// none can push to it.
+    NotInstalled,
+    Installed {
+        /// The account the installation is on.
+        account: String,
+        /// The installation's Contents permission: `read`, `write`, or
+        /// `None` without one.
+        contents: Option<String>,
+        /// The person's own permission on the repository (`admin`,
+        /// `maintain`, `write`, `triage`, `read` or `none`), when asked
+        /// and readable. A user token can't do more than they can.
+        person: Option<String>,
+    },
 }
 
 /// No App configured: nothing to link, no tokens.
@@ -285,6 +315,64 @@ impl GitHubApp for App {
             .json()
             .await?;
         Ok(Some(p.total_count))
+    }
+
+    async fn repo_reach(
+        &self,
+        repo: &str,
+        login: Option<&str>,
+    ) -> anyhow::Result<Option<RepoReach>> {
+        #[derive(Deserialize)]
+        struct Account {
+            login: String,
+        }
+        #[derive(Deserialize, Default)]
+        struct Permissions {
+            contents: Option<String>,
+        }
+        #[derive(Deserialize)]
+        struct Found {
+            id: i64,
+            account: Account,
+            #[serde(default)]
+            permissions: Permissions,
+        }
+        #[derive(Deserialize)]
+        struct Person {
+            permission: String,
+        }
+        let res = self
+            .get(&format!("/repos/{repo}/installation"), &self.jwt()?)
+            .send()
+            .await?;
+        if res.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Some(RepoReach::NotInstalled));
+        }
+        let found: Found = res.error_for_status()?.json().await?;
+        let person = match login {
+            None => None,
+            Some(login) => {
+                let t = self.token(found.id).await?;
+                let res = self
+                    .get(
+                        &format!("/repos/{repo}/collaborators/{login}/permission"),
+                        &t.token,
+                    )
+                    .send()
+                    .await?;
+                if res.status().is_success() {
+                    res.json::<Person>().await.ok().map(|p| p.permission)
+                } else {
+                    tracing::info!(%repo, %login, status = %res.status(), "a person's permission is not readable");
+                    None
+                }
+            }
+        };
+        Ok(Some(RepoReach::Installed {
+            account: found.account.login,
+            contents: found.permissions.contents,
+            person,
+        }))
     }
 
     async fn token(&self, installation: i64) -> anyhow::Result<InstallationToken> {

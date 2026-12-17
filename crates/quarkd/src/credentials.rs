@@ -73,6 +73,22 @@ pub fn set_org_github_unlinked(unlinked: bool) {
     ORG_GITHUB_UNLINKED.store(unlinked, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Where a core asks why it can't push: Quark Cloud.
+#[async_trait::async_trait]
+pub trait GitHubAccessSource: Send + Sync {
+    async fn github_access(
+        &self,
+        repo: &str,
+    ) -> anyhow::Result<Option<crate::remote_core::GitHubAccess>>;
+}
+
+static GITHUB_ACCESS: std::sync::OnceLock<Arc<dyn GitHubAccessSource>> = std::sync::OnceLock::new();
+
+/// Set once by a core that Quark Cloud runs.
+pub fn set_github_access(source: Arc<dyn GitHubAccessSource>) {
+    let _ = GITHUB_ACCESS.set(source);
+}
+
 static CORE_GIT_IDENTITY: std::sync::RwLock<Option<(String, String)>> =
     std::sync::RwLock::new(None);
 
@@ -271,6 +287,49 @@ impl Credentials {
         }
     }
 
+    /// Why GitHub refused `project`'s push to `origin`, in words: the
+    /// credential the push went out with and the permission it lacks.
+    /// On a core Quark Cloud runs, Quark Cloud tells; elsewhere it is the
+    /// Project's own token or this core's installation token.
+    pub async fn push_denied(&self, project: &str, origin: &str) -> String {
+        let repo = github_repo_of(origin);
+        let own = matches!(
+            self.store.credential(PROJECT, project, GITHUB_TOKEN),
+            Ok(Some(_))
+        );
+        if let (Some(source), Some(repo)) = (GITHUB_ACCESS.get(), repo.as_deref()) {
+            match source.github_access(repo).await {
+                Ok(Some(a)) => return cloud_push_denied(&a, own),
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::warn!(%repo, error = %format!("{e:#}"), "could not ask Quark Cloud why the push was refused")
+                }
+            }
+        }
+        let repo = repo.unwrap_or_else(|| origin.to_string());
+        let Some(service) = github_service_of(project, own, core_github()) else {
+            return format!(
+                "The push went out with no GitHub credential: the Project keeps no GitHub token. \
+                 Add one with Contents: write on {repo} in the Project's settings."
+            );
+        };
+        let credential = if service == CORE_GITHUB_TOKEN {
+            "this core's GitHub App installation token".to_string()
+        } else {
+            let hint = self
+                .kept(PROJECT, project, GITHUB_TOKEN)
+                .ok()
+                .flatten()
+                .map(|k| format!(" ({})", k.hint))
+                .unwrap_or_default();
+            format!("the Project's GitHub token{hint}")
+        };
+        format!(
+            "The push went out with {credential}. It needs Contents: write on {repo} \
+             (a classic token: the repo scope), and its account needs write access to {repo}."
+        )
+    }
+
     /// A Project's `kind` token (its Jira or Linear one) from the
     /// Keychain; `None` when none is kept or it cannot be read.
     pub async fn project_token(&self, project: &str, kind: &str) -> Option<String> {
@@ -334,6 +393,48 @@ impl quark_runtime::CloneCredentials for Credentials {
     async fn github_token(&self, project: &quark_core::ProjectId) -> Option<String> {
         Credentials::github_token(self, project.as_str()).await
     }
+
+    async fn push_refused(&self, project: &quark_core::ProjectId, origin: &str) -> Option<String> {
+        Some(self.push_denied(project.as_str(), origin).await)
+    }
+}
+
+/// `owner/name` of a github.com remote; `None` for any other.
+fn github_repo_of(origin: &str) -> Option<String> {
+    let o = origin.trim();
+    let on_github = o.starts_with("https://github.com/")
+        || o.starts_with("git@github.com:")
+        || o.starts_with("ssh://git@github.com/")
+        || o.starts_with("http://github.com/");
+    if !on_github {
+        return None;
+    }
+    crate::provision::forge_path(o).filter(|p| p.split('/').count() == 2)
+}
+
+/// Quark Cloud's answer, in words.
+fn cloud_push_denied(a: &crate::remote_core::GitHubAccess, own_token: bool) -> String {
+    let mut out = format!("The push went out with {}.", a.credential_text);
+    match (&a.missing, a.can_push) {
+        (Some(m), _) => out.push_str(&format!(" Missing: {m}.")),
+        (None, Some(true)) => out.push_str(&format!(
+            " Quark Cloud says it can push to {}, so the refusal may be a branch rule on the repository.",
+            a.repo
+        )),
+        _ => out.push_str(&format!(
+            " It needs Contents: write on {}; Quark Cloud couldn't tell what is missing.",
+            a.repo
+        )),
+    }
+    if let Some(f) = &a.fix {
+        out.push_str(&format!(" Fix: {f}."));
+    }
+    if own_token && a.at_edge {
+        out.push_str(
+            " The Project's own GitHub token isn't used here: Quark Cloud's edge replaces it on every GitHub request.",
+        );
+    }
+    out
 }
 
 /// A Project's own GitHub token first, then the core's installation token.
@@ -374,6 +475,68 @@ fn hint(secret: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn github_remotes_name_their_repo() {
+        assert_eq!(
+            github_repo_of("https://github.com/acme/app.git").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(
+            github_repo_of("git@github.com:acme/app").as_deref(),
+            Some("acme/app")
+        );
+        assert_eq!(github_repo_of("https://gitlab.com/acme/app"), None);
+    }
+
+    #[test]
+    fn quark_clouds_answer_names_the_credential_the_permission_and_the_fix() {
+        let a = crate::remote_core::GitHubAccess {
+            repo: "acme/app".into(),
+            credential_text:
+                "the runtime owner's GitHub sign-in (@matt) through Quark Cloud's GitHub App".into(),
+            at_edge: true,
+            can_push: Some(false),
+            missing: Some(
+                "Contents: write on acme/app: Quark Cloud's GitHub App is not installed on acme"
+                    .into(),
+            ),
+            fix: Some(
+                "An owner of acme installs Quark Cloud's GitHub App and gives it acme/app".into(),
+            ),
+        };
+        let text = cloud_push_denied(&a, true);
+        assert!(
+            text.starts_with("The push went out with the runtime owner's GitHub sign-in (@matt)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Missing: Contents: write on acme/app"),
+            "{text}"
+        );
+        assert!(text.contains("Fix: An owner of acme installs"), "{text}");
+        assert!(
+            text.contains("Project's own GitHub token isn't used here"),
+            "{text}"
+        );
+        assert!(!cloud_push_denied(&a, false).contains("own GitHub token"));
+    }
+
+    #[tokio::test]
+    async fn off_quark_cloud_a_refused_push_names_the_projects_token() {
+        let (c, _) = creds();
+        let text = c.push_denied("p1", "https://github.com/acme/app.git").await;
+        assert!(text.contains("no GitHub credential"), "{text}");
+        c.set(PROJECT, "p1", GITHUB_TOKEN, "ghp_abcdefghijklmnop1234")
+            .await
+            .unwrap();
+        let text = c.push_denied("p1", "https://github.com/acme/app.git").await;
+        assert!(
+            text.starts_with("The push went out with the Project's GitHub token ("),
+            "{text}"
+        );
+        assert!(text.contains("Contents: write on acme/app"), "{text}");
+    }
+
     #[test]
     fn a_projects_own_github_token_comes_before_the_cores() {
         assert_eq!(

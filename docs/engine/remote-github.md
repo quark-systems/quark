@@ -46,6 +46,12 @@ On a Quark Cluster (Kubernetes, `deploy/k8s`), the token stays outside the Clust
 
 Org-provided agents work the same way. An org admin gives the org an Anthropic, IBM Bob or Kiro key (`PUT /v1/orgs/{org}/agents/{kind}`). The control plane passes the key to the Quark Cluster, which seals it into its users table, and keeps only the kind and the last four characters. The core learns its org's agents from `GET /v1/data-planes/{dp}/org-agents` every five minutes. For a harness whose extra accounts are keys (Bob, Kiro), it keeps a key account labelled "Provided by your org" whose key is a placeholder; the egress gateway replaces it with the org's key. Claude Code doesn't take a key account yet, so an org's Anthropic key is kept at the edge but not used.
 
+## When a push is refused
+
+A new task's clone on a worker host is checked before any work goes into it: `git push --dry-run` of the task branch asks GitHub for push access and changes nothing there. If GitHub refuses (401 or 403), the clone is removed and the task fails at start with a reason that names the credential the push went out with and the permission it lacks. Starting the task again checks again.
+
+On a core Quark Cloud runs, the core asks `POST /v1/data-planes/{dp}/github-access` with `{"repo": "owner/name"}`. Quark Cloud answers with the credential (the runtime owner's GitHub sign-in through its App, or the org's linked installation), whether it can push, what is missing and how to fix it. With the App's key it checks whether the App is installed for the repository (`GET /repos/{owner}/{repo}/installation`), the installation's Contents permission, and the owner's own permission on the repository. The usual answer is that the App is not installed on the repository's owner: an owner of that account installs it and gives it the repository. On a Quark Cluster the edge replaces any token the runtime sends, so a Project's own GitHub token never reaches GitHub there; the answer says so when the Project keeps one. Elsewhere the reason names the Project's own token (with its hint) or the core's installation token.
+
 ## Not yet
 
 - A worker session that outlives its token: the credential file and `GH_TOKEN` are written when the clone is made and when the worker launches, and are not refreshed during the session.
