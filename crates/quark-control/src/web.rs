@@ -179,6 +179,9 @@ pub async fn done(
     Query(q): Query<DoneQuery>,
 ) -> ApiResult<Response> {
     let clear = set_cookie(&app, PKCE_COOKIE, "", "/auth/web", 0);
+    if q.error.as_deref() == Some("not_invited") {
+        return Ok(([(header::SET_COOKIE, clear)], pages::invite_only()).into_response());
+    }
     let (Some(code), None, Some(verifier)) = (q.code, q.error, cookie(&headers, PKCE_COOKIE))
     else {
         return Ok(([(header::SET_COOKIE, clear)], pages::sign_in_unfinished()).into_response());

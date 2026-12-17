@@ -254,6 +254,20 @@ pub fn sign_in_unfinished() -> Html<String> {
     )
 }
 
+/// GitHub signed the person in, but this Quark Cloud doesn't know them.
+pub fn invite_only() -> Html<String> {
+    page(
+        "This Quark Cloud is invite-only",
+        &format!(
+            r#"{MARK}<span class="pill failed">Invite-only</span>
+<h2>This Quark Cloud is invite-only</h2>
+<p class="muted">Your GitHub account isn't on its list. Ask someone who runs it to add you, or to invite you to their org, then sign in again.</p>
+{}"#,
+            continue_with_github()
+        ),
+    )
+}
+
 /// The Quark loading animation (the app's `QuarkLoader`): the mark with its
 /// quarks in orbit.
 const LOADER: &str = r##"<div class="stage" aria-hidden="true"><div class="orbit"><span class="q r"></span></div><div class="orbit b"><span class="q g"></span></div><div class="orbit c"><span class="q b"></span></div>

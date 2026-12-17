@@ -14,6 +14,7 @@ pub mod github;
 pub mod idp;
 pub mod pages;
 pub mod secret;
+pub mod sign_in;
 pub mod telemetry;
 pub mod trackers;
 pub mod web;
@@ -54,6 +55,8 @@ pub struct App {
     pub clusters: Option<Arc<dyn clusters::Clusters>>,
     /// Checks the Jira sites orgs point their trackers at.
     pub sites: Arc<dyn trackers::Sites>,
+    /// Who may sign in: anyone, or the allowlist ([`sign_in`]).
+    pub sign_in: sign_in::Policy,
 }
 
 impl App {

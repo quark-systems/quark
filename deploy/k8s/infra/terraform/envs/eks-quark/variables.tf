@@ -146,6 +146,26 @@ variable "agents_default_aws_region" {
   }
 }
 
+variable "quark_cloud_sign_in" {
+  description = "Who may sign in to Quark Cloud: open (any GitHub account) or allowlist (quark_cloud_admins, the people they add, and pending org invitations). Read by scripts/eks.py."
+  type        = string
+  default     = "open"
+  validation {
+    condition     = contains(["open", "allowlist"], var.quark_cloud_sign_in)
+    error_message = "quark_cloud_sign_in is open or allowlist."
+  }
+}
+
+variable "quark_cloud_admins" {
+  description = "Deployment admins: comma-separated numeric GitHub user ids (https://api.github.com/users/LOGIN .id). They always may sign in and manage the sign-in allowlist. Read by scripts/eks.py."
+  type        = string
+  default     = ""
+  validation {
+    condition     = can(regex("^[0-9, ]*$", var.quark_cloud_admins))
+    error_message = "quark_cloud_admins is a comma-separated list of numeric GitHub user ids."
+  }
+}
+
 variable "allow_own_account_roles" {
   description = "Let org admins add roles under /quark-agents/ in this account, guarded by agent_guard.tf"
   type        = bool

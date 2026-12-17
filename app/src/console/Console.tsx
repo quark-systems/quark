@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useState } from "react";
 import { Banner, ProductMark, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, Spinner, TextInput, cx, initials, type IconName, type MenuGroup } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { Account, ACCOUNT_SECTIONS } from "./Account";
-import { api, SignedOut, type CloudOrg, type CloudUser } from "./api";
+import { api, SignedOut, type CloudOrg, type CloudUser, type Me } from "./api";
 import { ADMIN_PAGES, pageFor, pageHref, readRoute, routeHref, runtimeHref, type Page, type Route } from "./route";
 import { Usage } from "./Usage";
 import { Home } from "./Home";
@@ -16,6 +16,7 @@ import { Settings } from "./Settings";
 import { Agents } from "./Agents";
 import { Connections } from "./Connections";
 import { TelemetryNotice } from "./Telemetry";
+import { SignIn } from "./SignIn";
 import { useOpenQuark } from "./runtime";
 
 const NAV: { page: Page; label: string; icon: IconName }[] = [
@@ -27,7 +28,7 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "usage", label: "Usage", icon: "usage" },
   { page: "settings", label: "Org settings", icon: "settings" },
 ];
-const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", settings: "Org settings", account: "Your account" };
+const TITLE: Record<Page, string> = { home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", settings: "Org settings", account: "Your account", "sign-in": "Sign-in" };
 
 /** A person's role in an org, in one word. Owner stands above admin; roles the console no longer offers read as Member. */
 export function roleWord(o: { role: string; owner?: boolean }): string {
@@ -51,7 +52,7 @@ function OrgMark({ name }: { name: string }) {
 
 export function Console() {
   const [route, setRoute] = useState(readRoute);
-  const [me, setMe] = useState<{ user: CloudUser; orgs: CloudOrg[] } | null>(null);
+  const [me, setMe] = useState<Me | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState("");
@@ -92,7 +93,8 @@ export function Console() {
   const org = notIn ? undefined : orgs.find((o) => o.id === route.org) ?? fallback;
   const admin = org?.role === "admin";
   // A member who follows a link to an admin page lands on Home: there are no greyed pages.
-  const page = org ? pageFor(route.page, admin) : route.page;
+  const deployAdmin = !!me?.deployment_admin;
+  const page = org ? pageFor(route.page, admin, deployAdmin) : pageFor(route.page, true, deployAdmin);
   const runtime = page === "usage" ? route.runtime : null;
 
   // The address bar shows the page's name as it is now: an old link, or a page the role doesn't have, is rewritten.
@@ -151,6 +153,15 @@ export function Console() {
             <Icon name={n.icon} size={16} />{n.label}
           </a>
         ))}
+        {org && page !== "account" && deployAdmin && (
+          <>
+            <span className="px-2.5 pt-3 pb-1 text-xs font-semibold tracking-[0.04em] text-faint uppercase">This Quark Cloud</span>
+            <a {...link("sign-in", org.id)} aria-current={page === "sign-in" ? "page" : undefined} data-testid="nav-sign-in"
+              className="flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent aria-[current=page]:bg-selection-strong aria-[current=page]:font-medium aria-[current=page]:text-fg">
+              <Icon name="people" size={16} />Sign-in
+            </a>
+          </>
+        )}
         {page === "account" && (
           <>
             {org && (
@@ -197,6 +208,7 @@ export function Console() {
         {org && page === "usage" && <Usage key={org.id} org={org} user={me.user} runtime={runtime} show={(id) => go({ page: "usage", org: org.id, runtime: id })} />}
         {org && page === "settings" && <Settings key={org.id} org={org} people={link("people", org.id)}
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
+        {page === "sign-in" && <SignIn />}
         {page === "account" && <Account user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()}
           createOrg={() => { setNewName(""); setCreating(true); }} />}
       </main>

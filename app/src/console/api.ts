@@ -169,8 +169,20 @@ export interface CloudAccount {
 }
 export interface MyCloudAccount { org: string; org_name: string; id: string; name: string; account: string; provider: string; state: "working" | "refused" }
 
+/** Who may sign in to this Quark Cloud. `open`: any GitHub account. `allowlist`: the deployment admins
+ *  (numeric GitHub ids, set in the deployment's config), the people on the list, and pending invitees. */
+export type SignInMode = "open" | "allowlist";
+/** `via`: "admin" when a deployment admin added them, "invitation" when an org invitation let them in. */
+export interface AllowedPerson { github_id: string; login: string | null; via: "admin" | "invitation"; added_by: string | null; added_at: string }
+export interface SignInRule { mode: SignInMode; admins: string[]; people: AllowedPerson[] }
+/** `deployment_admin`: may manage who signs in (the console's Sign-in page). */
+export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: boolean; sign_in?: SignInMode }
+
 export const api = {
-  me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
+  me: () => call<Me>("GET", "/v1/me"),
+  signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
+  allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),
+  disallowSignIn: (githubId: string) => call<null>("DELETE", `/v1/sign-in/people/${encodeURIComponent(githubId)}`),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
   sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
   endSession: (id: string) => call<null>("DELETE", `/v1/me/sessions/${encodeURIComponent(id)}`),

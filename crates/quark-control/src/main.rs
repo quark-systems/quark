@@ -77,6 +77,15 @@ struct Args {
     aws_own_account_roles: bool,
     /// The AWS region the Quark Cluster runs in: agents' default region in
     /// its own account.
+    /// Who may sign in: `open` (anyone with a GitHub account) or
+    /// `allowlist` (the deployment admins, the people they allow, and people
+    /// an org invites).
+    #[arg(long, env = "QUARK_CONTROL_SIGN_IN", default_value = "open")]
+    sign_in: String,
+    /// The deployment admins' GitHub user ids (numbers), comma separated:
+    /// they manage who may sign in, in the console.
+    #[arg(long, env = "QUARK_CONTROL_ADMINS", default_value = "")]
+    admins: String,
     #[arg(long, env = "QUARK_CONTROL_AWS_REGION")]
     aws_region: Option<String>,
     /// Agents' default AWS region in other accounts (the Cluster's own when
@@ -334,6 +343,11 @@ async fn main() -> anyhow::Result<()> {
         github,
         clusters,
         sites: Arc::new(quark_control::trackers::AtlassianSites::new()?),
+        sign_in: quark_control::sign_in::Policy::parse(
+            &args.sign_in,
+            &args.admins,
+            Arc::new(quark_control::sign_in::GitHubLookup::new()?),
+        )?,
     });
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

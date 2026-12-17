@@ -107,6 +107,7 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         github: Arc::new(FakeGitHub),
         clusters: None,
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     });
     Some(quark_control::router(app))
 }
@@ -784,6 +785,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
         clusters: None,
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
     let res = app
@@ -1679,6 +1681,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let who = person();
     let mine = (who.split(':').next().unwrap().parse::<u128>().unwrap() % 1_000_000_000_000) as i64;
@@ -2066,6 +2069,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let who = person();
     let (session, _) = browser_sign_in(&r, &who, &[]).await;
@@ -3020,6 +3024,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         github: Arc::new(FakeGitHub),
         clusters: Some(Arc::new(EgressCluster::default())),
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let ann = sign_in(&r, &person()).await;
     let at = ann["access_token"].as_str().unwrap();
@@ -3158,6 +3163,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
     let at = ada["access_token"].as_str().unwrap();
@@ -4458,6 +4464,7 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
     }));
     let me = sign_in(&r, &person()).await;
     let at = me["access_token"].as_str().unwrap();
@@ -4515,4 +4522,184 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         (StatusCode::CONFLICT, Some("not_pending")),
         "a registered runtime has nothing to retry: {v}"
     );
+}
+
+/// GitHub logins as `user<n>` map to ids `<n>`; anything else is no one.
+struct FakeLookup;
+
+#[async_trait]
+impl quark_control::sign_in::Lookup for FakeLookup {
+    async fn github_user(&self, login: &str) -> anyhow::Result<Option<(String, String)>> {
+        Ok(login
+            .strip_prefix("user")
+            .filter(|n| n.bytes().all(|b| b.is_ascii_digit()))
+            .map(|n| (n.to_string(), login.to_string())))
+    }
+}
+
+/// Where a sign-in lands back at the app: its `code`, or its `error`.
+async fn sign_in_lands(r: &axum::Router, who: &str) -> String {
+    let challenge = B64.encode(Sha256::digest(b"verifier-verifier-verifier-verifier-xx"));
+    let (_, _, loc) = call(
+        r,
+        "GET",
+        &format!(
+            "/v1/auth/github/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&code_challenge={challenge}&state=app1&device=test"
+        ),
+        None,
+        None,
+    )
+    .await;
+    let state = query(&loc.unwrap(), "state").unwrap();
+    let (_, _, loc) = call(
+        r,
+        "GET",
+        &format!("/v1/auth/github/callback?code={who}&state={state}"),
+        None,
+        None,
+    )
+    .await;
+    loc.unwrap()
+}
+
+#[tokio::test]
+async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin = person();
+    let admin_id = admin.split_once(':').unwrap().0.to_string();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: None,
+        sites: Arc::new(FakeSites),
+        sign_in: quark_control::sign_in::Policy::parse(
+            "allowlist",
+            &admin_id,
+            Arc::new(FakeLookup),
+        )
+        .unwrap(),
+    }));
+
+    // A stranger is turned away before they get an account.
+    let stranger = person();
+    let back = sign_in_lands(&r, &stranger).await;
+    assert_eq!(
+        query(&back, "error").as_deref(),
+        Some("not_invited"),
+        "{back}"
+    );
+    assert_eq!(query(&back, "code"), None);
+
+    // The deployment admin gets in and sees the list.
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
+    assert_eq!(
+        (&me["deployment_admin"], &me["sign_in"]),
+        (&json!(true), &json!("allowlist"))
+    );
+
+    // Adding someone by login keeps their id; they can sign in.
+    let friend = person();
+    let (friend_id, friend_login) = friend.split_once(':').unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        "/v1/sign-in/people",
+        Some(at),
+        Some(json!({"login": friend_login})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    assert_eq!(v["github_id"], friend_id);
+    let f = sign_in(&r, &friend).await;
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/sign-in/people",
+        Some(at),
+        Some(json!({"login": "nobody-here"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+
+    // Not an admin: no list.
+    let ft = f["access_token"].as_str().unwrap();
+    let (s, _, _) = call(&r, "GET", "/v1/sign-in", Some(ft), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // An invitation lets its person in, and keeps them on the list.
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Allowlisted"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let invitee = person();
+    let invitee_login = invitee.split_once(':').unwrap().1;
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(at),
+        Some(json!({"role": "member", "login": invitee_login})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    sign_in(&r, &invitee).await;
+    let (_, list, _) = call(&r, "GET", "/v1/sign-in", Some(at), None).await;
+    let people = list["people"].as_array().unwrap();
+    assert!(
+        people
+            .iter()
+            .any(|p| p["login"] == invitee_login && p["via"] == "invitation"),
+        "{list}"
+    );
+
+    // Taking someone off ends their sign-ins.
+    let fid = v["github_id"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/sign-in/people/{fid}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": f["refresh_token"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let back = sign_in_lands(&r, &format!("{fid}:{friend_login}")).await;
+    assert_eq!(query(&back, "error").as_deref(), Some("not_invited"));
+    // The admin, set in config, can't be taken off here.
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        &format!("/v1/sign-in/people/{admin_id}"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::CONFLICT);
 }

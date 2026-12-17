@@ -62,6 +62,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/auth/device/approve", post(device_approve))
         // A signed-in person (session token).
         .route("/v1/me", get(me))
+        .route("/v1/sign-in", get(sign_in_list))
+        .route("/v1/sign-in/people", post(sign_in_add))
+        .route("/v1/sign-in/people/{github_id}", delete(sign_in_remove))
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
@@ -503,6 +506,15 @@ async fn auth_callback(
                 "the identity provider refused the sign-in",
             )
         })?;
+    // An allowlisted Quark Cloud keeps out everyone it doesn't know, before
+    // they get an account.
+    if !crate::sign_in::may_sign_in(&app, app.idp.name(), &who.subject, who.login.as_deref())
+        .await?
+    {
+        tracing::info!(login = ?who.login, "sign-in refused: not on the allowlist");
+        back.query_pairs_mut().append_pair("error", "not_invited");
+        return Ok(Redirect::to(back.as_str()));
+    }
     let user = app
         .db
         .upsert_identity(
@@ -542,6 +554,13 @@ pub(crate) struct Tokens {
 }
 
 async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> ApiResult<Tokens> {
+    if !crate::sign_in::user_may(app, user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "not_invited",
+            "this Quark Cloud is invite-only, and you are no longer on its list",
+        ));
+    }
     let user = app
         .db
         .user(user_id)
@@ -759,7 +778,102 @@ async fn me(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Va
         .await?
         .ok_or_else(|| ApiError::unauthorized("no such user"))?;
     let orgs = app.db.orgs_of(&who.sub).await?;
-    Ok(Json(json!({"user": user, "orgs": orgs})))
+    let deployment_admin = crate::sign_in::is_admin(&app, &who.sub).await?;
+    Ok(Json(
+        json!({"user": user, "orgs": orgs, "deployment_admin": deployment_admin, "sign_in": app.sign_in.mode()}),
+    ))
+}
+
+// ---- who may sign in (deployment admins) ----------------------------------
+
+async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
+    let who = session(app, headers)?;
+    if !crate::sign_in::is_admin(app, &who.sub).await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(who)
+}
+
+/// Who may sign in: the rule, the admins' GitHub ids and the allowlist.
+async fn sign_in_list(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
+    require_deployment_admin(&app, &headers).await?;
+    Ok(Json(json!({
+        "mode": app.sign_in.mode(),
+        "admins": app.sign_in.admins,
+        "people": app.db.sign_in_allowlist().await?,
+    })))
+}
+
+#[derive(Deserialize)]
+struct AllowPerson {
+    login: String,
+}
+
+/// Lets a GitHub account sign in, by its login as typed; kept by its id.
+async fn sign_in_add(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<AllowPerson>,
+) -> ApiResult<(StatusCode, Json<serde_json::Value>)> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let login = r.login.trim().trim_start_matches('@');
+    if login.is_empty()
+        || login.len() > 39
+        || !login
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(ApiError::bad(
+            "a GitHub login has letters, digits and dashes",
+        ));
+    }
+    let Some((id, login)) = app.sign_in.lookup.github_user(login).await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "looking up a GitHub login");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "github",
+            "GitHub didn't answer; try again",
+        )
+    })?
+    else {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "no_such_login",
+            "GitHub has no person with that login",
+        ));
+    };
+    app.db
+        .allow_sign_in(&id, Some(&login), "admin", Some(&who.sub))
+        .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"github_id": id, "login": login})),
+    ))
+}
+
+/// Stops a GitHub account signing in: its sign-ins end now, and invitations
+/// waiting for it are withdrawn.
+async fn sign_in_remove(
+    State(app): St,
+    headers: HeaderMap,
+    Path(github_id): Path<String>,
+) -> ApiResult<StatusCode> {
+    require_deployment_admin(&app, &headers).await?;
+    if app.sign_in.admins.contains(&github_id) {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "admin",
+            "a deployment admin is set in the deployment's config, not here",
+        ));
+    }
+    if !app
+        .db
+        .disallow_sign_in(crate::sign_in::GITHUB, &github_id)
+        .await?
+    {
+        return Err(ApiError::not_found("person on the list"));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }
 
 /// The ways the signed-in person signs in.
