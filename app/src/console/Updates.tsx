@@ -80,7 +80,7 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
   const upgrade = async (list: Row[]) => {
     await Promise.all(list.map((r) => api.upgradeCluster(org.id, r.c.id)));
     await load();
-    toast(list.length === 1 ? `${whose(list[0])} moves to ${current?.id ?? "the newest release"} on its next wake` : `${list.length} runtimes move to ${current?.id ?? "the newest release"} on their next wake`);
+    toast(list.length === 1 ? `${whose(list[0])} moves to ${current?.id ?? "the newest release"} when it next wakes` : `${list.length} runtimes move to ${current?.id ?? "the newest release"} when they next wake`);
   };
   const asked = ask ?? [];
   const brings = changesSince(asked.length === 1 ? asked[0].release : asked.reduce<CloudRelease | null>((o, r) => (r.behind ?? 0) > (o ? releasesBehind(o, rel.releases) ?? 0 : -1) ? r.release : o, null), rel.releases);
@@ -100,7 +100,7 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
       ) : <EmptyState title="No releases recorded yet">This Quark Cloud was deployed before releases were recorded. Its next deploy starts the history.</EmptyState>}
 
       <section className="flex flex-col gap-2.5" aria-labelledby="updates-runtimes">
-        <SectionHead id="updates-runtimes" count={rows.length} note={admin ? "Each person's runtime moves to a new release when it next wakes, or when you upgrade it." : "Your runtime moves to a new release when it next wakes, or when you upgrade it."}>
+        <SectionHead id="updates-runtimes" count={rows.length} note={admin ? "A runtime stays on its release until it is upgraded." : "Your runtime stays on its release until you upgrade it."}>
           {admin ? "Runtimes" : "Your runtime"}
         </SectionHead>
         <Table label={`Runtimes in ${org.name}`} testid="updates-runtimes"
@@ -115,7 +115,7 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
               <Td><span title={r.c.version ?? undefined}>{r.release?.id ?? <span className="font-mono text-s">{r.c.version ?? "—"}</span>}</span></Td>
               <Td>{r.ready ? <Badge tone="action">{r.behind ? `${r.behind} ${r.behind === 1 ? "release" : "releases"} behind` : "Upgrade ready"}</Badge>
                 : r.behind === 0 || (r.release && r.behind === null) ? <span className="text-dim">Up to date</span>
-                : r.behind ? <span className="text-dim">{`${r.behind} behind · moves on next wake`}</span>
+                : r.behind ? <span className="text-dim">{`${r.behind} ${r.behind === 1 ? "release" : "releases"} behind`}</span>
                 : <span className="text-dim">—</span>}</Td>
               <Td right>{r.ready && (admin || r.mine) && <Button onClick={() => setAsk([r])} data-testid={`updates-upgrade-${r.c.id}`}>Upgrade…</Button>}</Td>
             </tr>
