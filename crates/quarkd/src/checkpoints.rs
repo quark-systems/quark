@@ -24,8 +24,9 @@ pub fn wip_ref(task: &TaskId) -> String {
     format!("refs/quark/wip/{task}")
 }
 
-/// `$1` the worktree, `$2` the task. Prints `pushed <sha>`, `same` or `none`.
+/// `$1` the worktree, `$2` the task. Prints `pushed <sha>`, `same`, `none` or `missing`.
 const SCRIPT: &str = r#"set -e
+[ -d "$1" ] || { echo missing; exit 0; }
 cd "$1"
 git rev-parse -q --verify HEAD >/dev/null || { echo none; exit 0; }
 git remote get-url origin >/dev/null 2>&1 || { echo none; exit 0; }
@@ -57,6 +58,9 @@ pub enum Outcome {
     Same,
     /// No commit or no origin to checkpoint to.
     Nothing,
+    /// The worktree is not on the host (lost with it): the task's last
+    /// checkpoint on origin stays as it is, for recovery to restore.
+    Missing,
 }
 
 /// Checkpoint one worktree.
@@ -77,6 +81,7 @@ pub async fn checkpoint(
     Ok(match last.split_once(' ') {
         Some(("pushed", sha)) => Outcome::Pushed(sha.to_string()),
         _ if last == "same" => Outcome::Same,
+        _ if last == "missing" => Outcome::Missing,
         _ => Outcome::Nothing,
     })
 }
@@ -87,6 +92,9 @@ pub async fn all(rt: &dyn Exec, host: &HostId, worktrees: Vec<(TaskId, PathBuf)>
         match checkpoint(rt, &path, &task).await {
             Ok(Outcome::Pushed(sha)) => {
                 tracing::info!(host = %host, task = %task, commit = %sha, "checkpointed the worker's work")
+            }
+            Ok(Outcome::Missing) => {
+                tracing::debug!(host = %host, task = %task, path = %path.display(), "no worktree to checkpoint")
             }
             Ok(_) => {}
             Err(e) => {
@@ -181,5 +189,14 @@ mod tests {
             checkpoint(&rt, &wt, &task).await.unwrap(),
             Outcome::Pushed(_)
         ));
+
+        // A worktree lost with its host leaves its checkpoint alone.
+        let pushed = git(&origin, &["rev-parse", "refs/quark/wip/t-1"]);
+        let gone = tmp.path().join("gone");
+        assert_eq!(
+            checkpoint(&rt, &gone, &task).await.unwrap(),
+            Outcome::Missing
+        );
+        assert_eq!(git(&origin, &["rev-parse", "refs/quark/wip/t-1"]), pushed);
     }
 }

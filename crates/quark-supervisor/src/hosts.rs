@@ -142,14 +142,24 @@ pub fn env_file(env: &BTreeMap<String, String>) -> Result<String> {
     Ok(out)
 }
 
-/// `argv` started after sourcing and removing `env_file`.
-pub fn sourced(env_file: &Path, argv: Vec<String>) -> Vec<String> {
+/// Exit code of a host launch whose worktree is not there: the worker's
+/// session ends at once, and recovery takes the worktree again (restoring
+/// it from its checkpoint) before the next launch.
+pub const NO_WORKTREE: i32 = 97;
+
+/// `argv` started in `cwd` after sourcing and removing `env_file`. A
+/// missing `cwd` ends it with [`NO_WORKTREE`]: tmux would otherwise start
+/// it in the host's home, where the worker would carry on without its work.
+pub fn sourced(env_file: &Path, cwd: &Path, argv: Vec<String>) -> Vec<String> {
     let mut v = vec![
         "/bin/sh".to_string(),
         "-c".to_string(),
-        r#"f=$1; shift; . "$f" && rm -f "$f" && exec "$@""#.to_string(),
+        format!(
+            r#"f=$1; d=$2; shift 2; cd "$d" 2>/dev/null || {{ echo "Quark: this worker's worktree $d is not on this worker host" >&2; exit {NO_WORKTREE}; }}; . "$f" && rm -f "$f" && exec "$@""#
+        ),
         "sh".to_string(),
         env_file.to_string_lossy().into_owned(),
+        cwd.to_string_lossy().into_owned(),
     ];
     v.extend(argv);
     v
@@ -252,13 +262,42 @@ mod tests {
         std::fs::write(&f, env_file(&env).unwrap()).unwrap();
         let argv = sourced(
             &f,
-            vec!["sh".into(), "-c".into(), "printf %s \"$Q\"".into()],
+            d.path(),
+            vec![
+                "sh".into(),
+                "-c".into(),
+                "printf '%s %s' \"$Q\" \"$PWD\"".into(),
+            ],
+        );
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .current_dir("/")
+            .output()
+            .unwrap();
+        let pwd = d.path().canonicalize().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("v w {}", pwd.display())
+        );
+        assert!(!f.exists());
+    }
+
+    #[test]
+    fn a_launch_whose_worktree_is_gone_ends_instead_of_starting_in_home() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join(ENV_FILE);
+        std::fs::write(&f, "").unwrap();
+        let argv = sourced(
+            &f,
+            &d.path().join("gone"),
+            vec!["sh".into(), "-c".into(), "echo started".into()],
         );
         let out = std::process::Command::new(&argv[0])
             .args(&argv[1..])
             .output()
             .unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "v w");
-        assert!(!f.exists());
+        assert_eq!(out.status.code(), Some(NO_WORKTREE));
+        assert!(out.stdout.is_empty());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not on this worker host"));
     }
 }

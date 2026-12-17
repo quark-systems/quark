@@ -305,16 +305,22 @@ fn check(
             gib(hl.min_disk_free_bytes)
         ));
     }
+    // Free memory as sampled (a sandbox's files count as memory too, so this sees clones and
+    // builds), less what workers placed since the sample will take.
     let free = s.memory_total_bytes.saturating_sub(s.memory_used_bytes);
-    if remote
-        && hl.worker_memory_bytes > 0
-        && s.memory_total_bytes > 0
-        && free < hl.worker_memory_bytes
-    {
+    let sampled = s.usage.iter().filter(|u| u.task.is_some()).count() as u32;
+    let since = running.saturating_sub(sampled) as u64;
+    let needed = hl.worker_memory_bytes.saturating_mul(since + 1);
+    if remote && hl.worker_memory_bytes > 0 && s.memory_total_bytes > 0 && free < needed {
         return Err(format!(
-            "is short of memory ({} free, a worker needs {})",
+            "is short of memory ({} free, {} needed for this worker{})",
             gib(free),
-            gib(hl.worker_memory_bytes)
+            gib(needed),
+            if since > 0 {
+                format!(" and {since} placed since its last sample")
+            } else {
+                String::new()
+            }
         ));
     }
     if s.memory_pressure > hl.max_memory_pressure {
@@ -451,6 +457,26 @@ mod tests {
             now,
         );
         assert_eq!(a.host().unwrap().as_str(), "w2");
+    }
+
+    #[test]
+    fn workers_placed_since_the_sample_count_against_its_free_memory() {
+        let now = OffsetDateTime::now_utc();
+        let mut s = sample("a", now, 0.1, 0.3, 100);
+        s.memory_used_bytes = 10 << 30; // 6 GiB free of 16: two workers' worth
+        let mut h = host("a", 0);
+        h.runtime = RuntimeKind::Hosted;
+        let fits = |n| {
+            admit(
+                &"p".into(),
+                &[view(h.clone(), Some(s.clone()), &[("p", n)])],
+                &Limits::default(),
+                now,
+            )
+        };
+        assert!(fits(0).host().is_some());
+        assert!(fits(1).host().is_some());
+        assert!(fits(2).host().is_none(), "{:?}", fits(2));
     }
 
     #[test]
