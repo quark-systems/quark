@@ -854,7 +854,10 @@ impl Supervisor {
                 let file = dir.join(crate::hosts::ENV_FILE);
                 p.write_private(&file, crate::hosts::env_file(&plan_env)?.as_bytes())
                     .await?;
-                (crate::hosts::sourced(&file, plan.argv), BTreeMap::new())
+                (
+                    crate::hosts::sourced(&file, &worktree.path, plan.argv),
+                    BTreeMap::new(),
+                )
             }
             None => {
                 self.isolation
@@ -2226,7 +2229,13 @@ impl Supervisor {
         code: Option<i32>,
         t: &mut Tick,
     ) -> Result<()> {
-        let how = code.map_or("ended".to_string(), |c| format!("ended with exit code {c}"));
+        let how = match code {
+            Some(crate::hosts::NO_WORKTREE) if w.assignment.host.is_some() => {
+                "could not start: its worktree was missing on the worker host".to_string()
+            }
+            Some(c) => format!("ended with exit code {c}"),
+            None => "ended".to_string(),
+        };
         if w.recoveries >= self.config.max_recoveries {
             let reason = format!(
                 "the worker's session {how} and was restarted {} times already",
