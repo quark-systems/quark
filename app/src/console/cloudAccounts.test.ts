@@ -1,11 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, type CloudAccount } from "./api";
-import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, arnUnderPath, cloudAccountLine, myCloudAccountLine, roleName } from "./CloudAccounts";
+import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, arnUnderPath, cloudAccountLine, myCloudAccountLine, ownRoleCommand, roleName } from "./CloudAccounts";
 
 const account: CloudAccount = { id: "ca_1", provider: "aws", name: "Acme dev", account: "441809324821", role_arn: "arn:aws:iam::441809324821:role/team/QuarkAgents", everyone: true, state: "working" };
 const names = (ids: string[]) => ids.map((id) => ({ u1: "Dana Okafor", u2: "Sam Lee" })[id] ?? id);
 
 describe("cloud accounts", () => {
+  it("gives a CLI command for a role in Quark's own account, since the AWS console can't set a path", () => {
+    const cmd = ownRoleCommand({ Statement: [{ Condition: { "it's": "x" } }] }, { role_path: "/quark-agents/", role_tag: { QuarkAgentRole: "true" } });
+    expect(cmd).toContain("aws iam create-role --role-name QuarkAgents --path /quark-agents/ \\\n");
+    expect(cmd).toContain("--tags 'Key=QuarkAgentRole,Value=true'");
+    expect(cmd).toContain(`--assume-role-policy-document '{"Statement":[{"Condition":{"it'\\''s":"x"}}]}'`);
+  });
   it("reads an account id however it is typed", () => {
     expect(accountDigits("4418 0932-4821")).toBe("441809324821");
     expect(accountOk("4418 0932 4821")).toBe(true);

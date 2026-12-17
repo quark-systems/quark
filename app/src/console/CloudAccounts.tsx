@@ -22,6 +22,17 @@ export function roleName(arn: string): string {
 /** Whether a role ARN is in `account` under `path` (a role in Quark's own account must be under /quark-agents/). */
 export const arnUnderPath = (typed: string, account: string, path: string) =>
   typed.trim().startsWith(`arn:aws:iam::${account}:role${path}`);
+/** The AWS CLI command that creates a role in Quark's own account. The AWS console can't set a role's path, so
+ *  the dialog hands the admin this instead of a link: the role under `role_path`, tagged, trusting only this org. */
+export function ownRoleCommand(trustPolicy: unknown, own: { role_path: string; role_tag: Record<string, string> }, name = "QuarkAgents"): string {
+  const quote = (v: string) => `'${v.replace(/'/g, `'\\''`)}'`;
+  const tags = Object.entries(own.role_tag).map(([k, v]) => quote(`Key=${k},Value=${v}`)).join(" ");
+  return [
+    `aws iam create-role --role-name ${name} --path ${own.role_path} \\`,
+    `  --tags ${tags} \\`,
+    `  --assume-role-policy-document ${quote(JSON.stringify(trustPolicy))}`,
+  ].join("\n");
+}
 export const arnOk = (typed: string) => /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@\/-]+$/.test(typed.trim());
 
 /** One line on a cloud account: "Account …4821 · role QuarkAgents · everyone may use it". */
@@ -57,6 +68,11 @@ function Row({ provider, name, status, children, testid }: { provider: CloudProv
       <div className="ml-auto flex max-w-full flex-wrap items-center justify-end gap-2">{children}</div>
     </div>
   );
+}
+
+async function copyText(text: string, done: string, toast: (m: string) => void) {
+  try { await navigator.clipboard.writeText(text); toast(done); }
+  catch { toast("Couldn't copy. Your browser blocked the clipboard."); }
 }
 
 async function copyPolicy(setup: AwsSetup | null, toast: (m: string) => void) {
@@ -259,14 +275,22 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
         ) : (
           <span className="text-s text-dim">This opens AWS with a template that creates the role and trusts only {org.name} on Quark Cloud. You choose its permissions there.</span>
         )}
+        {inOwn ? (
+          <>
+            <span className="text-s text-dim">The AWS console can't set a role's path, so create it with the AWS CLI, signed in to account {accountTail(own.account)}. Then attach its permissions in the console or with <span className="font-mono">aws iam attach-role-policy</span>.</span>
+            <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded-s bg-surface-2 p-2 font-mono text-s wrap-anywhere" data-testid="cloud-own-command">{ownRoleCommand(setup.trust_policy, own)}</pre>
+            <Button className="self-start" onClick={() => void copyText(ownRoleCommand(setup.trust_policy, own), "Command copied", toast)} data-testid="cloud-copy-command">Copy the command</Button>
+          </>
+        ) : (
         <span className="flex flex-wrap items-center gap-2">
           <ButtonLink href={setup.create_role_url} target="_blank" rel="noreferrer" data-testid="cloud-create-role">Open AWS to create the role<Icon name="open" size={12} /></ButtonLink>
           <span className="text-s text-dim">or</span>
           <Button kind="quiet" onClick={() => void copyPolicy(setup, toast)} data-testid="cloud-copy-policy">copy the trust policy</Button>
         </span>
+        )}
       </div>
       <Field label="Role ARN" error={pathWrong && own ? `In Quark Cloud's own account the role must be under ${own.role_path}.` : arnWrong ? "A role ARN looks like arn:aws:iam::441809324821:role/QuarkAgents." : undefined}>
-        <TextInput value={arn} mono placeholder={inOwn ? `arn:aws:iam::${own.account}:role${own.role_path}Agents` : "arn:aws:iam::441809324821:role/QuarkAgents"} invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
+        <TextInput value={arn} mono placeholder={inOwn ? `arn:aws:iam::${own.account}:role${own.role_path}QuarkAgents` : "arn:aws:iam::441809324821:role/QuarkAgents"} invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
           onChange={(e) => { setArn(e.target.value); setRefused(null); }} data-testid="cloud-arn" />
         <span className="min-h-5 text-s" role="status" data-testid="cloud-check">
           {check === "checking" && <Spinner label="Checking that Quark can assume this role" />}
