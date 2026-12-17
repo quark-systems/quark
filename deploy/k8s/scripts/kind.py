@@ -651,6 +651,24 @@ def quark_build() -> str:
     return described + ("-dirty" if changed else "")
 
 
+def quark_build_version() -> str:
+    """The build's full version as crates/quark-build words it (0.5.0+51.gdefcd16d17d2), for the release record."""
+    cargo = (QUARK_ROOT / "Cargo.toml").read_text()
+    m = re.search(r"^\[workspace\.package\][\s\S]*?^version = \"([^\"]+)\"", cargo, re.MULTILINE)
+    release = m[1] if m else "0.0.0"
+    raw = quark_build()
+    dirty = raw.endswith("-dirty")
+    raw = raw.removesuffix("-dirty")
+    d = ".dirty" if dirty else ""
+    if m := re.fullmatch(r"(.+)-(\d+)-g([0-9a-f]+)", raw):
+        if m[1] == f"v{release}":
+            return release if m[2] == "0" and not dirty else f"{release}+{m[2]}.g{m[3]}{d}"
+        return f"{release}+g{m[3]}{d}"
+    if re.fullmatch(r"[0-9a-f]+", raw):
+        return f"{release}+g{raw}{d}"
+    return f"{release}+dirty" if dirty else release
+
+
 def stage_quark_source(dest: Path) -> None:
     """Copy the checkout's tracked and new files (what git would commit, nothing it ignores, nothing in this
     directory) to dest, with `.quark-build` saying which commit they are (quark_build)."""

@@ -79,6 +79,9 @@ spec:
     metadata:
       labels:
         app.kubernetes.io/name: quark-control
+      annotations:
+        # A new release restarts quark-control, which records it (QUARK_CONTROL_RELEASE is read at start).
+        quark.systems/release: "EKS_RELEASE_ID"
     spec:
       automountServiceAccountToken: false
       affinity:
@@ -106,6 +109,9 @@ spec:
           env:
             - name: QUARK_CONTROL_URL # where people reach it
               value: EKS_PUBLIC_URL
+            - name: QUARK_CONTROL_RELEASE # this Quark Cloud release (eks.py deploy), recorded and served at /v1/releases
+              valueFrom:
+                configMapKeyRef: {name: quark-cloud-release, key: release.json}
             - name: QUARK_CONTROL_DATABASE_HOST
               value: EKS_DATABASE_HOST
             - name: QUARK_CONTROL_DATABASE_PORT

@@ -90,6 +90,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "021_sign_in_allowlist",
         include_str!("../migrations/021_sign_in_allowlist.sql"),
     ),
+    (
+        "022_releases",
+        include_str!("../migrations/022_releases.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -216,6 +220,60 @@ impl Db {
     pub async fn ping(&self) -> anyhow::Result<()> {
         self.conn().await?.execute("SELECT 1", &[]).await?;
         Ok(())
+    }
+
+    // ---- releases -----------------------------------------------------
+
+    /// Records a release once; a release already recorded stays as it was.
+    pub async fn record_release(&self, r: &crate::releases::Release) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO cloud_releases (id, version, commit, previous, deployed_at, deployed_by, hotfix,
+                    changes, images)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING",
+                &[
+                    &r.id,
+                    &r.version,
+                    &r.commit,
+                    &r.previous,
+                    &r.deployed_at,
+                    &r.deployed_by,
+                    &r.hotfix,
+                    &serde_json::to_value(&r.changes)?,
+                    &serde_json::to_value(&r.images)?,
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Releases, newest first.
+    pub async fn releases(&self, limit: i64) -> anyhow::Result<Vec<crate::releases::Release>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT id, version, commit, previous, deployed_at, deployed_by, hotfix, changes, images
+                 FROM cloud_releases ORDER BY deployed_at DESC, id DESC LIMIT $1",
+                &[&limit],
+            )
+            .await?;
+        rows.iter()
+            .map(|r| {
+                Ok(crate::releases::Release {
+                    id: r.get(0),
+                    version: r.get(1),
+                    commit: r.get(2),
+                    previous: r.get(3),
+                    deployed_at: r.get(4),
+                    deployed_by: r.get(5),
+                    hotfix: r.get(6),
+                    changes: serde_json::from_value(r.get(7))?,
+                    images: serde_json::from_value(r.get(8))?,
+                })
+            })
+            .collect()
     }
 
     // ---- sign-in ------------------------------------------------------

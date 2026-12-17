@@ -65,6 +65,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/sign-in", get(sign_in_list))
         .route("/v1/sign-in/people", post(sign_in_add))
         .route("/v1/sign-in/people/{github_id}", delete(sign_in_remove))
+        .route("/v1/releases", get(crate::releases::list))
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
@@ -338,7 +339,8 @@ pub(crate) async fn require_role(app: &App, org: &str, user: &str, min: Role) ->
 async fn healthz(State(app): St) -> ApiResult<Json<serde_json::Value>> {
     app.db.ping().await?;
     Ok(Json(
-        json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "build": quark_build::build()}),
+        json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "build": quark_build::build(),
+            "release": crate::releases::current().map(|r| &r.id)}),
     ))
 }
 
