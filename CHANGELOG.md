@@ -321,6 +321,11 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A worker no longer does a task's work only to have its push refused. A new task's clone on a worker host checks
+  that its branch can be pushed before work starts; when GitHub refuses, the task fails at start naming the credential
+  the push went out with (on Quark Cloud, the runtime owner's GitHub sign-in through Quark Cloud's App, or the org's
+  installation), the permission it lacks and how to fix it, usually "install the App on the repository's owner". Quark
+  Cloud answers `POST /v1/data-planes/{dp}/github-access`.
 - On Quark Cloud, Your agents no longer says Connect for an agent that already works from a sign-in kept inside the
   runtime by an earlier Quark. It shows as connected in this runtime and moving to your account. Under Advanced such
   a token can be forgotten but no longer replaced there: sign-ins are kept with the person's Quark Cloud account.
