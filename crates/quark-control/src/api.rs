@@ -188,6 +188,7 @@ pub fn router(app: Arc<App>) -> Router {
             put(set_org_agent).delete(remove_org_agent),
         )
         .route("/v1/data-planes/{dp}/github-token", post(github_token))
+        .route("/v1/data-planes/{dp}/github-access", post(github_access))
         .route("/v1/data-planes/{dp}/org-agents", get(core_org_agents))
         .route("/v1/data-planes/{dp}/owner-agents", get(core_owner_agents))
         .route(
@@ -2805,6 +2806,213 @@ pub const EGRESS_GITHUB_TOKEN: &str = "ghs_QuarkAddsTheTokenAtEgress";
 
 /// The Quark Cluster itself, presenting its cluster API token for one of its
 /// own Clusters; `None` when the bearer is someone else's.
+#[derive(Deserialize)]
+struct RepoAsk {
+    /// `owner/name` on github.com.
+    repo: String,
+}
+
+/// Which GitHub credential a core's git and `gh` go out with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PushCredential {
+    /// The runtime's owner's own GitHub sign-in (a user token of Quark
+    /// Cloud's App), added at the Quark Cluster's edge.
+    OwnerSignIn { login: String },
+    /// The org's linked installation of Quark Cloud's App.
+    OrgInstallation { account: String },
+    /// Neither.
+    None,
+}
+
+/// Why a core can or can't push to one repository: the credential it
+/// pushes with, the permission it lacks and how to give it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PushAccess {
+    pub repo: String,
+    /// `owner_sign_in`, `org_installation` or `none`.
+    pub credential: &'static str,
+    /// The credential, in words.
+    pub credential_text: String,
+    /// The edge replaces whatever token the runtime sends, so a Project's
+    /// own GitHub token is never what GitHub sees.
+    pub at_edge: bool,
+    /// `None` when GitHub couldn't be asked.
+    pub can_push: Option<bool>,
+    /// The missing permission, in words.
+    pub missing: Option<String>,
+    /// What to do about it, in words.
+    pub fix: Option<String>,
+    pub install_url: Option<String>,
+}
+
+/// [`PushAccess`] from what is known: the credential, and what the App
+/// can do in `repo` (`None`: unknown).
+pub fn push_access(
+    repo: &str,
+    credential: &PushCredential,
+    at_edge: bool,
+    reach: Option<&github::RepoReach>,
+    install_url: Option<String>,
+) -> PushAccess {
+    let owner = repo.split('/').next().unwrap_or(repo);
+    let (kind, text) = match credential {
+        PushCredential::OwnerSignIn { login } => (
+            "owner_sign_in",
+            format!(
+                "the runtime owner's GitHub sign-in (@{login}) through Quark Cloud's GitHub App"
+            ),
+        ),
+        PushCredential::OrgInstallation { account } => (
+            "org_installation",
+            format!("the org's installation of Quark Cloud's GitHub App on {account}"),
+        ),
+        PushCredential::None => ("none", "no GitHub credential".to_string()),
+    };
+    let install = install_url
+        .as_deref()
+        .map(|u| format!(" ({u})"))
+        .unwrap_or_default();
+    let (can_push, missing, fix) = match (credential, reach) {
+        (PushCredential::None, _) => (
+            Some(false),
+            Some("a GitHub credential: the runtime's owner has no GitHub sign-in in Quark Cloud and the org links no GitHub installation".to_string()),
+            Some("Sign in to Quark Cloud with GitHub again, or have an org admin link a GitHub installation in the console".to_string()),
+        ),
+        (_, None) => (None, None, None),
+        (_, Some(github::RepoReach::NotInstalled)) => (
+            Some(false),
+            Some(format!(
+                "Contents: write on {repo}: Quark Cloud's GitHub App is not installed on {owner}, or its installation there leaves {repo} out"
+            )),
+            Some(format!(
+                "An owner of {owner} installs Quark Cloud's GitHub App and gives it {repo}{install}"
+            )),
+        ),
+        (cred, Some(github::RepoReach::Installed { account, contents, person })) => {
+            let contents_ok = contents.as_deref() == Some("write");
+            let person_ok = match (cred, person.as_deref()) {
+                (PushCredential::OwnerSignIn { .. }, Some(p)) => {
+                    matches!(p, "admin" | "maintain" | "write")
+                }
+                _ => true,
+            };
+            match (cred, contents_ok, person_ok) {
+                (PushCredential::OrgInstallation { account: linked }, _, _)
+                    if !linked.eq_ignore_ascii_case(account) =>
+                {
+                    (
+                        Some(false),
+                        Some(format!(
+                            "Contents: write on {repo}: the org's linked installation is on {linked}, and an installation reaches only its own account's repositories"
+                        )),
+                        Some(format!(
+                            "Sign in to Quark Cloud with GitHub again, so pushes use your own sign-in, or have an org admin link the installation on {account}"
+                        )),
+                    )
+                }
+                (_, false, _) => (
+                    Some(false),
+                    Some(format!(
+                        "Contents: write on {repo}: the App's installation on {account} has Contents: {}",
+                        contents.as_deref().unwrap_or("none")
+                    )),
+                    Some(format!(
+                        "An owner of {account} accepts the App's requested permissions in {account}'s GitHub App settings"
+                    )),
+                ),
+                (PushCredential::OwnerSignIn { login }, true, false) => (
+                    Some(false),
+                    Some(format!(
+                        "write access to {repo} for @{login}, who has {}",
+                        person.as_deref().unwrap_or("none")
+                    )),
+                    Some(format!("An admin of {repo} gives @{login} write access")),
+                ),
+                _ => (Some(true), None, None),
+            }
+        }
+    };
+    PushAccess {
+        repo: repo.to_string(),
+        credential: kind,
+        credential_text: text,
+        at_edge,
+        can_push,
+        missing,
+        fix,
+        install_url,
+    }
+}
+
+fn github_repo(s: &str) -> bool {
+    let mut parts = s.split('/');
+    let ok = |p: Option<&str>| {
+        p.is_some_and(|p| {
+            !p.is_empty()
+                && p.len() <= 100
+                && p.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
+    };
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+/// Why a core can or can't push to a repository ([`PushAccess`]): asked
+/// when GitHub refuses a push, so the refusal can name the credential and
+/// the missing permission.
+async fn github_access(
+    State(app): St,
+    headers: HeaderMap,
+    Path(dp): Path<String>,
+    Json(ask): Json<RepoAsk>,
+) -> ApiResult<Json<PushAccess>> {
+    let d = core_caller(&app, &headers, &dp).await?;
+    if !app.github.ready() {
+        return Err(github_off());
+    }
+    let repo = ask.repo.trim().trim_end_matches(".git").to_string();
+    if !github_repo(&repo) {
+        return Err(ApiError::bad("repo must be owner/name"));
+    }
+    let at_edge =
+        d.region == "cluster" && app.clusters.as_ref().is_some_and(|c| c.github_at_egress());
+    let owner_login = match (at_edge, d.created_by.as_deref()) {
+        (true, Some(owner)) => match app.db.identity_of(owner, "github").await? {
+            Some((_, Some(login))) => Some(login),
+            _ => None,
+        },
+        _ => None,
+    };
+    let credential = match (owner_login, app.db.org_github(&d.org_id).await?) {
+        (Some(login), _) => PushCredential::OwnerSignIn { login },
+        (None, Some((_, account))) => PushCredential::OrgInstallation { account },
+        (None, None) => PushCredential::None,
+    };
+    let login = match &credential {
+        PushCredential::OwnerSignIn { login } => Some(login.as_str()),
+        _ => None,
+    };
+    let reach = match credential {
+        PushCredential::None => None,
+        _ => app
+            .github
+            .repo_reach(&repo, login)
+            .await
+            .unwrap_or_else(|e| {
+                tracing::warn!(%repo, error = %format!("{e:#}"), "could not ask GitHub what the App reaches");
+                None
+            }),
+    };
+    let install_url = app.github.install_url().await.unwrap_or(None);
+    Ok(Json(push_access(
+        &repo,
+        &credential,
+        at_edge,
+        reach.as_ref(),
+        install_url,
+    )))
+}
+
 async fn cluster_caller(app: &App, headers: &HeaderMap, dp: &str) -> ApiResult<Option<DataPlane>> {
     let Some(c) = &app.clusters else {
         return Ok(None);
@@ -2877,5 +3085,83 @@ mod tests {
         assert!(address_ok("http://core.example").is_err());
         assert!(address_ok("http://quark.localhost:8091/dp/dp_1").is_ok());
         assert!(address_ok("file:///etc/passwd").is_err());
+    }
+
+    #[test]
+    fn a_push_the_app_cannot_make_names_the_credential_and_the_permission() {
+        let me = PushCredential::OwnerSignIn {
+            login: "matt".into(),
+        };
+        let url = Some("https://github.com/apps/q/installations/new".to_string());
+        let a = push_access(
+            "acme/app",
+            &me,
+            true,
+            Some(&github::RepoReach::NotInstalled),
+            url.clone(),
+        );
+        assert_eq!(a.can_push, Some(false));
+        assert_eq!(a.credential, "owner_sign_in");
+        assert!(a.credential_text.contains("@matt"), "{}", a.credential_text);
+        let missing = a.missing.unwrap();
+        assert!(
+            missing.starts_with("Contents: write on acme/app"),
+            "{missing}"
+        );
+        assert!(missing.contains("not installed on acme"), "{missing}");
+        assert!(a.fix.unwrap().contains("installations/new"));
+
+        // Installed with read only, and a person with read only.
+        let read = github::RepoReach::Installed {
+            account: "acme".into(),
+            contents: Some("read".into()),
+            person: Some("write".into()),
+        };
+        let a = push_access("acme/app", &me, true, Some(&read), None);
+        assert!(a.missing.unwrap().contains("has Contents: read"));
+        let reader = github::RepoReach::Installed {
+            account: "acme".into(),
+            contents: Some("write".into()),
+            person: Some("read".into()),
+        };
+        let a = push_access("acme/app", &me, true, Some(&reader), None);
+        assert_eq!(a.can_push, Some(false));
+        assert!(a.missing.unwrap().contains("@matt, who has read"));
+
+        // All there.
+        let ok = github::RepoReach::Installed {
+            account: "acme".into(),
+            contents: Some("write".into()),
+            person: Some("admin".into()),
+        };
+        let a = push_access("acme/app", &me, true, Some(&ok), None);
+        assert_eq!((a.can_push, a.missing), (Some(true), None));
+
+        // The org's installation reaches only its own account.
+        let org = PushCredential::OrgInstallation {
+            account: "other".into(),
+        };
+        let a = push_access("acme/app", &org, false, Some(&ok), None);
+        assert_eq!(a.can_push, Some(false));
+        assert!(a
+            .missing
+            .unwrap()
+            .contains("linked installation is on other"));
+
+        // Unknown: no verdict. No credential at all: says so.
+        let a = push_access("acme/app", &me, true, None, None);
+        assert_eq!(a.can_push, None);
+        let a = push_access("acme/app", &PushCredential::None, true, None, None);
+        assert_eq!(a.can_push, Some(false));
+        assert!(a.missing.unwrap().starts_with("a GitHub credential"));
+    }
+
+    #[test]
+    fn github_repos_are_owner_slash_name() {
+        assert!(github_repo("acme/app.js"));
+        assert!(!github_repo("acme"));
+        assert!(!github_repo("acme/app/x"));
+        assert!(!github_repo("../x"));
+        assert!(!github_repo("acme/"));
     }
 }
