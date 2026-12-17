@@ -103,13 +103,20 @@ impl CloudCredentials {
     /// it uses none. (Whether its owner may still use it is Quark Cloud's to
     /// say, when credentials are asked for.)
     pub fn env_for(&self, project: &str) -> Vec<(String, String)> {
-        vec![
+        let mut env = vec![
             (
                 FULL_URI_ENV.into(),
                 format!("http://127.0.0.1:{}/aws/{project}", self.port),
             ),
             (TOKEN_ENV.into(), self.token(project)),
-        ]
+        ];
+        // AWS's SDKs and CLI need a region: the one the Project chose, else
+        // its account's default (set when the agent starts).
+        if let Some(r) = region_for(&self.store, project) {
+            env.push(("AWS_REGION".into(), r.clone()));
+            env.push(("AWS_DEFAULT_REGION".into(), r));
+        }
+        env
     }
 
     async fn credentials_for(&self, project: &str) -> Result<serde_json::Value, StatusCode> {
@@ -179,6 +186,19 @@ async fn answer(
         Ok(v) => Json(v).into_response(),
         Err(s) => s.into_response(),
     }
+}
+
+/// The AWS region a Project's agents use: the one it chose, else its
+/// chosen account's default as Quark Cloud last said; `None` without either.
+pub fn region_for(store: &Store, project: &str) -> Option<String> {
+    let account = store.project_cloud_account(project).ok().flatten()?;
+    if let Some(r) = store.project_cloud_region(project).ok().flatten() {
+        return Some(r);
+    }
+    crate::person_agents::cloud_accounts()
+        .into_iter()
+        .find(|a| a.id == account)
+        .and_then(|a| a.default_region)
 }
 
 /// The secret Projects' tokens come from, kept in `<home>/remote`.

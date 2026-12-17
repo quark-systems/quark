@@ -95,6 +95,8 @@ class Instance:
         self.region = v.get("region") or sys.exit(f"{self.tfvars}: region is required")
         self.profile = v.get("aws_profile", "default")
         self.cluster = v.get("cluster_name", "eks-quark")
+        # Agents' default AWS region in other orgs' accounts (this one's is the cluster's own region).
+        self.agents_region = v.get("agents_default_aws_region") or self.region
         self.hostname = v.get("platform_hostname") or sys.exit(
             f"{self.tfvars}: platform_hostname is required"
         )
@@ -570,6 +572,8 @@ def deploy(inst: Instance) -> None:
         "EKS_DATABASE_USER": db["username"],
         "EKS_ORG_ROLES_PRINCIPAL": o["org_roles_principal_arn"],
         "EKS_AWS_OWN_ACCOUNT_ROLES": "true" if o.get("agent_guard_policy_arn") else "false",
+        "EKS_AWS_REGION": inst.region,
+        "EKS_AGENTS_DEFAULT_AWS_REGION": inst.agents_region,
     })  # fmt: skip
     docs = [d for d in yaml.safe_load_all(text) if d]
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])

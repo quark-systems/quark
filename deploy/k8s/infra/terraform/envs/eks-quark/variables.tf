@@ -136,6 +136,16 @@ variable "waf_rate_limit" {
   default     = 3000
 }
 
+variable "agents_default_aws_region" {
+  description = "AWS region a Project's agents default to in org accounts other than this one (empty: var.region). In this account they default to var.region; a Project may choose another. Read by scripts/eks.py."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.agents_default_aws_region == "" || can(regex("^[a-z]{2}(-[a-z]+)+-[0-9]{1,2}$", var.agents_default_aws_region))
+    error_message = "agents_default_aws_region is an AWS region code, such as us-east-1."
+  }
+}
+
 variable "allow_own_account_roles" {
   description = "Let org admins add roles under /quark-agents/ in this account, guarded by agent_guard.tf"
   type        = bool

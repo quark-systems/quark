@@ -2288,15 +2288,17 @@ test("cloud account: a project picks one its owner may use, and the setting is l
   await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
   await expect(page.getByTestId("setting-cloud-account")).toHaveCount(0);
 
-  const accounts = [{ id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws" }, { id: "ca_2", name: "Acme prod", account: "441809320077", provider: "aws" }];
+  const accounts = [{ id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws", default_region: "us-west-2" }, { id: "ca_2", name: "Acme prod", account: "441809320077", provider: "aws", default_region: "us-east-1" }];
   let account: string | null = null;
+  let region: string | null = null;
   await page.route("**/v1/projects/*/cloud-account", async (route) => {
     if (route.request().method() === "PUT") {
-      const want = (route.request().postDataJSON() as { account: string | null }).account;
-      if (want === "ca_2") return route.fulfill({ status: 422, json: { error: { code: "not_allowed", message: "not allowed" } } });
-      account = want;
+      const want = route.request().postDataJSON() as { account: string | null; region: string | null };
+      if (want.account === "ca_2") return route.fulfill({ status: 422, json: { error: { code: "not_allowed", message: "not allowed" } } });
+      account = want.account;
+      region = want.region;
     }
-    return route.fulfill({ json: { account, accounts, unavailable: false } });
+    return route.fulfill({ json: { account, accounts, unavailable: false, region } });
   });
   await page.reload();
   const row = page.getByTestId("setting-cloud-account");
@@ -2309,5 +2311,13 @@ test("cloud account: a project picks one its owner may use, and the setting is l
   await page.getByRole("option", { name: "AWS · Acme dev (…4821)" }).click();
   await expect(pick).toContainText("AWS · Acme dev (…4821)");
   await expect(row.getByTestId("setting-changed")).toBeVisible();
+
+  // The region defaults to the account's; the project may choose another.
+  const regionPick = row.getByTestId("cloud-region-pick");
+  await expect(regionPick).toContainText("Default region (us-west-2 · US West (Oregon))");
+  await regionPick.click();
+  await page.getByRole("option", { name: "eu-west-1 · Europe (Ireland)" }).click();
+  await expect(regionPick).toContainText("eu-west-1 · Europe (Ireland)");
+  expect(region).toBe("eu-west-1");
   if (process.env.SHOTS) await row.screenshot({ path: `${process.env.SHOTS}/cloud-account.png` });
 });

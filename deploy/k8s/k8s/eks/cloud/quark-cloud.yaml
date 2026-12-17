@@ -148,6 +148,12 @@ spec:
             # Org admins may add roles under /quark-agents/ in this account (terraform allow_own_account_roles).
             - name: QUARK_CONTROL_AWS_OWN_ACCOUNT_ROLES
               value: "EKS_AWS_OWN_ACCOUNT_ROLES"
+            # Agents' default AWS region: this cluster's own in this account, the instance's
+            # agents_default_aws_region in other accounts (terraform.tfvars). A Project may choose another.
+            - name: QUARK_CONTROL_AWS_REGION
+              value: EKS_AWS_REGION
+            - name: QUARK_CONTROL_AWS_DEFAULT_REGION
+              value: EKS_AGENTS_DEFAULT_AWS_REGION
             # Product telemetry (docs/configuration/telemetry.md): the PostHog project key and host from the
             # instance's telemetry.env (scripts/eks.py). No key: telemetry is off and nothing about it is shown.
             - name: POSTHOG_KEY

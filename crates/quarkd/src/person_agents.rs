@@ -54,6 +54,9 @@ pub struct OwnerCloudAccount {
     /// The AWS account id.
     pub account: String,
     pub provider: String,
+    /// The region agents use in it unless the Project chooses another.
+    #[serde(default)]
+    pub default_region: Option<String>,
 }
 
 static CLOUD_ACCOUNTS: std::sync::RwLock<Vec<OwnerCloudAccount>> =

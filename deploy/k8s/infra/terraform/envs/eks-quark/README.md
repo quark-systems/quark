@@ -67,3 +67,7 @@ session, so whatever the role allows, an agent can't reach this deployment's res
 `/quark-agents/`, make roles or users without the guard as their boundary, assume other roles, or turn off CloudTrail.
 Use the trust policy the console's Add account dialog copies (two statements: AssumeRole with the external id, and
 TagSession).
+
+Agents' AWS region: a Project's agents get `AWS_REGION` for its cloud account. In this account it defaults to
+`region`; in other orgs' accounts to `agents_default_aws_region` (empty: `region`). A Project may choose another in
+Settings › Connections. `scripts/eks.py deploy` passes both to Quark Cloud; no apply is needed to change it.
