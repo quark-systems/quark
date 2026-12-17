@@ -307,23 +307,22 @@ impl Credentials {
             }
         }
         let repo = repo.unwrap_or_else(|| origin.to_string());
-        let credential = match github_service_of(project, own, core_github()) {
-            Some(s) if s == CORE_GITHUB_TOKEN => {
-                "this core's GitHub App installation token".to_string()
-            }
-            Some(_) => {
-                let hint = self
-                    .kept(PROJECT, project, GITHUB_TOKEN)
-                    .ok()
-                    .flatten()
-                    .map(|k| format!(" ({})", k.hint))
-                    .unwrap_or_default();
-                format!("the Project's GitHub token{hint}")
-            }
-            None => return format!(
+        let Some(service) = github_service_of(project, own, core_github()) else {
+            return format!(
                 "The push went out with no GitHub credential: the Project keeps no GitHub token. \
-                     Add one with Contents: write on {repo} in the Project's settings."
-            ),
+                 Add one with Contents: write on {repo} in the Project's settings."
+            );
+        };
+        let credential = if service == CORE_GITHUB_TOKEN {
+            "this core's GitHub App installation token".to_string()
+        } else {
+            let hint = self
+                .kept(PROJECT, project, GITHUB_TOKEN)
+                .ok()
+                .flatten()
+                .map(|k| format!(" ({})", k.hint))
+                .unwrap_or_default();
+            format!("the Project's GitHub token{hint}")
         };
         format!(
             "The push went out with {credential}. It needs Contents: write on {repo} \
