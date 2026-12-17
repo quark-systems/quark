@@ -58,6 +58,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
               <Command.Item value="pull requests pr center" onSelect={() => pick(() => go({ name: "prs" }))}>Pull requests</Command.Item>
               <Command.Item value="accounts agents logins pools quota" onSelect={() => pick(() => go({ name: "accounts" }))}>{onCluster() ? "Your agents" : "Accounts"}</Command.Item>
               <Command.Item value="dispatch app-wide rules tiers agents defaults" onSelect={() => pick(() => go({ name: "defaults" }))}>Dispatch</Command.Item>
+              <Command.Item value="about quark version build commit what changed" onSelect={() => pick(() => go({ name: "about" }))}>About Quark</Command.Item>
               <Command.Item value="component catalogue design system ui parts" onSelect={() => pick(() => go({ name: "catalogue" }))}>Component catalogue</Command.Item>
             </Command.Group>
             {here && projects[here] && (

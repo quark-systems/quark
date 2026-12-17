@@ -64,6 +64,10 @@ export interface Capabilities {
 
 export interface Health {
   status: string; version: string; engine: string; last_seq: number;
+  /** The full version (`0.5.0+51.gdefcd16d17d2` after a release); missing on daemons before it existed. */
+  build?: string;
+  /** The commit quarkd was made from, when known. */
+  commit?: string;
   /** The `/v1` contract version; daemons from before it existed speak 1. */
   api_version?: number;
   /** The oldest contract it still serves; daemons from before it existed serve only 1. */

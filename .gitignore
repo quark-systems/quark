@@ -28,3 +28,5 @@ target
 *.gate.lock*
 
 .DS_Store
+# What a build is, written by deploy/k8s/scripts into their source copies (crates/quark-build)
+/.quark-build

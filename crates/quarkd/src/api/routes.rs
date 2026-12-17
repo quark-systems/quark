@@ -45,6 +45,8 @@ pub async fn health(
     Ok(Json(Health {
         status: "ok".into(),
         version: env!("CARGO_PKG_VERSION").into(),
+        build: Some(quark_build::VERSION.into()),
+        commit: quark_build::build().commit,
         api_version: quark_systems::API_CONTRACT,
         api_min: quark_systems::API_CONTRACT_MIN,
         features: quark_systems::FEATURES

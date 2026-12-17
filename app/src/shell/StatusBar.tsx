@@ -81,7 +81,7 @@ export function StatusBar() {
   return (
     <footer className="statusbar" data-testid="statusbar">
       <span className={"sb-item " + (connected ? "ok" : "bad")} data-testid="connection"
-        title={health ? `quarkd ${health.version}` : undefined}>
+        title={health ? `quarkd ${health.build ?? health.version}` : undefined}>
         <span className={"ui-dot " + (connected ? "ready" : "failed")} aria-hidden="true" />{connected ? "connected" : "disconnected"}
       </span>
       {remoteOpen && <RemotePanel key={deviceCode?.code ?? "panel"} deviceCode={deviceCode}
@@ -101,7 +101,8 @@ export function StatusBar() {
       {connected && <Quota />}
       {error && <Fit className="bad">{error}</Fit>}
       <span className="spacer" />
-      {health && <span className="sb-item" data-testid="statusbar-version">quarkd {health.version}</span>}
+      {health && <a className="sb-item" href={href({ name: "about" })} data-testid="statusbar-version"
+        title="About Quark: versions and what changed">quarkd <Fit>{health.build ?? health.version}</Fit></a>}
     </footer>
   );
 }

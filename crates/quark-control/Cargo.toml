@@ -13,6 +13,7 @@ name = "quark-control"
 path = "src/main.rs"
 
 [dependencies]
+quark-build.workspace = true
 quark-auth.workspace = true
 anyhow.workspace = true
 async-trait.workspace = true

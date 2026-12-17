@@ -97,7 +97,15 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct Health {
     pub status: String,
+    /// The release version (Cargo's), what compatibility checks compare.
     pub version: String,
+    /// What this build is, for people: `version` for a release, `0.5.0+51.gdefcd16d17d2` for a build 51 commits
+    /// after it (`.dirty` when built with uncommitted changes). Missing on daemons before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub build: Option<String>,
+    /// Abbreviated commit the build was made from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
     /// The `/v1` contract version, [`API_CONTRACT`].
     pub api_version: u32,
     /// The oldest contract still served, [`API_CONTRACT_MIN`].

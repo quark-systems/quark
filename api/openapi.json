@@ -15783,9 +15783,23 @@
             "description": "The `/v1` contract version, [`API_CONTRACT`].",
             "minimum": 0
           },
+          "build": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What this build is, for people: `version` for a release, `0.5.0+51.gdefcd16d17d2` for a build 51 commits\nafter it (`.dirty` when built with uncommitted changes). Missing on daemons before it existed."
+          },
           "capabilities": {
             "$ref": "#/components/schemas/Capabilities",
             "description": "Feature toggles reported to the UI."
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Abbreviated commit the build was made from, when known."
           },
           "engine": {
             "type": "string",
@@ -15815,7 +15829,8 @@
             "type": "string"
           },
           "version": {
-            "type": "string"
+            "type": "string",
+            "description": "The release version (Cargo's), what compatibility checks compare."
           }
         }
       },

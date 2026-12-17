@@ -338,7 +338,7 @@ pub(crate) async fn require_role(app: &App, org: &str, user: &str, min: Role) ->
 async fn healthz(State(app): St) -> ApiResult<Json<serde_json::Value>> {
     app.db.ping().await?;
     Ok(Json(
-        json!({"ok": true, "version": env!("CARGO_PKG_VERSION")}),
+        json!({"ok": true, "version": env!("CARGO_PKG_VERSION"), "build": quark_build::build()}),
     ))
 }
 

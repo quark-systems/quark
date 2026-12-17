@@ -8,7 +8,7 @@
 # quarkd (quarkd-x86_64-unknown-linux-gnu.tar.gz). Needs gh with a token.
 set -euo pipefail
 new="$(realpath "${1:?usage: packaging/upgrade-test.sh <quarkd>}")"
-ours="$("$new" --version | awk '{print $2}')"
+ours="$("$new" --version | awk '{print $2}' | cut -d+ -f1)"  # the release, without the build's +commits.gcommit
 work="$(mktemp -d)"
 home="$work/home"
 port=7391

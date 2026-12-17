@@ -1603,6 +1603,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-build"
+version = "0.5.0-beta.2"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "quark-client"
 version = "0.5.0-beta.2"
 dependencies = [
@@ -1633,6 +1641,7 @@ dependencies = [
  "getrandom 0.3.4",
  "http-body-util",
  "quark-auth",
+ "quark-build",
  "reqwest",
  "rustls",
  "serde",
@@ -1983,6 +1992,7 @@ dependencies = [
  "notify",
  "quark-auth",
  "quark-backends",
+ "quark-build",
  "quark-client",
  "quark-coordinator",
  "quark-core",
