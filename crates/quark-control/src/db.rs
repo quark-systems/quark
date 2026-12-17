@@ -94,6 +94,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "022_releases",
         include_str!("../migrations/022_releases.sql"),
     ),
+    (
+        "023_update_policy",
+        include_str!("../migrations/023_update_policy.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -220,6 +224,79 @@ impl Db {
     pub async fn ping(&self) -> anyhow::Result<()> {
         self.conn().await?.execute("SELECT 1", &[]).await?;
         Ok(())
+    }
+
+    // ---- update policy ------------------------------------------------
+
+    /// The org's update policy, if an admin set one.
+    pub async fn update_policy(&self, org_id: &str) -> anyhow::Result<Option<UpdatePolicyRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT p.mode, p.day, p.hour, p.set_by, u.name, p.set_at
+                 FROM org_updates p LEFT JOIN users u ON u.id = p.set_by
+                 WHERE p.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| UpdatePolicyRow {
+            org_id: org_id.to_string(),
+            mode: r.get(0),
+            day: r.get(1),
+            hour: r.get(2),
+            set_by: r.get(3),
+            set_by_name: r.get(4),
+            set_at: r.get(5),
+        }))
+    }
+
+    pub async fn set_update_policy(
+        &self,
+        org_id: &str,
+        mode: &str,
+        day: i16,
+        hour: i16,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_updates (org_id, mode, day, hour, set_by)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (org_id) DO UPDATE
+                    SET mode = EXCLUDED.mode, day = EXCLUDED.day, hour = EXCLUDED.hour,
+                        set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &mode, &day, &hour, &by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Every org whose runtimes Quark Cloud upgrades on its own.
+    pub async fn automatic_update_policies(&self) -> anyhow::Result<Vec<UpdatePolicyRow>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT p.org_id, p.mode, p.day, p.hour, p.set_by, u.name, p.set_at
+                 FROM org_updates p LEFT JOIN users u ON u.id = p.set_by
+                 WHERE p.mode <> 'manual' ORDER BY p.org_id",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| UpdatePolicyRow {
+                org_id: r.get(0),
+                mode: r.get(1),
+                day: r.get(2),
+                hour: r.get(3),
+                set_by: r.get(4),
+                set_by_name: r.get(5),
+                set_at: r.get(6),
+            })
+            .collect())
     }
 
     // ---- releases -----------------------------------------------------
@@ -2806,6 +2883,18 @@ pub struct AgentConsent {
     pub by_name: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+}
+
+/// An org's stored update policy (src/updates.rs).
+#[derive(Debug, Clone)]
+pub struct UpdatePolicyRow {
+    pub org_id: String,
+    pub mode: String,
+    pub day: i16,
+    pub hour: i16,
+    pub set_by: Option<String>,
+    pub set_by_name: Option<String>,
+    pub set_at: OffsetDateTime,
 }
 
 /// An org's stored telemetry policy.

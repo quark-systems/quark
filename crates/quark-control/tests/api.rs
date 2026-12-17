@@ -4717,23 +4717,34 @@ async fn releases_are_recorded_once_and_listed_newest_first_to_people_signed_in(
     })
     .await
     .unwrap();
-    // Ids far in the future, so other runs' releases sort below them.
+    // Ids and times far in the future, later on every run, so other runs' releases sort below them.
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let release = |id: &str, at: &str, title: &str| -> quark_control::releases::Release {
+    let run = time::OffsetDateTime::now_utc().unix_timestamp() * 10;
+    let when = |hours: i64| {
+        (time::OffsetDateTime::parse(
+            "2999-01-01T00:00:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap()
+            + time::Duration::seconds(run + hours * 3600))
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap()
+    };
+    let release = |id: &str, at: String, title: &str| -> quark_control::releases::Release {
         serde_json::from_value(json!({
             "id": format!("{id}-{n}"), "version": "0.5.0+1.gabc", "commit": "abc", "deployed_at": at,
             "changes": [{"pr": 1, "title": title}], "images": {"quark-cloud/quark-control": "r@sha256:1"}
         }))
         .unwrap()
     };
-    db.record_release(&release("2999.01.01.1", "2999-01-01T00:00:00Z", "first"))
+    db.record_release(&release("2999.01.01.1", when(0), "first"))
         .await
         .unwrap();
-    db.record_release(&release("2999.01.01.2", "2999-01-01T01:00:00Z", "second"))
+    db.record_release(&release("2999.01.01.2", when(1), "second"))
         .await
         .unwrap();
     // Recorded once: starting again with the same release changes nothing.
-    db.record_release(&release("2999.01.01.2", "2999-01-01T01:00:00Z", "changed"))
+    db.record_release(&release("2999.01.01.2", when(1), "changed"))
         .await
         .unwrap();
 
@@ -4757,4 +4768,93 @@ async fn releases_are_recorded_once_and_listed_newest_first_to_people_signed_in(
     );
     assert_eq!(v["releases"][0]["changes"][0]["title"], "second");
     assert_eq!(v["current"], Value::Null);
+}
+
+#[tokio::test]
+async fn admins_choose_how_runtimes_move_to_a_new_release_and_members_read_it() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let me = sign_in(&r, &person()).await;
+    let token = me["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(token),
+        Some(json!({"name": "Updaters"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    let path = format!("/v1/orgs/{org}/updates");
+
+    // Nothing set: by hand, with a Sunday 03:00 UTC window ready to pick.
+    let (s, v, _) = call(&r, "GET", &path, Some(token), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["mode"], "manual");
+    assert_eq!((v["day"].as_i64(), v["hour"].as_i64()), (Some(0), Some(3)));
+    assert_eq!(v["window_hours"], 2);
+    assert_eq!(v["set_at"], Value::Null);
+
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &path,
+        Some(token),
+        Some(json!({"mode": "weekly", "day": 2, "hour": 22})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["mode"].as_str(), v["day"].as_i64(), v["hour"].as_i64()),
+        (Some("weekly"), Some(2), Some(22))
+    );
+    assert!(v["set_by"].is_string() && v["set_at"].is_string(), "{v}");
+    // Another mode keeps the window.
+    let (_, v, _) = call(
+        &r,
+        "PUT",
+        &path,
+        Some(token),
+        Some(json!({"mode": "asleep"})),
+    )
+    .await;
+    assert_eq!(
+        (v["mode"].as_str(), v["day"].as_i64(), v["hour"].as_i64()),
+        (Some("asleep"), Some(2), Some(22))
+    );
+    for bad in [
+        json!({"mode": "nightly"}),
+        json!({"mode": "weekly", "day": 7}),
+        json!({"mode": "weekly", "hour": 24}),
+    ] {
+        let (s, v, _) = call(&r, "PUT", &path, Some(token), Some(bad)).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+
+    // A member reads it but may not change it.
+    let (_, inv, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/invitations"),
+        Some(token),
+        Some(json!({"role": "member"})),
+    )
+    .await;
+    let other = sign_in(&r, &person()).await;
+    let ot = other["access_token"].as_str().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/invitations/accept",
+        Some(ot),
+        Some(json!({"code": inv["code"]})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, v, _) = call(&r, "GET", &path, Some(ot), None).await;
+    assert_eq!((s, v["mode"].as_str()), (StatusCode::OK, Some("asleep")));
+    let (s, _, _) = call(&r, "PUT", &path, Some(ot), Some(json!({"mode": "manual"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changesSince, releaseOf, releasesBehind } from "./releaseRows";
+import { changesSince, localSlot, releaseOf, releasesBehind, slotOnLocalDay, slotsOnLocalDay } from "./releaseRows";
 import type { CloudRelease } from "./api";
 
 const rel = (id: string, version: string, commit: string, pr: number): CloudRelease =>
@@ -18,5 +18,19 @@ describe("runtime releases", () => {
     expect(releasesBehind(list[0], list)).toBe(0);
     expect(changesSince(list[1], list).map((c) => c.pr)).toEqual([2]);
     expect(changesSince(null, list).map((c) => c.pr)).toEqual([2, 1]);
+  });
+});
+
+describe("the weekly update window in the person's own time", () => {
+  it("gives every local day 24 starting hours and each UTC slot exactly one local day", () => {
+    const all = [0, 1, 2, 3, 4, 5, 6].flatMap((d) => slotsOnLocalDay(d));
+    expect(all.length).toBe(168);
+    expect(new Set(all).size).toBe(168);
+    for (const d of [0, 3, 6]) expect(slotsOnLocalDay(d).every((s) => localSlot(s).day === d)).toBe(true);
+  });
+  it("keeps the time when another day is picked", () => {
+    const s = slotOnLocalDay(2, localSlot(3).minutes);
+    expect(localSlot(s).day).toBe(2);
+    expect(localSlot(s).minutes).toBe(localSlot(3).minutes);
   });
 });

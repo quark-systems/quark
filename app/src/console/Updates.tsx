@@ -1,11 +1,12 @@
 // Console: Updates. Which Quark Cloud release is running, what changed in each release, and which release each
 // runtime runs. Everyone sees the releases; admins and owners see every runtime and upgrade them, a member sees and
-// upgrades their own. Releases come from GET /v1/releases (crates/quark-control/src/releases.rs).
+// upgrades their own. Releases come from GET /v1/releases (crates/quark-control/src/releases.rs). An admin picks how
+// runtimes move to a new release: by hand, while each sleeps, or in a weekly window (crates/quark-control/src/updates.rs).
 import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Badge, Banner, Button, Dialog, EmptyState, PersonMark, QuarkLoader, useToast } from "../ui";
-import { api, type CloudCluster, type CloudOrg, type CloudRelease, type CloudUser, type Fleet, type OrgMember } from "./api";
+import { Badge, Banner, Button, Dialog, EmptyState, Field, OptionCards, PersonMark, QuarkLoader, Select, useToast } from "../ui";
+import { api, type CloudCluster, type CloudOrg, type CloudRelease, type CloudUser, type Fleet, type OrgMember, type UpdateMode, type UpdatePolicy } from "./api";
 import { PageHead, SectionHead, Table, Td, lastActive } from "./kit";
-import { changesSince, releaseOf, releasesBehind } from "./releaseRows";
+import { DAYS, changesSince, localSlot, releaseOf, releasesBehind, slotOnLocalDay, slotsOnLocalDay, windowText } from "./releaseRows";
 
 const REPO = "https://github.com/quark-systems/quark";
 
@@ -38,6 +39,71 @@ function ReleaseCard({ r, running }: { r: CloudRelease; running: boolean }) {
   );
 }
 
+/** What happens to runtimes behind the newest release, in a sentence. */
+function policyNote(p: UpdatePolicy | null, admin: boolean): string {
+  const them = admin ? "each runtime" : "your runtime";
+  switch (p?.mode) {
+    case "asleep": return `Quark Cloud upgrades ${them} while it sleeps, so it wakes on the newest release.`;
+    case "weekly": return `Quark Cloud upgrades ${admin ? "every runtime" : "your runtime"} ${windowText(p.day, p.hour)} your time, asleep or not.`;
+    default: return admin ? "A runtime stays on its release until it is upgraded." : "Your runtime stays on its release until you upgrade it.";
+  }
+}
+
+const MODES: { value: UpdateMode; label: string; description: string }[] = [
+  { value: "manual", label: "By hand", description: "Runtimes stay on their release until someone presses Upgrade here." },
+  { value: "asleep", label: "While asleep", description: "Each runtime is upgraded while it sleeps and wakes on the newest release. Nothing running is stopped." },
+  { value: "weekly", label: "Weekly window", description: "Every runtime behind is upgraded at a set time each week, asleep or not. Anything running in it stops." },
+];
+
+/** Admins: how the org's runtimes move to a new release. */
+function UpdatePolicySection({ org, policy, onSaved }: { org: CloudOrg; policy: UpdatePolicy; onSaved: (p: UpdatePolicy) => void }) {
+  const toast = useToast();
+  const [mode, setMode] = useState<UpdateMode>(policy.mode);
+  const [slot, setSlot] = useState(policy.day * 24 + policy.hour);
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const dirty = mode !== policy.mode || (mode === "weekly" && slot !== policy.day * 24 + policy.hour);
+  const local = localSlot(slot);
+  const save = async () => {
+    setSaving(true);
+    try {
+      const p = await api.setUpdatePolicy(org.id, mode === "weekly" ? { mode, day: Math.floor(slot / 24), hour: slot % 24 } : { mode });
+      onSaved(p); setErr(null); toast("Update policy saved");
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); } finally { setSaving(false); }
+  };
+  return (
+    <section className="flex flex-col gap-2.5" aria-labelledby="updates-policy" data-testid="updates-policy">
+      <SectionHead id="updates-policy" note="How runtimes move to a new Quark Cloud release.">Runtime updates</SectionHead>
+      <div className="flex flex-col gap-3 rounded-l border border-line bg-surface-1 px-4 py-3">
+        {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
+        <OptionCards name="update-mode" value={mode} options={MODES} onChange={setMode} />
+        {mode === "weekly" && (
+          <div className="flex flex-wrap items-start gap-3">
+            <div className="min-w-[180px]">
+              <Field label="Day">
+                <Select value={String(local.day)} onValueChange={(v) => setSlot(slotOnLocalDay(Number(v), local.minutes))} aria-label="Day" testid="updates-day">
+                  {DAYS.map((d, i) => <option key={d} value={String(i)}>{d}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="min-w-[180px]">
+              <Field label="Starts at" hint={`Your time. Upgrades run for up to ${policy.window_hours} hours.`}>
+                <Select value={String(slot)} onValueChange={(v) => setSlot(Number(v))} aria-label="Starts at" testid="updates-hour">
+                  {slotsOnLocalDay(local.day).map((s) => <option key={s} value={String(s)}>{localSlot(s).time}</option>)}
+                </Select>
+              </Field>
+            </div>
+          </div>
+        )}
+        <div className="flex items-center gap-3">
+          <Button kind="primary" disabled={!dirty || saving} onClick={() => void save()} data-testid="updates-policy-save">{saving ? "Saving…" : "Save"}</Button>
+          {policy.set_by && <span className="text-s text-dim">Last set by {policy.set_by}.</span>}
+        </div>
+      </div>
+    </section>
+  );
+}
+
 interface Row { c: CloudCluster; owner: CloudUser | null; mine: boolean; release: CloudRelease | null; behind: number | null; ready: boolean }
 
 export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
@@ -47,14 +113,16 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
   const [runtimes, setRuntimes] = useState<{ list: CloudCluster[]; members: OrgMember[]; fleet: Fleet | null }>({ list: [], members: [], fleet: null });
   const [err, setErr] = useState<string | null>(null);
   const [ask, setAsk] = useState<Row[] | null>(null);
+  const [policy, setPolicy] = useState<UpdatePolicy | null>(null);
 
   const load = useCallback(async () => {
     const quiet = <T,>(p: Promise<T>, d: T) => p.catch(() => d);
     try {
-      const [r, list, members, fleet] = await Promise.all([
+      const [r, list, members, fleet, p] = await Promise.all([
         api.releases(), quiet(api.clusters(org.id), []), quiet(api.members(org.id), []), quiet(api.fleet(org.id), null),
+        quiet<UpdatePolicy | null>(api.updatePolicy(org.id), null),
       ]);
-      setRel(r); setRuntimes({ list, members, fleet }); setErr(null);
+      setRel(r); setRuntimes({ list, members, fleet }); setPolicy(p); setErr(null);
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
   }, [org.id]);
   useEffect(() => { void load(); }, [load]);
@@ -100,7 +168,7 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
       ) : <EmptyState title="No releases recorded yet">This Quark Cloud was deployed before releases were recorded. Its next deploy starts the history.</EmptyState>}
 
       <section className="flex flex-col gap-2.5" aria-labelledby="updates-runtimes">
-        <SectionHead id="updates-runtimes" count={rows.length} note={admin ? "A runtime stays on its release until it is upgraded." : "Your runtime stays on its release until you upgrade it."}>
+        <SectionHead id="updates-runtimes" count={rows.length} note={policyNote(policy, admin)}>
           {admin ? "Runtimes" : "Your runtime"}
         </SectionHead>
         <Table label={`Runtimes in ${org.name}`} testid="updates-runtimes"
@@ -122,6 +190,8 @@ export function Updates({ org, user }: { org: CloudOrg; user: CloudUser }) {
           ))}
         </Table>
       </section>
+
+      {admin && policy?.available && <UpdatePolicySection key={`${policy.mode}-${policy.day}-${policy.hour}`} org={org} policy={policy} onSaved={setPolicy} />}
 
       <section className="flex flex-col gap-2.5" aria-labelledby="updates-history">
         <SectionHead id="updates-history" count={rel.releases.length}>Release history</SectionHead>
