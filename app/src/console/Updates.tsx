@@ -5,7 +5,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge, Banner, Button, Dialog, EmptyState, PersonMark, QuarkLoader, useToast } from "../ui";
 import { api, type CloudCluster, type CloudOrg, type CloudRelease, type CloudUser, type Fleet, type OrgMember } from "./api";
 import { PageHead, SectionHead, Table, Td, lastActive } from "./kit";
-import { changesSince, releaseOf, releasesBehind } from "./updates";
+import { changesSince, releaseOf, releasesBehind } from "./releaseRows";
 
 const REPO = "https://github.com/quark-systems/quark";
 

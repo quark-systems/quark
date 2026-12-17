@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { changesSince, releaseOf, releasesBehind } from "./updates";
+import { changesSince, releaseOf, releasesBehind } from "./releaseRows";
 import type { CloudRelease } from "./api";
 
 const rel = (id: string, version: string, commit: string, pr: number): CloudRelease =>
