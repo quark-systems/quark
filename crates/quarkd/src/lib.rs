@@ -741,6 +741,11 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     if let Some(n) = &native {
         loopback_app = loopback_app.nest(native::WORKER_PREFIX, n.worker_router());
     }
+    // Workers on worker hosts reach this API through their relay, not the
+    // credentials port on this machine's loopback.
+    if let Some(c) = &cloud {
+        loopback_app = loopback_app.nest(cloud_credentials::PREFIX, c.clone().router());
+    }
     if let Some(routes) = coordinator_routes {
         loopback_app = loopback_app.nest(coordinator_http::PREFIX, routes);
     }
