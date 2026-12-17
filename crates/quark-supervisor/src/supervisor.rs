@@ -541,6 +541,17 @@ impl Supervisor {
         })
     }
 
+    /// The worktrees of workers on worker host `host` that are still at
+    /// work there (not parked or released), as `(task, worktree path)`.
+    pub fn worktrees_on(&self, host: &HostId) -> Vec<(TaskId, std::path::PathBuf)> {
+        self.fleet
+            .all()
+            .iter()
+            .filter(|w| w.assignment.host.as_ref() == Some(host) && !w.is_released())
+            .filter_map(|w| Some((w.task.clone(), w.worktree.as_ref()?.path.clone())))
+            .collect()
+    }
+
     /// The workers placed on worker host `host` that still hold it, as
     /// `(project, task)`.
     pub fn workers_on(&self, host: &HostId) -> Vec<(ProjectId, TaskId)> {
