@@ -15,3 +15,8 @@ worker_max_nodes  = 3
 
 # AWS region agents default to in other orgs' accounts (empty: region). Projects may choose another.
 # agents_default_aws_region = "us-east-1"
+
+# Who may sign in to Quark Cloud. allowlist: the admins below (numeric GitHub ids, from
+# https://api.github.com/users/LOGIN), the people they add on the console's Sign-in page, and pending invitees.
+# quark_cloud_sign_in = "allowlist"
+# quark_cloud_admins  = "1234567"

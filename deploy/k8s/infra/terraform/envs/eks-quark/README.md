@@ -71,3 +71,8 @@ TagSession).
 Agents' AWS region: a Project's agents get `AWS_REGION` for its cloud account. In this account it defaults to
 `region`; in other orgs' accounts to `agents_default_aws_region` (empty: `region`). A Project may choose another in
 Settings › Connections. `scripts/eks.py deploy` passes both to Quark Cloud; no apply is needed to change it.
+
+Who may sign in: `quark_cloud_sign_in = "open"` (the default) lets any GitHub account in. `"allowlist"` lets in only
+the deployment admins in `quark_cloud_admins` (comma-separated numeric GitHub user ids), the people they add on the
+console's Sign-in page, and anyone with a pending org invitation. Removing someone ends their sign-ins. Changing either
+needs only `scripts/eks.py deploy`.

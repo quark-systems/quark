@@ -97,6 +97,13 @@ class Instance:
         self.cluster = v.get("cluster_name", "eks-quark")
         # Agents' default AWS region in other orgs' accounts (this one's is the cluster's own region).
         self.agents_region = v.get("agents_default_aws_region") or self.region
+        # Who may sign in to Quark Cloud: open (any GitHub account) or allowlist (admins + their list).
+        self.sign_in = v.get("quark_cloud_sign_in", "open")
+        self.admins = v.get("quark_cloud_admins", "")
+        if self.sign_in not in ("open", "allowlist"):
+            sys.exit(f"{self.tfvars}: quark_cloud_sign_in is open or allowlist")
+        if self.sign_in == "allowlist" and not self.admins.strip():
+            sys.exit(f"{self.tfvars}: quark_cloud_sign_in = allowlist needs quark_cloud_admins")
         self.hostname = v.get("platform_hostname") or sys.exit(
             f"{self.tfvars}: platform_hostname is required"
         )
@@ -574,6 +581,8 @@ def deploy(inst: Instance) -> None:
         "EKS_AWS_OWN_ACCOUNT_ROLES": "true" if o.get("agent_guard_policy_arn") else "false",
         "EKS_AWS_REGION": inst.region,
         "EKS_AGENTS_DEFAULT_AWS_REGION": inst.agents_region,
+        "EKS_SIGN_IN": inst.sign_in,
+        "EKS_ADMINS": inst.admins,
     })  # fmt: skip
     docs = [d for d in yaml.safe_load_all(text) if d]
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])

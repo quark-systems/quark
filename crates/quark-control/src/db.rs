@@ -86,6 +86,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "020_telemetry",
         include_str!("../migrations/020_telemetry.sql"),
     ),
+    (
+        "021_sign_in_allowlist",
+        include_str!("../migrations/021_sign_in_allowlist.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -2007,6 +2011,108 @@ impl Db {
             .await
     }
 
+    /// Whether the GitHub account `github_id` is on the sign-in allowlist.
+    pub async fn sign_in_allowed(&self, github_id: &str) -> anyhow::Result<bool> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM sign_in_allowlist WHERE github_id = $1",
+                &[&github_id],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Puts a GitHub account on the sign-in allowlist (`via` admin or
+    /// invitation); already there: its login is brought up to date.
+    pub async fn allow_sign_in(
+        &self,
+        github_id: &str,
+        login: Option<&str>,
+        via: &str,
+        added_by: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO sign_in_allowlist (github_id, login, via, added_by) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (github_id) DO UPDATE SET login = COALESCE(EXCLUDED.login, sign_in_allowlist.login)",
+                &[&github_id, &login, &via, &added_by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Takes a GitHub account off the allowlist, ends its sign-ins and
+    /// withdraws the invitations waiting for its login. False when it
+    /// wasn't on it.
+    pub async fn disallow_sign_in(&self, provider: &str, github_id: &str) -> anyhow::Result<bool> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let gone = tx
+            .query_opt(
+                "DELETE FROM sign_in_allowlist WHERE github_id = $1 RETURNING login",
+                &[&github_id],
+            )
+            .await?;
+        let Some(gone) = gone else {
+            return Ok(false);
+        };
+        let listed: Option<String> = gone.get(0);
+        let identity = tx
+            .query_opt(
+                "SELECT user_id, login FROM identities WHERE provider = $1 AND subject = $2",
+                &[&provider, &github_id],
+            )
+            .await?;
+        let mut logins: Vec<String> = listed.into_iter().collect();
+        if let Some(r) = &identity {
+            let user: String = r.get(0);
+            tx.execute(
+                "UPDATE refresh_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL",
+                &[&user],
+            )
+            .await?;
+            if let Some(l) = r.get::<_, Option<String>>(1) {
+                logins.push(l);
+            }
+        }
+        for l in logins {
+            tx.execute(
+                "DELETE FROM invitations WHERE lower(login) = lower($1) AND accepted_at IS NULL",
+                &[&l],
+            )
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Everyone on the sign-in allowlist, newest first.
+    pub async fn sign_in_allowlist(&self) -> anyhow::Result<Vec<AllowedPerson>> {
+        let rows = self
+            .conn()
+            .await?
+            .query(
+                "SELECT a.github_id, a.login, a.via, u.name, a.added_at FROM sign_in_allowlist a
+                   LEFT JOIN users u ON u.id = a.added_by
+                  ORDER BY a.added_at DESC",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(|r| AllowedPerson {
+                github_id: r.get(0),
+                login: r.get(1),
+                via: r.get(2),
+                added_by: r.get(3),
+                added_at: r.get(4),
+            })
+            .collect())
+    }
+
     /// The invitations still waiting that name `login`, newest first.
     pub async fn invitations_for_login(&self, login: &str) -> anyhow::Result<Vec<Waiting>> {
         let rows = self
@@ -2564,6 +2670,19 @@ pub struct Offer {
 }
 
 /// An invitation that names the signed-in person, waiting for them.
+/// A GitHub account on the sign-in allowlist.
+#[derive(Debug, Clone, Serialize)]
+pub struct AllowedPerson {
+    pub github_id: String,
+    pub login: Option<String>,
+    /// `admin` or `invitation`.
+    pub via: String,
+    /// Who added them, by name.
+    pub added_by: Option<String>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub added_at: OffsetDateTime,
+}
+
 pub struct Waiting {
     pub id: String,
     pub org_id: String,
