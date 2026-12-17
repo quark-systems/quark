@@ -18,6 +18,9 @@ repo, say). DIR holds:
   backend.hcl       where Terraform keeps state (backend.hcl.example)
   telemetry.env     optional: POSTHOG_KEY=<PostHog project key> and POSTHOG_HOST=<host> (default PostHog's US
                     cloud). Without a key, Quark Cloud and its runtimes collect no telemetry and show none of it.
+  agent-sidecar.env optional: an agent sidecar binary to bake into the workspace image (images/README.md, "Agent
+                    sidecar"): AGENT_SIDECAR_URL_ARM64 and AGENT_SIDECAR_SHA256_ARM64 (what this script builds), and
+                    the same two with _AMD64. Without them no sidecar is installed.
 
 Commands, in the order `up` runs them:
   state-bucket  create the versioned, encrypted, private S3 bucket backend.hcl names (once)
@@ -443,13 +446,16 @@ def images(inst: Instance) -> dict[str, str]:
                lambda ref, src=src: buildx(["-f", f"{src}/Containerfile", "-t", ref, src], cwd=ROOT))  # fmt: skip
     commit, quark_tag = kind.quark_source()
     version = kind.image_version(kind.CONTAINERFILE.read_text())
+    # The sidecar is part of the image, and ECR tags are immutable: another sidecar needs another tag.
+    sidecar = agent_sidecar_args(inst)
+    sidecar_tag = f"-sc{zlib.crc32(' '.join(sidecar).encode()):08x}" if sidecar else ""
     with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
         kind.stage_quark_source(Path(staged))
         ensure("quark-cloud/quark-control", f"{quark_tag}-{ARCH}",
                lambda ref: buildx(["-f", f"{staged}/deploy/aws/control/Dockerfile", "-t", ref, staged]))  # fmt: skip
-        ensure("workspace/base", f"{version}-quark-{quark_tag}-{kind.source_tag('images/base')}-{ARCH}",
+        ensure("workspace/base", f"{version}-quark-{quark_tag}-{kind.source_tag('images/base')}{sidecar_tag}-{ARCH}",
                lambda ref: buildx(["--target", "base", "--build-context", f"quark-src={staged}",
-                                   "--build-arg", f"QUARK_COMMIT={commit}", "--build-arg", "QUARK_REF=checkout",
+                                   "--build-arg", f"QUARK_COMMIT={commit}", "--build-arg", "QUARK_REF=checkout", *sidecar,
                                    "-f", str(kind.CONTAINERFILE), "-t", ref, str(kind.CONTAINERFILE.parent)]))  # fmt: skip
     return pinned
 
@@ -491,10 +497,9 @@ def signing_key(inst: Instance, image: str) -> str:
     return key
 
 
-def telemetry_env(inst: Instance) -> dict[str, str]:
-    """The instance's telemetry.env (KEY=VALUE lines, # comments): Quark Cloud's PostHog key and host. Absent or
-    without POSTHOG_KEY: telemetry is off."""
-    f = inst.dir / "telemetry.env"
+def instance_env(inst: Instance, name: str) -> dict[str, str]:
+    """The instance's <name> file (KEY=VALUE lines, # comments), or {} when it is absent."""
+    f = inst.dir / name
     if not f.is_file():
         return {}
     out = {}
@@ -504,6 +509,32 @@ def telemetry_env(inst: Instance) -> dict[str, str]:
             k, v = line.split("=", 1)
             out[k.strip()] = v.strip().strip('"').strip("'")
     return out
+
+
+def telemetry_env(inst: Instance) -> dict[str, str]:
+    """The instance's telemetry.env: Quark Cloud's PostHog key and host. Absent or without POSTHOG_KEY: telemetry is
+    off."""
+    return instance_env(inst, "telemetry.env")
+
+
+SIDECAR_KEYS = tuple(f"AGENT_SIDECAR_{k}_{a}" for a in ("ARM64", "AMD64") for k in ("URL", "SHA256"))
+
+
+def agent_sidecar_args(inst: Instance) -> list[str]:
+    """`--build-arg` words for the optional agent sidecar, from the instance's agent-sidecar.env. Empty (no sidecar in
+    the image) when the file is absent or sets nothing; each architecture needs both its URL and its sha256."""
+    found = instance_env(inst, "agent-sidecar.env")
+    if unknown := sorted(set(found) - set(SIDECAR_KEYS)):
+        sys.exit(
+            f"{inst.dir / 'agent-sidecar.env'}: unknown keys {', '.join(unknown)} (known: {', '.join(SIDECAR_KEYS)})"
+        )
+    found = {k: v for k, v in found.items() if v}
+    for arch in ("ARM64", "AMD64"):
+        if (f"AGENT_SIDECAR_URL_{arch}" in found) != (f"AGENT_SIDECAR_SHA256_{arch}" in found):
+            sys.exit(
+                f"{inst.dir / 'agent-sidecar.env'}: set both AGENT_SIDECAR_URL_{arch} and AGENT_SIDECAR_SHA256_{arch}, or neither"
+            )
+    return [a for k in SIDECAR_KEYS if k in found for a in ("--build-arg", f"{k}={found[k]}")]
 
 
 def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
