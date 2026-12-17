@@ -35,6 +35,24 @@ pub struct HostLimits {
     /// How old a sample may be and still count.
     #[serde(with = "secs")]
     pub max_sample_age: Duration,
+    /// Memory each worker is counted as needing: an agent with its clone, tools and builds. A host
+    /// takes only as many workers as fit in 90% of its memory at this size, and only while its
+    /// latest sample shows this much free. 0 turns both off.
+    #[serde(default = "worker_memory")]
+    pub worker_memory_bytes: u64,
+}
+
+/// 2.5 GiB: a Claude Code worker peaks near 1.5 GiB, plus room for its build.
+fn worker_memory() -> u64 {
+    5 << 29
+}
+
+/// How many workers fit in `memory` bytes at `per_worker` each (at least one).
+pub fn memory_slots(memory: u64, per_worker: u64) -> u32 {
+    if per_worker == 0 {
+        return u32::MAX;
+    }
+    ((memory as f64 * 0.9 / per_worker as f64) as u32).max(1)
 }
 
 impl Default for HostLimits {
@@ -44,6 +62,7 @@ impl Default for HostLimits {
             max_memory_pressure: 0.75,
             min_disk_free_bytes: 5 << 30,
             max_sample_age: Duration::from_secs(120),
+            worker_memory_bytes: worker_memory(),
         }
     }
 }
@@ -246,6 +265,25 @@ fn check(
         let age = now - s.ts;
         age <= time::Duration::try_from(hl.max_sample_age).unwrap_or(time::Duration::MAX)
     });
+    // The host's memory, as registered or as its last sample saw it: the most workers it holds.
+    // Counted per placement, so a burst (a host just woken, no sample yet) can't overfill it.
+    let memory = match h.capacity.memory_bytes {
+        0 => v.sample.as_ref().map_or(0, |s| s.memory_total_bytes),
+        m => m,
+    };
+    // Only for hosts Quark runs workers on alone (a worker host, a sandbox): this machine's own
+    // memory is shared with everything else on it, and its OS pressure signal (below) says more.
+    let remote = h.runtime != quark_core::host::RuntimeKind::Local;
+    if remote && memory > 0 && hl.worker_memory_bytes > 0 {
+        let slots = memory_slots(memory, hl.worker_memory_bytes);
+        if running >= slots {
+            return Err(format!(
+                "has memory for {slots} workers ({} at {} each) and runs {running}",
+                gib(memory),
+                gib(hl.worker_memory_bytes)
+            ));
+        }
+    }
     let Some(s) = fresh else {
         let note = match &v.sample {
             None => format!(
@@ -265,6 +303,18 @@ fn check(
             "is low on disk ({} free, needs {})",
             gib(s.disk_free_bytes),
             gib(hl.min_disk_free_bytes)
+        ));
+    }
+    let free = s.memory_total_bytes.saturating_sub(s.memory_used_bytes);
+    if remote
+        && hl.worker_memory_bytes > 0
+        && s.memory_total_bytes > 0
+        && free < hl.worker_memory_bytes
+    {
+        return Err(format!(
+            "is short of memory ({} free, a worker needs {})",
+            gib(free),
+            gib(hl.worker_memory_bytes)
         ));
     }
     if s.memory_pressure > hl.max_memory_pressure {
@@ -367,6 +417,64 @@ mod tests {
                 .map(|(p, n)| (ProjectId::from(*p), *n))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn a_host_takes_only_the_workers_its_memory_holds() {
+        let now = OffsetDateTime::now_utc();
+        // A just-woken 6 GiB worker host: no cap, no sample yet. Two workers fit at 2.5 GiB.
+        let mut w = host("w1", 0);
+        w.runtime = RuntimeKind::Hosted;
+        w.capacity.memory_bytes = 6 << 30;
+        assert_eq!(memory_slots(6 << 30, 5 << 29), 2);
+        let ok = admit(
+            &"p".into(),
+            &[view(w.clone(), None, &[("p", 1)])],
+            &Limits::default(),
+            now,
+        );
+        assert_eq!(ok.host().unwrap().as_str(), "w1");
+        let full = admit(
+            &"p".into(),
+            &[view(w.clone(), None, &[("p", 2)])],
+            &Limits::default(),
+            now,
+        );
+        assert!(full.host().is_none(), "{full:?}");
+        // The next host takes it.
+        let mut w2 = w.clone();
+        w2.id = "w2".into();
+        let a = admit(
+            &"p".into(),
+            &[view(w, None, &[("p", 2)]), view(w2, None, &[])],
+            &Limits::default(),
+            now,
+        );
+        assert_eq!(a.host().unwrap().as_str(), "w2");
+    }
+
+    #[test]
+    fn a_host_short_of_free_memory_takes_no_worker() {
+        let now = OffsetDateTime::now_utc();
+        let mut s = sample("a", now, 0.1, 0.5, 100);
+        s.memory_used_bytes = 14 << 30; // 2 GiB free of 16
+        let mut h = host("a", 0);
+        h.runtime = RuntimeKind::Hosted;
+        let a = admit(
+            &"p".into(),
+            &[view(h, Some(s.clone()), &[])],
+            &Limits::default(),
+            now,
+        );
+        assert!(a.host().is_none(), "{a:?}");
+        // This machine itself is judged by its OS pressure instead.
+        let a = admit(
+            &"p".into(),
+            &[view(host("a", 0), Some(s), &[])],
+            &Limits::default(),
+            now,
+        );
+        assert!(a.host().is_some(), "{a:?}");
     }
 
     #[test]

@@ -900,6 +900,9 @@ impl Connection {
                                 .with_credentials(self.wiring.credentials.clone()),
                         ),
                     );
+                    // A first sample before any placement, so admission knows the host's memory
+                    // and doesn't fill a just-woken host by worker count alone.
+                    self.sample_once(rt.as_ref()).await;
                     self.health(Health::Healthy).await;
                     // Places last: the host is ready when a placement sees it.
                     self.wiring.places.connect(
@@ -945,6 +948,24 @@ impl Connection {
                     failures += 1;
                 }
             }
+        }
+    }
+
+    /// One sample of the host, recorded for admission control.
+    async fn sample_once(&self, rt: &dyn Exec) {
+        match sample(rt, &self.host.id).await {
+            Ok((mut s, _, shares)) => {
+                s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                match quark_hosts::recorder::sample_event(&s) {
+                    Ok(e) => {
+                        if let Err(e) = self.wiring.log.append(e).await {
+                            tracing::warn!(host = %self.host.id, error = %e, "could not record a worker host sample");
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "worker host sample"),
+                }
+            }
+            Err(e) => tracing::warn!(host = %self.host.id, error = %e, "worker host sample failed"),
         }
     }
 
