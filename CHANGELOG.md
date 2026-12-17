@@ -22,6 +22,9 @@ page lists every merged pull request.
   changes and commits not on origin/main (`--hotfix` allows the latter, marked hotfix). quark-control records each
   release when it starts (`QUARK_CONTROL_RELEASE`), serves them at `GET /v1/releases` and names the current one in
   `/healthz`.
+- Console Updates page (everyone): the running Quark Cloud release, the release history with its pull requests, and
+  which release each runtime runs, how far behind it is, and Upgrade with what the upgrade brings (admins for every
+  runtime, members for their own).
 - Telemetry on Quark Cloud is deployment setup: Quark Cloud sends only when deployed with `POSTHOG_KEY` (on EKS, from
   the instance's `telemetry.env`), and gives that key to its runtimes and the console. Without a key, telemetry is off
   and hidden everywhere: no org policy, notice, Your account section or Privacy item. Builds without a key also hide
