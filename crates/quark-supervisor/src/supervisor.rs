@@ -2242,10 +2242,32 @@ impl Supervisor {
         } else {
             "a new session"
         };
-        let note = format!(
+        let mut note = format!(
             "Your previous session {how}. This is {what} in the same worktree, which \
              still has all of your work: check `git status` and the log, then carry on."
         );
+        // A worker host can lose its clone with it (a crash): take it again, which restores
+        // the work from the task's last checkpoint when the clone is gone.
+        if let Some(h) = &w.assignment.host {
+            let a = &w.assignment;
+            self.host_ready(h).await?;
+            self.worktrees
+                .get(&WorktreeRequest {
+                    project: project.clone(),
+                    task: task.clone(),
+                    repo: a.repo.clone(),
+                    branch: a.branch.clone(),
+                    base: a.base.clone(),
+                    host: a.host.clone(),
+                })
+                .await?;
+            note = format!(
+                "Your previous session {how}. This is {what}. If your worker host restarted, \
+                 your worktree was restored from Quark's last checkpoint of it, taken every few \
+                 minutes, so the newest changes may be missing: check `git status` and the log, \
+                 then carry on."
+            );
+        }
         self.launch(project, task, Cause::Recover, Some(&note), None, resume)
             .await?;
         t.recovered += 1;
