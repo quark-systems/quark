@@ -91,10 +91,17 @@ async function call<T>(method: Method, path: string, body?: unknown): Promise<T>
 const org = (id: string) => `/v1/orgs/${encodeURIComponent(id)}`;
 
 /** Quark Cloud's own build (crates/quark-build), from `GET /healthz`; missing on Quark Clouds before it was reported. */
-export interface CloudHealth { ok: boolean; version: string; build?: { version: string; release: string; commit?: string; commits_after?: number; dirty?: boolean } }
+/** One Quark Cloud release (crates/quark-control/src/releases.rs): a deploy that changed what runs. */
+export interface CloudRelease {
+  id: string; version: string; commit: string; previous?: string | null; deployed_at: string;
+  deployed_by?: string | null; hotfix?: boolean; changes: { pr?: number; title: string }[];
+}
+export interface CloudHealth { ok: boolean; version: string; release?: string | null; build?: { version: string; release: string; commit?: string; commits_after?: number; dirty?: boolean } }
 
 export const cloud = {
   health: () => call<CloudHealth>("GET", "/healthz"),
+  /** Quark Cloud's releases, newest first, and the one running; 404 on Quark Clouds from before releases. */
+  releases: (limit = 10) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   me: () => call<{ user: CloudUser; orgs: CloudOrg[] }>("GET", "/v1/me"),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
