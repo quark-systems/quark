@@ -19172,6 +19172,13 @@
           "name": {
             "type": "string"
           },
+          "pass_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles agents may pass to AWS services with it. Credentials kept\nfrom before a change are asked for again ([`crate::cloud_credentials`])."
+          },
           "provider": {
             "type": "string"
           }

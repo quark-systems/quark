@@ -515,8 +515,11 @@ pub async fn mine(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_js
 }
 
 /// The accounts a runtime's owner may use, for its core: `[{id, name,
-/// account, provider, default_region}]`. `default_region` is the region
-/// agents use there unless the Project chooses another (null: none).
+/// account, provider, default_region, pass_roles}]`. `default_region` is the
+/// region agents use there unless the Project chooses another (null: none).
+/// `pass_roles` is the roles agents may pass with it: a core drops the
+/// credentials it keeps for an account when they change, so its workers get
+/// a session that carries the new list.
 pub async fn owner_accounts(
     app: &App,
     org: &str,
@@ -535,7 +538,7 @@ pub async fn owner_accounts(
         .filter(|a| a.allows(owner))
         .map(|a| {
             json!({"id": a.id, "name": a.name, "account": a.account, "provider": a.provider,
-                "default_region": region(&a.account)})
+                "default_region": region(&a.account), "pass_roles": a.pass_roles})
         })
         .collect())
 }

@@ -57,6 +57,10 @@ pub struct OwnerCloudAccount {
     /// The region agents use in it unless the Project chooses another.
     #[serde(default)]
     pub default_region: Option<String>,
+    /// The roles agents may pass to AWS services with it. Credentials kept
+    /// from before a change are asked for again ([`crate::cloud_credentials`]).
+    #[serde(default)]
+    pub pass_roles: Vec<String>,
 }
 
 static CLOUD_ACCOUNTS: std::sync::RwLock<Vec<OwnerCloudAccount>> =
