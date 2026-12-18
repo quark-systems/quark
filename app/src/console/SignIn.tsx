@@ -1,4 +1,4 @@
-// Console: Sign-in (the deployment's admins only). Who may sign in to this Quark Cloud. Open lets any
+// Console: Sign-in access, an instance admin page (the deployment's admins only). Who may sign in to this Quark Cloud. Open lets any
 // GitHub account in; allowlist lets in the deployment admins (set in its config), the people listed
 // here (kept by their numeric GitHub id, so a renamed login still works) and anyone an org has
 // invited. Taking someone off ends their sign-ins and withdraws invitations waiting for them.
@@ -37,7 +37,7 @@ export function SignIn() {
   const open = rule.mode === "open";
   return (
     <div className="flex w-full max-w-[1040px] flex-col gap-5" data-testid="sign-in">
-      <PageHead title="Sign-in" sub="Who may sign in to this Quark Cloud, across every org."
+      <PageHead title="Sign-in access" sub="Who may sign in to this Quark Cloud at all. Orgs then decide who joins them."
         action={<Button kind="primary" onClick={() => { setLogin(""); setAdding(true); }} data-testid="sign-in-add-open">Add people</Button>} />
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
       {open

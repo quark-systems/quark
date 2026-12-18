@@ -1,31 +1,41 @@
 // The console's pages live under /console/: /console/ (Home), /console/projects, /console/people,
 // /console/agents, /console/connections, /console/usage, /console/updates (everyone), /console/settings and /console/account, with the org in ?org=.
-// /console/sign-in is the deployment's own (who may sign in to this Quark Cloud), for its deployment admins only.
+// The instance admin's pages (the Quark Cloud Platform scope, for deployment admins only) are under /console/instance:
+// Overview, /fleet, /alarms and /access (who may sign in to this Quark Cloud; /console/sign-in is its old address).
 // Plain history navigation, so a page can be linked and reloaded. Addresses from before the
 // redesign still open the page that took their place: /console/tools is Agents, /console/you is
 // Your account, and a runtime's old page (/console/projects/<id>, /console/clusters/<id>) is under
 // Usage, the one place a runtime is named.
-export type Page = "home" | "projects" | "people" | "agents" | "connections" | "usage" | "updates" | "settings" | "account" | "sign-in";
-export const PAGES: Page[] = ["home", "projects", "people", "agents", "connections", "usage", "updates", "settings", "account", "sign-in"];
+export type Page = "home" | "projects" | "people" | "agents" | "connections" | "usage" | "updates" | "settings" | "account"
+  | "instance" | "instance-fleet" | "instance-alarms" | "instance-access";
+export const PAGES: Page[] = ["home", "projects", "people", "agents", "connections", "usage", "updates", "settings", "account"];
+
+/** The instance admin's pages: the whole Quark Cloud, every org. Only deployment admins see them. */
+export const INSTANCE_PAGES: Page[] = ["instance", "instance-fleet", "instance-alarms", "instance-access"];
+const INSTANCE_PATH: Record<string, Page> = { "": "instance", fleet: "instance-fleet", alarms: "instance-alarms", access: "instance-access" };
+
+export function isInstancePage(p: Page): boolean { return INSTANCE_PAGES.includes(p); }
 
 /** The pages only an org's admins and owners see. A member is never shown a page they can't use. */
 export const ADMIN_PAGES: Page[] = ["people", "agents", "connections", "usage", "settings"];
 
 export interface Route { page: Page; org: string | null; runtime: string | null }
 
-const OLD: Record<string, Page> = { clusters: "projects", tools: "agents", you: "account" };
+const OLD: Record<string, Page> = { clusters: "projects", tools: "agents", you: "account", "sign-in": "instance-access" };
 
 export function readRoute(loc: { pathname: string; search: string } = location): Route {
   const [first = "", id] = loc.pathname.replace(/^\/console\/?/, "").split("/");
   const org = new URLSearchParams(loc.search).get("org");
+  if (first === "instance") return { page: INSTANCE_PATH[id ?? ""] ?? "instance", org, runtime: null };
   const named: string = OLD[first] ?? first;
-  const page: Page = (PAGES as string[]).includes(named) ? (named as Page) : "home";
+  const page: Page = (PAGES as string[]).includes(named) || (INSTANCE_PAGES as string[]).includes(named) ? (named as Page) : "home";
   const runtime = (page === "projects" || page === "usage") && id && /^[A-Za-z0-9_-]+$/.test(id) ? id : null;
   return { page: runtime ? "usage" : page, org, runtime };
 }
 
 export function pageHref(page: Page, org: string | null): string {
-  const path = page === "home" ? "/console/" : `/console/${page}`;
+  const path = page === "home" ? "/console/" : page === "instance" ? "/console/instance"
+    : isInstancePage(page) ? `/console/instance/${page.slice("instance-".length)}` : `/console/${page}`;
   return org ? `${path}?org=${encodeURIComponent(org)}` : path;
 }
 
@@ -41,8 +51,8 @@ export function routeHref(r: Route): string {
 }
 
 /** Where someone lands when they ask for a page their role doesn't have: Home. */
-/** The Sign-in page is the deployment admins' alone, whatever their role in the org. */
+/** The instance pages are the deployment admins' alone, whatever their role in the org. */
 export function pageFor(page: Page, admin: boolean, deploymentAdmin = false): Page {
-  if (page === "sign-in") return deploymentAdmin ? page : "home";
+  if (isInstancePage(page)) return deploymentAdmin ? page : "home";
   return !admin && ADMIN_PAGES.includes(page) ? "home" : page;
 }

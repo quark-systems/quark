@@ -55,6 +55,47 @@ export interface OrgTelemetry {
   /** `chosen`: your own pick (null: the org's default); `level`: what your projects send at. */
   me: { chosen: TelemetryLevelName | null; level: TelemetryLevelName; agreed: TelemetryLevelName | null; agreed_at: string | null; notice_due: boolean; agreement_required: boolean };
 }
+/** The instance admin's view of the whole Quark Cloud (crates/quark-control/src/instance.rs). Names, states and use only. */
+export type InstanceAlarmState = "needs" | "busy" | "warn" | "done";
+export interface InstanceAlarm {
+  id: string; state: InstanceAlarmState; title: string; place: string; note: string;
+  /** "owner": the runtime's owner was told first. */
+  told?: string | null; org?: string | null; runtime?: string | null; node?: string | null;
+  since?: string | null; escalates_at?: string | null; cleared_at?: string | null; snoozed_until?: string | null; link?: string | null;
+}
+export interface AlarmCounts { needs: number; busy: number; warn: number; done: number }
+export interface Use { used: number | null; total: number | null; percent: number | null }
+export interface InstanceNode {
+  name: string; instance_type?: string | null; zone?: string | null; pool?: string | null; ready: boolean | null; created?: number | null;
+  memory: Use; cpu: Use; disk: Use;
+  /** Memory by org on this node; `org` "other" for what no org owns. */
+  by_org: { org: string; memory_bytes: number; percent: number | null }[];
+  system_bytes: number | null; system_percent: number | null; runtimes: string[];
+}
+export interface InstanceRuntime {
+  id: string; status: string; state: string | null; owner: CloudUser | null; version: string | null; last_seen: string | null;
+  wake_error: string | null; wake_error_since: string | null; memory_bytes: number | null; nodes: string[];
+  worker_hosts: WorkerHost[] | null;
+  projects: { id: string; name: string; activity: string | null; last_active: string | null }[];
+}
+export interface InstanceOrg { id: string; name: string; slug: string; people: number; created_at: string; memory_bytes: number; runtimes: InstanceRuntime[] }
+export interface InstanceFleet {
+  host: string; at: string;
+  metrics: { ok: boolean; problem: string | null; problems: string[] };
+  cluster_reachable: boolean;
+  totals: {
+    orgs: number; people: number; runtimes: number; runtimes_awake: number; projects: number;
+    worker_hosts: number; worker_hosts_awake: number; nodes: number; nodes_ready: number;
+    memory: Use | null; cpu: Use | null; disk: Use | null;
+    workers: Record<string, number> | null; unschedulable: number | null;
+  };
+  orgs: InstanceOrg[]; nodes: InstanceNode[];
+  alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts;
+  thresholds: { warn: number; crit: number };
+}
+export type HistoryWindow = "1h" | "24h" | "7d";
+/** Percent over time: `series.cpu|memory|disk`, a point every `step` seconds from `start`. */
+export interface InstanceHistory { start: number; step: number; series: Record<string, (number | null)[]> }
 /** `capacity`: how many runtimes the cluster holds awake at once, and how many are. */
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster>; capacity?: { max_awake: number; awake: number } | null }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
@@ -196,6 +237,12 @@ export const api = {
   setUpdatePolicy: (o: string, p: { mode: UpdateMode; day?: number; hour?: number }) => call<UpdatePolicy>("PUT", `${org(o)}/updates`, p),
   releases: (limit = 30) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
+  instanceFleet: () => call<InstanceFleet>("GET", "/v1/instance/fleet"),
+  instanceAlarms: () => call<{ alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts }>("GET", "/v1/instance/alarms"),
+  instanceHistory: (node: string | null, window: HistoryWindow) =>
+    call<InstanceHistory>("GET", `/v1/instance/history?window=${window}${node ? `&node=${encodeURIComponent(node)}` : ""}`),
+  snoozeAlarm: (id: string, hours: number | null) =>
+    call<null>(hours ? "PUT" : "DELETE", `/v1/instance/alarms/${encodeURIComponent(id)}/snooze`, hours ? { hours } : undefined),
   allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),
   disallowSignIn: (githubId: string) => call<null>("DELETE", `/v1/sign-in/people/${encodeURIComponent(githubId)}`),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
