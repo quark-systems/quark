@@ -81,6 +81,38 @@ async fn spawn_steer_decide_and_ship() {
 }
 
 #[tokio::test]
+async fn workers_start_with_the_deployments_variables_once_it_has_some() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let config = env.config();
+    let deployment = config.deployment_env.clone();
+    let sup = env.supervisor_with(pty.clone(), config).await;
+    let says = async |task: &str, want: &str| {
+        let (p, t) = ids(task);
+        let g = sup.spawn(env.request(task)).await.unwrap().current.unwrap();
+        eventually("the brief", async || {
+            received(&env, task, &g.id)
+                .iter()
+                .any(|l| l == "Fix the parser.")
+        })
+        .await;
+        sup.steer(&p, &t, "printenv").await.unwrap();
+        eventually(want, async || {
+            received(&env, task, &g.id).iter().any(|l| l == want)
+        })
+        .await;
+    };
+    // None set: a worker starts as it always has.
+    says("t1", "SIDECAR_URL=").await;
+    // Set while the supervisor runs: the next launch has them.
+    deployment.set(std::collections::BTreeMap::from([(
+        "SIDECAR_URL".to_string(),
+        "http://127.0.0.1:4141".to_string(),
+    )]));
+    says("t2", "SIDECAR_URL=http://127.0.0.1:4141").await;
+}
+
+#[tokio::test]
 async fn steer_now_interrupts_the_turn_then_sends_the_message() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());

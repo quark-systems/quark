@@ -6,6 +6,7 @@
 //! transcripts, task state or tenant secrets: each data-plane core keeps
 //! those (CRED-1).
 
+pub mod agent_sidecar;
 pub mod api;
 pub mod cloud_accounts;
 pub mod clusters;

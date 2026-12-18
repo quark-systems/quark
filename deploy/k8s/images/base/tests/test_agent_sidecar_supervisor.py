@@ -111,6 +111,27 @@ class Supervisor(unittest.TestCase):
         self.assertEqual(self.starts(), [f"start home={self.home} color=$(touch {marker}) name=a b setup="])
         self.assertFalse(marker.exists())
 
+    def test_reads_quarkd_s_file_as_a_shell_would(self):
+        """quarkd writes a comment, then KEY='value' lines whose values hold no ' (crates/quarkd/src/agent_sidecar.rs):
+        the supervisor gets each value exactly, $ and double quotes included."""
+        self.write_config(
+            "# The agent sidecar's settings, from Quark Cloud. quarkd replaces this file when they change.\n"
+            "COLOR='a \"b\" $HOME=c'\n"
+            "NAME='dp_1-worker-host-1'\n"
+        )
+        self.start()
+        self.wait_for("the start", lambda: len(self.starts()) == 1)
+        self.assertEqual(
+            self.starts(), [f'start home={self.home} color=a "b" $HOME=c name=dp_1-worker-host-1 setup=']
+        )
+        out = subprocess.run(
+            ["sh", "-c", 'set -a; . "$1"; printf %s "$COLOR"', "sh", str(self.cfg)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(out.stdout, 'a "b" $HOME=c')
+
     def test_restarts_when_it_exits_with_backoff(self):
         self.write_config("EXIT_AFTER=0\n")
         self.start(AGENT_SIDECAR_BACKOFF_MAX="2")

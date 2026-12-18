@@ -346,6 +346,15 @@ async fn main() -> anyhow::Result<()> {
             .context("recording the release")?;
         tracing::info!(release = %r.id, version = %r.version, "Quark Cloud release");
     }
+    // A malformed agent sidecar setting stops the deploy here, not on a
+    // Cluster's first ask.
+    if let Some(s) = quark_control::agent_sidecar::settings()? {
+        tracing::info!(
+            settings = s.config.len(),
+            agent_env = s.agent_env.len(),
+            "agent sidecar on for Clusters"
+        );
+    }
 
     let app = Arc::new(App {
         db,

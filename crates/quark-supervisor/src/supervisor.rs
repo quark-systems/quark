@@ -106,6 +106,8 @@ pub struct Config {
     /// parked: stopped, its worktree kept, and woken with its conversation
     /// resumed when it is next sent a message. `None` never parks.
     pub park_after: Option<Duration>,
+    /// Variables the deployment gives every worker, read at each launch.
+    pub deployment_env: crate::launch::DeploymentEnv,
 }
 
 impl Config {
@@ -129,6 +131,7 @@ impl Config {
             harness_defaults: None,
             consents: None,
             park_after: Some(PARK_AFTER),
+            deployment_env: Default::default(),
         }
     }
 }
@@ -792,6 +795,7 @@ impl Supervisor {
             note,
             steers: &steers,
             extra_env: &env,
+            deployment_env: &self.config.deployment_env.get(),
             urls: urls.as_ref().or(self.config.worker_urls.as_ref()),
             resume,
         })?;

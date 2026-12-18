@@ -200,6 +200,10 @@ pub fn router(app: Arc<App>) -> Router {
             get(crate::telemetry::core_telemetry),
         )
         .route(
+            "/v1/data-planes/{dp}/agent-sidecar",
+            get(crate::agent_sidecar::core_agent_sidecar),
+        )
+        .route(
             "/v1/data-planes/{dp}/agent-policies",
             get(core_agent_policies),
         )
