@@ -18,9 +18,10 @@ repo, say). DIR holds:
   backend.hcl       where Terraform keeps state (backend.hcl.example)
   telemetry.env     optional: POSTHOG_KEY=<PostHog project key> and POSTHOG_HOST=<host> (default PostHog's US
                     cloud). Without a key, Quark Cloud and its runtimes collect no telemetry and show none of it.
-  agent-sidecar.env optional: an agent sidecar binary to bake into the workspace image (images/README.md, "Agent
-                    sidecar"): AGENT_SIDECAR_URL_ARM64 and AGENT_SIDECAR_SHA256_ARM64 (what this script builds), and
-                    the same two with _AMD64. Without them no sidecar is installed.
+  agent-sidecar.env optional: an agent sidecar binary to add to the workspace image (images/README.md, "Agent
+                    sidecar"): AGENT_SIDECAR_URL_ARM64 and AGENT_SIDECAR_SHA256_ARM64 (the cluster's architecture), and
+                    the same two with _AMD64. images() appends it as one more layer on the published image, in ECR
+                    only. Without them no sidecar is installed.
 
 Commands, in the order `up` runs them:
   state-bucket  create the versioned, encrypted, private S3 bucket backend.hcl names (once)
@@ -33,9 +34,12 @@ Commands, in the order `up` runs them:
   substrate     mirror the pinned Substrate images and gVisor assets, bootstrap its database, install it
   cloud-db      Quark Cloud's database and login on the shared RDS
   github-app    store Quark Cloud's GitHub App (sign-in and cores' repo tokens) in Secrets Manager, from files
-  images        build (linux/arm64) and push workspace-gateway, github-credential-provider, quark-control and the
-                workspace image the Cluster templates run, each once per source state
-  deploy        workspace-gateway, github-credential-provider, the WorkerPool and Cluster templates (k8s/eks/platform),
+  images        check and mirror into ECR the images CI published and signed for HEAD (workspace-gateway,
+                github-credential-provider, quark-control and the workspace image the Cluster templates run); see
+                "Images" below. Waits while CI is still building them.
+  image-policy  sigstore policy-controller and the policies that make the cluster refuse unsigned Quark pods
+  deploy        images and image-policy, then workspace-gateway, github-credential-provider, the WorkerPool and Cluster
+                templates (k8s/eks/platform),
                 then Quark Cloud (k8s/eks/cloud), as a Quark Cloud release (below). Only from a clean checkout of a
                 commit on origin/main; --hotfix allows a commit that isn't on main (marked hotfix), never uncommitted
                 changes.
@@ -46,20 +50,31 @@ id, 2026.12.17.1 (UTC date, then a counter), its build (crates/quark-build), com
 merged since the release before. It is kept in the ConfigMap quark-cloud/quark-cloud-release and handed to
 quark-control (QUARK_CONTROL_RELEASE), which records every release and serves them at /v1/releases.
 
-Needs terraform, kubectl, helm, docker (buildx), go, jq, yq, crane, just, aws and the session-manager-plugin.
+Images: built only by CI (.github/workflows/images.yml) in the public repo, never here, and the same for every
+deployment: a deployment's own settings reach Quark at run time. For each commit CI publishes
+ghcr.io/<QUARK_IMAGE_REPO>/<name>:sha-<commit> (multi-arch), scans it with Trivy, signs it with cosign (keyless,
+GitHub OIDC) and attests its build provenance and SBOM. Deploys pull those digests, check the signature, and mirror
+them into ECR. QUARK_IMAGE_REPO (default quark-systems/quark) names another repo's images, for a fork. A --hotfix
+deploy also takes images built on a hotfix/* branch. See docs/images-supply-chain.md.
+
+Needs terraform, kubectl, helm, docker, go, jq, yq, crane, cosign (3.x), just, aws and the session-manager-plugin.
 """
 
 import argparse
 import base64
 import contextlib
+import hashlib
 import importlib.util
+import io
 import json
 import os
 import re
 import secrets
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import urllib.request
 import zlib
 from pathlib import Path
@@ -81,15 +96,12 @@ _spec.loader.exec_module(kind)  # shared helpers: source hashes, Quark source st
 KARPENTER_VERSION = "1.15.3"  # supports Kubernetes 1.37 (karpenter.sh compatibility matrix)
 LBC_VERSION = "3.6.3"  # = edge.just
 ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
+POLICY_CONTROLLER_CHART = "0.10.8"  # sigstore/helm-charts policy-controller (app 0.13.1)
 ACTORS_PER_WORKER = 7  # 112 GiB over 6 GiB cores and 24 GiB worker hosts, about 15 GiB each (workerpool.yaml)
 CLUSTER_TEMPLATES = (
     "base",
     *kind.CLUSTER_TEMPLATES,
 )  # base: the gateway won't start without its default persona
-SERVICES = {  # ECR repo -> build context (each has a Containerfile)
-    "platform/workspace-gateway": "services/workspace-gateway",
-    "platform/github-credential-provider": "services/github-credential-provider",
-}
 ARCH = "arm64"  # Graviton system and worker nodes (main.tf, karpenter.yaml)
 
 
@@ -404,10 +416,37 @@ def github_app(inst: Instance, a: argparse.Namespace) -> None:
     sm_put(inst, f"{inst.cluster}/quark-cloud/github-app", json.dumps(value), "Quark Cloud's GitHub App")
 
 
-# ---- Images (linux/arm64, ECR; tags are immutable, so each is pushed once)
+# ---- Images: published by CI (.github/workflows/images.yml), verified here, mirrored into ECR (linux/arm64 nodes)
+#
+# Nothing is built on the operator's machine. For the commit being deployed, CI publishes each image as
+# ghcr.io/<IMAGE_REPO>/<name>:sha-<commit>, a multi-arch index, signed keylessly by that workflow on main, a v* tag or
+# a hotfix/* branch. This checks the signature, then copies the index by digest into the cluster's ECR (atelet pulls
+# actor images from ECR, and ECR keeps a deployment independent of GHCR). The cluster checks the same signature again
+# when it starts a pod (image_policy).
+
+# The GitHub repo whose CI publishes the images.
+IMAGE_REPO = os.environ.get("QUARK_IMAGE_REPO", "quark-systems/quark")
+GHCR = f"ghcr.io/{IMAGE_REPO}"
+PUBLISHED = {  # ECR repo -> image CI publishes
+    "platform/workspace-gateway": "workspace-gateway",
+    "platform/github-credential-provider": "github-credential-provider",
+    "quark-cloud/quark-control": "quark-control",
+    "workspace/base": "workspace",
+}
+OIDC_ISSUER = "https://token.actions.githubusercontent.com"
+IMAGES_WAIT = 3 * 3600  # seconds to wait for CI to publish a commit's images
+
+
+def signer(hotfix: bool = True) -> str:
+    """The signing identity a deployable image carries (a regexp over the Fulcio certificate's subject): the images
+    workflow of IMAGE_REPO, run on main or a v* tag, and for a hotfix on a hotfix/* branch too."""
+    refs = "heads/main|heads/hotfix/.+|tags/v.+" if hotfix else "heads/main|tags/v.+"
+    repo = re.escape(IMAGE_REPO)
+    return rf"^https://github\.com/{repo}/\.github/workflows/images\.yml@refs/({refs})$"
 
 
 def ecr_login(inst: Instance) -> str:
+    """docker (and crane, which reads docker's credentials) signed in to the cluster's ECR."""
     registry = inst.out()["ecr_registry"]
     pw = inst.session.client("ecr").get_authorization_token()["authorizationData"][0]["authorizationToken"]
     run(["docker", "login", "--username", "AWS", "--password-stdin", registry],
@@ -425,39 +464,149 @@ def ecr_digest(inst: Instance, repo: str, tag: str) -> str | None:
         return None
 
 
-def buildx(args: list[str], cwd: Path | None = None) -> None:
-    run(["docker", "buildx", "build", "--platform", f"linux/{ARCH}", "--build-arg", f"TARGETARCH={ARCH}", "--push",
-         *args], cwd=cwd)  # fmt: skip
+def published_digest(name: str, commit: str) -> str | None:
+    code, text = kind.out(["crane", "digest", f"{GHCR}/{name}:sha-{commit}"])
+    return text.strip() if code == 0 else None
 
 
-def images(inst: Instance) -> dict[str, str]:
-    """repo -> digest-pinned image, building and pushing what ECR doesn't have yet."""
+def image_runs(commit: str) -> list[dict]:
+    """The images workflow's runs for commit (GitHub's public API; no token needed for a public repo)."""
+    url = f"https://api.github.com/repos/{IMAGE_REPO}/actions/workflows/images.yml/runs?head_sha={commit}&per_page=20"
+    req = urllib.request.Request(
+        url, headers={"Accept": "application/vnd.github+json", "User-Agent": "quark-eks"}
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.load(r).get("workflow_runs", [])
+    except OSError as e:
+        console.print(f"[yellow]couldn't read the images workflow's runs ({e}); waiting anyway[/]")
+        return [{"status": "unknown"}]
+
+
+def wait_for_published(commit: str) -> dict[str, str]:
+    """name -> ghcr.io digest ref of every image CI published for commit, waiting while its run is still going."""
+    deadline = time.monotonic() + IMAGES_WAIT
+    told = False
+    while True:
+        found = {n: published_digest(n, commit) for n in PUBLISHED.values()}
+        if all(found.values()):
+            return {n: f"{GHCR}/{n}@{d}" for n, d in found.items()}
+        missing = ", ".join(n for n, d in found.items() if not d)
+        runs = image_runs(commit)
+        page = f"https://github.com/{IMAGE_REPO}/actions/workflows/images.yml"
+        if not runs:
+            sys.exit(f"no published images for {commit[:12]} ({missing}) and no images run for it: run the Images "
+                     f"workflow on its branch ({page}), or deploy a commit CI has published")  # fmt: skip
+        if all(r.get("status") == "completed" for r in runs):
+            sys.exit(
+                f"the images run for {commit[:12]} finished without publishing {missing}: {runs[0].get('html_url', page)}"
+            )
+        if time.monotonic() > deadline:
+            sys.exit(f"gave up waiting for CI to publish {missing} for {commit[:12]}: {page}")
+        if not told:
+            console.print(
+                f"waiting for CI to publish {missing} for {commit[:12]} ({runs[0].get('html_url', page)})"
+            )
+            told = True
+        time.sleep(60)
+
+
+def verify_signature(ref: str, hotfix: bool) -> None:
+    """Refuses an image the images workflow didn't sign (cosign, keyless; checked against Sigstore's public log)."""
+    r = subprocess.run(["cosign", "verify", "--new-bundle-format=false", "--certificate-oidc-issuer", OIDC_ISSUER,
+                        "--certificate-identity-regexp", signer(hotfix), ref],
+                       text=True, capture_output=True, check=False)  # fmt: skip
+    if r.returncode != 0:
+        sys.exit(f"{ref} isn't signed by {IMAGE_REPO}'s images workflow: not deploying it\n{r.stderr.strip()}")
+    console.print(f"[green]signed[/] by {IMAGE_REPO}'s images workflow: {ref}")
+
+
+def sidecar_layer(url: str, sha256: str, dest: Path) -> Path:
+    """A one-file image layer holding the agent sidecar at /usr/local/bin/agent-sidecar (what the Containerfile's
+    build args install), downloaded from url and checked against sha256."""
+    with urllib.request.urlopen(url, timeout=300) as r:
+        data = r.read()
+    if hashlib.sha256(data).hexdigest() != sha256.lower():
+        sys.exit(f"agent sidecar {url}: sha256 is {hashlib.sha256(data).hexdigest()}, not {sha256}")
+    layer = dest / "agent-sidecar.tar"
+    with tarfile.open(layer, "w") as tar:
+        for d in ("usr", "usr/local", "usr/local/bin"):
+            info = tarfile.TarInfo(d)
+            info.type, info.mode = tarfile.DIRTYPE, 0o755
+            tar.addfile(info)
+        info = tarfile.TarInfo("usr/local/bin/agent-sidecar")
+        info.size, info.mode = len(data), 0o755
+        tar.addfile(info, io.BytesIO(data))
+    return layer
+
+
+def images(inst: Instance, hotfix: bool = False) -> dict[str, str]:
+    """ECR repo -> digest-pinned image: CI's signed images for HEAD, mirrored into ECR once each (ECR tags are
+    immutable). With an agent sidecar, the workspace image gets one more layer holding it."""
+    commit = git("rev-parse", "HEAD")
+    published = wait_for_published(commit)
+    for ref in published.values():
+        verify_signature(ref, hotfix)
     registry = ecr_login(inst)
     pinned: dict[str, str] = {}
 
-    def ensure(repo: str, tag: str, build) -> None:
+    def ensure(repo: str, tag: str, push) -> None:
         if not (digest := ecr_digest(inst, repo, tag)):
-            build(f"{registry}/{repo}:{tag}")
+            push(f"{registry}/{repo}:{tag}")
             digest = ecr_digest(inst, repo, tag) or sys.exit(f"{repo}:{tag} missing from ECR after the push")
         pinned[repo] = f"{registry}/{repo}@{digest}"
 
-    for repo, src in SERVICES.items():
-        ensure(repo, f"{kind.source_tag(src)}-{ARCH}",
-               lambda ref, src=src: buildx(["-f", f"{src}/Containerfile", "-t", ref, src], cwd=ROOT))  # fmt: skip
-    commit, quark_tag = kind.quark_source()
-    version = kind.image_version(kind.CONTAINERFILE.read_text())
-    # The sidecar is part of the image, and ECR tags are immutable: another sidecar needs another tag.
-    sidecar = agent_sidecar_args(inst)
-    sidecar_tag = f"-sc{zlib.crc32(' '.join(sidecar).encode()):08x}" if sidecar else ""
-    with tempfile.TemporaryDirectory(prefix="quark-src-") as staged:
-        kind.stage_quark_source(Path(staged))
-        ensure("quark-cloud/quark-control", f"{quark_tag}-{ARCH}",
-               lambda ref: buildx(["-f", f"{staged}/deploy/aws/control/Dockerfile", "-t", ref, staged]))  # fmt: skip
-        ensure("workspace/base", f"{version}-quark-{quark_tag}-{kind.source_tag('images/base')}{sidecar_tag}-{ARCH}",
-               lambda ref: buildx(["--target", "base", "--build-context", f"quark-src={staged}",
-                                   "--build-arg", f"QUARK_COMMIT={commit}", "--build-arg", "QUARK_REF=checkout", *sidecar,
-                                   "-f", str(kind.CONTAINERFILE), "-t", ref, str(kind.CONTAINERFILE.parent)]))  # fmt: skip
+    sidecar = agent_sidecar(inst)
+    for repo, name in PUBLISHED.items():
+        src = published[name]
+        tag = f"sha-{commit}-{src.rsplit(':', 1)[1][:12]}"  # a rebuild of the same commit is another digest
+        if repo == "workspace/base" and sidecar:
+            url, sha = (
+                sidecar[f"AGENT_SIDECAR_URL_{ARCH.upper()}"],
+                sidecar[f"AGENT_SIDECAR_SHA256_{ARCH.upper()}"],
+            )
+
+            def overlay(ref: str, src=src, url=url, sha=sha) -> None:
+                with tempfile.TemporaryDirectory(prefix="quark-sidecar-") as d:
+                    run(["crane", "append", "--platform", f"linux/{ARCH}", "-b", src,
+                         "-f", str(sidecar_layer(url, sha, Path(d))), "-t", ref])  # fmt: skip
+
+            ensure(repo, f"{tag}-sc{zlib.crc32(f'{url} {sha}'.encode()):08x}-{ARCH}", overlay)
+        else:
+            ensure(repo, tag, lambda ref, src=src: run(["crane", "copy", src, ref]))
     return pinned
+
+
+def image_policy(inst: Instance) -> None:
+    """The cluster checks every quark-control, workspace-gateway and github-credential-provider pod's image for the
+    images workflow's signature (sigstore policy-controller, k8s/eks/image-policy.yaml), in the namespaces labelled
+    policy.sigstore.dev/include. Actor images (the workspace) aren't pods: images() checks them before they are
+    mirrored, and only eks.py hands them to the gateway."""
+    run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "policy-controller", "policy-controller",
+         "--repo", "https://sigstore.github.io/helm-charts", "--version", POLICY_CONTROLLER_CHART,
+         "-n", "cosign-system", "--create-namespace", "--wait",
+         # Pods whose images no policy names (other platform pods in the labelled namespaces) are only warned about.
+         "--set-string", "webhook.configData.no-match-policy=warn"])  # fmt: skip
+    registry = inst.out()["ecr_registry"]
+    docs = []
+    for repo, name in PUBLISHED.items():
+        if repo == "workspace/base":
+            continue
+        docs.append({
+            "apiVersion": "policy.sigstore.dev/v1beta1", "kind": "ClusterImagePolicy",
+            "metadata": {"name": f"quark-{name}"},
+            "spec": {
+                "images": [{"glob": f"{registry}/{repo}**"}],
+                "authorities": [{
+                    "keyless": {"url": "https://fulcio.sigstore.dev",
+                                "identities": [{"issuer": OIDC_ISSUER, "subjectRegExp": signer(True)}]},
+                    "ctlog": {"url": "https://rekor.sigstore.dev"},
+                    # The mirror in ECR has the same digest; its signature stays beside the original on GHCR.
+                    "source": [{"oci": f"{GHCR}/{name}"}],
+                }],
+            },
+        })  # fmt: skip
+    apply_docs(inst, docs)
 
 
 def templates(image: str) -> dict[str, dict]:
@@ -520,9 +669,10 @@ def telemetry_env(inst: Instance) -> dict[str, str]:
 SIDECAR_KEYS = tuple(f"AGENT_SIDECAR_{k}_{a}" for a in ("ARM64", "AMD64") for k in ("URL", "SHA256"))
 
 
-def agent_sidecar_args(inst: Instance) -> list[str]:
-    """`--build-arg` words for the optional agent sidecar, from the instance's agent-sidecar.env. Empty (no sidecar in
-    the image) when the file is absent or sets nothing; each architecture needs both its URL and its sha256."""
+def agent_sidecar(inst: Instance) -> dict[str, str]:
+    """The optional agent sidecar from the instance's agent-sidecar.env: its URL and sha256 per architecture. Empty
+    (no sidecar in the image) when the file is absent or sets nothing; each architecture needs both. images() adds
+    the ARCH one to the workspace image as a layer of its own."""
     found = instance_env(inst, "agent-sidecar.env")
     if unknown := sorted(set(found) - set(SIDECAR_KEYS)):
         sys.exit(
@@ -534,7 +684,11 @@ def agent_sidecar_args(inst: Instance) -> list[str]:
             sys.exit(
                 f"{inst.dir / 'agent-sidecar.env'}: set both AGENT_SIDECAR_URL_{arch} and AGENT_SIDECAR_SHA256_{arch}, or neither"
             )
-    return [a for k in SIDECAR_KEYS if k in found for a in ("--build-arg", f"{k}={found[k]}")]
+    if found and f"AGENT_SIDECAR_URL_{ARCH.upper()}" not in found:
+        sys.exit(
+            f"{inst.dir / 'agent-sidecar.env'}: the cluster runs linux/{ARCH}; set AGENT_SIDECAR_URL_{ARCH.upper()}"
+        )
+    return found
 
 
 def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
@@ -542,10 +696,19 @@ def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
             "metadata": {"name": name, "namespace": namespace}, "stringData": data}  # fmt: skip
 
 
+def verified_namespaces(docs: list[dict]) -> list[dict]:
+    """Labels the namespaces Quark's own pods run in for the cluster's signature check (image_policy)."""
+    for d in docs:
+        if d["kind"] == "Namespace" and d["metadata"]["name"] in ("agent-system", "quark-cloud"):
+            d["metadata"].setdefault("labels", {})["policy.sigstore.dev/include"] = "true"
+    return docs
+
+
 def deploy(inst: Instance, hotfix: bool = False) -> None:
     hotfix = release_guard(hotfix)
     o = inst.out()
-    pinned = images(inst)
+    pinned = images(inst, hotfix)
+    image_policy(inst)
     rel = release(inst, pinned, hotfix)
     app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
         "no GitHub App yet: run `github-app` first"
@@ -573,7 +736,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
                capture=True)  # fmt: skip
     for k in ("WORKSPACE_GATEWAY_IMAGE", "GITHUB_PROVIDER_IMAGE"):
         text = text.replace(k, values.pop(k))
-    docs = [d for d in yaml.safe_load_all(fill(text, values)) if d]
+    docs = verified_namespaces([d for d in yaml.safe_load_all(fill(text, values)) if d])
     manifests = next(
         d
         for d in docs
@@ -625,7 +788,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
         "EKS_ADMINS": inst.admins,
         "EKS_RELEASE_ID": rel["id"],
     })  # fmt: skip
-    docs = [d for d in yaml.safe_load_all(text) if d]
+    docs = verified_namespaces([d for d in yaml.safe_load_all(text) if d])
     apply_docs(inst, [d for d in docs if d["kind"] == "Namespace"])
     apply_docs(inst, [
         secret("quark-cloud", "quark-cloud", {
@@ -750,9 +913,9 @@ def main() -> int:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("state-bucket", "init", "plan", "apply", "kubeconfig", "karpenter", "edge", "substrate", "cloud-db",
-                 "images", "deploy", "up"):  # fmt: skip
+                 "images", "image-policy", "deploy", "up"):  # fmt: skip
         sp = sub.add_parser(name)
-        if name in ("deploy", "up"):
+        if name in ("images", "deploy", "up"):
             sp.add_argument("--hotfix", action="store_true", help="deploy a commit that isn't on origin/main")
     gh = sub.add_parser("github-app", help="store Quark Cloud's GitHub App, from files")
     gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
@@ -763,7 +926,7 @@ def main() -> int:
     commands = {
         "state-bucket": state_bucket, "init": tf_init, "plan": tf_plan, "apply": tf_apply, "kubeconfig": kubeconfig,
         "karpenter": karpenter, "edge": edge, "substrate": substrate, "cloud-db": cloud_db,
-        "images": lambda i: console.print(images(i)),
+        "images": lambda i: console.print(images(i, a.hotfix)), "image-policy": image_policy,
         "deploy": lambda i: deploy(i, a.hotfix), "up": lambda i: up(i, a.hotfix),
     }  # fmt: skip
     if a.cmd == "github-app":
