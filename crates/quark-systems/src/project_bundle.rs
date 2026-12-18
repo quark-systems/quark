@@ -1,0 +1,100 @@
+//! Project bundles: one Project, or the parts of one, packed so another
+//! Quark (Local or a Quark Cluster) can import it (quark#614).
+//!
+//! A bundle is a gzipped tar of this layout:
+//!
+//! ```text
+//! manifest.json                     BundleManifest: format, source, each target with counts and hashes
+//! targets/<dir>/project.json        BundleProject: settings, repos, agent config
+//! targets/<dir>/project.git         git bundle of the Project repo (instructions, dispatch rules, memory/, library/)
+//! targets/<dir>/lfs/<oid>           Git LFS objects the Project repo points to
+//! targets/<dir>/issues.jsonl        Beads issues as `bd export` writes them (labels, dependencies, comments)
+//! targets/<dir>/memories.jsonl      Beads memories, the `"_type":"memory"` lines of the same export
+//! targets/<dir>/decisions.jsonl     Decisions, open and answered, one per line
+//! targets/<dir>/memory-proposals.jsonl  Memory proposals still waiting for review
+//! ```
+//!
+//! Sign-ins, API keys and tokens are never in a bundle.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
+
+use crate::{AgentConfig, DeliveryPolicy, DispatchPreset, MergeTargets, RepoSource};
+
+/// The `format` of every bundle this version writes.
+pub const BUNDLE_FORMAT: &str = "quark.project.v1";
+
+/// `manifest.json`: what a bundle holds and where it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct BundleManifest {
+    /// Always [`BUNDLE_FORMAT`] for this version.
+    pub format: String,
+    /// When the bundle was written (RFC 3339 UTC).
+    pub exported_at: String,
+    pub source: BundleSource,
+    /// One entry per Project the bundle makes. An export of a whole Project
+    /// has one.
+    pub targets: Vec<BundleTarget>,
+}
+
+/// The Project a bundle was taken from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BundleSource {
+    pub project_id: String,
+    pub project_name: String,
+    /// The quarkd version that wrote the bundle.
+    pub quarkd_version: String,
+}
+
+/// One Project the bundle makes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct BundleTarget {
+    /// The new Project's name.
+    pub name: String,
+    /// Its directory under `targets/`.
+    pub dir: String,
+    /// The Project repo's `main` at export time; absent when the Project has
+    /// no Project repo yet.
+    pub project_repo_head: Option<String>,
+    pub counts: BundleCounts,
+    /// SHA-256 (hex) of each file under the target's directory, by path
+    /// relative to it. Empty in a dry run.
+    #[serde(default)]
+    pub files: BTreeMap<String, String>,
+}
+
+/// How much of each kind a target holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BundleCounts {
+    pub issues: usize,
+    pub open_issues: usize,
+    pub memories: usize,
+    pub decisions: usize,
+    pub open_decisions: usize,
+    pub memory_proposals: usize,
+    /// Library artifacts in the Project repo.
+    pub artifacts: usize,
+    pub lfs_objects: usize,
+}
+
+/// `project.json`: the Project's own settings, without its id, paths or
+/// anything that only holds on the machine it came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct BundleProject {
+    pub name: String,
+    pub goal: Option<String>,
+    pub repos: Vec<RepoSource>,
+    pub agent_config: Option<AgentConfig>,
+    pub dispatch_preset: Option<DispatchPreset>,
+    pub delivery: Option<DeliveryPolicy>,
+    #[serde(default)]
+    pub standing_approval: bool,
+    #[serde(default)]
+    pub merge_targets: MergeTargets,
+    #[serde(default)]
+    pub icon: Option<String>,
+    #[serde(default)]
+    pub icon_color: Option<String>,
+}
