@@ -118,6 +118,11 @@ export WORKSPACE_EDITOR_ACTIVITY
 # Pairing endpoint for workspace-gateway on :8081, including the activity probe.
 /usr/local/bin/workspace-pairing &
 /usr/local/bin/workspace-web &
+# The optional agent sidecar (images/README.md, "Agent sidecar"), beside the agents in a Quark Cluster's core and worker
+# hosts only. Its supervisor is a background process that waits for quarkd's config file, so it blocks nothing, and
+# it exits at once when no sidecar is installed. Started before the core waits for core.env: the sidecar does not get
+# the core's settings in its environment.
+case "${QUARK_ROLE:-}" in core | worker) /usr/local/bin/agent-sidecar-supervisor & ;; esac
 if [ "${QUARK_ROLE:-}" = core ]; then
   # A Quark Cluster's core (template quark-core). Only Quark runs: VSCodium and T3 would bypass the core's role
   # checks. It waits for the settings workspace-gateway pushes over workspace-pairing (/core-config) on provisioning

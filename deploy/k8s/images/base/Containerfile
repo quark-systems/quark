@@ -222,7 +222,7 @@ RUN git lfs install --system --skip-repo \
       /usr/share/workspace/seed/kiro-cli.json /usr/share/workspace/seed/kiro-agent-quark8s.json \
       /usr/share/workspace/seed/t3-settings.json \
  && chmod 0755 /usr/local/bin/workspace-entrypoint /usr/local/bin/workspace-pairing /usr/local/bin/workspace-versions \
-      /usr/local/bin/workspace-motd /usr/local/bin/kiro-cli
+      /usr/local/bin/workspace-motd /usr/local/bin/kiro-cli /usr/local/bin/agent-sidecar-supervisor
 
 # ---- Runtime environment ----------------------------------------------------
 # mise: tools baked at build time live in /opt/mise/installs and are exposed to
@@ -413,6 +413,28 @@ RUN without-trust-env env OFFICECLI_SKIP_BINARY_DOWNLOAD=1 npm install -g --no-f
  && rm -rf "$bob/node_modules/@officecli" "$bob/node_modules/.bin/officecli" \
  && ! find "$(npm root -g)" -path '*@officecli*' -print -quit | grep -q . \
  && npm cache clean --force
+
+# ---- Agent sidecar (optional) ------------------------------------------------
+# A daemon that runs beside the coding agents in a Quark Cluster's core and worker hosts (a telemetry or MCP sidecar that
+# reads their local transcripts and config, say). Nothing is installed unless a build gives both the URL and the sha256
+# of the binary for the architecture being built; all four are empty by default. The URL is fetched as is (a single
+# executable, not an archive) and checked with the sha256 given here by fetch-verified.sh (a one-line sums file in place
+# of the committed sha256sums.txt, which only covers what this repo pins). It installs as /usr/local/bin/agent-sidecar;
+# workspace-entrypoint starts agent-sidecar-supervisor, which runs it once quarkd has written its config file.
+# scripts/eks.py passes these from the instance's agent-sidecar.env. See images/README.md, "Agent sidecar".
+ARG AGENT_SIDECAR_URL_AMD64=
+ARG AGENT_SIDECAR_SHA256_AMD64=
+ARG AGENT_SIDECAR_URL_ARM64=
+ARG AGENT_SIDECAR_SHA256_ARM64=
+RUN --mount=type=bind,source=scripts,target=/scripts \
+    if [ "${TARGETARCH}" = arm64 ]; then url=${AGENT_SIDECAR_URL_ARM64}; sha=${AGENT_SIDECAR_SHA256_ARM64}; \
+    else url=${AGENT_SIDECAR_URL_AMD64}; sha=${AGENT_SIDECAR_SHA256_AMD64}; fi; \
+    if [ -z "$url" ] && [ -z "$sha" ]; then exit 0; fi; \
+    if [ -z "$url" ] || [ -z "$sha" ]; then echo "agent sidecar: set both the URL and the sha256 for ${TARGETARCH}, or neither" >&2; exit 1; fi; \
+    d=$(mktemp -d) && printf '%s  %s\n' "$sha" "$url" >"$d/sums" \
+ && SHA256SUMS="$d/sums" without-trust-env /scripts/fetch-verified.sh "$url" "$d/agent-sidecar" \
+ && install -m 0755 "$d/agent-sidecar" /usr/local/bin/agent-sidecar \
+ && rm -rf "$d"
 
 # ---- /versions.txt (last layer: what is actually installed) ----------------
 ARG IMAGE_VERSION

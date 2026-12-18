@@ -1,0 +1,126 @@
+#!/bin/bash
+# Supervises the optional agent sidecar: a per-runtime daemon that runs beside the coding agents (a telemetry or MCP
+# sidecar that reads their local transcripts and config, say). workspace-entrypoint starts this in the background in
+# core and worker-host actors; it never blocks anything, and with no sidecar installed it exits at once.
+#
+#   binary   $AGENT_SIDECAR_BIN, default /usr/local/bin/agent-sidecar. The Containerfile installs it only when its
+#            AGENT_SIDECAR_URL_* / AGENT_SIDECAR_SHA256_* build args are set (images/README.md, "Agent sidecar").
+#   config   $AGENT_SIDECAR_CONFIG, default /tmp/quark-agent-sidecar/config.env: KEY=VALUE lines, written atomically
+#            (temp file plus rename) by quarkd. It may appear or change after boot, and is absent after a cold boot
+#            (/tmp is tmpfs) until quarkd writes it again. Until it exists nothing runs.
+#
+# Config format: one KEY=VALUE per line; blank lines and lines starting with # are skipped; an optional leading
+# `export `; one pair of matching single or double quotes around the value is removed; no other escaping or expansion
+# (the file is parsed, never sourced). A line that is not a valid KEY=VALUE is ignored. Every key reaches the sidecar
+# (and the setup command) as an environment variable. The supervisor itself reads:
+#
+#   AGENT_SIDECAR_SETUP_COMMAND   optional command line, run once per HOME with `bash -c` before the first start, in
+#                                 the sidecar's environment, as the same user and HOME. "Once" is a marker file,
+#                                 $HOME/.local/state/workspace/agent-sidecar-setup, written when it exits 0; a failure
+#                                 (or the 5 minute limit) is retried before the next start. It runs after
+#                                 workspace-entrypoint has seeded Claude, Kiro, Bob, Pi and T3 settings, and those
+#                                 seeds merge into existing files (existing values win), so neither side replaces the
+#                                 other's entries. The command must itself merge into files it shares with the agents
+#                                 (~/.claude.json mcpServers, ~/.kiro/settings, ~/.bob/settings) rather than rewrite them.
+#
+# Behaviour: the sidecar runs as the user running this script (the workspace user, UID 1000) with its HOME. It
+# restarts when it exits, after 1 s, doubling to a limit of 60 s; a run of 60 s or more resets the delay. It
+# restarts at once, with the new settings, when the config file's content changes; a config file that disappears
+# leaves it running. A memory snapshot keeps this process, its child and /tmp; after a cold boot the entrypoint
+# starts this again and it waits for the config file.
+#
+# For tests: AGENT_SIDECAR_POLL (seconds between checks, default 2), AGENT_SIDECAR_BACKOFF_MAX (default 60),
+# AGENT_SIDECAR_STABLE (seconds a run must last to reset the delay, default 60) and AGENT_SIDECAR_STOP_GRACE
+# (seconds between TERM and KILL, default 10).
+set -u
+
+bin=${AGENT_SIDECAR_BIN:-/usr/local/bin/agent-sidecar}
+cfg=${AGENT_SIDECAR_CONFIG:-/tmp/quark-agent-sidecar/config.env}
+poll=${AGENT_SIDECAR_POLL:-2}
+backoff_max=${AGENT_SIDECAR_BACKOFF_MAX:-60}
+stable=${AGENT_SIDECAR_STABLE:-60}
+grace=${AGENT_SIDECAR_STOP_GRACE:-10}
+marker="$HOME/.local/state/workspace/agent-sidecar-setup"
+
+log() { echo "agent-sidecar: $*" >&2; }
+
+[ -x "$bin" ] || exit 0
+
+# Fills `assigns` (KEY=VALUE words for env(1)) and `setup` from the config file.
+assigns=()
+setup=
+load_config() {
+  local line key val
+  assigns=()
+  setup=
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    [[ $line =~ ^[[:space:]]*(export[[:space:]]+)?([A-Za-z_][A-Za-z0-9_]*)=(.*)$ ]] || continue
+    key=${BASH_REMATCH[2]}
+    val=${BASH_REMATCH[3]}
+    if [[ $val =~ ^\"(.*)\"$ ]] || [[ $val =~ ^\'(.*)\'$ ]]; then val=${BASH_REMATCH[1]}; fi
+    assigns+=("$key=$val")
+    [ "$key" = AGENT_SIDECAR_SETUP_COMMAND ] && setup=$val
+  done <"$cfg"
+}
+
+# A hash of the config file's content, or nothing while it is absent.
+config_sig() { sha256sum <"$cfg" 2>/dev/null; }
+
+run_setup() {
+  [ -n "$setup" ] && [ ! -e "$marker" ] || return 0
+  log "running the setup command"
+  if env "${assigns[@]}" timeout 300 bash -c "$setup"; then
+    mkdir -p "$(dirname "$marker")" && touch "$marker"
+  else
+    log "the setup command failed; it runs again before the next start"
+  fi
+}
+
+pid=
+stop_child() {
+  [ -n "$pid" ] || return 0
+  kill "$pid" 2>/dev/null
+  for _ in $(seq $((grace * 10))); do
+    kill -0 "$pid" 2>/dev/null || break
+    sleep 0.1
+  done
+  kill -9 "$pid" 2>/dev/null
+  wait "$pid" 2>/dev/null
+  pid=
+}
+trap 'stop_child; exit 0' TERM INT
+
+delay=1
+while :; do
+  until [ -r "$cfg" ]; do sleep "$poll"; done
+  sig=$(config_sig)
+  load_config
+  run_setup
+  env "${assigns[@]}" "$bin" &
+  pid=$!
+  started=$SECONDS
+  log "started $bin (pid $pid)"
+  changed=
+  while kill -0 "$pid" 2>/dev/null; do
+    sleep "$poll"
+    new=$(config_sig)
+    if [ -n "$new" ] && [ "$new" != "$sig" ]; then
+      changed=1
+      break
+    fi
+  done
+  if [ -n "$changed" ]; then
+    log "the config changed; restarting"
+    stop_child
+    delay=1
+    continue
+  fi
+  wait "$pid"
+  rc=$?
+  pid=
+  if [ $((SECONDS - started)) -ge "$stable" ]; then delay=1; fi
+  log "exited with status $rc; restarting in ${delay}s"
+  sleep "$delay"
+  delay=$((delay * 2 > backoff_max ? backoff_max : delay * 2))
+done
