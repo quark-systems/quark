@@ -53,6 +53,9 @@ const coreNodePort = 8444
 // workerRelayPort is where a worker's quark-relay accepts the gateway's connection (workspace-entrypoint, worker role).
 const workerRelayPort = 8445
 
+// workerHostSuspendTimeout bounds a worker host's suspend: its memory snapshot and the upload (about 7 minutes for 24 GiB).
+var workerHostSuspendTimeout = 30 * time.Minute
+
 // linkBootWait bounds how long a link waits for a just-woken worker's relay to listen.
 var linkBootWait = 2 * time.Minute
 
@@ -183,16 +186,26 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case action == "suspend" && r.Method == http.MethodPost:
-		c.workers.drop(ref)
-		err := c.workers.actors.Suspend(r.Context(), ref)
-		if status.Code(err) == codes.NotFound {
+		if _, err := c.workers.actors.Actor(r.Context(), ref); status.Code(err) == codes.NotFound {
 			clusterError(w, http.StatusNotFound, "not_found", "no such machine")
 			return
-		} else if err != nil && status.Code(err) != codes.FailedPrecondition { // already suspended
-			clusterError(w, http.StatusBadGateway, "suspend_failed", err.Error())
+		} else if err != nil {
+			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		c.workers.drop(ref)
+		// The suspend runs on, apart from this request: a big worker host's snapshot takes minutes, longer than the
+		// core waits, and a suspend cancelled part-way can leave the actor SUSPENDING for good. The core reads the
+		// machine's state to see it asleep.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), workerHostSuspendTimeout)
+			defer cancel()
+			err := c.workers.actors.Suspend(ctx, ref)
+			if err != nil && status.Code(err) != codes.FailedPrecondition { // already suspended
+				slog.Warn("worker host suspend failed", "atespace", ref.atespace, "actor", ref.name, "err", err)
+			}
+		}()
+		w.WriteHeader(http.StatusAccepted)
 	case action == "link" && r.Method == http.MethodPost:
 		var body struct {
 			Knock string `json:"knock"`

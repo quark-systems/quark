@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,25 @@ type fakeWorkerActors struct {
 	mu        sync.Mutex
 	actors    map[actorRef]ateapi.ActorState
 	suspended []actorRef
+	// hold, when set, makes a suspend wait for it; suspendErr is its context's error then.
+	hold       chan struct{}
+	suspendErr error
+}
+
+// suspendedCount waits a moment for a suspend, which runs apart from its request.
+func (f *fakeWorkerActors) suspendedCount(t *testing.T, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		n := len(f.suspended)
+		f.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d suspends, want %d", n, want)
+		}
+	}
 }
 
 func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor, error) {
@@ -33,10 +53,14 @@ func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor
 		Status: &ateapi.ActorStatus{State: st}}, nil
 }
 
-func (f *fakeWorkerActors) Suspend(_ context.Context, ref actorRef) error {
+func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
+	if f.hold != nil {
+		<-f.hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.suspended = append(f.suspended, ref)
+	f.suspendErr = ctx.Err()
 	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
 	return nil
 }
@@ -132,8 +156,12 @@ func TestClusterMachineLifecycle(t *testing.T) {
 		!strings.Contains(w.Body.String(), `"name":"w1"`) {
 		t.Fatalf("list: %d %s", w.Code, w.Body)
 	}
-	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", ""); w.Code != 204 || len(actors.suspended) != 1 {
-		t.Fatalf("suspend: %d %v", w.Code, actors.suspended)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("suspend: %d", w.Code)
+	}
+	actors.suspendedCount(t, 1)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/suspend", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("suspend of no such machine: %d", w.Code)
 	}
 	// Deleting the Cluster takes its worker hosts too.
 	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
@@ -239,5 +267,29 @@ func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
 	}
 	if got := strings.Join(up.calls, ","); got != "dp-abc/w-w1 "+workerTemplate+",dp-abc/core "+coreTemplate {
 		t.Fatalf("upgraded %s", got)
+	}
+}
+
+// A big worker host's snapshot outlasts the core's request: the suspend must not end with it.
+func TestAWorkerHostSuspendOutlivesItsRequest(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	ref := actorRef{"dp-abc", "w-w1"}
+	actors.actors[ref] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.hold = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "/_clusters/dp_abc/machines/w1/suspend", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("suspend: %d %s", w.Code, w.Body)
+	}
+	cancel() // the core gave up waiting, mid-snapshot
+	close(actors.hold)
+	actors.suspendedCount(t, 1)
+	actors.mu.Lock()
+	defer actors.mu.Unlock()
+	if err := actors.suspendErr; err != nil {
+		t.Fatalf("the suspend's context ended with the request: %v", err)
 	}
 }

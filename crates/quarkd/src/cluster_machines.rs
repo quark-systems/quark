@@ -78,9 +78,11 @@ fn backend_err(what: &str, e: anyhow::Error) -> CoreError {
 fn state(s: &str) -> MachineState {
     match s {
         "running" => MachineState::Running,
-        "suspended" => MachineState::Sleeping,
+        // Going to sleep: a big host's snapshot takes minutes. Waking it is
+        // fine; the gateway resumes it once the suspend is done.
+        "suspended" | "suspending" => MachineState::Sleeping,
         // Made but not yet run, or being resumed.
-        "unspecified" | "resuming" | "starting" => MachineState::Starting,
+        "unspecified" | "resuming" | "starting" | "reverting" => MachineState::Starting,
         "crashed" => MachineState::Failed,
         "deleting" => MachineState::Destroyed,
         _ => MachineState::Unknown,
@@ -222,6 +224,16 @@ mod tests {
     use std::sync::Mutex;
 
     use super::*;
+
+    #[test]
+    fn a_host_going_to_sleep_can_be_woken() {
+        // Not Unknown: the core waits for a known state and would never
+        // wake a host whose snapshot is still being written.
+        assert_eq!(state("suspending"), MachineState::Sleeping);
+        assert!(state("suspending").wakeable());
+        assert_eq!(state("reverting"), MachineState::Starting);
+        assert_eq!(state("crashed"), MachineState::Failed);
+    }
 
     #[derive(Default)]
     struct FakeApi {
