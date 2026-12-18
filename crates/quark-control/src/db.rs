@@ -110,6 +110,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "026_instance_settings",
         include_str!("../migrations/026_instance_settings.sql"),
     ),
+    (
+        "027_sign_in_quota",
+        include_str!("../migrations/027_sign_in_quota.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -930,6 +934,28 @@ impl Db {
             .await?
             .iter()
             .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect())
+    }
+
+    /// The latest quota reading of each of `user_id`'s own sign-ins, by
+    /// kind, from whichever of their runtimes reported last.
+    pub async fn sign_in_quota(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<std::collections::HashMap<String, serde_json::Value>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT DISTINCT ON (q.kind) q.kind, q.quota FROM runtime_sign_in_quota q
+                   JOIN data_planes d ON d.id = q.data_plane_id
+                  WHERE d.created_by = $1 AND d.status = 'active'
+                  ORDER BY q.kind, q.checked_at DESC",
+                &[&user_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
             .collect())
     }
 
@@ -2583,6 +2609,22 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(quota) = &beat.sign_in_quota {
+            tx.execute(
+                "DELETE FROM runtime_sign_in_quota WHERE data_plane_id = $1",
+                &[&id],
+            )
+            .await?;
+            for q in quota {
+                tx.execute(
+                    "INSERT INTO runtime_sign_in_quota (data_plane_id, kind, quota, checked_at)
+                     SELECT $1, $2, $3, now() FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id, kind) DO UPDATE SET quota = EXCLUDED.quota, checked_at = EXCLUDED.checked_at",
+                    &[&id, &q.kind, &q.quota],
+                )
+                .await?;
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -3298,6 +3340,18 @@ pub struct Heartbeat {
     /// too old to say.
     #[serde(default)]
     pub refused_sign_ins: Option<Vec<RefusedSignIn>>,
+    /// The latest quota readings of the owner's own sign-ins; `None` from a
+    /// core too old to say.
+    #[serde(default)]
+    pub sign_in_quota: Option<Vec<SignInQuota>>,
+}
+
+/// The latest quota reading of one of the owner's own sign-ins, as a
+/// runtime read it (quarkd's `AccountQuota`).
+#[derive(Debug, Clone, serde::Deserialize, Serialize, PartialEq)]
+pub struct SignInQuota {
+    pub kind: String,
+    pub quota: serde_json::Value,
 }
 
 /// One of the owner's own sign-ins that an agent in the runtime refused.

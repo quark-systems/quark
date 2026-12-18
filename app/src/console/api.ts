@@ -203,7 +203,9 @@ export interface Identity { provider: string; login: string | null; since: strin
 export interface SignedIn { id: string; device: string; since: string; last: string }
 /** One of the person's own agent sign-ins, kept at the Quark Cluster's edge: never the key. */
 /** `state` "broken": the vendor last refused it, so it has to be connected again. `projects`: how many of the person's projects use it. */
-export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null }
+/** `quota`: the latest reading a runtime of theirs took (quarkd's AccountQuota); absent until one reports. */
+export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null; quota?: SignInQuota | null }
+export interface SignInQuota { state: string; remaining_percent?: number | null; detail?: string | null; checked_at?: string | null }
 
 /** What an admin needs to make the role Quark assumes in their AWS account. */
 /** `own_account`: org admins may also add a role in the AWS account Quark Cloud runs in, under `role_path` with
