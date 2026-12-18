@@ -321,6 +321,10 @@ page lists every merged pull request.
 
 ### Fixed
 
+- The coordinator follows the dispatch rules as they are now. Every escalation lists the Project's current rules,
+  the classifier's leaning and, for a matched rule, its numbered candidates; `choose_profile` takes `rule` with
+  `candidate`, and names an `agent` only when the user named it. Before, coordinators picked from rules and agents
+  they remembered.
 - A worker no longer does a task's work only to have its push refused. A new task's clone on a worker host checks
   that its branch can be pushed before work starts; when GitHub refuses, the task fails at start naming the credential
   the push went out with (on Quark Cloud, the runtime owner's GitHub sign-in through Quark Cloud's App, or the org's
