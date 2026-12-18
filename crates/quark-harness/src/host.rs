@@ -220,14 +220,24 @@ pub async fn probe_version(exe: &Path, args: &[String]) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Written by a child `sh`, never through a file this process holds
+    /// open: a test running alongside that forks would inherit that write
+    /// handle, and running the script would then fail with ETXTBSY.
     fn exe(path: &Path, body: &str) {
+        use std::io::Write;
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let mut sh = std::process::Command::new("sh")
+            .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = sh.stdin.take().unwrap();
+        stdin
+            .write_all(format!("#!/bin/sh\n{body}\n").as_bytes())
+            .unwrap();
+        drop(stdin);
+        assert!(sh.wait().unwrap().success(), "writing {}", path.display());
     }
 
     #[tokio::test]

@@ -240,6 +240,18 @@ impl WorktreeProvider for GitWorktrees {
     async fn get(&self, r: &WorktreeRequest) -> Result<Worktree> {
         let id = format!("wt-{}", r.task);
         let path = self.root.join(&id);
+        // Taken again, like the clone provider: the same worktree, or, when
+        // its directory is gone, the task's branch checked out again.
+        if let Some(wt) = self.held.lock().unwrap().get(&id).cloned() {
+            if !wt.path.exists() {
+                git(&r.repo, &["worktree", "prune"]);
+                git(
+                    &r.repo,
+                    &["worktree", "add", "-q", path.to_str().unwrap(), &r.branch],
+                );
+            }
+            return Ok(wt);
+        }
         git(
             &r.repo,
             &[
