@@ -49,6 +49,8 @@ export interface Project {
   icon?: string | null;
   /** The colour that glyph is drawn in; absent is the default. */
   icon_color?: string | null;
+  /** The Project this one belongs to, such as a program office over team Projects. */
+  parent_id?: string | null;
 }
 
 /** Repos, by forge path (`owner/repo`), whose PRs may merge into any branch, not only the default (quark#373). */
@@ -131,6 +133,11 @@ export const projectsApi = {
   /** Move back: archives the copy there, brings its latest state here and runs the project here again. */
   returnProject: (id: string, token: string) =>
     req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }),
+  /** Puts the project under a parent (a program office), or takes it out with null. */
+  setProjectParent: (id: string, parentId: string | null) =>
+    req<Project>("PUT", `/v1/projects/${enc(id)}/parent`, { parent_id: parentId }),
+  /** The projects under this one, oldest first. */
+  projectChildren: (id: string) => req<Project[]>("GET", `/v1/projects/${enc(id)}/children`),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),
   unarchiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:unarchive`),
   /** Deletes the project and what Quark keeps for it; `confirmName` must be its name. */

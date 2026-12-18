@@ -680,7 +680,7 @@ async fn a_project_splits_into_two() {
          "decisions": [owner], "artifacts": [plan]},
         {"name": "Team B", "labels": ["team-b"], "artifacts": [lake], "repos": [],
          "instructions": "# Team B\n\nMove the lake.\n"}
-    ]});
+    ], "parent": "Team A"});
     // Naming something the Project lacks, or one item twice, is refused.
     let (status, _) = call(
         &from.app,
@@ -775,6 +775,8 @@ async fn a_project_splits_into_two() {
         &["show", "main:instructions.md"],
     );
     assert!(ins.contains("Move the lake."), "{ins}");
+    assert_eq!(pb.parent_id.as_deref(), Some(id_a.as_str()));
+    assert!(to.store.get_project(&id_a).unwrap().parent_id.is_none());
     let (_, links) = call(&to.app, "GET", &format!("/v1/projects/{id_a}/links"), None).await;
     let links = links.as_array().unwrap().clone();
     assert!(
@@ -1194,4 +1196,74 @@ async fn a_moved_project_moves_back_with_its_new_work() {
     )
     .await;
     assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_program_office_holds_team_projects() {
+    let h = harness();
+    let mk = |name: &'static str| {
+        let app = h.app.clone();
+        async move {
+            let (status, p) = call(
+                &app,
+                "POST",
+                "/v1/projects",
+                Some(json!({"name": name, "goal": "g"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{p}");
+            p["id"].as_str().unwrap().to_string()
+        }
+    };
+    let office = mk("Tempo").await;
+    let engine = mk("Tempo Engine").await;
+    let writes = mk("Tempo Lake Writes").await;
+    let put = |id: String, parent: Value| {
+        let app = h.app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/projects/{id}/parent"),
+                Some(json!({ "parent_id": parent })),
+            )
+            .await
+        }
+    };
+    let (status, p) = put(engine.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(p["parent_id"], office.as_str());
+    let (status, _) = put(writes.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, kids) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{office}/children"),
+        None,
+    )
+    .await;
+    let names: Vec<&str> = kids
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Tempo Engine", "Tempo Lake Writes"]);
+
+    // One level only, never itself, and the parent must exist.
+    let (status, _) = put(office.clone(), json!(engine)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(writes.clone(), json!(engine)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(office.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(writes.clone(), json!("prj_nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Out of the parent, and the parent gone clears the rest.
+    let (status, p) = put(writes.clone(), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(p["parent_id"].is_null());
+    h.store.delete_project(&office).unwrap();
+    assert!(h.store.get_project(&engine).unwrap().parent_id.is_none());
 }

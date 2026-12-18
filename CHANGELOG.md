@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Parent Projects: `PUT /v1/projects/{id}/parent` puts a Project under a program office, one level deep, and
+  `GET /v1/projects/{id}/children` lists a parent's Projects. A split's `parent` target, or `--rest` from
+  `quarkd export --split`, becomes the other targets' parent on import (quark#614).
 - Split from a folder of team plans: `quarkd export <project> --split <dir> [--rest <name>]` reads `teams/<team>/`
   (`project.yaml`, `issues.jsonl`, `memories.jsonl`, `artifacts.txt`, `instructions.md`, `first-sprint.md`); memories
   several teams share go to the `--rest` program office. A split target's `instructions` replace its

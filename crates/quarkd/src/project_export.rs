@@ -81,6 +81,7 @@ pub fn whole(project: &Project) -> SplitSpec {
             rest: true,
             ..Default::default()
         }],
+        parent: None,
     }
 }
 
@@ -429,6 +430,10 @@ pub async fn export_split(
             lfs_objects: 0,
         },
         checks,
+        parent: spec
+            .parent
+            .as_ref()
+            .map(|p| crate::project_export::target_dir_name(p)),
     };
     write_json(&root.join(MANIFEST), &manifest)?;
     Ok(manifest)
@@ -554,6 +559,13 @@ fn check_spec(project: &Project, spec: &SplitSpec) -> Result<Vec<String>, Export
             }
         }
         dirs.push(dir);
+    }
+    if let Some(p) = &spec.parent {
+        if !spec.targets.iter().any(|t| &t.name == p) {
+            return Err(ExportError::Invalid(format!(
+                "the parent {p:?} is not one of the targets"
+            )));
+        }
     }
     Ok(dirs)
 }

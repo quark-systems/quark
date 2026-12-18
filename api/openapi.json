@@ -4777,6 +4777,49 @@
         }
       }
     },
+    "/v1/projects/{id}/children": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Projects whose parent this is, oldest first.",
+        "operationId": "children",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Project"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/cloud-account": {
       "get": {
         "tags": [
@@ -7525,6 +7568,87 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/parent": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Set or clear a Project's parent.",
+        "description": "A parent may not have a parent of its own, and a Project with children\nmay not get one. On a Quark Cluster the caller must own both Projects,\nor be an admin.",
+        "operationId": "set_parent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetParent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No such parent Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the owner of both Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Deeper than one level, or the Project itself",
             "content": {
               "application/json": {
                 "schema": {
@@ -13236,6 +13360,13 @@
               "$ref": "#/components/schemas/BundleLink"
             },
             "description": "Dependencies between issues that a split put in different Projects.\nImporting records each as a link between the two Projects."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of the target the others belong to; importing makes\nit their parent Project."
           },
           "source": {
             "$ref": "#/components/schemas/BundleSource"
@@ -19769,6 +19900,13 @@
           "name": {
             "type": "string"
           },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project this one belongs to, such as a program office over team\nProjects. A child reads its parent's plan, decisions and group\nmemory, and raises cross-team decisions there. One level only."
+          },
           "project_repo_path": {
             "type": [
               "string",
@@ -21479,6 +21617,19 @@
           }
         }
       },
+      "SetParent": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/parent`.",
+        "properties": {
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The parent Project's id; null takes the Project out of its parent."
+          }
+        }
+      },
       "SetProjectPersona": {
         "type": "object",
         "description": "Choose a Project's pack. `null` clears its override so it follows the\nglobal default again.",
@@ -22127,6 +22278,13 @@
           "targets"
         ],
         "properties": {
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the target the others belong to, such as a program\noffice: importing makes it their parent."
+          },
           "targets": {
             "type": "array",
             "items": {

@@ -203,6 +203,7 @@ const RULES: &[Rule] = &[
     rule(POST, "/v1/projects/{id}:return", Action::Steer),
     rule(POST, "/v1/projects/{id}:archive", Action::Steer),
     rule(POST, "/v1/projects/{id}:unarchive", Action::Steer),
+    rule(W, "/v1/projects/{id}/parent", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.

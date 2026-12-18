@@ -50,6 +50,10 @@ pub struct BundleManifest {
     /// What the export found that a move should know about.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<PreflightCheck>,
+    /// The directory of the target the others belong to; importing makes
+    /// it their parent Project.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// Something a move or import should know about before it goes ahead.
@@ -97,6 +101,10 @@ pub struct BundleLink {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct SplitSpec {
     pub targets: Vec<SplitTarget>,
+    /// The name of the target the others belong to, such as a program
+    /// office: importing makes it their parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 /// One Project a split makes.
