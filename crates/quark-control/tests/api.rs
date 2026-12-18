@@ -4871,3 +4871,187 @@ async fn admins_choose_how_runtimes_move_to_a_new_release_and_members_read_it() 
     let (s, _, _) = call(&r, "PUT", &path, Some(ot), Some(json!({"mode": "manual"}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
 }
+
+/// A Quark Cluster with one node at 93% memory, whose metrics also say how
+/// much the fleet's runtimes use.
+struct FleetCluster;
+
+#[async_trait]
+impl quark_control::clusters::Clusters for FleetCluster {
+    async fn provision(&self, _: &str, _: &str, _: Option<&str>, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn set_org_agent(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &[String],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn is_cluster(&self, _: &str) -> bool {
+        false
+    }
+    fn github_at_egress(&self) -> bool {
+        false
+    }
+    async fn fleet(&self, query: &str) -> anyhow::Result<(u16, Value)> {
+        if query.starts_with("history") {
+            return Ok((
+                200,
+                json!({"start": 0, "step": 60, "series": {"cpu": [1.0]}, "q": query}),
+            ));
+        }
+        Ok((
+            200,
+            json!({
+                "nodes": [{"name": "n-fleet-test", "ready": true, "memory_bytes": 100.0, "memory_used_bytes": 93.0,
+                           "cpu_cores": 16.0, "cpu_used_cores": 4.0, "disk_bytes": 100.0, "disk_used_bytes": 10.0,
+                           "instance_type": "r8g.4xlarge", "zone": "us-west-2a"}],
+                "spaces": [{"atespace": "u-someone", "node": "n-fleet-test", "memory_bytes": 20.0}],
+                "workers": {"ready": 3.0},
+                "unschedulable": 0.0,
+                "problems": [],
+            }),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin = person();
+    let admin_id = admin.split_once(':').unwrap().0.to_string();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(Arc::new(FleetCluster)),
+        sites: Arc::new(FakeSites),
+        sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
+            .unwrap(),
+    }));
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Fleet Org"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+
+    // Someone else may not look.
+    let b = sign_in(&r, &person()).await;
+    let bt = b["access_token"].as_str().unwrap();
+    for path in [
+        "/v1/instance/fleet",
+        "/v1/instance/alarms",
+        "/v1/instance/history",
+    ] {
+        let (s, _, _) = call(&r, "GET", path, Some(bt), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let (s, v, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["host"], "cp.test");
+    assert_eq!(v["metrics"]["ok"], true);
+    assert!(v["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == org && o["people"] == 1));
+    let node = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "n-fleet-test")
+        .unwrap();
+    assert_eq!(node["memory"]["percent"], 93.0);
+    assert_eq!(node["by_org"][0]["org"], "other");
+    assert_eq!(node["system_bytes"], 73.0);
+    let alarm = v["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "node-memory:n-fleet-test")
+        .cloned()
+        .unwrap();
+    assert_eq!(alarm["state"], "busy");
+    assert!(alarm["escalates_at"].is_string());
+
+    // Snoozed, it stays listed but isn't counted; woken, it counts again.
+    let busy = v["alarm_counts"]["busy"].as_u64().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        Some(json!({"hours": 4})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
+    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy - 1);
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        Some(json!({"hours": 500})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
+    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy);
+
+    // History goes to the Quark Cluster, checked first.
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        "/v1/instance/history?node=n-fleet-test&window=7d",
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["q"], "history?node=n-fleet-test&window=7d");
+    for bad in ["?window=90d", "?node=a%26b"] {
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!("/v1/instance/history{bad}"),
+            Some(at),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
