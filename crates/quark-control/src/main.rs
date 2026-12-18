@@ -79,7 +79,8 @@ struct Args {
     /// its own account.
     /// Who may sign in: `open` (anyone with a GitHub account) or
     /// `allowlist` (the deployment admins, the people they allow, and people
-    /// an org invites).
+    /// an org invites). Only the first start uses it: after that the rule is
+    /// an instance setting its admins change in the console.
     #[arg(long, env = "QUARK_CONTROL_SIGN_IN", default_value = "open")]
     sign_in: String,
     /// The deployment admins' GitHub user ids (numbers), comma separated:
@@ -360,6 +361,9 @@ async fn main() -> anyhow::Result<()> {
             Arc::new(quark_control::sign_in::GitHubLookup::new()?),
         )?,
     });
+    quark_control::sign_in::seed(&app)
+        .await
+        .context("storing the sign-in rule")?;
     quark_control::updates::spawn(app.clone());
     let router = quark_control::router(app).layer(tower_http::trace::TraceLayer::new_for_http());
     let listener = tokio::net::TcpListener::bind(args.listen).await?;

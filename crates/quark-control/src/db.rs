@@ -106,6 +106,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "025_instance_alarms",
         include_str!("../migrations/025_instance_alarms.sql"),
     ),
+    (
+        "026_instance_settings",
+        include_str!("../migrations/026_instance_settings.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -2161,6 +2165,49 @@ impl Db {
         }
         self.accept_where("id = $1 AND login IS NOT NULL", id, user)
             .await
+    }
+
+    /// An instance setting's value, when one is stored.
+    pub async fn instance_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT value FROM instance_settings WHERE key = $1",
+                &[&key],
+            )
+            .await?
+            .map(|r| r.get(0)))
+    }
+
+    /// Stores an instance setting's first value; one already stored stays.
+    pub async fn seed_instance_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO instance_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                &[&key, &value],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sets an instance setting, recording who set it.
+    pub async fn set_instance_setting(
+        &self,
+        key: &str,
+        value: &str,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO instance_settings (key, value, set_by) VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, set_by = EXCLUDED.set_by, set_at = now()",
+                &[&key, &value, &by],
+            )
+            .await?;
+        Ok(())
     }
 
     /// Whether the GitHub account `github_id` is on the sign-in allowlist.

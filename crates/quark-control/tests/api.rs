@@ -4604,6 +4604,24 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
         .unwrap(),
     }));
 
+    // The deployment admin always gets in. The rule is stored for the whole
+    // Quark Cloud (one database for every test), so set it here.
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "allowlist"})),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["mode"]),
+        (StatusCode::OK, &json!("allowlist")),
+        "{v}"
+    );
+
     // A stranger is turned away before they get an account.
     let stranger = person();
     let back = sign_in_lands(&r, &stranger).await;
@@ -4614,9 +4632,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
     );
     assert_eq!(query(&back, "code"), None);
 
-    // The deployment admin gets in and sees the list.
-    let a = sign_in(&r, &admin).await;
-    let at = a["access_token"].as_str().unwrap();
+    // The admin sees the list.
     let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
     assert_eq!(
         (&me["deployment_admin"], &me["sign_in"]),
@@ -4715,6 +4731,39 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // The rule changes here, with no redeploy: open lets the stranger in.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "closed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(ft),
+        Some(json!({"mode": "open"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only admins change the rule");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "open"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list, _) = call(&r, "GET", "/v1/sign-in", Some(at), None).await;
+    assert_eq!(list["mode"], "open");
+    let back = sign_in_lands(&r, &stranger).await;
+    assert!(query(&back, "code").is_some(), "{back}");
 }
 
 #[tokio::test]
@@ -4958,8 +5007,18 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     .await;
     let org = org["id"].as_str().unwrap().to_string();
 
-    // Someone else may not look.
-    let b = sign_in(&r, &person()).await;
+    // Someone else may not look. (On the list, whatever the stored rule.)
+    let other = person();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/sign-in/people",
+        Some(at),
+        Some(json!({"login": other.split_once(':').unwrap().1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let b = sign_in(&r, &other).await;
     let bt = b["access_token"].as_str().unwrap();
     for path in [
         "/v1/instance/fleet",
