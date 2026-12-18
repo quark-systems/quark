@@ -195,14 +195,21 @@ type fakeUpgrader struct {
 	calls []string // "atespace/name persona"
 	err   error
 	done  chan struct{}
+	// failOn names an actor whose upgrade fails; ctxErrs is each call's context error.
+	failOn  string
+	ctxErrs []error
 }
 
-func (f *fakeUpgrader) Upgrade(_ context.Context, ref actorRef, persona string, _ egressOptions, step func(string)) error {
+func (f *fakeUpgrader) Upgrade(ctx context.Context, ref actorRef, persona string, _ egressOptions, step func(string)) error {
 	step("Saving a snapshot of your workspace")
 	f.mu.Lock()
 	f.calls = append(f.calls, ref.atespace+"/"+ref.name+" "+persona)
+	f.ctxErrs = append(f.ctxErrs, ctx.Err())
 	f.mu.Unlock()
 	defer func() { f.done <- struct{}{} }()
+	if ref.name == f.failOn {
+		return errors.New("actor is SUSPENDING")
+	}
 	return f.err
 }
 

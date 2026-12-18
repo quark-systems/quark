@@ -276,11 +276,47 @@ func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
 	}
 	up := &fakeUpgrader{done: make(chan struct{}, 4)}
 	f.c.g.upgrader = up
-	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 204 {
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
 		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
 	}
-	if got := strings.Join(up.calls, ","); got != "dp-abc/w-w1 "+workerTemplate+",dp-abc/core "+coreTemplate {
-		t.Fatalf("upgraded %s", got)
+	<-up.done
+	<-up.done
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	if got := strings.Join(up.calls, ","); got != "dp-abc/core "+coreTemplate+",dp-abc/w-w1 "+workerTemplate {
+		t.Fatalf("upgraded %s, want the core then its worker host", got)
+	}
+}
+
+// A worker host that can't be moved (stuck going to sleep) doesn't stop the others; the upgrade outlives its request.
+func TestAStuckWorkerHostDoesNotHoldBackAnUpgrade(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	for _, n := range []string{"core", "w-w1", "w-w2"} {
+		actors.actors[actorRef{"dp-abc", n}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	}
+	up := &fakeUpgrader{done: make(chan struct{}, 4), failOn: "w-w1"}
+	f.c.g.upgrader = up
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "/_clusters/dp_abc/upgrade", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	cancel()
+	if w.Code != 202 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
+	}
+	for range 3 {
+		<-up.done
+	}
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	if len(up.calls) != 3 || !strings.Contains(strings.Join(up.calls, ","), "dp-abc/w-w2") {
+		t.Fatalf("upgraded %v", up.calls)
+	}
+	for _, e := range up.ctxErrs {
+		if e != nil {
+			t.Fatalf("an actor's upgrade ended with its request: %v", e)
+		}
 	}
 }
 
