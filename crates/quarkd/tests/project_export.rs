@@ -418,3 +418,187 @@ async fn a_project_exports_as_one_bundle() {
         assert!(!issues.contains("\"_type\":\"memory\""));
     }
 }
+
+async fn post_bundle(app: &Router, uri: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/gzip")
+        .body(Body::from(bytes))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Repacks `files` as a gzipped tar.
+fn pack(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, body) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, name, body.as_slice()).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[tokio::test]
+async fn a_bundle_imports_into_another_quark() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let with_beads = installed();
+    if with_beads {
+        beads_ready(&from, &pid).await;
+        let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+        for args in [
+            &["create", "Write the lake mover", "--silent"][..],
+            &["remember", "--key", "dev3", "--", "Deploys go to dev3."][..],
+        ] {
+            let out = std::process::Command::new(bd())
+                .args(args)
+                .current_dir(&dir)
+                .env("BD_NON_INTERACTIVE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    } else {
+        eprintln!("skipping the Beads half: bd or dolt is not installed");
+    }
+    let (status, bytes) = raw(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let manifest: BundleManifest =
+        serde_json::from_slice(&unpack(&bytes)["manifest.json"]).unwrap();
+    let head = manifest.targets[0].project_repo_head.clone().unwrap();
+
+    let to = harness();
+    // A preview writes nothing.
+    let (status, preview) =
+        post_bundle(&to.app, "/v1/imports/project?dry_run=true", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    let t = &preview["targets"][0];
+    assert_eq!(t["project_id"], pid.as_str());
+    assert_eq!(t["project"], "created");
+    assert_eq!(t["project_repo"], "imported");
+    assert_eq!(t["decisions"]["imported"], 2);
+    assert_eq!(to.store.list_projects().unwrap().len(), 0);
+
+    // The import keeps the id, the Project repo and the decisions.
+    let (status, report) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let t = &report["targets"][0];
+    assert_eq!(t["outcome"], "imported", "{report}");
+    assert_eq!(t["project"], "created");
+    assert_eq!(t["decisions"]["imported"], 2);
+    assert_eq!(t["memory_proposals"]["imported"], 1);
+    let p = to.store.get_project(&pid).unwrap();
+    assert_eq!(p.name, "Tempo: Portability");
+    let bare = std::path::PathBuf::from(p.project_repo_path.unwrap());
+    assert_eq!(git_out(&bare, &["rev-parse", "refs/heads/main"]), head);
+    let decisions = to.store.list_project_decisions(Some(&pid), None).unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions
+        .iter()
+        .any(|d| d.answer.as_deref() == Some("team/<name>/<topic>")));
+    let proposals = to.store.list_memory_proposals(&pid, None).unwrap();
+    assert!(proposals[0].text.contains("dev3 cluster"));
+    if with_beads {
+        assert_eq!(t["issues"]["imported"], 1, "{report}");
+        assert_eq!(t["memories"]["imported"], 1, "{report}");
+        let (_, issues) = call(&to.app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+        assert!(
+            issues.to_string().contains("Write the lake mover"),
+            "{issues}"
+        );
+    }
+
+    // The open decision is answerable here: the coordinator hears it.
+    let open = decisions
+        .iter()
+        .find(|d| d.answer.is_none())
+        .expect("one decision is open");
+    let (status, answered) = call(
+        &to.app,
+        "POST",
+        &format!("/v1/decisions/{}:answer", open.id),
+        Some(json!({"answer": "Gateway team owns it"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    // Withdrawing holds the engine no longer has leaves it alone.
+    to.store
+        .apply_holds(&pid, &[], "2026-12-18T01:00:00Z")
+        .unwrap();
+    assert_eq!(
+        to.store.get_decision(&open.id).unwrap().answer.as_deref(),
+        Some("Gateway team owns it")
+    );
+
+    // Importing again finds everything there.
+    let (status, again) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let t = &again["targets"][0];
+    assert_eq!(t["project"], "existing");
+    assert_eq!(t["decisions"]["present"], 2);
+    assert_eq!(t["memory_proposals"]["present"], 1);
+    if with_beads {
+        assert_eq!(t["issues"]["present"], 1, "{again}");
+        assert_eq!(t["memories"]["present"], 1, "{again}");
+    }
+
+    // Only a bundle of that Project goes to its own import route.
+    let (status, _) = post_bundle(&to.app, "/v1/projects/prj_other/import", bytes.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A changed file is refused before anything is written.
+    let mut files = unpack(&bytes);
+    let key = format!("targets/{}/project.json", manifest.targets[0].dir);
+    files.get_mut(&key).unwrap().extend_from_slice(b" ");
+    let third = harness();
+    let (status, body) = post_bundle(&third.app, "/v1/imports/project", pack(&files)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("does not match its hash"),
+        "{body}"
+    );
+    assert_eq!(third.store.list_projects().unwrap().len(), 0);
+    let (status, _) =
+        post_bundle(&third.app, "/v1/imports/project", b"not a bundle".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

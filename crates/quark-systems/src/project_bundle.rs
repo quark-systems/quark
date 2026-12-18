@@ -21,7 +21,10 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::{AgentConfig, DeliveryPolicy, DispatchPreset, MergeTargets, RepoSource};
+use crate::{
+    AgentConfig, DeliveryPolicy, DispatchPreset, ImportCount, ImportOutcome, MergeTargets,
+    RepoSource,
+};
 
 /// The `format` of every bundle this version writes.
 pub const BUNDLE_FORMAT: &str = "quark.project.v1";
@@ -97,4 +100,34 @@ pub struct BundleProject {
     pub icon: Option<String>,
     #[serde(default)]
     pub icon_color: Option<String>,
+}
+
+/// What importing a bundle did, or with `dry_run` would do, per target.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ProjectImportReport {
+    pub source: BundleSource,
+    pub dry_run: bool,
+    pub targets: Vec<ImportedTarget>,
+}
+
+/// One target of a bundle and what became of it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ImportedTarget {
+    pub name: String,
+    /// The Project it made. A one-target bundle keeps the source Project's
+    /// id; each target of a split gets a new one.
+    pub project_id: String,
+    /// `created`, or `existing` when an earlier import made it.
+    pub project: String,
+    pub outcome: ImportOutcome,
+    /// Why, when `pending` or `not_imported`.
+    pub detail: Option<String>,
+    /// Whether the Project repo (instructions, dispatch rules, memory,
+    /// library) came from the bundle.
+    pub project_repo: ImportOutcome,
+    pub issues: ImportCount,
+    pub memories: ImportCount,
+    pub decisions: ImportCount,
+    pub memory_proposals: ImportCount,
+    pub lfs_objects: usize,
 }

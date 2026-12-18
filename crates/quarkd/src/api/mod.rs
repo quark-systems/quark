@@ -33,6 +33,7 @@ mod owners;
 mod personas;
 mod preferences;
 mod project_export;
+mod project_import;
 mod project_repos;
 pub mod pull_requests;
 mod repositories;
@@ -136,6 +137,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_export::router,
         openapi: <project_export::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_import::router,
+        openapi: <project_import::Api as OpenApi>::openapi,
     },
     Module {
         router: pull_requests::router,

@@ -1,0 +1,509 @@
+//! Importing a `quark.project.v1` bundle (quark#614):
+//! `POST /v1/imports/project`, and `POST /v1/projects/{id}/import` for a
+//! Quark Cluster's gateway, which routes by Project id.
+//!
+//! The body is the bundle `GET /v1/projects/{id}/export` serves. It is
+//! checked against its manifest (see [`crate::project_import`]) before
+//! anything is written. Each target becomes a Project through the same path
+//! as `POST /v1/projects`, its Project repo laid down from the bundle first
+//! so provisioning keeps it; then, once the Project is ready, its settings,
+//! Beads issues and memories, decisions and pending memory proposals.
+//! Importing the same bundle again creates only what is missing, so a
+//! target reported `pending` is finished by importing again.
+
+use std::path::Path as FsPath;
+use std::time::{Duration, Instant};
+
+use axum::body::Body;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::Json;
+use futures_util::StreamExt;
+use quark_auth::Claims;
+use quark_systems::{
+    BeadsState, BundleManifest, BundleTarget, CreateProject, ErrorBody, ImportCount, ImportOutcome,
+    ImportedTarget, Project, ProjectImportReport, ProjectStatus, UpdateProject,
+};
+use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
+use utoipa::{IntoParams, OpenApi};
+
+use super::{db, ApiError, AppState};
+use crate::project_import::{self, ImportError, Loaded};
+
+/// The largest bundle accepted: 4 GiB.
+pub const MAX_BUNDLE_BYTES: u64 = 4 << 30;
+const DEFAULT_WAIT: u64 = 120;
+
+#[derive(OpenApi)]
+#[openapi(
+    paths(import, import_into),
+    components(schemas(ProjectImportReport, ImportedTarget))
+)]
+pub struct Api;
+
+pub fn router() -> axum::Router<AppState> {
+    axum::Router::new()
+        .route("/v1/imports/project", axum::routing::post(import))
+        .route("/v1/projects/{id}/import", axum::routing::post(import_into))
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct ImportQuery {
+    /// Check the bundle and report what would be imported; change nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Seconds to wait for each Project to be provisioned and its Beads
+    /// database set up; default 120. A Project not ready by then is
+    /// reported `pending`, and importing the same bundle again finishes it.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+impl From<ImportError> for ApiError {
+    fn from(e: ImportError) -> Self {
+        match e {
+            ImportError::Invalid(why) => {
+                ApiError::new(StatusCode::BAD_REQUEST, "invalid_bundle", why)
+            }
+            other => ApiError::internal(other.to_string()),
+        }
+    }
+}
+
+/// Import a Project bundle.
+///
+/// The body is a `quark.project.v1` bundle (`application/gzip`), as
+/// `GET /v1/projects/{id}/export` serves it. A one-target bundle keeps the
+/// source Project's id; each target of a split gets a new id. The caller
+/// owns what is created. No sign-in, key or token comes with a bundle: the
+/// Project runs on this Quark's agents. With `dry_run` the bundle is checked
+/// and nothing is written.
+#[utoipa::path(
+    post,
+    path = "/v1/imports/project",
+    tag = "imports",
+    params(ImportQuery),
+    request_body(content = Vec<u8>, content_type = "application/gzip"),
+    responses(
+        (status = 200, body = ProjectImportReport),
+        (status = 400, description = "Not a bundle, or one that does not match its manifest", body = ErrorBody),
+        (status = 409, description = "A Project with the bundle's id belongs to someone else", body = ErrorBody),
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+    )
+)]
+pub async fn import(
+    State(state): State<AppState>,
+    claims: Option<axum::Extension<Claims>>,
+    Query(q): Query<ImportQuery>,
+    body: Body,
+) -> Result<Json<ProjectImportReport>, ApiError> {
+    run(&state, claims.as_deref(), &q, None, body)
+        .await
+        .map(Json)
+}
+
+/// Import a one-target bundle as Project `id`.
+///
+/// What `POST /v1/imports/project` does, for a bundle of Project `id`
+/// itself; refused for a split or another Project's bundle. A Quark
+/// Cluster's gateway routes this path to the runtime that will hold `id`.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/import",
+    tag = "imports",
+    params(("id" = String, Path, description = "Project id"), ImportQuery),
+    request_body(content = Vec<u8>, content_type = "application/gzip"),
+    responses(
+        (status = 200, body = ProjectImportReport),
+        (status = 400, description = "Not a bundle of this Project", body = ErrorBody),
+        (status = 409, description = "The Project belongs to someone else", body = ErrorBody),
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+    )
+)]
+pub async fn import_into(
+    State(state): State<AppState>,
+    claims: Option<axum::Extension<Claims>>,
+    Path(id): Path<String>,
+    Query(q): Query<ImportQuery>,
+    body: Body,
+) -> Result<Json<ProjectImportReport>, ApiError> {
+    run(&state, claims.as_deref(), &q, Some(id), body)
+        .await
+        .map(Json)
+}
+
+async fn run(
+    state: &AppState,
+    claims: Option<&Claims>,
+    q: &ImportQuery,
+    want_id: Option<String>,
+    body: Body,
+) -> Result<ProjectImportReport, ApiError> {
+    let work = tempfile::tempdir().map_err(internal)?;
+    let bundle = work.path().join("bundle.tar.gz");
+    receive(body, &bundle).await?;
+    let root = work.path().join("unpacked");
+    std::fs::create_dir(&root).map_err(internal)?;
+    let manifest = {
+        let (bundle, root) = (bundle.clone(), root.clone());
+        tokio::task::spawn_blocking(move || project_import::unpack(&bundle, &root))
+            .await
+            .map_err(internal)??
+    };
+    let _ = std::fs::remove_file(&bundle);
+    if let Some(id) = &want_id {
+        if manifest.targets.len() != 1 || &manifest.source.project_id != id {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_bundle",
+                format!("not a bundle of Project {id}; use POST /v1/imports/project"),
+            ));
+        }
+    }
+    let owner = super::owners::caller_as_owner(claims);
+    let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
+    let mut targets = Vec::new();
+    for t in &manifest.targets {
+        let loaded = project_import::load(&root, t)?;
+        let id = target_id(&manifest, t);
+        targets.push(target(state, q, &owner, t, &loaded, id, wait).await?);
+    }
+    Ok(ProjectImportReport {
+        source: manifest.source,
+        dry_run: q.dry_run,
+        targets,
+    })
+}
+
+/// The id target `t` becomes: the source Project's for a one-target bundle
+/// (the Project moves), a new one for each target of a split.
+fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
+    if m.targets.len() == 1 {
+        m.source.project_id.clone()
+    } else {
+        // Stable across imports of the same bundle, so importing again
+        // finds what the first import made.
+        let mut h = <sha2::Sha256 as sha2::Digest>::new();
+        sha2::Digest::update(&mut h, m.source.project_id.as_bytes());
+        sha2::Digest::update(&mut h, m.exported_at.as_bytes());
+        sha2::Digest::update(&mut h, t.dir.as_bytes());
+        let d = sha2::Digest::finalize(h);
+        let hex: String = d[..16].iter().map(|b| format!("{b:02x}")).collect();
+        format!("prj_{hex}")
+    }
+}
+
+/// Streams the request body to `to`, refusing more than
+/// [`MAX_BUNDLE_BYTES`].
+async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
+    let mut file = tokio::fs::File::create(to).await.map_err(internal)?;
+    let mut stream = body.into_data_stream();
+    let mut n: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| ApiError::invalid(format!("reading the body: {e}")))?;
+        n += chunk.len() as u64;
+        if n > MAX_BUNDLE_BYTES {
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too_large",
+                "a bundle may be at most 4 GiB",
+            ));
+        }
+        file.write_all(&chunk).await.map_err(internal)?;
+    }
+    file.flush().await.map_err(internal)?;
+    if n == 0 {
+        return Err(ApiError::invalid("send the bundle as the request body"));
+    }
+    Ok(())
+}
+
+async fn target(
+    state: &AppState,
+    q: &ImportQuery,
+    owner: &Option<crate::store::ProjectOwner>,
+    t: &BundleTarget,
+    loaded: &Loaded,
+    id: String,
+    wait: Duration,
+) -> Result<ImportedTarget, ApiError> {
+    let c = &t.counts;
+    let mut out = ImportedTarget {
+        name: t.name.clone(),
+        project_id: id.clone(),
+        project: "existing".into(),
+        outcome: ImportOutcome::Imported,
+        detail: None,
+        project_repo: ImportOutcome::Present,
+        issues: count(c.issues),
+        memories: count(c.memories),
+        decisions: count(c.decisions),
+        memory_proposals: count(c.memory_proposals),
+        lfs_objects: c.lfs_objects,
+    };
+    let existing = {
+        let id = id.clone();
+        db(state, move |s| match s.get_project(&id) {
+            Ok(p) => Ok(Some((p, s.project_owner(&id)?))),
+            Err(crate::store::StoreError::NotFound) => Ok(None),
+            Err(e) => Err(e),
+        })
+        .await?
+    };
+    if let Some((_, Some(have))) = &existing {
+        // Importing into someone else's Project would add to their work.
+        if owner.as_ref().is_some_and(|o| o.user_id != have.user_id) {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "project_exists",
+                format!("Project {id} is already here and belongs to {}", have.name),
+            ));
+        }
+    }
+    let seeded = loaded.project_git().is_some();
+    if existing.is_none() {
+        out.project = "created".into();
+        out.project_repo = if seeded {
+            ImportOutcome::Imported
+        } else {
+            ImportOutcome::NotImported
+        };
+    }
+    if q.dry_run {
+        return Ok(out);
+    }
+    if existing.is_none() {
+        let bare = state.layout.project_repo(&id);
+        if seeded {
+            let (dir, head, b) = (
+                loaded.dir.clone(),
+                t.project_repo_head.clone(),
+                bare.clone(),
+            );
+            let res = tokio::task::spawn_blocking(move || {
+                project_import::seed_project_repo(&dir, head.as_deref(), &b)
+            })
+            .await
+            .map_err(internal)?;
+            if let Err(e) = res {
+                return Ok(fail(out, &format!("Project repo: {e}")));
+            }
+        }
+        let p = &loaded.project;
+        let input = CreateProject {
+            name: p.name.clone(),
+            goal: p.goal.clone(),
+            repos: p.repos.clone(),
+            agent_config: p.agent_config.clone(),
+            dispatch_preset: p.dispatch_preset,
+            delivery: p.delivery,
+            ..Default::default()
+        };
+        if let Err(e) =
+            super::routes::create_and_provision_as(state, Some(id.clone()), input, owner.clone())
+                .await
+        {
+            let _ = std::fs::remove_dir_all(&bare);
+            return Ok(fail(out, e.message()));
+        }
+    }
+    let deadline = Instant::now() + wait;
+    let project = match ready(state, &id, deadline).await {
+        Ok(p) => p,
+        Err(why) => return Ok(pending(out, &why)),
+    };
+    if existing.is_none() {
+        if let Err(e) = settings(state, &project, &loaded.project).await {
+            out.detail = Some(format!("settings: {}", e.message()));
+        }
+    }
+    // Decisions and proposals first: they need no Beads.
+    let mut decisions = ImportCount::default();
+    for d in &loaded.decisions {
+        let (pid, d) = (id.clone(), d.clone());
+        if db(state, move |s| s.import_decision(&pid, &d)).await? {
+            decisions.imported += 1;
+        } else {
+            decisions.present += 1;
+        }
+    }
+    out.decisions = decisions;
+    let mut proposals = ImportCount::default();
+    for p in &loaded.proposals {
+        let (pid, p) = (id.clone(), p.clone());
+        if db(state, move |s| s.import_memory_proposal(&pid, &p)).await? {
+            proposals.imported += 1;
+        } else {
+            proposals.present += 1;
+        }
+    }
+    out.memory_proposals = proposals;
+    reindex_library(state, &project).await;
+    if loaded.issues().is_some() || loaded.memories().is_some() {
+        if let Err(why) = beads_ready(state, &id, deadline).await {
+            return Ok(pending(
+                out,
+                &format!("{why}; import again once Beads is set up"),
+            ));
+        }
+        match beads(state, &id, loaded).await {
+            Ok((issues, memories)) => {
+                out.issues = issues;
+                out.memories = memories;
+            }
+            Err(e) => return Ok(pending(out, &format!("issues and memories: {e}"))),
+        }
+    }
+    Ok(out)
+}
+
+fn count(n: usize) -> ImportCount {
+    ImportCount {
+        imported: n,
+        present: 0,
+    }
+}
+
+fn fail(mut out: ImportedTarget, why: &str) -> ImportedTarget {
+    out.outcome = ImportOutcome::NotImported;
+    out.detail = Some(why.to_string());
+    out
+}
+
+fn pending(mut out: ImportedTarget, why: &str) -> ImportedTarget {
+    out.outcome = ImportOutcome::Pending;
+    out.detail = Some(why.to_string());
+    out
+}
+
+/// The settings `POST /v1/projects` does not take: standing approval, merge
+/// targets and the Project's icon.
+async fn settings(
+    state: &AppState,
+    project: &Project,
+    p: &quark_systems::BundleProject,
+) -> Result<(), ApiError> {
+    if p.standing_approval {
+        super::routes::set_standing_approval(state, project, true).await?;
+    }
+    let input = UpdateProject {
+        standing_approval: p.standing_approval.then_some(true),
+        merge_targets: (!p.merge_targets.any_branch.is_empty()).then(|| p.merge_targets.clone()),
+        icon: p.icon.clone(),
+        icon_color: p.icon_color.clone(),
+        ..Default::default()
+    };
+    let id = project.id.clone();
+    db(state, move |s| s.update_project(&id, input)).await?;
+    Ok(())
+}
+
+/// Indexes the library the imported Project repo brought.
+async fn reindex_library(state: &AppState, project: &Project) {
+    let Some(bare) = project.project_repo_path.clone() else {
+        return;
+    };
+    let (store, id) = (state.store.clone(), project.id.clone());
+    let res = tokio::task::spawn_blocking(move || {
+        let found = crate::artifacts::scan(FsPath::new(&bare), &id).map_err(|e| e.to_string())?;
+        store
+            .reindex_artifacts(&id, &found)
+            .map_err(|e| e.to_string())
+    })
+    .await;
+    if let Ok(Err(e)) = res {
+        tracing::warn!(project = %project.id, error = %e, "indexing an imported library failed");
+    }
+}
+
+/// Upserts the target's issues and memories into the Project's Beads
+/// database, counting those already there.
+async fn beads(
+    state: &AppState,
+    id: &str,
+    loaded: &Loaded,
+) -> Result<(ImportCount, ImportCount), String> {
+    let home = &state.layout.home;
+    let before = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
+    state
+        .beads
+        .export_jsonl(home, id, before.path())
+        .await
+        .map_err(|e| e.to_string())?;
+    let have = project_import::beads_keys(before.path()).map_err(|e| e.to_string())?;
+    let mut counts = Vec::new();
+    for file in [loaded.issues(), loaded.memories()] {
+        let Some(file) = file else {
+            counts.push(ImportCount::default());
+            continue;
+        };
+        let keys = project_import::beads_keys(&file).map_err(|e| e.to_string())?;
+        let present = keys.iter().filter(|k| have.contains(*k)).count();
+        state
+            .beads
+            .import_jsonl(home, id, &file)
+            .await
+            .map_err(|e| e.to_string())?;
+        counts.push(ImportCount {
+            imported: keys.len() - present,
+            present,
+        });
+    }
+    let memories = counts.pop().unwrap_or_default();
+    let issues = counts.pop().unwrap_or_default();
+    if memories.imported > 0 {
+        crate::beads::memories_changed(&state.store, id);
+    }
+    Ok((issues, memories))
+}
+
+/// Waits for the Project to be provisioned.
+async fn ready(state: &AppState, id: &str, deadline: Instant) -> Result<Project, String> {
+    loop {
+        let sid = id.to_string();
+        let p = db(state, move |s| s.get_project(&sid))
+            .await
+            .map_err(|e| e.message().to_string())?;
+        match p.status {
+            ProjectStatus::Failed => {
+                return Err(format!(
+                    "provisioning failed: {}",
+                    p.status_detail.unwrap_or_default()
+                ))
+            }
+            ProjectStatus::Ready => return Ok(p),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err("the Project was not ready in time; import again once it is".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+/// Waits for the Project's Beads database to be set up.
+async fn beads_ready(state: &AppState, id: &str, deadline: Instant) -> Result<(), String> {
+    loop {
+        let b = state.beads.status(&state.layout.home, id).await;
+        match b.state {
+            BeadsState::Ready => return Ok(()),
+            BeadsState::Unavailable | BeadsState::Failed => {
+                return Err(format!(
+                    "Beads is not available: {}",
+                    b.detail.unwrap_or_default()
+                ))
+            }
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return Err("its Beads database was not set up in time".into());
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn internal(e: impl std::fmt::Display) -> ApiError {
+    ApiError::internal(e.to_string())
+}

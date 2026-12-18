@@ -329,7 +329,7 @@ fn files_under(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
 }
 
 /// SHA-256 of every file under `root`, by path relative to it with `/`.
-fn hash_tree(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
+pub(crate) fn hash_tree(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
     let mut out = BTreeMap::new();
     for path in files_under(root)? {
         let mut file = std::fs::File::open(&path).map_err(io(&path))?;

@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Project import: `POST /v1/imports/project` and `quarkd import project <bundle>` make a Project from a bundle,
+  with its Project repo, Beads issues and memories, decisions and memory proposals; a moved Project keeps its id.
+  Imported decisions can be answered and tell the coordinator. Importing again finishes a pending import (quark#614).
 - Project export: `GET /v1/projects/{id}/export` and `quarkd export <project>` write a Project as a
   `quark.project.v1` bundle: its settings, its Project repo (instructions, dispatch rules, memory, library) with Git
   LFS objects, its Beads issues and memories, its decisions and its memory proposals under review. No sign-in or key

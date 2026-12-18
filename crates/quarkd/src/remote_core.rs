@@ -171,6 +171,10 @@ const RULES: &[Rule] = &[
     rule(POST, "/v1/harnesses:validate", Action::Steer),
     // A member turning an agent on accepts its one-time license there.
     rule(POST, "/v1/harnesses/{id}/consents/{c}", Action::Steer),
+    // Every member may move their own Projects in (quark#614); the
+    // handler refuses a Project that is someone else's.
+    rule(POST, "/v1/imports/project", Action::Steer),
+    rule(POST, "/v1/projects/{id}/import", Action::Steer),
     rule(W, "/v1/imports/*", Action::Admin),
     rule(W, "/v1/personas/*", Action::Admin),
     rule(W, "/v1/projects/{id}/persona", Action::Admin),
@@ -1664,6 +1668,8 @@ mod tests {
             ("POST", "/v1/harnesses:validate", Steer),
             ("POST", "/v1/harnesses/bob/consents/license", Steer),
             ("POST", "/v1/imports/firstmate", Admin),
+            ("POST", "/v1/imports/project", Steer),
+            ("POST", "/v1/projects/p1/import", Steer),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),
             ("PATCH", "/v1/preferences", Admin),

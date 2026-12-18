@@ -151,6 +151,47 @@ fn require_project(c: &Connection, project_id: &str) -> Result<()> {
 }
 
 impl Store {
+    /// Records `p`, a proposal still waiting for review in another Quark's
+    /// export of this Project, keeping its id and state. It is no longer tied
+    /// to a task (tasks don't move). Returns whether it was new: importing
+    /// again leaves one already here as it is.
+    pub fn import_memory_proposal(&self, project_id: &str, p: &MemoryProposal) -> Result<bool> {
+        self.write(|tx, events| {
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO memory_proposals (id, project_id, task_id, task_event_id,
+                     text, evidence, source, state, proposed_at, change, target, reason)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    p.id,
+                    project_id,
+                    p.text,
+                    serde_json::to_string(&p.evidence)?,
+                    source_str(p.source),
+                    state_str(p.state),
+                    p.proposed_at,
+                    change_str(p.change),
+                    p.target,
+                    p.reason,
+                ],
+            )?;
+            if inserted == 0 {
+                return Ok(false);
+            }
+            let p = MemoryProposal {
+                project_id: project_id.to_string(),
+                ..p.clone()
+            };
+            append_event(
+                tx,
+                events,
+                Some(project_id),
+                EventType::MemoryProposed,
+                serde_json::to_value(&p)?,
+            )?;
+            Ok(true)
+        })
+    }
+
     /// `learned` lines of the Project's finished tasks that have no proposal
     /// yet, oldest first.
     pub fn pending_learnings(&self, project_id: &str) -> Result<Vec<PendingLearning>> {
