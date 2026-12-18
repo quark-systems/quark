@@ -28,7 +28,7 @@
     "cmdk": "^1.1.1",
     "highlight.js": "^11.12.0",
     "marked": "^18.0.14",
-    "mermaid": "^11.17.2",
+    "mermaid": "^13.0.0",
     "posthog-js": "^1.462.0",
     "radix-ui": "^1.7.0",
     "react": "^18.3.1",
@@ -43,7 +43,7 @@
     "@types/react-dom": "^18.3.7",
     "@vitejs/plugin-react": "^6.1.1",
     "typescript": "^7.0.2",
-    "vite": "^8.3.2",
+    "vite": "^8.4.4",
     "vitest": "^5.0.3",
     "ws": "^8.18.0"
   }
