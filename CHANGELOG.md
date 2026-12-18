@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Project split: `POST /v1/projects/{id}/export` with targets that each take issues (by id or label), memories,
+  decisions, memory proposals and artifacts, one taking the rest. Dependencies cut by the split become links between
+  Projects, recorded on import and listed by `GET /v1/projects/{id}/links` (quark#614).
 - Project import: `POST /v1/imports/project` and `quarkd import project <bundle>` make a Project from a bundle,
   with its Project repo, Beads issues and memories, decisions and memory proposals; a moved Project keeps its id.
   Imported decisions can be answered and tell the coordinator. Importing again finishes a pending import (quark#614).

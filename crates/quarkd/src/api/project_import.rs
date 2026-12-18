@@ -165,16 +165,65 @@ async fn run(
     let owner = super::owners::caller_as_owner(claims);
     let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
     let mut targets = Vec::new();
+    let mut ids = std::collections::BTreeMap::new();
     for t in &manifest.targets {
         let loaded = project_import::load(&root, t)?;
         let id = target_id(&manifest, t);
+        ids.insert(t.dir.clone(), id.clone());
         targets.push(target(state, q, &owner, t, &loaded, id, wait).await?);
     }
+    let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
     Ok(ProjectImportReport {
         source: manifest.source,
         dry_run: q.dry_run,
         targets,
+        links,
     })
+}
+
+/// Records the manifest's links between Projects, by the ids the targets
+/// became; a link whose blocker stays behind points at the source Project.
+/// Links of a target that was not created are left for the next import.
+async fn record_links(
+    state: &AppState,
+    m: &BundleManifest,
+    ids: &std::collections::BTreeMap<String, String>,
+    targets: &[ImportedTarget],
+    dry_run: bool,
+) -> Result<ImportCount, ApiError> {
+    let mut out = ImportCount::default();
+    let created = |dir: &str| {
+        ids.get(dir).is_some_and(|id| {
+            targets
+                .iter()
+                .any(|t| &t.project_id == id && t.outcome != ImportOutcome::NotImported)
+        })
+    };
+    for l in &m.links {
+        if !created(&l.target) {
+            continue;
+        }
+        if dry_run {
+            out.imported += 1;
+            continue;
+        }
+        let project = ids[&l.target].clone();
+        let on = match &l.depends_on_target {
+            Some(d) => ids.get(d).cloned().unwrap_or_default(),
+            None => m.source.project_id.clone(),
+        };
+        let l = l.clone();
+        if db(state, move |s| {
+            s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)
+        })
+        .await?
+        {
+            out.imported += 1;
+        } else {
+            out.present += 1;
+        }
+    }
+    Ok(out)
 }
 
 /// The id target `t` becomes: the source Project's for a one-target bundle
@@ -301,12 +350,30 @@ async fn target(
             delivery: p.delivery,
             ..Default::default()
         };
-        if let Err(e) =
-            super::routes::create_and_provision_as(state, Some(id.clone()), input, owner.clone())
-                .await
+        let created = match super::routes::create_and_provision_as(
+            state,
+            Some(id.clone()),
+            input,
+            owner.clone(),
+        )
+        .await
         {
-            let _ = std::fs::remove_dir_all(&bare);
-            return Ok(fail(out, e.message()));
+            Ok(p) => p,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&bare);
+                return Ok(fail(out, e.message()));
+            }
+        };
+        // A Project without repos is not provisioned on creation, but one
+        // that brings a Project repo (a program office) needs its
+        // workspace and coordinator.
+        if seeded && created.status == ProjectStatus::Ready && created.project_repo_path.is_none() {
+            let pid = id.clone();
+            db(state, move |s| {
+                s.set_project_status(&pid, ProjectStatus::Provisioning, None, None, None)
+            })
+            .await?;
+            super::routes::start_provisioning(state, &id);
         }
     }
     let deadline = Instant::now() + wait;

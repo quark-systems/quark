@@ -40,6 +40,70 @@ pub struct BundleManifest {
     /// One entry per Project the bundle makes. An export of a whole Project
     /// has one.
     pub targets: Vec<BundleTarget>,
+    /// Dependencies between issues that a split put in different Projects.
+    /// Importing records each as a link between the two Projects.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<BundleLink>,
+    /// What a split assigned to no target: it stays in the source Project.
+    #[serde(default)]
+    pub left_behind: BundleCounts,
+}
+
+/// A dependency between two issues that a split put in different Projects:
+/// `issue` (in target `target`) depends on `depends_on`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct BundleLink {
+    /// The target directory holding `issue`.
+    pub target: String,
+    pub issue: String,
+    /// The target directory holding `depends_on`; absent when it stays in
+    /// the source Project.
+    pub depends_on_target: Option<String>,
+    pub depends_on: String,
+    /// The Beads dependency type, such as `blocks`.
+    pub kind: String,
+}
+
+/// How to split a Project into several (quark#614): what each new Project
+/// takes. Each issue, memory, decision and artifact goes to at most one
+/// target. What no target takes stays in the source Project, unless a
+/// target has `rest` set and takes it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct SplitSpec {
+    pub targets: Vec<SplitTarget>,
+}
+
+/// One Project a split makes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct SplitTarget {
+    pub name: String,
+    /// Its goal; the source Project's when absent.
+    #[serde(default)]
+    pub goal: Option<String>,
+    /// Its repos, by name; all of the source Project's when absent.
+    #[serde(default)]
+    pub repos: Option<Vec<String>>,
+    /// Issues by id.
+    #[serde(default)]
+    pub issues: Vec<String>,
+    /// Issues carrying any of these labels.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// Beads memories by key.
+    #[serde(default)]
+    pub memories: Vec<String>,
+    /// Decisions by id.
+    #[serde(default)]
+    pub decisions: Vec<String>,
+    /// Memory proposals by id.
+    #[serde(default)]
+    pub memory_proposals: Vec<String>,
+    /// Library artifacts by id.
+    #[serde(default)]
+    pub artifacts: Vec<String>,
+    /// Also take everything no other target takes. At most one target may.
+    #[serde(default)]
+    pub rest: bool,
 }
 
 /// The Project a bundle was taken from.
@@ -108,6 +172,10 @@ pub struct ProjectImportReport {
     pub source: BundleSource,
     pub dry_run: bool,
     pub targets: Vec<ImportedTarget>,
+    /// Dependencies between the targets' issues (or on issues left in the
+    /// source Project), recorded as links between Projects.
+    #[serde(default)]
+    pub links: ImportCount,
 }
 
 /// One target of a bundle and what became of it.
@@ -130,4 +198,17 @@ pub struct ImportedTarget {
     pub decisions: ImportCount,
     pub memory_proposals: ImportCount,
     pub lfs_objects: usize,
+}
+
+/// A dependency between issues in two Projects: `issue_id` in `project_id`
+/// depends on `depends_on_issue` in `depends_on_project`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectLink {
+    pub project_id: String,
+    pub issue_id: String,
+    pub depends_on_project: String,
+    pub depends_on_issue: String,
+    /// The Beads dependency type, such as `blocks`.
+    pub kind: String,
+    pub created_at: String,
 }

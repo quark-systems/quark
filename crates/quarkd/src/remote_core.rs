@@ -158,6 +158,8 @@ const POST: &[&str] = &["POST"];
 const RULES: &[Rule] = &[
     // Reads that are POSTs.
     rule(POST, "/v1/terminals/{id}/snapshot", Action::View),
+    // A split export reads the Project like the GET does (quark#614).
+    rule(POST, "/v1/projects/{id}/export", Action::View),
     // Who and what the data plane trusts, and how it runs: admin.
     // Every member adds their own agent sign-ins and changes only those;
     // admins choose agents in Quark Cloud, not sign-ins
@@ -1670,6 +1672,7 @@ mod tests {
             ("POST", "/v1/imports/firstmate", Admin),
             ("POST", "/v1/imports/project", Steer),
             ("POST", "/v1/projects/p1/import", Steer),
+            ("POST", "/v1/projects/p1/export", View),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),
             ("PATCH", "/v1/preferences", Admin),

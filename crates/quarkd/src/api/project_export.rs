@@ -7,7 +7,7 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use quark_systems::{BundleManifest, ErrorBody};
+use quark_systems::{BundleLink, BundleManifest, ErrorBody, ProjectLink, SplitSpec, SplitTarget};
 use serde::Deserialize;
 use tokio::io::AsyncReadExt;
 use utoipa::{IntoParams, OpenApi};
@@ -16,11 +16,19 @@ use super::{db, ApiError, AppState};
 use crate::project_export::{self, ExportError, Sources};
 
 #[derive(OpenApi)]
-#[openapi(paths(export), components(schemas(BundleManifest)))]
+#[openapi(
+    paths(export, export_split, links),
+    components(schemas(BundleManifest, SplitSpec, SplitTarget, BundleLink, ProjectLink))
+)]
 pub struct Api;
 
 pub fn router() -> axum::Router<AppState> {
-    axum::Router::new().route("/v1/projects/{id}/export", axum::routing::get(export))
+    axum::Router::new()
+        .route(
+            "/v1/projects/{id}/export",
+            axum::routing::get(export).post(export_split),
+        )
+        .route("/v1/projects/{id}/links", axum::routing::get(links))
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -36,6 +44,7 @@ impl From<ExportError> for ApiError {
     fn from(e: ExportError) -> Self {
         match e {
             ExportError::Store(e) => e.into(),
+            ExportError::Invalid(why) => ApiError::invalid(why),
             other => ApiError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "export_failed",
@@ -66,6 +75,48 @@ pub async fn export(
     Path(id): Path<String>,
     Query(q): Query<ExportQuery>,
 ) -> Result<Response, ApiError> {
+    run(&state, id, q, None).await
+}
+
+/// Export a Project split into several (quark#614).
+///
+/// What `GET /v1/projects/{id}/export` does, with one target per entry of
+/// the split: each takes the issues (by id or label), memories, decisions,
+/// memory proposals and library artifacts it names, and the target with
+/// `rest` takes everything no other target names. A dependency between
+/// issues that end up in different Projects is cut from the issue and
+/// listed in the manifest's `links`; importing records it as a link between
+/// the Projects. Each target's Project repo leaves out the artifacts other
+/// targets take. What no target takes is counted in `left_behind` and stays
+/// in this Project.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}/export",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id"), ExportQuery),
+    request_body = SplitSpec,
+    responses(
+        (status = 200, description = "The bundle (application/gzip), or the manifest as JSON with dry_run", body = BundleManifest),
+        (status = 400, description = "A target names something the Project does not have, or two targets take the same item", body = ErrorBody),
+        (status = 404, body = ErrorBody)
+    )
+)]
+pub async fn export_split(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(q): Query<ExportQuery>,
+    Json(spec): Json<SplitSpec>,
+) -> Result<Response, ApiError> {
+    run(&state, id, q, Some(spec)).await
+}
+
+async fn run(
+    state: &AppState,
+    id: String,
+    q: ExportQuery,
+    spec: Option<SplitSpec>,
+) -> Result<Response, ApiError> {
+    let state = state.clone();
     let project = db(&state, {
         let id = id.clone();
         move |s| s.get_project(&id)
@@ -77,7 +128,8 @@ pub async fn export(
         beads: &state.beads,
         home: &state.layout.home,
     };
-    let mut manifest = project_export::export(&src, &project, root.path()).await?;
+    let spec = spec.unwrap_or_else(|| project_export::whole(&project));
+    let mut manifest = project_export::export_split(&src, &project, &spec, root.path()).await?;
     if q.dry_run {
         for t in &mut manifest.targets {
             t.files.clear();
@@ -137,4 +189,26 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
         "export_failed",
         e.to_string(),
     )
+}
+
+/// Dependencies between this Project's issues and another Project's: those
+/// whose issue is here and those whose blocker is here.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/links",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id")),
+    responses((status = 200, body = Vec<ProjectLink>), (status = 404, body = ErrorBody))
+)]
+pub async fn links(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<ProjectLink>>, ApiError> {
+    Ok(Json(
+        db(&state, move |s| {
+            s.get_project(&id)?;
+            s.list_project_links(&id)
+        })
+        .await?,
+    ))
 }
