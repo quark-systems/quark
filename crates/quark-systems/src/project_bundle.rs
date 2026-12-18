@@ -248,3 +248,50 @@ pub struct ProjectLink {
     pub kind: String,
     pub created_at: String,
 }
+
+/// Where a Project moved to. While `returned_at` is absent the Project is
+/// frozen where it was: archived, with its coordinator stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectMove {
+    pub project_id: String,
+    /// The Quark it moved to: its base URL, such as a Cluster's gateway.
+    pub moved_to: String,
+    pub moved_at: String,
+    /// How many times this Project has moved from here.
+    pub generation: i64,
+    /// When the move was undone and the Project unfrozen here.
+    pub returned_at: Option<String>,
+}
+
+/// `POST /v1/projects/{id}:move`: move the Project to another Quark.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MoveProject {
+    /// The target Quark's base URL, such as a Cluster's gateway
+    /// (`https://…/dp/<id>`). The bundle goes to its
+    /// `/v1/projects/{id}/import`.
+    pub to: String,
+    /// A short-lived token for the target, sent as a bearer token. Used for
+    /// this move only and never stored.
+    pub token: String,
+    /// Seconds the target may take to set the Project up; default 300.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+/// `POST /v1/projects/{id}:unmove`: undo a move while nothing has happened
+/// at the target. The target's copy is archived first.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct UnmoveProject {
+    /// A short-lived token for the target, to archive its copy.
+    pub token: String,
+}
+
+/// What a move did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct MoveReport {
+    /// The target's import report.
+    pub import: ProjectImportReport,
+    /// The move, once the Project is frozen here; absent while the target
+    /// is still setting it up (move again to finish).
+    pub moved: Option<ProjectMove>,
+}

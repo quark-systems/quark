@@ -70,3 +70,14 @@ On import (also in a preview):
 - With `dry_run=true` the bundle is checked and the report says what would be made. A Project not ready within `wait_secs` (default 120) is reported `pending`; importing the same bundle again finishes it and counts what is already there as `present`.
 - On a data plane any member may import (it creates a Project). A bundle whose Project is already there and owned by someone else is refused with 409.
 - No sign-in, key or token comes with a bundle. The person adds their own agents where the Project now runs.
+
+### Moving a Project
+
+`POST /v1/projects/{id}:move` with `{"to": "<target base URL>", "token": "<short-lived token>"}` moves the whole Project to another Quark, such as the person's Cluster through its gateway (`crates/quarkd/src/api/project_move.rs`). The desktop app gets the token from Quark Cloud and hands it over; quarkd uses it for this request only and never stores it.
+
+1. Refused with 409 `workers_running` while any worker is still at work (queued, running, waiting on a decision, blocked or paused): it must reach review or be cancelled first. Refused with 409 `preflight` when the export has a blocking check.
+2. The Project is exported and streamed to the target's `POST /v1/projects/{id}/import`, keeping its id.
+3. When the target reports it imported, the Project here is frozen: archived, its coordinator stopped, and the move recorded in `project_moves` with a generation that counts moves. `:unarchive` is refused while it is moved. When the target is still setting the Project up, nothing here changes and moving again finishes it.
+
+`GET /v1/projects/{id}/move` returns the latest move. `POST /v1/projects/{id}:unmove` with a token undoes it: the target's copy is archived first (a 404 there counts as gone), then the Project here is unarchived and its coordinator resumes. Work done at the target since the move stays there; moving back with that work comes later.
+

@@ -917,3 +917,137 @@ async fn memories_about_this_machine_stay_behind() {
     .await;
     assert_eq!(m["targets"][0]["counts"]["memories"], 2, "{m}");
 }
+
+/// Serves `app` on a loopback port and returns its base URL.
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_project_moves_and_the_move_can_be_undone() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": "not a url", "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": format!("{url}/"), "token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(
+        report["import"]["targets"][0]["outcome"], "imported",
+        "{report}"
+    );
+    assert_eq!(report["moved"]["generation"], 1, "{report}");
+    assert_eq!(report["moved"]["moved_to"], url.as_str());
+
+    // Frozen here, live there.
+    let here = from.store.get_project(&pid).unwrap();
+    assert!(here.archived_at.is_some());
+    let there = to.store.get_project(&pid).unwrap();
+    assert!(there.archived_at.is_none());
+    assert_eq!(
+        to.store
+            .list_project_decisions(Some(&pid), None)
+            .unwrap()
+            .len(),
+        2
+    );
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unarchive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, m) = call(&from.app, "GET", &format!("/v1/projects/{pid}/move"), None).await;
+    assert!(m["returned_at"].is_null(), "{m}");
+
+    // Undo: the copy there is archived, the Project here comes back.
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "short-lived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(back["returned_at"].is_string());
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(to.store.get_project(&pid).unwrap().archived_at.is_some());
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_move_waits_for_running_workers() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    from.store
+        .apply_snapshot(
+            &pid,
+            &quarkd::engine::FleetSnapshot {
+                tasks: vec![quarkd::engine::EngineTask {
+                    id: "t1".into(),
+                    title: "Write the lake mover".into(),
+                    kind: Some(quark_systems::TaskKind::Ship),
+                    state: quark_systems::TaskState::Running,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: None,
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                }],
+            },
+        )
+        .unwrap();
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": "http://127.0.0.1:9", "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workers_running");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+}

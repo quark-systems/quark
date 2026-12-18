@@ -7367,6 +7367,47 @@
         }
       }
     },
+    "/v1/projects/{id}/move": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's latest move.",
+        "operationId": "get_move",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMove"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "It never moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/overview": {
       "get": {
         "tags": [
@@ -8436,6 +8477,87 @@
         }
       }
     },
+    "/v1/projects/{id}:move": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Move a Project to another Quark.",
+        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWhen the target reports the Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting it up,\nnothing here changes and moving again finishes it.",
+        "operationId": "move_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`to` is not an http(s) URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`moved` already, `workers_running`, `preflight` blocked, or still provisioning",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target refused or could not be reached; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:provision": {
       "post": {
         "tags": [
@@ -8516,6 +8638,77 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:unmove": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo a move.",
+        "description": "Archives the Project's copy at the target with `token` (so the two copies\nnever both act), then unfreezes the Project here: it is unarchived and\nits coordinator starts again in its latest conversation. Work done at\nthe target since the move is not brought back; Move back does that.",
+        "operationId": "unmove_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnmoveProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMove"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Project has not moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target's copy could not be archived; nothing here changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -18430,6 +18623,57 @@
           }
         }
       },
+      "MoveProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:move`: move the Project to another Quark.",
+        "required": [
+          "to",
+          "token"
+        ],
+        "properties": {
+          "to": {
+            "type": "string",
+            "description": "The target Quark's base URL, such as a Cluster's gateway\n(`https://…/dp/<id>`). The bundle goes to its\n`/v1/projects/{id}/import`."
+          },
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, sent as a bearer token. Used for\nthis move only and never stored."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds the target may take to set the Project up; default 300.",
+            "minimum": 0
+          }
+        }
+      },
+      "MoveReport": {
+        "type": "object",
+        "description": "What a move did.",
+        "required": [
+          "import"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "The target's import report."
+          },
+          "moved": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectMove",
+                "description": "The move, once the Project is frozen here; absent while the target\nis still setting it up (move again to finish)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "MovedIssue": {
         "type": "object",
         "description": "One issue a migration moves.",
@@ -19839,6 +20083,40 @@
               "$ref": "#/components/schemas/UnavailableMetric"
             },
             "description": "Metrics the daemon cannot compute yet, and why."
+          }
+        }
+      },
+      "ProjectMove": {
+        "type": "object",
+        "description": "Where a Project moved to. While `returned_at` is absent the Project is\nfrozen where it was: archived, with its coordinator stopped.",
+        "required": [
+          "project_id",
+          "moved_to",
+          "moved_at",
+          "generation"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many times this Project has moved from here."
+          },
+          "moved_at": {
+            "type": "string"
+          },
+          "moved_to": {
+            "type": "string",
+            "description": "The Quark it moved to: its base URL, such as a Cluster's gateway."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "returned_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the move was undone and the Project unfrozen here."
           }
         }
       },
@@ -23307,6 +23585,19 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "UnmoveProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:unmove`: undo a move while nothing has happened\nat the target. The target's copy is archived first.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, to archive its copy."
           }
         }
       },
