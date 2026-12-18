@@ -83,6 +83,7 @@ pub trait Clusters: Send + Sync {
         _role_arn: &str,
         _external_id: &str,
         _session: &str,
+        _pass_roles: &[String],
     ) -> anyhow::Result<Assumed> {
         anyhow::bail!("this Quark Cluster assumes no AWS roles")
     }
@@ -474,6 +475,7 @@ impl Clusters for Gateway {
         role_arn: &str,
         external_id: &str,
         session: &str,
+        pass_roles: &[String],
     ) -> anyhow::Result<Assumed> {
         let res = self
             .http
@@ -481,7 +483,7 @@ impl Clusters for Gateway {
             .bearer_auth(&self.token)
             .json(
                 &serde_json::json!({"role_arn": role_arn, "external_id": external_id,
-                "session": session, "seconds": 3600}),
+                "session": session, "seconds": 3600, "pass_roles": pass_roles}),
             )
             .send()
             .await

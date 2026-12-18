@@ -17,6 +17,10 @@ package main
 // it), and always with the guard policy as a session policy, which keeps the session off Quark's own resources
 // whatever the role allows (infra/terraform/envs/eks-quark/agent_guard.tf). The gateway's IAM also refuses any role
 // here that isn't tagged QuarkAgentRole = true.
+//
+// The guard lets agents pass (iam:PassRole) roles under /quark-agents/ and, only to CloudFormation and EC2, the roles
+// an org admin listed on the account ("pass_roles": full role ARNs in the same account, at most 10). The gateway hands
+// those to AWS as session tags QuarkPassRole0..9, which the guard reads; agents can't change a session's tags.
 
 import (
 	"context"
@@ -56,8 +60,37 @@ var errRoleRefused = errors.New("AWS refused the role")
 
 // roleAssumer assumes an org's role with this Quark Cluster's own AWS identity. guard, when set, is a managed policy
 // ARN added as a session policy: the session gets only what both the role and the guard allow.
+// pass is the roles the session may pass, as their path and name after "role/" (session tags the guard reads).
 type roleAssumer interface {
-	Assume(ctx context.Context, role, externalID, session string, seconds int32, guard string) (awsCredentials, error)
+	Assume(ctx context.Context, role, externalID, session string, seconds int32, guard string, pass []string) (awsCredentials, error)
+}
+
+// maxPassRoles and passRoleTag: the guard reads QuarkPassRole0..9 (agent_guard.tf pass_role_slots).
+const (
+	maxPassRoles = 10
+	passRoleTag  = "QuarkPassRole"
+)
+
+// passRoleNames checks the roles an admin let agents pass with an agent role in Quark's own account and returns each
+// one's path and name, for the session's tags. Failing closed: each is a role in that same account, outside
+// /quark-agents/ (agents may pass those already), with a name AWS takes as a tag value. The guard still refuses
+// Quark's own roles whatever is listed.
+func passRoleNames(own ownAccount, pass []string) ([]string, error) {
+	if len(pass) > maxPassRoles {
+		return nil, fmt.Errorf("at most %d roles to pass", maxPassRoles)
+	}
+	names := make([]string, 0, len(pass))
+	for _, r := range pass {
+		if !roleARN.MatchString(r) || roleAccount(r) != own.id || roleIsAgentRole(r) {
+			return nil, fmt.Errorf("not a role agents may pass here: %q", r)
+		}
+		_, name, _ := strings.Cut(r, ":role/")
+		if len(name) > 256 {
+			return nil, fmt.Errorf("role name too long for a session tag: %q", r)
+		}
+		names = append(names, name)
+	}
+	return names, nil
 }
 
 // agentRolePath is where roles in Quark's own account must live (agent_guard.tf).
@@ -116,13 +149,16 @@ func ownAccountRule(own ownAccount, role string) (guard string, ok bool, why str
 
 type stsRoles struct{ sts *sts.Client }
 
-func (s stsRoles) Assume(ctx context.Context, role, extID, session string, seconds int32, guard string) (awsCredentials, error) {
+func (s stsRoles) Assume(ctx context.Context, role, extID, session string, seconds int32, guard string, pass []string) (awsCredentials, error) {
 	in := &sts.AssumeRoleInput{
 		RoleArn: aws.String(role), ExternalId: aws.String(extID), RoleSessionName: aws.String(session),
 		DurationSeconds: aws.Int32(seconds),
 	}
 	if guard != "" {
 		in.PolicyArns = []ststypes.PolicyDescriptorType{{Arn: aws.String(guard)}}
+	}
+	for i, name := range pass {
+		in.Tags = append(in.Tags, ststypes.Tag{Key: aws.String(fmt.Sprintf("%s%d", passRoleTag, i)), Value: aws.String(name)})
 	}
 	out, err := s.sts.AssumeRole(ctx, in)
 	if err != nil {
@@ -156,6 +192,8 @@ func (c *clusters) assumeRole(w http.ResponseWriter, r *http.Request) {
 		ExternalID string `json:"external_id"`
 		Session    string `json:"session"`
 		Seconds    int32  `json:"seconds"`
+		// Roles agents may pass with an agent role in Quark's own account; ignored elsewhere, where the role decides.
+		PassRoles []string `json:"pass_roles"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16<<10)).Decode(&req); err != nil ||
 		!roleARN.MatchString(req.RoleARN) || !externalID.MatchString(req.ExternalID) ||
@@ -177,12 +215,20 @@ func (c *clusters) assumeRole(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusUnprocessableEntity, "refused", why)
 		return
 	}
+	var pass []string
+	if guard != "" && len(req.PassRoles) > 0 {
+		var err error
+		if pass, err = passRoleNames(c.own, req.PassRoles); err != nil {
+			clusterError(w, http.StatusBadRequest, "bad_request", "pass_roles: "+err.Error())
+			return
+		}
+	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
 	if guard != "" {
 		// In Quark's own account the trust policy must name the org's external id: a role that also lets a wrong one
 		// in could be used by any org that knows its ARN.
-		_, err := c.roles.Assume(ctx, req.RoleARN, "quark-wrong-external-id", "quark-check", 900, guard)
+		_, err := c.roles.Assume(ctx, req.RoleARN, "quark-wrong-external-id", "quark-check", 900, guard, nil)
 		if err == nil {
 			slog.Info("aws role refused", "role", req.RoleARN, "why", "accepts any external id")
 			clusterError(w, http.StatusUnprocessableEntity, "refused", "the role's trust policy must require your org's external id")
@@ -194,7 +240,7 @@ func (c *clusters) assumeRole(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	creds, err := c.roles.Assume(ctx, req.RoleARN, req.ExternalID, req.Session, req.Seconds, guard)
+	creds, err := c.roles.Assume(ctx, req.RoleARN, req.ExternalID, req.Session, req.Seconds, guard, pass)
 	switch {
 	case errors.Is(err, errRoleRefused):
 		slog.Info("aws role refused", "role", req.RoleARN, "err", err)

@@ -3,7 +3,7 @@
 // may use it; agents then get short-lived access through that role. A person has nothing to
 // connect: Your account shows the accounts their orgs let them use.
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { Badge, Banner, Button, ButtonLink, Dialog, Field, Icon, IconButton, Menu, OptionCards, PersonMark, Spinner, StatePill, TextInput, useToast } from "../ui";
+import { Badge, Banner, Button, ButtonLink, Dialog, Field, Icon, IconButton, Menu, OptionCards, PersonMark, Spinner, StatePill, TextArea, TextInput, useToast } from "../ui";
 import { api, ApiError, type AwsSetup, type CloudAccount, type CloudOrg, type MyCloudAccount, type OrgMember } from "./api";
 import { CLOUD_NAME, CloudMark, type CloudProvider } from "./cloudMarks";
 import { nameList } from "./Agents";
@@ -35,12 +35,31 @@ export function ownRoleCommand(trustPolicy: unknown, own: { role_path: string; r
 }
 export const arnOk = (typed: string) => /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@\/-]+$/.test(typed.trim());
 
-/** One line on a cloud account: "Account …4821 · role QuarkAgents · everyone may use it". */
+/** The most roles an account may let agents pass (Quark Cloud's MAX_PASS_ROLES). */
+export const MAX_PASS_ROLES = 10;
+
+/** Roles to pass as typed, one ARN a line (or comma separated): trimmed, blanks and repeats dropped. */
+export function passRolesTyped(typed: string): string[] {
+  return [...new Set(typed.split(/[\s,]+/).map((r) => r.trim()).filter(Boolean))];
+}
+
+/** What is wrong with the roles typed to pass with an account in `account`, or null. */
+export function passRolesProblem(roles: string[], account: string, agentPath: string): string | null {
+  if (roles.length > MAX_PASS_ROLES) return `At most ${MAX_PASS_ROLES} roles.`;
+  const bad = roles.find((r) => !arnOk(r) || !r.startsWith(`arn:aws:iam::${account}:role/`));
+  if (bad) return `${bad} isn't a role in account ${account}. A role ARN looks like arn:aws:iam::${account}:role/my-role.`;
+  const agents = roles.find((r) => arnUnderPath(r, account, agentPath));
+  if (agents) return `${roleName(agents)} is under ${agentPath}, which agents may pass already.`;
+  return null;
+}
+
+/** One line on a cloud account: "Account …4821 · role QuarkAgents · everyone may use it · may pass 2 roles". */
 export function cloudAccountLine(a: CloudAccount, names: (ids: string[]) => string[]): string {
   const who = a.everyone ? "everyone may use it"
     : a.people ? (a.people.length ? `${nameList(names(a.people))} only` : "nobody may use it yet")
     : a.may_use ? "you may use it" : "only some people may use it";
-  return [`Account ${accountTail(a.account)}`, `role ${roleName(a.role_arn)}`, who].join(" · ");
+  const pass = a.pass_roles?.length ? [`may pass ${a.pass_roles.length === 1 ? roleName(a.pass_roles[0]) : `${a.pass_roles.length} roles`}`] : [];
+  return [`Account ${accountTail(a.account)}`, `role ${roleName(a.role_arn)}`, who, ...pass].join(" · ");
 }
 
 /** Why Quark Cloud refused a new account, in words. */
@@ -180,7 +199,7 @@ export function OrgCloudAccounts({ org }: { org: CloudOrg }) {
       </div>
 
       {ask?.kind === "add" && setup && <AddAccount org={org} setup={setup} members={members} onClose={() => setAsk(null)} added={async (name) => { await load(); toast(`${name} is added`); }} />}
-      {ask?.kind === "settings" && account && <AccountSettings org={org} account={account} members={members} onClose={() => setAsk(null)} saved={async () => { await load(); toast("Saved"); }} />}
+      {ask?.kind === "settings" && account && <AccountSettings org={org} account={account} members={members} setup={setup} onClose={() => setAsk(null)} saved={async () => { await load(); toast("Saved"); }} />}
 
       <Dialog open={ask?.kind === "remove"} onOpenChange={(o) => { if (!o) setAsk(null); }} danger testid="cloud-remove-dialog"
         title={account ? `Remove ${account.name}?` : ""} keep="Keep the account" action="Remove account" running="Removing…"
@@ -305,18 +324,39 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
   );
 }
 
-/** An account's name and who may use it. The role itself is changed by removing and adding. */
-function AccountSettings({ org, account, members, onClose, saved }: { org: CloudOrg; account: CloudAccount; members: OrgMember[]; onClose: () => void; saved: () => Promise<void> }) {
+/**
+ * An account's name, who may use it and, in Quark Cloud's own account, the roles agents may pass to CloudFormation
+ * and EC2 (Quark's guard refuses passing any other role there). The role itself is changed by removing and adding.
+ */
+function AccountSettings({ org, account, members, setup, onClose, saved }: { org: CloudOrg; account: CloudAccount; members: OrgMember[]; setup: AwsSetup | null; onClose: () => void; saved: () => Promise<void> }) {
   const [name, setName] = useState(account.name);
   const [everyone, setEveryone] = useState(account.everyone);
   const [people, setPeople] = useState<string[]>(account.people ?? []);
+  const own = setup?.own_account && setup.own_account.account === account.account ? setup.own_account : null;
+  const [passTyped, setPassTyped] = useState((account.pass_roles ?? []).join("\n"));
+  const pass = passRolesTyped(passTyped);
+  const passWrong = own ? passRolesProblem(pass, own.account, own.role_path) : null;
+  const [refused, setRefused] = useState<string | null>(null);
   return (
     <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} form testid="cloud-settings-dialog" title={`${account.name} settings`} keep="Cancel" action="Save" running="Saving…"
-      canAct={name.trim().length > 0 && (everyone || people.length > 0)}
-      onAction={async () => { await api.updateCloudAccount(org.id, account.id, { name: name.trim(), everyone, people: everyone ? [] : people }); await saved(); }}>
+      canAct={name.trim().length > 0 && (everyone || people.length > 0) && !passWrong}
+      onAction={async () => {
+        setRefused(null);
+        try { await api.updateCloudAccount(org.id, account.id, { name: name.trim(), everyone, people: everyone ? [] : people, ...(own ? { pass_roles: pass } : {}) }); }
+        catch (e) { setRefused(e instanceof Error ? e.message : String(e)); return false; }
+        await saved();
+      }}>
       <Field label="Name"><TextInput value={name} maxLength={60} onChange={(e) => setName(e.target.value)} data-testid="cloud-name" /></Field>
       <p className="m-0 text-s text-dim">Account {accountTail(account.account)} · role <span className="font-mono">{roleName(account.role_arn)}</span>. To use another role, remove this account and add it again.</p>
       <WhoMayUse everyone={everyone} setEveryone={setEveryone} people={people} setPeople={setPeople} members={members} />
+      {own && (
+        <Field label="Roles agents may pass" error={passWrong ?? undefined}
+          hint={`Existing roles in this account that agents may hand to CloudFormation or EC2, such as a stack's service role or an instance role. One ARN a line, at most ${MAX_PASS_ROLES}. A passed role acts with its own permissions, so list only roles you'd let agents use directly. Quark's own roles are always refused.`}>
+          <TextArea value={passTyped} mono rows={3} spellCheck={false} autoCapitalize="off" invalid={!!passWrong}
+            placeholder={`arn:aws:iam::${own.account}:role/my-stack-role`} onChange={(e) => setPassTyped(e.target.value)} data-testid="cloud-pass-roles" />
+        </Field>
+      )}
+      {refused && <Banner tone="danger" title="The settings weren't saved.">{refused}</Banner>}
     </Dialog>
   );
 }

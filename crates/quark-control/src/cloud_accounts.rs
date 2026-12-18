@@ -72,6 +72,63 @@ fn role_allowed(principal: &str, own_account_roles: bool, role_arn: &str) -> Api
     Ok(())
 }
 
+/// The most roles an account may let agents pass: the edge hands each to AWS
+/// as a session tag the guard reads (QuarkPassRole0..9).
+pub const MAX_PASS_ROLES: usize = 10;
+
+/// The roles agents may pass to AWS services with `role_arn` (iam:PassRole),
+/// as an admin typed them, failing closed. Only for a role in the Quark
+/// Cluster's own account, where the edge's guard refuses passing any role
+/// outside /quark-agents/ unless it is listed here; elsewhere the role's own
+/// policies decide, so there is nothing to list. Each must be a role ARN in
+/// that same account, not under /quark-agents/ (agents may pass those
+/// already). The guard still refuses Quark's own roles and passes only to
+/// CloudFormation and EC2.
+fn good_pass_roles(principal: &str, role_arn: &str, typed: &[String]) -> ApiResult<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for r in typed {
+        let r = r.trim();
+        if !r.is_empty() && !out.iter().any(|o| o == r) {
+            out.push(r.to_string());
+        }
+    }
+    if out.is_empty() {
+        return Ok(out);
+    }
+    if !in_own_account(principal, role_arn) {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "pass_roles",
+            "pass_roles: only for a role in Quark's own AWS account; elsewhere the role's own policies decide",
+        ));
+    }
+    if out.len() > MAX_PASS_ROLES {
+        return Err(ApiError::bad(format!(
+            "pass_roles: at most {MAX_PASS_ROLES}"
+        )));
+    }
+    let account = role_account(role_arn);
+    for r in &out {
+        if role_account(r).is_none() || role_account(r) != account {
+            return Err(ApiError::bad(format!(
+                "pass_roles: {r} is not a role in account {}",
+                account.unwrap_or_default()
+            )));
+        }
+        let name = r.split_once(":role/").map(|(_, n)| n).unwrap_or_default();
+        if format!("/{name}").starts_with(AGENT_ROLE_PATH) {
+            return Err(ApiError::bad(format!(
+                "pass_roles: {r} is under {AGENT_ROLE_PATH}, which agents may pass already"
+            )));
+        }
+        // AWS session tag values are at most 256 characters.
+        if name.len() > 256 {
+            return Err(ApiError::bad(format!("pass_roles: {r} is too long")));
+        }
+    }
+    Ok(out)
+}
+
 /// An AWS role ARN, and the account it is in.
 fn role_account(arn: &str) -> Option<&str> {
     let rest = arn.strip_prefix("arn:aws:iam::")?;
@@ -106,6 +163,7 @@ fn view(a: &CloudAccount, admin: bool, me: &str) -> serde_json::Value {
         "state": a.state,
         "checked_at": rfc(a.checked_at),
         "may_use": a.allows(me),
+        "pass_roles": a.pass_roles,
     });
     if admin {
         v["people"] = json!(a.people);
@@ -206,7 +264,7 @@ async fn check_role(app: &App, org: &str, role_arn: &str) -> ApiResult<bool> {
     role_allowed(&principal, clusters.aws_own_account_roles(), role_arn)?;
     let external_id = app.db.org_external_id(org).await?;
     match clusters
-        .assume_role(role_arn, &external_id, "quark-check")
+        .assume_role(role_arn, &external_id, "quark-check", &[])
         .await
     {
         Ok(Assumed::Credentials(_)) => Ok(true),
@@ -258,6 +316,8 @@ pub struct AddAccount {
     everyone: bool,
     #[serde(default)]
     people: Vec<String>,
+    #[serde(default)]
+    pass_roles: Vec<String>,
 }
 
 fn yes() -> bool {
@@ -294,6 +354,12 @@ pub async fn add(
     if r.people.len() > 500 {
         return Err(ApiError::bad("people: at most 500"));
     }
+    let principal = app
+        .clusters
+        .as_ref()
+        .and_then(|c| c.aws_principal())
+        .unwrap_or_default();
+    let pass_roles = good_pass_roles(&principal, arn, &r.pass_roles)?;
     if !check_role(&app, &org, arn).await? {
         return Err(ApiError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -307,6 +373,7 @@ pub async fn add(
         role_arn: arn,
         everyone: r.everyone,
         people: &r.people,
+        pass_roles: &pass_roles,
     };
     let Some(id) = app.db.add_cloud_account(&org, &new, &who.sub).await? else {
         return Err(ApiError::new(
@@ -331,9 +398,13 @@ pub struct UpdateAccount {
     everyone: Option<bool>,
     #[serde(default)]
     people: Option<Vec<String>>,
+    /// Roles agents may pass to AWS services; `[]` lets them pass none.
+    #[serde(default)]
+    pass_roles: Option<Vec<String>>,
 }
 
-/// Renames an account or changes who may use it (admins).
+/// Renames an account, changes who may use it or which roles agents may
+/// pass with it (admins).
 pub async fn update(
     State(app): St,
     headers: HeaderMap,
@@ -356,7 +427,22 @@ pub async fn update(
         // People alone keeps whether everyone may.
         (people != a.people).then_some((a.everyone, people.as_slice()))
     });
-    if !app.db.update_cloud_account(&org, &id, name, access).await? {
+    let pass_roles = match &r.pass_roles {
+        Some(typed) => {
+            let principal = app
+                .clusters
+                .as_ref()
+                .and_then(|c| c.aws_principal())
+                .unwrap_or_default();
+            Some(good_pass_roles(&principal, &a.role_arn, typed)?)
+        }
+        None => None,
+    };
+    if !app
+        .db
+        .update_cloud_account(&org, &id, name, access, pass_roles.as_deref())
+        .await?
+    {
         return Err(ApiError::new(
             StatusCode::CONFLICT,
             "exists",
@@ -507,7 +593,7 @@ pub async fn core_credentials(
         .collect();
     let external_id = app.db.org_external_id(&d.org_id).await?;
     match clusters
-        .assume_role(&a.role_arn, &external_id, &session)
+        .assume_role(&a.role_arn, &external_id, &session, &a.pass_roles)
         .await
     {
         Ok(Assumed::Credentials(c)) => {
@@ -537,7 +623,39 @@ pub async fn core_credentials(
 
 #[cfg(test)]
 mod tests {
-    use super::{account_id, role_account, role_allowed};
+    use super::{account_id, good_pass_roles, role_account, role_allowed};
+
+    #[test]
+    fn roles_to_pass_are_in_quarks_own_account_and_not_agent_roles() {
+        let p = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
+        let agents = "arn:aws:iam::022707028066:role/quark-agents/Agents";
+        let other = "arn:aws:iam::441809324821:role/QuarkAgents";
+        let cfn = "arn:aws:iam::022707028066:role/sandbox-cfn".to_string();
+        let inst = "arn:aws:iam::022707028066:role/team/training-instance".to_string();
+        let ok = |t: &[String]| good_pass_roles(p, agents, t);
+        // Trimmed, de-duplicated, blanks dropped.
+        assert_eq!(
+            ok(&[format!(" {cfn} "), cfn.clone(), String::new(), inst.clone()]).unwrap(),
+            vec![cfn.clone(), inst.clone()]
+        );
+        assert!(ok(&[]).unwrap().is_empty());
+        // Elsewhere the role decides: nothing to list.
+        assert!(good_pass_roles(p, other, std::slice::from_ref(&cfn)).is_err());
+        assert!(good_pass_roles(p, other, &[]).unwrap().is_empty());
+        for bad in [
+            "arn:aws:iam::441809324821:role/sandbox-cfn",
+            "arn:aws:iam::022707028066:role/quark-agents/Other",
+            "arn:aws:iam::022707028066:user/ada",
+            "sandbox-cfn",
+        ] {
+            assert!(ok(&[bad.to_string()]).is_err(), "{bad}");
+        }
+        let many: Vec<String> = (0..11)
+            .map(|i| format!("arn:aws:iam::022707028066:role/r{i}"))
+            .collect();
+        assert!(ok(&many[..10]).is_ok());
+        assert!(ok(&many).is_err());
+    }
 
     #[test]
     fn roles_in_quarks_own_account_only_under_the_agent_path_and_when_allowed() {

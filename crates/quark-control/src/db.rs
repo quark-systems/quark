@@ -98,6 +98,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "023_update_policy",
         include_str!("../migrations/023_update_policy.sql"),
     ),
+    (
+        "024_cloud_account_pass_roles",
+        include_str!("../migrations/024_cloud_account_pass_roles.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1119,7 +1123,8 @@ impl Db {
             .query(
                 "SELECT a.id, a.org_id, a.provider, a.name, a.account, a.role_arn, a.everyone, a.state,
                         a.checked_at, a.created_at,
-                        COALESCE(array_agg(p.user_id) FILTER (WHERE p.user_id IS NOT NULL), '{}')
+                        COALESCE(array_agg(p.user_id) FILTER (WHERE p.user_id IS NOT NULL), '{}'),
+                        a.pass_roles
                    FROM cloud_accounts a LEFT JOIN cloud_account_people p ON p.account_id = a.id
                   WHERE a.org_id = $1
                   GROUP BY a.id ORDER BY a.created_at",
@@ -1154,9 +1159,9 @@ impl Db {
         let id = crate::secret::id("aws");
         let n = tx
             .execute(
-                "INSERT INTO cloud_accounts (id, org_id, provider, name, account, role_arn, everyone, created_by)
-                 VALUES ($1, $2, 'aws', $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING",
-                &[&id, &org_id, &a.name, &a.account, &a.role_arn, &a.everyone, &by],
+                "INSERT INTO cloud_accounts (id, org_id, provider, name, account, role_arn, everyone, created_by, pass_roles)
+                 VALUES ($1, $2, 'aws', $3, $4, $5, $6, $7, $8) ON CONFLICT DO NOTHING",
+                &[&id, &org_id, &a.name, &a.account, &a.role_arn, &a.everyone, &by, &a.pass_roles],
             )
             .await?;
         if n == 0 {
@@ -1183,6 +1188,7 @@ impl Db {
         id: &str,
         name: Option<&str>,
         access: Option<(bool, &[String])>,
+        pass_roles: Option<&[String]>,
     ) -> anyhow::Result<bool> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
@@ -1200,6 +1206,13 @@ impl Db {
             tx.execute(
                 "UPDATE cloud_accounts SET name = $3 WHERE org_id = $1 AND id = $2",
                 &[&org_id, &id, &name],
+            )
+            .await?;
+        }
+        if let Some(roles) = pass_roles {
+            tx.execute(
+                "UPDATE cloud_accounts SET pass_roles = $3 WHERE org_id = $1 AND id = $2",
+                &[&org_id, &id, &roles],
             )
             .await?;
         }
@@ -2960,6 +2973,9 @@ pub struct CloudAccount {
     pub state: String,
     pub checked_at: OffsetDateTime,
     pub created_at: OffsetDateTime,
+    /// Roles agents may pass to AWS services (iam:PassRole) in Quark's own
+    /// account, as ARNs.
+    pub pass_roles: Vec<String>,
 }
 
 impl CloudAccount {
@@ -2976,6 +2992,7 @@ impl CloudAccount {
             checked_at: r.get(8),
             created_at: r.get(9),
             people: r.get(10),
+            pass_roles: r.get(11),
         }
     }
 
@@ -2991,6 +3008,7 @@ pub struct NewCloudAccount<'a> {
     pub role_arn: &'a str,
     pub everyone: bool,
     pub people: &'a [String],
+    pub pass_roles: &'a [String],
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]

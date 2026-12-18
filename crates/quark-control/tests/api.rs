@@ -1514,6 +1514,7 @@ struct EgressCluster {
     reclaimed: std::sync::Mutex<Vec<(String, Vec<String>)>>,
     trackers: std::sync::Mutex<Vec<TrackerCall>>,
     assumed: std::sync::Mutex<Vec<(String, String, String)>>,
+    passed: std::sync::Mutex<Vec<Vec<String>>>, // roles agents may pass, per assume
     github: std::sync::Mutex<Vec<(String, String, String)>>, // (user, login, access token)
 }
 
@@ -1596,11 +1597,13 @@ impl quark_control::clusters::Clusters for EgressCluster {
         role_arn: &str,
         external_id: &str,
         session: &str,
+        pass_roles: &[String],
     ) -> anyhow::Result<quark_control::clusters::Assumed> {
         self.assumed
             .lock()
             .unwrap()
             .push((role_arn.into(), external_id.into(), session.into()));
+        self.passed.lock().unwrap().push(pass_roles.to_vec());
         Ok(if role_arn.contains("Refused") {
             quark_control::clusters::Assumed::Refused
         } else {
@@ -4019,6 +4022,14 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
             "role_arn": "arn:aws:iam::111122223333:role/Admin"}),
             StatusCode::BAD_REQUEST,
         ),
+        // Roles to pass are only for Quark's own account, where its guard
+        // refuses the rest; elsewhere the org's role decides.
+        (
+            json!({"name": "Acme dev", "account": "441809324821",
+            "role_arn": "arn:aws:iam::441809324821:role/QuarkAgents",
+            "pass_roles": ["arn:aws:iam::441809324821:role/cfn"]}),
+            StatusCode::BAD_REQUEST,
+        ),
         (
             json!({"name": "Acme dev", "account": "4418 0932 4821",
             "role_arn": "arn:aws:iam::999999999999:role/QuarkAgents"}),
@@ -4107,6 +4118,8 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
             (ext.as_str(), true),
             "{assumed:?}"
         );
+        // An account in another AWS account has no roles to pass.
+        assert_eq!(cluster.passed.lock().unwrap().last(), Some(&vec![]));
     }
     let (s, _, _) = call(&r, "POST", &creds(&bobs, prod_id), Some(&bob_core), None).await;
     assert_eq!(s, StatusCode::FORBIDDEN, "Bob may not use production");
