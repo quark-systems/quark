@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Desktop app: Settings › Lifecycle › Where this project runs moves a Local project to your Cluster on Quark Cloud,
+  with a preview of what goes, what stays and what blocks it; a moved project shows Open on Quark Cloud and Undo move.
+  After signing in to Quark Cloud, the Cloud panel offers the move once (quark#614).
 - Move a Project: `POST /v1/projects/{id}:move` sends it to another Quark (such as a Cluster) with a short-lived
   token, then freezes it here; `:unmove` archives the copy there and brings it back. Refused while workers are at
   work (quark#614).

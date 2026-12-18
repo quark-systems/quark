@@ -4,9 +4,10 @@ import { openExternal } from "../links";
 import { remoteConnection } from "../api";
 import { dataPlanes, deviceApprove, deviceLookup, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane,
   type DeviceCodeLink, type OrgGitHub, type RemoteDataPlane } from "../remote";
-import { start } from "../store";
+import { start, useStore } from "../store";
+import { href } from "../nav";
 import { rememberClusters } from "../connections";
-import { Icon } from "../ui";
+import { Icon, ProjectLabel } from "../ui";
 
 export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; deviceCode?: DeviceCodeLink | null }) {
   const current = remoteConnection();
@@ -68,6 +69,7 @@ export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; devi
         {!planes && control.trim() && <button className="btn small" type="button" disabled={!!busy} onClick={doList}>List clusters</button>}
       </form>
       {who && <p className="remote-line">Signed in as <strong>{who}</strong>.</p>}
+      {who && !current && <MoveOffer onPick={onClose} />}
       {busy && <p className="remote-line">{busy}</p>}
       {error && <p className="remote-line bad">{error}</p>}
       {planes && (planes.length === 0
@@ -87,6 +89,37 @@ export function RemotePanel({ onClose, deviceCode }: { onClose: () => void; devi
         <GitHubLink key={o.id} control={control} org={o} />
       ))}
       {(planes || deviceCode) && control.trim() && <ApproveDevice control={control.trim()} initial={deviceCode?.code ?? ""} />}
+    </div>
+  );
+}
+
+const MOVE_OFFER_KEY = "quark.moveOffer.dismissed";
+
+/** On signing in from Local: the projects still here, each with a link to move it (quark#614). */
+function MoveOffer({ onPick }: { onPick: () => void }) {
+  const projects = useStore((s) => Object.values(s.projects).filter((p) => !p.archived_at));
+  const [dismissed, setDismissed] = useState(() => {
+    try { return localStorage.getItem(MOVE_OFFER_KEY) === "1"; } catch { return false; }
+  });
+  if (dismissed || projects.length === 0) return null;
+  const notNow = () => {
+    try { localStorage.setItem(MOVE_OFFER_KEY, "1"); } catch { /* storage unavailable */ }
+    setDismissed(true);
+  };
+  return (
+    <div className="remote-device" data-testid="move-offer">
+      <strong>{projects.length === 1 ? "1 project is on Local" : `${projects.length} projects are on Local`}</strong>
+      <p className="remote-line">Move one to your Cluster from its settings. No sign-in moves with it.</p>
+      <ul className="remote-list">
+        {projects.map((p) => (
+          <li key={p.id}>
+            <ProjectLabel project={p.id} size="sm" />
+            <a className="btn small" onClick={onPick} data-testid={`move-offer-${p.id}`}
+              href={href({ name: "settings", project: p.id, group: "lifecycle", setting: "where-it-runs" })}>Move to Quark Cloud…</a>
+          </li>
+        ))}
+      </ul>
+      <button className="link" onClick={notNow} data-testid="move-offer-dismiss">Not now</button>
     </div>
   );
 }

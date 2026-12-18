@@ -16,6 +16,7 @@ import { ProjectCloudAccountPicker } from "../../components/ProjectCloudAccount"
 import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
+import { ProjectMoveSection } from "../../components/ProjectMove";
 import { ProjectRepos } from "../../components/ProjectRepos";
 import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
@@ -134,6 +135,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   }),
 
   hide: ({ ctx }) => ({ control: <HideProject project={ctx.project} /> }),
+  "where-it-runs": ({ ctx }) => ({ children: <ProjectMoveSection project={ctx.project} /> }),
   archive: ({ ctx }) => ({ children: <ProjectLifecycle project={ctx.project} /> }),
 };
 
