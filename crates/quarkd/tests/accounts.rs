@@ -1958,6 +1958,7 @@ async fn a_project_chooses_a_cloud_account_its_owner_may_use() {
         account: "404040404040".into(),
         provider: "aws".into(),
         default_region: Some("us-west-2".into()),
+        pass_roles: vec![],
     };
     quarkd::person_agents::set_cloud_accounts(vec![dev]);
     let (st, v) = call(&s.app, "GET", &uri, None).await;
