@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { alarmNote, alarmWhen, bytes, healthLine, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, worst } from "./instanceModel";
+import { alarmNote, alarmWhen, bytes, checks, checksLine, events, healthLine, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, worst } from "./instanceModel";
 import { isInstancePage, pageFor, pageHref, readRoute } from "./route";
-import type { InstanceAlarm, InstanceNode } from "./api";
+import type { InstanceAlarm, InstanceFleet, InstanceNode } from "./api";
+import { RULES } from "./SignIn";
 
 const NOW = Date.parse("2026-12-18T10:00:00Z");
 const alarm = (a: Partial<InstanceAlarm>): InstanceAlarm => ({ id: "x", state: "busy", title: "t", place: "", note: "", ...a });
@@ -71,5 +72,45 @@ describe("instance words", () => {
     expect(matches("dan", "Acme", "Dana Okafor")).toBe(true);
     expect(matches("zz", "Acme", null)).toBe(false);
     expect(matches("  ", "x")).toBe(true);
+  });
+});
+
+describe("checks and recent events", () => {
+  const fleet = (f: Partial<InstanceFleet> = {}): InstanceFleet => ({
+    host: "h", at: "2026-12-18T10:00:00Z", metrics: { ok: true, problem: null, problems: [] }, cluster_reachable: true,
+    totals: { orgs: 1, people: 1, runtimes: 2, runtimes_awake: 1, projects: 1, worker_hosts: 0, worker_hosts_awake: 0, nodes: 3, nodes_ready: 3,
+      memory: null, cpu: null, disk: null, workers: null, unschedulable: 0 },
+    orgs: [{ id: "o", name: "O", slug: "o", people: 1, created_at: "", memory_bytes: 0, runtimes: [
+      { version: "2026.12.18.4" }, { version: "2026.12.18.4" }, { version: "2026.12.17.1" },
+    ].map((r, i) => ({ id: `r${i}`, status: "active", state: "running", owner: null, last_seen: null, wake_error: null, wake_error_since: null,
+      memory_bytes: null, nodes: [], worker_hosts: null, projects: [], ...r })) }],
+    nodes: [], alarms: [], repaired: [], alarm_counts: { needs: 0, busy: 0, warn: 0, done: 0 }, thresholds: { warn: 80, crit: 90 }, ...f,
+  });
+  it("passes when everything answers, and says how many runtimes run the commonest release", () => {
+    const c = checks(fleet());
+    expect(checksLine(c)).toBe(`${c.length} of ${c.length} pass`);
+    expect(c.find((x) => x.name === "Releases")?.detail).toBe("2 of 3 runtimes on 2026.12.18.4; the rest move as they wake");
+  });
+  it("flags a silent gateway, nodes not ready, work waiting for room and missing metrics", () => {
+    const f = fleet({ cluster_reachable: false, metrics: { ok: false, problem: "Prometheus timed out", problems: [] } });
+    f.totals = { ...f.totals, nodes_ready: 2, unschedulable: 4 };
+    const c = checks(f);
+    expect(c.filter((x) => x.state !== "done").map((x) => x.name)).toEqual(["Gateway", "Nodes", "Room to start", "Metrics"]);
+    expect(c.find((x) => x.name === "Metrics")?.detail).toBe("Prometheus timed out");
+    expect(checksLine(c)).toBe("2 of 6 pass");
+  });
+  it("lists alarms opening and clearing, newest first", () => {
+    const e = events(fleet({
+      alarms: [alarm({ id: "a", state: "needs", title: "Quota", place: "us-west-2", since: "2026-12-18T09:00:00Z" })],
+      repaired: [alarm({ id: "b", state: "done", title: "Host crashed", place: "Acme", cleared_at: "2026-12-18T09:30:00Z" })],
+    }));
+    expect(e.map((x) => [x.text, x.tone])).toEqual([["Repaired: Host crashed", "ready"], ["Quota", "needs-you"]]);
+  });
+});
+
+describe("access rule", () => {
+  it("offers both rules, and switching to open asks first", () => {
+    expect(RULES.map((r) => r.value)).toEqual(["allowlist", "open"]);
+    expect(RULES[1].description).toMatch(/confirm/);
   });
 });

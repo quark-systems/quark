@@ -3,7 +3,7 @@
 // the pages the person's role can use: a member sees Home and Projects; admins and owners also
 // see People, Agents, Connections, Usage and Org settings. Deployment admins also have a second
 // scope, the Quark Cloud Platform (in the org menu, under Instance admin): Overview, Fleet, Alarms and
-// Sign-in access, which cover every org on this Quark Cloud.
+// Access, which cover every org on this Quark Cloud.
 import React, { useCallback, useEffect, useState } from "react";
 import { Banner, ProductMark, Button, Dialog, Field, Icon, Menu, PersonMark, QuarkLoader, ScopeMark, ScopeStrip, Spinner, StatePill, TextInput, cx, type IconName, type MenuGroup } from "../ui";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
@@ -38,12 +38,12 @@ const NAV: { page: Page; label: string; icon: IconName }[] = [
 const INSTANCE_NAV: { page: Page; label: string; icon: IconName }[] = [
   { page: "instance", label: "Overview", icon: "home" },
   { page: "instance-fleet", label: "Fleet", icon: "server" },
-  { page: "instance-alarms", label: "Alarms", icon: "pulse" },
-  { page: "instance-access", label: "Sign-in access", icon: "people" },
+  { page: "instance-alarms", label: "Alarms", icon: "bell" },
+  { page: "instance-access", label: "Access", icon: "lock" },
 ];
 const TITLE: Record<Page, string> = {
   home: "Home", projects: "Projects", people: "People", agents: "Agents", connections: "Connections", usage: "Usage", updates: "Updates",
-  settings: "Org settings", account: "Your account", instance: "Overview", "instance-fleet": "Fleet", "instance-alarms": "Alarms", "instance-access": "Sign-in access",
+  settings: "Org settings", account: "Your account", instance: "Overview", "instance-fleet": "Fleet", "instance-alarms": "Alarms", "instance-access": "Access",
 };
 const PLATFORM = "Quark Cloud Platform";
 const NAV_ITEM = "flex h-[34px] items-center gap-2.5 rounded-m px-2.5 text-dim no-underline hover:bg-selection hover:text-fg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-accent aria-[current=page]:bg-selection-strong aria-[current=page]:font-medium aria-[current=page]:text-fg";

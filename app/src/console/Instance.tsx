@@ -1,19 +1,19 @@
 // Console: the instance admin's pages, the Quark Cloud Platform scope (deployment admins only). They
 // cover every org on this Quark Cloud: Overview (health, numbers, alarms, nodes), Fleet (orgs >
 // runtimes > worker hosts, or the nodes and what each holds), Alarms (Needs you, Repairing by itself,
-// Watching, Repaired) and Sign-in access. Repairs run by themselves and a runtime's owner hears first
+// Watching, Repaired) and Access. Repairs run by themselves and a runtime's owner hears first
 // (crates/quark-control/src/instance.rs), so there are no repair buttons: an admin may snooze an
 // alarm or follow its link. Names, states and use only, never what is in a project.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlarmRow, Banner, Button, Drawer, EmptyState, Facts, FilterChip, GroupChip, Icon, LineChart, Meter, NodeCard, PersonMark,
-  QuarkLoader, SearchBox, SegmentedControl, StackBar, StatePill, StatTile, TreeCell, buttonClass, meterLevel, useToast,
+  QuarkLoader, SearchBox, SegmentedControl, StackBar, StatePill, StatusDot, StatTile, TreeCell, buttonClass, meterLevel, useToast,
   type StackSegment,
 } from "../ui";
 import { api, type HistoryWindow, type InstanceAlarm, type InstanceFleet, type InstanceHistory, type InstanceNode, type InstanceOrg } from "./api";
 import {
-  alarmNote, alarmWhen, bytes, clock, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName,
-  runtimeWord, sortAlarms, troubled, worst,
+  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName,
+  runtimeWord, sortAlarms, troubled, worst, type Check,
 } from "./instanceModel";
 import { PageHead, SectionHead, Table, Td } from "./kit";
 
@@ -130,7 +130,53 @@ export function InstanceOverview({ link, go }: {
         <SectionHead note="The machines the Quark Cluster runs on. Select one for what it holds.">Nodes</SectionHead>
         <NodesTable fleet={fleet} open={setNode} />
       </section>
+      <ChecksAndEvents fleet={fleet} />
       <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} />
+    </div>
+  );
+}
+
+/** Health checks, grouped by where they run, beside the latest alarm events. */
+function ChecksAndEvents({ fleet }: { fleet: InstanceFleet }) {
+  const list = checks(fleet);
+  const ev = events(fleet);
+  const group = (g: Check["group"], title: string, note: string) => (
+    <>
+      <div className="flex items-baseline gap-2 border-b border-line bg-surface-2 px-4 py-2">
+        <span className="text-xs font-semibold uppercase tracking-wide text-faint">{title}</span>
+        <span className="text-s text-faint">{note}</span>
+      </div>
+      {list.filter((c) => c.group === g).map((c) => (
+        <div key={c.name} className="grid grid-cols-[120px_140px_minmax(0,1fr)] items-center gap-3 border-b border-line px-4 py-2.5 last:border-b-0" data-testid="instance-check">
+          <StatePill state={c.state} label={c.word} />
+          <span className="font-semibold">{c.name}</span>
+          <span className="truncate text-s text-dim">{c.detail}</span>
+        </div>
+      ))}
+    </>
+  );
+  return (
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)]">
+      <section className="flex min-w-0 flex-col gap-2.5">
+        <SectionHead note={checksLine(list)}>Checks</SectionHead>
+        <div className="overflow-hidden rounded-l border border-line bg-surface-1" data-testid="instance-checks">
+          {group("cluster", "Quark Cluster", "Shared by every org's runtimes")}
+          {group("cloud", "Quark Cloud", "Sign-in, orgs, releases")}
+        </div>
+      </section>
+      <section className="flex min-w-0 flex-col gap-2.5">
+        <SectionHead>Recent events</SectionHead>
+        <div className="flex flex-col gap-3 rounded-l border border-line bg-surface-1 px-4 py-3.5" data-testid="instance-events">
+          {ev.length === 0 ? <span className="text-s text-dim">Nothing has happened in the last 7 days.</span>
+            : ev.map((e, i) => (
+              <div key={i} className="grid grid-cols-[88px_12px_minmax(0,1fr)] items-start gap-2.5">
+                <span className="text-s text-faint tabular-nums">{clock(e.at)}</span>
+                <span className="mt-1"><StatusDot tone={e.tone} /></span>
+                <span className="flex min-w-0 flex-col"><span className="truncate">{e.text}</span><span className="truncate text-s text-dim">{e.sub}</span></span>
+              </div>
+            ))}
+        </div>
+      </section>
     </div>
   );
 }

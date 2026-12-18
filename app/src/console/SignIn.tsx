@@ -1,10 +1,11 @@
-// Console: Sign-in access, an instance admin page (the deployment's admins only). Who may sign in to this Quark Cloud. Open lets any
-// GitHub account in; allowlist lets in the deployment admins (set in its config), the people listed
+// Console: Access, an instance admin page (the deployment's admins only). Who may sign in to this Quark Cloud. The rule is set
+// here and takes effect at once, with no redeploy (the deployment's config only seeds it). Open lets any
+// GitHub account in, after a confirm; allowlist lets in the deployment admins (set in its config), the people listed
 // here (kept by their numeric GitHub id, so a renamed login still works) and anyone an org has
 // invited. Taking someone off ends their sign-ins and withdraws invitations waiting for them.
 import { useCallback, useEffect, useState } from "react";
-import { Badge, Banner, Button, Dialog, EmptyState, Field, PersonMark, QuarkLoader, TextInput, useToast } from "../ui";
-import { api, ApiError, type AllowedPerson, type SignInRule } from "./api";
+import { Badge, Banner, Button, Dialog, EmptyState, Field, OptionCards, PersonMark, QuarkLoader, TextInput, useToast } from "../ui";
+import { api, ApiError, type AllowedPerson, type SignInMode, type SignInRule } from "./api";
 import { PageHead, SectionHead, Table, Td, lastActive } from "./kit";
 
 /** How a person is named on the list: their login when known, else their GitHub id. */
@@ -17,6 +18,12 @@ export function viaLine(p: Pick<AllowedPerson, "via" | "added_by">): string {
   return p.via === "invitation" ? "Invited to an org" : p.added_by ? `Added by ${p.added_by}` : "Added by an admin";
 }
 
+/** The two rules, as the Access page offers them. */
+export const RULES: { value: SignInMode; label: string; description: string }[] = [
+  { value: "allowlist", label: "Only people on the list", description: "Anyone else who signs in with GitHub is told this Quark Cloud is invite-only." },
+  { value: "open", label: "Anyone with a GitHub account", description: "Anyone who signs in with GitHub gets in and can create an org. You confirm before this takes effect." },
+];
+
 export function SignIn() {
   const toast = useToast();
   const [rule, setRule] = useState<SignInRule | null>(null);
@@ -24,6 +31,7 @@ export function SignIn() {
   const [adding, setAdding] = useState(false);
   const [login, setLogin] = useState("");
   const [removing, setRemoving] = useState<AllowedPerson | null>(null);
+  const [opening, setOpening] = useState(false);
   const load = useCallback(async () => {
     try { setRule(await api.signIn()); setErr(null); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
   }, []);
@@ -34,23 +42,32 @@ export function SignIn() {
       : <div className="grid flex-1 place-items-center"><QuarkLoader compact title="Loading sign-in" /></div>;
   }
 
-  const open = rule.mode === "open";
+  const setMode = async (mode: SignInMode) => {
+    try {
+      await api.setSignInRule(mode);
+      await load();
+      toast(mode === "open" ? "Anyone with a GitHub account can sign in" : "Only people on the list can sign in");
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
   return (
     <div className="flex w-full max-w-[1040px] flex-col gap-5" data-testid="sign-in">
-      <PageHead title="Sign-in access" sub="Who may sign in to this Quark Cloud at all. Orgs then decide who joins them."
-        action={<Button kind="primary" onClick={() => { setLogin(""); setAdding(true); }} data-testid="sign-in-add-open">Add people</Button>} />
+      <PageHead title="Access" sub="Who may sign in to this Quark Cloud at all. Orgs then decide who joins them."
+        action={<Button kind="primary" onClick={() => { setLogin(""); setAdding(true); }} data-testid="sign-in-add-open">Allow people</Button>} />
       {err && <Banner tone="danger" title="That didn't work.">{err}</Banner>}
-      {open
-        ? <Banner title="Anyone with a GitHub account can sign in." >
-            This Quark Cloud was deployed with open sign-in, so this list has no effect. To let in only the people here, deploy it with
-            sign-in set to allowlist.
-          </Banner>
-        : <p className="m-0 text-s text-dim" data-testid="sign-in-rule">
-            Only the people here, the deployment's admins and anyone an org has invited can sign in. Others see that this Quark Cloud is invite-only.
-          </p>}
+
+      <section className="flex max-w-[760px] flex-col gap-2.5" data-testid="sign-in-rule">
+        <SectionHead>Rule</SectionHead>
+        <OptionCards name="sign-in-rule" value={rule.mode} options={RULES}
+          onChange={(m) => { if (m === "open") setOpening(true); else void setMode(m); }} />
+        <p className="m-0 text-s text-dim">
+          Takes effect at once for new sign-ins. {rule.mode === "open"
+            ? "While anyone may sign in, the list below has no effect."
+            : "People already signed in keep their access until you remove them from the list."}
+        </p>
+      </section>
 
       <section className="flex flex-col gap-2.5">
-        <SectionHead count={rule.people.length}>People who may sign in</SectionHead>
+        <SectionHead count={rule.people.length}>Allowed people</SectionHead>
         <Table label="People who may sign in" testid="sign-in-people"
           head={[{ label: "Person" }, { label: "Why" }, { label: "Since" }, { label: "Actions", hidden: true }]}
           empty={rule.people.length === 0 ? <EmptyState title="Nobody added yet" action={<Button onClick={() => { setLogin(""); setAdding(true); }}>Add people</Button>}>
@@ -97,6 +114,15 @@ export function SignIn() {
           <TextInput value={login} maxLength={40} placeholder="octocat" autoFocus onChange={(e) => setLogin(e.target.value)} data-testid="sign-in-login" />
         </Field>
       </Dialog>
+
+      <Dialog open={opening} onOpenChange={setOpening} danger testid="sign-in-open-dialog"
+        title="Let anyone with a GitHub account sign in?" keep="Keep the list" action="Let anyone in" running="Changing…"
+        consequences={["Anyone who signs in with GitHub gets an account and can create an org.", "The list stays, and is used again if you switch back.", "Orgs still decide who joins them."]}
+        onAction={async () => {
+          await api.setSignInRule("open");
+          await load();
+          toast("Anyone with a GitHub account can sign in");
+        }} />
 
       <Dialog open={!!removing} onOpenChange={() => setRemoving(null)} danger testid="sign-in-remove-dialog"
         title={removing ? `Stop ${personName(removing)} signing in?` : ""} keep="Keep" action="Remove" running="Removing…"

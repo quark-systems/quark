@@ -1,5 +1,6 @@
 // The instance admin's pages (Instance.tsx) in words: sizes, the health line, alarm sections, how long
 // something has lasted, and the fleet as rows of a tree. Pure, so each rule is tested on its own.
+import type { Tone } from "../ui";
 import type { AlarmCounts, InstanceAlarm, InstanceFleet, InstanceNode, InstanceOrg, InstanceRuntime } from "./api";
 
 /** "384 GiB", "1.9 TiB", "512 MiB"; a dash when not known. */
@@ -146,4 +147,61 @@ export function troubled(f: InstanceFleet): { orgs: Set<string>; runtimes: Set<s
 export function matches(q: string, ...words: (string | null | undefined)[]): boolean {
   const s = q.trim().toLowerCase();
   return !s || words.some((w) => !!w && w.toLowerCase().includes(s));
+}
+
+/** One health check on Overview, from what the fleet answer already holds. */
+export interface Check { group: "cluster" | "cloud"; name: string; state: "done" | "warn" | "failed"; word: string; detail: string }
+
+/** The checks the fleet answer can make today: the Quark Cluster's gateway, nodes, scheduling and metrics, and
+ *  Quark Cloud's own database (it answered) and runtimes' releases. */
+export function checks(f: InstanceFleet): Check[] {
+  const t = f.totals;
+  const out: Check[] = [];
+  out.push(f.cluster_reachable
+    ? { group: "cluster", name: "Gateway", state: "done", word: "Passing", detail: "Answering Quark Cloud" }
+    : { group: "cluster", name: "Gateway", state: "failed", word: "Failing", detail: "Not answering: runtimes can't wake or be listed" });
+  out.push(!t.nodes
+    ? { group: "cluster", name: "Nodes", state: "warn", word: "Not known", detail: "No nodes reported" }
+    : t.nodes_ready < t.nodes
+      ? { group: "cluster", name: "Nodes", state: "warn", word: "Degraded", detail: `${t.nodes_ready} of ${t.nodes} ready` }
+      : { group: "cluster", name: "Nodes", state: "done", word: "Passing", detail: `${t.nodes} of ${t.nodes} ready` });
+  if (t.unschedulable != null) {
+    out.push(t.unschedulable > 0
+      ? { group: "cluster", name: "Room to start", state: "warn", word: "Waiting", detail: `${t.unschedulable} waiting for room on a node` }
+      : { group: "cluster", name: "Room to start", state: "done", word: "Passing", detail: "Nothing waiting for room" });
+  }
+  out.push(f.metrics.ok
+    ? { group: "cluster", name: "Metrics", state: "done", word: "Passing", detail: "Prometheus answering" }
+    : { group: "cluster", name: "Metrics", state: "warn", word: "Missing", detail: f.metrics.problem || "Prometheus not answering" });
+  out.push({ group: "cloud", name: "Database", state: "done", word: "Passing", detail: "Answering" });
+  const versions = f.orgs.flatMap((o) => o.runtimes).map((r) => r.version).filter((v): v is string => !!v);
+  if (versions.length) {
+    const counts = new Map<string, number>();
+    for (const v of versions) counts.set(v, (counts.get(v) ?? 0) + 1);
+    const [top, n] = [...counts.entries()].sort((a, b) => b[1] - a[1] || b[0].localeCompare(a[0]))[0];
+    out.push({ group: "cloud", name: "Releases", state: "done", word: "Passing", detail: counts.size === 1 ? `Every runtime on ${top}` : `${n} of ${versions.length} runtimes on ${top}; the rest move as they wake` });
+  }
+  return out;
+}
+
+/** "8 of 9 pass". */
+export function checksLine(list: Check[]): string {
+  const ok = list.filter((c) => c.state === "done").length;
+  return `${ok} of ${list.length} pass`;
+}
+
+/** One line in Overview's Recent events: alarms opening and clearing, newest first. */
+export interface FleetEvent { at: string; tone: Tone; text: string; sub: string }
+
+export function events(f: InstanceFleet, limit = 8): FleetEvent[] {
+  const out: FleetEvent[] = [];
+  for (const a of f.alarms) {
+    if (!a.since) continue;
+    out.push({ at: a.since, tone: a.state === "needs" ? "needs-you" : a.state === "warn" ? "parked" : "busy", text: a.title, sub: a.place });
+  }
+  for (const a of f.repaired) {
+    if (!a.cleared_at) continue;
+    out.push({ at: a.cleared_at, tone: "ready", text: `Repaired: ${a.title}`, sub: a.place });
+  }
+  return out.sort((a, b) => b.at.localeCompare(a.at)).slice(0, limit);
 }

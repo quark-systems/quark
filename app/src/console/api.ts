@@ -244,6 +244,7 @@ export const api = {
   snoozeAlarm: (id: string, hours: number | null) =>
     call<null>(hours ? "PUT" : "DELETE", `/v1/instance/alarms/${encodeURIComponent(id)}/snooze`, hours ? { hours } : undefined),
   allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),
+  setSignInRule: (mode: SignInMode) => call<{ mode: SignInMode }>("PUT", "/v1/sign-in/rule", { mode }),
   disallowSignIn: (githubId: string) => call<null>("DELETE", `/v1/sign-in/people/${encodeURIComponent(githubId)}`),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
   sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
