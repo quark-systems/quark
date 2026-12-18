@@ -11949,7 +11949,8 @@
         "description": "Where a sign-in on a Quark Cluster keeps its token or key.",
         "enum": [
           "account",
-          "runtime"
+          "runtime",
+          "org"
         ]
       },
       "AccountUse": {

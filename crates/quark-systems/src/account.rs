@@ -116,6 +116,9 @@ pub enum AccountSource {
     /// account. Moved to their account and then removed; new ones are
     /// refused.
     Runtime,
+    /// Provided by the org (an org agent key): the runtime holds a
+    /// placeholder the Quark Cluster's edge replaces with the org's key.
+    Org,
 }
 
 /// The person an account belongs to.

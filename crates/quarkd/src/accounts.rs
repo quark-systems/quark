@@ -34,9 +34,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use quark_dispatch::local::LocalReading;
 use quark_systems::{
-    Account, AccountAvailability, AccountChange, AccountChanged, AccountQuota, AccountSource,
-    AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState, QuotaWindow,
-    UpdateAccount,
+    Account, AccountAvailability, AccountChange, AccountChanged, AccountOwner, AccountQuota,
+    AccountSource, AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState,
+    QuotaWindow, UpdateAccount,
 };
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
@@ -562,13 +562,18 @@ impl Accounts {
                     )
                 };
                 let (enabled, availability, removing) = standing(&states, &leases, &r.id);
+                let owner = owners.get(&r.id).cloned();
+                let kept_by = kept_by(&r.label);
                 out.push(Account {
                     enabled,
                     availability,
                     removing,
                     id: r.id.clone(),
                     harness: r.harness.clone(),
-                    label: r.label.clone(),
+                    label: kept_by.map_or_else(
+                        || r.label.clone(),
+                        |by| kept_label(by, h.name(), owner.as_ref()),
+                    ),
                     config_dir,
                     api_key: keyed,
                     team_id: r.team_id.clone(),
@@ -581,13 +586,9 @@ impl Accounts {
                     created_at: Some(r.created_at.clone()),
                     host_token: host_token(&r.id),
                     token: r.is_token(),
-                    owner: owners.get(&r.id).cloned(),
-                    source: (self.on_core && (keyed || r.is_token())).then(|| {
-                        if r.label == crate::person_agents::LABEL {
-                            AccountSource::Account
-                        } else {
-                            AccountSource::Runtime
-                        }
+                    owner,
+                    source: kept_by.or_else(|| {
+                        (self.on_core && (keyed || r.is_token())).then_some(AccountSource::Runtime)
                     }),
                 });
             }
@@ -877,6 +878,11 @@ impl Accounts {
             Some(_) if account.default => {
                 return Err(AccountError::Invalid(
                     "a default account's label cannot change".into(),
+                ))
+            }
+            Some(_) if account.source.is_some_and(|s| s != AccountSource::Runtime) => {
+                return Err(AccountError::Invalid(
+                    "a sign-in kept with your Quark Cloud account or your org is named for its agent and owner; its label cannot change".into(),
                 ))
             }
             Some(l) => Some(label(l.trim())?),
@@ -1651,6 +1657,32 @@ fn config_dir(raw: &str) -> Result<String> {
         ));
     }
     Ok(dir.to_string())
+}
+
+/// Where a sign-in Quark keeps on a Quark Cluster for someone else is
+/// kept, told by the label it was stored under: the person's account
+/// ([`crate::person_agents`]) or the org ([`crate::org_agents`]). `None`
+/// for any other account.
+fn kept_by(stored: &str) -> Option<AccountSource> {
+    if stored == crate::person_agents::LABEL {
+        Some(AccountSource::Account)
+    } else if stored == crate::org_agents::LABEL {
+        Some(AccountSource::Org)
+    } else {
+        None
+    }
+}
+
+/// The name such a sign-in is shown by: its agent and whose it is, e.g.
+/// "Claude Code · Dana" or "IBM Bob · your org", so a quota or health
+/// message names the sign-in it is about.
+pub fn kept_label(by: AccountSource, agent: &str, owner: Option<&AccountOwner>) -> String {
+    let whose = match (by, owner) {
+        (AccountSource::Org, _) => "your org".to_string(),
+        (_, Some(o)) if !o.name.trim().is_empty() => o.name.trim().to_string(),
+        _ => "your Quark Cloud account".to_string(),
+    };
+    format!("{agent} · {whose}")
 }
 
 fn label(l: &str) -> Result<String> {

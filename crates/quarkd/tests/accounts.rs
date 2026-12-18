@@ -1479,7 +1479,7 @@ async fn org_agents_become_placeholder_key_accounts() {
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|a| a.label == quarkd::org_agents::LABEL)
+                .filter(quarkd::org_agents::provided)
                 .collect::<Vec<_>>()
         }
     };
@@ -1493,6 +1493,7 @@ async fn org_agents_become_placeholder_key_accounts() {
     assert_eq!(ours.len(), 1);
     assert_eq!(ours[0].harness, "bob");
     assert!(ours[0].api_key);
+    assert!(ours[0].label.ends_with(" · your org"), "{ours:?}");
     let service = format!("quark/accounts/{}", ours[0].id);
     assert!(s.secrets.services().contains(&service));
 
@@ -1699,7 +1700,7 @@ async fn a_projects_owner_signs_its_agents_in_as_themselves() {
 /// no longer owns the runtime. Other accounts are untouched.
 #[tokio::test]
 async fn the_owners_sign_ins_become_their_placeholder_accounts() {
-    use quarkd::person_agents::{reconcile, OwnerAgents, OwnerRef, LABEL};
+    use quarkd::person_agents::{reconcile, OwnerAgents, OwnerRef};
     let s = setup_with(&[
         "CLAUDE_CONFIG_DIR",
         "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
@@ -1718,7 +1719,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|a| a.label == LABEL && !a.removing)
+                .filter(|a| quarkd::person_agents::kept(a) && !a.removing)
                 .collect();
             v.sort_by(|a, b| a.harness.cmp(&b.harness));
             v
@@ -1750,6 +1751,25 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         .owner
         .as_ref()
         .is_some_and(|o| o.user_id == "usr_1" && o.name == "usr_1 name")));
+    // Each is named by its agent and whose it is, so a quota or health
+    // message says which sign-in it means, and can't be renamed.
+    assert!(
+        ours.iter()
+            .all(|a| a.label.ends_with(" · usr_1 name") && !a.label.starts_with(" ·")),
+        "{ours:?}"
+    );
+    assert_ne!(ours[0].label, ours[1].label);
+    let renamed = s
+        .accounts
+        .update(
+            &ours[0].id,
+            quark_systems::UpdateAccount {
+                label: Some("mine".into()),
+                pools: None,
+            },
+        )
+        .await;
+    assert!(renamed.is_err(), "{renamed:?}");
 
     // Asking again changes nothing.
     let changes = reconcile(&s.accounts, &of("usr_1", &["bob", "claude"]), &[])
@@ -1800,7 +1820,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
 #[tokio::test]
 async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
     use quarkd::person_agents::{
-        move_kept, reconcile, MoveTo, Moved, OwnerAgents, OwnerRef, LABEL, PLACEHOLDER,
+        move_kept, reconcile, MoveTo, Moved, OwnerAgents, OwnerRef, PLACEHOLDER,
     };
     struct Cloud {
         answer: Moved,
@@ -1892,7 +1912,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
     // token and key are gone from the runtime.
     for id in [&claude, &bob] {
         let a = s.accounts.get(id).await.unwrap();
-        assert!(a.label == LABEL && !a.removing, "{a:?}");
+        assert!(quarkd::person_agents::kept(&a) && !a.removing, "{a:?}");
     }
     assert_eq!(s.accounts.get(&claude).await.unwrap().pools, vec!["team"]);
     assert!(token_of(&claude).await.unwrap().starts_with(PLACEHOLDER));
@@ -1901,7 +1921,9 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
             .await
             .unwrap();
     assert!(key.starts_with(PLACEHOLDER), "{key}");
-    assert_ne!(s.accounts.get(&someone_elses).await.unwrap().label, LABEL);
+    assert!(!quarkd::person_agents::kept(
+        &s.accounts.get(&someone_elses).await.unwrap()
+    ));
     // Keeping the owner's sign-ins then has nothing to add.
     let changes = reconcile(&s.accounts, &agents, &[]).await.unwrap();
     assert!(changes.is_empty(), "{changes:?}");
