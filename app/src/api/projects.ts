@@ -128,6 +128,9 @@ export const projectsApi = {
   /** Undoes a move: archives the copy there and brings the project back here. */
   unmoveProject: (id: string, token: string) =>
     req<ProjectMove>("POST", `/v1/projects/${enc(id)}:unmove`, { token }),
+  /** Move back: archives the copy there, brings its latest state here and runs the project here again. */
+  returnProject: (id: string, token: string) =>
+    req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),
   unarchiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:unarchive`),
   /** Deletes the project and what Quark keeps for it; `confirmName` must be its name. */

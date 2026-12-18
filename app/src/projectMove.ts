@@ -49,6 +49,12 @@ export async function undoMove(projectId: string, c: Connection): Promise<Projec
   return api.unmoveProject(projectId, t.token);
 }
 
+/** Moves the project back from `c` with the work done there since the move. */
+export async function moveBack(projectId: string, c: Connection): Promise<ProjectMove> {
+  const t = await clusterToken(c);
+  return (await api.returnProject(projectId, t.token)).moved;
+}
+
 /** One line for a move the Cluster has not finished: what it said, or that it is still setting up. */
 export function unfinished(r: MoveReport): string | null {
   if (r.moved) return null;

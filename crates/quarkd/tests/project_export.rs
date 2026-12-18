@@ -1051,3 +1051,141 @@ async fn a_move_waits_for_running_workers() {
     assert_eq!(body["error"]["code"], "workers_running");
     assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
 }
+
+#[tokio::test]
+async fn a_moved_project_moves_back_with_its_new_work() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{back}");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(report["moved"].is_object(), "{report}");
+
+    // Work there after the move: a decision answered, a commit to the
+    // Project repo, a memory.
+    let open = to
+        .store
+        .list_project_decisions(Some(&pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.answer.is_none())
+        .unwrap();
+    let (status, answered) = call(
+        &to.app,
+        "POST",
+        &format!("/v1/decisions/{}:answer", open.id),
+        Some(json!({"answer": "Gateway team owns it"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let bare_there = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let clone = work.path().join("c");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(work.path(), &["clone", "--quiet", &bare_there, "c"]);
+    std::fs::write(clone.join("plan.md"), "Cut over in March.\n").unwrap();
+    git(&clone, &["add", "plan.md"]);
+    git(&clone, &["commit", "--quiet", "-m", "Plan the cut-over"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:main"]);
+    let head_there = git_out(std::path::Path::new(&bare_there), &["rev-parse", "main"]);
+    let beads = installed();
+    if beads {
+        beads_ready(&to, &pid).await;
+        let out = std::process::Command::new(bd())
+            .args(["remember", "--key", "cutover", "--", "Cut over in March."])
+            .current_dir(quarkd::beads::dir_of(to.home.path(), &pid))
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(back["moved"]["returned_at"].is_string(), "{back}");
+    assert_eq!(
+        back["import"]["targets"][0]["outcome"], "imported",
+        "{back}"
+    );
+
+    // Live here with the work done there; frozen there.
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(to.store.get_project(&pid).unwrap().archived_at.is_some());
+    assert_eq!(
+        from.store.get_decision(&open.id).unwrap().answer.as_deref(),
+        Some("Gateway team owns it")
+    );
+    let bare_here = from
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    assert_eq!(
+        git_out(std::path::Path::new(&bare_here), &["rev-parse", "main"]),
+        head_there
+    );
+    if beads {
+        let out = std::process::Command::new(bd())
+            .args(["memories", "--json"])
+            .current_dir(quarkd::beads::dir_of(from.home.path(), &pid))
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("cutover"));
+    }
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}

@@ -118,6 +118,51 @@ impl Store {
         })
     }
 
+    /// Brings `d`, this Project's decision as another Quark last had it, back
+    /// here (Move back, quark#614): a decision answered or acted on there
+    /// takes that answer here; a new one is recorded as
+    /// [`Store::import_decision`] does. Returns whether anything changed.
+    pub fn refresh_decision(&self, project_id: &str, d: &Decision) -> Result<bool> {
+        if d.state == DecisionState::Open {
+            return self.import_decision(project_id, d);
+        }
+        let changed = self.write(|tx, events| {
+            let n = tx.execute(
+                "UPDATE decisions SET state = ?3, answer = ?4, answered_by = ?5, answered_at = ?6,
+                        answered_via = ?7, answer_why = ?8, outcome = ?9, acted_at = ?10
+                 WHERE id = ?1 AND project_id = ?2 AND state = 'open'",
+                params![
+                    d.id,
+                    project_id,
+                    decision_state_str(d.state),
+                    d.answer,
+                    d.answered_by,
+                    d.answered_at,
+                    d.answered_via,
+                    d.answer_why,
+                    d.outcome,
+                    d.acted_at,
+                ],
+            )?;
+            if n > 0 {
+                let mut d = d.clone();
+                d.project_id = project_id.to_string();
+                append_event(
+                    tx,
+                    events,
+                    Some(project_id),
+                    EventType::DecisionAnswered,
+                    serde_json::to_value(&d)?,
+                )?;
+            }
+            Ok(n > 0)
+        })?;
+        if changed {
+            return Ok(true);
+        }
+        self.import_decision(project_id, d)
+    }
+
     /// Records what the asker did with an answered decision, emitting
     /// `decision.acted`. Recording again replaces the outcome.
     pub fn act_on_decision(&self, id: &str, outcome: &str) -> Result<Decision> {

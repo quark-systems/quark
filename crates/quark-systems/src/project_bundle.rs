@@ -286,6 +286,27 @@ pub struct UnmoveProject {
     pub token: String,
 }
 
+/// `POST /v1/projects/{id}:return`: Move back. The target's copy is
+/// archived, its latest state brought back here, and the Project here runs
+/// again.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReturnProject {
+    /// A short-lived token for the target, to archive and export its copy.
+    pub token: String,
+    /// Seconds to wait for Beads here; default 300.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_secs: Option<u64>,
+}
+
+/// What Move back did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ReturnReport {
+    /// This Quark's import of the target's copy.
+    pub import: ProjectImportReport,
+    /// The move, now returned.
+    pub moved: ProjectMove,
+}
+
 /// What a move did.
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct MoveReport {

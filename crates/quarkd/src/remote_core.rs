@@ -196,6 +196,13 @@ const RULES: &[Rule] = &[
     // or removing a Project stays admin.
     rule(POST, "/v1/projects", Action::Steer),
     rule(POST, "/v1/projects/{id}:provision", Action::Steer),
+    // Moving one's own Project, and archiving it as a move does; quarkd
+    // checks the caller owns it (api/routes.rs owner_or_admin).
+    rule(POST, "/v1/projects/{id}:move", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unmove", Action::Steer),
+    rule(POST, "/v1/projects/{id}:return", Action::Steer),
+    rule(POST, "/v1/projects/{id}:archive", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unarchive", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.
@@ -1672,6 +1679,10 @@ mod tests {
             ("POST", "/v1/imports/firstmate", Admin),
             ("POST", "/v1/imports/project", Steer),
             ("POST", "/v1/projects/p1/import", Steer),
+            ("POST", "/v1/projects/p1:move", Steer),
+            ("POST", "/v1/projects/p1:return", Steer),
+            ("POST", "/v1/projects/p1:archive", Steer),
+            ("DELETE", "/v1/projects/p1", Admin),
             ("POST", "/v1/projects/p1/export", View),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),
