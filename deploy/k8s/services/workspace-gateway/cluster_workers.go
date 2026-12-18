@@ -53,6 +53,9 @@ const coreNodePort = 8444
 // workerRelayPort is where a worker's quark-relay accepts the gateway's connection (workspace-entrypoint, worker role).
 const workerRelayPort = 8445
 
+// workerHostSuspendTimeout bounds a worker host's suspend: its memory snapshot and the upload (about 7 minutes for 24 GiB).
+var workerHostSuspendTimeout = 30 * time.Minute
+
 // linkBootWait bounds how long a link waits for a just-woken worker's relay to listen.
 var linkBootWait = 2 * time.Minute
 
@@ -63,6 +66,8 @@ var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 type workerActors interface {
 	Actor(ctx context.Context, ref actorRef) (*ateapi.Actor, error)
 	Suspend(ctx context.Context, ref actorRef) error
+	// Revert leaves the actor SUSPENDED at its last durable snapshot (ateProvisioner.Revert).
+	Revert(ctx context.Context, atespace, actor string) error
 	ListActors(ctx context.Context, atespace string) ([]*ateapi.Actor, error)
 }
 
@@ -183,16 +188,43 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		}
 		w.WriteHeader(http.StatusNoContent)
 	case action == "suspend" && r.Method == http.MethodPost:
-		c.workers.drop(ref)
-		err := c.workers.actors.Suspend(r.Context(), ref)
-		if status.Code(err) == codes.NotFound {
+		if _, err := c.workers.actors.Actor(r.Context(), ref); status.Code(err) == codes.NotFound {
 			clusterError(w, http.StatusNotFound, "not_found", "no such machine")
 			return
-		} else if err != nil && status.Code(err) != codes.FailedPrecondition { // already suspended
-			clusterError(w, http.StatusBadGateway, "suspend_failed", err.Error())
+		} else if err != nil {
+			clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 			return
 		}
-		w.WriteHeader(http.StatusNoContent)
+		c.workers.drop(ref)
+		// The suspend runs on, apart from this request: a big worker host's snapshot takes minutes, longer than the
+		// core waits, and a suspend cancelled part-way can leave the actor SUSPENDING for good. The core reads the
+		// machine's state to see it asleep.
+		go func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), workerHostSuspendTimeout)
+			defer cancel()
+			err := c.workers.actors.Suspend(ctx, ref)
+			if err != nil && status.Code(err) != codes.FailedPrecondition { // already suspended
+				slog.Warn("worker host suspend failed", "atespace", ref.atespace, "actor", ref.name, "err", err)
+			}
+		}()
+		w.WriteHeader(http.StatusAccepted)
+	case action == "revert" && r.Method == http.MethodPost:
+		// The core's repair of a worker host that won't come up (quarkd worker_hosts.rs Doctor): its broken run
+		// is thrown away and it sleeps at its last saved snapshot, to be woken again. Substrate refuses some
+		// states (a stuck SUSPENDING); the core then replaces the host.
+		c.workers.drop(ref)
+		err := c.workers.actors.Revert(r.Context(), ref.atespace, ref.name)
+		switch status.Code(err) {
+		case codes.OK:
+			slog.Info("worker host reverted", "atespace", ref.atespace, "actor", ref.name)
+			w.WriteHeader(http.StatusNoContent)
+		case codes.NotFound:
+			clusterError(w, http.StatusNotFound, "not_found", "no such machine")
+		case codes.FailedPrecondition:
+			clusterError(w, http.StatusConflict, "cannot_revert", err.Error())
+		default:
+			clusterError(w, http.StatusBadGateway, "revert_failed", err.Error())
+		}
 	case action == "link" && r.Method == http.MethodPost:
 		var body struct {
 			Knock string `json:"knock"`
@@ -205,7 +237,7 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		go c.workers.link(dp, ref, body.Knock)
 		w.WriteHeader(http.StatusAccepted)
 	default:
-		clusterError(w, http.StatusMethodNotAllowed, "method", "GET, PUT or DELETE a machine; POST its link or suspend")
+		clusterError(w, http.StatusMethodNotAllowed, "method", "GET, PUT or DELETE a machine; POST its link, suspend or revert")
 	}
 }
 
