@@ -8,6 +8,25 @@ export interface AgentConfig {
   pool?: string | null;
 }
 export interface RepoSource { url: string; name?: string | null }
+
+/** Something a move should know about: `block` stops it until fixed. */
+export interface PreflightCheck { level: "warn" | "block"; code: string; target?: string | null; message: string }
+export interface MoveCounts {
+  issues: number; open_issues: number; memories: number; decisions: number; open_decisions: number;
+  memory_proposals: number; artifacts: number; lfs_objects: number;
+}
+/** A move's preview: what goes, what stays, and what preflight found. */
+export interface MovePreview {
+  targets: { name: string; counts: MoveCounts }[];
+  left_behind?: MoveCounts;
+  checks?: PreflightCheck[];
+}
+/** Where a project moved to; while `returned_at` is empty it is frozen here. */
+export interface ProjectMove { project_id: string; moved_to: string; moved_at: string; generation: number; returned_at?: string | null }
+export interface MoveReport {
+  import: { targets: { outcome: "imported" | "present" | "pending" | "not_imported"; detail?: string | null; checks?: PreflightCheck[] }[] };
+  moved?: ProjectMove | null;
+}
 export type DispatchPreset = "defaults" | "single" | "light_trivial";
 export type DeliveryPolicy = "gated" | "direct";
 export type ProjectStatus = "provisioning" | "ready" | "failed";
@@ -98,6 +117,17 @@ export const projectsApi = {
   createProject: (p: CreateProject) => req<Project>("POST", "/v1/projects", p),
   /** Sets a failed project up again. Answers the project, now `provisioning`. */
   provision: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:provision`),
+  /** What moving the project would take, and what preflight found; writes nothing. */
+  movePreview: (id: string) => req<MovePreview>("GET", `/v1/projects/${enc(id)}/export?dry_run=true`),
+  /** The project's latest move; null when it never moved. */
+  projectMove: (id: string) => req<ProjectMove>("GET", `/v1/projects/${enc(id)}/move`)
+    .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
+  /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. */
+  moveProject: (id: string, to: string, token: string) =>
+    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, { to, token }),
+  /** Undoes a move: archives the copy there and brings the project back here. */
+  unmoveProject: (id: string, token: string) =>
+    req<ProjectMove>("POST", `/v1/projects/${enc(id)}:unmove`, { token }),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),
   unarchiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:unarchive`),
   /** Deletes the project and what Quark keeps for it; `confirmName` must be its name. */

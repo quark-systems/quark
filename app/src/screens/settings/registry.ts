@@ -69,6 +69,7 @@ export const SETTINGS: SettingDef[] = [
   { id: "trigger-rules", group: "notifications", title: "Trigger rules", help: "When an event, a time or a command check fires: wake the coordinator, leave it a note, steer a worker or run a command.", keywords: "cron schedule automation webhook when then rules" },
 
   { id: "hide", group: "lifecycle", title: "Hide from lists", help: "Leaves it out of the left list, All projects, decisions, the PR center and the palette. It keeps running.", keywords: "visibility hidden" },
+  { id: "where-it-runs", group: "lifecycle", title: "Where this project runs", help: "Local, or your Cluster on Quark Cloud. Moving it sends its settings, issues, memory and decisions there and freezes this copy. Sign-ins stay here.", keywords: "move migrate cloud cluster local transfer export" },
   { id: "archive", group: "lifecycle", title: "Archive or delete", help: "Archive stops its coordinator and workers and keeps everything. Delete removes what Quark keeps for it.", keywords: "stop pause remove destroy delete archive" },
 ];
 

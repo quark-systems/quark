@@ -1,0 +1,154 @@
+// Project Settings › Where this project runs (quark#614). On Local in the desktop app it offers
+// Move to Quark Cloud: pick one of your Clusters, see what goes and what preflight found, then
+// move. A moved project shows where it went, with Open on Quark Cloud and Undo move. The words
+// are Local, Quark Cloud and your Cluster.
+import React, { useEffect, useState } from "react";
+import { api, connectionKind, type MovePreview, type Project, type ProjectMove } from "../api";
+import { switchTo } from "../connections";
+import { canMove, moveTargets, moveTo, targetOf, undoMove, unfinished } from "../projectMove";
+import { addProject } from "../store";
+import { errText } from "../util";
+import { Banner, Button, FieldHint, Select } from "../ui";
+
+function useAction() {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const run = async (f: () => Promise<void>) => {
+    setBusy(true); setErr(null);
+    try { await f(); } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+  };
+  return { busy, err, setErr, run };
+}
+
+const plural = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+
+/** What a move takes, in one line. */
+export function moveSummary(p: MovePreview): string {
+  const c = p.targets[0]?.counts;
+  if (!c) return "Nothing to move.";
+  const parts = [
+    plural(c.open_issues, "open issue"),
+    plural(c.memories, "memory", "memories"),
+    plural(c.open_decisions, "open decision"),
+    plural(c.artifacts, "library item"),
+  ];
+  return `Moves its settings, instructions and dispatch rules, ${parts.join(", ")}, and its history of ${plural(c.decisions, "decision")}.`;
+}
+
+export function ProjectMoveSection({ project }: { project: Project }) {
+  const [move, setMove] = useState<ProjectMove | null | undefined>(undefined);
+  useEffect(() => {
+    let live = true;
+    api.projectMove(project.id).then((m) => { if (live) setMove(m); }).catch(() => { if (live) setMove(null); });
+    return () => { live = false; };
+  }, [project.id, project.archived_at]);
+
+  const kind = connectionKind();
+  if (kind !== "local") {
+    return <FieldHint>Runs on {kind === "cloud" ? "your Cluster" : "this hosted workspace"}. Moving it between Clusters comes later.</FieldHint>;
+  }
+  if (move === undefined) return null;
+  if (move && !move.returned_at) return <Moved project={project} move={move} onUndone={setMove} />;
+  return <MoveOffer project={project} onMoved={setMove} />;
+}
+
+function Moved({ project, move, onUndone }: { project: Project; move: ProjectMove; onUndone: (m: ProjectMove) => void }) {
+  const undo = useAction();
+  const target = targetOf(move);
+  const when = new Date(move.moved_at).toLocaleString();
+  return (
+    <div className="flex flex-col gap-3" data-testid="project-moved">
+      <Banner tone="info" title={`Moved to ${target?.name ?? "Quark Cloud"}`}
+        action={target ? <Button onClick={() => switchTo(target)} data-testid="open-moved-project">Open on Quark Cloud</Button> : undefined}>
+        On {when}. This copy is frozen: its coordinator is stopped and nothing here changes.
+      </Banner>
+      <div className="set-row">
+        <Button kind="quiet" disabled={undo.busy || !target} data-testid="undo-move"
+          onClick={() => void undo.run(async () => {
+            const back = await undoMove(project.id, target!);
+            addProject(await api.project(project.id));
+            onUndone(back);
+          })}>
+          {undo.busy ? "Undoing…" : "Undo move"}
+        </Button>
+        <span className="dim">{target
+          ? "Archives the copy on your Cluster and brings the project back here. Work done there since the move stays there."
+          : "Sign in to the Quark Cloud it moved to, to undo the move."}</span>
+      </div>
+      {undo.err && <div className="set-error" role="alert">{undo.err}</div>}
+    </div>
+  );
+}
+
+function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: ProjectMove) => void }) {
+  const targets = moveTargets();
+  const [open, setOpen] = useState(false);
+  const [to, setTo] = useState(targets[0]?.id ?? "");
+  const [preview, setPreview] = useState<MovePreview | null>(null);
+  const load = useAction();
+  const go = useAction();
+  const [note, setNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void load.run(async () => setPreview(await api.movePreview(project.id)));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, project.id]);
+
+  if (!canMove()) return <FieldHint>Runs on Local. Moving it to Quark Cloud is done from the desktop app.</FieldHint>;
+  if (!open) {
+    return (
+      <div className="set-row">
+        <Button onClick={() => setOpen(true)} disabled={targets.length === 0} data-testid="move-project">Move to Quark Cloud…</Button>
+        <span className="dim">{targets.length
+          ? "Runs on Local. Moving it sends it to your Cluster and freezes this copy."
+          : "Runs on Local. Sign in to Quark Cloud first to move it to your Cluster."}</span>
+      </div>
+    );
+  }
+
+  const target = targets.find((c) => c.id === to) ?? null;
+  const checks = preview?.checks ?? [];
+  const blocked = checks.some((c) => c.level === "block");
+  const busyWorkers = checks.some((c) => c.code === "workers_running");
+  const run = () => go.run(async () => {
+    setNote(null);
+    const r = await moveTo(project.id, target!);
+    const why = unfinished(r);
+    if (why) { setNote(why); return; }
+    addProject(await api.project(project.id));
+    onMoved(r.moved!);
+  });
+
+  return (
+    <div className="flex flex-col gap-3" data-testid="move-wizard">
+      {targets.length > 1 && (
+        <Select value={to} onValueChange={setTo} aria-label="Move to" testid="move-target">
+          {targets.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </Select>
+      )}
+      {load.busy && <FieldHint>Checking what moves…</FieldHint>}
+      {load.err && <div className="set-error" role="alert">{load.err}</div>}
+      {preview && <FieldHint>{moveSummary(preview)} No sign-in or key moves: connect your agents on your Cluster.</FieldHint>}
+      {checks.length > 0 && (
+        <ul className="flex flex-col gap-1" data-testid="move-checks">
+          {checks.map((c, i) => (
+            <li key={i} className={c.level === "block" ? "bad" : "dim"}>{c.message}</li>
+          ))}
+        </ul>
+      )}
+      {preview?.left_behind && preview.left_behind.memories > 0 && (
+        <FieldHint>{plural(preview.left_behind.memories, "memory", "memories")} about this computer stay here.</FieldHint>
+      )}
+      {note && <Banner tone="neutral" title="Not moved yet">{note}</Banner>}
+      <div className="set-row">
+        <Button disabled={!preview || blocked || busyWorkers || !target || go.busy} onClick={() => void run()} data-testid="move-confirm">
+          {go.busy ? `Moving to ${target?.name ?? "your Cluster"}…` : `Move to ${target?.name ?? "your Cluster"}`}
+        </Button>
+        <Button kind="quiet" disabled={go.busy} onClick={() => { setOpen(false); setPreview(null); setNote(null); }}>Cancel</Button>
+      </div>
+      {busyWorkers && <FieldHint>Workers still at work must reach review or be cancelled before the move.</FieldHint>}
+      {go.err && <div className="set-error" role="alert">{go.err}</div>}
+    </div>
+  );
+}
