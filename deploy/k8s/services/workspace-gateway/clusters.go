@@ -229,6 +229,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.managePersonAgent(w, r)
 	case r.URL.Path == awsAssumePath:
 		c.assumeRole(w, r)
+	case r.URL.Path == fleetPath || r.URL.Path == fleetHistoryPath:
+		c.serveFleet(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):

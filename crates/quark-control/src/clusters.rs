@@ -131,6 +131,13 @@ pub trait Clusters: Send + Sync {
     async fn act(&self, _data_plane: &str, _action: ClusterAction) -> anyhow::Result<()> {
         anyhow::bail!("this Quark Cluster can't do that")
     }
+    /// The Quark Cluster's nodes and what runs on them, from its metrics
+    /// (workspace-gateway fleet.go): GET `/_fleet` with `query` (`""` for
+    /// now, `history?node=…&window=…` for a chart). Returns its status and
+    /// JSON body.
+    async fn fleet(&self, _query: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster reports no fleet")
+    }
 }
 
 /// What the Quark Cluster says about a Cluster's core.
@@ -556,6 +563,25 @@ impl Clusters for Gateway {
         } else {
             serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
         };
+        Ok((status, body))
+    }
+
+    async fn fleet(&self, query: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        let url = if query.is_empty() {
+            format!("{}/_fleet", self.url)
+        } else {
+            format!("{}/_fleet/{query}", self.url)
+        };
+        let res = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status().as_u16();
+        let body = res.json().await.unwrap_or(serde_json::Value::Null);
         Ok((status, body))
     }
 }
