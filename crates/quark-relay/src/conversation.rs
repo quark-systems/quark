@@ -23,6 +23,10 @@ pub struct Request {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Answer {
     pub found: bool,
+    /// The log found, so the core can read it through the host (older
+    /// relays leave it out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
 }
 
 /// Whether the host's default session roots hold such a log.
@@ -35,8 +39,10 @@ pub fn run_in(req: &Request, roots: &SessionRoots) -> Answer {
     let since = req
         .since_ms
         .map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+    let path = locate_since(req.format, &req.cwd, roots, since);
     Answer {
-        found: locate_since(req.format, &req.cwd, roots, since).is_some(),
+        found: path.is_some(),
+        path,
     }
 }
 

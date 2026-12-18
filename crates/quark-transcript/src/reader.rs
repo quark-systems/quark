@@ -43,14 +43,29 @@ pub struct ReadBatch {
 pub fn read_from(path: &Path, offset: u64, format: SessionFormat) -> io::Result<ReadBatch> {
     let mut file = File::open(path)?;
     let len = file.metadata()?.len();
-    let mut batch = ReadBatch::default();
     let mut pos = offset;
-    if len < offset {
-        batch.restarted = true;
+    let restarted = len < offset;
+    if restarted {
         pos = 0;
     }
     file.seek(SeekFrom::Start(pos))?;
-    let mut reader = BufReader::new(file);
+    let mut batch = read_lines(BufReader::new(file), pos, format)?;
+    batch.restarted = restarted;
+    Ok(batch)
+}
+
+/// [`read_from`] over bytes already read from a log (on a worker host):
+/// `bytes` is the log from byte `start` on.
+pub fn read_bytes(bytes: &[u8], start: u64, format: SessionFormat) -> ReadBatch {
+    read_lines(bytes, start, format).expect("reading memory")
+}
+
+fn read_lines(
+    mut reader: impl BufRead,
+    mut pos: u64,
+    format: SessionFormat,
+) -> io::Result<ReadBatch> {
+    let mut batch = ReadBatch::default();
     let mut line = Vec::new();
     let start = pos;
     let mut at_end = false;
@@ -173,6 +188,23 @@ mod tests {
         let none = read_from(&path, second.next_offset, SessionFormat::Claude).unwrap();
         assert!(none.entries.is_empty());
         assert_eq!(none.next_offset, second.next_offset);
+    }
+
+    #[test]
+    fn bytes_read_elsewhere_parse_like_the_file() {
+        let log = format!("{USER}\n{REPLY}\n{}", &REPLY[..20]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        std::fs::write(&path, &log).unwrap();
+        let from_file = read_from(&path, 0, SessionFormat::Claude).unwrap();
+        let from_bytes = read_bytes(log.as_bytes(), 0, SessionFormat::Claude);
+        assert_eq!(from_bytes, from_file);
+        // From an offset: the bytes start there, offsets stay the file's.
+        let at = USER.len() as u64 + 1;
+        let rest = read_bytes(&log.as_bytes()[at as usize..], at, SessionFormat::Claude);
+        assert_eq!(rest.entries.len(), 1);
+        assert_eq!(rest.entries[0].0, at);
+        assert_eq!(rest.next_offset, from_file.next_offset);
     }
 
     #[test]

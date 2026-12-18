@@ -1151,6 +1151,15 @@ impl Store {
     }
 
     /// The task's working tree on this machine, if the engine reported one.
+    /// The worker host a task runs on, `None` for this machine.
+    pub fn task_host(&self, id: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            c.query_row("SELECT host FROM tasks WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?
+                .ok_or(StoreError::NotFound)
+        })
+    }
+
     pub fn task_worktree(&self, id: &str) -> Result<Option<String>> {
         self.read(|c| {
             c.query_row("SELECT worktree_path FROM tasks WHERE id = ?1", [id], |r| {
