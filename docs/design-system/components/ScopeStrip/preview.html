@@ -1,0 +1,12 @@
+<!-- @dsCard group="Instance admin" height=90 subtitle="Top of every instance admin page" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ScopeStrip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Q.ScopeStrip, { host: 'cloud.acme.dev' }));
+</script>
+</body>
+</html>

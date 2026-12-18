@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -510,7 +510,7 @@ export const CATALOGUE: CatalogueEntry[] = [
     when: "Say the state of anything that waits, runs or finishes (a side chat, a brief, a queued message) in one vocabulary that reads without color.",
     contract: "state: busy (dot, pulses) | needs (diamond) | done (ring) | queued (dashed ring) | failed (square) | idle (flat dot); label says it more exactly in the same state (Delivered, Held 12:40). Text keeps the normal color; border and shape carry the tone.",
     example: () => <div className="cat-inline" style={{ flexWrap: "wrap" }}>
-      {(["busy", "needs", "done", "queued", "failed", "idle"] as const).map((s) => <StatePill key={s} state={s} />)}
+      {(["busy", "needs", "warn", "done", "queued", "failed", "idle"] as const).map((s) => <StatePill key={s} state={s} />)}
       <StatePill state="done" label="Delivered" />
     </div>,
   },
@@ -740,8 +740,8 @@ export const CATALOGUE: CatalogueEntry[] = [
   },
   {
     name: "StatTile",
-    when: "Show one figure at the top of the Usage page.",
-    contract: "label, value, context (one line that compares it to something). Never a made-up health number.",
+    when: "Show one figure at the top of a page: Usage, or the instance Overview (nodes, CPU, memory, disk).",
+    contract: "label, value, context (one line that compares it to something); level warn or crit outlines a tile for something that can run out; children (a Meter) go under. Never a made-up health number.",
     example: () => <div style={{ width: "100%", maxWidth: 220 }}><StatTile label="Runtime hours" value="412 h" context="12% more than November" /></div>,
   },
   {
@@ -772,6 +772,91 @@ export const CATALOGUE: CatalogueEntry[] = [
     when: "List what is known about one thing as label and value pairs, in a Drawer.",
     contract: "rows of [label, value]; a value may be any element (a pill, a person).",
     example: () => <div style={{ width: "100%", maxWidth: 360 }}><Facts rows={[["Owner", "Leo Marsh"], ["Repositories", "acme-robotics/label-printer"], ["Created", "Dec 9, 2026"]]} /></div>,
+  },
+  {
+    name: "Meter",
+    when: "How full something is that can run out: a node's CPU, memory or disk, a worker's memory against its limit. For amounts to compare (hours), use UsageBar.",
+    contract: "percent (0 to 100, or null for not known); label for screen readers; warnAt 80 and critAt 90 by default. Yellow then red, and the percent is always written beside it.",
+    example: () => (
+      <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 280 }}>
+        <Meter percent={41} label="CPU, node-a1" />
+        <Meter percent={84} label="Memory, node-a1" />
+        <Meter percent={93} label="Disk, node-a1" />
+        <Meter percent={null} label="Disk, node-b2" />
+      </div>
+    ),
+  },
+  {
+    name: "ScopeMark",
+    when: "Mark where the console is pointed: an org (its initials) or the whole Quark Cloud Platform (the server tile), in the switcher and its menu.",
+    contract: "org (the org's name); leave it out for the Quark Cloud Platform. size in px, 26 by default. Decorative: the name goes beside it.",
+    example: () => <div className="flex items-center gap-3"><ScopeMark org="Acme Robotics" /><span>Acme Robotics</span><ScopeMark /><span>Quark Cloud Platform</span></div>,
+  },
+  {
+    name: "ScopeStrip",
+    when: "Over every instance admin page, so nobody mistakes a platform-wide change for an org setting.",
+    contract: "host (this Quark Cloud's address); children replace the default sentence.",
+    example: () => <div style={{ width: "100%" }}><ScopeStrip host="cloud.acme.dev" /></div>,
+  },
+  {
+    name: "AlarmRow",
+    when: "One alarm in the instance admin's list: needs you, repairing by itself, watching, or repaired.",
+    contract: "state (needs, busy, warn, done); title as a sentence; where (org › person · host); note (who was told, or when it comes to you); since; onOpen makes the row a button that opens its detail.",
+    example: () => (
+      <div className="flex flex-col overflow-hidden rounded-l border border-line" style={{ width: "100%", maxWidth: 640 }}>
+        <AlarmRow state="needs" title="AWS won't start more nodes: instance quota reached" where="Quark Cluster · us-west-2" since="for 25m" onOpen={() => {}} />
+        <AlarmRow state="busy" title="worker-host-1 stuck going to sleep: replacing it" where="Northwind › Sam Rivera" note="Sam sees: Restarting 2 agents. No work lost." since="for 4m" onOpen={() => {}} />
+        <AlarmRow state="done" title="worker-host-1 crashed (out of memory)" where="Acme Robotics › Dana Okafor · 4 tasks restored" since="Yesterday 20:24" />
+      </div>
+    ),
+  },
+  {
+    name: "StackBar",
+    when: "Show what uses a whole (a node's memory), one segment each, coloured by group (org). Add a legend.",
+    contract: "segments [{label, percent, group, detail}]; label for screen readers. Grey is what is left. Labels show only where they fit; detail is the tooltip.",
+    example: () => <div style={{ width: "100%", maxWidth: 320 }}><StackBar label="Memory on node-a1" segments={[{ label: "Dana", percent: 32, group: 0 }, { label: "Lee", percent: 22, group: 0 }, { label: "Ines", percent: 18, group: 2 }]} /></div>,
+  },
+  {
+    name: "NodeCard",
+    when: "One node in the fleet view's By node layout: what it holds and how full it is.",
+    contract: "name, sub (type · zone), state (a StatePill), segments (StackBar), memory, cpu, disk (percents), chips (GroupChips), note, warn outlines it, onOpen opens its drawer.",
+    example: () => (
+      <div style={{ width: "100%", maxWidth: 380 }}>
+        <NodeCard name="node-a1" sub="r8g.4xlarge · us-west-2a" state={<StatePill state="warn" label="Memory pressure" />} warn memory={91} cpu={38} disk={58}
+          segments={[{ label: "Dana", percent: 32, group: 0 }, { label: "Lee", percent: 22, group: 0 }, { label: "Ines", percent: 18, group: 2 }, { label: "Kai", percent: 19, group: 0 }]}
+          chips={<><GroupChip group={0}>Dana Okafor: runtime + 2 hosts</GroupChip><GroupChip group={2}>Ines Moreau: runtime</GroupChip></>}
+          note="The next wake that needs over 3 GiB goes to another node." onOpen={() => {}} />
+      </div>
+    ),
+  },
+  {
+    name: "GroupChip",
+    when: "Name one thing on a node, with its group's (org's) colour, under a StackBar.",
+    contract: "group (index into GROUP_FILL); children, the text, truncated at 240px.",
+    example: () => <div className="flex gap-1.5"><GroupChip group={0}>Dana Okafor: runtime</GroupChip><GroupChip group={1}>Sam Rivera: worker-host-1</GroupChip></div>,
+  },
+  {
+    name: "TreeCell",
+    when: "The first cell of a row in a nested table: org › runtime › worker host › worker in the fleet view.",
+    contract: "depth (indent 22px a level); expanded (undefined: no children) with onToggle; name; sub; strong for top-level rows.",
+    example: () => (
+      <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 360 }}>
+        <TreeCell depth={0} expanded strong name="Acme Robotics" sub="12 people · 9 projects" onToggle={() => {}} />
+        <TreeCell depth={1} expanded={false} name="Dana Okafor" sub="Arm firmware, Vision stack" onToggle={() => {}} />
+        <TreeCell depth={2} name="worker-host-1" sub="4 workers · 24 GiB" />
+      </div>
+    ),
+  },
+  {
+    name: "LineChart",
+    when: "Percent over time for a few series (CPU, memory, disk) with the alarm line.",
+    contract: "series [{label, color (a CSS variable), points (0 to 100, null for gaps)}]; label says what changed, for screen readers; threshold; from and to under the ends.",
+    example: () => (
+      <div style={{ width: "100%", maxWidth: 480 }}>
+        <LineChart label="Memory climbed from 62% to 84% over 24 hours" threshold={90} from="24 hours ago" to="now"
+          series={[{ label: "CPU", color: "var(--blue)", points: [22, 31, 40, 36, 52, 41, 46, 41] }, { label: "Memory", color: "var(--yellow)", points: [62, 66, 71, 78, 80, 82, 84, 84] }]} />
+      </div>
+    ),
   },
 ];
 

@@ -107,7 +107,7 @@ A **side chat** is a separate conversation with the coordinator about one thing:
 - **Status comes back** as a `Trail` of `StepRow`s on the brief and in the side chat: queued, picked up, worker started, PR opened, done.
 - Typing `@` in the main composer offers side chats; picking one attaches its latest brief as an `ObjectRef` of kind `side-chat`.
 
-**State.** Every state has a shape and a word, so color is never the only signal: busy is a dot, needs you a diamond, done a ring, queued a dashed ring, failed a square, idle a flat dot. Use `StatePill` (or `StateShape` alone in tight rows).
+**State.** Every state has a shape and a word, so color is never the only signal: busy is a dot, needs you a diamond, warning a yellow triangle, done a ring, queued a dashed ring, failed a square, idle a flat dot. Use `StatePill` (or `StateShape` alone in tight rows).
 
 **Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
 
@@ -121,6 +121,17 @@ The **Dispatch** rules (project Settings › Dispatch and the app-wide Dispatch 
 - **A chip opens its editor.** `CandidateEditor` in a `Popover`: harness tiles, model, effort segments, account, and the quota floor as one labelled line ("Skip when quota left for [scope] is below [n] %"), then Earlier/Later (ordered only) and Remove.
 - **Models are picked, not typed.** `ModelPicker` lists the models the harness is known to take (its own catalog, or the ones its manifest names) and models already in the rules; **Other** takes any id. A harness that picks its own model says so instead.
 - The rule's name and When are edited under its row when it is selected; j/k move, J/K reorder, n adds, x x deletes, as before.
+
+## Instance admin and the fleet
+
+An instance admin (a deployment admin) can change things that cover **every org** on a Quark Cloud. Those pages live under one scope, **Quark Cloud Platform**, so it is always clear when a change reaches beyond one org.
+
+- **Switching scope.** The org `Menu` lists "Your orgs", then an **Instance admin** group with Quark Cloud Platform. Its `ScopeMark` is a dark server tile, never org initials. Inside it the nav is Overview, Fleet, Alarms, Sign-in access, and "Back to <org>".
+- **Saying it in words.** Every instance page starts with a `ScopeStrip`: "Instance admin. What you see and change here covers every org on <host>."
+- **Numbers.** Headline numbers are `StatTile`s; a tile at a threshold gets `level` warn or crit. Resource use is a `Meter` with the percentage written beside it, yellow at 80, red at 90; unknown is "—", never 0.
+- **Where things run.** The fleet is a tree table (`TreeCell`: org → Project → worker host) or a grid of `NodeCard`s. A node's memory is a `StackBar` split by org with a `GroupChip` legend; the same org keeps its color everywhere. History is a `LineChart` with the alarm threshold dashed.
+- **Alarms.** `AlarmRow`s in three sections: **Needs you** (only the instance admin can fix it), **Repairing by itself** (who was told, when it escalates), **Repaired**. `StatePill` gains `warn`, a yellow triangle, for "watching". Repairs are automatic and go to the task owner first, then the org admin, then the instance admin, so alarms carry no repair buttons; their actions are snooze, stop new wakes on a node, and links out.
+- **Org privacy.** Instance admins see org and Project names, states and resource use, never content.
 
 ## Long text
 

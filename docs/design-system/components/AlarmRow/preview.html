@@ -1,0 +1,16 @@
+<!-- @dsCard group="Instance admin" height=250 subtitle="Needs you, Repairing, Watching, Repaired" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>AlarmRow preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', maxWidth: '640px' } },
+    h(Q.AlarmRow, { state: 'needs', title: 'AWS won\u2019t start more nodes: instance quota reached', where: 'Cluster eks-quark \u00b7 us-west-2', since: '12 min', onOpen: function () {} }),
+    h(Q.AlarmRow, { state: 'busy', title: 'Worker host w-7 did not wake', where: 'Northwind \u00b7 Billing', note: 'Owner told 09:12 \u00b7 escalates to org admin 09:42', since: '4 min', onOpen: function () {} }),
+    h(Q.AlarmRow, { state: 'warn', title: 'Node ip-10-0-3-12 memory at 84%', where: 'Node pool gvisor', since: '20 min' }),
+    h(Q.AlarmRow, { state: 'done', title: 'Worker host w-2 replaced', where: 'Acme Robotics \u00b7 Selah', since: '1 h' })));
+</script>
+</body>
+</html>

@@ -1,0 +1,13 @@
+<!-- @dsCard group="Instance admin" height=80 subtitle="Org initials and the platform tile" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>ScopeMark preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center' } },
+    h(Q.ScopeMark, { org: 'Acme Robotics' }), h(Q.ScopeMark, { org: 'Northwind' }), h(Q.ScopeMark, {}), h(Q.ScopeMark, { size: 40 })));
+</script>
+</body>
+</html>
