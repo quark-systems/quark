@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Split from a folder of team plans: `quarkd export <project> --split <dir> [--rest <name>]` reads `teams/<team>/`
+  (`project.yaml`, `issues.jsonl`, `memories.jsonl`, `artifacts.txt`, `instructions.md`, `first-sprint.md`); memories
+  several teams share go to the `--rest` program office. A split target's `instructions` replace its
+  `instructions.md` (quark#614).
 - Move back: `POST /v1/projects/{id}:return` archives a moved Project's copy at the target, brings its Project repo,
   decision answers, issues and memories back over the frozen copy and runs it here again; the desktop app's Moved card
   has Move back. On a Cluster, members may move, return and archive their own Projects, so a Project also moves

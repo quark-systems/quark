@@ -39,9 +39,23 @@ Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the rou
 `POST /v1/projects/{id}/export` takes a `SplitSpec` as JSON and writes one target per entry. A target takes the issues it names by id or label, and the memories (by key), decisions, memory proposals and library artifacts (by id or slug) it names. It may narrow `repos` to some of the Project's repos by name and change the `goal`. At most one target has `rest: true` and takes everything no other target names. Naming something the Project lacks, or giving one item to two targets, is a 400.
 
 - A dependency between issues that land in different Projects is cut from the issue and listed in the manifest's `links`. A dependency on an issue no target takes points at the source Project.
-- Each target's Project repo keeps its history and leaves out, in one more commit, the artifacts other targets take.
+- Each target's Project repo keeps its history and leaves out, in one more commit, the artifacts other targets take. A target's `instructions` replace `instructions.md` in that commit.
 - What no target takes is counted in `left_behind` and stays in the source Project. The source is not changed.
 - Importing records each link in `project_links`, by the ids the targets became, and `GET /v1/projects/{id}/links` lists a Project's links in both directions. Each target of a split gets a new id that is the same every time that bundle is imported. A target with no repos that brings a Project repo, such as a program office, is provisioned so it gets a workspace and a coordinator.
+
+#### A split planned as files
+
+`quarkd export <project> --split <plan dir> [--rest <name>] [--dry-run | --print-spec]` builds the `SplitSpec` from a folder with one `teams/<team>/` directory per new Project (`crates/quarkd/src/split_plan.rs`):
+
+| File | Becomes |
+| :--- | :--- |
+| `project.yaml` | `name`, `goal`, and `repos` from `workspace.sources[].name`. When it is not valid YAML (an unquoted goal with a second `: `), these lines are read as they are. |
+| `issues.jsonl` | `issues`: each line's `id` |
+| `memories.jsonl` | `memories`: each line's `key` |
+| `artifacts.txt` | `artifacts`: the library folder of each listed path (`#` lines are comments) |
+| `instructions.md`, `first-sprint.md` | `instructions`: the first, then the second under `## First sprint` |
+
+A memory that more than one team lists is the group's: with `--rest`, a last target of that name (the program office) takes it along with everything no team takes; without it, the memory stays in the source Project. `--print-spec` prints the JSON and reaches no daemon.
 
 ### Preflight
 

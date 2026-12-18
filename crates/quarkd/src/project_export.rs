@@ -297,11 +297,11 @@ pub async fn export_split(
                 .map(|((_, slug), _)| slug.as_str())
                 .collect();
             let bundle = target_root.join("project.git");
-            target_head = Some(if drop.is_empty() {
+            target_head = Some(if drop.is_empty() && t.instructions.is_none() {
                 git(b, &["bundle", "create", &bundle.to_string_lossy(), "--all"])?;
                 h.clone()
             } else {
-                pruned_bundle(b, &drop, &t.name, &bundle)?
+                pruned_bundle(b, &drop, t.instructions.as_deref(), &t.name, &bundle)?
             });
             counts.artifacts = artifact_to.iter().filter(|to| **to == Some(ti)).count();
             counts.lfs_objects = copy_lfs(b, &target_root.join("lfs"))?;
@@ -603,6 +603,7 @@ fn assign(
 fn pruned_bundle(
     bare: &Path,
     drop: &[&str],
+    instructions: Option<&str>,
     target: &str,
     out: &Path,
 ) -> Result<String, ExportError> {
@@ -613,10 +614,22 @@ fn pruned_bundle(
         bare,
         &["clone", "--quiet", "--branch", "main", ".", &clone_s],
     )?;
-    let mut rm = vec!["rm", "-r", "--quiet", "--"];
-    let paths: Vec<String> = drop.iter().map(|a| format!("library/{a}")).collect();
-    rm.extend(paths.iter().map(String::as_str));
-    git(&clone, &rm)?;
+    if !drop.is_empty() {
+        let mut rm = vec!["rm", "-r", "--quiet", "--"];
+        let paths: Vec<String> = drop.iter().map(|a| format!("library/{a}")).collect();
+        rm.extend(paths.iter().map(String::as_str));
+        git(&clone, &rm)?;
+    }
+    if let Some(text) = instructions {
+        let file = clone.join("instructions.md");
+        std::fs::write(&file, text).map_err(io(&file))?;
+        git(&clone, &["add", "instructions.md"])?;
+    }
+    let what = match (drop.len(), instructions.is_some()) {
+        (0, _) => "its own instructions".to_string(),
+        (n, false) => format!("leave {n} artifacts to other Projects"),
+        (n, true) => format!("its own instructions; leave {n} artifacts to other Projects"),
+    };
     git(
         &clone,
         &[
@@ -627,11 +640,9 @@ fn pruned_bundle(
             "commit",
             "--quiet",
             "--no-verify",
+            "--allow-empty",
             "-m",
-            &format!(
-                "Split into {target}: leave {} artifacts to other Projects",
-                drop.len()
-            ),
+            &format!("Split into {target}: {what}"),
         ],
     )?;
     git(

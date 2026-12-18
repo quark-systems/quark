@@ -22163,6 +22163,13 @@
             ],
             "description": "Its goal; the source Project's when absent."
           },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its `instructions.md`, replacing the source Project's in its Project\nrepo."
+          },
           "issues": {
             "type": "array",
             "items": {

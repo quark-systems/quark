@@ -165,6 +165,21 @@ enum Command {
         /// Print what the bundle would hold; write nothing.
         #[arg(long)]
         dry_run: bool,
+        /// Split the Project as the plan in this folder says: one
+        /// `teams/<team>/` directory per new Project, with `project.yaml`,
+        /// `issues.jsonl`, `memories.jsonl`, `artifacts.txt`,
+        /// `instructions.md` and `first-sprint.md`.
+        #[arg(long, value_name = "PLAN_DIR")]
+        split: Option<PathBuf>,
+        /// With --split: one more Project, of this name, takes everything
+        /// no team takes (the program office), memories several teams
+        /// share included.
+        #[arg(long, requires = "split")]
+        rest: Option<String>,
+        /// With --split: print the split the plan makes, as JSON for
+        /// `POST /v1/projects/{id}/export`; reach no daemon.
+        #[arg(long, requires = "split")]
+        print_spec: bool,
         /// The daemon's address.
         #[arg(long, env = "QUARKD_LISTEN",
               default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
@@ -633,8 +648,35 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             project,
             out,
             dry_run,
+            split,
+            rest,
+            print_spec,
             daemon,
-        } => export(&project, out, dry_run, daemon).await,
+        } => {
+            let spec = match &split {
+                Some(dir) => {
+                    let (spec, notes) = quarkd::split_plan::read(dir, rest.as_deref())?;
+                    for name in &notes.lenient {
+                        eprintln!("{name}: project.yaml is not valid YAML; read it line by line");
+                    }
+                    if !notes.shared_memories.is_empty() {
+                        eprintln!(
+                            "{} memories more than one team lists go to {}",
+                            notes.shared_memories.len(),
+                            rest.as_deref()
+                                .unwrap_or("no team: they stay in this Project")
+                        );
+                    }
+                    if print_spec {
+                        println!("{}", serde_json::to_string_pretty(&spec)?);
+                        return Ok(());
+                    }
+                    Some(spec)
+                }
+                None => None,
+            };
+            export(&project, out, dry_run, spec, daemon).await
+        }
         Command::Connections { action } => quarkd::connections_cli::run(action).await,
         Command::Telemetry { home, limit, json } => {
             let home = home.unwrap_or_else(config::default_home);
@@ -885,6 +927,7 @@ async fn export(
     project: &str,
     out: Option<PathBuf>,
     dry_run: bool,
+    split: Option<quark_systems::SplitSpec>,
     daemon: SocketAddr,
 ) -> anyhow::Result<()> {
     use quark_systems::BundleManifest;
@@ -899,7 +942,11 @@ async fn export(
         "/v1/projects/{project}/export{}",
         if dry_run { "?dry_run=true" } else { "" }
     );
-    let (status, body) = request(daemon, "GET", &path, &[])
+    let (method, sent) = match &split {
+        Some(spec) => ("POST", serde_json::to_vec(spec)?),
+        None => ("GET", Vec::new()),
+    };
+    let (status, body) = request(daemon, method, &path, &sent)
         .await
         .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
     if !(200..300).contains(&status) {

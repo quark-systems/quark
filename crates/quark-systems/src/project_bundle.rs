@@ -130,6 +130,10 @@ pub struct SplitTarget {
     /// Also take everything no other target takes. At most one target may.
     #[serde(default)]
     pub rest: bool,
+    /// Its `instructions.md`, replacing the source Project's in its Project
+    /// repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
 }
 
 /// The Project a bundle was taken from.
