@@ -217,7 +217,7 @@ export function Usage({ org, user, runtime, show }: {
           const list = ask?.kind === "upgrade-all" ? outdated : askRow ? [askRow] : [];
           await Promise.all(list.map((r) => api.upgradeCluster(org.id, r.c.id)));
           await load();
-          toast(list.length === 1 ? `${whose(list[0])} was upgraded` : `${list.length} runtimes were upgraded`);
+          toast(list.length === 1 ? `${whose(list[0])} is moving to the newest release` : `${list.length} runtimes are moving to the newest release`);
         }}>
         The newest version has Quark's latest fixes.
       </Dialog>
