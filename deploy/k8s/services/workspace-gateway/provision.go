@@ -364,6 +364,13 @@ func (p *ateProvisioner) Provision(ctx context.Context, ref actorRef, persona st
 			continue // SUSPENDED now: the next GetActor takes the resume branch
 		case ateapi.ActorState_ACTOR_STATE_DELETING:
 			return fmt.Errorf("actor is %s", st)
+		case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+			// A worker host still writing its snapshot (minutes, at 24 GiB): answer its core now rather than hold
+			// it; the core tries again, and replaces a host stuck like this (quarkd worker_hosts.rs SLEEP_MAX).
+			// Cores and workspaces wait: a person is behind those wakes.
+			if !resumed && persona == workerTemplate {
+				return fmt.Errorf("actor is %s: still going to sleep; wake it again once it is asleep", st)
+			}
 		}
 		select {
 		case <-ctx.Done():

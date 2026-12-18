@@ -92,7 +92,12 @@ fn state(s: &str) -> MachineState {
     }
 }
 
+/// Label with Substrate's own state, where [`state`] folds it into a
+/// broader one (`suspending` reads as asleep).
+pub const SUBSTRATE_STATE: &str = "substrate-state";
+
 fn machine(m: MachineInfo) -> Machine {
+    let labels = [(SUBSTRATE_STATE.to_string(), m.state.clone())].into();
     Machine {
         id: if m.id.is_empty() {
             m.name.clone()
@@ -104,7 +109,7 @@ fn machine(m: MachineInfo) -> Machine {
         cpus: 0,
         memory_bytes: 0,
         disk_bytes: 0,
-        labels: Default::default(),
+        labels,
     }
 }
 
