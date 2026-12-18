@@ -543,7 +543,7 @@ export interface HighlightProps { text: string; query?: string }
 
 /** One state vocabulary: a shape plus a word. busy = dot, needs = diamond, done = ring,
  *  queued = dashed ring, failed = square, idle = flat dot. */
-export type StateName = 'busy' | 'needs' | 'done' | 'queued' | 'failed' | 'idle';
+export type StateName = 'busy' | 'needs' | 'warn' | 'done' | 'queued' | 'failed' | 'idle';
 export interface StatePillProps { state: StateName; /** Overrides the default word ("Delivered", "Held 12:40"). */ label?: string; className?: string }
 
 export interface Source { n?: number; title: ReactNode; meta?: ReactNode; href?: string }
@@ -702,3 +702,31 @@ export interface QuarkLoaderProps {
 /** The one loading screen: the Quark mark tracing itself while three quarks orbit it. */
 export declare function QuarkLoader(props: QuarkLoaderProps): JSX.Element;
 export declare const WAKING_LINES: string[];
+
+// Instance admin (the Quark Cloud Platform scope) and the fleet view.
+export interface StatTileProps { label: string; value: ReactNode; /** One line that compares it to something. */ context?: ReactNode; /** Something that can run out, high or critical. */ level?: 'warn' | 'crit'; /** A Meter, under the context. */ children?: ReactNode; className?: string }
+export declare function StatTile(p: StatTileProps): JSX.Element;
+export interface MeterProps { /** 0-100; null when not known. */ percent: number | null; /** For screen readers: "Memory, node-a1". */ label: string; warnAt?: number; critAt?: number; compact?: boolean; className?: string }
+export declare function Meter(p: MeterProps): JSX.Element;
+export declare function meterLevel(percent: number, warnAt?: number, critAt?: number): 'ok' | 'warn' | 'crit';
+export interface MenuItem { label: string; description?: string; lead?: ReactNode; trail?: ReactNode; current?: boolean; danger?: boolean; onSelect?: () => void }
+export interface MenuProps { label: string; groups: { label?: string; items: MenuItem[] }[]; className?: string }
+export declare function Menu(p: MenuProps): JSX.Element;
+export interface ScopeMarkProps { /** The org's name; leave out for the Quark Cloud Platform. */ org?: string; size?: number; className?: string }
+export declare function ScopeMark(p: ScopeMarkProps): JSX.Element;
+export interface ScopeStripProps { /** This Quark Cloud's address. */ host?: string; children?: ReactNode }
+export declare function ScopeStrip(p: ScopeStripProps): JSX.Element;
+export type AlarmState = 'needs' | 'busy' | 'warn' | 'done';
+export interface AlarmRowProps { state: AlarmState; label?: string; title: string; where?: ReactNode; note?: ReactNode; since?: string; selected?: boolean; onOpen?: () => void }
+export declare function AlarmRow(p: AlarmRowProps): JSX.Element;
+export interface StackSegment { label: string; percent: number; group: number; detail?: string }
+export declare const GROUP_FILL: string[];
+export declare function StackBar(p: { segments: StackSegment[]; label: string }): JSX.Element;
+export declare function GroupChip(p: { group: number; children: ReactNode }): JSX.Element;
+export interface NodeCardProps { name: string; sub?: string; state: ReactNode; segments: StackSegment[]; memory: number | null; cpu: number | null; disk: number | null; chips?: ReactNode; note?: ReactNode; warn?: boolean; onOpen?: () => void }
+export declare function NodeCard(p: NodeCardProps): JSX.Element;
+export interface TreeCellProps { depth: number; /** undefined: no children. */ expanded?: boolean; onToggle?: () => void; name: ReactNode; sub?: ReactNode; strong?: boolean }
+export declare function TreeCell(p: TreeCellProps): JSX.Element;
+export interface ChartSeries { label: string; color: string; points: (number | null)[] }
+export interface LineChartProps { series: ChartSeries[]; label: string; threshold?: number; from?: string; to?: string; height?: number }
+export declare function LineChart(p: LineChartProps): JSX.Element;

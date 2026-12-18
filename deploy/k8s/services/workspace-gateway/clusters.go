@@ -113,6 +113,7 @@ type clusters struct {
 	own          ownAccount       // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
 	workers      *clusterWorkers  // worker hosts (cluster_workers.go); nil runs none
 	egressSynced map[string]bool  // dp -> its egress policy was put since this gateway started
+	upgrading    map[string]bool  // dp -> an upgrade of it is running (upgrade)
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
@@ -138,7 +139,7 @@ const clusterRepushEvery = 20 * time.Second
 func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloudInternal string, keys clusterKeyStore, push corePusher) *clusters {
 	c := &clusters{g: g, token: token, keys: keys, push: push,
 		cloudURL: strings.TrimRight(cloudURL, "/"), cloudInternal: strings.TrimRight(cloudInternal, "/"),
-		pushed: map[string]time.Time{}, egressSynced: map[string]bool{}, activeAt: map[string]time.Time{}}
+		pushed: map[string]time.Time{}, egressSynced: map[string]bool{}, upgrading: map[string]bool{}, activeAt: map[string]time.Time{}}
 	c.verify = newCloudVerifier(c.cloudURL, c.cloudInternal+"/.well-known/jwks.json", &http.Client{Timeout: 10 * time.Second})
 	c.sessions = &sessionTokens{url: c.cloudInternal + sessionTokenPath, http: &http.Client{Timeout: 10 * time.Second},
 		now: time.Now, cache: map[[32]byte]sessionToken{}}
@@ -410,8 +411,17 @@ func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// upgradeTimeout bounds one actor's upgrade: a 24 GiB worker host's snapshot alone takes about 7 minutes.
+var upgradeTimeout = 30 * time.Minute
+
 // upgrade moves a Cluster's core and worker hosts to their templates' newest image, as `kind-migrate` does: each is
 // suspended (a snapshot first), repointed and cold-boots on its next use; their files are kept.
+//
+// It answers 202 and runs on apart from the request: snapshots take minutes, longer than Quark Cloud waits, and an
+// upgrade cut off part-way left the Cluster half-moved. The core goes first, and a worker host that can't be moved
+// (stuck, crashed again) doesn't hold the rest back: it is logged, and the core's own repair (quarkd worker_hosts.rs
+// Doctor) replaces a host that stays down, on the new template. Quark Cloud sees the result in the core's state
+// (current).
 func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 	if c.workers == nil || c.g.upgrader == nil {
 		clusterError(w, http.StatusNotImplemented, "not_supported", "this Quark Cluster can't upgrade Clusters")
@@ -427,20 +437,44 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
 	}
-	for _, ref := range refs {
-		persona := workerTemplate
-		if ref.name == clusterRef(dp).name {
-			persona = coreTemplate
-		} else {
-			c.workers.drop(ref)
-		}
-		if err := c.g.upgrader.Upgrade(r.Context(), ref, persona, opts, func(string) {}); err != nil {
-			slog.Error("cluster upgrade", "dp", dp, "actor", ref.name, "err", err)
-			clusterError(w, http.StatusBadGateway, "upgrade_failed", ref.name+": "+err.Error())
-			return
-		}
+	c.mu.Lock()
+	if c.upgrading[dp] {
+		c.mu.Unlock()
+		w.WriteHeader(http.StatusAccepted)
+		return
 	}
-	w.WriteHeader(http.StatusNoContent)
+	c.upgrading[dp] = true
+	c.mu.Unlock()
+	core := refs[len(refs)-1]
+	order := append([]actorRef{core}, refs[:len(refs)-1]...)
+	base := context.WithoutCancel(r.Context())
+	go func() {
+		defer func() {
+			c.mu.Lock()
+			delete(c.upgrading, dp)
+			c.mu.Unlock()
+		}()
+		for _, ref := range order {
+			persona := workerTemplate
+			if ref == core {
+				persona = coreTemplate
+			} else {
+				c.workers.drop(ref)
+			}
+			ctx, cancel := context.WithTimeout(base, upgradeTimeout)
+			err := c.g.upgrader.Upgrade(ctx, ref, persona, opts, func(string) {})
+			cancel()
+			if err != nil {
+				slog.Error("cluster upgrade", "dp", dp, "actor", ref.name, "err", err)
+				if ref == core {
+					return // its worker hosts stay as they are until the next upgrade
+				}
+				continue
+			}
+			slog.Info("cluster upgrade", "dp", dp, "actor", ref.name, "template", persona)
+		}
+	}()
+	w.WriteHeader(http.StatusAccepted)
 }
 
 // clusterActors is a Cluster's worker hosts, then its core.

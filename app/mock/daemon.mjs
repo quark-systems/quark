@@ -2044,6 +2044,9 @@ const server = http.createServer(async (req, res) => {
     if (!proj) return notFound(res);
     return send(res, 200, metricsOf(proj, Number(url.searchParams.get("days")) || 7));
   }
+  if (url.pathname === "/v1/system-health" && req.method === "GET") {
+    return send(res, 200, { level: "ok", headline: "Everything is working.", checks: [], checked_at: new Date().toISOString() });
+  }
   if (url.pathname === "/v1/setup" && req.method === "GET") return send(res, 200, setupReport());
   if ((r = m(/^\/v1\/setup\/([^/]+)$/)) && req.method === "POST") {
     const id = decodeURIComponent(r[1]);

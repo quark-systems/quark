@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- System health: the app and the coordinator can now tell why work isn't happening. `GET /v1/system-health` folds
+  worker hosts (down, being repaired, or past repair), workers waiting for room or blocked, workers that failed to
+  start in the last 15 minutes, signed-out or exhausted accounts, and missing setup into `ok`, `degraded` or `down`
+  with a plain-words problem list. The status bar shows its light and opens the list; a banner shows while new
+  workers can't start, something waits on you, or Quark is repairing a host. The coordinator gets a `system_health`
+  tool, and `start_task` says when the Project's health is not ok.
 - Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
   Quark Cloud deployed with `QUARK_CONTROL_AGENT_SIDECAR_CONFIG` (its settings) and optionally
   `QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV` (every agent's variables) serves them to Clusters' cores at
@@ -331,6 +337,15 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Dispatch selection no longer waits on the coordinator. A quota-balanced tie goes to the candidate listed first,
+  candidates whose quota can't be read are taken in listed order, an ordered rule passes over a candidate with
+  unverifiable quota for the next one that reads, and a rule floor that can't be verified falls through to the default.
+  When you name an agent for a task, the coordinator starts it on that agent; if it can't run, it asks you instead of
+  picking another.
+- The coordinator follows the dispatch rules as they are now. Every escalation lists the Project's current rules,
+  the classifier's leaning and, for a matched rule, its numbered candidates; `choose_profile` takes `rule` with
+  `candidate`, and names an `agent` only when the user named it. Before, coordinators picked from rules and agents
+  they remembered.
 - A worker no longer does a task's work only to have its push refused. A new task's clone on a worker host checks
   that its branch can be pushed before work starts; when GitHub refuses, the task fails at start naming the credential
   the push went out with (on Quark Cloud, the runtime owner's GitHub sign-in through Quark Cloud's App, or the org's

@@ -1610,6 +1610,12 @@ impl crate::cluster_machines::ClusterApi for Core {
             .map(|_| ())
     }
 
+    async fn revert_machine(&self, name: &str) -> anyhow::Result<()> {
+        self.machines_call(Method::POST, &format!("/{name}/revert"), None)
+            .await
+            .map(|_| ())
+    }
+
     async fn delete_machine(&self, name: &str) -> anyhow::Result<()> {
         self.machines_call(Method::DELETE, &format!("/{name}"), None)
             .await

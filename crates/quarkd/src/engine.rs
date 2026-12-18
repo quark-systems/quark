@@ -687,12 +687,14 @@ pub trait EngineAdapter: Send + Sync {
 
     /// Resolve the dispatch rule the coordinator matched an escalated task
     /// to (`rule_N`, a rule's name, or `default`), and start it on the
-    /// profile that rule selects as [`EngineAdapter::start_task`] would.
+    /// profile that rule selects as [`EngineAdapter::start_task`] would, or
+    /// on the rule's `candidate` (numbered from 1) when given.
     async fn choose_rule(
         &self,
         _ws: &WorkspaceRef,
         _task_id: &str,
         _rule: &str,
+        _candidate: Option<usize>,
     ) -> Result<TaskStart, EngineError> {
         Err(EngineError::Invalid(NO_DISPATCH.into()))
     }
@@ -908,6 +910,7 @@ pub enum StubWrite {
     ChooseRule {
         task_id: String,
         rule: String,
+        candidate: Option<usize>,
     },
     ReleaseWorktree {
         task_id: String,
@@ -1542,10 +1545,12 @@ impl EngineAdapter for StubEngine {
         _ws: &WorkspaceRef,
         task_id: &str,
         rule: &str,
+        candidate: Option<usize>,
     ) -> Result<TaskStart, EngineError> {
         self.accept(StubWrite::ChooseRule {
             task_id: task_id.into(),
             rule: rule.into(),
+            candidate,
         })?;
         Ok(TaskStart {
             task_id: task_id.into(),

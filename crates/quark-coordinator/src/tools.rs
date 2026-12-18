@@ -47,6 +47,9 @@ impl WorkerQuestion {
 pub enum ToolCall {
     /// Every task with its state.
     Fleet {},
+    /// Whether Quark can do work now: worker hosts, workers waiting or
+    /// blocked, failed starts, accounts and this machine, in plain words.
+    SystemHealth {},
     /// One task: its instructions, state and recent worker messages.
     Task { task: TaskId },
     /// What a running worker's terminal shows now.
@@ -55,10 +58,10 @@ pub enum ToolCall {
     LoadSkill { name: String },
     /// Start a task. Dispatch picks the agent from the Project's rules;
     /// `rule` is the dispatch rule the coordinator matched it to, resolved
-    /// in place of a classifier's answer. `agent` stays only so calls
-    /// logged before it was refused still read: [`ToolCall::parse`] refuses
-    /// it, because a coordinator naming an agent here skipped the rules on
-    /// every task.
+    /// in place of a classifier's answer. `agent` skips the rules and is
+    /// taken only with `user_named` ([`ToolCall::parse`] refuses it
+    /// otherwise), because a coordinator naming agents itself skipped the
+    /// rules on every task.
     StartTask {
         title: String,
         brief: String,
@@ -68,6 +71,9 @@ pub enum ToolCall {
         agent: Option<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// The user named `agent` for this task.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_named: bool,
         /// The Beads issue the task works on: the engine claims it when the
         /// task starts and closes it when its work lands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,13 +94,22 @@ pub enum ToolCall {
         answer: String,
     },
     /// Pick the agent for a task dispatch escalated: the dispatch rule it
-    /// fits (`rule`), whose profile the rules then select, or an agent.
+    /// fits (`rule`), whose profile the rules then select, or one of that
+    /// rule's own candidates (`rule` and `candidate`). `agent` is refused
+    /// unless `user_named`: a coordinator naming agents itself picked from
+    /// habit, not the rules as the user last set them.
     ChooseProfile {
         task: TaskId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         agent: Option<Agent>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         rule: Option<String>,
+        /// The rule's candidate to take, numbered from 1 in the rule's order.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        candidate: Option<u32>,
+        /// The user named `agent` for this task.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        user_named: bool,
     },
     /// Replace a task's worker in the same worktree.
     Relaunch {
@@ -284,6 +299,7 @@ impl ToolCall {
     pub fn name(&self) -> &'static str {
         match self {
             ToolCall::Fleet {} => "fleet",
+            ToolCall::SystemHealth {} => "system_health",
             ToolCall::Task { .. } => "task",
             ToolCall::Screen { .. } => "screen",
             ToolCall::LoadSkill { .. } => "load_skill",
@@ -323,6 +339,7 @@ impl ToolCall {
         !matches!(
             self,
             ToolCall::Fleet {}
+                | ToolCall::SystemHealth {}
                 | ToolCall::Task { .. }
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
@@ -394,14 +411,27 @@ impl ToolCall {
             }
         };
         match self {
-            ToolCall::Fleet {} => Ok(()),
+            ToolCall::Fleet {} | ToolCall::SystemHealth {} => Ok(()),
             ToolCall::Task { task } | ToolCall::Screen { task } => blank("task", task.as_str()),
-            ToolCall::ChooseProfile { task, agent, rule } => {
+            ToolCall::ChooseProfile {
+                task,
+                agent,
+                rule,
+                candidate,
+                user_named,
+            } => {
                 blank("task", task.as_str())?;
+                if *candidate == Some(0) {
+                    return Err("`candidate` numbers a rule's candidates from 1".into());
+                }
                 match (agent, rule) {
                     (None, None) => Err("give `rule` or `agent`".into()),
                     (Some(_), Some(_)) => Err("give `rule` or `agent`, not both".into()),
                     (None, Some(r)) => blank("rule", r),
+                    (Some(_), None) if candidate.is_some() => {
+                        Err("`candidate` goes with `rule`, not `agent`".into())
+                    }
+                    (Some(_), None) if !user_named => Err(CHOOSE_PROFILE_AGENT.into()),
                     (Some(_), None) => Ok(()),
                 }
             }
@@ -410,6 +440,8 @@ impl ToolCall {
                 title,
                 brief,
                 agent,
+                rule,
+                user_named,
                 issue,
                 ..
             } => {
@@ -422,9 +454,10 @@ impl ToolCall {
                         ));
                     }
                 }
-                match agent {
-                    Some(_) => Err(START_TASK_AGENT.into()),
-                    None => Ok(()),
+                match (agent, rule) {
+                    (Some(_), Some(_)) => Err("give `rule` or `agent`, not both".into()),
+                    (Some(_), None) if !user_named => Err(START_TASK_AGENT.into()),
+                    _ => Ok(()),
                 }
             }
             ToolCall::Steer { task, text, .. } => {
@@ -696,10 +729,17 @@ pub fn is_issue_id(s: &str) -> bool {
 }
 
 pub const START_TASK_AGENT: &str =
-    "start_task takes no `agent`: dispatch picks the agent from the \
-     Project's dispatch rules. Give the rule the task fits as `rule`, or leave it out and dispatch \
-     asks you when it needs a pick. Name an agent only when the user asked for one: start the task \
-     without it, then give it to choose_profile when dispatch asks, or relaunch the task on it.";
+    "start_task takes `agent` only when the user named that agent for this task (then set \
+     `user_named`): dispatch picks the agent from the Project's dispatch rules. Give the rule the \
+     task fits as `rule`, or leave it out and dispatch asks you when it needs a match.";
+
+/// Why `choose_profile` refuses an `agent` the user did not name.
+pub const CHOOSE_PROFILE_AGENT: &str =
+    "choose_profile takes `agent` only when the user named that agent for this task (then set \
+     `user_named`). Otherwise match the task to one of the dispatch rules listed in the escalation, \
+     which are the Project's rules as they are now, and give it as `rule`; to take one of that \
+     rule's own candidates, add `candidate` (its number). Never pick an agent from an earlier task \
+     or from rules you remember: the user may have changed them.";
 
 /// Why `ask_user` refuses a bare question, and what it needs.
 pub const ASK_USER_SHAPE: &str =
@@ -761,13 +801,15 @@ pub fn catalog() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "start_task",
-            description: "Start a task. Write self-contained instructions: the user's ask in their words, scope, and what done looks like. Dispatch picks the agent from the Project's dispatch rules; give `rule` when you already know which rule the task fits (a configured classifier still decides).",
+            description: "Start a task. Write self-contained instructions: the user's ask in their words, scope, and what done looks like. Dispatch picks the agent from the Project's dispatch rules; give `rule` when you already know which rule the task fits (a configured classifier still decides). When the user named the agent for this task (\"launch a scout using fable on claude\"), give it as `agent` with `user_named` instead: the rules are skipped. If that agent cannot run, the task waits and the result says why: ask the user with ask_user, offering what can run, and never swap in another agent yourself.",
             input_schema: object(
                 json!({
                     "title": text("A few words naming the task; for an issue, its id and a short title (`quark-e1c: detect secrets`)."),
                     "brief": text("The worker's instructions."),
                     "repo": text("The Project repo to work in, when there is more than one."),
                     "rule": rule_schema(),
+                    "agent": agent_schema(),
+                    "user_named": {"type": "boolean", "description": "The user named `agent` for this task. Required with `agent`."},
                     "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself.")
                 }),
                 &["title", "brief"],
@@ -795,9 +837,15 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "choose_profile",
-            description: "Pick the agent for a task whose dispatch could not decide. Give the dispatch rule the task fits as `rule`, and the rule's own profiles are selected; give `agent` instead only when the user named one or the rules cannot serve the task.",
+            description: "Pick the agent for a task whose dispatch could not decide. Match the task against the rules the escalation lists (the Project's rules as they are now, not ones you remember) and give the one it fits as `rule`: the rule's own candidates are then selected. When the escalation lists the matched rule's candidates (its quota could not be judged, or it needs approval), add `candidate` with a number to take that one. Give `agent` only when the user named that agent for this task, with `user_named`.",
             input_schema: object(
-                json!({"task": text("Task id."), "rule": rule_schema(), "agent": agent_schema()}),
+                json!({
+                    "task": text("Task id."),
+                    "rule": rule_schema(),
+                    "candidate": {"type": "integer", "minimum": 1, "description": "With `rule`: take this candidate of the rule (numbered from 1 in the rule's order, as the escalation lists them) without judging its quota again."},
+                    "agent": agent_schema(),
+                    "user_named": {"type": "boolean", "description": "The user named `agent` for this task. Required with `agent`."}
+                }),
                 &["task"],
             ),
         },
@@ -1079,6 +1127,11 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(json!({}), &[]),
         },
         ToolSpec {
+            name: "system_health",
+            description: "Whether Quark can do work right now, in plain words: worker hosts down or being repaired, workers waiting for room or blocked, workers that failed to start lately, signed-out or exhausted accounts, and missing setup. Call it when a task won't start, a tool fails in a way that isn't about the task, or the user asks why nothing is happening; then tell the user what it means for their work and whether they need to act.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
             name: "screen",
             description: "What a running worker's terminal shows now, as text: what it is doing, or a prompt or error it is stuck on. Use it when a worker seems stuck or does not react to steers.",
             input_schema: object(json!({"task": text("Task id.")}), &["task"]),
@@ -1156,7 +1209,7 @@ mod tests {
                 json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1"]})
             }
             "load_skill" => json!({"name": "s"}),
-            "fleet" => json!({}),
+            "fleet" | "system_health" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),
             other => panic!("no sample for {other}"),
         };
@@ -1244,6 +1297,45 @@ mod tests {
             ),
             Err(START_TASK_AGENT.to_string())
         );
+        // Unless the user named it.
+        assert!(ToolCall::parse(
+            "start_task",
+            &json!({"title": "t", "brief": "b", "agent": {"harness": "claude", "model": "fable"}, "user_named": true})
+        )
+        .is_ok());
+        assert!(ToolCall::parse(
+            "start_task",
+            &json!({"title": "t", "brief": "b", "agent": {"harness": "claude"}, "user_named": true, "rule": "Scout"})
+        )
+        .is_err());
+        // So did picking an agent from habit when dispatch escalated.
+        let agent = json!({"harness": "kiro", "model": "claude-opus-5.5"});
+        assert_eq!(
+            ToolCall::parse("choose_profile", &json!({"task": "t1", "agent": agent})),
+            Err(CHOOSE_PROFILE_AGENT.to_string())
+        );
+        assert!(ToolCall::parse(
+            "choose_profile",
+            &json!({"task": "t1", "agent": agent, "user_named": true})
+        )
+        .is_ok());
+        assert!(ToolCall::parse(
+            "choose_profile",
+            &json!({"task": "t1", "rule": "Complex", "candidate": 2})
+        )
+        .is_ok());
+        assert!(ToolCall::parse(
+            "choose_profile",
+            &json!({"task": "t1", "rule": "Complex", "candidate": 0})
+        )
+        .is_err());
+        assert!(ToolCall::parse(
+            "choose_profile",
+            &json!({"task": "t1", "agent": agent, "user_named": true, "candidate": 1})
+        )
+        .is_err());
+        let logged = json!({"tool": "choose_profile", "task": "t1", "agent": agent});
+        assert!(serde_json::from_value::<ToolCall>(logged).is_ok());
         // A call logged before that still reads.
         let logged = json!({"tool": "start_task", "title": "t", "brief": "b", "agent": {"harness": "claude"}});
         assert!(serde_json::from_value::<ToolCall>(logged).is_ok());

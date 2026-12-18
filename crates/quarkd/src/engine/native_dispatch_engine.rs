@@ -299,20 +299,22 @@ impl NativeDispatch {
     }
 
     /// The dispatch rule the coordinator matched a task whose dispatch
-    /// escalated to, resolved as a classifier's answer would be.
+    /// escalated to, resolved as a classifier's answer would be, or that
+    /// rule's `candidate` (numbered from 1) taken as it is.
     pub async fn choose_rule(
         &self,
         ws: &WorkspaceRef,
         task: &str,
         rule: &str,
+        candidate: Option<usize>,
     ) -> Result<TaskStart, EngineError> {
         let p = self.roots.remember(ws);
         let t = task_id(task)?;
-        let stage = self
-            .dispatcher
-            .choose_rule(&p, &t, rule)
-            .await
-            .map_err(engine_error)?;
+        let stage = match candidate {
+            Some(n) => self.dispatcher.choose_candidate(&p, &t, rule, n).await,
+            None => self.dispatcher.choose_rule(&p, &t, rule).await,
+        }
+        .map_err(engine_error)?;
         self.settle(&p, &t, stage).await
     }
 

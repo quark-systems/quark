@@ -14,6 +14,7 @@ import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
 import { harnessMark } from "../components/WorkerCard/harnessMarks";
 import { unlistedIds } from "./groups";
 import { useShowHidden } from "./reveal";
+import { HealthItem } from "./SystemHealth";
 
 /** Remaining quota at or under which the account turns yellow, and red. */
 export const QUOTA_LOW = 20;
@@ -97,6 +98,7 @@ export function StatusBar() {
       ) : (
         <ConnectionSwitcher onAddAddress={addAddress} onOpenCloud={remoteAvailable() ? openCloud : undefined} />
       )}
+      {connected && <HealthItem />}
       {connected && <Workers />}
       {connected && <Quota />}
       {error && <Fit className="bad">{error}</Fit>}

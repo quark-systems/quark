@@ -1684,6 +1684,46 @@ async fn a_worker_on_a_worker_host_is_parked_and_resumed_there() {
 }
 
 #[tokio::test]
+async fn a_parked_worker_whose_host_lost_its_worktree_wakes_in_it_restored() {
+    let env = Env::new();
+    let there = env.dir.path().join("there");
+    let sup = parking(&env, false).await.with_hosts(Arc::new(HereAsThere {
+        root: there.clone(),
+        reads: Arc::default(),
+    }));
+    let (p, t) = ids("t1");
+    let mut req = env.request("t1");
+    req.assignment.host = Some(quark_core::HostId::from("m1"));
+    let wt = sup.spawn(req).await.unwrap().worktree.unwrap().path;
+    sup.steer(&p, &t, "ship it").await.unwrap();
+    eventually("parked in review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().1.parked_since().is_some()
+    })
+    .await;
+    // The host is replaced while the worker is parked: its clone is gone.
+    std::fs::remove_dir_all(&wt).unwrap();
+    sup.steer(&p, &t, "fix the conflict").await.unwrap();
+    assert!(
+        wt.is_dir(),
+        "the worktree is taken again before the worker starts"
+    );
+    let woken = sup.task(&p, &t).unwrap().1.current.unwrap();
+    assert_eq!(woken.cause, Cause::Wake);
+    eventually("woken in its worktree", async || {
+        let got = std::fs::read_to_string(woken.dir.join("received")).unwrap_or_default();
+        got.lines().any(|l| l == "- fix the conflict")
+    })
+    .await;
+    for _ in 0..3 {
+        sup.tick().await.unwrap();
+    }
+    let (record, w) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::InReview);
+    assert!(w.current.unwrap().exited.is_none(), "still running");
+}
+
+#[tokio::test]
 async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
     let env = Env::new();
     let sup = parking(&env, true).await;

@@ -1,0 +1,14 @@
+<!-- @dsCard group="Instance admin" height=200 subtitle="CPU and memory over 24 hours, 80% alarm line" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>LineChart preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Q.LineChart, { label: 'Cluster CPU and memory, last 24 hours', threshold: 80, from: '24 h ago', to: 'now', series: [
+    { label: 'Memory', color: 'var(--busy)', points: [52, 55, 58, 61, 60, 64, 70, 74, 79, 83, 84, 82] },
+    { label: 'CPU', color: 'var(--agent)', points: [21, 24, 30, 28, null, 35, 41, 39, 44, 38, 36, 33] }] }));
+</script>
+</body>
+</html>

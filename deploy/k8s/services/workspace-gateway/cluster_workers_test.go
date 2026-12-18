@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +21,25 @@ type fakeWorkerActors struct {
 	mu        sync.Mutex
 	actors    map[actorRef]ateapi.ActorState
 	suspended []actorRef
+	// hold, when set, makes a suspend wait for it; suspendErr is its context's error then.
+	hold       chan struct{}
+	suspendErr error
+}
+
+// suspendedCount waits a moment for a suspend, which runs apart from its request.
+func (f *fakeWorkerActors) suspendedCount(t *testing.T, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		f.mu.Lock()
+		n := len(f.suspended)
+		f.mu.Unlock()
+		if n == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d suspends, want %d", n, want)
+		}
+	}
 }
 
 func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor, error) {
@@ -33,10 +53,28 @@ func (f *fakeWorkerActors) Actor(_ context.Context, ref actorRef) (*ateapi.Actor
 		Status: &ateapi.ActorStatus{State: st}}, nil
 }
 
-func (f *fakeWorkerActors) Suspend(_ context.Context, ref actorRef) error {
+func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
+	if f.hold != nil {
+		<-f.hold
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.suspended = append(f.suspended, ref)
+	f.suspendErr = ctx.Err()
+	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	return nil
+}
+
+func (f *fakeWorkerActors) Revert(_ context.Context, atespace, actor string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ref := actorRef{atespace, actor}
+	switch f.actors[ref] {
+	case ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
+		return status.Error(codes.NotFound, "no actor")
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		return status.Error(codes.FailedPrecondition, "actor is SUSPENDING")
+	}
 	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
 	return nil
 }
@@ -132,8 +170,12 @@ func TestClusterMachineLifecycle(t *testing.T) {
 		!strings.Contains(w.Body.String(), `"name":"w1"`) {
 		t.Fatalf("list: %d %s", w.Code, w.Body)
 	}
-	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", ""); w.Code != 204 || len(actors.suspended) != 1 {
-		t.Fatalf("suspend: %d %v", w.Code, actors.suspended)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/suspend", "svc-token", ""); w.Code != 202 {
+		t.Fatalf("suspend: %d", w.Code)
+	}
+	actors.suspendedCount(t, 1)
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/suspend", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("suspend of no such machine: %d", w.Code)
 	}
 	// Deleting the Cluster takes its worker hosts too.
 	if w := f.do("DELETE", "/_clusters/dp_abc", "svc-token", ""); w.Code != 204 {
@@ -234,10 +276,90 @@ func TestClusterSleepsAndUpgradesWithItsWorkerHosts(t *testing.T) {
 	}
 	up := &fakeUpgrader{done: make(chan struct{}, 4)}
 	f.c.g.upgrader = up
-	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 204 {
+	if w := f.do("POST", "/_clusters/dp_abc/upgrade", "svc-token", ""); w.Code != 202 {
 		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
 	}
-	if got := strings.Join(up.calls, ","); got != "dp-abc/w-w1 "+workerTemplate+",dp-abc/core "+coreTemplate {
-		t.Fatalf("upgraded %s", got)
+	<-up.done
+	<-up.done
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	if got := strings.Join(up.calls, ","); got != "dp-abc/core "+coreTemplate+",dp-abc/w-w1 "+workerTemplate {
+		t.Fatalf("upgraded %s, want the core then its worker host", got)
+	}
+}
+
+// A worker host that can't be moved (stuck going to sleep) doesn't stop the others; the upgrade outlives its request.
+func TestAStuckWorkerHostDoesNotHoldBackAnUpgrade(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	for _, n := range []string{"core", "w-w1", "w-w2"} {
+		actors.actors[actorRef{"dp-abc", n}] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	}
+	up := &fakeUpgrader{done: make(chan struct{}, 4), failOn: "w-w1"}
+	f.c.g.upgrader = up
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "/_clusters/dp_abc/upgrade", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	cancel()
+	if w.Code != 202 {
+		t.Fatalf("upgrade: %d %s", w.Code, w.Body)
+	}
+	for range 3 {
+		<-up.done
+	}
+	up.mu.Lock()
+	defer up.mu.Unlock()
+	if len(up.calls) != 3 || !strings.Contains(strings.Join(up.calls, ","), "dp-abc/w-w2") {
+		t.Fatalf("upgraded %v", up.calls)
+	}
+	for _, e := range up.ctxErrs {
+		if e != nil {
+			t.Fatalf("an actor's upgrade ended with its request: %v", e)
+		}
+	}
+}
+
+// A big worker host's snapshot outlasts the core's request: the suspend must not end with it.
+func TestAWorkerHostSuspendOutlivesItsRequest(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	ref := actorRef{"dp-abc", "w-w1"}
+	actors.actors[ref] = ateapi.ActorState_ACTOR_STATE_RUNNING
+	actors.hold = make(chan struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	r := httptest.NewRequest("POST", "/_clusters/dp_abc/machines/w1/suspend", nil).WithContext(ctx)
+	r.Header.Set("Authorization", "Bearer svc-token")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 202 {
+		t.Fatalf("suspend: %d %s", w.Code, w.Body)
+	}
+	cancel() // the core gave up waiting, mid-snapshot
+	close(actors.hold)
+	actors.suspendedCount(t, 1)
+	actors.mu.Lock()
+	defer actors.mu.Unlock()
+	if err := actors.suspendErr; err != nil {
+		t.Fatalf("the suspend's context ended with the request: %v", err)
+	}
+}
+
+// The core's repair: a crashed host goes back to its snapshot; a stuck sleep can't, and says so.
+func TestAWorkerHostIsRevertedForItsCore(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[actorRef{"dp-abc", "w-w1"}] = ateapi.ActorState_ACTOR_STATE_CRASHED
+	actors.actors[actorRef{"dp-abc", "w-w2"}] = ateapi.ActorState_ACTOR_STATE_SUSPENDING
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "svc-token", ""); w.Code != 204 ||
+		actors.actors[actorRef{"dp-abc", "w-w1"}] != ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("revert: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w2/revert", "svc-token", ""); w.Code != 409 {
+		t.Fatalf("revert of a stuck sleep: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/revert", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("revert of no such machine: %d", w.Code)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "", ""); w.Code != 401 {
+		t.Fatalf("revert without the token: %d", w.Code)
 	}
 }

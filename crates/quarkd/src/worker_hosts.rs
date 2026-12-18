@@ -88,6 +88,58 @@ const READY_WAIT: Duration = Duration::from_secs(300);
 /// The tmux server workers run in on a worker host.
 pub const TMUX_SOCKET: &str = "quark";
 /// Waits between connection attempts, doubling to the last.
+/// How long a worker host may fail to come up before each repair step.
+const REPAIR_AFTER: Duration = Duration::from_secs(5 * 60);
+
+/// Longest a worker host takes to go to sleep (a 24 GiB host's snapshot is
+/// about 7 minutes). One still going to sleep after this is stuck, and is
+/// replaced at once: Substrate can't revert a sleep that never finished.
+const SLEEP_MAX: Duration = Duration::from_secs(15 * 60);
+
+/// A step of repairing a worker host whose machine won't come up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Repair {
+    /// Back to its last saved state (a crashed run or a stuck sleep thrown away).
+    Revert,
+    /// A fresh machine; worktrees come back from their checkpoints.
+    Replace,
+    /// Nothing left to try: say so.
+    GiveUp,
+}
+
+/// When a worker host that keeps failing to come up is due its next repair
+/// step: one every [`REPAIR_AFTER`] of failing, in [`Repair`]'s order.
+#[derive(Debug, Default)]
+struct Doctor {
+    down_since: Option<Instant>,
+    /// Steps taken so far.
+    step: usize,
+}
+
+impl Doctor {
+    /// The host is stuck going to sleep: straight to a fresh one, unless
+    /// that was tried already.
+    fn stuck_asleep(&mut self, now: Instant) -> Option<Repair> {
+        self.down_since.get_or_insert(now);
+        if self.step > 1 {
+            return self.due(now);
+        }
+        self.step = 2;
+        Some(Repair::Replace)
+    }
+
+    fn due(&mut self, now: Instant) -> Option<Repair> {
+        const STEPS: [Repair; 3] = [Repair::Revert, Repair::Replace, Repair::GiveUp];
+        let since = *self.down_since.get_or_insert(now);
+        let next = *STEPS.get(self.step)?;
+        if now.duration_since(since) < REPAIR_AFTER * (self.step as u32 + 1) {
+            return None;
+        }
+        self.step += 1;
+        Some(next)
+    }
+}
+
 const BACKOFF: [Duration; 5] = [
     Duration::from_secs(5),
     Duration::from_secs(10),
@@ -894,6 +946,9 @@ impl Connection {
         let id = self.host.id.clone();
         let mut wake = self.wake.clone();
         let mut failures = 0usize;
+        let mut doctor = Doctor::default();
+        // When this quarkd last put the host to sleep; never, after a restart.
+        let mut slept_at: Option<Instant> = None;
         // A machine found asleep stays so until a worker is placed there.
         if self.idle_after.is_some() && self.machine_asleep().await {
             tracing::info!(host = %id, "worker host is asleep");
@@ -905,6 +960,10 @@ impl Connection {
             match self.connect().await {
                 Ok((link, rt, home)) => {
                     failures = 0;
+                    if doctor.step > 0 {
+                        tracing::info!(host = %id, steps = doctor.step, "worker host repaired");
+                    }
+                    doctor = Doctor::default();
                     tracing::info!(host = %id, relay = link.version(), port = link.listen_port(), home = %home.display(), "worker host connected");
                     forget_host_wide_github_token(rt.as_ref()).await;
                     let tmux = Arc::new(TmuxSessions::with_socket(rt.clone(), TMUX_SOCKET));
@@ -953,6 +1012,7 @@ impl Connection {
                     self.wiring.worktrees.unset_host(&id);
                     if idle {
                         self.sleep().await;
+                        slept_at = Some(Instant::now());
                         let _ = wake.changed().await;
                         tracing::info!(host = %id, "waking worker host for a worker");
                         continue;
@@ -966,7 +1026,19 @@ impl Connection {
                 Err(e) => {
                     let reason = format!("{e:#}");
                     tracing::warn!(host = %id, error = %reason, "worker host not connected");
-                    self.health(Health::Unreachable { reason }).await;
+                    let now = Instant::now();
+                    let step = if self.stuck_asleep(slept_at).await {
+                        doctor.stuck_asleep(now)
+                    } else {
+                        doctor.due(now)
+                    };
+                    match step {
+                        Some(step) => {
+                            let reason = self.repair(step).await.unwrap_or(reason);
+                            self.health(Health::Unreachable { reason }).await;
+                        }
+                        None => self.health(Health::Unreachable { reason }).await,
+                    }
                     tokio::time::sleep(BACKOFF[failures.min(BACKOFF.len() - 1)]).await;
                     failures += 1;
                 }
@@ -1018,11 +1090,19 @@ impl Connection {
                     idle_since = None;
                 } else {
                     let since = *idle_since.get_or_insert_with(Instant::now);
-                    let used = self.demand.used.lock().unwrap();
-                    if since.elapsed() >= after && used.elapsed() >= after {
+                    let used = self.demand.used.lock().unwrap().elapsed();
+                    if since.elapsed() >= after && used >= after {
                         wake.borrow_and_update();
                         self.wiring.places.disconnect(&self.host.id);
                         tracing::info!(host = %self.host.id, idle_secs = after.as_secs(), "worker host is idle");
+                        // Its work goes to origin before it sleeps: a sleep that fails can
+                        // end in a repair that starts the host afresh.
+                        crate::checkpoints::all(
+                            rt,
+                            &self.host.id,
+                            (self.wiring.worktrees_on)(&self.host.id),
+                        )
+                        .await;
                         return;
                     }
                 }
@@ -1140,6 +1220,61 @@ impl Connection {
             other => {
                 link.close();
                 bail!("no home directory on {}: {other:?}", self.host.id)
+            }
+        }
+    }
+
+    /// Whether the host's machine has been going to sleep for longer than a
+    /// sleep takes ([`SLEEP_MAX`]), counted from when this quarkd put it to
+    /// sleep (`slept_at`; a sleep from before it started is long over).
+    async fn stuck_asleep(&self, slept_at: Option<Instant>) -> bool {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return false;
+        };
+        if slept_at.is_some_and(|t| t.elapsed() < SLEEP_MAX) {
+            return false;
+        }
+        matches!(b.get(machine).await, Ok(Some(m))
+            if m.labels.get(crate::cluster_machines::SUBSTRATE_STATE).map(String::as_str) == Some("suspending"))
+    }
+
+    /// One step of repairing a backend's machine that won't come up
+    /// ([`Doctor`]). Returns what to tell people, `None` when this host has
+    /// no machine to repair.
+    async fn repair(&self, step: Repair) -> Option<String> {
+        let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
+            return None;
+        };
+        let id = &self.host.id;
+        match step {
+            Repair::Revert => {
+                tracing::warn!(host = %id, machine = %machine, "worker host is stuck; reverting it to its last saved state");
+                match b.revert(machine).await {
+                    Ok(()) => Some("repairing it: restarting from its last saved state".into()),
+                    Err(e) => {
+                        tracing::warn!(host = %id, machine = %machine, error = %e, "could not revert the worker host");
+                        None
+                    }
+                }
+            }
+            Repair::Replace => {
+                // Its workers' worktrees come back from their checkpoints on origin when
+                // they are taken again (CloneWorktrees), so a fresh machine loses at most
+                // the minutes since the last one.
+                tracing::warn!(host = %id, machine = %machine, "worker host is still stuck; replacing it with a fresh one");
+                match b.destroy(machine).await {
+                    Ok(()) => Some(
+                        "repairing it: starting a fresh worker host; work comes back from its last checkpoint".into(),
+                    ),
+                    Err(e) => {
+                        tracing::warn!(host = %id, machine = %machine, error = %e, "could not replace the worker host");
+                        None
+                    }
+                }
+            }
+            Repair::GiveUp => {
+                tracing::error!(host = %id, machine = %machine, "worker host could not be repaired");
+                Some("Quark could not repair this worker host; its workers wait for it".into())
             }
         }
     }
@@ -1523,6 +1658,25 @@ fn upstream(listen: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_host_that_stays_down_is_reverted_then_replaced_then_reported() {
+        let t0 = Instant::now();
+        let mut d = Doctor::default();
+        assert_eq!(d.due(t0), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER / 2), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER), Some(Repair::Revert));
+        assert_eq!(d.due(t0 + REPAIR_AFTER + Duration::from_secs(60)), None);
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 2), Some(Repair::Replace));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+        assert_eq!(d.due(t0 + REPAIR_AFTER * 10), None);
+
+        // Stuck going to sleep: a fresh host at once, then the rest as before.
+        let mut d = Doctor::default();
+        assert_eq!(d.stuck_asleep(t0), Some(Repair::Replace));
+        assert_eq!(d.stuck_asleep(t0 + Duration::from_secs(60)), None);
+        assert_eq!(d.stuck_asleep(t0 + REPAIR_AFTER * 3), Some(Repair::GiveUp));
+    }
 
     fn write(dir: &Path, name: &str, text: &str) {
         std::fs::write(dir.join(name), text).unwrap();

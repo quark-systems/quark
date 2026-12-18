@@ -1,0 +1,13 @@
+<!-- @dsCard group="Instance admin" height=90 subtitle="Memory on one node, coloured by org" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>StackBar preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '420px' } }, h(Q.StackBar, { label: 'Memory on ip-10-0-1-4', segments: [
+    { label: 'Acme', percent: 38, group: 0 }, { label: 'Northwind', percent: 22, group: 1 }, { label: 'System', percent: 11, group: 5 }] })));
+</script>
+</body>
+</html>

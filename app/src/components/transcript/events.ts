@@ -203,6 +203,8 @@ const NEEDS: Record<string, [label: string, tone: WakeItem["tone"]]> = {
   answered: ["You answered", "busy"],
   requested: ["Requested", "busy"],
   "rule failed": ["Rule failed", "failed"],
+  "match a rule": ["Match a rule", "needs-you"],
+  // Wakes logged before the item was renamed.
   "pick an agent": ["Pick an agent", "needs-you"],
   "spawn failed": ["Could not start", "failed"],
   "host unhealthy": ["Host unhealthy", "failed"],
@@ -212,7 +214,7 @@ const NEEDS: Record<string, [label: string, tone: WakeItem["tone"]]> = {
 };
 
 /** What the engine repeats after a worker's name, which the label already says. */
-const ECHO = /^(merged|done|asks|pick an agent|could not start|blocked|failed):\s*/;
+const ECHO = /^(merged|done|asks|match a rule|pick an agent|could not start|blocked|failed):\s*/;
 
 /** A native engine wake (`Turn::briefing` in quark-coordinator): a count line, then `- [need] summary` rows. */
 function nativeWake(t: string): Omit<EngineEvent, "raw"> | null {

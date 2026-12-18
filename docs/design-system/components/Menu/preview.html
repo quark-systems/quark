@@ -1,0 +1,18 @@
+<!-- @dsCard group="Instance admin" height=300 subtitle="Org menu with the Quark Cloud Platform scope" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Menu preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { maxWidth: '280px' } }, h(Q.Menu, { label: 'Switch org', groups: [
+    { label: 'Your orgs', items: [
+      { label: 'Acme Robotics', lead: h(Q.ScopeMark, { org: 'Acme Robotics', size: 22 }), current: true },
+      { label: 'Northwind', lead: h(Q.ScopeMark, { org: 'Northwind', size: 22 }) }] },
+    { label: 'Instance admin', items: [
+      { label: 'Quark Cloud Platform', description: 'Every org on this instance', lead: h(Q.ScopeMark, { size: 22 }) }] },
+    { items: [{ label: 'New org' }] }] })));
+</script>
+</body>
+</html>

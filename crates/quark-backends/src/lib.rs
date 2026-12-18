@@ -158,6 +158,16 @@ pub trait Backend: Send + Sync {
     /// first; absent is fine.
     async fn destroy(&self, name: &str) -> Result<()>;
 
+    /// Throw away a machine's broken run (crashed, or stuck between states)
+    /// and leave it asleep at its last saved state, to wake again. The
+    /// first step of quarkd's repair of a worker host that won't come up.
+    async fn revert(&self, name: &str) -> Result<()> {
+        Err(quark_core::CoreError::Unsupported(format!(
+            "reverting machine {name} on {}",
+            self.name()
+        )))
+    }
+
     /// For a backend whose machines dial in ([`Capabilities::dials_in`]) but
     /// can't dial on their own: have the machine's relay connected to the
     /// core now. quarkd asks each time it waits for a machine's link. Others

@@ -22,6 +22,8 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: chat bar, omnibox, prompt bar.
 - **Setup**: the page listing what this Mac still needs before Quark can run a project (tools, sign-ins), with a button for each fix Quark can make itself. It opens on its own the first time something is missing; the app menu reaches it after that.
   _Avoid_: onboarding, wizard, doctor (in copy).
+- **System health**: whether Quark can do work right now: the light in the status bar (Healthy, a count of problems, or Workers can't start), the list of problems it opens, and a banner over the screen while something stops new workers, waits on you, or is being repaired. Each problem says what it means for your workers first; host names are only in its detail. The coordinator reads the same list.
+  _Avoid_: status page, incidents, outage, doctor (in copy), disconnected (for a worker host being repaired).
 - **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Updates and Setup.
   _Avoid_: preferences, app settings (Settings is a project's).
 - **Appearance**: System, Light or Dark. System follows the computer's setting and is the default.

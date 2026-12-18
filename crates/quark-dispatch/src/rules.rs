@@ -253,8 +253,27 @@ impl DispatchConfig {
             .map(Self::rule_id)
     }
 
-    /// The rules as the coordinator matches them when no classifier is
-    /// configured: each rule's id, name and condition, then the default.
+    /// The profiles of the rule the coordinator names (`rule_N`, a rule's
+    /// name, or `default`), in the rule's own order.
+    pub fn profiles_of(&self, name: &str) -> Option<&[Profile]> {
+        let id = self.find_rule(name)?;
+        if id == crate::classify::DEFAULT_CHOICE {
+            return Some(&self.default);
+        }
+        self.rule(&id).map(|r| r.profiles.as_slice())
+    }
+
+    /// `rule_N (Name)` for a rule id, or the id alone when the rule has no
+    /// name (or is `default`).
+    pub fn rule_label(&self, id: &str) -> String {
+        match self.rule(id).and_then(|r| r.name.as_deref()) {
+            Some(n) => format!("{id} ({n})"),
+            None => id.to_string(),
+        }
+    }
+
+    /// The rules as the coordinator matches them: each rule's id, name and
+    /// condition, then the default.
     pub fn menu(&self) -> String {
         let mut out: Vec<String> = self
             .rules

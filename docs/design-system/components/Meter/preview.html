@@ -1,0 +1,14 @@
+<!-- @dsCard group="Instance admin" height=150 subtitle="Fine, high at 80, critical at 90, not known" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Meter preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', gap: '10px', maxWidth: '320px' } },
+    h(Q.Meter, { percent: 42, label: 'CPU' }), h(Q.Meter, { percent: 84, label: 'Memory' }),
+    h(Q.Meter, { percent: 93, label: 'Disk' }), h(Q.Meter, { percent: null, label: 'GPU' })));
+</script>
+</body>
+</html>

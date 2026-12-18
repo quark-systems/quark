@@ -750,8 +750,11 @@ impl EngineAdapter for NativeEngine {
         ws: &WorkspaceRef,
         task: &str,
         rule: &str,
+        candidate: Option<usize>,
     ) -> Result<TaskStart, EngineError> {
-        self.dispatch()?.choose_rule(ws, task, rule).await
+        self.dispatch()?
+            .choose_rule(ws, task, rule, candidate)
+            .await
     }
 
     async fn resolve_dispatch(

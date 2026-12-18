@@ -289,6 +289,7 @@ pub struct EngineHands {
     channels: Option<Arc<quark_triggers::Engine>>,
     side_chats: Option<Arc<crate::side_chats::SideChats>>,
     issues: Option<crate::issues::Issues>,
+    health: Option<crate::system_health::Probe>,
 }
 
 impl EngineHands {
@@ -299,7 +300,31 @@ impl EngineHands {
             channels: None,
             side_chats: None,
             issues: None,
+            health: None,
         }
+    }
+
+    /// Answer `system_health`, and note trouble on `start_task`, through
+    /// `probe`.
+    pub fn with_health(mut self, probe: crate::system_health::Probe) -> Self {
+        self.health = Some(probe);
+        self
+    }
+
+    /// The Project's health when it is not ok, as a line to add to a
+    /// result.
+    async fn health_note(&self, project: &str) -> Option<String> {
+        let h = self.health.as_ref()?.read(false).await.for_project(project);
+        (h.level != crate::system_health::HealthLevel::Ok).then(|| {
+            format!(
+                "\nSystem health is {}: {} Call system_health before telling the user when this work will run.",
+                match h.level {
+                    crate::system_health::HealthLevel::Down => "down",
+                    _ => "degraded",
+                },
+                h.headline
+            )
+        })
     }
 
     /// Answer the issue tools through each Project's issue provider.
@@ -652,9 +677,24 @@ fn started(s: &TaskStart) -> String {
             format!("Queued {t}: {reason}. It starts when a host has room.")
         }
         StartOutcome::Escalated { reason } => format!(
-            "Created {t}, but dispatch left its agent to you: {reason}. Pick with choose_profile for task {t}."
+            "Created {t}, but dispatch left its agent to you: {reason}. Match it to a rule with choose_profile for task {t}."
         ),
     }
+}
+
+/// What the coordinator is told when the agent the user named cannot run:
+/// the user decides, the coordinator never swaps in another agent.
+fn named_cannot_run(t: &str, agent: &Agent, reason: &str) -> String {
+    let mut name = agent.harness.clone();
+    if let Some(m) = &agent.model {
+        name.push_str(&format!(" {m}"));
+    }
+    format!(
+        "Created {t}, but the agent the user named, {name}, cannot run: {reason}. The task waits. \
+         Ask the user with ask_user what to do, offering what can run (another account or model of \
+         that agent, or the Project's dispatch rules), and do not swap in another agent yourself. \
+         Their answer goes to choose_profile for task {t}."
+    )
 }
 
 /// What the coordinator is told after its `choose_profile`. A pick that
@@ -665,12 +705,22 @@ fn picked(s: &TaskStart) -> String {
     match &s.outcome {
         StartOutcome::Escalated { reason } => format!(
             "Your pick for {t} ran, but dispatch still cannot place it: {reason}. Picking the \
-             same rule again gets the same answer until that changes. Name an agent instead, \
-             with `agent` as an object: \
-             choose_profile {{\"task\": \"{t}\", \"agent\": {{\"harness\": \"<harness id>\", \"model\": \"<model id>\"}}}}, \
-             or tell the user what blocks it."
+             same rule again gets the same answer until that changes. Take another of the rule's \
+             candidates with `candidate`, or ask the user with ask_user what to do."
         ),
         _ => started(s),
+    }
+}
+
+/// `e` with `note` after its words.
+fn with_note(e: CoreError, note: &str) -> CoreError {
+    match e {
+        CoreError::Invalid(m) => CoreError::Invalid(format!("{m}{note}")),
+        CoreError::NotFound(m) => CoreError::NotFound(format!("{m}{note}")),
+        CoreError::Refused(m) => CoreError::Refused(format!("{m}{note}")),
+        CoreError::Unsupported(m) => CoreError::Unsupported(format!("{m}{note}")),
+        CoreError::Backend(m) => CoreError::Backend(format!("{m}{note}")),
+        other => other,
     }
 }
 
@@ -705,6 +755,16 @@ impl Hands for EngineHands {
                     tasks.iter().map(task_line).collect::<Vec<_>>().join("\n")
                 };
                 Ok(format!("{list}{}", pending_lines(&pending)))
+            }
+            ToolCall::SystemHealth {} => {
+                let probe = self.health.as_ref().ok_or_else(|| {
+                    CoreError::Unsupported("system health is not available in this daemon".into())
+                })?;
+                Ok(probe
+                    .read(false)
+                    .await
+                    .for_project(ws.project_id.as_str())
+                    .render())
             }
             ToolCall::Task { task } => {
                 let tasks = self.tasks(&ws).await?;
@@ -992,6 +1052,7 @@ impl Hands for EngineHands {
                 agent,
                 rule,
                 issue,
+                ..
             } => {
                 let task = NewTask {
                     title: title.clone(),
@@ -1000,8 +1061,22 @@ impl Hands for EngineHands {
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
                 };
-                let start = self.engine.start_task(&ws, &task).await.map_err(core)?;
-                let mut out = started(&start);
+                let start = match self.engine.start_task(&ws, &task).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let e = core(e);
+                        return Err(match self.health_note(&ws.project_id).await {
+                            Some(note) => with_note(e, &note),
+                            None => e,
+                        });
+                    }
+                };
+                let mut out = match (&start.outcome, agent) {
+                    (StartOutcome::Escalated { reason }, Some(a)) => {
+                        named_cannot_run(&start.task_id, a, reason)
+                    }
+                    _ => started(&start),
+                };
                 if let Some(issue) = issue {
                     let (store, pid) = (self.store.clone(), ws.project_id.clone());
                     let (tid, iid) = (start.task_id.clone(), issue.clone());
@@ -1010,16 +1085,30 @@ impl Hands for EngineHands {
                         " It works on {issue}: Quark claims the issue while the task runs and closes it when the work lands."
                     ));
                 }
+                if let Some(note) = self.health_note(&ws.project_id).await {
+                    out.push_str(&note);
+                }
                 Ok(out)
             }
-            ToolCall::ChooseProfile { task, agent, rule } => {
+            ToolCall::ChooseProfile {
+                task,
+                agent,
+                rule,
+                candidate,
+                ..
+            } => {
                 let start = match (agent, rule) {
                     (Some(agent), _) => {
                         self.engine
                             .choose_profile(&ws, task.as_str(), &agent_config(agent))
                             .await
                     }
-                    (None, Some(rule)) => self.engine.choose_rule(&ws, task.as_str(), rule).await,
+                    (None, Some(rule)) => {
+                        let candidate = candidate.map(|n| n as usize);
+                        self.engine
+                            .choose_rule(&ws, task.as_str(), rule, candidate)
+                            .await
+                    }
                     (None, None) => {
                         return Err(CoreError::Invalid("give `rule` or `agent`".into()))
                     }
@@ -1803,6 +1892,7 @@ mod tests {
             repo: Some("app".into()),
             agent: None,
             rule: None,
+            user_named: false,
             issue: Some("qk-7".into()),
         };
         let out = hands.run(&p, &start).await.unwrap();
@@ -1823,6 +1913,8 @@ mod tests {
                 effort: Some("high".into()),
             }),
             rule: None,
+            candidate: None,
+            user_named: true,
         };
         let out = hands.run(&p, &choose).await.unwrap();
         assert_eq!(out, "Started stub-1 on codex gpt-5.5 at high effort.");
@@ -1841,13 +1933,67 @@ mod tests {
             task: TaskId::from("stub-1"),
             agent: None,
             rule: Some("rule_1".into()),
+            candidate: None,
+            user_named: false,
         };
         let out = hands.run(&p, &by_rule).await.unwrap();
         assert_eq!(out, "Started stub-1 on stub-rule_1.");
         assert!(matches!(
             &engine.writes()[2],
-            StubWrite::ChooseRule { task_id, rule } if task_id == "stub-1" && rule == "rule_1"
+            StubWrite::ChooseRule { task_id, rule, candidate: None } if task_id == "stub-1" && rule == "rule_1"
         ));
+
+        // Or one of that rule's own candidates.
+        let by_candidate = ToolCall::ChooseProfile {
+            task: TaskId::from("stub-1"),
+            agent: None,
+            rule: Some("Complex".into()),
+            candidate: Some(2),
+            user_named: false,
+        };
+        hands.run(&p, &by_candidate).await.unwrap();
+        assert!(matches!(
+            &engine.writes()[3],
+            StubWrite::ChooseRule { rule, candidate: Some(2), .. } if rule == "Complex"
+        ));
+
+        // An agent the user named skips the rules.
+        let named = ToolCall::StartTask {
+            title: "Scout the parser".into(),
+            brief: "Find why it drops commas.".into(),
+            repo: Some("app".into()),
+            agent: Some(Agent {
+                harness: "claude".into(),
+                model: Some("fable".into()),
+                effort: None,
+            }),
+            rule: None,
+            user_named: true,
+            issue: None,
+        };
+        let out = hands.run(&p, &named).await.unwrap();
+        assert_eq!(out, "Started stub-2 on claude fable.");
+        assert!(matches!(
+            &engine.writes()[4],
+            StubWrite::StartTask { task } if task.agent.as_ref().is_some_and(|a| a.harness == "claude")
+        ));
+        // One that cannot run goes to the user, not to another agent.
+        let told = named_cannot_run(
+            "stub-2",
+            &Agent {
+                harness: "claude".into(),
+                model: Some("fable".into()),
+                effort: None,
+            },
+            "no signed-in claude account",
+        );
+        assert!(
+            told.contains(
+                "the agent the user named, claude fable, cannot run: no signed-in claude account"
+            ) && told.contains("ask_user")
+                && told.contains("do not swap in another agent"),
+            "{told}"
+        );
 
         // An engine without dispatch refuses.
         engine.fail_writes(Some("no"));
@@ -1868,12 +2014,13 @@ mod tests {
             "{out}"
         );
         assert_ne!(out, started(&start));
-        // The example call is valid JSON, so it can be copied as is.
-        let call = out.split("choose_profile ").nth(1).unwrap();
-        let call = &call[..call.find("}}").unwrap() + 2];
-        let v: serde_json::Value = serde_json::from_str(call).unwrap();
-        assert_eq!(v["task"], "t1");
-        assert!(v["agent"].is_object());
+        // It points to the rule's other candidates or the user, never to an
+        // agent of the coordinator's own choosing.
+        assert!(
+            out.contains("`candidate`") && out.contains("ask_user"),
+            "{out}"
+        );
+        assert!(!out.contains("\"agent\""), "{out}");
     }
 
     #[tokio::test]

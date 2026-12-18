@@ -9512,6 +9512,46 @@
         }
       }
     },
+    "/v1/system-health": {
+      "get": {
+        "tags": [
+          "daemon"
+        ],
+        "summary": "Whether Quark can do work now: `ok`, `degraded` (some work is slow or\nwaits) or `down` (new workers can't start), a one-sentence headline,\nand each problem with what it means for the person's work, what Quark is\ndoing about it, and what to do. Covers worker hosts (and their automatic\nrepair), workers waiting for room or blocked, workers that failed to\nstart in the last 15 minutes, signed-out or exhausted accounts, and this\nmachine's required setup. The app reads it about every 30 seconds.",
+        "operationId": "read",
+        "parameters": [
+          {
+            "name": "project",
+            "in": "query",
+            "description": "Only what touches this Project (and what touches every Project).",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fresh",
+            "in": "query",
+            "description": "Run this machine's setup checks again now instead of using the last\nreading (they are read at most every 10 minutes otherwise).",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SystemHealth"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tasks/{id}": {
       "get": {
         "tags": [
@@ -15834,6 +15874,110 @@
           }
         }
       },
+      "HealthAction": {
+        "type": "object",
+        "description": "What a person can do about a check.",
+        "required": [
+          "label",
+          "target"
+        ],
+        "properties": {
+          "label": {
+            "type": "string",
+            "description": "The button's words: \"Open Accounts\"."
+          },
+          "target": {
+            "type": "string",
+            "description": "Where it goes in the app: `accounts`, `hosts`, `setup`, or\n`project:<id>`."
+          }
+        }
+      },
+      "HealthCheck": {
+        "type": "object",
+        "required": [
+          "id",
+          "area",
+          "state",
+          "blocks_work",
+          "title",
+          "summary"
+        ],
+        "properties": {
+          "action": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/HealthAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "area": {
+            "type": "string",
+            "description": "`workers`, `worker_hosts`, `accounts` or `machine`."
+          },
+          "blocks_work": {
+            "type": "boolean",
+            "description": "New workers can't start while this lasts."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The technical detail: host names, reasons, the failing check."
+          },
+          "id": {
+            "type": "string",
+            "description": "Stable while the trouble is the same, e.g. `hosts.repairing`,\n`account.acc_1`: the app tells a person once per id."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Projects it touches; empty for all."
+          },
+          "since": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Since when (RFC 3339 UTC), when known."
+          },
+          "state": {
+            "$ref": "#/components/schemas/HealthState"
+          },
+          "summary": {
+            "type": "string",
+            "description": "What Quark is doing about it and what, if anything, to do."
+          },
+          "title": {
+            "type": "string",
+            "description": "What it means for the person's work, one sentence."
+          }
+        }
+      },
+      "HealthLevel": {
+        "type": "string",
+        "description": "The whole system, in one word.",
+        "enum": [
+          "ok",
+          "degraded",
+          "down"
+        ]
+      },
+      "HealthState": {
+        "type": "string",
+        "description": "How a check stands, worst last.",
+        "enum": [
+          "ok",
+          "watching",
+          "repairing",
+          "needs_you"
+        ]
+      },
       "HoldoutChange": {
         "type": "object",
         "description": "Turn one source's holdout tests on or off.",
@@ -21168,6 +21312,35 @@
         "enum": [
           "github"
         ]
+      },
+      "SystemHealth": {
+        "type": "object",
+        "required": [
+          "level",
+          "headline",
+          "checks",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "string",
+            "description": "When this was read (RFC 3339 UTC)."
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HealthCheck"
+            },
+            "description": "Only what is not ok, worst first."
+          },
+          "headline": {
+            "type": "string",
+            "description": "One sentence for the status bar and the banner."
+          },
+          "level": {
+            "$ref": "#/components/schemas/HealthLevel"
+          }
+        }
       },
       "Task": {
         "type": "object",

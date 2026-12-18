@@ -89,6 +89,7 @@ pub mod spend;
 pub mod status;
 pub mod store;
 pub mod switch;
+pub mod system_health;
 pub mod task_brief;
 pub mod transcripts;
 pub mod triage;
@@ -575,6 +576,15 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
                     .with_channels(triggers.clone())
                     .with_side_chats(side_chats.clone())
+                    .with_health(system_health::Probe {
+                        store: store.clone(),
+                        accounts: accounts.clone(),
+                        events: events.clone(),
+                        harnesses: harnesses.clone(),
+                        home: layout.home.clone(),
+                        hosted,
+                        github_connect_url: config.github_connect_url(),
+                    })
                     .with_issues(
                         issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
                             .with_credentials(accounts.credentials().clone()),

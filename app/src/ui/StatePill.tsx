@@ -1,14 +1,14 @@
 // One state vocabulary for everything that waits, runs or finishes: a shape and a word, so it reads
-// without color. Busy is a dot (it pulses), needs you a diamond, done a ring, queued a dashed ring,
+// without color. Busy is a dot (it pulses), needs you a diamond, warning a triangle, done a ring, queued a dashed ring,
 // failed a square, idle a flat dot. Text stays the normal color; the border and shape carry the tone.
 import React from "react";
 import { cx } from "./cx";
 import { showFullTextWhenCut } from "./Fit";
 
-export type PillState = "busy" | "needs" | "done" | "queued" | "failed" | "idle";
+export type PillState = "busy" | "needs" | "warn" | "done" | "queued" | "failed" | "idle";
 
 export const STATE_WORD: Record<PillState, string> = {
-  busy: "Busy", needs: "Needs you", done: "Done", queued: "Queued", failed: "Failed", idle: "Idle",
+  busy: "Busy", needs: "Needs you", warn: "Warning", done: "Done", queued: "Queued", failed: "Failed", idle: "Idle",
 };
 
 /** The state's shape alone, for tight rows. Decorative: say the state in words beside it. */
@@ -17,7 +17,7 @@ export function StateShape({ state, className }: { state: PillState; className?:
 }
 
 const BORDER: Record<PillState, string> = {
-  busy: "border-blue/40", needs: "border-violet/50", done: "border-green/40", queued: "border-line-2 border-dashed",
+  busy: "border-blue/40", needs: "border-violet/50", warn: "border-yellow/60", done: "border-green/40", queued: "border-line-2 border-dashed",
   failed: "border-red/50", idle: "border-line-2",
 };
 
