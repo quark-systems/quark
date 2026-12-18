@@ -602,3 +602,192 @@ async fn a_bundle_imports_into_another_quark() {
         post_bundle(&third.app, "/v1/imports/project", b"not a bundle".to_vec()).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+async fn add_artifact(app: &Router, pid: &str, name: &str) -> String {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/projects/{pid}/artifacts?name={name}"))
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(format!("# {name}\n")))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["artifact"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no artifact id in {body}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_project_splits_into_two() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let plan = add_artifact(&from.app, &pid, "plan.md").await;
+    let lake = add_artifact(&from.app, &pid, "lake.md").await;
+    beads_ready(&from, &pid).await;
+    let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(bd())
+            .args(args)
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let gateway = run(&[
+        "create",
+        "Own the gateway",
+        "--labels",
+        "team-a",
+        "--silent",
+    ]);
+    let lake_issue = run(&["create", "Move the lake", "--labels", "team-b", "--silent"]);
+    let stays = run(&["create", "Tidy the laptop", "--silent"]);
+    run(&["dep", "add", &lake_issue, &gateway]);
+    run(&["dep", "add", &gateway, &stays]);
+    run(&[
+        "remember",
+        "--key",
+        "gateway-owner",
+        "--",
+        "Team A owns the gateway.",
+    ]);
+    let owner = from
+        .store
+        .list_project_decisions(Some(&pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.question.starts_with("Who owns"))
+        .unwrap()
+        .id;
+
+    let spec = json!({"targets": [
+        {"name": "Team A", "labels": ["team-a"], "memories": ["gateway-owner"],
+         "decisions": [owner], "artifacts": [plan]},
+        {"name": "Team B", "labels": ["team-b"], "artifacts": [lake], "repos": []}
+    ]});
+    // Naming something the Project lacks, or one item twice, is refused.
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "X", "issues": ["nope-1"]}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "X", "labels": ["team-a"]}, {"name": "Y", "issues": [gateway]}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, m) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(spec.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    let m: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(m.targets.len(), 2);
+    let (a, b) = (&m.targets[0].counts, &m.targets[1].counts);
+    assert_eq!(
+        (a.issues, a.memories, a.decisions, a.artifacts),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        (b.issues, b.memories, b.decisions, b.artifacts),
+        (1, 0, 0, 1)
+    );
+    assert_eq!(m.left_behind.issues, 1);
+    assert_eq!(m.left_behind.decisions, 1);
+    assert_eq!(m.left_behind.memory_proposals, 1);
+    assert_eq!(m.links.len(), 2, "{:?}", m.links);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/projects/{pid}/export"))
+        .header("content-type", "application/json")
+        .body(Body::from(spec.to_string()))
+        .unwrap();
+    let res = from.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let files = unpack(&bytes);
+    let issues_b = String::from_utf8_lossy(&files["targets/team-b/issues.jsonl"]).into_owned();
+    assert!(issues_b.contains("Move the lake"));
+    assert!(
+        !issues_b.contains(&gateway),
+        "the cut dependency is gone: {issues_b}"
+    );
+    let project_b: Value = serde_json::from_slice(&files["targets/team-b/project.json"]).unwrap();
+    assert_eq!(project_b["name"], "Team B");
+    assert_eq!(project_b["repos"], json!([]));
+
+    let to = harness();
+    let (status, report) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["links"]["imported"], 2, "{report}");
+    let id_a = report["targets"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id_b = report["targets"][1]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, pid);
+    for t in report["targets"].as_array().unwrap() {
+        assert_eq!(t["outcome"], "imported", "{report}");
+    }
+    // Team B's library has only its artifact.
+    let pb = to.store.get_project(&id_b).unwrap();
+    let listed = git_out(
+        std::path::Path::new(pb.project_repo_path.as_deref().unwrap()),
+        &["ls-tree", "--name-only", "main", "library/"],
+    );
+    assert!(
+        listed.contains("library/lake") && !listed.contains("library/plan"),
+        "{listed}"
+    );
+    let (_, links) = call(&to.app, "GET", &format!("/v1/projects/{id_a}/links"), None).await;
+    let links = links.as_array().unwrap().clone();
+    assert!(
+        links.iter().any(|l| l["project_id"] == id_b.as_str()
+            && l["issue_id"] == lake_issue.as_str()
+            && l["depends_on_project"] == id_a.as_str()
+            && l["depends_on_issue"] == gateway.as_str()),
+        "{links:?}"
+    );
+    assert!(
+        links.iter().any(|l| l["project_id"] == id_a.as_str()
+            && l["depends_on_project"] == pid.as_str()
+            && l["depends_on_issue"] == stays.as_str()),
+        "{links:?}"
+    );
+
+    // Importing again makes nothing new: the split's ids are stable.
+    let (_, again) = post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes).await;
+    assert_eq!(again["targets"][0]["project_id"], id_a.as_str());
+    assert_eq!(again["targets"][0]["project"], "existing");
+    assert_eq!(again["links"]["present"], 2, "{again}");
+}

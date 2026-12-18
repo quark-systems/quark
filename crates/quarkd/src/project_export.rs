@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quark_systems::{
-    BundleCounts, BundleManifest, BundleProject, BundleSource, BundleTarget, Project, BUNDLE_FORMAT,
+    BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget, Project,
+    SplitSpec, SplitTarget, BUNDLE_FORMAT,
 };
 use sha2::{Digest, Sha256};
 
@@ -41,6 +42,8 @@ pub enum ExportError {
     },
     #[error("unreadable line in the Beads export: {0}")]
     Jsonl(String),
+    #[error("{0}")]
+    Invalid(String),
 }
 
 fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ExportError + '_ {
@@ -66,56 +69,278 @@ pub async fn export(
     project: &Project,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
-    let dir = target_dir_name(&project.name);
-    let target_root = root.join(TARGETS_DIR).join(&dir);
-    std::fs::create_dir_all(&target_root).map_err(io(&target_root))?;
+    export_split(src, project, &whole(project), root).await
+}
 
-    let mut counts = BundleCounts::default();
-    write_json(&target_root.join("project.json"), &bundle_project(project))?;
+/// The split that takes the whole Project as one target.
+pub fn whole(project: &Project) -> SplitSpec {
+    SplitSpec {
+        targets: vec![SplitTarget {
+            name: project.name.clone(),
+            rest: true,
+            ..Default::default()
+        }],
+    }
+}
 
-    let head = match project.project_repo_path.as_deref().map(Path::new) {
-        Some(bare) if bare.is_dir() => {
-            let head = rev_parse(bare)?;
-            if head.is_some() {
-                git(
-                    bare,
-                    &[
-                        "bundle",
-                        "create",
-                        &target_root.join("project.git").to_string_lossy(),
-                        "--all",
-                    ],
-                )?;
-                counts.artifacts = count_artifacts(bare)?;
-            }
-            counts.lfs_objects = copy_lfs(bare, &target_root.join("lfs"))?;
-            head
-        }
-        _ => None,
+/// One line of the Beads export: its text as `bd` wrote it, and parsed.
+struct Line {
+    raw: String,
+    value: serde_json::Value,
+}
+
+impl Line {
+    fn str_field(&self, key: &str) -> Option<&str> {
+        self.value.get(key).and_then(|v| v.as_str())
+    }
+}
+
+/// Writes `project` split as `spec` says into `root`, an empty directory:
+/// one target directory per [`SplitTarget`], and `manifest.json`.
+pub async fn export_split(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    let dirs = check_spec(project, spec)?;
+    let bare = project
+        .project_repo_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|b| b.is_dir());
+    let head = match bare {
+        Some(b) => rev_parse(b)?,
+        None => None,
     };
-
-    let (issues, memories) = beads_export(src, &project.id, &target_root).await?;
-    counts.issues = issues.0;
-    counts.open_issues = issues.1;
-    counts.memories = memories;
-
+    let library = match (bare, &head) {
+        (Some(b), Some(_)) => artifacts_of(b, &project.id)?,
+        _ => Vec::new(),
+    };
+    let artifacts: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
+    let (issues, memories) = beads_lines(src, &project.id).await?;
     let decisions = src.store.list_project_decisions(Some(&project.id), None)?;
-    counts.decisions = decisions.len();
-    counts.open_decisions = decisions
-        .iter()
-        .filter(|d| d.state == quark_systems::DecisionState::Open)
-        .count();
-    write_jsonl(&target_root.join("decisions.jsonl"), &decisions)?;
-
     let proposals: Vec<_> = src
         .store
         .list_memory_proposals(&project.id, None)?
         .into_iter()
         .filter(|p| p.state.is_open())
         .collect();
-    counts.memory_proposals = proposals.len();
-    write_jsonl(&target_root.join("memory-proposals.jsonl"), &proposals)?;
 
+    // Which target takes each item: `None` leaves it in the source.
+    let rest = spec.targets.iter().position(|t| t.rest);
+    let issue_ids: Vec<String> = issues
+        .iter()
+        .map(|l| l.str_field("id").unwrap_or_default().to_string())
+        .collect();
+    let issue_to = assign(
+        "issue",
+        &issue_ids,
+        spec,
+        rest,
+        |t, i| {
+            t.issues.contains(&issue_ids[i])
+                || issues[i]
+                    .value
+                    .get("labels")
+                    .and_then(|l| l.as_array())
+                    .is_some_and(|ls| {
+                        ls.iter()
+                            .filter_map(|l| l.as_str())
+                            .any(|l| t.labels.iter().any(|x| x == l))
+                    })
+        },
+        |t| &t.issues,
+    )?;
+    let memory_keys: Vec<String> = memories
+        .iter()
+        .map(|l| l.str_field("key").unwrap_or_default().to_string())
+        .collect();
+    let memory_to = assign(
+        "memory",
+        &memory_keys,
+        spec,
+        rest,
+        |t, i| t.memories.contains(&memory_keys[i]),
+        |t| &t.memories,
+    )?;
+    let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
+    let decision_to = assign(
+        "decision",
+        &decision_ids,
+        spec,
+        rest,
+        |t, i| t.decisions.contains(&decision_ids[i]),
+        |t| &t.decisions,
+    )?;
+    let proposal_ids: Vec<String> = proposals.iter().map(|p| p.id.clone()).collect();
+    let proposal_to = assign(
+        "memory proposal",
+        &proposal_ids,
+        spec,
+        rest,
+        |t, i| t.memory_proposals.contains(&proposal_ids[i]),
+        |t| &t.memory_proposals,
+    )?;
+    // An artifact is named by its id or its slug.
+    let named_artifact = |t: &SplitTarget, i: usize| {
+        let (id, slug) = &library[i];
+        t.artifacts.iter().any(|a| a == id || a == slug)
+    };
+    for t in &spec.targets {
+        if let Some(missing) = t
+            .artifacts
+            .iter()
+            .find(|a| !library.iter().any(|(id, slug)| id == *a || slug == *a))
+        {
+            return Err(ExportError::Invalid(format!(
+                "{}: no artifact {missing:?} in the Project",
+                t.name
+            )));
+        }
+    }
+    let artifact_to = assign("artifact", &artifacts, spec, rest, named_artifact, |_| {
+        &NONE
+    })?;
+    let target_of_issue: BTreeMap<&str, Option<usize>> = issue_ids
+        .iter()
+        .map(String::as_str)
+        .zip(issue_to.iter().copied())
+        .collect();
+
+    let mut links = Vec::new();
+    let mut targets = Vec::new();
+    for (ti, t) in spec.targets.iter().enumerate() {
+        let dir = &dirs[ti];
+        let target_root = root.join(TARGETS_DIR).join(dir);
+        std::fs::create_dir_all(&target_root).map_err(io(&target_root))?;
+        let mut counts = BundleCounts::default();
+
+        let mut settings = bundle_project(project);
+        settings.name = t.name.trim().to_string();
+        if let Some(goal) = &t.goal {
+            settings.goal = Some(goal.clone());
+        }
+        if let Some(keep) = &t.repos {
+            settings
+                .repos
+                .retain(|r| r.name.as_ref().is_some_and(|n| keep.contains(n)));
+        }
+        write_json(&target_root.join("project.json"), &settings)?;
+
+        // The Project repo, without the artifacts other targets take.
+        let mut target_head = None;
+        if let (Some(b), Some(h)) = (bare, &head) {
+            let drop: Vec<&str> = library
+                .iter()
+                .zip(&artifact_to)
+                .filter(|(_, to)| **to != Some(ti))
+                .map(|((_, slug), _)| slug.as_str())
+                .collect();
+            let bundle = target_root.join("project.git");
+            target_head = Some(if drop.is_empty() {
+                git(b, &["bundle", "create", &bundle.to_string_lossy(), "--all"])?;
+                h.clone()
+            } else {
+                pruned_bundle(b, &drop, &t.name, &bundle)?
+            });
+            counts.artifacts = artifact_to.iter().filter(|to| **to == Some(ti)).count();
+            counts.lfs_objects = copy_lfs(b, &target_root.join("lfs"))?;
+        } else if let Some(b) = bare {
+            counts.lfs_objects = copy_lfs(b, &target_root.join("lfs"))?;
+        }
+
+        // Issues, with dependencies on another Project's issues as links.
+        let mut text = String::new();
+        for (i, line) in issues.iter().enumerate() {
+            if issue_to[i] != Some(ti) {
+                continue;
+            }
+            counts.issues += 1;
+            if line.str_field("status") != Some("closed") {
+                counts.open_issues += 1;
+            }
+            let mut value = line.value.clone();
+            let mut moved = false;
+            if let Some(deps) = value.get_mut("dependencies").and_then(|d| d.as_array_mut()) {
+                deps.retain(|d| {
+                    let on = d
+                        .get("depends_on_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    match target_of_issue.get(on) {
+                        Some(to) if *to != Some(ti) => {
+                            links.push(BundleLink {
+                                target: dir.clone(),
+                                issue: issue_ids[i].clone(),
+                                depends_on_target: to.map(|x| dirs[x].clone()),
+                                depends_on: on.to_string(),
+                                kind: d
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("blocks")
+                                    .to_string(),
+                            });
+                            moved = true;
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+            }
+            if moved {
+                text.push_str(&serde_json::to_string(&value).expect("serializable"));
+            } else {
+                text.push_str(&line.raw);
+            }
+            text.push('\n');
+        }
+        let path = target_root.join("issues.jsonl");
+        std::fs::write(&path, text).map_err(io(&path))?;
+
+        let mut text = String::new();
+        for (i, line) in memories.iter().enumerate() {
+            if memory_to[i] == Some(ti) {
+                counts.memories += 1;
+                text.push_str(&line.raw);
+                text.push('\n');
+            }
+        }
+        let path = target_root.join("memories.jsonl");
+        std::fs::write(&path, text).map_err(io(&path))?;
+
+        let mine: Vec<_> = decisions
+            .iter()
+            .zip(&decision_to)
+            .filter(|(_, to)| **to == Some(ti))
+            .map(|(d, _)| d)
+            .collect();
+        counts.decisions = mine.len();
+        counts.open_decisions = mine
+            .iter()
+            .filter(|d| d.state == quark_systems::DecisionState::Open)
+            .count();
+        write_jsonl(&target_root.join("decisions.jsonl"), &mine)?;
+
+        let mine: Vec<_> = proposals
+            .iter()
+            .zip(&proposal_to)
+            .filter(|(_, to)| **to == Some(ti))
+            .map(|(p, _)| p)
+            .collect();
+        counts.memory_proposals = mine.len();
+        write_jsonl(&target_root.join("memory-proposals.jsonl"), &mine)?;
+
+        targets.push(BundleTarget {
+            name: settings.name,
+            dir: dir.clone(),
+            project_repo_head: target_head,
+            counts,
+            files: hash_tree(&target_root)?,
+        });
+    }
+
+    let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
     let manifest = BundleManifest {
         format: BUNDLE_FORMAT.into(),
         exported_at: crate::now_rfc3339(),
@@ -124,16 +349,153 @@ pub async fn export(
             project_name: project.name.clone(),
             quarkd_version: env!("CARGO_PKG_VERSION").into(),
         },
-        targets: vec![BundleTarget {
-            name: project.name.clone(),
-            dir,
-            project_repo_head: head,
-            counts,
-            files: hash_tree(&target_root)?,
-        }],
+        targets,
+        links,
+        left_behind: BundleCounts {
+            issues: left(&issue_to),
+            open_issues: issues
+                .iter()
+                .zip(&issue_to)
+                .filter(|(l, to)| to.is_none() && l.str_field("status") != Some("closed"))
+                .count(),
+            memories: left(&memory_to),
+            decisions: left(&decision_to),
+            open_decisions: decisions
+                .iter()
+                .zip(&decision_to)
+                .filter(|(d, to)| to.is_none() && d.state == quark_systems::DecisionState::Open)
+                .count(),
+            memory_proposals: left(&proposal_to),
+            artifacts: left(&artifact_to),
+            lfs_objects: 0,
+        },
     };
     write_json(&root.join(MANIFEST), &manifest)?;
     Ok(manifest)
+}
+
+static NONE: Vec<String> = Vec::new();
+
+/// Checks `spec` against the Project and returns each target's directory.
+fn check_spec(project: &Project, spec: &SplitSpec) -> Result<Vec<String>, ExportError> {
+    if spec.targets.is_empty() {
+        return Err(ExportError::Invalid(
+            "a split needs at least one target".into(),
+        ));
+    }
+    if spec.targets.iter().filter(|t| t.rest).count() > 1 {
+        return Err(ExportError::Invalid(
+            "only one target may take the rest".into(),
+        ));
+    }
+    let mut dirs = Vec::new();
+    for t in &spec.targets {
+        if t.name.trim().is_empty() {
+            return Err(ExportError::Invalid("every target needs a name".into()));
+        }
+        let dir = target_dir_name(&t.name);
+        if dirs.contains(&dir) {
+            return Err(ExportError::Invalid(format!(
+                "two targets are both named like {:?}",
+                t.name
+            )));
+        }
+        if let Some(repos) = &t.repos {
+            for r in repos {
+                if !project.repos.iter().any(|x| x.name.as_ref() == Some(r)) {
+                    return Err(ExportError::Invalid(format!(
+                        "{}: the Project has no repo {r:?}",
+                        t.name
+                    )));
+                }
+            }
+        }
+        dirs.push(dir);
+    }
+    Ok(dirs)
+}
+
+/// Which target takes each of `ids`: the one that `takes` it, else the
+/// `rest` target, else none. Refuses an id named that does not exist, and
+/// one two targets take.
+fn assign(
+    kind: &str,
+    ids: &[String],
+    spec: &SplitSpec,
+    rest: Option<usize>,
+    takes: impl Fn(&SplitTarget, usize) -> bool,
+    named: impl Fn(&SplitTarget) -> &Vec<String>,
+) -> Result<Vec<Option<usize>>, ExportError> {
+    for t in &spec.targets {
+        if let Some(missing) = named(t).iter().find(|id| !ids.contains(id)) {
+            return Err(ExportError::Invalid(format!(
+                "{}: no {kind} {missing:?} in the Project",
+                t.name
+            )));
+        }
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut takers = spec
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| takes(t, i))
+                .map(|(ti, _)| ti);
+            match (takers.next(), takers.next()) {
+                (Some(a), Some(b)) => Err(ExportError::Invalid(format!(
+                    "{kind} {id} would go to both {} and {}",
+                    spec.targets[a].name, spec.targets[b].name
+                ))),
+                (Some(a), None) => Ok(Some(a)),
+                (None, _) => Ok(rest),
+            }
+        })
+        .collect()
+}
+
+/// A git bundle at `out` of `main` with the artifacts `drop` taken out of
+/// the library in one more commit. Returns that commit.
+fn pruned_bundle(
+    bare: &Path,
+    drop: &[&str],
+    target: &str,
+    out: &Path,
+) -> Result<String, ExportError> {
+    let work = tempfile::tempdir().map_err(io(bare))?;
+    let clone = work.path().join("repo");
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(
+        bare,
+        &["clone", "--quiet", "--branch", "main", ".", &clone_s],
+    )?;
+    let mut rm = vec!["rm", "-r", "--quiet", "--"];
+    let paths: Vec<String> = drop.iter().map(|a| format!("library/{a}")).collect();
+    rm.extend(paths.iter().map(String::as_str));
+    git(&clone, &rm)?;
+    git(
+        &clone,
+        &[
+            "-c",
+            "user.name=Quark",
+            "-c",
+            "user.email=quark@localhost",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "-m",
+            &format!(
+                "Split into {target}: leave {} artifacts to other Projects",
+                drop.len()
+            ),
+        ],
+    )?;
+    git(
+        &clone,
+        &["bundle", "create", &out.to_string_lossy(), "main"],
+    )?;
+    Ok(git(&clone, &["rev-parse", "HEAD"])?.trim().to_string())
 }
 
 /// Packs the bundle at `root` as a gzipped tar at `out`, manifest first.
@@ -187,17 +549,13 @@ pub fn target_dir_name(name: &str) -> String {
     }
 }
 
-/// Exports the Project's Beads database and splits it into `issues.jsonl`
-/// and `memories.jsonl`. Returns (issues, open issues) and memories. A
-/// Project with no Beads database yet gets two empty files.
-async fn beads_export(
+/// The Project's Beads issues and memories, as `bd export` writes them.
+/// A Project with no Beads database yet has none.
+async fn beads_lines(
     src: &Sources<'_>,
     project_id: &str,
-    target_root: &Path,
-) -> Result<((usize, usize), usize), ExportError> {
-    let issues_path = target_root.join("issues.jsonl");
-    let memories_path = target_root.join("memories.jsonl");
-    let raw = tempfile::NamedTempFile::new().map_err(io(target_root))?;
+) -> Result<(Vec<Line>, Vec<Line>), ExportError> {
+    let raw = tempfile::NamedTempFile::new().map_err(io(src.home))?;
     let text = match src
         .beads
         .export_jsonl(src.home, project_id, raw.path())
@@ -207,27 +565,21 @@ async fn beads_export(
         Err(BeadsError::Missing) => String::new(),
         Err(e) => return Err(e.into()),
     };
-    let (mut issues, mut memories) = (String::new(), String::new());
-    let (mut n_issues, mut open, mut n_memories) = (0, 0, 0);
+    let (mut issues, mut memories) = (Vec::new(), Vec::new());
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let v: serde_json::Value =
+        let value: serde_json::Value =
             serde_json::from_str(line).map_err(|e| ExportError::Jsonl(e.to_string()))?;
-        if v.get("_type").and_then(|t| t.as_str()) == Some("memory") {
-            n_memories += 1;
-            memories.push_str(line);
-            memories.push('\n');
+        let line = Line {
+            raw: line.to_string(),
+            value,
+        };
+        if line.str_field("_type") == Some("memory") {
+            memories.push(line);
         } else {
-            n_issues += 1;
-            if v.get("status").and_then(|s| s.as_str()) != Some("closed") {
-                open += 1;
-            }
-            issues.push_str(line);
-            issues.push('\n');
+            issues.push(line);
         }
     }
-    std::fs::write(&issues_path, issues).map_err(io(&issues_path))?;
-    std::fs::write(&memories_path, memories).map_err(io(&memories_path))?;
-    Ok(((n_issues, open), n_memories))
+    Ok((issues, memories))
 }
 
 fn git(repo: &Path, args: &[&str]) -> Result<String, ExportError> {
@@ -265,28 +617,13 @@ fn rev_parse(bare: &Path) -> Result<Option<String>, ExportError> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
 }
 
-/// Artifacts in the library: directories under `library/` on `main` with
-/// an `artifact.yaml`.
-fn count_artifacts(bare: &Path) -> Result<usize, ExportError> {
-    let listed = git(
-        bare,
-        &[
-            "ls-tree",
-            "-r",
-            "--name-only",
-            "refs/heads/main",
-            "--",
-            "library/",
-        ],
-    )?;
-    Ok(listed
-        .lines()
-        .filter(|l| {
-            l.strip_prefix("library/")
-                .and_then(|rest| rest.split_once('/'))
-                .is_some_and(|(_, file)| file == crate::artifacts::META_FILE)
-        })
-        .count())
+/// The library's artifacts as (id, slug): `library/<slug>/` on `main`.
+fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, ExportError> {
+    let found = crate::artifacts::scan(bare, project_id).map_err(|e| ExportError::Git {
+        args: "reading the library".into(),
+        stderr: e.to_string(),
+    })?;
+    Ok(found.into_iter().map(|(a, _)| (a.id, a.slug)).collect())
 }
 
 /// Copies the bare repo's `lfs/objects` tree to `to`, keeping its

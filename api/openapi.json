@@ -5217,6 +5217,75 @@
             }
           }
         }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Export a Project split into several (quark#614).",
+        "description": "What `GET /v1/projects/{id}/export` does, with one target per entry of\nthe split: each takes the issues (by id or label), memories, decisions,\nmemory proposals and library artifacts it names, and the target with\n`rest` takes everything no other target names. A dependency between\nissues that end up in different Projects is cut from the issue and\nlisted in the manifest's `links`; importing records it as a link between\nthe Projects. Each target's Project repo leaves out the artifacts other\ntargets take. What no target takes is counted in `left_behind` and stays\nin this Project.",
+        "operationId": "export_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SplitSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The bundle (application/gzip), or the manifest as JSON with dry_run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleManifest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A target names something the Project does not have, or two targets take the same item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/projects/{id}/github-token": {
@@ -6642,6 +6711,49 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ProjectCredentials"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/links": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Dependencies between this Project's issues and another Project's: those\nwhose issue is here and those whose blocker is here.",
+        "operationId": "links",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectLink"
+                  }
                 }
               }
             }
@@ -12791,6 +12903,39 @@
           }
         }
       },
+      "BundleLink": {
+        "type": "object",
+        "description": "A dependency between two issues that a split put in different Projects:\n`issue` (in target `target`) depends on `depends_on`.",
+        "required": [
+          "target",
+          "issue",
+          "depends_on",
+          "kind"
+        ],
+        "properties": {
+          "depends_on": {
+            "type": "string"
+          },
+          "depends_on_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target directory holding `depends_on`; absent when it stays in\nthe source Project."
+          },
+          "issue": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "The Beads dependency type, such as `blocks`."
+          },
+          "target": {
+            "type": "string",
+            "description": "The target directory holding `issue`."
+          }
+        }
+      },
       "BundleManifest": {
         "type": "object",
         "description": "`manifest.json`: what a bundle holds and where it came from.",
@@ -12808,6 +12953,17 @@
           "format": {
             "type": "string",
             "description": "Always [`BUNDLE_FORMAT`] for this version."
+          },
+          "left_behind": {
+            "$ref": "#/components/schemas/BundleCounts",
+            "description": "What a split assigned to no target: it stays in the source Project."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleLink"
+            },
+            "description": "Dependencies between issues that a split put in different Projects.\nImporting records each as a link between the two Projects."
           },
           "source": {
             "$ref": "#/components/schemas/BundleSource"
@@ -19505,6 +19661,10 @@
           "dry_run": {
             "type": "boolean"
           },
+          "links": {
+            "$ref": "#/components/schemas/ImportCount",
+            "description": "Dependencies between the targets' issues (or on issues left in the\nsource Project), recorded as links between Projects."
+          },
           "source": {
             "$ref": "#/components/schemas/BundleSource"
           },
@@ -19513,6 +19673,39 @@
             "items": {
               "$ref": "#/components/schemas/ImportedTarget"
             }
+          }
+        }
+      },
+      "ProjectLink": {
+        "type": "object",
+        "description": "A dependency between issues in two Projects: `issue_id` in `project_id`\ndepends on `depends_on_issue` in `depends_on_project`.",
+        "required": [
+          "project_id",
+          "issue_id",
+          "depends_on_project",
+          "depends_on_issue",
+          "kind",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "depends_on_issue": {
+            "type": "string"
+          },
+          "depends_on_project": {
+            "type": "string"
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "The Beads dependency type, such as `blocks`."
+          },
+          "project_id": {
+            "type": "string"
           }
         }
       },
@@ -21474,6 +21667,96 @@
           },
           "workers": {
             "$ref": "#/components/schemas/TokenSpend"
+          }
+        }
+      },
+      "SplitSpec": {
+        "type": "object",
+        "description": "How to split a Project into several (quark#614): what each new Project\ntakes. Each issue, memory, decision and artifact goes to at most one\ntarget. What no target takes stays in the source Project, unless a\ntarget has `rest` set and takes it.",
+        "required": [
+          "targets"
+        ],
+        "properties": {
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SplitTarget"
+            }
+          }
+        }
+      },
+      "SplitTarget": {
+        "type": "object",
+        "description": "One Project a split makes.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library artifacts by id."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Decisions by id."
+          },
+          "goal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its goal; the source Project's when absent."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues by id."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues carrying any of these labels."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Beads memories by key."
+          },
+          "memory_proposals": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Memory proposals by id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "repos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Its repos, by name; all of the source Project's when absent."
+          },
+          "rest": {
+            "type": "boolean",
+            "description": "Also take everything no other target takes. At most one target may."
           }
         }
       },

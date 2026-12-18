@@ -32,7 +32,16 @@ The bundle is a gzipped tar:
 | `targets/<dir>/decisions.jsonl` | decisions, open and answered, with their briefs |
 | `targets/<dir>/memory-proposals.jsonl` | memory proposals still waiting for review |
 
-Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the route answers with the manifest alone (counts, no file hashes) and writes nothing. An export of a whole Project has one target; splitting a Project into several comes next.
+Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the route answers with the manifest alone (counts, no file hashes) and writes nothing. An export of a whole Project has one target; `POST /v1/projects/{id}/export` with a split (below) writes one target per new Project.
+
+### Splitting a Project
+
+`POST /v1/projects/{id}/export` takes a `SplitSpec` as JSON and writes one target per entry. A target takes the issues it names by id or label, and the memories (by key), decisions, memory proposals and library artifacts (by id or slug) it names. It may narrow `repos` to some of the Project's repos by name and change the `goal`. At most one target has `rest: true` and takes everything no other target names. Naming something the Project lacks, or giving one item to two targets, is a 400.
+
+- A dependency between issues that land in different Projects is cut from the issue and listed in the manifest's `links`. A dependency on an issue no target takes points at the source Project.
+- Each target's Project repo keeps its history and leaves out, in one more commit, the artifacts other targets take.
+- What no target takes is counted in `left_behind` and stays in the source Project. The source is not changed.
+- Importing records each link in `project_links`, by the ids the targets became, and `GET /v1/projects/{id}/links` lists a Project's links in both directions. Each target of a split gets a new id that is the same every time that bundle is imported. A target with no repos that brings a Project repo, such as a program office, is provisioned so it gets a workspace and a coordinator.
 
 ### Importing a bundle
 

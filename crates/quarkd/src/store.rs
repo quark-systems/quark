@@ -38,6 +38,7 @@ mod migrations;
 mod outbox;
 mod owners;
 mod preferences;
+mod project_links;
 mod pull_requests;
 mod screen_prompts;
 mod side_chats;
