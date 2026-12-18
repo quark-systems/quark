@@ -200,10 +200,41 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
     ));
 }
 
-/// Dispatches `POST /v1/projects/{id}:<action>`.
+/// Dispatches `POST /v1/projects/{id}:<action>`; `:move` and `:unmove`
+/// take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
     Path(target): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    fn json<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, ApiError> {
+        serde_json::from_slice(b).map_err(|e| ApiError::invalid(format!("request body: {e}")))
+    }
+    match target.rsplit_once(':') {
+        Some((id, "move")) => {
+            Ok(
+                super::project_move::move_project(state, Path(id.to_string()), Json(json(&body)?))
+                    .await?
+                    .into_response(),
+            )
+        }
+        Some((id, "unmove")) => Ok(super::project_move::unmove_project(
+            state,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
+        _ => project_lifecycle(state, target)
+            .await
+            .map(IntoResponse::into_response),
+    }
+}
+
+async fn project_lifecycle(
+    state: State<AppState>,
+    target: String,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     match target.rsplit_once(':') {
         Some((id, "provision")) => provision_project(state, Path(id.to_string())).await,
@@ -213,11 +244,12 @@ pub async fn project_action(
         Some((id, "unarchive")) => {
             super::lifecycle::unarchive_project(state, Path(id.to_string())).await
         }
+
         Some(_) => Err(ApiError::not_found()),
         None => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/projects/{id}:provision, :archive or :unarchive",
+            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move or :unmove",
         )),
     }
 }

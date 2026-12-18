@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Move a Project: `POST /v1/projects/{id}:move` sends it to another Quark (such as a Cluster) with a short-lived
+  token, then freezes it here; `:unmove` archives the copy there and brings it back. Refused while workers are at
+  work (quark#614).
 - Move preflight: exports resolve local-folder repos to their origin, leave memories about the machine behind and
   list workers still at work; imports switch a coordinator to an agent set up here and rebuild `dispatch.yaml` from
   this Quark's agents. Both report `checks` (quark#614).

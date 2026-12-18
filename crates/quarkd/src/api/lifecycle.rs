@@ -65,6 +65,14 @@ pub async fn unarchive_project(
     State(state): State<AppState>,
     UrlPath(id): UrlPath<String>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    let pid = id.clone();
+    if db(&state, move |s| s.is_moved(&pid)).await? {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "moved",
+            "the Project moved to another Quark; undo the move to bring it back here",
+        ));
+    }
     let project = db(&state, move |s| s.set_project_archived(&id, false)).await?;
     state
         .beads
@@ -132,7 +140,7 @@ pub async fn delete_project(
 
 /// Marks the Project archived, refusing one still being provisioned (its
 /// provisioning would start the coordinator again).
-async fn archive(state: &AppState, id: &str) -> Result<Project, ApiError> {
+pub(super) async fn archive(state: &AppState, id: &str) -> Result<Project, ApiError> {
     let pid = id.to_string();
     let project = db(state, move |s| s.get_project(&pid)).await?;
     if project.status == ProjectStatus::Provisioning {
@@ -209,7 +217,7 @@ fn open(state: TaskState) -> bool {
 
 /// Closes the coordinator's window. Its conversation is kept, so it
 /// resumes when the Project is unarchived.
-async fn stop_coordinator(state: &AppState, project_id: &str) -> Result<(), String> {
+pub(super) async fn stop_coordinator(state: &AppState, project_id: &str) -> Result<(), String> {
     crate::switch::close_coordinator(
         &state.sessions,
         state.engine.as_ref(),
