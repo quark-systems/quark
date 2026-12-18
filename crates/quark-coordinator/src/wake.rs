@@ -84,7 +84,7 @@ impl Need {
             Need::Done => "done",
             Need::Inbound => "message",
             Need::TriggerFailed => "rule failed",
-            Need::DispatchEscalated => "pick an agent",
+            Need::DispatchEscalated => "match a rule",
             Need::SpawnFailed => "spawn failed",
             Need::HostUnhealthy => "host unhealthy",
             Need::Requested => "requested",
@@ -152,7 +152,7 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
         return match rest {
             "escalated" => Some(item(
                 Need::DispatchEscalated,
-                format!("{task_prefix}pick an agent: {}", field("reason")),
+                format!("{task_prefix}match a rule: {}", field("reason")),
                 by_event(),
             )),
             "spawn_failed" => Some(item(
@@ -426,7 +426,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(esc.need, Need::DispatchEscalated);
-        assert_eq!(esc.summary, "t3: pick an agent: tie");
+        assert_eq!(esc.summary, "t3: match a rule: tie");
         assert_eq!(
             judgment(
                 &ev(

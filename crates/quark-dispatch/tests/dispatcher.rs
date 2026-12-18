@@ -371,6 +371,15 @@ async fn escalations_wait_for_the_coordinator() {
         panic!("{stage:?}");
     };
     assert!(reason.contains("ambiguous"), "{reason}");
+    // The rules as they are now, so the coordinator matches against them
+    // and not against rules it remembers, with the classifier's leaning.
+    assert!(
+        reason.contains("dispatch rules as they are now")
+            && reason.contains("rule_1: anything")
+            && reason.contains("default: ")
+            && reason.contains("The classifier leaned to rule_1 0.20"),
+        "{reason}"
+    );
     assert_eq!(d.tick().await.unwrap().placed, 0);
 
     let mut codex = Profile::new("codex");
@@ -711,4 +720,100 @@ async fn a_parked_worker_frees_its_slot_until_it_wakes() {
     assert_eq!(d.tick().await.unwrap().spawned, 0);
     rig.finish("t1").await;
     assert_eq!(d.tick().await.unwrap().spawned, 1);
+}
+
+#[tokio::test]
+async fn the_coordinator_can_take_one_of_a_rules_own_candidates() {
+    let rig = Rig::new().await;
+    let d = rig
+        .dispatcher_with(
+            NO_CLASSIFIER,
+            answer("rule_1", 1.0),
+            Duration::from_secs(600),
+        )
+        .await;
+    let stage = d
+        .submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    assert!(matches!(stage, Stage::Escalated { .. }), "{stage:?}");
+
+    // Numbered from 1 in the rule's order, by the rule's id or name.
+    let err = d
+        .choose_candidate(&"p".into(), &"t1".into(), "rule_2", 3)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("1 claude:claude-sonnet-5, 2 codex:-"),
+        "{err}"
+    );
+    assert!(d
+        .choose_candidate(&"p".into(), &"t1".into(), "nope", 1)
+        .await
+        .is_err());
+    let stage = d
+        .choose_candidate(&"p".into(), &"t1".into(), "rule_2", 2)
+        .await
+        .unwrap();
+    let Stage::Chosen { choice } = stage else {
+        panic!("{stage:?}");
+    };
+    assert_eq!(choice.profile.harness, "codex");
+}
+
+#[test]
+fn an_escalated_rule_lists_its_candidates_with_their_verdicts() {
+    use quark_dispatch::dispatcher::escalation_reason;
+    use quark_dispatch::resolve::{Candidate, Resolution, Status, Verdict};
+
+    let config = DispatchConfig::parse(
+        r#"{"rules":[{"name":"Complex","when":"Big work.","use":[
+              {"harness":"bob"},{"harness":"kiro","model":"claude-opus-5.5","effort":"medium"}]}],
+            "default":{"harness":"claude"}}"#,
+    )
+    .unwrap();
+    let mut r = Resolution::error(String::new());
+    r.status = Status::Escalate;
+    r.reason = Some("first eligible candidate bob:- has unverifiable quota evidence".into());
+    r.rule = Some("rule_1".into());
+    let mut answer = match answer("rule_1", 0.9) {
+        Classification::Answered { answer } => answer,
+        Classification::Failed { .. } => unreachable!(),
+    };
+    answer.probabilities = BTreeMap::from([("rule_1".into(), 0.9), ("default".into(), 0.1)]);
+    r.answer = Some(answer);
+    r.candidates = vec![Candidate {
+        profile: Profile::new("bob"),
+        provider: Some("bob".into()),
+        verdict: Verdict::Unranked {
+            reason: "quota unverifiable".into(),
+            unknown: true,
+        },
+        scope: None,
+        percent_remaining: None,
+        runway: None,
+        spend_priority: None,
+        bounds: Vec::new(),
+        overage_active: false,
+    }];
+
+    let reason = escalation_reason(&r, Some(&config));
+    assert!(
+        reason.starts_with("dispatch resolution is escalate: first eligible candidate bob")
+            && reason.contains("rule_1 (Complex): Big work.")
+            && reason.contains("The classifier leaned to rule_1 (Complex) 0.90, default 0.10.")
+            && reason.contains(
+                "rule_1 (Complex)'s candidates, in its order: 1 bob:- (quota unverifiable); \
+                 2 kiro:claude-opus-5.5 effort medium."
+            )
+            && reason.contains("`candidate`"),
+        "{reason}"
+    );
+
+    // An ambiguous answer lists no candidates: the rule was not matched.
+    r.status = Status::Ambiguous;
+    assert!(!escalation_reason(&r, Some(&config)).contains("candidates, in its order"));
+    // Rules that cannot be read are said so.
+    assert!(escalation_reason(&r, None).contains("could not be read"));
 }
