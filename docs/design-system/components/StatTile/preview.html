@@ -1,0 +1,15 @@
+<!-- @dsCard group="Instance admin" height=140 subtitle="Plain, warning and critical levels" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>StatTile preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: '12px' } },
+    h(Q.StatTile, { label: 'Orgs', value: '14', context: '212 people' }),
+    h(Q.StatTile, { label: 'Memory used', value: '84%', context: 'of 768 GiB', level: 'warn' }),
+    h(Q.StatTile, { label: 'Needs you', value: '1', context: 'AWS quota reached', level: 'crit' })));
+</script>
+</body>
+</html>

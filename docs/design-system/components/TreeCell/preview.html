@@ -1,0 +1,16 @@
+<!-- @dsCard group="Instance admin" height=150 subtitle="Org, Project and worker rows" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>TreeCell preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', gap: '6px', maxWidth: '360px' } },
+    h(Q.TreeCell, { depth: 0, expanded: true, name: 'Acme Robotics', sub: '3 Projects', strong: true, onToggle: function () {} }),
+    h(Q.TreeCell, { depth: 1, expanded: true, name: 'Selah', sub: 'Dana Ruiz', onToggle: function () {} }),
+    h(Q.TreeCell, { depth: 2, name: 'Worker host w-2', sub: '4 workers' }),
+    h(Q.TreeCell, { depth: 0, expanded: false, name: 'Northwind', sub: '1 Project', strong: true, onToggle: function () {} })));
+</script>
+</body>
+</html>

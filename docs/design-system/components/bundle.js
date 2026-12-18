@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"},{"name":"StatTile"},{"name":"Meter"},{"name":"Menu"},{"name":"ScopeMark"},{"name":"ScopeStrip"},{"name":"AlarmRow"},{"name":"StackBar"},{"name":"GroupChip"},{"name":"NodeCard"},{"name":"TreeCell"},{"name":"LineChart"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -597,7 +597,10 @@
     check: 'M3 8.5l3 3 7-7',
     'arrow-down': 'M8 3v10M4 9l4 4 4-4',
     // Status bar: the cloud data plane (quark: status bar rework)
-    cloud: 'M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z'
+    cloud: 'M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z',
+    // Instance admin: the Quark Cloud Platform scope and its Overview
+    server: 'M2.5 2.5h11v4.5h-11zM2.5 9h11v4.5h-11zM5 4.75h.01M5 11.25h.01',
+    pulse: 'M1.75 8h3l1.75-4 3 8 1.75-4h3'
   };
   var ICON_NAMES = Object.keys(ICON_PATHS);
   function Icon(p) {
@@ -918,7 +921,7 @@
   // Side chats: a second conversation with the coordinator that never enters the main one.
   // StatePill, CitedAnswer + Cite, SuggestionCard, BriefCard, QueuedNote, StepRow + Trail,
   // ChatRow and DiscussButton. Mirrors the app's ui/ parts of the same names.
-  var STATE_WORD = { busy: 'Busy', needs: 'Needs you', done: 'Done', queued: 'Queued', failed: 'Failed', idle: 'Idle' };
+  var STATE_WORD = { busy: 'Busy', needs: 'Needs you', warn: 'Warning', done: 'Done', queued: 'Queued', failed: 'Failed', idle: 'Idle' };
   function StateShape(p) {
     var st = STATE_WORD[p.state] ? p.state : 'idle';
     return h('span', { className: 'qs-shape qs-shape-' + st, 'aria-hidden': 'true' });
@@ -1201,6 +1204,108 @@
   }
 
 
+  // Instance admin (the Quark Cloud Platform scope) and the fleet view: StatTile, Meter, Menu, ScopeMark,
+  // ScopeStrip, AlarmRow, StackBar, GroupChip, NodeCard, TreeCell and LineChart. Mirrors the app's
+  // ui/Stat, Meter, Menu, Scope, AlarmRow, Fleet and LineChart.
+  function StatTile(p) {
+    return h('div', { className: cx('qs-stat', p.level && 'qs-stat-' + p.level, p.className) },
+      h('span', { className: 'qs-stat-label' }, p.label),
+      h('span', { className: 'qs-stat-value' }, p.value),
+      p.context ? h('span', { className: 'qs-stat-context' }, p.context) : null,
+      p.children || null);
+  }
+  function meterLevel(v, warnAt, critAt) { return v >= (critAt || 90) ? 'crit' : v >= (warnAt || 80) ? 'warn' : 'ok'; }
+  function Meter(p) {
+    var known = p.percent !== null && p.percent !== undefined && isFinite(p.percent);
+    var v = known ? Math.max(0, Math.min(100, Math.round(p.percent))) : 0;
+    var lv = meterLevel(v, p.warnAt, p.critAt);
+    return h('div', { className: cx('qs-meter', p.compact && 'qs-meter-compact', p.className), 'data-level': known ? lv : undefined },
+      h('div', { className: 'qs-meter-track', role: 'meter', 'aria-label': p.label, 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': known ? v : undefined,
+        'aria-valuetext': known ? v + '%' + (lv === 'ok' ? '' : lv === 'warn' ? ', high' : ', critical') : 'Not known' },
+        known ? h('span', { className: 'qs-meter-fill qs-meter-' + lv, style: { width: v + '%' } }) : null),
+      h('span', { className: 'qs-meter-value', 'aria-hidden': 'true' }, known ? v + '%' : '—'));
+  }
+  // A static menu, as the app's ui/Menu draws it open: labelled groups of items, a check on the current one.
+  function Menu(p) {
+    return h('div', { className: cx('qs-menu', p.className), role: 'menu', 'aria-label': p.label },
+      (p.groups || []).map(function (g, gi) {
+        return h(F, { key: gi },
+          gi > 0 ? h('div', { className: 'qs-menu-sep', role: 'separator' }) : null,
+          g.label ? h('div', { className: 'qs-menu-label' }, g.label) : null,
+          (g.items || []).map(function (it, ii) {
+            return h('button', { key: ii, type: 'button', role: 'menuitem', className: cx('qs-menu-item', it.danger && 'qs-menu-danger'), onClick: it.onSelect },
+              it.lead || null,
+              h('span', { className: 'qs-menu-text' }, it.label, it.description ? h('small', null, it.description) : null),
+              it.trail || null,
+              it.current ? h(Icon, { name: 'check', size: 14 }) : null);
+          }));
+      }));
+  }
+  function initialsOf(name) { return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map(function (w) { return w[0]; }).join('').toUpperCase(); }
+  function ScopeMark(p) {
+    var size = p.size || 26, st = { width: size, height: size };
+    if (p.org === undefined) return h('span', { className: cx('qs-scopemark qs-scopemark-platform', p.className), style: st, 'aria-hidden': 'true' }, h(Icon, { name: 'server', size: Math.round(size * 0.55) }));
+    return h('span', { className: cx('qs-scopemark', p.className), style: st, 'aria-hidden': 'true' }, initialsOf(p.org));
+  }
+  function ScopeStrip(p) {
+    return h('div', { className: 'qs-scopestrip', role: 'note' }, h(ScopeMark, { size: 18 }),
+      h('span', null, h('strong', null, 'Instance admin.'), ' ',
+        p.children || h(F, null, 'What you see and change here covers every org', p.host ? h(F, null, ' on ', h('span', { className: 'qs-mono' }, p.host)) : null, '.')));
+  }
+  var ALARM_WORD = { needs: 'Needs you', busy: 'Repairing', warn: 'Watching', done: 'Repaired' };
+  function AlarmRow(p) {
+    var body = [
+      h('span', { key: 's', className: 'qs-alarm-state' }, h(StatePill, { state: p.state, label: p.label || ALARM_WORD[p.state] })),
+      h('span', { key: 'b', className: 'qs-alarm-body' }, h('span', { className: 'qs-alarm-title' }, p.title),
+        p.where ? h('span', { className: 'qs-alarm-meta' }, p.where) : null, p.note ? h('span', { className: 'qs-alarm-meta' }, p.note) : null),
+      p.since ? h('span', { key: 't', className: 'qs-alarm-since' }, p.since) : null,
+      p.onOpen ? h(Icon, { key: 'i', name: 'chevron-right', size: 14, className: 'qs-alarm-chev' }) : null];
+    var cls = cx('qs-alarm', p.selected && 'qs-alarm-selected', p.onOpen && 'qs-alarm-button');
+    return p.onOpen ? h('button', { type: 'button', className: cls, onClick: p.onOpen, 'aria-current': p.selected || undefined }, body) : h('div', { className: cls }, body);
+  }
+  var GROUP_FILL = ['var(--busy)', 'var(--ok)', 'var(--agent)', 'var(--warn)', 'var(--action)', 'var(--ink-3)'];
+  function StackBar(p) {
+    var segs = p.segments || [], used = segs.reduce(function (n, s) { return n + s.percent; }, 0);
+    return h('div', { className: 'qs-stack', role: 'img', 'aria-label': p.label + ': ' + segs.map(function (s) { return s.label + ' ' + Math.round(s.percent) + '%'; }).join(', ') + '; ' + Math.max(0, Math.round(100 - used)) + '% free' },
+      segs.map(function (s, i) { return h('span', { key: i, title: s.detail || s.label, style: { width: s.percent + '%', background: GROUP_FILL[s.group % GROUP_FILL.length] } }, s.percent >= 9 ? s.label : ''); }));
+  }
+  function GroupChip(p) {
+    return h('span', { className: 'qs-groupchip' }, h('i', { 'aria-hidden': 'true', style: { background: GROUP_FILL[(p.group || 0) % GROUP_FILL.length] } }), h('span', null, p.children));
+  }
+  function NodeCard(p) {
+    return h('section', { className: cx('qs-node', p.warn && 'qs-node-warn'), 'aria-label': p.name },
+      h('div', { className: 'qs-node-head' },
+        p.onOpen ? h('button', { type: 'button', className: 'qs-node-name qs-node-link', onClick: p.onOpen }, p.name) : h('span', { className: 'qs-node-name' }, p.name),
+        p.sub ? h('span', { className: 'qs-node-sub' }, p.sub) : null, h('span', { style: { marginLeft: 'auto' } }, p.state)),
+      h('div', { className: 'qs-node-mem' }, h('div', { className: 'qs-node-memhead' }, h('span', null, 'Memory by what runs here'), h('span', null, p.memory == null ? '—' : Math.round(p.memory) + '% used')),
+        h(StackBar, { segments: p.segments, label: 'Memory on ' + p.name })),
+      h('div', { className: 'qs-node-meters' },
+        h('div', null, 'CPU', h(Meter, { percent: p.cpu, label: 'CPU, ' + p.name, compact: true })),
+        h('div', null, 'Disk', h(Meter, { percent: p.disk, label: 'Disk, ' + p.name, compact: true }))),
+      p.chips ? h('div', { className: 'qs-node-chips' }, p.chips) : null,
+      p.note ? h('div', { className: 'qs-node-note' }, p.note) : null);
+  }
+  function TreeCell(p) {
+    return h('div', { className: 'qs-tree', style: { paddingLeft: (p.depth || 0) * 22 } },
+      p.expanded === undefined ? h('span', { className: 'qs-tree-gap' }) :
+        h('button', { type: 'button', className: 'qs-tree-toggle', onClick: p.onToggle, 'aria-expanded': p.expanded, 'aria-label': p.expanded ? 'Collapse' : 'Expand' }, h(Icon, { name: p.expanded ? 'chevron-down' : 'chevron-right', size: 12 })),
+      h('span', { className: 'qs-tree-text' }, h('span', { className: cx('qs-tree-name', p.strong && 'qs-tree-strong') }, p.name), p.sub ? h('span', { className: 'qs-tree-sub' }, p.sub) : null));
+  }
+  function LineChart(p) {
+    var series = p.series || [], n = Math.max(2, Math.max.apply(null, series.map(function (s) { return s.points.length; }).concat([2])));
+    function X(i) { return (i / (n - 1)) * 640; }
+    function Y(v) { return 100 - Math.max(0, Math.min(100, v)); }
+    function path(pts) { var d = '', pen = false; pts.forEach(function (v, i) { if (v === null || !isFinite(v)) { pen = false; return; } d += (pen ? 'L' : 'M') + X(i).toFixed(1) + ',' + Y(v).toFixed(1); pen = true; }); return d; }
+    return h('figure', { className: 'qs-chart' },
+      h('div', { className: 'qs-chart-legend' }, series.map(function (s) { return h('span', { key: s.label }, h('i', { 'aria-hidden': 'true', style: { background: s.color } }), s.label); }),
+        p.threshold !== undefined ? h('span', { style: { marginLeft: 'auto' } }, 'Dashed line: ' + p.threshold + '% alarm') : null),
+      h('svg', { viewBox: '0 0 640 100', preserveAspectRatio: 'none', width: '100%', height: p.height || 120, role: 'img', 'aria-label': p.label, className: 'qs-chart-plot' },
+        p.threshold !== undefined ? h('line', { x1: 0, x2: 640, y1: Y(p.threshold), y2: Y(p.threshold), stroke: 'var(--warn)', strokeWidth: 1, strokeDasharray: '4 4', vectorEffect: 'non-scaling-stroke' }) : null,
+        series.map(function (s) { return h('path', { key: s.label, d: path(s.points), fill: 'none', stroke: s.color, strokeWidth: 2, vectorEffect: 'non-scaling-stroke', strokeLinejoin: 'round' }); })),
+      (p.from || p.to) ? h('figcaption', { className: 'qs-chart-axis' }, h('span', null, p.from), h('span', null, p.to)) : null);
+  }
+
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
@@ -1213,6 +1318,8 @@
     QueuedNote: QueuedNote, StepRow: StepRow, Trail: Trail, ChatRow: ChatRow, DiscussButton: DiscussButton,
     Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow,
     Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor,
-    QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES
+    QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES,
+    StatTile: StatTile, Meter: Meter, meterLevel: meterLevel, Menu: Menu, ScopeMark: ScopeMark, ScopeStrip: ScopeStrip, AlarmRow: AlarmRow,
+    StackBar: StackBar, GroupChip: GroupChip, GROUP_FILL: GROUP_FILL, NodeCard: NodeCard, TreeCell: TreeCell, LineChart: LineChart
   });
 })();

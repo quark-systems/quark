@@ -1,0 +1,16 @@
+<!-- @dsCard group="Instance admin" height=260 subtitle="A healthy node and one under memory pressure" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>NodeCard preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px' } },
+    h(Q.NodeCard, { name: 'ip-10-0-1-4', sub: 'r8g.4xlarge \u00b7 us-west-2a', state: h(Q.StatePill, { state: 'done', label: 'Ready' }), memory: 71, cpu: 38, disk: 22,
+      segments: [{ label: 'Acme', percent: 38, group: 0 }, { label: 'Northwind', percent: 22, group: 1 }, { label: 'System', percent: 11, group: 5 }], onOpen: function () {} }),
+    h(Q.NodeCard, { name: 'ip-10-0-3-12', sub: 'r8g.4xlarge \u00b7 us-west-2a', state: h(Q.StatePill, { state: 'warn', label: 'Memory high' }), memory: 86, cpu: 61, disk: 48, warn: true,
+      segments: [{ label: 'Acme', percent: 54, group: 0 }, { label: 'Globex', percent: 21, group: 2 }, { label: 'System', percent: 11, group: 5 }], note: 'New wakes go to other nodes until memory falls below 80%.' })));
+</script>
+</body>
+</html>

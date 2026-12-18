@@ -1,0 +1,13 @@
+<!-- @dsCard group="Instance admin" height=70 subtitle="Legend chips for StackBar groups" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>GroupChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+    h(Q.GroupChip, { group: 0 }, 'Acme Robotics'), h(Q.GroupChip, { group: 1 }, 'Northwind'), h(Q.GroupChip, { group: 2 }, 'Globex'), h(Q.GroupChip, { group: 5 }, 'System')));
+</script>
+</body>
+</html>
