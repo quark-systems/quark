@@ -103,6 +103,10 @@ pub struct Account {
     /// else, and for an account that keeps none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AccountSource>,
+    /// Who the agent's own sign-in says this is, e.g. the email of a
+    /// Claude or Codex login, when Quark can read it from the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// Where a sign-in on a Quark Cluster keeps its token or key.

@@ -509,6 +509,7 @@ default:
             host_token: None,
             token: false,
             source: None,
+            identity: None,
             owner: None,
         }
     }

@@ -11633,6 +11633,13 @@
             "type": "string",
             "description": "`acc_...`, or `default-<harness>` for a harness's default account."
           },
+          "identity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who the agent's own sign-in says this is, e.g. the email of a\nClaude or Codex login, when Quark can read it from the login."
+          },
           "label": {
             "type": "string"
           },

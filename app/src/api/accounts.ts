@@ -56,6 +56,8 @@ export interface Account {
   owner?: { user_id: string; name: string } | null;
   /** On a Quark Cluster, where a token or key account keeps its secret: `account` with the person's Quark Cloud account (the runtime holds a placeholder), `runtime` in the runtime itself (an earlier Quark; moved to the account by itself), `org` the org's agent key (a placeholder too). */
   source?: "account" | "runtime" | "org" | null;
+  /** Who the agent's own login says this is (e.g. a Claude or Codex login's email), when Quark can read it. */
+  identity?: string | null;
 }
 /** A token kept in the Keychain: never the token, only its last four characters and when it was set. */
 export interface KeptCredential { hint: string; set_at: string }

@@ -520,6 +520,19 @@ impl Accounts {
                     id: default_id,
                     harness: h.id().into(),
                     label: "Default".into(),
+                    identity: (!keyed)
+                        .then(|| h.default_config_dir(env))
+                        .flatten()
+                        .and_then(|d| {
+                            // Without a moved directory, Claude Code keeps its
+                            // settings beside it, in the home folder.
+                            let home = d.parent().zip(d.file_name()).map(|(p, n)| {
+                                let mut n = n.to_os_string();
+                                n.push(".json");
+                                p.join(n)
+                            });
+                            crate::login_identity::of_login(h.id(), &d, home.as_deref())
+                        }),
                     config_dir: h.default_config_dir(env).map(|d| d.display().to_string()),
                     api_key: keyed,
                     team_id: None,
@@ -563,6 +576,9 @@ impl Accounts {
                 };
                 let (enabled, availability, removing) = standing(&states, &leases, &r.id);
                 let owner = owners.get(&r.id).cloned();
+                let identity = config_dir
+                    .as_deref()
+                    .and_then(|d| crate::login_identity::of_login(h.id(), Path::new(d), None));
                 let kept_by = kept_by(&r.label);
                 out.push(Account {
                     enabled,
@@ -586,6 +602,7 @@ impl Accounts {
                     created_at: Some(r.created_at.clone()),
                     host_token: host_token(&r.id),
                     token: r.is_token(),
+                    identity,
                     owner,
                     source: kept_by.or_else(|| {
                         (self.on_core && (keyed || r.is_token())).then_some(AccountSource::Runtime)
@@ -1673,6 +1690,22 @@ fn kept_by(stored: &str) -> Option<AccountSource> {
     }
 }
 
+/// How a message names `a`: the agent and who it signs in as for a
+/// harness's own login ("Claude Code · dana@example.com"), an added
+/// account's label with its login's identity, or the label alone.
+pub fn display_name(a: &Account) -> String {
+    let agent = quark_harness::builtin()
+        .iter()
+        .find(|m| m.id == a.harness)
+        .map_or(a.harness.as_str(), |m| m.name.as_str());
+    match (a.default, a.identity.as_deref()) {
+        (true, Some(who)) => format!("{agent} · {who}"),
+        (true, None) => format!("{agent}'s own sign-in"),
+        (false, Some(who)) if !a.label.contains(who) => format!("{} ({who})", a.label),
+        (false, _) => a.label.clone(),
+    }
+}
+
 /// The name such a sign-in is shown by: its agent and whose it is, e.g.
 /// "Claude Code · Dana" or "IBM Bob · your org", so a quota or health
 /// message names the sign-in it is about.
@@ -1954,6 +1987,34 @@ fn provider_quota(provider: &str, p: ProviderReport) -> AccountQuota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(harness: &str, label: &str, default: bool, identity: Option<&str>) -> String {
+        let a: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc_1", "harness": harness, "label": label, "config_dir": null,
+            "default": default, "pools": [], "health": {"state": "configured", "detail": ""},
+            "quota": {"state": "pending", "remaining_percent": null, "plan": null, "windows": [], "detail": null, "checked_at": null}, "active_tasks": 0, "launchable": true,
+            "created_at": null, "identity": identity,
+        }))
+        .unwrap();
+        display_name(&a)
+    }
+
+    #[test]
+    fn messages_name_the_agent_and_who_it_signs_in_as() {
+        assert_eq!(
+            named("claude-code", "Default", true, Some("dana@example.com")),
+            "Claude Code · dana@example.com"
+        );
+        assert_eq!(
+            named("claude-code", "Default", true, None),
+            "Claude Code's own sign-in"
+        );
+        assert_eq!(
+            named("codex", "Work", false, Some("dev@example.com")),
+            "Work (dev@example.com)"
+        );
+        assert_eq!(named("kiro", "Kiro · Dana", false, None), "Kiro · Dana");
+    }
 
     const CODEX: &str = r#"{"schemaVersion":5,"providers":[{"provider":"codex","plan":"plus",
         "windows":[{"id":"five_hour","label":"session","kind":"session","resetsAt":"2026-10-03T02:22:10.000Z","percentRemaining":80},

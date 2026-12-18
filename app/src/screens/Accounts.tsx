@@ -229,6 +229,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           <Toggle checked={enabled && change !== "disable"} onCheckedChange={toggle} disabled={busy || change !== null}
             label={enabled ? `Quark may use ${a.label}; turn off to disable it` : `Enable ${a.label} for Quark`} testid="account-enabled" />
           <b>{a.label}</b>
+          {a.identity && <span className="faint ellipsis" title={a.identity} data-testid="account-identity">{a.identity}</span>}
           {a.default && <span className="pill">Default</span>}
           {standing && <span className={"pill " + standing.cls} title={standing.title} data-testid="account-availability">{standing.label}</span>}
           {!a.launchable && <span className="pill yellow" title="The engine cannot start this harness under another account yet">Quota only</span>}
