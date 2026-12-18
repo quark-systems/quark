@@ -14,10 +14,13 @@
 //!    runway, 0% left without overage, or a profile floor below make it
 //!    ineligible; missing or unknown evidence leaves it eligible but
 //!    unranked; a `pricing: budget` profile needs no quota.
-//! 4. `ordered` takes the first eligible candidate in listed order (and
-//!    escalates if its evidence is unverifiable); `quota-balanced` takes the
-//!    highest spend priority among ranked candidates, a budget candidate only
-//!    when none is ranked, and escalates on a tie.
+//! 4. `ordered` takes the first eligible candidate in listed order whose
+//!    quota reads, passing over unverifiable ones (taking the first eligible
+//!    when none reads); `quota-balanced` takes the highest spend priority
+//!    among ranked candidates (the one listed first on a tie), a budget
+//!    candidate only when none is ranked, else the first eligible. The
+//!    coordinator only matches the rule: selection never waits on it. These
+//!    three cases differ from firstmate, which escalated them.
 
 use serde::{Deserialize, Serialize};
 
@@ -32,8 +35,8 @@ pub enum Status {
     Clear,
     /// The classifier's confidence was below the floor.
     Ambiguous,
-    /// A person or the coordinator must pick: approval needed, nothing
-    /// rankable, a tie, or no rules.
+    /// A person or the coordinator must pick: approval needed, no eligible
+    /// candidate, or no rules.
     Escalate,
     /// The classifier or the quota read failed.
     Error,
@@ -632,9 +635,12 @@ fn select(
                 "rule requires the captain's explicit approval before dispatch".into(),
             )
         } else if floor == FloorState::Unknown {
+            // A floor that cannot be shown to hold is treated as not
+            // holding, so the choice stays in code, not with the
+            // coordinator.
             let f = r.floor.as_ref().expect("floor");
-            Answered::Escalate(format!(
-                "rule {choice} floor {}/{} is unverifiable",
+            defaults(format!(
+                "rule {choice} floor {}/{} is unverifiable: fall through to default",
                 f.provider.as_deref().unwrap_or("null"),
                 f.scope
             ))
@@ -729,28 +735,44 @@ fn select(
             out.select = Some(Select::Ordered);
             out.notes.push(note);
             out.candidates = evaluate(profiles);
-            match out.candidates.iter().position(|c| c.verdict.eligible()) {
-                None => {
+            // The first eligible candidate whose quota could be read; one
+            // whose evidence is unverifiable is passed over for the next,
+            // and taken only when no eligible candidate's quota can be read.
+            let cands = &out.candidates;
+            let unverifiable =
+                |c: &Candidate| matches!(c.verdict, Verdict::Unranked { unknown: true, .. });
+            let first = cands.iter().position(|c| c.verdict.eligible());
+            let verified = cands
+                .iter()
+                .position(|c| c.verdict.eligible() && !unverifiable(c));
+            let skipped: Vec<String> = cands
+                .iter()
+                .take(verified.unwrap_or(0))
+                .filter(|c| c.verdict.eligible() && unverifiable(c))
+                .map(|c| c.profile.label())
+                .collect();
+            match (verified, first) {
+                (None, None) => {
                     out.status = Status::Escalate;
                     out.reason = Some("no eligible candidate in listed order".into());
                 }
-                Some(i)
-                    if matches!(
-                        out.candidates[i].verdict,
-                        Verdict::Unranked { unknown: true, .. }
-                    ) =>
-                {
-                    let c = &out.candidates[i];
-                    out.status = Status::Escalate;
-                    out.reason = Some(format!(
-                        "first eligible candidate in listed order {} has unverifiable quota evidence: {}",
-                        c.profile.label(),
-                        c.verdict.reason()
-                    ));
-                }
-                Some(i) => {
+                (Some(i), _) => {
                     out.chosen = Some(i);
-                    out.selected = Some("first eligible profile in listed order".into());
+                    out.selected = Some(if skipped.is_empty() {
+                        "first eligible profile in listed order".into()
+                    } else {
+                        format!(
+                            "first eligible profile in listed order with readable quota, past {} (unverifiable quota)",
+                            skipped.join(", ")
+                        )
+                    });
+                }
+                (None, Some(i)) => {
+                    out.chosen = Some(i);
+                    out.selected = Some(
+                        "first eligible profile in listed order; no eligible candidate's quota could be verified"
+                            .into(),
+                    );
                 }
             }
         }
@@ -788,9 +810,17 @@ fn select(
                     out.selected =
                         Some("budget-based, after every rankable quota candidate".into());
                     out.notes.extend(unranked_note);
+                } else if let Some(i) = cands.iter().position(|c| c.verdict.eligible()) {
+                    // Nothing could be ranked: listed order decides.
+                    out.chosen = Some(i);
+                    out.selected = Some(
+                        "first eligible profile in listed order; no candidate's quota could be ranked"
+                            .into(),
+                    );
+                    out.notes.extend(unranked_note);
                 } else {
                     out.status = Status::Escalate;
-                    out.reason = Some("no rankable eligible candidate".into());
+                    out.reason = Some("no eligible candidate".into());
                 }
             } else {
                 let best = ranked
@@ -802,13 +832,12 @@ fn select(
                     .copied()
                     .filter(|&i| cands[i].spend_priority == Some(best))
                     .collect();
+                // A genuine tie goes to the one listed first.
+                out.chosen = Some(top[0]);
                 if top.len() > 1 {
-                    out.status = Status::Escalate;
-                    out.reason = Some("genuine spendPriority tie".into());
-                } else {
-                    out.chosen = Some(top[0]);
-                    out.notes.extend(unranked_note);
+                    out.selected = Some("spendPriority tie broken by listed order".into());
                 }
+                out.notes.extend(unranked_note);
             }
         }
     }
@@ -931,9 +960,23 @@ mod tests {
             r.candidates[1].evidence().unwrap(),
             "provider=codex scope=all_models remaining=40% spendPriority=0.7 runway=ok"
         );
+        // A genuine tie goes to the one listed first, not the coordinator.
         let r = run(&answered("rule_1", 0.9), &two(0.5, 0.5));
-        assert_eq!(r.status, Status::Escalate);
-        assert_eq!(r.reason.as_deref(), Some("genuine spendPriority tie"));
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().harness, "claude");
+        assert_eq!(
+            r.selected.as_deref(),
+            Some("spendPriority tie broken by listed order")
+        );
+        // Nothing rankable: listed order decides too.
+        let none = quota(serde_json::json!([]));
+        let r = run(&answered("rule_1", 0.9), &none);
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().harness, "claude");
+        assert!(r
+            .selected
+            .unwrap()
+            .contains("no candidate's quota could be ranked"));
     }
 
     #[test]
@@ -945,20 +988,25 @@ mod tests {
     }
 
     #[test]
-    fn ordered_skips_ineligible_but_not_unverifiable() {
+    fn ordered_skips_ineligible_then_unverifiable() {
         // pi has no provider family: not eligible; codex next.
         let r = run(&answered("rule_3", 0.9), &two(0.2, 0.7));
         assert_eq!(r.status, Status::Clear);
         assert_eq!(r.profile().unwrap().harness, "codex");
         assert!(!r.candidates[0].verdict.eligible());
         // codex missing from the snapshot: eligible but unverifiable, so
-        // ordered escalates rather than skip it.
+        // ordered passes it for the next candidate whose quota reads.
         let q = quota(serde_json::json!([
             {"provider":"claude","quotaSemantics":{"status":"known","effectiveAvailability":[row("all_models", 70.0, 0.4)]}}
         ]));
         let r = run(&answered("rule_3", 0.9), &q);
-        assert_eq!(r.status, Status::Escalate);
-        assert!(r.reason.unwrap().contains("codex:-"));
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().harness, "claude");
+        assert!(r.selected.unwrap().contains("past codex:-"));
+        // No candidate's quota reads: the first eligible one is taken.
+        let r = run(&answered("rule_3", 0.9), &quota(serde_json::json!([])));
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().harness, "codex");
         // A local reader's reason says why the provider is unmeasured.
         let q = quota(serde_json::json!([
             {"provider":"claude","quotaSemantics":{"status":"known","effectiveAvailability":[row("all_models", 70.0, 0.4)]}},
@@ -966,14 +1014,14 @@ mod tests {
              "codex":{"reason":"Not logged in"}}
         ]));
         let r = run(&answered("rule_3", 0.9), &q);
-        assert_eq!(r.status, Status::Escalate);
+        assert_eq!(r.profile().unwrap().harness, "claude");
         assert!(
-            r.reason
-                .as_deref()
-                .unwrap()
+            r.candidates[1]
+                .verdict
+                .reason()
                 .ends_with("provider codex unmeasured (unknown: Not logged in)"),
             "{:?}",
-            r.reason
+            r.candidates[1].verdict
         );
     }
 
@@ -1090,7 +1138,8 @@ mod tests {
             r.candidates[0].verdict.reason(),
             "profile floor all_models below 90%"
         );
-        // Rule floor provider missing from the snapshot: unverifiable.
+        // Rule floor provider missing from the snapshot: unverifiable, so
+        // treated as not holding.
         let only_codex = quota(serde_json::json!([
             {"provider":"codex","quotaSemantics":{"status":"known","effectiveAvailability":[row("all_models", 40.0, 0.2)]}}
         ]));
@@ -1101,8 +1150,9 @@ mod tests {
             Ok(&only_codex),
             &f,
         );
-        assert_eq!(r.status, Status::Escalate);
-        assert!(r.reason.unwrap().contains("unverifiable"));
+        assert_eq!(r.status, Status::Clear);
+        assert_eq!(r.profile().unwrap().effort.as_deref(), Some("low"));
+        assert!(r.notes[0].contains("unverifiable: fall through"));
     }
 
     #[test]
