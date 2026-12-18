@@ -1,11 +1,11 @@
 // Project Settings › Where this project runs (quark#614). On Local in the desktop app it offers
 // Move to Quark Cloud: pick one of your Clusters, see what goes and what preflight found, then
-// move. A moved project shows where it went, with Open on Quark Cloud and Undo move. The words
+// move. A moved project shows where it went, with Open on Quark Cloud, Move back and Undo move. The words
 // are Local, Quark Cloud and your Cluster.
 import React, { useEffect, useState } from "react";
 import { api, connectionKind, type MovePreview, type Project, type ProjectMove } from "../api";
 import { switchTo } from "../connections";
-import { canMove, moveTargets, moveTo, targetOf, undoMove, unfinished } from "../projectMove";
+import { canMove, moveBack, moveTargets, moveTo, targetOf, undoMove, unfinished } from "../projectMove";
 import { addProject } from "../store";
 import { errText } from "../util";
 import { Banner, Button, FieldHint, Select } from "../ui";
@@ -45,7 +45,7 @@ export function ProjectMoveSection({ project }: { project: Project }) {
 
   const kind = connectionKind();
   if (kind !== "local") {
-    return <FieldHint>Runs on {kind === "cloud" ? "your Cluster" : "this hosted workspace"}. Moving it between Clusters comes later.</FieldHint>;
+    return <FieldHint>Runs on {kind === "cloud" ? "your Cluster" : "this hosted workspace"}. To bring it back to Local, use Move back in the desktop app on Local.</FieldHint>;
   }
   if (move === undefined) return null;
   if (move && !move.returned_at) return <Moved project={project} move={move} onUndone={setMove} />;
@@ -54,6 +54,7 @@ export function ProjectMoveSection({ project }: { project: Project }) {
 
 function Moved({ project, move, onUndone }: { project: Project; move: ProjectMove; onUndone: (m: ProjectMove) => void }) {
   const undo = useAction();
+  const back = useAction();
   const target = targetOf(move);
   const when = new Date(move.moved_at).toLocaleString();
   return (
@@ -63,7 +64,21 @@ function Moved({ project, move, onUndone }: { project: Project; move: ProjectMov
         On {when}. This copy is frozen: its coordinator is stopped and nothing here changes.
       </Banner>
       <div className="set-row">
-        <Button kind="quiet" disabled={undo.busy || !target} data-testid="undo-move"
+        <Button disabled={back.busy || undo.busy || !target} data-testid="move-back"
+          onClick={() => void back.run(async () => {
+            const m = await moveBack(project.id, target!);
+            addProject(await api.project(project.id));
+            onUndone(m);
+          })}>
+          {back.busy ? "Moving back…" : "Move back"}
+        </Button>
+        <span className="dim">{target
+          ? "Brings the project back here with the work done on your Cluster since the move, and archives the copy there. Wait for its workers to reach review first."
+          : "Sign in to the Quark Cloud it moved to, to move it back."}</span>
+      </div>
+      {back.err && <div className="set-error" role="alert">{back.err}</div>}
+      <div className="set-row">
+        <Button kind="quiet" disabled={undo.busy || back.busy || !target} data-testid="undo-move"
           onClick={() => void undo.run(async () => {
             const back = await undoMove(project.id, target!);
             addProject(await api.project(project.id));

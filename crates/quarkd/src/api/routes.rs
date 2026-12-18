@@ -200,16 +200,22 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
     ));
 }
 
-/// Dispatches `POST /v1/projects/{id}:<action>`; `:move` and `:unmove`
-/// take a JSON body.
+/// Dispatches `POST /v1/projects/{id}:<action>`; `:move`, `:unmove` and
+/// `:return` take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
+    claims: Option<axum::Extension<quark_auth::Claims>>,
     Path(target): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, ApiError> {
     use axum::response::IntoResponse;
     fn json<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, ApiError> {
         serde_json::from_slice(b).map_err(|e| ApiError::invalid(format!("request body: {e}")))
+    }
+    if let Some((id, verb)) = target.rsplit_once(':') {
+        if OWNER_VERBS.contains(&verb) {
+            owner_or_admin(&state, claims.as_deref(), id).await?;
+        }
     }
     match target.rsplit_once(':') {
         Some((id, "move")) => {
@@ -226,10 +232,47 @@ pub async fn project_action(
         )
         .await?
         .into_response()),
+        Some((id, "return")) => Ok(super::project_move::return_project(
+            state,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
         _ => project_lifecycle(state, target)
             .await
             .map(IntoResponse::into_response),
     }
+}
+
+/// Project actions a member may take on their own Project (moving it,
+/// and archiving it as a move does); remote_core lets members through and
+/// [`owner_or_admin`] checks whose it is.
+const OWNER_VERBS: [&str; 5] = ["move", "unmove", "return", "archive", "unarchive"];
+
+/// Refuses a signed-in caller who neither owns Project `id` nor is an
+/// admin. Without a token (the Local quarkd) everyone may.
+async fn owner_or_admin(
+    state: &AppState,
+    claims: Option<&quark_auth::Claims>,
+    id: &str,
+) -> Result<(), ApiError> {
+    let Some(c) = claims else {
+        return Ok(());
+    };
+    if c.role == Some(quark_auth::Role::Admin) {
+        return Ok(());
+    }
+    let pid = id.to_string();
+    let owner = db(state, move |s| s.project_owner(&pid)).await?;
+    if owner.is_some_and(|o| o.user_id == c.sub) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "only the Project's owner or an admin may do that",
+    ))
 }
 
 async fn project_lifecycle(

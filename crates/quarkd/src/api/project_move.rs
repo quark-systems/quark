@@ -16,7 +16,7 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, ProjectImportReport,
-    ProjectMove, TaskState, UnmoveProject,
+    ProjectMove, ReturnProject, ReturnReport, Task, TaskState, UnmoveProject,
 };
 use utoipa::OpenApi;
 
@@ -27,8 +27,15 @@ const DEFAULT_WAIT: u64 = 300;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(move_project, unmove_project, get_move),
-    components(schemas(MoveProject, UnmoveProject, MoveReport, ProjectMove))
+    paths(move_project, unmove_project, return_project, get_move),
+    components(schemas(
+        MoveProject,
+        UnmoveProject,
+        ReturnProject,
+        MoveReport,
+        ReturnReport,
+        ProjectMove
+    ))
 )]
 pub struct Api;
 
@@ -104,28 +111,12 @@ pub async fn move_project(
         db(&state, move |s| s.list_tasks(&id))
             .await?
             .into_iter()
-            .filter(|t| {
-                matches!(
-                    t.state,
-                    TaskState::Queued
-                        | TaskState::Running
-                        | TaskState::NeedsDecision
-                        | TaskState::Blocked
-                        | TaskState::Paused
-                )
-            })
+            .filter(at_work)
             .map(|t| t.title)
             .collect()
     };
     if !busy.is_empty() {
-        return Err(ApiError::new(
-            StatusCode::CONFLICT,
-            "workers_running",
-            format!(
-                "wait for these workers to reach review, or cancel them: {}",
-                busy.join(", ")
-            ),
-        ));
+        return Err(workers_running(&busy));
     }
 
     let root = tempfile::tempdir().map_err(internal)?;
@@ -280,6 +271,214 @@ pub async fn unmove_project(
         .watch_project(state.store.clone(), state.layout.home.clone(), &id);
     tracing::info!(project = %id, "move undone");
     Ok(Json(returned))
+}
+
+/// Move back.
+///
+/// Archives the Project's copy at the target with `token`, so it stops
+/// acting, exports it from there and imports it here over the frozen copy:
+/// its Project repo, issues, memories, decision answers and memory
+/// proposals come back. Then the Project here runs again. Refused while
+/// workers are at work there. When anything fails after the copy there was
+/// archived, it is unarchived again and nothing here changes.
+#[utoipa::path(
+    post,
+    path = "/v1/projects/{id}:return",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = ReturnProject,
+    responses(
+        (status = 200, body = ReturnReport),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`not_moved`, or `workers_running` at the target"),
+        (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed")
+    )
+)]
+pub async fn return_project(
+    state: State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<ReturnProject>,
+) -> Result<Json<ReturnReport>, ApiError> {
+    let State(state) = state;
+    let current = {
+        let id = id.clone();
+        db(&state, move |s| s.project_move(&id)).await?
+    };
+    let Some(m) = current.filter(|m| m.returned_at.is_none()) else {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "not_moved",
+            "the Project has not moved",
+        ));
+    };
+    let there = m.moved_to.clone();
+    let client = reqwest::Client::new();
+    let reach = |e: reqwest::Error| bad_gateway(format!("reaching {there}: {e}"));
+
+    // Nothing may be at work there.
+    let res = client
+        .get(format!("{there}/v1/projects/{id}/tasks"))
+        .bearer_auth(&input.token)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(reach)?;
+    let res = refused(res, &there, "listed no tasks").await?;
+    let tasks: Vec<Task> = res
+        .json()
+        .await
+        .map_err(|e| bad_gateway(format!("{there} listed no tasks: {e}")))?;
+    let busy: Vec<String> = tasks.into_iter().filter(at_work).map(|t| t.title).collect();
+    if !busy.is_empty() {
+        return Err(workers_running(&busy));
+    }
+
+    // Fence: the copy there stops before it is copied.
+    let res = client
+        .post(format!("{there}/v1/projects/{id}:archive"))
+        .bearer_auth(&input.token)
+        .timeout(Duration::from_secs(120))
+        .send()
+        .await
+        .map_err(reach)?;
+    refused(res, &there, "did not archive its copy").await?;
+
+    let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
+    let brought = bring_back(&state, &client, &there, &id, &input.token, wait).await;
+    let import = match brought {
+        Ok(import) => import,
+        Err(e) => {
+            let undo = client
+                .post(format!("{there}/v1/projects/{id}:unarchive"))
+                .bearer_auth(&input.token)
+                .timeout(Duration::from_secs(120))
+                .send()
+                .await;
+            if !undo.as_ref().is_ok_and(|r| r.status().is_success()) {
+                tracing::warn!(project = %id, to = %there, "the copy there stays archived after a failed Move back");
+            }
+            return Err(e);
+        }
+    };
+    let returned = {
+        let id = id.clone();
+        db(&state, move |s| {
+            let r = s.record_return(&id)?;
+            s.set_project_archived(&id, false)?;
+            Ok(r)
+        })
+        .await?
+    };
+    state
+        .beads
+        .watch_project(state.store.clone(), state.layout.home.clone(), &id);
+    tracing::info!(project = %id, from = %there, "Project moved back");
+    Ok(Json(ReturnReport {
+        import,
+        moved: returned,
+    }))
+}
+
+/// Exports the Project from `there` and imports it here over the frozen
+/// copy; an error when it did not fully import.
+async fn bring_back(
+    state: &AppState,
+    client: &reqwest::Client,
+    there: &str,
+    id: &str,
+    token: &str,
+    wait: u64,
+) -> Result<ProjectImportReport, ApiError> {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncWriteExt;
+    let res = client
+        .get(format!("{there}/v1/projects/{id}/export"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(wait + 600))
+        .send()
+        .await
+        .map_err(|e| bad_gateway(format!("reaching {there}: {e}")))?;
+    let res = refused(res, there, "did not export its copy").await?;
+    let work = tempfile::tempdir().map_err(internal)?;
+    let bundle = work.path().join("bundle.tar.gz");
+    let mut file = tokio::fs::File::create(&bundle).await.map_err(internal)?;
+    let mut body = res.bytes_stream();
+    while let Some(chunk) = body.next().await {
+        let chunk = chunk.map_err(|e| bad_gateway(format!("reading {there}'s export: {e}")))?;
+        file.write_all(&chunk).await.map_err(internal)?;
+    }
+    file.flush().await.map_err(internal)?;
+    drop(file);
+    let q = super::project_import::ImportQuery {
+        dry_run: false,
+        wait_secs: Some(wait),
+    };
+    let import = super::project_import::import_bundle(
+        state,
+        &None,
+        &q,
+        Some(id.to_string()),
+        true,
+        work.path(),
+        &bundle,
+    )
+    .await
+    .map_err(|e| {
+        bad_gateway(format!(
+            "{there}'s copy did not import here: {}",
+            e.message()
+        ))
+    })?;
+    let t = import.targets.first();
+    if !t.is_some_and(|t| t.outcome == ImportOutcome::Imported) {
+        let why = t.and_then(|t| t.detail.clone()).unwrap_or_default();
+        return Err(bad_gateway(format!(
+            "{there}'s copy did not import here: {why}"
+        )));
+    }
+    Ok(import)
+}
+
+/// A worker still at work: it must reach review or be cancelled before
+/// its Project moves.
+fn at_work(t: &Task) -> bool {
+    matches!(
+        t.state,
+        TaskState::Queued
+            | TaskState::Running
+            | TaskState::NeedsDecision
+            | TaskState::Blocked
+            | TaskState::Paused
+    )
+}
+
+fn workers_running(busy: &[String]) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "workers_running",
+        format!(
+            "wait for these workers to reach review, or cancel them: {}",
+            busy.join(", ")
+        ),
+    )
+}
+
+/// `res` when it succeeded, else a 502 saying what `there` did not do.
+async fn refused(
+    res: reqwest::Response,
+    there: &str,
+    what: &str,
+) -> Result<reqwest::Response, ApiError> {
+    if res.status().is_success() {
+        return Ok(res);
+    }
+    let status = res.status();
+    let text = res.text().await.unwrap_or_default();
+    let why = serde_json::from_str::<serde_json::Value>(&text)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+        .unwrap_or(text);
+    Err(bad_gateway(format!("{there} {what} ({status}): {why}")))
 }
 
 /// `to` without a trailing slash, when it is an http(s) URL.

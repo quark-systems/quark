@@ -8609,6 +8609,77 @@
         }
       }
     },
+    "/v1/projects/{id}:return": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Move back.",
+        "description": "Archives the Project's copy at the target with `token`, so it stops\nacting, exports it from there and imports it here over the frozen copy:\nits Project repo, issues, memories, decision answers and memory\nproposals come back. Then the Project here runs again. Refused while\nworkers are at work there. When anything fails after the copy there was\narchived, it is unarchived again and nothing here changes.",
+        "operationId": "return_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnReport"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_moved`, or `workers_running` at the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target refused or could not be reached, or its copy did not import here; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:unarchive": {
       "post": {
         "tags": [
@@ -21162,6 +21233,46 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "ReturnProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:return`: Move back. The target's copy is\narchived, its latest state brought back here, and the Project here runs\nagain.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, to archive and export its copy."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds to wait for Beads here; default 300.",
+            "minimum": 0
+          }
+        }
+      },
+      "ReturnReport": {
+        "type": "object",
+        "description": "What Move back did.",
+        "required": [
+          "import",
+          "moved"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "This Quark's import of the target's copy."
+          },
+          "moved": {
+            "$ref": "#/components/schemas/ProjectMove",
+            "description": "The move, now returned."
           }
         }
       },

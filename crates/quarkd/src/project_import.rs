@@ -274,6 +274,43 @@ pub fn seed_project_repo(
     seeded
 }
 
+/// Brings the Project repo at `bare` up to the bundle's (Move back,
+/// quark#614): its branches take the bundle's, and `main` must end at
+/// `head`. Seeds it when there is none yet. Returns the LFS objects copied.
+pub fn refresh_project_repo(
+    target_dir: &Path,
+    head: Option<&str>,
+    bare: &Path,
+) -> Result<usize, ImportError> {
+    let bundle = target_dir.join("project.git");
+    if !bundle.is_file() {
+        return Ok(0);
+    }
+    if !bare.exists() {
+        return seed_project_repo(target_dir, head, bare);
+    }
+    git(
+        Some(bare),
+        &[
+            "fetch",
+            "--quiet",
+            "--update-head-ok",
+            &bundle.to_string_lossy(),
+            "+refs/heads/*:refs/heads/*",
+        ],
+    )?;
+    let main = git(Some(bare), &["rev-parse", "--verify", "refs/heads/main"])?;
+    if let Some(want) = head {
+        if main.trim() != want {
+            return Err(invalid(format!(
+                "the Project repo's main is {}, the manifest says {want}",
+                main.trim()
+            )));
+        }
+    }
+    copy_tree(&target_dir.join("lfs"), &bare.join("lfs").join("objects"))
+}
+
 fn copy_tree(from: &Path, to: &Path) -> Result<usize, ImportError> {
     if !from.is_dir() {
         return Ok(0);

@@ -145,7 +145,24 @@ async fn run(
     let work = tempfile::tempdir().map_err(internal)?;
     let bundle = work.path().join("bundle.tar.gz");
     receive(body, &bundle).await?;
-    let root = work.path().join("unpacked");
+    let owner = super::owners::caller_as_owner(claims);
+    import_bundle(state, &owner, q, want_id, false, work.path(), &bundle).await
+}
+
+/// Imports the bundle at `bundle`, unpacking it under `work`. With
+/// `refresh`, a Project already here takes the bundle's Project repo and
+/// decision answers too (Move back); otherwise those are only added.
+pub(crate) async fn import_bundle(
+    state: &AppState,
+    owner: &Option<crate::store::ProjectOwner>,
+    q: &ImportQuery,
+    want_id: Option<String>,
+    refresh: bool,
+    work: &FsPath,
+    bundle: &FsPath,
+) -> Result<ProjectImportReport, ApiError> {
+    let bundle = bundle.to_path_buf();
+    let root = work.join("unpacked");
     std::fs::create_dir(&root).map_err(internal)?;
     let manifest = {
         let (bundle, root) = (bundle.clone(), root.clone());
@@ -163,7 +180,6 @@ async fn run(
             ));
         }
     }
-    let owner = super::owners::caller_as_owner(claims);
     let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
     let mut targets = Vec::new();
     let mut ids = std::collections::BTreeMap::new();
@@ -171,7 +187,7 @@ async fn run(
         let loaded = project_import::load(&root, t)?;
         let id = target_id(&manifest, t);
         ids.insert(t.dir.clone(), id.clone());
-        targets.push(target(state, q, &owner, t, &loaded, id, wait).await?);
+        targets.push(target(state, q, owner, t, &loaded, id, wait, refresh).await?);
     }
     let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
     Ok(ProjectImportReport {
@@ -270,6 +286,7 @@ async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn target(
     state: &AppState,
     q: &ImportQuery,
@@ -278,6 +295,7 @@ async fn target(
     loaded: &Loaded,
     id: String,
     wait: Duration,
+    refresh: bool,
 ) -> Result<ImportedTarget, ApiError> {
     let c = &t.counts;
     let mut out = ImportedTarget {
@@ -336,6 +354,22 @@ async fn target(
     }
     if q.dry_run {
         return Ok(out);
+    }
+    if existing.is_some() && refresh && seeded && !q.dry_run {
+        let (dir, head, bare) = (
+            loaded.dir.clone(),
+            t.project_repo_head.clone(),
+            state.layout.project_repo(&id),
+        );
+        let res = tokio::task::spawn_blocking(move || {
+            project_import::refresh_project_repo(&dir, head.as_deref(), &bare)
+        })
+        .await
+        .map_err(internal)?;
+        match res {
+            Ok(_) => out.project_repo = ImportOutcome::Imported,
+            Err(e) => return Ok(fail(out, &format!("Project repo: {e}"))),
+        }
     }
     if existing.is_none() {
         let bare = state.layout.project_repo(&id);
@@ -414,7 +448,12 @@ async fn target(
     let mut decisions = ImportCount::default();
     for d in &loaded.decisions {
         let (pid, d) = (id.clone(), d.clone());
-        if db(state, move |s| s.import_decision(&pid, &d)).await? {
+        let added = if refresh {
+            db(state, move |s| s.refresh_decision(&pid, &d)).await?
+        } else {
+            db(state, move |s| s.import_decision(&pid, &d)).await?
+        };
+        if added {
             decisions.imported += 1;
         } else {
             decisions.present += 1;

@@ -79,5 +79,9 @@ On import (also in a preview):
 2. The Project is exported and streamed to the target's `POST /v1/projects/{id}/import`, keeping its id.
 3. When the target reports it imported, the Project here is frozen: archived, its coordinator stopped, and the move recorded in `project_moves` with a generation that counts moves. `:unarchive` is refused while it is moved. When the target is still setting the Project up, nothing here changes and moving again finishes it.
 
-`GET /v1/projects/{id}/move` returns the latest move. `POST /v1/projects/{id}:unmove` with a token undoes it: the target's copy is archived first (a 404 there counts as gone), then the Project here is unarchived and its coordinator resumes. Work done at the target since the move stays there; moving back with that work comes later.
+`GET /v1/projects/{id}/move` returns the latest move. `POST /v1/projects/{id}:unmove` with a token undoes it: the target's copy is archived first (a 404 there counts as gone), then the Project here is unarchived and its coordinator resumes. Work done at the target since the move stays there.
+
+`POST /v1/projects/{id}:return` with a token is Move back, which brings that work too. It is refused with 409 `workers_running` while workers are at work at the target (read from its `GET /v1/projects/{id}/tasks`). Otherwise the target's copy is archived first, so it stops acting, then exported from its `GET /v1/projects/{id}/export` and imported here over the frozen copy: the Project repo's branches take the target's, decisions answered there are answered here, and Beads issues, memories and memory proposals are added or updated. Then the move is recorded as returned and the Project here runs again. If the export or import fails, the target's copy is unarchived and nothing here changes.
+
+On a Quark Cluster, `:move`, `:unmove`, `:return`, `:archive` and `:unarchive` need the member role, and quarkd lets only the Project's owner or an admin take them. A Project on a Cluster moves to another Cluster the same way, with `:move` on the Cluster it runs on.
 

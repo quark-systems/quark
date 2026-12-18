@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Move back: `POST /v1/projects/{id}:return` archives a moved Project's copy at the target, brings its Project repo,
+  decision answers, issues and memories back over the frozen copy and runs it here again; the desktop app's Moved card
+  has Move back. On a Cluster, members may move, return and archive their own Projects, so a Project also moves
+  Cluster to Cluster (quark#614).
 - Desktop app: Settings › Lifecycle › Where this project runs moves a Local project to your Cluster on Quark Cloud,
   with a preview of what goes, what stays and what blocks it; a moved project shows Open on Quark Cloud and Undo move.
   After signing in to Quark Cloud, the Cloud panel offers the move once (quark#614).
