@@ -19,7 +19,9 @@ use quark_systems::{AccountOwner, CreateAccount};
 use crate::accounts::Accounts;
 use crate::agent_policies::{AgentPolicy, Way};
 
-/// The label of an account this module keeps; others are never touched.
+/// The label an account this module keeps is stored under; others are never
+/// touched. It is listed by its agent and owner instead
+/// ([`crate::accounts::kept_label`]), and its `source` is `account`.
 pub const LABEL: &str = "Your sign-in on Quark Cloud";
 
 /// What the harness sends in place of the key. The Quark Cluster's edge
@@ -169,7 +171,7 @@ pub fn kind_of(harness: &str) -> Option<&'static str> {
 
 /// Whether `a` is an account this module keeps.
 pub fn kept(a: &quark_systems::Account) -> bool {
-    a.label == LABEL && !a.default && (a.api_key || a.token)
+    a.source == Some(quark_systems::AccountSource::Account) && !a.default && (a.api_key || a.token)
 }
 
 /// The harnesses `owner` keeps a sign-in for that the org allows.

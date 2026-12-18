@@ -45,13 +45,13 @@ function CloudAgents({ accounts }: { accounts: Account[] }) {
  * Sign-ins kept inside this runtime (a token or key account that is on and configured), by agent
  * kind. An earlier Quark kept a person's sign-in there; it still works, and the runtime moves it
  * to their account by itself, so until then Your agents says so for any agent the person's
- * account has no sign-in for. One the account already signs in (`source: "account"`) is not one.
+ * account has no sign-in for. One the account already signs in (`source: "account"`), or the org's key (`source: "org"`), is not one.
  */
 export function runtimeSignIns(accounts: Account[]): Record<string, RuntimeSignIn | undefined> {
   const out: Record<string, RuntimeSignIn | undefined> = {};
   for (const m of MY_AGENTS) {
     const a = accounts.find((x) => x.harness === m.harness && x.enabled !== false && !x.removing
-      && (x.token || x.api_key) && x.source !== "account" && x.health?.state === "configured");
+      && (x.token || x.api_key) && x.source !== "account" && x.source !== "org" && x.health?.state === "configured");
     if (a) out[m.kind] = { hint: a.host_token?.hint ? `…${a.host_token.hint.replace(/^…/, "")}` : null };
   }
   return out;
