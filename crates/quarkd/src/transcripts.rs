@@ -189,11 +189,89 @@ impl TranscriptTap {
                 return Err(anyhow::anyhow!("reading {}: {e}", path.display()));
             }
         };
+        self.apply(project_id, &source, &path, cursor.as_ref(), batch)
+    }
+
+    /// [`TranscriptTap::poll`] for a worker on a worker host: its log is
+    /// found and read there, through `places`. Nothing happens while the
+    /// host is not connected.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn poll_host(
+        &self,
+        project_id: &str,
+        source: TranscriptSource,
+        places: &crate::worker_hosts::Places,
+        host: &quark_core::HostId,
+        cwd: &Path,
+        format: SessionFormat,
+        since: Option<SystemTime>,
+    ) -> anyhow::Result<Polled> {
+        let cached = self
+            .located
+            .lock()
+            .unwrap()
+            .get(&source)
+            .filter(|(at, _)| at.elapsed() < RELOCATE_AFTER)
+            .map(|(_, found)| found.clone());
+        let found = match cached {
+            Some(found) => found,
+            None => {
+                let found = places
+                    .locate_log(host, format, cwd, since)
+                    .await?
+                    .map(|p| (p, format));
+                self.located
+                    .lock()
+                    .unwrap()
+                    .insert(source.clone(), (Instant::now(), found.clone()));
+                found
+            }
+        };
+        let Some((path, format)) = found else {
+            return Ok(Polled::default());
+        };
+        let path_str = path.to_string_lossy().into_owned();
+        let cursor = self.store.transcript_cursor(&source)?;
+        let offset = match &cursor {
+            Some((p, offset)) if *p == path_str => *offset,
+            _ => 0,
+        };
+        let read = places
+            .read_log(host, &path, offset, quark_transcript::MAX_BATCH_BYTES)
+            .await;
+        let (start, bytes) = match read {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(Polled::default()),
+            Err(e) => {
+                self.located.lock().unwrap().remove(&source);
+                return Err(anyhow::anyhow!("reading {} on {host}: {e}", path.display()));
+            }
+        };
+        let mut batch = quark_transcript::read_bytes(&bytes, start, format);
+        batch.restarted = start < offset;
+        let _polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
+        // Read again under the lock: a poll that raced this one moved it.
+        if self.store.transcript_cursor(&source)? != cursor {
+            return Ok(Polled::default());
+        }
+        self.apply(project_id, &source, &path, cursor.as_ref(), batch)
+    }
+
+    /// Appends what a read of `path` found and moves its cursor on.
+    fn apply(
+        &self,
+        project_id: &str,
+        source: &TranscriptSource,
+        path: &Path,
+        cursor: Option<&(String, u64)>,
+        batch: quark_transcript::ReadBatch,
+    ) -> anyhow::Result<Polled> {
+        let path_str = path.to_string_lossy().into_owned();
         if batch.malformed > 0 {
             tracing::warn!(path = %path.display(), lines = batch.malformed, "skipped malformed session-log lines");
         }
-        let moved = cursor.as_ref().map(|(p, o)| (p.as_str(), *o))
-            != Some((path_str.as_str(), batch.next_offset));
+        let moved =
+            cursor.map(|(p, o)| (p.as_str(), *o)) != Some((path_str.as_str(), batch.next_offset));
         if !moved {
             return Ok(Polled::default());
         }
@@ -201,16 +279,16 @@ impl TranscriptTap {
             let entries: Vec<_> = batch.entries.into_iter().map(|(_, e)| e).collect();
             self.store.apply_transcript(
                 project_id,
-                &source,
+                source,
                 &path_str,
                 batch.next_offset,
                 &entries,
             )?;
-            crate::ai_spans::report(project_id, &source, &entries);
+            crate::ai_spans::report(project_id, source, &entries);
         }
         if batch.rate_limit.is_some() {
             // The agent is about to be replaced: look for its new log.
-            self.located.lock().unwrap().remove(&source);
+            self.located.lock().unwrap().remove(source);
         }
         Ok(Polled {
             moved: true,

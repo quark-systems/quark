@@ -532,3 +532,50 @@ async fn reading_changes_leaves_the_worktree_untouched() {
     );
     assert!(!wt.join(".git/index.lock").exists());
 }
+
+#[tokio::test]
+async fn a_worker_hosts_worktree_is_read_through_the_host() {
+    let dir = tempfile::tempdir().unwrap();
+    let wt = task_repo(dir.path());
+    // Commands run "there" through the host's runtime: a local one here.
+    let host: std::sync::Arc<dyn quark_runtime::Exec> = std::sync::Arc::new(
+        quark_runtime::LocalRuntime::new(quark_core::HostId::from("w1")),
+    );
+    let here = quarkd::worktree::changes(&wt).await.unwrap();
+    let there = quarkd::worktree::changes_on(host.clone(), &wt)
+        .await
+        .unwrap();
+    assert_eq!((&there.base, &there.head), (&here.base, &here.head));
+    let paths = |c: &quarkd::worktree::Changes| {
+        c.files
+            .iter()
+            .map(|f| (f.path.clone(), f.status))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(paths(&there), paths(&here));
+    let a = there.files.iter().find(|f| f.path == "a.txt").unwrap();
+    assert_eq!((a.additions, a.deletions), (Some(2), Some(1)));
+    // An untracked file there is listed without counting its lines.
+    let n = there
+        .files
+        .iter()
+        .find(|f| f.path == "notes new.md")
+        .unwrap();
+    assert_eq!(n.additions, None);
+
+    let here = quarkd::worktree::diff(&wt, None).await.unwrap();
+    let there = quarkd::worktree::diff_on(host.clone(), &wt, None)
+        .await
+        .unwrap();
+    assert_eq!(there, here);
+    let one = quarkd::worktree::diff_on(host.clone(), &wt, Some("a.txt"))
+        .await
+        .unwrap();
+    assert!(one.text.contains("+three") && !one.truncated);
+
+    std::fs::remove_dir_all(&wt).unwrap();
+    assert!(matches!(
+        quarkd::worktree::changes_on(host, &wt).await,
+        Err(quarkd::worktree::WorktreeError::Missing(_))
+    ));
+}

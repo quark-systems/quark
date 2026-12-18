@@ -468,6 +468,67 @@ impl Places {
         self.connected.read().unwrap().get(host).cloned()
     }
 
+    /// Runs commands on `host` while it is connected (a sleeping host is
+    /// not woken): what reads a worker's files there.
+    pub fn exec(&self, host: &HostId) -> Option<Arc<dyn Exec>> {
+        self.get(host).map(|p| p.exec.clone())
+    }
+
+    /// The session log a harness wrote for the worker in `cwd` on `host`,
+    /// since `since`. `None` when the host is not connected or has none.
+    pub async fn locate_log(
+        &self,
+        host: &HostId,
+        format: quark_transcript::SessionFormat,
+        cwd: &Path,
+        since: Option<std::time::SystemTime>,
+    ) -> quark_core::Result<Option<PathBuf>> {
+        let Some(place) = self.get(host) else {
+            return Ok(None);
+        };
+        let req = quark_relay::conversation::Request {
+            format,
+            cwd: cwd.to_path_buf(),
+            since_ms: since.map(quark_relay::conversation::epoch_ms),
+        };
+        let body = serde_json::to_vec(&req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let out = place
+            .exec
+            .run(&Cmd::new([place.relay.as_str(), "conversation"]).stdin(body))
+            .await?
+            .check("quark-relay conversation")?;
+        let answer: quark_relay::conversation::Answer = serde_json::from_slice(&out.stdout)
+            .map_err(|e| CoreError::Backend(format!("quark-relay conversation: {e}")))?;
+        Ok(answer.path)
+    }
+
+    /// Up to `limit` bytes of `path` on `host` from byte `offset` (from the
+    /// start when the file is now shorter), with the offset read from.
+    /// `None` when the host is not connected.
+    pub async fn read_log(
+        &self,
+        host: &HostId,
+        path: &Path,
+        offset: u64,
+        limit: u64,
+    ) -> quark_core::Result<Option<(u64, Vec<u8>)>> {
+        let Some(place) = self.get(host) else {
+            return Ok(None);
+        };
+        let path = path.to_string_lossy().into_owned();
+        let out = place
+            .exec
+            .run(&Cmd::sh(
+                READ_LOG,
+                [path.clone(), offset.to_string(), limit.to_string()],
+            ))
+            .await?
+            .check(&format!("reading {path}"))?;
+        parse_read_from(&out.stdout)
+            .map(Some)
+            .ok_or_else(|| CoreError::Backend(format!("reading {path}: unexpected output")))
+    }
+
     /// Add `host`, whose wake requests the returned receiver sees.
     fn expect(&self, host: HostId) -> (Arc<Demand>, tokio::sync::watch::Receiver<u64>) {
         let (wake, rx) = tokio::sync::watch::channel(0);
@@ -494,6 +555,9 @@ impl Places {
 /// now shorter), a newline, then the bytes from there. A missing file is
 /// empty.
 const READ_FROM: &str = r#"f=$1; o=$2; [ -f "$f" ] || { echo 0; exit 0; }; n=$(wc -c < "$f"); [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f""#;
+
+/// [`READ_FROM`] with at most `$3` bytes; a missing file fails.
+const READ_LOG: &str = r#"f=$1; o=$2; n=$(wc -c < "$f") || exit 1; [ "$n" -lt "$o" ] && o=0; echo "$o"; tail -c +"$((o + 1))" "$f" | head -c "$3""#;
 
 fn parse_read_from(out: &[u8]) -> Option<(u64, Vec<u8>)> {
     let nl = out.iter().position(|b| *b == b'\n')?;

@@ -44,7 +44,7 @@ pub use quark_systems::{
     TranscriptEntry, TranscriptRole,
 };
 pub use rate_limit::{ApiError, RateLimit};
-pub use reader::{read_from, read_inputs, ReadBatch, MAX_BATCH_BYTES};
+pub use reader::{read_bytes, read_from, read_inputs, ReadBatch, MAX_BATCH_BYTES};
 pub use tool::MAX_DIFF_LINES;
 pub use usage::{read_turns, ModelUsage, TurnUsage, UsageCursor, BOBCOIN, KIRO_CREDIT};
 
