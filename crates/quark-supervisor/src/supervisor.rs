@@ -49,6 +49,12 @@ fn is_signal(m: &quark_core::WorkerMessage, name: &str) -> bool {
     matches!(m, quark_core::WorkerMessage::Signal { signal } if signal == name)
 }
 
+/// Whether a worker on a worker host ended because its worktree was not
+/// there ([`crate::hosts::NO_WORKTREE`]).
+fn lost_worktree(w: &Worker, code: Option<i32>) -> bool {
+    w.assignment.host.is_some() && code == Some(crate::hosts::NO_WORKTREE)
+}
+
 /// Tunables. [`Config::new`] has the defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -2183,6 +2189,8 @@ impl Supervisor {
                 t.exited += 1;
                 if active {
                     self.recover_worker(project, task, &w, code, t).await?;
+                } else if lost_worktree(&w, code) {
+                    self.park_lost(project, task, &g).await?;
                 }
                 return Ok(());
             }
@@ -2217,6 +2225,8 @@ impl Supervisor {
             // and relaunching).
             self.recover_worker(project, task, &w, g.exited.flatten(), t)
                 .await?;
+        } else if !w.is_released() && lost_worktree(&w, g.exited.flatten()) {
+            self.park_lost(project, task, &g).await?;
         }
         Ok(())
     }
@@ -2255,21 +2265,7 @@ impl Supervisor {
             "Your previous session {how}. This is {what} in the same worktree, which \
              still has all of your work: check `git status` and the log, then carry on."
         );
-        // A worker host can lose its clone with it (a crash): take it again, which restores
-        // the work from the task's last checkpoint when the clone is gone.
-        if let Some(h) = &w.assignment.host {
-            let a = &w.assignment;
-            self.host_ready(h).await?;
-            self.worktrees
-                .get(&WorktreeRequest {
-                    project: project.clone(),
-                    task: task.clone(),
-                    repo: a.repo.clone(),
-                    branch: a.branch.clone(),
-                    base: a.base.clone(),
-                    host: a.host.clone(),
-                })
-                .await?;
+        if self.retake_host_worktree(project, task, w).await? {
             note = format!(
                 "Your previous session {how}. This is {what}. If your worker host restarted, \
                  your worktree was restored from Quark's last checkpoint of it, taken every few \
@@ -2281,6 +2277,52 @@ impl Supervisor {
             .await?;
         t.recovered += 1;
         Ok(())
+    }
+
+    /// A worker host can lose its clones with it (a crash, or a host
+    /// replaced by its doctor): take the task's worktree again before a
+    /// worker starts there, which restores the work from the task's last
+    /// checkpoint when the clone is gone. Returns whether the worker is on
+    /// a worker host.
+    async fn retake_host_worktree(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        w: &Worker,
+    ) -> Result<bool> {
+        let Some(h) = &w.assignment.host else {
+            return Ok(false);
+        };
+        let a = &w.assignment;
+        self.host_ready(h).await?;
+        self.worktrees
+            .get(&WorktreeRequest {
+                project: project.clone(),
+                task: task.clone(),
+                repo: a.repo.clone(),
+                branch: a.branch.clone(),
+                base: a.base.clone(),
+                host: a.host.clone(),
+            })
+            .await?;
+        Ok(true)
+    }
+
+    /// A worker of a task in review or waiting could not start because its
+    /// worktree was gone from its worker host: park it again, so it is
+    /// woken (and its worktree taken again) when it is needed, rather than
+    /// left ended with nothing to bring it back.
+    async fn park_lost(&self, project: &ProjectId, task: &TaskId, g: &Generation) -> Result<()> {
+        tracing::info!(%project, %task, generation = %g.id, "worker's worktree was missing on its host; parking it to be woken with the worktree restored");
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Parked {
+                generation: g.id.clone(),
+                idle_secs: 0,
+            },
+        )
+        .await
     }
 
     /// Park the worker if it has waited in review or on a decision with
@@ -2383,17 +2425,21 @@ impl Supervisor {
         if state.is_finished() || !needed {
             return Ok(false);
         }
-        // A host asleep is woken first, so its conversation can be found.
-        if let Some(h) = &w.assignment.host {
-            self.host_ready(h).await?;
-        }
+        // A host asleep is woken first, so its conversation can be found,
+        // and the task's worktree taken again: a replaced host has lost it.
+        let on_host = self.retake_host_worktree(project, task, &w).await?;
         let resume = self.resumable(&w).await;
         let mut note = String::from("You were stopped while you waited, to free resources. ");
-        note.push_str(match resume {
-            true => "This resumes your conversation in the same worktree. ",
-            false => {
+        note.push_str(match (resume, on_host) {
+            (true, _) => "This resumes your conversation in the same worktree. ",
+            (false, false) => {
                 "This is a new session in the same worktree, which still has all of your work: \
                  check `git status` and the log. "
+            }
+            (false, true) => {
+                "This is a new session. If your worker host restarted, your worktree was \
+                 restored from Quark's last checkpoint of it, taken every few minutes, so the \
+                 newest changes may be missing: check `git status` and the log. "
             }
         });
         note.push_str(match (opened, waiting) {
