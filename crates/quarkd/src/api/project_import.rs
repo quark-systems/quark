@@ -21,8 +21,9 @@ use axum::Json;
 use futures_util::StreamExt;
 use quark_auth::Claims;
 use quark_systems::{
-    BeadsState, BundleManifest, BundleTarget, CreateProject, ErrorBody, ImportCount, ImportOutcome,
-    ImportedTarget, Project, ProjectImportReport, ProjectStatus, UpdateProject,
+    AgentConfig, BeadsState, BundleManifest, BundleTarget, CheckLevel, CreateProject, ErrorBody,
+    ImportCount, ImportOutcome, ImportedTarget, PreflightCheck, Project, ProjectImportReport,
+    ProjectStatus, UpdateProject,
 };
 use serde::Deserialize;
 use tokio::io::AsyncWriteExt;
@@ -291,6 +292,8 @@ async fn target(
         decisions: count(c.decisions),
         memory_proposals: count(c.memory_proposals),
         lfs_objects: c.lfs_objects,
+        dispatch: ImportOutcome::NotImported,
+        checks: Vec::new(),
     };
     let existing = {
         let id = id.clone();
@@ -312,6 +315,17 @@ async fn target(
         }
     }
     let seeded = loaded.project_git().is_some();
+    // Preflight: what this Quark needs before the Project can run here.
+    let agent = if existing.is_none() {
+        let agent = preflight(state, t, loaded, &mut out.checks).await?;
+        if let Some(block) = out.checks.iter().find(|c| c.level == CheckLevel::Block) {
+            let why = block.message.clone();
+            return Ok(fail(out, &why));
+        }
+        agent
+    } else {
+        None
+    };
     if existing.is_none() {
         out.project = "created".into();
         out.project_repo = if seeded {
@@ -345,7 +359,7 @@ async fn target(
             name: p.name.clone(),
             goal: p.goal.clone(),
             repos: p.repos.clone(),
-            agent_config: p.agent_config.clone(),
+            agent_config: agent.clone(),
             dispatch_preset: p.dispatch_preset,
             delivery: p.delivery,
             ..Default::default()
@@ -385,6 +399,16 @@ async fn target(
         if let Err(e) = settings(state, &project, &loaded.project).await {
             out.detail = Some(format!("settings: {}", e.message()));
         }
+        out.dispatch = match rebuild_dispatch(state, &project, &t.dir).await {
+            Ok((outcome, check)) => {
+                out.checks.extend(check);
+                outcome
+            }
+            Err(e) => {
+                out.detail = Some(format!("dispatch.yaml: {e}"));
+                ImportOutcome::NotImported
+            }
+        };
     }
     // Decisions and proposals first: they need no Beads.
     let mut decisions = ImportCount::default();
@@ -443,6 +467,130 @@ fn pending(mut out: ImportedTarget, why: &str) -> ImportedTarget {
     out.outcome = ImportOutcome::Pending;
     out.detail = Some(why.to_string());
     out
+}
+
+/// Checks the target against this Quark and returns the coordinator's
+/// agent: the bundle's when it can run here, otherwise the first agent set
+/// up here. Blocks a local-folder repo and a Quark with no agent.
+async fn preflight(
+    state: &AppState,
+    t: &BundleTarget,
+    loaded: &Loaded,
+    checks: &mut Vec<PreflightCheck>,
+) -> Result<Option<AgentConfig>, ApiError> {
+    let check = |level, code: &str, message: String| PreflightCheck {
+        level,
+        code: code.into(),
+        target: Some(t.dir.clone()),
+        message,
+    };
+    for r in &loaded.project.repos {
+        if crate::project_export::local_path(&r.url).is_some() {
+            checks.push(check(
+                CheckLevel::Block,
+                "repo_local",
+                format!(
+                    "repo {} is a folder on another machine; give it a clone URL",
+                    r.url
+                ),
+            ));
+        }
+    }
+    let wanted = loaded.project.agent_config.clone();
+    let available = super::dispatch::defaults_source(state)
+        .available(wanted.as_ref().map(|a| a.harness.as_str()))
+        .await
+        .map_err(internal)?;
+    let Some(first) = available.first() else {
+        checks.push(check(
+            CheckLevel::Block,
+            "no_agent",
+            "no agent is set up here; connect one, then import again".into(),
+        ));
+        return Ok(None);
+    };
+    if let Some(a) = &wanted {
+        let usable = available.contains(&a.harness)
+            && super::routes::check_coordinator_agent(state, a)
+                .await
+                .is_ok();
+        if usable {
+            return Ok(Some(a.clone()));
+        }
+    }
+    checks.push(check(
+        CheckLevel::Warn,
+        "coordinator_switched",
+        format!(
+            "the coordinator ran on {}, which is not set up here; it runs on {first}",
+            wanted.as_ref().map_or("no agent", |a| a.harness.as_str())
+        ),
+    ));
+    Ok(Some(AgentConfig {
+        harness: first.clone(),
+        model: None,
+        effort: None,
+        pool: None,
+    }))
+}
+
+const DISPATCH_COMMIT: &str = "Rebuild dispatch rules for this Quark's agents";
+
+/// Refills the imported `dispatch.yaml`'s candidates from the agents set
+/// up here, the coordinator's first, and commits it when that changed it.
+async fn rebuild_dispatch(
+    state: &AppState,
+    project: &Project,
+    dir: &str,
+) -> Result<(ImportOutcome, Option<PreflightCheck>), String> {
+    let (Some(bare), Some(root)) = (&project.project_repo_path, &project.workspace_path) else {
+        return Ok((ImportOutcome::NotImported, None));
+    };
+    let (bare, checkout) = (
+        std::path::PathBuf::from(bare),
+        std::path::PathBuf::from(root).join("project"),
+    );
+    let show = format!("main:{}", crate::crew_dispatch::FILE);
+    let Ok(current) = crate::project_repo::git(Some(&bare), &["show", &show]) else {
+        return Ok((ImportOutcome::NotImported, None));
+    };
+    let lead = project.agent_config.as_ref().map(|a| a.harness.as_str());
+    let (yaml, dropped) = super::dispatch::defaults_source(state)
+        .rebuild(&current, lead)
+        .await?;
+    let check = (!dropped.is_empty()).then(|| PreflightCheck {
+        level: CheckLevel::Warn,
+        code: "dispatch_rebuilt".into(),
+        target: Some(dir.to_string()),
+        message: format!(
+            "dispatch rules named agents not set up here ({}); their rules use this Quark's agents",
+            dropped.join(", ")
+        ),
+    });
+    if yaml == current {
+        return Ok((ImportOutcome::Present, check));
+    }
+    let _one = crate::project_repo::COMMITTING.lock().await;
+    let committed = tokio::task::spawn_blocking(move || {
+        crate::project_repo::commit_file::<crate::project_repo::RepoError>(
+            &bare,
+            &checkout,
+            crate::crew_dispatch::FILE,
+            |_| Ok(yaml),
+            DISPATCH_COMMIT,
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    Ok((
+        if committed.is_some() {
+            ImportOutcome::Imported
+        } else {
+            ImportOutcome::Present
+        },
+        check,
+    ))
 }
 
 /// The settings `POST /v1/projects` does not take: standing approval, merge

@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Move preflight: exports resolve local-folder repos to their origin, leave memories about the machine behind and
+  list workers still at work; imports switch a coordinator to an agent set up here and rebuild `dispatch.yaml` from
+  this Quark's agents. Both report `checks` (quark#614).
 - Project split: `POST /v1/projects/{id}/export` with targets that each take issues (by id or label), memories,
   decisions, memory proposals and artifacts, one taking the rest. Dependencies cut by the split become links between
   Projects, recorded on import and listed by `GET /v1/projects/{id}/links` (quark#614).

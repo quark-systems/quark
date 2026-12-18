@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use quark_systems::{
-    BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget, Project,
-    SplitSpec, SplitTarget, BUNDLE_FORMAT,
+    BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget,
+    CheckLevel, PreflightCheck, Project, RepoSource, SplitSpec, SplitTarget, TaskState,
+    BUNDLE_FORMAT,
 };
 use sha2::{Digest, Sha256};
 
@@ -156,7 +157,7 @@ pub async fn export_split(
         .iter()
         .map(|l| l.str_field("key").unwrap_or_default().to_string())
         .collect();
-    let memory_to = assign(
+    let mut memory_to = assign(
         "memory",
         &memory_keys,
         spec,
@@ -164,6 +165,63 @@ pub async fn export_split(
         |t, i| t.memories.contains(&memory_keys[i]),
         |t| &t.memories,
     )?;
+    let mut checks = Vec::new();
+    // A memory about this machine stays here unless a target names it.
+    for (i, line) in memories.iter().enumerate() {
+        let Some(why) = host_bound(&line.raw) else {
+            continue;
+        };
+        let named = spec
+            .targets
+            .iter()
+            .any(|t| t.memories.contains(&memory_keys[i]));
+        if !named {
+            memory_to[i] = None;
+        }
+        checks.push(PreflightCheck {
+            level: CheckLevel::Warn,
+            code: "memory_host_bound".into(),
+            target: None,
+            message: format!(
+                "memory {:?} mentions {why}, which only holds on this machine; {}",
+                memory_keys[i],
+                if named {
+                    "it moves because a target names it"
+                } else {
+                    "it stays here"
+                }
+            ),
+        });
+    }
+    let repos = resolve_repos(&project.repos, &mut checks);
+    let busy: Vec<String> = src
+        .store
+        .list_tasks(&project.id)?
+        .into_iter()
+        .filter(|t| {
+            matches!(
+                t.state,
+                TaskState::Queued
+                    | TaskState::Running
+                    | TaskState::NeedsDecision
+                    | TaskState::Blocked
+                    | TaskState::Paused
+            )
+        })
+        .map(|t| t.title)
+        .collect();
+    if !busy.is_empty() {
+        checks.push(PreflightCheck {
+            level: CheckLevel::Warn,
+            code: "workers_running".into(),
+            target: None,
+            message: format!(
+                "{} workers are still at work ({}); a move waits for them to reach review or be cancelled",
+                busy.len(),
+                busy.join(", ")
+            ),
+        });
+    }
     let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
     let decision_to = assign(
         "decision",
@@ -217,6 +275,7 @@ pub async fn export_split(
         let mut counts = BundleCounts::default();
 
         let mut settings = bundle_project(project);
+        settings.repos = repos.clone();
         settings.name = t.name.trim().to_string();
         if let Some(goal) = &t.goal {
             settings.goal = Some(goal.clone());
@@ -369,12 +428,96 @@ pub async fn export_split(
             artifacts: left(&artifact_to),
             lfs_objects: 0,
         },
+        checks,
     };
     write_json(&root.join(MANIFEST), &manifest)?;
     Ok(manifest)
 }
 
 static NONE: Vec<String> = Vec::new();
+
+/// What in a memory ties it to the machine it was written on, if anything:
+/// a home folder path, the local host, a local secret store or a cache.
+pub fn host_bound(text: &str) -> Option<&'static str> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("/Users/", "a home folder path"),
+        ("/home/", "a home folder path"),
+        ("~/", "a home folder path"),
+        ("localhost", "the local host"),
+        ("127.0.0.1", "the local host"),
+        ("Keychain", "the Keychain"),
+        ("keychain", "the Keychain"),
+        ("1Password", "1Password"),
+        ("passkey", "a passkey sign-in"),
+        (".cache/", "a local cache"),
+    ];
+    MARKERS
+        .iter()
+        .find(|(m, _)| text.contains(m))
+        .map(|(_, why)| *why)
+}
+
+/// The Project's repos with each local checkout replaced by its `origin`,
+/// which another machine can clone. One without an origin is kept and
+/// blocks the move.
+fn resolve_repos(repos: &[RepoSource], checks: &mut Vec<PreflightCheck>) -> Vec<RepoSource> {
+    repos
+        .iter()
+        .map(|r| {
+            let Some(path) = local_path(&r.url) else {
+                return r.clone();
+            };
+            let origin = Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(["remote", "get-url", "origin"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty() && local_path(u).is_none());
+            let name = r.name.clone().unwrap_or_else(|| r.url.clone());
+            match origin {
+                Some(url) => {
+                    checks.push(PreflightCheck {
+                        level: CheckLevel::Warn,
+                        code: "repo_resolved".into(),
+                        target: None,
+                        message: format!("repo {name} is a local folder; its origin {url} is used"),
+                    });
+                    RepoSource {
+                        url,
+                        name: r.name.clone(),
+                    }
+                }
+                None => {
+                    checks.push(PreflightCheck {
+                        level: CheckLevel::Block,
+                        code: "repo_local".into(),
+                        target: None,
+                        message: format!(
+                            "repo {name} is a local folder with no origin to clone; push it somewhere first"
+                        ),
+                    });
+                    r.clone()
+                }
+            }
+        })
+        .collect()
+}
+
+/// The folder a repo URL names when it is a local path, not a clone URL.
+pub fn local_path(url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    if let Some(p) = url.strip_prefix("file://") {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(rest) = url.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+    }
+    (url.starts_with('/') || url.starts_with("./") || url.starts_with("../"))
+        .then(|| PathBuf::from(url))
+}
 
 /// Checks `spec` against the Project and returns each target's directory.
 fn check_spec(project: &Project, spec: &SplitSpec) -> Result<Vec<String>, ExportError> {
@@ -713,5 +856,19 @@ mod tests {
         assert_eq!(target_dir_name("  "), "project");
         assert_eq!(target_dir_name("Lake/Writes 2"), "lake-writes-2");
         assert_eq!(target_dir_name(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn local_folders_and_host_bound_memories_are_spotted() {
+        assert!(local_path("/Users/me/src/api").is_some());
+        assert!(local_path("file:///srv/api").is_some());
+        assert!(local_path("git@github.com:acme/api.git").is_none());
+        assert!(local_path("https://github.com/acme/api.git").is_none());
+        assert_eq!(
+            host_bound("run ~/.cache/dev3/deploy"),
+            Some("a home folder path")
+        );
+        assert_eq!(host_bound("the key is in 1Password"), Some("1Password"));
+        assert_eq!(host_bound("branches are team/<name>/<topic>"), None);
     }
 }
