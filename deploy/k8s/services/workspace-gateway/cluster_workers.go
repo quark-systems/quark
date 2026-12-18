@@ -66,6 +66,8 @@ var machineName = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$`)
 type workerActors interface {
 	Actor(ctx context.Context, ref actorRef) (*ateapi.Actor, error)
 	Suspend(ctx context.Context, ref actorRef) error
+	// Revert leaves the actor SUSPENDED at its last durable snapshot (ateProvisioner.Revert).
+	Revert(ctx context.Context, atespace, actor string) error
 	ListActors(ctx context.Context, atespace string) ([]*ateapi.Actor, error)
 }
 
@@ -206,6 +208,23 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 			}
 		}()
 		w.WriteHeader(http.StatusAccepted)
+	case action == "revert" && r.Method == http.MethodPost:
+		// The core's repair of a worker host that won't come up (quarkd worker_hosts.rs Doctor): its broken run
+		// is thrown away and it sleeps at its last saved snapshot, to be woken again. Substrate refuses some
+		// states (a stuck SUSPENDING); the core then replaces the host.
+		c.workers.drop(ref)
+		err := c.workers.actors.Revert(r.Context(), ref.atespace, ref.name)
+		switch status.Code(err) {
+		case codes.OK:
+			slog.Info("worker host reverted", "atespace", ref.atespace, "actor", ref.name)
+			w.WriteHeader(http.StatusNoContent)
+		case codes.NotFound:
+			clusterError(w, http.StatusNotFound, "not_found", "no such machine")
+		case codes.FailedPrecondition:
+			clusterError(w, http.StatusConflict, "cannot_revert", err.Error())
+		default:
+			clusterError(w, http.StatusBadGateway, "revert_failed", err.Error())
+		}
 	case action == "link" && r.Method == http.MethodPost:
 		var body struct {
 			Knock string `json:"knock"`
@@ -218,7 +237,7 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		go c.workers.link(dp, ref, body.Knock)
 		w.WriteHeader(http.StatusAccepted)
 	default:
-		clusterError(w, http.StatusMethodNotAllowed, "method", "GET, PUT or DELETE a machine; POST its link or suspend")
+		clusterError(w, http.StatusMethodNotAllowed, "method", "GET, PUT or DELETE a machine; POST its link, suspend or revert")
 	}
 }
 

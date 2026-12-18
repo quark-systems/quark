@@ -2719,7 +2719,7 @@ async fn core_machine_action(
         return Err(ApiError::bad("not a worker host name"));
     }
     let body = match action.as_str() {
-        "suspend" => None,
+        "suspend" | "revert" => None,
         "link" => {
             let Some(Json(r)) = body else {
                 return Err(ApiError::bad("expected {\"knock\": ...}"));

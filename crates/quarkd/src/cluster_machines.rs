@@ -47,6 +47,9 @@ pub trait ClusterApi: Send + Sync {
     /// Make the worker host, or wake it; returns once it runs.
     async fn put_machine(&self, name: &str) -> anyhow::Result<MachineInfo>;
     async fn suspend_machine(&self, name: &str) -> anyhow::Result<()>;
+    /// Back to its last saved snapshot, asleep. An error when the Quark
+    /// Cluster can't revert it in its state.
+    async fn revert_machine(&self, name: &str) -> anyhow::Result<()>;
     /// Gone already is fine.
     async fn delete_machine(&self, name: &str) -> anyhow::Result<()>;
     /// Have the gateway join the worker host's relay to this core, knocking
@@ -167,6 +170,13 @@ impl Backend for ClusterMachines {
             .map_err(|e| backend_err("putting the worker host to sleep", e))
     }
 
+    async fn revert(&self, name: &str) -> Result<()> {
+        self.api
+            .revert_machine(name)
+            .await
+            .map_err(|e| backend_err("reverting the worker host", e))
+    }
+
     async fn destroy(&self, name: &str) -> Result<()> {
         self.api
             .delete_machine(name)
@@ -266,6 +276,10 @@ mod tests {
             self.calls.lock().unwrap().push(format!("suspend {name}"));
             Ok(())
         }
+        async fn revert_machine(&self, name: &str) -> anyhow::Result<()> {
+            self.calls.lock().unwrap().push(format!("revert {name}"));
+            Ok(())
+        }
         async fn delete_machine(&self, name: &str) -> anyhow::Result<()> {
             self.calls.lock().unwrap().push(format!("delete {name}"));
             Ok(())
@@ -290,6 +304,7 @@ mod tests {
         assert!(b.get("w2").await.unwrap().is_none());
         b.wake("w1").await.unwrap();
         b.hibernate("w1").await.unwrap();
+        b.revert("w1").await.unwrap();
         assert!(b.carrier("w1", &[]).await.is_err());
 
         b.link("w1").await.unwrap();
@@ -312,6 +327,7 @@ mod tests {
                 "get w2",
                 "put w1",
                 "suspend w1",
+                "revert w1",
                 "link w1",
                 "get w1"
             ]

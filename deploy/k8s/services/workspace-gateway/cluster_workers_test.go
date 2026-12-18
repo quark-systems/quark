@@ -65,6 +65,20 @@ func (f *fakeWorkerActors) Suspend(ctx context.Context, ref actorRef) error {
 	return nil
 }
 
+func (f *fakeWorkerActors) Revert(_ context.Context, atespace, actor string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	ref := actorRef{atespace, actor}
+	switch f.actors[ref] {
+	case ateapi.ActorState_ACTOR_STATE_UNSPECIFIED:
+		return status.Error(codes.NotFound, "no actor")
+	case ateapi.ActorState_ACTOR_STATE_SUSPENDING:
+		return status.Error(codes.FailedPrecondition, "actor is SUSPENDING")
+	}
+	f.actors[ref] = ateapi.ActorState_ACTOR_STATE_SUSPENDED
+	return nil
+}
+
 func (f *fakeWorkerActors) ListActors(_ context.Context, atespace string) ([]*ateapi.Actor, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -291,5 +305,25 @@ func TestAWorkerHostSuspendOutlivesItsRequest(t *testing.T) {
 	defer actors.mu.Unlock()
 	if err := actors.suspendErr; err != nil {
 		t.Fatalf("the suspend's context ended with the request: %v", err)
+	}
+}
+
+// The core's repair: a crashed host goes back to its snapshot; a stuck sleep can't, and says so.
+func TestAWorkerHostIsRevertedForItsCore(t *testing.T) {
+	f, actors, _ := newWorkerFixture(t)
+	actors.actors[actorRef{"dp-abc", "w-w1"}] = ateapi.ActorState_ACTOR_STATE_CRASHED
+	actors.actors[actorRef{"dp-abc", "w-w2"}] = ateapi.ActorState_ACTOR_STATE_SUSPENDING
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "svc-token", ""); w.Code != 204 ||
+		actors.actors[actorRef{"dp-abc", "w-w1"}] != ateapi.ActorState_ACTOR_STATE_SUSPENDED {
+		t.Fatalf("revert: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w2/revert", "svc-token", ""); w.Code != 409 {
+		t.Fatalf("revert of a stuck sleep: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w9/revert", "svc-token", ""); w.Code != 404 {
+		t.Fatalf("revert of no such machine: %d", w.Code)
+	}
+	if w := f.do("POST", "/_clusters/dp_abc/machines/w1/revert", "", ""); w.Code != 401 {
+		t.Fatalf("revert without the token: %d", w.Code)
 	}
 }
