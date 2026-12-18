@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Project export: `GET /v1/projects/{id}/export` and `quarkd export <project>` write a Project as a
+  `quark.project.v1` bundle: its settings, its Project repo (instructions, dispatch rules, memory, library) with Git
+  LFS objects, its Beads issues and memories, its decisions and its memory proposals under review. No sign-in or key
+  is ever in it. `dry_run` lists what it would hold. First step toward moving and splitting Projects (quark#614).
 - Quark Cloud: an org admin can list up to 10 existing roles agents may pass (iam:PassRole) with an AWS account in
   Quark Cloud's own account (Connections › the account's Settings › Roles agents may pass), such as a CloudFormation
   service role or an EC2 instance role. Quark's guard lets sessions pass exactly those, only to CloudFormation and

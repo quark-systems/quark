@@ -1,0 +1,420 @@
+//! Exporting a Project as a `quark.project.v1` bundle (quark#614): the dry
+//! run's counts, the packed bundle's layout and hashes, the Project repo as
+//! a git bundle that clones, and that no secret goes in.
+//!
+//! The Beads half drives the real `bd` and `dolt` and is skipped where they
+//! are not installed; set `QUARK_BD` to use a `bd` that is not on `PATH`.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use quark_systems::{BundleManifest, MemoryEvidence, MemorySource};
+use quarkd::api::{self, AppState};
+use quarkd::beads::Beads;
+use quarkd::chat::RecordingInput;
+use quarkd::engine::{Hold, StubEngine};
+use quarkd::harness::HarnessRegistry;
+use quarkd::provision::Layout;
+use quarkd::store::{NewProposal, Store};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+const SECRET: &str = "TOP-SECRET-KEY-VALUE";
+
+struct Harness {
+    home: tempfile::TempDir,
+    app: Router,
+    store: Arc<Store>,
+}
+
+impl Drop for Harness {
+    /// Server mode leaves a Dolt sql-server running for the database.
+    fn drop(&mut self) {
+        let Ok(dirs) = std::fs::read_dir(self.home.path().join("beads")) else {
+            return;
+        };
+        for dir in dirs.flatten() {
+            let _ = std::process::Command::new(bd())
+                .args(["dolt", "stop"])
+                .current_dir(dir.path())
+                .output();
+        }
+    }
+}
+
+fn bd() -> String {
+    std::env::var("QUARK_BD").unwrap_or_else(|_| "bd".into())
+}
+
+fn installed() -> bool {
+    let runs = |bin: &str| {
+        std::process::Command::new(bin)
+            .arg("version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    runs(&bd()) && runs("dolt")
+}
+
+fn harness() -> Harness {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let harnesses = Arc::new(HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        common::agent_host(home.path()),
+    ));
+    let state = AppState {
+        store: store.clone(),
+        engine: Arc::new(StubEngine::new()),
+        harnesses: harnesses.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: Layout::new(home.path()).with_user_memory(Some(home.path().join("shared"))),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        beads: Arc::new(
+            Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into()).with_auto_setup(),
+        ),
+    };
+    Harness {
+        home,
+        app: api::router(state).layer(axum::Extension(Arc::new(
+            quarkd::runtime::DaemonRuntime::default(),
+        ))),
+        store,
+    }
+}
+
+async fn raw(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let (status, bytes) = raw(app, method, uri, body).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+async fn ready_project(h: &Harness) -> String {
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({
+            "name": "Tempo: Portability",
+            "goal": "Move the lake between clouds",
+            "repos": [{"url": "https://github.com/acme/tempo-api.git"}],
+            "agent_config": {"harness": "claude-code"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        let (_, p) = call(&h.app, "GET", &format!("/v1/projects/{id}"), None).await;
+        if p["status"] == "ready" {
+            return id;
+        }
+        assert_ne!(p["status"], "failed", "{p}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Project {id} still provisioning");
+}
+
+async fn beads_ready(h: &Harness, pid: &str) {
+    for _ in 0..600 {
+        let (_, s) = call(&h.app, "GET", &format!("/v1/projects/{pid}/beads"), None).await;
+        match s["state"].as_str() {
+            Some("ready") => return,
+            Some("setting_up") => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => panic!("setup did not finish: {s}"),
+        }
+    }
+    panic!("Beads still setting up");
+}
+
+fn seed_decisions_and_proposals(h: &Harness, pid: &str) {
+    let hold = |id: &str, q: &str| Hold {
+        id: id.into(),
+        task_id: None,
+        question: q.into(),
+        answer: None,
+        answered_by: None,
+        brief: serde_json::from_value(json!({
+            "context": "Two teams share the gateway.",
+            "options": ["Gateway team owns it", "Each team owns its route"],
+            "recommended": "Gateway team owns it"
+        }))
+        .unwrap(),
+    };
+    h.store
+        .apply_holds(
+            pid,
+            &[
+                hold("owner", "Who owns the gateway routes?"),
+                hold("naming", "Which branch naming do the teams share?"),
+            ],
+            "2026-12-18T00:00:00Z",
+        )
+        .unwrap();
+    let naming = h
+        .store
+        .list_project_decisions(Some(pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.question.starts_with("Which branch"))
+        .unwrap();
+    h.store
+        .answer_decision(&naming.id, "team/<name>/<topic>", "matt")
+        .unwrap();
+    h.store
+        .propose_memory(
+            pid,
+            NewProposal {
+                task_event_id: None,
+                task_id: None,
+                text: "Run the lake tests against the dev3 cluster.".into(),
+                evidence: MemoryEvidence::default(),
+                source: MemorySource::Coordinator,
+                change: Default::default(),
+                target: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+}
+
+/// Unpacks a gzipped tar into name to bytes.
+fn unpack(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = Vec::new();
+        entry.read_to_end(&mut body).unwrap();
+        out.insert(name, body);
+    }
+    out
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unknown_project_is_not_found() {
+    let h = harness();
+    let (status, _) = call(&h.app, "GET", "/v1/projects/nope/export?dry_run=true", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_project_exports_as_one_bundle() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    seed_decisions_and_proposals(&h, &pid);
+    // A secret the Project could reach must never be in the bundle.
+    std::env::set_var("QUARK_TEST_EXPORT_KEY", SECRET);
+    let with_beads = installed();
+    if with_beads {
+        beads_ready(&h, &pid).await;
+        let dir = quarkd::beads::dir_of(h.home.path(), &pid);
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(bd())
+                .args(args)
+                .current_dir(&dir)
+                .env("BD_NON_INTERACTIVE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let a = run(&["create", "Write the lake mover", "--silent"]);
+        let b = run(&["create", "Plan the cut-over", "--silent"]);
+        run(&["dep", "add", &b, &a]);
+        run(&["close", &a]);
+        run(&[
+            "remember",
+            "--key",
+            "branch-naming",
+            "--",
+            "Branches are team/<name>/<topic>.",
+        ]);
+    } else {
+        eprintln!("skipping the Beads half: bd or dolt is not installed");
+    }
+
+    // A dry run counts and writes nothing.
+    let (status, m) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    let dry: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(dry.format, "quark.project.v1");
+    assert_eq!(dry.source.project_id, pid);
+    assert_eq!(dry.targets.len(), 1);
+    let t = &dry.targets[0];
+    assert_eq!(t.dir, "tempo-portability");
+    assert!(t.files.is_empty());
+    assert_eq!(t.counts.decisions, 2);
+    assert_eq!(t.counts.open_decisions, 1);
+    assert_eq!(t.counts.memory_proposals, 1);
+
+    // The bundle itself.
+    let (status, bytes) = raw(&h.app, "GET", &format!("/v1/projects/{pid}/export"), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let files = unpack(&bytes);
+    let manifest: BundleManifest = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    let t = &manifest.targets[0];
+    assert_eq!(t.counts, dry.targets[0].counts);
+    for name in [
+        "project.json",
+        "issues.jsonl",
+        "memories.jsonl",
+        "decisions.jsonl",
+        "memory-proposals.jsonl",
+    ] {
+        assert!(
+            t.files.contains_key(name),
+            "{name} missing from {:?}",
+            t.files
+        );
+    }
+    for (rel, hash) in &t.files {
+        let body = &files[&format!("targets/{}/{rel}", t.dir)];
+        assert_eq!(&sha256(body), hash, "{rel}");
+    }
+    for (name, body) in &files {
+        assert!(
+            !String::from_utf8_lossy(body).contains(SECRET),
+            "{name} holds a secret"
+        );
+    }
+
+    let at = |rel: &str| {
+        String::from_utf8_lossy(&files[&format!("targets/{}/{rel}", t.dir)]).into_owned()
+    };
+    let project: Value = serde_json::from_str(&at("project.json")).unwrap();
+    assert_eq!(project["name"], "Tempo: Portability");
+    assert_eq!(
+        project["repos"][0]["url"],
+        "https://github.com/acme/tempo-api.git"
+    );
+    assert!(project.get("id").is_none(), "{project}");
+    assert!(project.get("workspace_path").is_none(), "{project}");
+    let decisions: Vec<Value> = at("decisions.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions
+        .iter()
+        .any(|d| d["answer"] == "team/<name>/<topic>"));
+    assert!(decisions
+        .iter()
+        .any(|d| d["brief"]["recommended"] == "Gateway team owns it"));
+    assert!(at("memory-proposals.jsonl").contains("dev3 cluster"));
+
+    // The Project repo comes as a git bundle that clones.
+    {
+        let head = t
+            .project_repo_head
+            .as_ref()
+            .expect("a provisioned Project has a Project repo");
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("project.git");
+        std::fs::write(&bundle, &files[&format!("targets/{}/project.git", t.dir)]).unwrap();
+        let clone = dir.path().join("clone");
+        let out = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--branch", "main"])
+            .arg(&bundle)
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(clone.join("instructions.md").is_file());
+        assert!(clone.join("dispatch.yaml").is_file());
+        let got = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), head);
+    }
+
+    if with_beads {
+        assert_eq!(t.counts.issues, 2, "{}", at("issues.jsonl"));
+        assert_eq!(t.counts.open_issues, 1);
+        assert_eq!(t.counts.memories, 1);
+        let issues = at("issues.jsonl");
+        let planned: Value = issues
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|i| i["title"] == "Plan the cut-over")
+            .unwrap();
+        assert_eq!(
+            planned["dependencies"].as_array().map(Vec::len),
+            Some(1),
+            "{planned}"
+        );
+        assert!(at("memories.jsonl").contains("branch-naming"));
+        assert!(!issues.contains("\"_type\":\"memory\""));
+    }
+}

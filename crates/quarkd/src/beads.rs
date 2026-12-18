@@ -832,6 +832,22 @@ impl Beads {
             .collect())
     }
 
+    /// Every issue (with its labels, dependencies and comments) and every
+    /// memory, as `bd export --include-memories` writes them to `out`: one
+    /// JSON object per line, memories marked `"_type":"memory"`.
+    pub async fn export_jsonl(
+        &self,
+        home: &Path,
+        project_id: &str,
+        out: &Path,
+    ) -> Result<(), BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        let path = out.to_string_lossy();
+        self.bd(&dir, &["export", "--include-memories", "-o", &path], &[])
+            .await?;
+        Ok(())
+    }
+
     /// Stores `text` as a new memory and returns its key, unique among the
     /// Project's memories.
     pub async fn remember(

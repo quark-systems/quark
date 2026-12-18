@@ -152,6 +152,24 @@ enum Command {
         #[command(subcommand)]
         source: ImportCommand,
     },
+    /// Write a Project as a bundle another Quark can import, through the
+    /// running daemon: its settings, Project repo (instructions, dispatch
+    /// rules, memory, library), Beads issues and memories, decisions and
+    /// memory proposals under review. No sign-in or key is ever in it.
+    Export {
+        /// The Project's id.
+        project: String,
+        /// Where to write the bundle [default: <project>.quark.tar.gz]
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Print what the bundle would hold; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN",
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
+    },
     /// Run the PTY supervisor the native engine's workers live in (what
     /// `quark-ptyd` runs). quarkd starts it itself; it outlives quarkd.
     #[command(hide = true)]
@@ -590,6 +608,12 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Import { source } => import(source).await,
+        Command::Export {
+            project,
+            out,
+            dry_run,
+            daemon,
+        } => export(&project, out, dry_run, daemon).await,
         Command::Connections { action } => quarkd::connections_cli::run(action).await,
         Command::Telemetry { home, limit, json } => {
             let home = home.unwrap_or_else(config::default_home);
@@ -836,6 +860,60 @@ async fn quota(home: &std::path::Path, provider: QuotaCommand) -> anyhow::Result
     Ok(())
 }
 
+async fn export(
+    project: &str,
+    out: Option<PathBuf>,
+    dry_run: bool,
+    daemon: SocketAddr,
+) -> anyhow::Result<()> {
+    use quark_systems::BundleManifest;
+    if project.is_empty()
+        || !project
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!("{project:?} is not a Project id");
+    }
+    let path = format!(
+        "/v1/projects/{project}/export{}",
+        if dry_run { "?dry_run=true" } else { "" }
+    );
+    let (status, body) = request(daemon, "GET", &path, &[])
+        .await
+        .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        anyhow::bail!("{message}");
+    }
+    if dry_run {
+        let manifest: BundleManifest = serde_json::from_slice(&body)?;
+        for t in &manifest.targets {
+            let c = &t.counts;
+            println!(
+                "{}: {} issues ({} open), {} memories, {} decisions ({} open), \
+                 {} memory proposals, {} artifacts, {} LFS objects",
+                t.name,
+                c.issues,
+                c.open_issues,
+                c.memories,
+                c.decisions,
+                c.open_decisions,
+                c.memory_proposals,
+                c.artifacts,
+                c.lfs_objects
+            );
+        }
+        return Ok(());
+    }
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("{project}.quark.tar.gz")));
+    std::fs::write(&out, &body)?;
+    println!("Wrote {} ({} bytes)", out.display(), body.len());
+    Ok(())
+}
+
 async fn import(source: ImportCommand) -> anyhow::Result<()> {
     use quark_systems::{FirstmateImportReport, ImportFirstmate, ImportOutcome};
     let ImportCommand::Firstmate {
@@ -933,10 +1011,19 @@ async fn import(source: ImportCommand) -> anyhow::Result<()> {
 /// One JSON POST to the daemon over loopback HTTP/1.1. Returns the status
 /// and body.
 async fn post(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+    request(addr, "POST", path, body).await
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> std::io::Result<(u16, Vec<u8>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await?;
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );

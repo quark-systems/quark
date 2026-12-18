@@ -5081,6 +5081,56 @@
         }
       }
     },
+    "/v1/projects/{id}/export": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Export a Project as a bundle: a gzipped tar with `manifest.json` and\none directory under `targets/` holding the Project's settings, its\nProject repo as a git bundle with its Git LFS objects, its Beads issues\nand memories, its decisions and its memory proposals still under\nreview. No sign-in, key or token is ever in it. With `dry_run`, answers\nwith the manifest alone.",
+        "operationId": "export",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bundle (application/gzip), or the manifest as JSON with dry_run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleManifest"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/github-token": {
       "put": {
         "tags": [
@@ -12506,6 +12556,145 @@
           "failed",
           "withdrawn"
         ]
+      },
+      "BundleCounts": {
+        "type": "object",
+        "description": "How much of each kind a target holds.",
+        "required": [
+          "issues",
+          "open_issues",
+          "memories",
+          "decisions",
+          "open_decisions",
+          "memory_proposals",
+          "artifacts",
+          "lfs_objects"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "integer",
+            "description": "Library artifacts in the Project repo.",
+            "minimum": 0
+          },
+          "decisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lfs_objects": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memories": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memory_proposals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_decisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_issues": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "BundleManifest": {
+        "type": "object",
+        "description": "`manifest.json`: what a bundle holds and where it came from.",
+        "required": [
+          "format",
+          "exported_at",
+          "source",
+          "targets"
+        ],
+        "properties": {
+          "exported_at": {
+            "type": "string",
+            "description": "When the bundle was written (RFC 3339 UTC)."
+          },
+          "format": {
+            "type": "string",
+            "description": "Always [`BUNDLE_FORMAT`] for this version."
+          },
+          "source": {
+            "$ref": "#/components/schemas/BundleSource"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleTarget"
+            },
+            "description": "One entry per Project the bundle makes. An export of a whole Project\nhas one."
+          }
+        }
+      },
+      "BundleSource": {
+        "type": "object",
+        "description": "The Project a bundle was taken from.",
+        "required": [
+          "project_id",
+          "project_name",
+          "quarkd_version"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "quarkd_version": {
+            "type": "string",
+            "description": "The quarkd version that wrote the bundle."
+          }
+        }
+      },
+      "BundleTarget": {
+        "type": "object",
+        "description": "One Project the bundle makes.",
+        "required": [
+          "name",
+          "dir",
+          "counts"
+        ],
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/BundleCounts"
+          },
+          "dir": {
+            "type": "string",
+            "description": "Its directory under `targets/`."
+          },
+          "files": {
+            "type": "object",
+            "description": "SHA-256 (hex) of each file under the target's directory, by path\nrelative to it. Empty in a dry run.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "The new Project's name."
+          },
+          "project_repo_head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project repo's `main` at export time; absent when the Project has\nno Project repo yet."
+          }
+        }
       },
       "Capabilities": {
         "type": "object",

@@ -69,6 +69,7 @@ pub mod pr_center;
 pub mod pr_conflicts;
 pub mod pr_discovery;
 pub mod product_events;
+pub mod project_export;
 pub mod project_repo;
 pub mod project_sources;
 pub mod projector;
