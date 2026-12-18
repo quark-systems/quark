@@ -32,4 +32,17 @@ The bundle is a gzipped tar:
 | `targets/<dir>/decisions.jsonl` | decisions, open and answered, with their briefs |
 | `targets/<dir>/memory-proposals.jsonl` | memory proposals still waiting for review |
 
-Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the route answers with the manifest alone (counts, no file hashes) and writes nothing. An export of a whole Project has one target; splitting a Project into several comes with the importer.
+Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the route answers with the manifest alone (counts, no file hashes) and writes nothing. An export of a whole Project has one target; splitting a Project into several comes next.
+
+### Importing a bundle
+
+`POST /v1/imports/project` takes the bundle as its body (`application/gzip`, at most 4 GiB) and makes each target a Project (`crates/quarkd/src/api/project_import.rs`). The CLI is `quarkd import project <bundle> [--dry-run] [--wait-secs N]`. A Quark Cluster's gateway routes by Project id, so it also serves `POST /v1/projects/{id}/import`, which takes only a one-target bundle of Project `id`.
+
+- The bundle is unpacked and checked before anything is written: the format must be `quark.project.v1`, links and paths outside the bundle are refused, and each target must hold exactly the files its manifest lists, with matching hashes. A bad bundle is a 400.
+- A one-target bundle keeps the source Project's id (the Project moves); each target of a split gets a new id, the same one every time that bundle is imported.
+- The Project repo is laid down from `project.git` (its `main` must be the manifest's `project_repo_head`) with its LFS objects, before provisioning, which keeps it. The Project is created through the same path as `POST /v1/projects`, so it needs an agent here and the caller owns it. Standing approval, merge targets and the icon follow once it is ready.
+- Decisions keep their id, number, state, brief and answer, no longer tied to a task or a standing rule. Their engine id is `quarkd/import/<id>`: no engine holds them, so answering one only tells the coordinator.
+- Memory proposals still under review keep their id and state. Beads issues and memories are upserted with `bd import`, keeping their ids.
+- With `dry_run=true` the bundle is checked and the report says what would be made. A Project not ready within `wait_secs` (default 120) is reported `pending`; importing the same bundle again finishes it and counts what is already there as `present`.
+- On a data plane any member may import (it creates a Project). A bundle whose Project is already there and owned by someone else is refused with 409.
+- No sign-in, key or token comes with a bundle. The person adds their own agents where the Project now runs.

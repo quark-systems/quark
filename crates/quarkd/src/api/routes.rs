@@ -136,6 +136,17 @@ pub(super) async fn create_and_provision(
     input: CreateProject,
     owner: Option<crate::store::ProjectOwner>,
 ) -> Result<Project, ApiError> {
+    create_and_provision_as(state, None, input, owner).await
+}
+
+/// [`create_and_provision`] under `id` when given, as a Project import that
+/// keeps the Project's id does.
+pub(super) async fn create_and_provision_as(
+    state: &AppState,
+    id: Option<String>,
+    input: CreateProject,
+    owner: Option<crate::store::ProjectOwner>,
+) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
     // A Project needs an agent to run its coordinator and workers.
     if !super::dispatch::defaults_source(state)
@@ -154,7 +165,7 @@ pub(super) async fn create_and_provision(
     }
     // The owner is recorded before provisioning starts its coordinator.
     let project = db(state, move |s| {
-        let p = s.create_project(input)?;
+        let p = s.create_project_as(id, input)?;
         if let Some(o) = &owner {
             s.set_project_owner(&p.id, o)?;
         }
@@ -1121,6 +1132,10 @@ pub(crate) async fn answer(
         .await
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "prompt_gone", e))?;
         tracing::info!(decision = %id, project = %ws.project_id, "{done} on the coordinator's screen");
+    } else if crate::store::is_imported_decision(&target.engine_id) {
+        // A question that came in with a Project import (quark#614): what
+        // asked it stayed behind, so only the coordinator hears the answer.
+        tell_coordinator = true;
     } else if crate::store::is_daemon_decision(&target.engine_id) {
         // The daemon's own question about a rate limit: the answer
         // relaunches the worker instead of going to the engine.

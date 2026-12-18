@@ -2679,6 +2679,94 @@
         }
       }
     },
+    "/v1/imports/project": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import a Project bundle.",
+        "description": "The body is a `quark.project.v1` bundle (`application/gzip`), as\n`GET /v1/projects/{id}/export` serves it. A one-target bundle keeps the\nsource Project's id; each target of a split gets a new id. The caller\nowns what is created. No sign-in, key or token comes with a bundle: the\nProject runs on this Quark's agents. With `dry_run` the bundle is checked\nand nothing is written.",
+        "operationId": "import",
+        "parameters": [
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Check the bundle and report what would be imported; change nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "wait_secs",
+            "in": "query",
+            "description": "Seconds to wait for each Project to be provisioned and its Beads\ndatabase set up; default 120. A Project not ready by then is\nreported `pending`, and importing the same bundle again finishes it.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a bundle, or one that does not match its manifest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Project with the bundle's id belongs to someone else",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/issue-drafts/{id}": {
       "put": {
         "tags": [
@@ -5269,6 +5357,103 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/import": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import a one-target bundle as Project `id`.",
+        "description": "What `POST /v1/imports/project` does, for a bundle of Project `id`\nitself; refused for a split or another Project's bundle. A Quark\nCluster's gateway routes this path to the runtime that will hold `id`.",
+        "operationId": "import_into",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Check the bundle and report what would be imported; change nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "wait_secs",
+            "in": "query",
+            "description": "Seconds to wait for each Project to be provisioned and its Beads\ndatabase set up; default 120. A Project not ready by then is\nreported `pending`, and importing the same bundle again finishes it.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a bundle of this Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Project belongs to someone else",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 4 GiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -16706,6 +16891,65 @@
           }
         }
       },
+      "ImportedTarget": {
+        "type": "object",
+        "description": "One target of a bundle and what became of it.",
+        "required": [
+          "name",
+          "project_id",
+          "project",
+          "outcome",
+          "project_repo",
+          "issues",
+          "memories",
+          "decisions",
+          "memory_proposals",
+          "lfs_objects"
+        ],
+        "properties": {
+          "decisions": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, when `pending` or `not_imported`."
+          },
+          "issues": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "lfs_objects": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memories": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "memory_proposals": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ImportOutcome"
+          },
+          "project": {
+            "type": "string",
+            "description": "`created`, or `existing` when an earlier import made it."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "The Project it made. A one-target bundle keeps the source Project's\nid; each target of a split gets a new one."
+          },
+          "project_repo": {
+            "$ref": "#/components/schemas/ImportOutcome",
+            "description": "Whether the Project repo (instructions, dispatch rules, memory,\nlibrary) came from the bundle."
+          }
+        }
+      },
       "InboxMessage": {
         "type": "object",
         "description": "A message from any channel, waiting until the coordinator handles it.",
@@ -19246,6 +19490,29 @@
           },
           "project_id": {
             "type": "string"
+          }
+        }
+      },
+      "ProjectImportReport": {
+        "type": "object",
+        "description": "What importing a bundle did, or with `dry_run` would do, per target.",
+        "required": [
+          "source",
+          "dry_run",
+          "targets"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "source": {
+            "$ref": "#/components/schemas/BundleSource"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportedTarget"
+            }
           }
         }
       },

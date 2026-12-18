@@ -302,6 +302,27 @@ enum ImportCommand {
         #[arg(long)]
         json: bool,
     },
+    /// A Project bundle, as `quarkd export` writes it: each Project in it
+    /// with its Project repo, issues, memories, decisions and memory
+    /// proposals. A one-Project bundle keeps its id. Importing again
+    /// finishes what an earlier import left pending.
+    Project {
+        /// The bundle (`.quark.tar.gz`).
+        bundle: PathBuf,
+        /// Check the bundle and show what would be imported; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for each new Project to be set up [default: 120]
+        #[arg(long)]
+        wait_secs: Option<u64>,
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN",
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
+        /// Print the daemon's report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 fn parse_route(s: &str) -> Result<(String, String), String> {
@@ -916,16 +937,34 @@ async fn export(
 
 async fn import(source: ImportCommand) -> anyhow::Result<()> {
     use quark_systems::{FirstmateImportReport, ImportFirstmate, ImportOutcome};
-    let ImportCommand::Firstmate {
-        path,
-        projects,
-        routes,
-        include_archive,
-        dry_run,
-        wait_secs,
-        daemon,
-        json,
-    } = source;
+    let (path, projects, routes, include_archive, dry_run, wait_secs, daemon, json) = match source {
+        ImportCommand::Firstmate {
+            path,
+            projects,
+            routes,
+            include_archive,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        } => (
+            path,
+            projects,
+            routes,
+            include_archive,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        ),
+        ImportCommand::Project {
+            bundle,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        } => return import_project(&bundle, dry_run, wait_secs, daemon, json).await,
+    };
     let input = ImportFirstmate {
         home: std::path::absolute(&path)?.to_string_lossy().into_owned(),
         dry_run,
@@ -1002,6 +1041,71 @@ async fn import(source: ImportCommand) -> anyhow::Result<()> {
         .projects
         .iter()
         .any(|p| p.outcome == ImportOutcome::Pending)
+    {
+        println!("\nSome Projects are still being set up; run the import again to finish them.");
+    }
+    Ok(())
+}
+
+async fn import_project(
+    bundle: &std::path::Path,
+    dry_run: bool,
+    wait_secs: Option<u64>,
+    daemon: SocketAddr,
+    json: bool,
+) -> anyhow::Result<()> {
+    use quark_systems::{ImportOutcome, ProjectImportReport};
+    let bytes =
+        std::fs::read(bundle).map_err(|e| anyhow::anyhow!("reading {}: {e}", bundle.display()))?;
+    let mut path = format!("/v1/imports/project?dry_run={dry_run}");
+    if let Some(w) = wait_secs {
+        path.push_str(&format!("&wait_secs={w}"));
+    }
+    let (status, body) = post(daemon, &path, &bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        anyhow::bail!("{message}");
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&body));
+        return Ok(());
+    }
+    let report: ProjectImportReport = serde_json::from_slice(&body)?;
+    let outcome = |o: ImportOutcome| match o {
+        ImportOutcome::Imported if report.dry_run => "would import",
+        ImportOutcome::Imported => "imported",
+        ImportOutcome::Present => "already there",
+        ImportOutcome::Pending => "pending",
+        ImportOutcome::NotImported => "not imported",
+    };
+    for t in &report.targets {
+        println!(
+            "{} ({}, {}, {}): {} issues, {} memories, {} decisions, {} memory proposals{}",
+            t.name,
+            t.project_id,
+            t.project,
+            outcome(t.outcome),
+            t.issues.imported,
+            t.memories.imported,
+            t.decisions.imported,
+            t.memory_proposals.imported,
+            t.detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        );
+    }
+    if report.dry_run {
+        println!("\nDry run: nothing was written.");
+    } else if report
+        .targets
+        .iter()
+        .any(|t| t.outcome == ImportOutcome::Pending)
     {
         println!("\nSome Projects are still being set up; run the import again to finish them.");
     }

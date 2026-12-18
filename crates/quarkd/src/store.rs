@@ -51,6 +51,7 @@ pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
 pub use coordinator::{coordinator_decision_id, coordinator_decision_key};
 pub use credentials::CredentialRow;
+pub use decisions::is_imported_decision;
 pub use failover::is_daemon_decision;
 pub use memory::{NewProposal, PendingLearning};
 pub use owners::ProjectOwner;
@@ -420,6 +421,17 @@ impl Store {
     /// the caller then drives provisioning and reports through
     /// [`Store::set_project_status`].
     pub fn create_project(&self, input: CreateProject) -> Result<Project> {
+        self.create_project_as(None, input)
+    }
+
+    /// [`Store::create_project`] under `id` when given, as an import that
+    /// keeps the Project's id does (quark#614). Refuses an id already taken.
+    pub fn create_project_as(&self, id: Option<String>, input: CreateProject) -> Result<Project> {
+        if let Some(id) = &id {
+            if !valid_project_id(id) {
+                return Err(StoreError::Invalid(format!("{id:?} is not a Project id")));
+            }
+        }
         let name = input.name.trim().to_string();
         if name.is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
@@ -428,7 +440,7 @@ impl Store {
             let now = now_rfc3339();
             let provisioning = !input.repos.is_empty();
             let project = Project {
-                id: new_id("prj"),
+                id: id.unwrap_or_else(|| new_id("prj")),
                 name,
                 goal: input.goal,
                 workspace_path: input.workspace_path,
@@ -2131,6 +2143,18 @@ fn append_subject_event(
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
+}
+
+/// Whether `id` has the shape of a Project id: `prj_` then 1 to 64 lowercase
+/// letters, digits, `-` or `_`.
+pub fn valid_project_id(id: &str) -> bool {
+    id.strip_prefix("prj_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
 }
 
 const PROJECT_SELECT: &str = "SELECT id, name, goal, workspace_path, created_at, updated_at, \

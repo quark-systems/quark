@@ -848,6 +848,21 @@ impl Beads {
         Ok(())
     }
 
+    /// Upserts the issues and memories in `file`, JSONL as
+    /// [`Beads::export_jsonl`] writes it, keeping their ids: what
+    /// `bd import` does.
+    pub async fn import_jsonl(
+        &self,
+        home: &Path,
+        project_id: &str,
+        file: &Path,
+    ) -> Result<(), BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        let path = file.to_string_lossy();
+        self.bd(&dir, &["import", &path], &[]).await?;
+        Ok(())
+    }
+
     /// Stores `text` as a new memory and returns its key, unique among the
     /// Project's memories.
     pub async fn remember(

@@ -11,10 +11,19 @@ use quark_systems::{
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 
 use super::{
-    append_event, decision_from_row, insert_decision, new_id, Result, Store, StoreError,
-    DECISION_SELECT,
+    append_event, decision_from_row, decision_state_str, insert_decision, new_id, Result, Store,
+    StoreError, DECISION_COLUMNS, DECISION_SELECT,
 };
 use crate::now_rfc3339;
+
+/// Engine ids of decisions brought in by a Project import (quark#614): no
+/// engine holds them, so an answer only goes to the coordinator.
+const IMPORTED_PREFIX: &str = "quarkd/import/";
+
+/// Whether a decision with this engine id came in with a Project import.
+pub fn is_imported_decision(engine_id: &str) -> bool {
+    engine_id.starts_with(IMPORTED_PREFIX)
+}
 
 /// The engine id of a decision an agent logged under a rule: no engine
 /// holds it, so nothing answers or closes it there.
@@ -53,6 +62,62 @@ fn get_rule(tx: &Transaction, id: &str) -> Result<StandingRule> {
 }
 
 impl Store {
+    /// Records `d`, a decision from another Quark's export of this Project,
+    /// keeping its id, number, state and answer. It is no longer tied to a
+    /// task or a standing rule (neither moves with it). Returns whether it
+    /// was new: one already here is left as it is, so importing again is safe.
+    pub fn import_decision(&self, project_id: &str, d: &Decision) -> Result<bool> {
+        let d = Decision {
+            project_id: project_id.to_string(),
+            task_id: None,
+            rule_id: None,
+            made_rule_id: None,
+            ..d.clone()
+        };
+        self.write(|tx, events| {
+            let inserted = tx.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO decisions (engine_id, {DECISION_COLUMNS})
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)"
+                ),
+                params![
+                    format!("{IMPORTED_PREFIX}{}", d.id),
+                    d.id,
+                    d.project_id,
+                    d.task_id,
+                    d.question,
+                    decision_state_str(d.state),
+                    d.answer,
+                    d.answered_by,
+                    d.opened_at,
+                    d.answered_at,
+                    d.number,
+                    serde_json::to_string(&d.brief)?,
+                    d.answered_via,
+                    d.answer_why,
+                    d.outcome,
+                    d.acted_at,
+                    d.rule_id,
+                    d.made_rule_id,
+                    d.bead_id
+                ],
+            )?;
+            if inserted == 0 {
+                return Ok(false);
+            }
+            if d.state == DecisionState::Open {
+                append_event(
+                    tx,
+                    events,
+                    Some(project_id),
+                    EventType::DecisionOpened,
+                    serde_json::to_value(&d)?,
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
     /// Records what the asker did with an answered decision, emitting
     /// `decision.acted`. Recording again replaces the outcome.
     pub fn act_on_decision(&self, id: &str, outcome: &str) -> Result<Decision> {
