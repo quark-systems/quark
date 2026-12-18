@@ -321,6 +321,11 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Dispatch selection no longer waits on the coordinator. A quota-balanced tie goes to the candidate listed first,
+  candidates whose quota can't be read are taken in listed order, an ordered rule passes over a candidate with
+  unverifiable quota for the next one that reads, and a rule floor that can't be verified falls through to the default.
+  When you name an agent for a task, the coordinator starts it on that agent; if it can't run, it asks you instead of
+  picking another.
 - The coordinator follows the dispatch rules as they are now. Every escalation lists the Project's current rules,
   the classifier's leaning and, for a matched rule, its numbered candidates; `choose_profile` takes `rule` with
   `candidate`, and names an `agent` only when the user named it. Before, coordinators picked from rules and agents

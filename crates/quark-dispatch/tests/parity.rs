@@ -5,7 +5,8 @@
 //! `fm-dispatch-resolve.sh` decided from them (recorded by running the
 //! script with stub `curl` and `quota-axi`). The native resolver must make
 //! the same decision: status, selected profile, and each candidate's
-//! eligibility.
+//! eligibility, except where a case's `quark` records a deliberate
+//! difference.
 
 use std::path::Path;
 
@@ -59,7 +60,15 @@ fn matches_firstmate_on_every_recorded_case() {
             quota.as_ref().map_err(String::as_str),
             &ProviderFamilies::builtin(),
         );
-        let mut want = case["firstmate"].clone();
+        // Where Quark deliberately decides differently from firstmate (in
+        // code, where firstmate left the choice to its captain), `quark`
+        // holds Quark's decision and `quark_why` the reason.
+        let mut want = if case["quark"].is_null() {
+            case["firstmate"].clone()
+        } else {
+            assert!(case["quark_why"].is_string(), "{path:?} needs quark_why");
+            case["quark"].clone()
+        };
         // An error carries no candidates or profile in either.
         if want["status"] == "error" {
             want["candidates"] = Value::Array(Vec::new());

@@ -81,5 +81,7 @@
    }
   ]
  },
- "firstmate_output": "dispatch-resolve:\n  status: escalate\n  model: jev-1   latency_ms: 0   tokens: -/-\n  rule: rule_1 (x)   confidence: 0.9\n  probabilities: rule_1=0.9 rule_2=0.04999999999999999 default=0.04999999999999999\n  reason: rule rule_1 floor claude/all_models is unverifiable\n  candidate: codex:-  provider=codex  scope=all_models  remaining=40%  spendPriority=0.2  runway=through_reset  -> eligible\n"
+ "firstmate_output": "dispatch-resolve:\n  status: escalate\n  model: jev-1   latency_ms: 0   tokens: -/-\n  rule: rule_1 (x)   confidence: 0.9\n  probabilities: rule_1=0.9 rule_2=0.04999999999999999 default=0.04999999999999999\n  reason: rule rule_1 floor claude/all_models is unverifiable\n  candidate: codex:-  provider=codex  scope=all_models  remaining=40%  spendPriority=0.2  runway=through_reset  -> eligible\n",
+  "quark": {"candidates": [{"eligible": true, "harness": "claude", "model": null}], "profile": {"effort": "low", "harness": "claude", "model": null}, "status": "clear"},
+  "quark_why": "A rule floor that cannot be verified is treated as not holding: fall through to the default."
 }

@@ -101,5 +101,7 @@
    }
   ]
  },
- "firstmate_output": "dispatch-resolve:\n  status: escalate\n  model: jev-1   latency_ms: 0   tokens: -/-\n  rule: rule_3 (ordered)   confidence: 0.9\n  probabilities: rule_1=0.033333333333333326 rule_2=0.033333333333333326 rule_3=0.9 default=0.033333333333333326\n  reason: first eligible candidate in listed order codex:- has unverifiable quota evidence: provider codex not in the quota snapshot\n  note: rule matched\n  select: ordered\n  candidate: codex:-  provider=codex  -> eligible, unranked: provider codex not in the quota snapshot: disclosed uncertainty\n  candidate: claude:-  provider=claude  scope=all_models  remaining=70%  spendPriority=0.4  runway=through_reset  -> eligible\n"
+ "firstmate_output": "dispatch-resolve:\n  status: escalate\n  model: jev-1   latency_ms: 0   tokens: -/-\n  rule: rule_3 (ordered)   confidence: 0.9\n  probabilities: rule_1=0.033333333333333326 rule_2=0.033333333333333326 rule_3=0.9 default=0.033333333333333326\n  reason: first eligible candidate in listed order codex:- has unverifiable quota evidence: provider codex not in the quota snapshot\n  note: rule matched\n  select: ordered\n  candidate: codex:-  provider=codex  -> eligible, unranked: provider codex not in the quota snapshot: disclosed uncertainty\n  candidate: claude:-  provider=claude  scope=all_models  remaining=70%  spendPriority=0.4  runway=through_reset  -> eligible\n",
+  "quark": {"candidates": [{"eligible": true, "harness": "codex", "model": null}, {"eligible": true, "harness": "claude", "model": null}], "profile": {"effort": "high", "harness": "claude", "model": null}, "status": "clear"},
+  "quark_why": "Ordered passes a candidate with unverifiable quota for the next whose quota reads."
 }

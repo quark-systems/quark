@@ -657,6 +657,21 @@ fn started(s: &TaskStart) -> String {
     }
 }
 
+/// What the coordinator is told when the agent the user named cannot run:
+/// the user decides, the coordinator never swaps in another agent.
+fn named_cannot_run(t: &str, agent: &Agent, reason: &str) -> String {
+    let mut name = agent.harness.clone();
+    if let Some(m) = &agent.model {
+        name.push_str(&format!(" {m}"));
+    }
+    format!(
+        "Created {t}, but the agent the user named, {name}, cannot run: {reason}. The task waits. \
+         Ask the user with ask_user what to do, offering what can run (another account or model of \
+         that agent, or the Project's dispatch rules), and do not swap in another agent yourself. \
+         Their answer goes to choose_profile for task {t}."
+    )
+}
+
 /// What the coordinator is told after its `choose_profile`. A pick that
 /// escalates again must not read like the first escalation, or the
 /// coordinator cannot tell its call was heard.
@@ -665,10 +680,8 @@ fn picked(s: &TaskStart) -> String {
     match &s.outcome {
         StartOutcome::Escalated { reason } => format!(
             "Your pick for {t} ran, but dispatch still cannot place it: {reason}. Picking the \
-             same rule again gets the same answer until that changes. Name an agent instead, \
-             with `agent` as an object: \
-             choose_profile {{\"task\": \"{t}\", \"agent\": {{\"harness\": \"<harness id>\", \"model\": \"<model id>\"}}}}, \
-             or tell the user what blocks it."
+             same rule again gets the same answer until that changes. Take another of the rule's \
+             candidates with `candidate`, or ask the user with ask_user what to do."
         ),
         _ => started(s),
     }
@@ -992,6 +1005,7 @@ impl Hands for EngineHands {
                 agent,
                 rule,
                 issue,
+                ..
             } => {
                 let task = NewTask {
                     title: title.clone(),
@@ -1001,7 +1015,12 @@ impl Hands for EngineHands {
                     rule: rule.clone(),
                 };
                 let start = self.engine.start_task(&ws, &task).await.map_err(core)?;
-                let mut out = started(&start);
+                let mut out = match (&start.outcome, agent) {
+                    (StartOutcome::Escalated { reason }, Some(a)) => {
+                        named_cannot_run(&start.task_id, a, reason)
+                    }
+                    _ => started(&start),
+                };
                 if let Some(issue) = issue {
                     let (store, pid) = (self.store.clone(), ws.project_id.clone());
                     let (tid, iid) = (start.task_id.clone(), issue.clone());
@@ -1814,6 +1833,7 @@ mod tests {
             repo: Some("app".into()),
             agent: None,
             rule: None,
+            user_named: false,
             issue: Some("qk-7".into()),
         };
         let out = hands.run(&p, &start).await.unwrap();
@@ -1878,6 +1898,44 @@ mod tests {
             StubWrite::ChooseRule { rule, candidate: Some(2), .. } if rule == "Complex"
         ));
 
+        // An agent the user named skips the rules.
+        let named = ToolCall::StartTask {
+            title: "Scout the parser".into(),
+            brief: "Find why it drops commas.".into(),
+            repo: Some("app".into()),
+            agent: Some(Agent {
+                harness: "claude".into(),
+                model: Some("fable".into()),
+                effort: None,
+            }),
+            rule: None,
+            user_named: true,
+            issue: None,
+        };
+        let out = hands.run(&p, &named).await.unwrap();
+        assert_eq!(out, "Started stub-2 on claude fable.");
+        assert!(matches!(
+            &engine.writes()[4],
+            StubWrite::StartTask { task } if task.agent.as_ref().is_some_and(|a| a.harness == "claude")
+        ));
+        // One that cannot run goes to the user, not to another agent.
+        let told = named_cannot_run(
+            "stub-2",
+            &Agent {
+                harness: "claude".into(),
+                model: Some("fable".into()),
+                effort: None,
+            },
+            "no signed-in claude account",
+        );
+        assert!(
+            told.contains(
+                "the agent the user named, claude fable, cannot run: no signed-in claude account"
+            ) && told.contains("ask_user")
+                && told.contains("do not swap in another agent"),
+            "{told}"
+        );
+
         // An engine without dispatch refuses.
         engine.fail_writes(Some("no"));
         assert!(hands.run(&p, &start).await.is_err());
@@ -1897,12 +1955,13 @@ mod tests {
             "{out}"
         );
         assert_ne!(out, started(&start));
-        // The example call is valid JSON, so it can be copied as is.
-        let call = out.split("choose_profile ").nth(1).unwrap();
-        let call = &call[..call.find("}}").unwrap() + 2];
-        let v: serde_json::Value = serde_json::from_str(call).unwrap();
-        assert_eq!(v["task"], "t1");
-        assert!(v["agent"].is_object());
+        // It points to the rule's other candidates or the user, never to an
+        // agent of the coordinator's own choosing.
+        assert!(
+            out.contains("`candidate`") && out.contains("ask_user"),
+            "{out}"
+        );
+        assert!(!out.contains("\"agent\""), "{out}");
     }
 
     #[tokio::test]
