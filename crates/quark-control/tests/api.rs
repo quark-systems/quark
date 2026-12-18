@@ -3998,7 +3998,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         "POST",
         &format!("{cloud}/check"),
         Some(at),
-        Some(json!({"role_arn": "arn:aws:iam::441809324821:role/Refused"})),
+        Some(json!({"role_arn": "arn:aws:iam::404040404040:role/Refused"})),
     )
     .await;
     assert_eq!(v["state"], "refused");
@@ -4025,19 +4025,19 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         // Roles to pass are only for Quark's own account, where its guard
         // refuses the rest; elsewhere the org's role decides.
         (
-            json!({"name": "Acme dev", "account": "441809324821",
-            "role_arn": "arn:aws:iam::441809324821:role/QuarkAgents",
-            "pass_roles": ["arn:aws:iam::441809324821:role/cfn"]}),
+            json!({"name": "Acme dev", "account": "404040404040",
+            "role_arn": "arn:aws:iam::404040404040:role/QuarkAgents",
+            "pass_roles": ["arn:aws:iam::404040404040:role/cfn"]}),
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!({"name": "Acme dev", "account": "4418 0932 4821",
+            json!({"name": "Acme dev", "account": "4040 4040 4040",
             "role_arn": "arn:aws:iam::999999999999:role/QuarkAgents"}),
             StatusCode::BAD_REQUEST,
         ),
         (
-            json!({"name": "Acme dev", "account": "4418 0932 4821",
-            "role_arn": "arn:aws:iam::441809324821:role/Refused"}),
+            json!({"name": "Acme dev", "account": "4040 4040 4040",
+            "role_arn": "arn:aws:iam::404040404040:role/Refused"}),
             StatusCode::UNPROCESSABLE_ENTITY,
         ),
     ] {
@@ -4050,7 +4050,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         &cloud,
         Some(at),
         Some(json!({"name": "Acme dev",
-        "account": "4418 0932 4821", "role_arn": "arn:aws:iam::441809324821:role/QuarkAgents"})),
+        "account": "4040 4040 4040", "role_arn": "arn:aws:iam::404040404040:role/QuarkAgents"})),
     )
     .await;
     assert_eq!(

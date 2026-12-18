@@ -3,7 +3,7 @@
 #   docker build --platform linux/arm64 -f deploy/aws/control/Dockerfile -t quark-control .
 
 # The admin console: a web app in app/ (vite.console.config.ts). CI typechecks it, so this only bundles.
-FROM node:22-bookworm-slim AS console
+FROM node:22-bookworm-slim@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS console
 WORKDIR /src/app
 COPY app/package.json app/package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,13 +14,13 @@ COPY Cargo.toml .quark-buil[d] /src/
 COPY app ./
 RUN npx vite build -c vite.console.config.ts
 
-FROM rust:1-bookworm AS build
+FROM rust:1-bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8 AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p quark-control \
  && cp target/release/quark-control /quark-control
 
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
  && curl -fsSL -o /etc/ssl/rds-global-bundle.pem https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem \

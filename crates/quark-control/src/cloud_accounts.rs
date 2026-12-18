@@ -143,7 +143,7 @@ fn role_account(arn: &str) -> Option<&str> {
     ok.then_some(account)
 }
 
-/// An AWS account id as typed: `4418 0932 4821` or `441809324821`.
+/// An AWS account id as typed: `4040 4040 4040` or `404040404040`.
 fn account_id(typed: &str) -> Option<String> {
     let d: String = typed
         .chars()
@@ -627,11 +627,11 @@ mod tests {
 
     #[test]
     fn roles_to_pass_are_in_quarks_own_account_and_not_agent_roles() {
-        let p = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
-        let agents = "arn:aws:iam::022707028066:role/quark-agents/Agents";
-        let other = "arn:aws:iam::441809324821:role/QuarkAgents";
-        let cfn = "arn:aws:iam::022707028066:role/sandbox-cfn".to_string();
-        let inst = "arn:aws:iam::022707028066:role/team/training-instance".to_string();
+        let p = "arn:aws:iam::210987654321:role/eks-quark-workspace-gateway";
+        let agents = "arn:aws:iam::210987654321:role/quark-agents/Agents";
+        let other = "arn:aws:iam::404040404040:role/QuarkAgents";
+        let cfn = "arn:aws:iam::210987654321:role/sandbox-cfn".to_string();
+        let inst = "arn:aws:iam::210987654321:role/team/training-instance".to_string();
         let ok = |t: &[String]| good_pass_roles(p, agents, t);
         // Trimmed, de-duplicated, blanks dropped.
         assert_eq!(
@@ -643,15 +643,15 @@ mod tests {
         assert!(good_pass_roles(p, other, std::slice::from_ref(&cfn)).is_err());
         assert!(good_pass_roles(p, other, &[]).unwrap().is_empty());
         for bad in [
-            "arn:aws:iam::441809324821:role/sandbox-cfn",
-            "arn:aws:iam::022707028066:role/quark-agents/Other",
-            "arn:aws:iam::022707028066:user/ada",
+            "arn:aws:iam::404040404040:role/sandbox-cfn",
+            "arn:aws:iam::210987654321:role/quark-agents/Other",
+            "arn:aws:iam::210987654321:user/ada",
             "sandbox-cfn",
         ] {
             assert!(ok(&[bad.to_string()]).is_err(), "{bad}");
         }
         let many: Vec<String> = (0..11)
-            .map(|i| format!("arn:aws:iam::022707028066:role/r{i}"))
+            .map(|i| format!("arn:aws:iam::210987654321:role/r{i}"))
             .collect();
         assert!(ok(&many[..10]).is_ok());
         assert!(ok(&many).is_err());
@@ -659,12 +659,12 @@ mod tests {
 
     #[test]
     fn roles_in_quarks_own_account_only_under_the_agent_path_and_when_allowed() {
-        let p = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
-        let other = "arn:aws:iam::441809324821:role/QuarkAgents";
-        let agent = "arn:aws:iam::022707028066:role/quark-agents/data";
-        let quarks = "arn:aws:iam::022707028066:role/eks-quark-workspace-gateway";
-        let admin = "arn:aws:iam::022707028066:role/OrganizationAccountAccessRole";
-        let tucked = "arn:aws:iam::022707028066:role/x/quark-agents/data";
+        let p = "arn:aws:iam::210987654321:role/eks-quark-workspace-gateway";
+        let other = "arn:aws:iam::404040404040:role/QuarkAgents";
+        let agent = "arn:aws:iam::210987654321:role/quark-agents/data";
+        let quarks = "arn:aws:iam::210987654321:role/eks-quark-workspace-gateway";
+        let admin = "arn:aws:iam::210987654321:role/OrganizationAccountAccessRole";
+        let tucked = "arn:aws:iam::210987654321:role/x/quark-agents/data";
         // Off: only other accounts.
         assert!(role_allowed(p, false, other).is_ok());
         assert!(role_allowed(p, false, agent).is_err());
@@ -679,20 +679,20 @@ mod tests {
     #[test]
     fn roles_and_accounts_are_read_as_typed() {
         assert_eq!(
-            account_id("4418 0932 4821").as_deref(),
-            Some("441809324821")
+            account_id("4040 4040 4040").as_deref(),
+            Some("404040404040")
         );
         assert_eq!(account_id("4418-0932-482"), None);
         assert_eq!(
-            role_account("arn:aws:iam::441809324821:role/QuarkAgents"),
-            Some("441809324821")
+            role_account("arn:aws:iam::404040404040:role/QuarkAgents"),
+            Some("404040404040")
         );
         assert_eq!(
-            role_account("arn:aws:iam::441809324821:role/team/QuarkAgents"),
-            Some("441809324821")
+            role_account("arn:aws:iam::404040404040:role/team/QuarkAgents"),
+            Some("404040404040")
         );
-        assert_eq!(role_account("arn:aws:iam::441809324821:user/ada"), None);
-        assert_eq!(role_account("arn:aws:iam::44180932482:role/x"), None);
-        assert_eq!(role_account("arn:aws:iam::441809324821:role/a b"), None);
+        assert_eq!(role_account("arn:aws:iam::404040404040:user/ada"), None);
+        assert_eq!(role_account("arn:aws:iam::40404040404:role/x"), None);
+        assert_eq!(role_account("arn:aws:iam::404040404040:role/a b"), None);
     }
 }

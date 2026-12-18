@@ -9,12 +9,12 @@ import { CLOUD_NAME, CloudMark, type CloudProvider } from "./cloudMarks";
 import { nameList } from "./Agents";
 import { SectionHead } from "./kit";
 
-/** An AWS account id as typed, digits only: "4418 0932 4821" is "441809324821". */
+/** An AWS account id as typed, digits only: "4040 4040 4040" is "404040404040". */
 export const accountDigits = (typed: string) => typed.replace(/[\s-]/g, "");
 export const accountOk = (typed: string) => /^\d{12}$/.test(accountDigits(typed));
-/** "…4821": enough of an account id to tell two apart. */
+/** "…4040": enough of an account id to tell two apart. */
 export const accountTail = (account: string) => `…${account.slice(-4)}`;
-/** A role's own name from its ARN: "arn:aws:iam::441809324821:role/team/QuarkAgents" is "QuarkAgents". */
+/** A role's own name from its ARN: "arn:aws:iam::404040404040:role/team/QuarkAgents" is "QuarkAgents". */
 export function roleName(arn: string): string {
   const path = arn.split(":role/")[1] ?? arn;
   return path.split("/").pop() || arn;
@@ -53,7 +53,7 @@ export function passRolesProblem(roles: string[], account: string, agentPath: st
   return null;
 }
 
-/** One line on a cloud account: "Account …4821 · role QuarkAgents · everyone may use it · may pass 2 roles". */
+/** One line on a cloud account: "Account …4040 · role QuarkAgents · everyone may use it · may pass 2 roles". */
 export function cloudAccountLine(a: CloudAccount, names: (ids: string[]) => string[]): string {
   const who = a.everyone ? "everyone may use it"
     : a.people ? (a.people.length ? `${nameList(names(a.people))} only` : "nobody may use it yet")
@@ -281,7 +281,7 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
       )}
       {!inOwn && (
         <Field label="AWS account ID" error={idWrong ? "An AWS account ID is 12 digits." : undefined}>
-          <TextInput value={account} mono inputMode="numeric" placeholder="4418 0932 4821" invalid={idWrong} onChange={(e) => setAccount(e.target.value)} data-testid="cloud-account-id" />
+          <TextInput value={account} mono inputMode="numeric" placeholder="4040 4040 4040" invalid={idWrong} onChange={(e) => setAccount(e.target.value)} data-testid="cloud-account-id" />
         </Field>
       )}
       <div className="flex flex-col gap-2 rounded-m border border-line bg-surface-1 p-3">
@@ -308,8 +308,8 @@ function AddAccount({ org, setup, members, onClose, added }: { org: CloudOrg; se
         </span>
         )}
       </div>
-      <Field label="Role ARN" error={pathWrong && own ? `In Quark Cloud's own account the role must be under ${own.role_path}.` : arnWrong ? "A role ARN looks like arn:aws:iam::441809324821:role/QuarkAgents." : undefined}>
-        <TextInput value={arn} mono placeholder={inOwn ? `arn:aws:iam::${own.account}:role${own.role_path}QuarkAgents` : "arn:aws:iam::441809324821:role/QuarkAgents"} invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
+      <Field label="Role ARN" error={pathWrong && own ? `In Quark Cloud's own account the role must be under ${own.role_path}.` : arnWrong ? "A role ARN looks like arn:aws:iam::404040404040:role/QuarkAgents." : undefined}>
+        <TextInput value={arn} mono placeholder={inOwn ? `arn:aws:iam::${own.account}:role${own.role_path}QuarkAgents` : "arn:aws:iam::404040404040:role/QuarkAgents"} invalid={arnWrong || check === "refused"} spellCheck={false} autoCapitalize="off"
           onChange={(e) => { setArn(e.target.value); setRefused(null); }} data-testid="cloud-arn" />
         <span className="min-h-5 text-s" role="status" data-testid="cloud-check">
           {check === "checking" && <Spinner label="Checking that Quark can assume this role" />}
@@ -361,7 +361,7 @@ function AccountSettings({ org, account, members, setup, onClose, saved }: { org
   );
 }
 
-/** One line on a cloud account a person may use: "Acme dev (…4821) · through Acme Robotics, nothing to connect". */
+/** One line on a cloud account a person may use: "Acme dev (…4040) · through Acme Robotics, nothing to connect". */
 export function myCloudAccountLine(a: MyCloudAccount): string {
   return `${a.name} (${accountTail(a.account)}) · through ${a.org_name}, ${a.state === "refused" ? "not working until an admin fixes it" : "nothing to connect"}`;
 }

@@ -581,25 +581,25 @@ mod region_tests {
     fn agents_default_to_the_clusters_region_in_its_account_and_the_deployments_elsewhere() {
         let g = Gateway::new("http://gw", "t", false)
             .unwrap()
-            .with_aws_principal(Some("arn:aws:iam::022707028066:role/gw".into()))
+            .with_aws_principal(Some("arn:aws:iam::210987654321:role/gw".into()))
             .with_aws_regions(Some("us-west-2".into()), Some("us-east-1".into()));
         assert_eq!(
-            g.aws_default_region("022707028066").as_deref(),
+            g.aws_default_region("210987654321").as_deref(),
             Some("us-west-2")
         );
         assert_eq!(
-            g.aws_default_region("440082503234").as_deref(),
+            g.aws_default_region("302010090807").as_deref(),
             Some("us-east-1")
         );
         let g = Gateway::new("http://gw", "t", false)
             .unwrap()
-            .with_aws_principal(Some("arn:aws:iam::022707028066:role/gw".into()))
+            .with_aws_principal(Some("arn:aws:iam::210987654321:role/gw".into()))
             .with_aws_regions(Some("us-west-2".into()), Some(" ".into()));
         assert_eq!(
-            g.aws_default_region("440082503234").as_deref(),
+            g.aws_default_region("302010090807").as_deref(),
             Some("us-west-2")
         );
         let none = Gateway::new("http://gw", "t", false).unwrap();
-        assert_eq!(none.aws_default_region("440082503234"), None);
+        assert_eq!(none.aws_default_region("302010090807"), None);
     }
 }

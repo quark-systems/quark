@@ -34,6 +34,10 @@ scripts/eks.py --instance ~/deploy/my-quark up              # cluster add-ons, S
 scripts/eks.py --instance ~/deploy/my-quark plan && scripts/eks.py --instance ~/deploy/my-quark apply  # origin record
 ```
 
+Images come from CI, not from the machine running `eks.py`: it deploys the signed images
+`.github/workflows/images.yml` published for the checked-out commit, and the cluster refuses unsigned Quark pods
+(docs/images-supply-chain.md). The machine needs `cosign` 3.x and `crane`, not a Docker build.
+
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
 validate once that resolves.
