@@ -68,6 +68,13 @@ session, so whatever the role allows, an agent can't reach this deployment's res
 Use the trust policy the console's Add account dialog copies (two statements: AssumeRole with the external id, and
 TagSession).
 
+Passing roles (iam:PassRole): agents may pass roles under `/quark-agents/` to any service. Work that hands AWS another
+existing role (a CloudFormation service role, an EC2 instance role) needs an org admin to list it on the account:
+console › Connections › the account's Settings › "Roles agents may pass" (full role ARNs in this account, at most 10).
+The gateway puts them on the session as tags `QuarkPassRole0..9`, and the guard lets the session pass exactly those,
+only to CloudFormation and EC2, and never this deployment's own roles. A role passed to CloudFormation or EC2 acts with
+its own permissions, not the guard's, so list only roles whose permissions you'd give the agents directly.
+
 Agents' AWS region: a Project's agents get `AWS_REGION` for its cloud account. In this account it defaults to
 `region`; in other orgs' accounts to `agents_default_aws_region` (empty: `region`). A Project may choose another in
 Settings › Connections. `scripts/eks.py deploy` passes both to Quark Cloud; no apply is needed to change it.

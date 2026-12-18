@@ -175,6 +175,8 @@ export interface AwsSetup {
 export interface CloudAccount {
   id: string; provider: "aws"; name: string; account: string; role_arn: string; everyone: boolean;
   state: "working" | "refused"; checked_at?: string | null; may_use?: boolean; people?: string[];
+  /** Roles agents may pass to CloudFormation and EC2 with it, as ARNs: only in Quark Cloud's own account. */
+  pass_roles?: string[];
 }
 export interface MyCloudAccount { org: string; org_name: string; id: string; name: string; account: string; provider: string; state: "working" | "refused" }
 
@@ -213,7 +215,7 @@ export const api = {
   /** Tries to assume a role before it is saved. */
   checkRole: (o: string, role_arn: string) => call<{ state: "working" | "refused" }>("POST", `${org(o)}/cloud-accounts/check`, { role_arn }),
   addCloudAccount: (o: string, body: { name: string; account: string; role_arn: string; everyone: boolean; people?: string[] }) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts`, body),
-  updateCloudAccount: (o: string, id: string, body: { name?: string; everyone?: boolean; people?: string[] }) => call<CloudAccount>("PATCH", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}`, body),
+  updateCloudAccount: (o: string, id: string, body: { name?: string; everyone?: boolean; people?: string[]; pass_roles?: string[] }) => call<CloudAccount>("PATCH", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}`, body),
   removeCloudAccount: (o: string, id: string) => call<null>("DELETE", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}`),
   /** Assumes the role again and answers the account as it now stands. */
   checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),

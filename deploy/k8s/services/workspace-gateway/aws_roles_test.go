@@ -15,8 +15,8 @@ type fakeRoles struct {
 	anyExternalID bool
 }
 
-func (f *fakeRoles) Assume(_ context.Context, role, extID, session string, seconds int32, guard string) (awsCredentials, error) {
-	f.got = append(f.got, strings.TrimSpace(role+" "+extID+" "+session+" "+guard))
+func (f *fakeRoles) Assume(_ context.Context, role, extID, session string, seconds int32, guard string, pass []string) (awsCredentials, error) {
+	f.got = append(f.got, strings.TrimSpace(role+" "+extID+" "+session+" "+guard+" "+strings.Join(pass, ",")))
 	if extID == "quark-wrong-external-id" && !f.anyExternalID {
 		return awsCredentials{}, errRoleRefused
 	}
@@ -128,5 +128,55 @@ func TestOwnAccountRoles(t *testing.T) {
 	roles.got, roles.anyExternalID = nil, true
 	if w := f.do("POST", awsAssumePath, "svc-token", body("arn:aws:iam::022707028066:role/quark-agents/data")); w.Code != 422 || len(roles.got) != 1 {
 		t.Fatalf("any external id: %d %v", w.Code, roles.got)
+	}
+}
+
+// Roles an admin lets agents pass reach AWS as session tags, only with an agent role in Quark's own account, and only
+// roles in that account outside /quark-agents/; other accounts' roles decide for themselves.
+func TestPassRoles(t *testing.T) {
+	const guard = "arn:aws:iam::022707028066:policy/quark/eks-quark-agent-guard"
+	own, _ := ownAccountFromGuard(guard)
+	f := newClusterFixture(t, 200)
+	roles := &fakeRoles{}
+	f.c.roles, f.c.own = roles, own
+	body := func(role string, pass ...string) string {
+		b, _ := json.Marshal(map[string]any{"role_arn": role, "external_id": "quark-org_1-abc", "session": "quark-ada", "pass_roles": pass})
+		return string(b)
+	}
+	const agents = "arn:aws:iam::022707028066:role/quark-agents/Agents"
+	w := f.do("POST", awsAssumePath, "svc-token", body(agents,
+		"arn:aws:iam::022707028066:role/sandbox-cfn", "arn:aws:iam::022707028066:role/team/training-instance"))
+	if w.Code != 200 {
+		t.Fatalf("pass roles: %d %s", w.Code, w.Body)
+	}
+	want := []string{
+		agents + " quark-wrong-external-id quark-check " + guard,
+		agents + " quark-org_1-abc quark-ada " + guard + " sandbox-cfn,team/training-instance",
+	}
+	if strings.Join(roles.got, "|") != strings.Join(want, "|") {
+		t.Fatalf("asked %v", roles.got)
+	}
+	many := make([]string, 11)
+	for i := range many {
+		many[i] = "arn:aws:iam::022707028066:role/r" + string(rune('a'+i))
+	}
+	for _, bad := range [][]string{
+		{"arn:aws:iam::441809324821:role/sandbox-cfn"},
+		{"arn:aws:iam::022707028066:role/quark-agents/Other"},
+		{"arn:aws:iam::022707028066:user/ada"},
+		many,
+	} {
+		roles.got = nil
+		if w := f.do("POST", awsAssumePath, "svc-token", body(agents, bad...)); w.Code != 400 || len(roles.got) != 0 {
+			t.Fatalf("%v: %d %v", bad, w.Code, roles.got)
+		}
+	}
+	// Another account's role: its own policies decide, so nothing is tagged.
+	roles.got = nil
+	if w := f.do("POST", awsAssumePath, "svc-token", body("arn:aws:iam::441809324821:role/QuarkAgents", "arn:aws:iam::441809324821:role/x")); w.Code != 200 {
+		t.Fatalf("other account: %d %s", w.Code, w.Body)
+	}
+	if roles.got[0] != "arn:aws:iam::441809324821:role/QuarkAgents quark-org_1-abc quark-ada" {
+		t.Fatalf("asked %v", roles.got)
 	}
 }

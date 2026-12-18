@@ -1,11 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { ApiError, type CloudAccount } from "./api";
-import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, arnUnderPath, cloudAccountLine, myCloudAccountLine, ownRoleCommand, roleName } from "./CloudAccounts";
+import { accountDigits, accountOk, accountRefusal, accountTail, arnOk, arnUnderPath, cloudAccountLine, myCloudAccountLine, ownRoleCommand, passRolesProblem, passRolesTyped, roleName } from "./CloudAccounts";
 
 const account: CloudAccount = { id: "ca_1", provider: "aws", name: "Acme dev", account: "441809324821", role_arn: "arn:aws:iam::441809324821:role/team/QuarkAgents", everyone: true, state: "working" };
 const names = (ids: string[]) => ids.map((id) => ({ u1: "Dana Okafor", u2: "Sam Lee" })[id] ?? id);
 
 describe("cloud accounts", () => {
+  it("reads the roles agents may pass, one ARN a line, and says what is wrong with them", () => {
+    const cfn = "arn:aws:iam::022707028066:role/sandbox-cfn";
+    const inst = "arn:aws:iam::022707028066:role/team/training-instance";
+    expect(passRolesTyped(` ${cfn}\n\n${inst}, ${cfn} `)).toEqual([cfn, inst]);
+    expect(passRolesTyped("  ")).toEqual([]);
+    const problem = (roles: string[]) => passRolesProblem(roles, "022707028066", "/quark-agents/");
+    expect(problem([cfn, inst])).toBeNull();
+    expect(problem(["arn:aws:iam::441809324821:role/x"])).toContain("isn't a role in account 022707028066");
+    expect(problem(["sandbox-cfn"])).toContain("isn't a role");
+    expect(problem(["arn:aws:iam::022707028066:role/quark-agents/Agents"])).toBe("Agents is under /quark-agents/, which agents may pass already.");
+    expect(problem(Array.from({ length: 11 }, (_, i) => `${cfn}${i}`))).toBe("At most 10 roles.");
+    expect(cloudAccountLine({ ...account, pass_roles: [cfn] }, names)).toContain("may pass sandbox-cfn");
+    expect(cloudAccountLine({ ...account, pass_roles: [cfn, inst] }, names)).toContain("may pass 2 roles");
+  });
   it("gives a CLI command for a role in Quark's own account, since the AWS console can't set a path", () => {
     const cmd = ownRoleCommand({ Statement: [{ Condition: { "it's": "x" } }] }, { role_path: "/quark-agents/", role_tag: { QuarkAgentRole: "true" } });
     expect(cmd).toContain("aws iam create-role --role-name QuarkAgents --path /quark-agents/ \\\n");
