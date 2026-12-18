@@ -678,7 +678,8 @@ async fn a_project_splits_into_two() {
     let spec = json!({"targets": [
         {"name": "Team A", "labels": ["team-a"], "memories": ["gateway-owner"],
          "decisions": [owner], "artifacts": [plan]},
-        {"name": "Team B", "labels": ["team-b"], "artifacts": [lake], "repos": []}
+        {"name": "Team B", "labels": ["team-b"], "artifacts": [lake], "repos": [],
+         "instructions": "# Team B\n\nMove the lake.\n"}
     ]});
     // Naming something the Project lacks, or one item twice, is refused.
     let (status, _) = call(
@@ -769,6 +770,11 @@ async fn a_project_splits_into_two() {
         listed.contains("library/lake") && !listed.contains("library/plan"),
         "{listed}"
     );
+    let ins = git_out(
+        std::path::Path::new(pb.project_repo_path.as_deref().unwrap()),
+        &["show", "main:instructions.md"],
+    );
+    assert!(ins.contains("Move the lake."), "{ins}");
     let (_, links) = call(&to.app, "GET", &format!("/v1/projects/{id_a}/links"), None).await;
     let links = links.as_array().unwrap().clone();
     assert!(

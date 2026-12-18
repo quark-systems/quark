@@ -87,6 +87,7 @@ pub mod setup;
 pub mod shells;
 pub mod side_chats;
 pub mod spend;
+pub mod split_plan;
 pub mod status;
 pub mod store;
 pub mod switch;
