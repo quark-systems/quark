@@ -104,6 +104,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
         activity: Arc::new(ActivityTracker::new()),
         supervisor: None,
         shells: quarkd::shells::Shells::new(None),
+        places: None,
     });
     let api_router = api::router_with_runtime(state, runtime, &[]);
     let hosted = quarkd::guard::hosted_router(api_router, Some(web.path().to_path_buf()));
@@ -332,6 +333,7 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         activity: activity_tracker.clone(),
         supervisor: None,
         shells: quarkd::shells::Shells::new(None),
+        places: None,
     });
 
     let now = OffsetDateTime::from_unix_timestamp(1_700_000_100).unwrap();

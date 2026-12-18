@@ -772,10 +772,16 @@ pub async fn get_task_brief(
 )]
 pub async fn get_task_changes(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(id): Path<String>,
 ) -> Result<Json<TaskChanges>, ApiError> {
-    let dir = task_worktree(&state, &id).await?;
-    let c = worktree::changes(&dir).await.map_err(worktree_error)?;
+    let (dir, host) = task_worktree(&state, &rt, &id).await?;
+    // Boxed, each: git's futures are deep, and both would sit in this one.
+    let c = match host {
+        None => Box::pin(worktree::changes(&dir)).await,
+        Some(exec) => Box::pin(worktree::changes_on(exec, &dir)).await,
+    }
+    .map_err(worktree_error)?;
     Ok(Json(TaskChanges {
         task_id: id,
         base_ref: c.base_ref,
@@ -806,13 +812,16 @@ pub struct DiffQuery {
 )]
 pub async fn get_task_diff(
     State(state): State<AppState>,
+    Extension(rt): Extension<Arc<crate::runtime::DaemonRuntime>>,
     Path(id): Path<String>,
     Query(q): Query<DiffQuery>,
 ) -> Result<Json<TaskDiff>, ApiError> {
-    let dir = task_worktree(&state, &id).await?;
-    let patch = worktree::diff(&dir, q.path.as_deref())
-        .await
-        .map_err(worktree_error)?;
+    let (dir, host) = task_worktree(&state, &rt, &id).await?;
+    let patch = match host {
+        None => Box::pin(worktree::diff(&dir, q.path.as_deref())).await,
+        Some(exec) => Box::pin(worktree::diff_on(exec, &dir, q.path.as_deref())).await,
+    }
+    .map_err(worktree_error)?;
     Ok(Json(TaskDiff {
         task_id: id,
         base: patch.base,
@@ -822,18 +831,40 @@ pub async fn get_task_diff(
     }))
 }
 
-async fn task_worktree(state: &AppState, id: &str) -> Result<std::path::PathBuf, ApiError> {
-    let id = id.to_string();
-    db(state, move |s| s.task_worktree(&id))
-        .await?
-        .map(Into::into)
+/// The task's worktree, and the worker host it is on (`None` for this
+/// machine), through which it is read.
+async fn task_worktree(
+    state: &AppState,
+    rt: &crate::runtime::DaemonRuntime,
+    id: &str,
+) -> Result<(std::path::PathBuf, Option<Arc<dyn quark_runtime::Exec>>), ApiError> {
+    let task = id.to_string();
+    let (dir, host) = db(state, move |s| {
+        Ok((s.task_worktree(&task)?, s.task_host(&task)?))
+    })
+    .await?;
+    let dir: std::path::PathBuf = dir.map(Into::into).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::CONFLICT,
+            "no_worktree",
+            "the task has no working tree on this machine",
+        )
+    })?;
+    let Some(host) = host else {
+        return Ok((dir, None));
+    };
+    let exec = rt
+        .places
+        .as_ref()
+        .and_then(|p| p.exec(&quark_core::HostId::from(host.as_str())))
         .ok_or_else(|| {
             ApiError::new(
                 StatusCode::CONFLICT,
-                "no_worktree",
-                "the task has no working tree on this machine",
+                "worker_host_asleep",
+                "the worker's host is asleep or reconnecting; its changes show once it is back",
             )
-        })
+        })?;
+    Ok((dir, Some(exec)))
 }
 
 fn worktree_error(e: WorktreeError) -> ApiError {

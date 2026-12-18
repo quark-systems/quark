@@ -30,7 +30,7 @@ export function regionLabel(code: string): string {
   return name ? `${code} · ${name}` : code;
 }
 
-/** "AWS · Acme dev (…4821)": the name with enough of the account id to tell two apart. */
+/** "AWS · Acme dev (…4040)": the name with enough of the account id to tell two apart. */
 export function cloudChoiceLabel(a: { name: string; account: string; provider: string }): string {
   return `${PROVIDER[a.provider] ?? a.provider} · ${a.name} (…${a.account.slice(-4)})`;
 }

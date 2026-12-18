@@ -13,8 +13,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
+use quark_runtime::{Cmd, Exec};
 use quark_systems::{ChangedFile, FileChangeStatus};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
@@ -59,7 +61,22 @@ pub struct Patch {
 
 /// Lists every file the task changed, with line counts.
 pub async fn changes(worktree: &Path) -> Result<Changes> {
-    let git = Git::open(worktree)?;
+    changes_in(Git::open(worktree)?).await
+}
+
+/// [`changes`] of a worktree on a worker host, read through `host`.
+/// Untracked files there are listed without line counts.
+pub async fn changes_on(host: Arc<dyn Exec>, worktree: &Path) -> Result<Changes> {
+    // Boxed: git through a host makes a deep future.
+    Box::pin(changes_in(Git::open_on(host, worktree).await?)).await
+}
+
+/// [`diff`] of a worktree on a worker host, read through `host`.
+pub async fn diff_on(host: Arc<dyn Exec>, worktree: &Path, path: Option<&str>) -> Result<Patch> {
+    Box::pin(diff_in(Git::open_on(host, worktree).await?, path)).await
+}
+
+async fn changes_in(git: Git) -> Result<Changes> {
     let (base_ref, base) = git.base().await?;
     let head = git.rev_parse("HEAD").await?.unwrap_or_default();
     let files = git.changed_files(&base).await?;
@@ -73,7 +90,10 @@ pub async fn changes(worktree: &Path) -> Result<Changes> {
 
 /// A unified diff for the whole task, or for one changed file.
 pub async fn diff(worktree: &Path, path: Option<&str>) -> Result<Patch> {
-    let git = Git::open(worktree)?;
+    diff_in(Git::open(worktree)?, path).await
+}
+
+async fn diff_in(git: Git, path: Option<&str>) -> Result<Patch> {
     let (_, base) = git.base().await?;
     let files = git.changed_files(&base).await?;
     let selected: Vec<&ChangedFile> = match path {
@@ -152,7 +172,13 @@ fn literal(p: &str) -> String {
 
 struct Git {
     dir: PathBuf,
+    /// The worker host the worktree is on, when it is not on this machine.
+    host: Option<Arc<dyn Exec>>,
 }
+
+/// Runs git on a worker host keeping its exit code, with stdout cut to
+/// `$1` bytes (the rest of the arguments are the command).
+const HOST_GIT: &str = r#"lim=$1; shift; out=$(mktemp) || exit 125; "$@" > "$out"; rc=$?; head -c "$lim" "$out"; rm -f "$out"; exit $rc"#;
 
 struct Run {
     code: Option<i32>,
@@ -183,11 +209,33 @@ impl Git {
         }
         Ok(Git {
             dir: dir.to_path_buf(),
+            host: None,
+        })
+    }
+
+    async fn open_on(host: Arc<dyn Exec>, dir: &Path) -> Result<Git> {
+        let path = dir.to_string_lossy().into_owned();
+        let out = host
+            .run(&Cmd::new(["test", "-d", path.as_str()]).timeout(GIT_TIMEOUT))
+            .await
+            .map_err(|e| WorktreeError::Git {
+                args: "test".into(),
+                detail: e.to_string(),
+            })?;
+        if !out.success() {
+            return Err(WorktreeError::Missing(dir.to_path_buf()));
+        }
+        Ok(Git {
+            dir: dir.to_path_buf(),
+            host: Some(host),
         })
     }
 
     /// Runs git in the worktree, keeping at most `limit` bytes of stdout.
     async fn run(&self, args: &[String], limit: usize) -> Result<Run> {
+        if let Some(host) = &self.host {
+            return Box::pin(self.run_on(host.as_ref(), args, limit)).await;
+        }
         let mut child = Command::new("git")
             .arg("-C")
             .arg(&self.dir)
@@ -241,6 +289,38 @@ impl Git {
                 detail: format!("timed out after {}s", GIT_TIMEOUT.as_secs()),
             }),
         }
+    }
+
+    async fn run_on(&self, host: &dyn Exec, args: &[String], limit: usize) -> Result<Run> {
+        // One byte past the limit tells a cut output from one that fit.
+        let keep = limit.saturating_add(1).min(64 * 1024 * 1024);
+        let mut argv = vec![
+            keep.to_string(),
+            "git".to_string(),
+            "-C".into(),
+            self.dir.to_string_lossy().into_owned(),
+            "-c".into(),
+            "core.quotePath=false".into(),
+        ];
+        argv.extend(args.iter().cloned());
+        let cmd = Cmd::sh(HOST_GIT, argv)
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("LC_ALL", "C")
+            .timeout(GIT_TIMEOUT);
+        let out = host.run(&cmd).await.map_err(|e| WorktreeError::Git {
+            args: args.first().cloned().unwrap_or_default(),
+            detail: e.to_string(),
+        })?;
+        let mut stdout = out.stdout;
+        let truncated = stdout.len() > limit;
+        stdout.truncate(limit);
+        Ok(Run {
+            code: if truncated { Some(0) } else { out.code },
+            stdout,
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            truncated,
+        })
     }
 
     async fn output(&self, args: &[&str]) -> Result<Vec<u8>> {
@@ -329,7 +409,10 @@ impl Git {
             .output(&["ls-files", "--others", "--exclude-standard", "-z"])
             .await?;
         for path in split_nul(&untracked) {
-            let additions = count_lines(&self.dir.join(&path));
+            let additions = match self.host {
+                None => count_lines(&self.dir.join(&path)),
+                Some(_) => None,
+            };
             files.insert(
                 path.clone(),
                 ChangedFile {

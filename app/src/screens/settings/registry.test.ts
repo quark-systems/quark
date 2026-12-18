@@ -66,7 +66,7 @@ describe("settingStates", () => {
 });
 
 describe("a project's cloud account", () => {
-  const dev = { id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws" };
+  const dev = { id: "ca_1", name: "Acme dev", account: "404040404040", provider: "aws" };
   it("is offered only when there is something to pick or something picked", () => {
     expect(hasCloudChoice({ account: null, accounts: [] })).toBe(false);
     expect(hasCloudChoice({ account: null, accounts: [dev] })).toBe(true);
@@ -81,6 +81,6 @@ describe("a project's cloud account", () => {
     expect(cloudAccountState({ account: "ca_9", accounts: [dev] })["cloud-account"].attention).toMatch(/no longer be used/);
   });
   it("names an account so two can be told apart", () => {
-    expect(cloudChoiceLabel(dev)).toBe("AWS · Acme dev (…4821)");
+    expect(cloudChoiceLabel(dev)).toBe("AWS · Acme dev (…4040)");
   });
 });

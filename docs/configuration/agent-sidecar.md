@@ -2,7 +2,7 @@
 
 A Quark Cloud deployment can run a daemon of its own beside the coding agents
 in every actor of its Quark Clusters: the core and each worker host. This is
-the agent sidecar. The deployment bakes it into the workspace image, whose
+the agent sidecar. The deployment adds it to the workspace image, whose
 supervisor starts it (deploy/k8s/images/README.md, "Agent sidecar"). Quark
 writes its settings in every actor and gives every agent the variables that
 point at it. Quark doesn't know or care what the sidecar does.
@@ -74,8 +74,8 @@ credentials and Quark's own.
 settings directory. It holds the whole sidecar:
 
 - `AGENT_SIDECAR_URL_ARM64` and `AGENT_SIDECAR_SHA256_ARM64` (and the same two
-  with `_AMD64`) bake the binary into the workspace image
-  (deploy/k8s/images/README.md).
+  with `_AMD64`) add the binary to the workspace image, as one more layer on
+  the published image in the deployment's own ECR (deploy/k8s/images/README.md).
 - Every other `AGENT_SIDECAR_<KEY>=<value>` line is a setting.
 - `AGENT_ENV_<NAME>=<value>` gives every agent `<NAME>`.
 

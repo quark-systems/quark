@@ -34,6 +34,10 @@ scripts/eks.py --instance ~/deploy/my-quark up              # cluster add-ons, S
 scripts/eks.py --instance ~/deploy/my-quark plan && scripts/eks.py --instance ~/deploy/my-quark apply  # origin record
 ```
 
+Images come from CI, not from the machine running `eks.py`: it deploys the signed images
+`.github/workflows/images.yml` published for the checked-out commit, and the cluster refuses unsigned Quark pods
+(docs/images-supply-chain.md). The machine needs `cosign` 3.x and `crane`, not a Docker build.
+
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
 validate once that resolves.
@@ -67,6 +71,13 @@ session, so whatever the role allows, an agent can't reach this deployment's res
 `/quark-agents/`, make roles or users without the guard as their boundary, assume other roles, or turn off CloudTrail.
 Use the trust policy the console's Add account dialog copies (two statements: AssumeRole with the external id, and
 TagSession).
+
+Passing roles (iam:PassRole): agents may pass roles under `/quark-agents/` to any service. Work that hands AWS another
+existing role (a CloudFormation service role, an EC2 instance role) needs an org admin to list it on the account:
+console › Connections › the account's Settings › "Roles agents may pass" (full role ARNs in this account, at most 10).
+The gateway puts them on the session as tags `QuarkPassRole0..9`, and the guard lets the session pass exactly those,
+only to CloudFormation and EC2, and never this deployment's own roles. A role passed to CloudFormation or EC2 acts with
+its own permissions, not the guard's, so list only roles whose permissions you'd give the agents directly.
 
 Agents' AWS region: a Project's agents get `AWS_REGION` for its cloud account. In this account it defaults to
 `region`; in other orgs' accounts to `agents_default_aws_region` (empty: `region`). A Project may choose another in

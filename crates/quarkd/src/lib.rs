@@ -446,6 +446,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             accounts: accounts.clone(),
         })
         .with_failover(Arc::new(failover));
+    let projector = match &native {
+        Some(n) => projector.with_places(n.places.clone()),
+        None => projector,
+    };
     let log: Arc<dyn quark_core::EventLog> = Arc::new(events.clone());
     // Host telemetry feeds the Hosts view and admission control.
     let host_view = host_sources::EngineView::new(
@@ -709,6 +713,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         activity: Arc::new(runtime::ActivityTracker::new()),
         supervisor: native.as_ref().map(|n| n.supervisor.clone()),
         shells,
+        places: native.as_ref().map(|n| n.places.clone()),
     });
     let decision_beads_task = api::spawn_decision_beads(state.clone());
     let task_issues_task = api::spawn_task_issues(state.clone());

@@ -2288,7 +2288,7 @@ test("cloud account: a project picks one its owner may use, and the setting is l
   await expect(page.getByTestId("setting-issue-tracking")).toBeVisible();
   await expect(page.getByTestId("setting-cloud-account")).toHaveCount(0);
 
-  const accounts = [{ id: "ca_1", name: "Acme dev", account: "441809324821", provider: "aws", default_region: "us-west-2" }, { id: "ca_2", name: "Acme prod", account: "441809320077", provider: "aws", default_region: "us-east-1" }];
+  const accounts = [{ id: "ca_1", name: "Acme dev", account: "404040404040", provider: "aws", default_region: "us-west-2" }, { id: "ca_2", name: "Acme prod", account: "404040400077", provider: "aws", default_region: "us-east-1" }];
   let account: string | null = null;
   let region: string | null = null;
   await page.route("**/v1/projects/*/cloud-account", async (route) => {
@@ -2308,8 +2308,8 @@ test("cloud account: a project picks one its owner may use, and the setting is l
   await page.getByRole("option", { name: "AWS · Acme prod (…0077)" }).click();
   await expect(row).toContainText("This project's owner may not use that account.");
   await pick.click();
-  await page.getByRole("option", { name: "AWS · Acme dev (…4821)" }).click();
-  await expect(pick).toContainText("AWS · Acme dev (…4821)");
+  await page.getByRole("option", { name: "AWS · Acme dev (…4040)" }).click();
+  await expect(pick).toContainText("AWS · Acme dev (…4040)");
   await expect(row.getByTestId("setting-changed")).toBeVisible();
 
   // The region defaults to the account's; the project may choose another.

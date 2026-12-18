@@ -64,6 +64,8 @@ pub struct Projector {
     /// How often to read the watched directories for changes, instead of
     /// waiting for the OS to report them.
     watch_poll: Option<Duration>,
+    /// Connected worker hosts, where a host worker's session log is read.
+    places: Option<crate::worker_hosts::Places>,
 }
 
 impl Projector {
@@ -83,6 +85,7 @@ impl Projector {
             user_config: None,
             defaults: None,
             watch_poll: None,
+            places: None,
         }
     }
 
@@ -137,6 +140,12 @@ impl Projector {
     }
 
     /// Also fails workers over to another pool account on rate limits.
+    /// Reads the session logs of workers on worker hosts through `places`.
+    pub fn with_places(mut self, places: crate::worker_hosts::Places) -> Self {
+        self.places = Some(places);
+        self
+    }
+
     pub fn with_failover(mut self, failover: Arc<Failover>) -> Self {
         self.failover = Some(failover);
         self
@@ -488,6 +497,49 @@ impl Projector {
         log_apply(ws, "task_agents", res);
     }
 
+    /// What a read of a worker's session log means for it: an API error
+    /// to nudge past, progress, its sign-in's health, a rate limit.
+    #[allow(clippy::too_many_arguments)]
+    fn polled_worker(
+        project_id: &str,
+        task_id: &str,
+        engine_id: &str,
+        polled: anyhow::Result<crate::transcripts::Polled>,
+        nudges: &crate::nudge::Nudges,
+        now: std::time::Instant,
+        limited: &mut Vec<(String, RateLimit)>,
+        health: &mut Vec<(String, Option<ApiError>)>,
+    ) {
+        match polled {
+            Ok(polled) => {
+                if let Some(error) = polled.api_error {
+                    nudges.stopped(
+                        crate::nudge::Due {
+                            project_id: project_id.to_string(),
+                            task_id: task_id.to_string(),
+                            engine_id: engine_id.to_string(),
+                            error: error.message.unwrap_or_default(),
+                        },
+                        now,
+                    );
+                } else if polled.moved {
+                    nudges.progressed(task_id);
+                }
+                if let Some(error) = polled.auth_error {
+                    health.push((engine_id.to_string(), Some(error)));
+                } else if polled.agent_wrote {
+                    health.push((engine_id.to_string(), None));
+                }
+                if let Some(limit) = polled.rate_limit {
+                    limited.push((task_id.to_string(), limit));
+                }
+            }
+            Err(e) => {
+                tracing::warn!(project = %project_id, task = %engine_id, error = %e, "worker transcript")
+            }
+        }
+    }
+
     /// Projects new coordinator session-log entries only: cheap enough to run
     /// between full refreshes.
     async fn tap_coordinators(&self, workspaces: Vec<WorkspaceRef>) {
@@ -525,6 +577,7 @@ impl Projector {
             if let Err(e) = tap.poll_coordinator(project_id, &ws.root) {
                 tracing::warn!(project = %project_id, error = %e, "coordinator transcript");
             }
+            let mut on_hosts = Vec::new();
             for t in tasks {
                 let Some(worktree) = t.worktree.as_deref() else {
                     continue;
@@ -543,6 +596,18 @@ impl Projector {
                         continue;
                     }
                 };
+                // A worker host's log is read there, below.
+                if let (Some(host), Some(format)) = (&t.host, format) {
+                    on_hosts.push(HostLog {
+                        task_id,
+                        engine_id: t.id.clone(),
+                        host: quark_core::HostId::from(host.as_str()),
+                        worktree: worktree.to_path_buf(),
+                        format,
+                        since: t.worktree_at,
+                    });
+                    continue;
+                }
                 let source = TranscriptSource::Task {
                     task_id: task_id.clone(),
                 };
@@ -552,45 +617,57 @@ impl Projector {
                     }
                     None => tap.poll_bob(project_id, source, worktree, t.worktree_at),
                 };
-                match polled {
-                    Ok(polled) => {
-                        if let Some(error) = polled.api_error {
-                            nudges.stopped(
-                                crate::nudge::Due {
-                                    project_id: project_id.clone(),
-                                    task_id: task_id.clone(),
-                                    engine_id: t.id.clone(),
-                                    error: error.message.unwrap_or_default(),
-                                },
-                                now,
-                            );
-                        } else if polled.moved {
-                            nudges.progressed(&task_id);
-                        }
-                        if let Some(error) = polled.auth_error {
-                            health.push((t.id.clone(), Some(error)));
-                        } else if polled.agent_wrote {
-                            health.push((t.id.clone(), None));
-                        }
-                        if let Some(limit) = polled.rate_limit {
-                            limited.push((task_id, limit));
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(project = %project_id, task = %t.id, error = %e, "worker transcript")
-                    }
-                }
+                Self::polled_worker(
+                    project_id,
+                    &task_id,
+                    &t.id,
+                    polled,
+                    &nudges,
+                    now,
+                    &mut limited,
+                    &mut health,
+                );
             }
-            (limited, health)
+            (limited, health, on_hosts)
         })
         .await;
-        let (limited, health) = match res {
+        let (mut limited, mut health, on_hosts) = match res {
             Ok(found) => found,
             Err(e) => {
                 tracing::error!(error = %e, "transcript task panicked");
                 return;
             }
         };
+        if let Some(places) = &self.places {
+            let now = std::time::Instant::now();
+            for l in on_hosts {
+                let source = TranscriptSource::Task {
+                    task_id: l.task_id.clone(),
+                };
+                let polled = self
+                    .transcripts
+                    .poll_host(
+                        &ws.project_id,
+                        source,
+                        places,
+                        &l.host,
+                        &l.worktree,
+                        l.format,
+                        l.since,
+                    )
+                    .await;
+                Self::polled_worker(
+                    &ws.project_id,
+                    &l.task_id,
+                    &l.engine_id,
+                    polled,
+                    &self.nudges,
+                    now,
+                    &mut limited,
+                    &mut health,
+                );
+            }
+        }
         for due in self
             .nudges
             .take_due(&ws.project_id, std::time::Instant::now())
@@ -1032,4 +1109,14 @@ fn parse_rfc3339(ts: &str) -> Option<std::time::SystemTime> {
     time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
         .ok()
         .map(std::time::SystemTime::from)
+}
+
+/// A worker on a worker host whose session log is read there.
+struct HostLog {
+    task_id: String,
+    engine_id: String,
+    host: quark_core::HostId,
+    worktree: PathBuf,
+    format: SessionFormat,
+    since: Option<std::time::SystemTime>,
 }

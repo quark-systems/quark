@@ -78,6 +78,8 @@ pub struct DaemonRuntime {
     pub supervisor: Option<Arc<quark_supervisor::Supervisor>>,
     /// The terminal drawer's shells ([`crate::shells`]).
     pub shells: Arc<crate::shells::Shells>,
+    /// Connected worker hosts, where a host worker's files are read.
+    pub places: Option<crate::worker_hosts::Places>,
 }
 
 impl Default for DaemonRuntime {
@@ -90,6 +92,7 @@ impl Default for DaemonRuntime {
             activity: Arc::new(ActivityTracker::new()),
             supervisor: None,
             shells: crate::shells::Shells::new(None),
+            places: None,
         }
     }
 }

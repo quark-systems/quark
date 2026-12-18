@@ -1,0 +1,257 @@
+# Quark Cloud's container images, built here and nowhere else: every deployment (scripts/eks.py) pulls these, by
+# digest, and checks their signature first. Nothing deployment-specific goes into them; a deployment's own settings
+# reach them at run time (deploy/k8s/docs/images-supply-chain.md).
+#
+#   quark-control               Quark Cloud (deploy/aws/control/Dockerfile)
+#   workspace-gateway           deploy/k8s/services/workspace-gateway
+#   github-credential-provider  deploy/k8s/services/github-credential-provider
+#   workspace                   the Quark Cluster actors' image (deploy/k8s/images/base, target base)
+#
+# Each is built natively for linux/amd64 and linux/arm64, pushed by digest to ghcr.io/<owner>/<repo>/<image>, joined
+# into one multi-arch index tagged sha-<commit> (plus main, or the release tag), scanned with Trivy (a fixable
+# critical finding stops it unsigned), then signed keylessly with cosign and given SLSA build provenance and a
+# CycloneDX SBOM as GitHub attestations. Pull requests that touch an image build it without pushing.
+name: Images
+
+on:
+  push:
+    branches: [main, "hotfix/**"] # scripts/eks.py --hotfix accepts images signed from a hotfix/* branch
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/images.yml
+      - deploy/aws/control/**
+      - deploy/k8s/images/base/**
+      - deploy/k8s/services/workspace-gateway/**
+      - deploy/k8s/services/github-credential-provider/**
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REGISTRY: ghcr.io/${{ github.repository }}
+  TRIVY_VERSION: "0.77.0"
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6 # trivy_0.77.0_Linux-64bit.tar.gz
+
+jobs:
+  build:
+    name: build ${{ matrix.image }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [quark-control, workspace-gateway, github-credential-provider, workspace]
+        arch: [amd64, arm64]
+    env:
+      PUSH: ${{ github.event_name != 'pull_request' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # git describe, for the build's version (crates/quark-build)
+          persist-credentials: false
+
+      # The workspace image holds Chrome, three language toolchains and every agent CLI: make room for it.
+      - name: Free disk space
+        if: matrix.image == 'workspace'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      # The Quark source the images are built from, as scripts/kind.py stage_quark_source copies it: the checkout
+      # without deploy/k8s, and .quark-build saying which commit it is.
+      - name: Stage the Quark source
+        if: matrix.image == 'quark-control' || matrix.image == 'workspace'
+        run: |
+          stage="$RUNNER_TEMP/quark-src"
+          mkdir -p "$stage"
+          git archive --format=tar HEAD -- . ':(exclude)deploy/k8s' | tar -x -C "$stage"
+          git describe --tags --match 'v[0-9]*' --long --abbrev=12 --always > "$stage/.quark-build"
+          echo "STAGE=$stage" >> "$GITHUB_ENV"
+          cat "$stage/.quark-build"
+
+      - name: Build settings
+        id: s
+        env:
+          IMAGE: ${{ matrix.image }}
+          SHA: ${{ github.sha }}
+        run: |
+          case "$IMAGE" in
+            quark-control)
+              echo "context=$STAGE" >> "$GITHUB_OUTPUT"
+              echo "file=$STAGE/deploy/aws/control/Dockerfile" >> "$GITHUB_OUTPUT" ;;
+            workspace)
+              echo "context=deploy/k8s/images/base" >> "$GITHUB_OUTPUT"
+              echo "file=deploy/k8s/images/base/Containerfile" >> "$GITHUB_OUTPUT"
+              echo "target=base" >> "$GITHUB_OUTPUT"
+              echo "contexts=quark-src=$STAGE" >> "$GITHUB_OUTPUT"
+              printf 'args<<EOF\nQUARK_COMMIT=%s\nQUARK_REF=checkout\nEOF\n' "$SHA" >> "$GITHUB_OUTPUT" ;;
+            *)
+              echo "context=deploy/k8s/services/$IMAGE" >> "$GITHUB_OUTPUT"
+              echo "file=deploy/k8s/services/$IMAGE/Containerfile" >> "$GITHUB_OUTPUT" ;;
+          esac
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: env.PUSH == 'true'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build${{ env.PUSH == 'true' && ' and push by digest' || '' }}
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ steps.s.outputs.context }}
+          file: ${{ steps.s.outputs.file }}
+          target: ${{ steps.s.outputs.target }}
+          build-contexts: ${{ steps.s.outputs.contexts }}
+          platforms: linux/${{ matrix.arch }}
+          build-args: |
+            TARGETARCH=${{ matrix.arch }}
+            ${{ steps.s.outputs.args }}
+          secrets: github_token=${{ secrets.GITHUB_TOKEN }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=MIT
+          # Provenance and the SBOM are attested on the final index (publish), not by BuildKit per platform.
+          provenance: false
+          sbom: false
+          outputs: ${{ env.PUSH == 'true' && format('type=image,name={0}/{1},push-by-digest=true,name-canonical=true,push=true', env.REGISTRY, matrix.image) || 'type=cacheonly' }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/cache:${{ matrix.image }}-${{ matrix.arch }}
+          cache-to: ${{ env.PUSH == 'true' && format('type=registry,ref={0}/cache:{1}-{2},mode=max', env.REGISTRY, matrix.image, matrix.arch) || '' }}
+
+      - name: Record the digest
+        if: env.PUSH == 'true'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/digests"
+          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: env.PUSH == 'true'
+        with:
+          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: publish ${{ matrix.image }}
+    if: github.event_name != 'pull_request'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write # the index, signature and attestations
+      id-token: write # keyless signing (Sigstore Fulcio) and attestations
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image: [quark-control, workspace-gateway, github-credential-provider, workspace]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: .trivyignore
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: digest-${{ matrix.image }}-*
+          path: ${{ runner.temp }}/digests
+          merge-multiple: true
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Install Trivy
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/trivy.tgz" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP" trivy
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+
+      # sha-<commit> is what scripts/eks.py looks up; main follows main, and a release tag names its release.
+      - name: Join the platforms into one index
+        id: index
+        env:
+          IMAGE: ${{ env.REGISTRY }}/${{ matrix.image }}
+          SHA: ${{ github.sha }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        working-directory: ${{ runner.temp }}/digests
+        run: |
+          tags=(-t "$IMAGE:sha-$SHA")
+          if [ "$REF_TYPE" = tag ]; then tags+=(-t "$IMAGE:$REF_NAME"); fi
+          if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = main ]; then tags+=(-t "$IMAGE:main"); fi
+          # shellcheck disable=SC2046
+          docker buildx imagetools create "${tags[@]}" $(printf "$IMAGE@sha256:%s " *)
+          digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
+          echo "$IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
+
+      # The gate: an image with a critical finding that has a fix is left unsigned, so no deployment will run it.
+      - name: Scan (Trivy)
+        env:
+          REF: ${{ steps.index.outputs.ref }}
+          TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+          TRIVY_JAVA_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-java-db:1,ghcr.io/aquasecurity/trivy-java-db:1
+        run: |
+          trivy image --quiet --scanners vuln --ignore-unfixed --severity CRITICAL --exit-code 1 \
+            --ignorefile .trivyignore --format table "$REF"
+
+      - name: Sign (cosign, keyless)
+        env:
+          REF: ${{ steps.index.outputs.ref }}
+        # The classic signature (a sha256-<digest>.sig tag beside the image): what the cluster's
+        # sigstore policy-controller and scripts/eks.py verify.
+        run: cosign sign --yes --new-bundle-format=false --use-signing-config=false "$REF"
+
+      # The same check scripts/eks.py makes before it deploys (it pins the workflow and its ref the same way).
+      - name: Check the signature as deployments will
+        env:
+          REF: ${{ steps.index.outputs.ref }}
+          IDENTITY: https://github.com/${{ github.workflow_ref }}
+        run: |
+          cosign verify --new-bundle-format=false --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            --certificate-identity "$IDENTITY" "$REF" > /dev/null
+
+      - name: SBOM (CycloneDX)
+        env:
+          REF: ${{ steps.index.outputs.ref }}
+          TRIVY_DB_REPOSITORY: mirror.gcr.io/aquasec/trivy-db:2,ghcr.io/aquasecurity/trivy-db:2
+        run: trivy image --quiet --format cyclonedx --output "$RUNNER_TEMP/sbom.cdx.json" "$REF"
+
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ matrix.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          sbom-path: ${{ runner.temp }}/sbom.cdx.json
+          push-to-registry: true
+
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ matrix.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+          push-to-registry: true

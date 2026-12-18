@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Quark Cloud: an org admin can list up to 10 existing roles agents may pass (iam:PassRole) with an AWS account in
+  Quark Cloud's own account (Connections › the account's Settings › Roles agents may pass), such as a CloudFormation
+  service role or an EC2 instance role. Quark's guard lets sessions pass exactly those, only to CloudFormation and
+  EC2, and still never Quark's own roles. Before, the guard refused passing any role outside `/quark-agents/`.
 - System health: the app and the coordinator can now tell why work isn't happening. `GET /v1/system-health` folds
   worker hosts (down, being repaired, or past repair), workers waiting for room or blocked, workers that failed to
   start in the last 15 minutes, signed-out or exhausted accounts, and missing setup into `ok`, `degraded` or `down`
