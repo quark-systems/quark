@@ -585,6 +585,9 @@ def image_policy(inst: Instance) -> None:
     run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "policy-controller", "policy-controller",
          "--repo", "https://sigstore.github.io/helm-charts", "--version", POLICY_CONTROLLER_CHART,
          "-n", "cosign-system", "--create-namespace", "--wait",
+         # The controller adds its own term to its webhooks' namespaceSelector, which then belongs to it: without this
+         # every upgrade after the first install stops on that conflict. It puts the term back by itself.
+         "--force-conflicts",
          # Pods whose images no policy names (other platform pods in the labelled namespaces) are only warned about.
          "--set-string", "webhook.configData.no-match-policy=warn"])  # fmt: skip
     registry = inst.out()["ecr_registry"]
