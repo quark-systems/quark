@@ -140,7 +140,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: env.PUSH == 'true'
         with:
-          name: digest-${{ matrix.image }}-${{ matrix.arch }}
+          name: digests-${{ matrix.image }}--${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/*
           if-no-files-found: error
           retention-days: 1
@@ -169,7 +169,7 @@ jobs:
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
-          pattern: digest-${{ matrix.image }}-*
+          pattern: digests-${{ matrix.image }}--* # "--": workspace-* would also match workspace-gateway-*
           path: ${{ runner.temp }}/digests
           merge-multiple: true
 
@@ -201,6 +201,8 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         working-directory: ${{ runner.temp }}/digests
         run: |
+          n=$(find . -maxdepth 1 -type f | wc -l)
+          [ "$n" -eq 2 ] || { echo "expected one digest per platform (2), found $n" >&2; exit 1; }
           tags=(-t "$IMAGE:sha-$SHA")
           if [ "$REF_TYPE" = tag ]; then tags+=(-t "$IMAGE:$REF_NAME"); fi
           if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = main ]; then tags+=(-t "$IMAGE:main"); fi
