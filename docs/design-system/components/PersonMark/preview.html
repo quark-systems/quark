@@ -1,0 +1,13 @@
+<!-- @dsCard group="Foundations" height=80 subtitle="GitHub avatar, initials fallback" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>PersonMark preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'flex', gap: '10px', alignItems: 'center' } },
+    h(Q.PersonMark, { name: 'Dana Okafor', size: 18 }), h(Q.PersonMark, { name: 'Dana Okafor' }), h(Q.PersonMark, { name: 'Sam Rivera', size: 40 })));
+</script>
+</body>
+</html>

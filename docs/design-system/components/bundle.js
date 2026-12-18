@@ -600,7 +600,16 @@
     cloud: 'M4.75 12.5a3 3 0 0 1-.4-5.97A4 4 0 0 1 12 6.1a3.2 3.2 0 0 1-.25 6.4z',
     // Instance admin: the Quark Cloud Platform scope and its Overview
     server: 'M2.5 2.5h11v4.5h-11zM2.5 9h11v4.5h-11zM5 4.75h.01M5 11.25h.01',
-    pulse: 'M1.75 8h3l1.75-4 3 8 1.75-4h3'
+    pulse: 'M1.75 8h3l1.75-4 3 8 1.75-4h3',
+    home: 'M2.5 7.5 8 2.75l5.5 4.75v6H10v-4H6v4H2.5z',
+    people: 'M6 7.5a2.25 2.25 0 1 0 0-4.5 2.25 2.25 0 0 0 0 4.5zM1.75 13c.3-2.1 2-3.25 4.25-3.25s3.95 1.15 4.25 3.25M10.75 7.25a1.9 1.9 0 0 0 0-3.8M12.25 9.9c1.2.4 1.85 1.4 2 3.1',
+    usage: 'M3 13.25V8.5M8 13.25V2.75M13 13.25V6',
+    settings: 'M2.5 4.5h6M11.5 4.5h2M10 3v3M2.5 11.5h2M7.5 11.5h6M6 10v3',
+    open: 'M9.5 2.5h4v4M13.5 2.5 8 8M11.5 9.5v4h-9v-9h4',
+    lock: 'M4 7.25h8v6.25H4zM5.75 7.25V5.5a2.25 2.25 0 0 1 4.5 0v1.75',
+    more: 'M3.5 8h.01M8 8h.01M12.5 8h.01',
+    computer: 'M2 3h12v7.5H2zM6 13.5h4M8 10.5v3',
+    window: 'M2 3h12v10H2zM2 5.75h12M3.75 4.4h.01M5.25 4.4h.01'
   };
   var ICON_NAMES = Object.keys(ICON_PATHS);
   function Icon(p) {
@@ -1247,6 +1256,17 @@
     if (p.org === undefined) return h('span', { className: cx('qs-scopemark qs-scopemark-platform', p.className), style: st, 'aria-hidden': 'true' }, h(Icon, { name: 'server', size: Math.round(size * 0.55) }));
     return h('span', { className: cx('qs-scopemark', p.className), style: st, 'aria-hidden': 'true' }, initialsOf(p.org));
   }
+  // A person's round mark: their GitHub avatar wherever their full name appears; initials only while it loads or if it fails.
+  function PersonMark(p) {
+    var size = p.size || 24, px = size * 2, src = null;
+    if (p.avatarUrl) { try { var u = new URL(p.avatarUrl); u.searchParams.set('s', String(px)); src = u.toString(); } catch (e) { src = null; } }
+    else if (p.login) src = 'https://github.com/' + encodeURIComponent(String(p.login).replace(/^@/, '')) + '.png?size=' + px;
+    var st = window.React.useState('loading'), state = src ? st[0] : 'none';
+    return h('span', { className: cx('qs-personmark', 'qs-personmark-' + size, p.className), role: p.label ? 'img' : undefined, 'aria-label': p.label, 'aria-hidden': p.label ? undefined : 'true' },
+      state !== 'loaded' ? initialsOf(p.name) : null,
+      src && state !== 'failed' ? h('img', { src: src, alt: '', width: size, height: size, draggable: false, loading: 'lazy', referrerPolicy: 'no-referrer',
+        onLoad: function () { st[1]('loaded'); }, onError: function () { st[1]('failed'); }, style: state === 'loaded' ? null : { opacity: 0 } }) : null);
+  }
   function ScopeStrip(p) {
     return h('div', { className: 'qs-scopestrip', role: 'note' }, h(ScopeMark, { size: 18 }),
       h('span', null, h('strong', null, 'Instance admin.'), ' ',
@@ -1319,7 +1339,7 @@
     Highlight: Highlight, SearchBox: SearchBox, SectionNav: SectionNav, SettingGroup: SettingGroup, SettingRow: SettingRow,
     Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor,
     QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES,
-    StatTile: StatTile, Meter: Meter, meterLevel: meterLevel, Menu: Menu, ScopeMark: ScopeMark, ScopeStrip: ScopeStrip, AlarmRow: AlarmRow,
+    StatTile: StatTile, Meter: Meter, meterLevel: meterLevel, Menu: Menu, ScopeMark: ScopeMark, ScopeStrip: ScopeStrip, PersonMark: PersonMark, AlarmRow: AlarmRow,
     StackBar: StackBar, GroupChip: GroupChip, GROUP_FILL: GROUP_FILL, NodeCard: NodeCard, TreeCell: TreeCell, LineChart: LineChart
   });
 })();

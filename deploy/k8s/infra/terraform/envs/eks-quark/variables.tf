@@ -147,7 +147,7 @@ variable "agents_default_aws_region" {
 }
 
 variable "quark_cloud_sign_in" {
-  description = "Who may sign in to Quark Cloud: open (any GitHub account) or allowlist (quark_cloud_admins, the people they add, and pending org invitations). Read by scripts/eks.py."
+  description = "Who may sign in to Quark Cloud at first start: open (any GitHub account) or allowlist (quark_cloud_admins, the people they add, and pending org invitations). After that its admins change the rule on the console's Access page; this only seeds it. Read by scripts/eks.py."
   type        = string
   default     = "open"
   validation {

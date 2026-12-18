@@ -85,5 +85,6 @@ Settings › Connections. `scripts/eks.py deploy` passes both to Quark Cloud; no
 
 Who may sign in: `quark_cloud_sign_in = "open"` (the default) lets any GitHub account in. `"allowlist"` lets in only
 the deployment admins in `quark_cloud_admins` (comma-separated numeric GitHub user ids), the people they add on the
-console's Sign-in page, and anyone with a pending org invitation. Removing someone ends their sign-ins. Changing either
-needs only `scripts/eks.py deploy`.
+console's Access page, and anyone with a pending org invitation. Removing someone ends their sign-ins. The rule only
+seeds the first start: after that an instance admin switches it on the Access page, with no deploy. Changing the
+admins needs only `scripts/eks.py deploy`.

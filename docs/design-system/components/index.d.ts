@@ -308,9 +308,10 @@ export interface DrawerProps {
 
 /** One of the 16px stroke glyphs. Same set as the app's ui/Icon.tsx. */
 export type IconName = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file' | 'pin' | 'download' | 'expand' | 'collapse' | 'compare'
-  | 'comment' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
+  | 'comment' | 'side-chat' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
   | 'decision' | 'worker' | 'pull-request' | 'id-card' | 'repository' | 'compass' | 'fork' | 'shield-check' | 'bell'
-  | 'arrow-up' | 'arrow-down' | 'cloud';
+  | 'arrow-up' | 'chevron-right' | 'chevron-down' | 'check' | 'arrow-down' | 'cloud' | 'server' | 'pulse'
+  | 'home' | 'people' | 'usage' | 'settings' | 'open' | 'lock' | 'more' | 'computer' | 'window';
 
 export interface IconProps {
   name: IconName;
@@ -715,6 +716,20 @@ export declare function Menu(p: MenuProps): JSX.Element;
 export interface ScopeMarkProps { /** The org's name; leave out for the Quark Cloud Platform. */ org?: string; size?: number; className?: string }
 export declare function ScopeMark(p: ScopeMarkProps): JSX.Element;
 export interface ScopeStripProps { /** This Quark Cloud's address. */ host?: string; children?: ReactNode }
+export interface PersonMarkProps {
+  /** Their full name, or their username when that is all there is. */
+  name: string;
+  /** Their GitHub username. */
+  login?: string | null;
+  /** The avatar_url GitHub gave at sign-in; used before the username. */
+  avatarUrl?: string | null;
+  size?: 18 | 24 | 40;
+  /** Names the mark when no name stands beside it. Left out, the mark is decoration. */
+  label?: string;
+  className?: string;
+}
+/** A person's GitHub avatar wherever their full name appears; initials only while it loads or if it fails. */
+export declare function PersonMark(p: PersonMarkProps): JSX.Element;
 export declare function ScopeStrip(p: ScopeStripProps): JSX.Element;
 export type AlarmState = 'needs' | 'busy' | 'warn' | 'done';
 export interface AlarmRowProps { state: AlarmState; label?: string; title: string; where?: ReactNode; note?: ReactNode; since?: string; selected?: boolean; onOpen?: () => void }

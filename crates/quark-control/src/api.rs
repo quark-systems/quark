@@ -63,9 +63,18 @@ pub fn router(app: Arc<App>) -> Router {
         // A signed-in person (session token).
         .route("/v1/me", get(me))
         .route("/v1/sign-in", get(sign_in_list))
+        .route("/v1/sign-in/rule", put(sign_in_rule))
         .route("/v1/sign-in/people", post(sign_in_add))
         .route("/v1/sign-in/people/{github_id}", delete(sign_in_remove))
         .route("/v1/releases", get(crate::releases::list))
+        // The instance admin's fleet view (deployment admins).
+        .route("/v1/instance/fleet", get(crate::instance::fleet))
+        .route("/v1/instance/alarms", get(crate::instance::alarms_now))
+        .route("/v1/instance/history", get(crate::instance::history))
+        .route(
+            "/v1/instance/alarms/{id}/snooze",
+            put(crate::instance::snooze).delete(crate::instance::snooze),
+        )
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
@@ -787,13 +796,13 @@ async fn me(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Va
     let orgs = app.db.orgs_of(&who.sub).await?;
     let deployment_admin = crate::sign_in::is_admin(&app, &who.sub).await?;
     Ok(Json(
-        json!({"user": user, "orgs": orgs, "deployment_admin": deployment_admin, "sign_in": app.sign_in.mode()}),
+        json!({"user": user, "orgs": orgs, "deployment_admin": deployment_admin, "sign_in": crate::sign_in::mode(&app).await?}),
     ))
 }
 
 // ---- who may sign in (deployment admins) ----------------------------------
 
-async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
+pub(crate) async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
     let who = session(app, headers)?;
     if !crate::sign_in::is_admin(app, &who.sub).await? {
         return Err(ApiError::forbidden());
@@ -805,10 +814,34 @@ async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<C
 async fn sign_in_list(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
     require_deployment_admin(&app, &headers).await?;
     Ok(Json(json!({
-        "mode": app.sign_in.mode(),
+        "mode": crate::sign_in::mode(&app).await?,
         "admins": app.sign_in.admins,
         "people": app.db.sign_in_allowlist().await?,
     })))
+}
+
+#[derive(Deserialize)]
+struct SignInRule {
+    mode: String,
+}
+
+/// Changes who may sign in, at once and with no redeploy: `open` (anyone
+/// with a GitHub account) or `allowlist`. People already signed in keep
+/// their access only while the rule lets them in.
+async fn sign_in_rule(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<SignInRule>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let mode = match r.mode.as_str() {
+        "open" | "allowlist" => r.mode.as_str(),
+        _ => return Err(ApiError::bad("mode is open or allowlist")),
+    };
+    app.db
+        .set_instance_setting(crate::sign_in::RULE, mode, &who.sub)
+        .await?;
+    Ok(Json(json!({ "mode": mode })))
 }
 
 #[derive(Deserialize)]

@@ -12,8 +12,8 @@ describe("sign-in page", () => {
     expect(viaLine({ via: "admin", added_by: "Matt" })).toBe("Added by Matt");
   });
   it("is only for deployment admins", () => {
-    expect(readRoute({ pathname: "/console/sign-in", search: "" }).page).toBe("sign-in");
-    expect(pageFor("sign-in", true, false)).toBe("home");
-    expect(pageFor("sign-in", false, true)).toBe("sign-in");
+    expect(readRoute({ pathname: "/console/sign-in", search: "" }).page).toBe("instance-access");
+    expect(pageFor("instance-access", true, false)).toBe("home");
+    expect(pageFor("instance-access", false, true)).toBe("instance-access");
   });
 });
