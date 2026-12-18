@@ -43,6 +43,21 @@ Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the rou
 - What no target takes is counted in `left_behind` and stays in the source Project. The source is not changed.
 - Importing records each link in `project_links`, by the ids the targets became, and `GET /v1/projects/{id}/links` lists a Project's links in both directions. Each target of a split gets a new id that is the same every time that bundle is imported. A target with no repos that brings a Project repo, such as a program office, is provisioned so it gets a workspace and a coordinator.
 
+### Preflight
+
+The export's manifest and the import's report carry `checks`, each `warn` (worth knowing) or `block` (the target is not imported until it is fixed). On export:
+
+- `repo_resolved`: a repo that is a local folder is replaced by its `origin`. `repo_local` (block) when it has none.
+- `memory_host_bound`: a memory that mentions a home folder path, the local host, the Keychain, 1Password, a passkey or a cache stays in the source Project unless a target names it.
+- `workers_running`: workers still at work; a move waits for them to reach review or be cancelled.
+
+On import (also in a preview):
+
+- `repo_local` (block): the bundle still names a folder on another machine.
+- `no_agent` (block): no agent is set up here.
+- `coordinator_switched`: the coordinator's agent is not set up here, so it runs on the first one that is.
+- `dispatch_rebuilt`: `dispatch.yaml` named agents that are not set up here. Once the Project is ready its rules are refilled from this Quark's agents, the coordinator's first (the same fill as the default rules), and committed to the Project repo. The report's `dispatch` says whether it changed.
+
 ### Importing a bundle
 
 `POST /v1/imports/project` takes the bundle as its body (`application/gzip`, at most 4 GiB) and makes each target a Project (`crates/quarkd/src/api/project_import.rs`). The CLI is `quarkd import project <bundle> [--dry-run] [--wait-secs N]`. A Quark Cluster's gateway routes by Project id, so it also serves `POST /v1/projects/{id}/import`, which takes only a one-target bundle of Project `id`.

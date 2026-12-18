@@ -47,6 +47,32 @@ pub struct BundleManifest {
     /// What a split assigned to no target: it stays in the source Project.
     #[serde(default)]
     pub left_behind: BundleCounts,
+    /// What the export found that a move should know about.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<PreflightCheck>,
+}
+
+/// Something a move or import should know about before it goes ahead.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PreflightCheck {
+    pub level: CheckLevel,
+    /// What kind of finding: `repo_resolved`, `repo_local`,
+    /// `memory_host_bound`, `workers_running`, `coordinator_switched`,
+    /// `dispatch_rebuilt` or `no_agent`.
+    pub code: String,
+    /// The target directory it is about, when it is about one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckLevel {
+    /// Worth knowing; the import goes ahead.
+    Warn,
+    /// Stops the target from being imported until it is fixed.
+    Block,
 }
 
 /// A dependency between two issues that a split put in different Projects:
@@ -198,6 +224,16 @@ pub struct ImportedTarget {
     pub decisions: ImportCount,
     pub memory_proposals: ImportCount,
     pub lfs_objects: usize,
+    /// Whether `dispatch.yaml` was rebuilt for the agents here.
+    #[serde(default = "not_imported")]
+    pub dispatch: ImportOutcome,
+    /// What preflight found for this target.
+    #[serde(default)]
+    pub checks: Vec<PreflightCheck>,
+}
+
+fn not_imported() -> ImportOutcome {
+    ImportOutcome::NotImported
 }
 
 /// A dependency between issues in two Projects: `issue_id` in `project_id`

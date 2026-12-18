@@ -12946,6 +12946,13 @@
           "targets"
         ],
         "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightCheck"
+            },
+            "description": "What the export found that a move should know about."
+          },
           "exported_at": {
             "type": "string",
             "description": "When the bundle was written (RFC 3339 UTC)."
@@ -13190,6 +13197,13 @@
             "$ref": "#/components/schemas/CheckStatus"
           }
         }
+      },
+      "CheckLevel": {
+        "type": "string",
+        "enum": [
+          "warn",
+          "block"
+        ]
       },
       "CheckStatus": {
         "type": "string",
@@ -17063,6 +17077,13 @@
           "lfs_objects"
         ],
         "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightCheck"
+            },
+            "description": "What preflight found for this target."
+          },
           "decisions": {
             "$ref": "#/components/schemas/ImportCount"
           },
@@ -17072,6 +17093,10 @@
               "null"
             ],
             "description": "Why, when `pending` or `not_imported`."
+          },
+          "dispatch": {
+            "$ref": "#/components/schemas/ImportOutcome",
+            "description": "Whether `dispatch.yaml` was rebuilt for the agents here."
           },
           "issues": {
             "$ref": "#/components/schemas/ImportCount"
@@ -19302,6 +19327,34 @@
           "group_by_collection": {
             "type": "boolean",
             "description": "Whether the left list groups projects under their collections.\nOff shows every project flat, whatever the collections say."
+          }
+        }
+      },
+      "PreflightCheck": {
+        "type": "object",
+        "description": "Something a move or import should know about before it goes ahead.",
+        "required": [
+          "level",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `coordinator_switched`,\n`dispatch_rebuilt` or `no_agent`."
+          },
+          "level": {
+            "$ref": "#/components/schemas/CheckLevel"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target directory it is about, when it is about one."
           }
         }
       },

@@ -791,3 +791,129 @@ async fn a_project_splits_into_two() {
     assert_eq!(again["targets"][0]["project"], "existing");
     assert_eq!(again["links"]["present"], 2, "{again}");
 }
+
+/// `bytes` with target file `rel` changed by `edit` and the manifest's
+/// hash for it brought up to date.
+fn rewrite(bytes: &[u8], rel: &str, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut files = unpack(bytes);
+    let mut manifest: BundleManifest = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    let dir = manifest.targets[0].dir.clone();
+    let key = format!("targets/{dir}/{rel}");
+    let mut v: Value = serde_json::from_slice(&files[&key]).unwrap();
+    edit(&mut v);
+    let body = serde_json::to_vec_pretty(&v).unwrap();
+    manifest.targets[0].files.insert(rel.into(), sha256(&body));
+    files.insert(key, body);
+    files.insert(
+        "manifest.json".into(),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    );
+    pack(&files)
+}
+
+#[tokio::test]
+async fn preflight_switches_agents_and_blocks_local_folders() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let (_, bytes) = raw(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export"),
+        None,
+    )
+    .await;
+
+    // A coordinator agent this Quark lacks runs on one it has.
+    let foreign = rewrite(&bytes, "project.json", |p| {
+        p["agent_config"] = json!({"harness": "not-set-up-here"});
+    });
+    let to = harness();
+    let (status, preview) =
+        post_bundle(&to.app, "/v1/imports/project?dry_run=true", foreign.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let checks = preview["targets"][0]["checks"].to_string();
+    assert!(checks.contains("coordinator_switched"), "{preview}");
+    let (_, report) = post_bundle(&to.app, "/v1/imports/project?wait_secs=60", foreign).await;
+    assert_eq!(report["targets"][0]["outcome"], "imported", "{report}");
+    assert_ne!(report["targets"][0]["dispatch"], "not_imported", "{report}");
+    let harness_here = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .agent_config
+        .unwrap()
+        .harness;
+    assert_ne!(harness_here, "not-set-up-here");
+    let bare = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    let dispatch = git_out(std::path::Path::new(&bare), &["show", "main:dispatch.yaml"]);
+    assert!(!dispatch.contains("not-set-up-here"), "{dispatch}");
+
+    // A repo that is a folder on the other machine blocks the target.
+    let local = rewrite(&bytes, "project.json", |p| {
+        p["repos"] = json!([{"url": "/Users/someone/src/tempo-api", "name": "tempo-api"}]);
+    });
+    let third = harness();
+    let (status, report) = post_bundle(&third.app, "/v1/imports/project", local).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["targets"][0]["outcome"], "not_imported", "{report}");
+    assert!(report["targets"][0]["checks"]
+        .to_string()
+        .contains("repo_local"));
+    assert!(third.store.list_projects().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn memories_about_this_machine_stay_behind() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let from = harness();
+    let pid = ready_project(&from).await;
+    beads_ready(&from, &pid).await;
+    let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+    for (key, text) in [
+        ("dev3", "Deploy with the script in ~/.cache/dev3."),
+        ("naming", "Branches are team-name-topic."),
+    ] {
+        let out = std::process::Command::new(bd())
+            .args(["remember", "--key", key, "--", text])
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (_, m) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        None,
+    )
+    .await;
+    let m: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(m.targets[0].counts.memories, 1);
+    assert_eq!(m.left_behind.memories, 1);
+    assert!(m
+        .checks
+        .iter()
+        .any(|c| c.code == "memory_host_bound" && c.message.contains("dev3")));
+    // Naming it moves it anyway.
+    let (_, m) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "All", "rest": true, "memories": ["dev3"]}]})),
+    )
+    .await;
+    assert_eq!(m["targets"][0]["counts"]["memories"], 2, "{m}");
+}
