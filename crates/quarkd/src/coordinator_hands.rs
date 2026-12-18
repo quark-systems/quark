@@ -652,7 +652,7 @@ fn started(s: &TaskStart) -> String {
             format!("Queued {t}: {reason}. It starts when a host has room.")
         }
         StartOutcome::Escalated { reason } => format!(
-            "Created {t}, but dispatch left its agent to you: {reason}. Pick with choose_profile for task {t}."
+            "Created {t}, but dispatch left its agent to you: {reason}. Match it to a rule with choose_profile for task {t}."
         ),
     }
 }
@@ -1012,14 +1012,25 @@ impl Hands for EngineHands {
                 }
                 Ok(out)
             }
-            ToolCall::ChooseProfile { task, agent, rule } => {
+            ToolCall::ChooseProfile {
+                task,
+                agent,
+                rule,
+                candidate,
+                ..
+            } => {
                 let start = match (agent, rule) {
                     (Some(agent), _) => {
                         self.engine
                             .choose_profile(&ws, task.as_str(), &agent_config(agent))
                             .await
                     }
-                    (None, Some(rule)) => self.engine.choose_rule(&ws, task.as_str(), rule).await,
+                    (None, Some(rule)) => {
+                        let candidate = candidate.map(|n| n as usize);
+                        self.engine
+                            .choose_rule(&ws, task.as_str(), rule, candidate)
+                            .await
+                    }
                     (None, None) => {
                         return Err(CoreError::Invalid("give `rule` or `agent`".into()))
                     }
@@ -1823,6 +1834,8 @@ mod tests {
                 effort: Some("high".into()),
             }),
             rule: None,
+            candidate: None,
+            user_named: true,
         };
         let out = hands.run(&p, &choose).await.unwrap();
         assert_eq!(out, "Started stub-1 on codex gpt-5.5 at high effort.");
@@ -1841,12 +1854,28 @@ mod tests {
             task: TaskId::from("stub-1"),
             agent: None,
             rule: Some("rule_1".into()),
+            candidate: None,
+            user_named: false,
         };
         let out = hands.run(&p, &by_rule).await.unwrap();
         assert_eq!(out, "Started stub-1 on stub-rule_1.");
         assert!(matches!(
             &engine.writes()[2],
-            StubWrite::ChooseRule { task_id, rule } if task_id == "stub-1" && rule == "rule_1"
+            StubWrite::ChooseRule { task_id, rule, candidate: None } if task_id == "stub-1" && rule == "rule_1"
+        ));
+
+        // Or one of that rule's own candidates.
+        let by_candidate = ToolCall::ChooseProfile {
+            task: TaskId::from("stub-1"),
+            agent: None,
+            rule: Some("Complex".into()),
+            candidate: Some(2),
+            user_named: false,
+        };
+        hands.run(&p, &by_candidate).await.unwrap();
+        assert!(matches!(
+            &engine.writes()[3],
+            StubWrite::ChooseRule { rule, candidate: Some(2), .. } if rule == "Complex"
         ));
 
         // An engine without dispatch refuses.

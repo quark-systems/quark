@@ -506,6 +506,8 @@ async fn an_escalation_a_tool_already_reported_does_not_wake() {
         task: TaskId::from("t7"),
         agent: None,
         rule: Some("rule_1".into()),
+        candidate: None,
+        user_named: false,
     };
     c.call(&p(), pick).await.unwrap();
     let report = c.tick(now()).await.unwrap();

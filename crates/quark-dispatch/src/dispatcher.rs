@@ -538,6 +538,45 @@ impl Dispatcher {
         self.apply(&mut s, &key, resolution).await
     }
 
+    /// The coordinator's pick of one of a rule's own candidates for an
+    /// escalated task: candidate `n` (1-based, in the rule's order) of rule
+    /// `rule` (`rule_N`, a rule's name, or `default`), taken as it is
+    /// without judging its quota again. For a rule whose candidate dispatch
+    /// could not judge (unverifiable quota) or that needs approval.
+    pub async fn choose_candidate(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        rule: &str,
+        n: usize,
+    ) -> Result<Stage> {
+        let config = self
+            .parts
+            .configs
+            .config(project)
+            .await
+            .map_err(|e| CoreError::Invalid(format!("dispatch rules: {e}")))?;
+        let Some(profiles) = config.profiles_of(rule) else {
+            return Err(unknown_rule(rule, &config));
+        };
+        let Some(profile) = n.checked_sub(1).and_then(|i| profiles.get(i)) else {
+            let listed: Vec<String> = profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| format!("{} {}", i + 1, p.label()))
+                .collect();
+            return Err(CoreError::Invalid(format!(
+                "{rule} has no candidate {n}; its candidates are {}",
+                if listed.is_empty() {
+                    "none".to_string()
+                } else {
+                    listed.join(", ")
+                }
+            )));
+        };
+        self.choose(project, task, profile.clone()).await
+    }
+
     /// `rule` resolved under `config`, with a fresh quota reading.
     async fn resolve_rule(&self, config: &DispatchConfig, rule: &str) -> Resolution {
         let providers = resolve::providers(config, &self.parts.families);
@@ -628,24 +667,10 @@ impl Dispatcher {
                     .await
             }
             _ => {
-                let reason = match resolution.status {
-                    Status::Off => match &resolution.reason {
-                        Some(rules) => format!(
-                            "no classifier is configured, so match the task to one of the \
-                             Project's dispatch rules and pass its id to choose_profile as \
-                             `rule`; {rules}"
-                        ),
-                        None => "no classifier is configured; the coordinator picks".into(),
-                    },
-                    st => format!(
-                        "dispatch resolution is {}: {}",
-                        st.as_str(),
-                        resolution
-                            .reason
-                            .as_deref()
-                            .unwrap_or("no profile selected")
-                    ),
-                };
+                // The rules as they are now, so the coordinator matches the
+                // task against them and not against rules it remembers.
+                let config = self.parts.configs.config(project).await.ok();
+                let reason = escalation_reason(&resolution, config.as_ref());
                 self.escalate(s, key, reason).await
             }
         }
@@ -1016,6 +1041,89 @@ impl Dispatcher {
             }
         }
     }
+}
+
+/// What the coordinator is told when dispatch could not pick an agent:
+/// why, then the Project's rules as they are now (`config`, read when the
+/// task escalated), the classifier's leaning when it answered, and the
+/// candidates of the rule it matched with their quota verdicts. Without
+/// these the coordinator picked from rules and agents it remembered.
+pub fn escalation_reason(resolution: &Resolution, config: Option<&DispatchConfig>) -> String {
+    let why = match resolution.status {
+        Status::Off => "no classifier is configured".to_string(),
+        st => format!(
+            "dispatch resolution is {}: {}",
+            st.as_str(),
+            resolution
+                .reason
+                .as_deref()
+                .unwrap_or("no profile selected")
+        ),
+    };
+    let Some(config) = config else {
+        return format!(
+            "{why}; the Project's dispatch rules could not be read, so call fleet or \
+             try choose_profile with `rule` again"
+        );
+    };
+    let mut out = format!(
+        "{why}. Match the task to one of the Project's dispatch rules as they are now (they \
+         may have changed since an earlier task) and pass it to choose_profile as `rule`: {}.",
+        config.menu()
+    );
+    if let Some(answer) = &resolution.answer {
+        let mut leaning: Vec<(&String, &f64)> = answer.probabilities.iter().collect();
+        leaning.sort_by(|a, b| b.1.total_cmp(a.1));
+        let shown: Vec<String> = if leaning.is_empty() {
+            vec![format!(
+                "{} {:.2}",
+                config.rule_label(&answer.choice),
+                answer.confidence
+            )]
+        } else {
+            leaning
+                .iter()
+                .take(3)
+                .map(|(id, p)| format!("{} {p:.2}", config.rule_label(id)))
+                .collect()
+        };
+        out.push_str(&format!(" The classifier leaned to {}.", shown.join(", ")));
+    }
+    // A matched rule whose candidates could not be judged (unverifiable
+    // quota, approval): show them, so the coordinator can take one.
+    let matched = resolution
+        .rule
+        .as_deref()
+        .filter(|_| resolution.status == Status::Escalate);
+    if let Some(rule) = matched {
+        if let Some(profiles) = config.profiles_of(rule).filter(|p| !p.is_empty()) {
+            let listed: Vec<String> = profiles
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let effort = p
+                        .effort
+                        .as_deref()
+                        .map(|e| format!(" effort {e}"))
+                        .unwrap_or_default();
+                    let verdict = resolution
+                        .candidates
+                        .iter()
+                        .find(|c| &c.profile == p)
+                        .map(|c| format!(" ({})", c.verdict.reason()))
+                        .unwrap_or_default();
+                    format!("{} {}{effort}{verdict}", i + 1, p.label())
+                })
+                .collect();
+            out.push_str(&format!(
+                " {}'s candidates, in its order: {}. To take one of them, give choose_profile \
+                 `rule` and `candidate` (its number).",
+                config.rule_label(rule),
+                listed.join("; ")
+            ));
+        }
+    }
+    out
 }
 
 /// The refusal for a rule the Project's rules do not have, listing those
