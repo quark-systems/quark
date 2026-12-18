@@ -10,6 +10,12 @@ page lists every merged pull request.
 
 ### Added
 
+- System health: the app and the coordinator can now tell why work isn't happening. `GET /v1/system-health` folds
+  worker hosts (down, being repaired, or past repair), workers waiting for room or blocked, workers that failed to
+  start in the last 15 minutes, signed-out or exhausted accounts, and missing setup into `ok`, `degraded` or `down`
+  with a plain-words problem list. The status bar shows its light and opens the list; a banner shows while new
+  workers can't start, something waits on you, or Quark is repairing a host. The coordinator gets a `system_health`
+  tool, and `start_task` says when the Project's health is not ok.
 - Quark Cloud admins choose how runtimes move to a new release on the console's Updates page: by hand, while each
   runtime sleeps (it wakes on the newest release, nothing running stops), or in a weekly window set in their own time.
   `GET|PUT /v1/orgs/{org}/updates`; quark-control upgrades due runtimes every five minutes.

@@ -1,0 +1,940 @@
+//! System health: whether Quark can do work right now, in plain words.
+//!
+//! `GET /v1/system-health` (the app's health light, banner and notices) and
+//! the coordinator's `system_health` tool read one [`SystemHealth`]. It
+//! folds what quarkd already knows into a short list of [`HealthCheck`]s:
+//!
+//! - **Worker hosts** (`host.change` in the event log): a host that went
+//!   offline and is being repaired, one Quark could not repair, and whether
+//!   any host is left to start workers on.
+//! - **Workers**: workers waiting long for room to start, and workers
+//!   blocked until a person acts (a refused sign-in, for one).
+//! - **Starting workers**: `dispatch.spawn_failed` in the last
+//!   [`RECENT`].
+//! - **Accounts**: an enabled account that is signed out or out of quota.
+//! - **This machine**: a required setup check that is missing (the same
+//!   checks as Setup and `quarkd doctor`) and low disk, read at most every
+//!   [`SETUP_EVERY`].
+//!
+//! Hosts are plumbing, so a check says what it means for the person's
+//! workers first; host names are only in `detail`. Nothing here acts: the
+//! host doctor in [`crate::worker_hosts`] repairs hosts on its own.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Instant;
+
+use quark_systems::{Account, AuthState, HostHealthStatus, HostView, QuotaState, Task, TaskState};
+use rusqlite::{Connection, OpenFlags};
+use serde::Serialize;
+use time::format_description::well_known::Rfc3339;
+use time::{Duration, OffsetDateTime};
+use utoipa::ToSchema;
+
+use crate::harness::HarnessRegistry;
+use crate::setup::{self, CheckOptions, CheckStatus, SetupReport};
+
+/// Start failures this recent count.
+pub const RECENT: Duration = Duration::minutes(15);
+/// A worker queued this long is waiting for room.
+pub const QUEUED_LONG: Duration = Duration::minutes(5);
+/// How often the setup checks (which run programs) are read again.
+pub const SETUP_EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// Remaining quota at or under which an account counts as out.
+const QUOTA_OUT: f64 = 5.0;
+/// Most failure reasons one check quotes.
+const REASONS: usize = 3;
+
+/// How a check stands, worst last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Ok,
+    /// Something is off but works, or may sort itself out: worth a look.
+    Watching,
+    /// Quark is repairing it on its own; nothing to do.
+    Repairing,
+    /// It stays broken until a person acts.
+    NeedsYou,
+}
+
+/// The whole system, in one word.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthLevel {
+    Ok,
+    /// Some work is slow or waits; most of it goes on.
+    Degraded,
+    /// New workers can't start.
+    Down,
+}
+
+/// What a person can do about a check.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct HealthAction {
+    /// The button's words: "Open Accounts".
+    pub label: String,
+    /// Where it goes in the app: `accounts`, `hosts`, `setup`, or
+    /// `project:<id>`.
+    pub target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct HealthCheck {
+    /// Stable while the trouble is the same, e.g. `hosts.repairing`,
+    /// `account.acc_1`: the app tells a person once per id.
+    pub id: String,
+    /// `workers`, `worker_hosts`, `accounts` or `machine`.
+    pub area: String,
+    pub state: HealthState,
+    /// New workers can't start while this lasts.
+    pub blocks_work: bool,
+    /// What it means for the person's work, one sentence.
+    pub title: String,
+    /// What Quark is doing about it and what, if anything, to do.
+    pub summary: String,
+    /// The technical detail: host names, reasons, the failing check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Since when (RFC 3339 UTC), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since: Option<String>,
+    /// The Projects it touches; empty for all.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub projects: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<HealthAction>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct SystemHealth {
+    pub level: HealthLevel,
+    /// One sentence for the status bar and the banner.
+    pub headline: String,
+    /// Only what is not ok, worst first.
+    pub checks: Vec<HealthCheck>,
+    /// When this was read (RFC 3339 UTC).
+    pub checked_at: String,
+}
+
+impl SystemHealth {
+    /// Only the checks that touch `project` (or every Project).
+    pub fn for_project(mut self, project: &str) -> Self {
+        self.checks
+            .retain(|c| c.projects.is_empty() || c.projects.iter().any(|p| p == project));
+        let checked_at = self.checked_at.clone();
+        let mut h = fold_checks(self.checks, &checked_at);
+        h.checked_at = checked_at;
+        h
+    }
+
+    /// The report as the coordinator reads it.
+    pub fn render(&self) -> String {
+        let mut out = match self.level {
+            HealthLevel::Ok => return "System health: ok. Quark can start and run workers.".into(),
+            HealthLevel::Degraded => format!("System health: degraded. {}", self.headline),
+            HealthLevel::Down => format!("System health: down. {}", self.headline),
+        };
+        for c in &self.checks {
+            out.push_str(&format!(
+                "\n- [{}] {} {}",
+                state_word(c.state),
+                c.title,
+                c.summary
+            ));
+            if let Some(d) = &c.detail {
+                out.push_str(&format!(" ({d})"));
+            }
+            if let Some(s) = &c.since {
+                out.push_str(&format!(" Since {s}."));
+            }
+        }
+        out.push_str(
+            "\nTell the user in plain words what this means for their work and whether they need \
+             to do anything; Quark repairs what is marked repairing on its own. Name what is \
+             wrong, not host names.",
+        );
+        if self.level == HealthLevel::Down {
+            out.push_str(
+                " New workers can't start now: don't keep retrying start_task; tell the user the \
+                 work will start once this clears.",
+            );
+        }
+        out
+    }
+}
+
+fn state_word(s: HealthState) -> &'static str {
+    match s {
+        HealthState::Ok => "ok",
+        HealthState::Watching => "watching",
+        HealthState::Repairing => "repairing",
+        HealthState::NeedsYou => "needs you",
+    }
+}
+
+/// What [`fold`] reads.
+#[derive(Debug, Default)]
+pub struct Inputs {
+    pub now: Option<OffsetDateTime>,
+    pub hosts: Vec<HostView>,
+    /// Every task in live Projects, with its Project's name.
+    pub tasks: Vec<(Task, String)>,
+    pub accounts: Vec<Account>,
+    /// Start failures in the last [`RECENT`]: when, and why.
+    pub spawn_failures: Vec<(String, String)>,
+    pub setup: Option<SetupReport>,
+    /// A Quark Cluster: host trouble is for the person who runs it.
+    pub hosted: bool,
+}
+
+fn parse(ts: &str) -> Option<OffsetDateTime> {
+    OffsetDateTime::parse(ts, &Rfc3339).ok()
+}
+
+fn fmt(t: OffsetDateTime) -> String {
+    t.format(&Rfc3339).unwrap_or_default()
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Fold what quarkd knows into the report.
+pub fn fold(i: Inputs) -> SystemHealth {
+    let now = i.now.unwrap_or_else(OffsetDateTime::now_utc);
+    let mut checks = Vec::new();
+    hosts(&i, &mut checks);
+    workers(&i, now, &mut checks);
+    starts(&i, &mut checks);
+    accounts(&i, &mut checks);
+    machine(&i, &mut checks);
+    fold_checks(checks, &fmt(now))
+}
+
+fn fold_checks(mut checks: Vec<HealthCheck>, checked_at: &str) -> SystemHealth {
+    checks.sort_by(|a, b| {
+        (b.blocks_work, b.state)
+            .cmp(&(a.blocks_work, a.state))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let level = if checks.iter().any(|c| c.blocks_work) {
+        HealthLevel::Down
+    } else if checks.is_empty() {
+        HealthLevel::Ok
+    } else {
+        HealthLevel::Degraded
+    };
+    let headline = match checks.first() {
+        None => "Everything is working.".to_string(),
+        Some(c) if checks.len() == 1 => c.title.clone(),
+        Some(c) => format!(
+            "{} ({})",
+            c.title.trim_end_matches('.'),
+            plural(checks.len() - 1, "other problem", "other problems")
+        ),
+    };
+    SystemHealth {
+        level,
+        headline,
+        checks,
+        checked_at: checked_at.into(),
+    }
+}
+
+/// How the host doctor's reason reads (`worker_hosts::repair`).
+fn gave_up(reason: &str) -> bool {
+    reason.starts_with("Quark could not repair")
+}
+
+fn hosts(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    // A host with no worker cap of its own and no runtime name is still a
+    // host; only health matters here.
+    let usable = |h: &&HostView| {
+        matches!(
+            h.health.status,
+            HostHealthStatus::Healthy | HostHealthStatus::Asleep
+        )
+    };
+    let down: Vec<&HostView> = i
+        .hosts
+        .iter()
+        .filter(|h| h.health.status == HostHealthStatus::Unreachable)
+        .collect();
+    let degraded: Vec<&HostView> = i
+        .hosts
+        .iter()
+        .filter(|h| h.health.status == HostHealthStatus::Degraded)
+        .collect();
+    let none_left = !i.hosts.is_empty() && !i.hosts.iter().any(|h| usable(&h));
+    let pinned = |hs: &[&HostView]| -> Vec<String> {
+        // Hosts any Project may use touch every Project.
+        if hs.iter().any(|h| h.pinned.is_empty()) {
+            return Vec::new();
+        }
+        let mut p: Vec<String> = hs
+            .iter()
+            .flat_map(|h| h.pinned.iter().map(|p| p.project_id.clone()))
+            .collect();
+        p.sort();
+        p.dedup();
+        p
+    };
+    let earliest = |hs: &[&HostView]| hs.iter().filter_map(|h| h.health.since.clone()).min();
+    let detail = |hs: &[&HostView]| {
+        hs.iter()
+            .map(|h| match &h.health.reason {
+                Some(r) if !r.is_empty() => format!("{}: {r}", h.name),
+                _ => h.name.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    let who = if i.hosted {
+        "the person who runs your Quark Cluster"
+    } else {
+        "whoever runs that worker host"
+    };
+    let (lost, repairing): (Vec<&HostView>, Vec<&HostView>) = down
+        .iter()
+        .partition(|h| h.health.reason.as_deref().is_some_and(gave_up));
+    if !lost.is_empty() {
+        out.push(HealthCheck {
+            id: "worker_hosts.lost".into(),
+            area: "worker_hosts".into(),
+            state: HealthState::NeedsYou,
+            blocks_work: none_left,
+            title: format!(
+                "{} could not be repaired.",
+                if lost.len() == 1 {
+                    "A worker host".to_string()
+                } else {
+                    format!("{} worker hosts", lost.len())
+                }
+            ),
+            summary: format!(
+                "Workers that ran there wait for it, and their work is kept. Ask {who} to look at it."
+            ),
+            detail: Some(detail(&lost)),
+            since: earliest(&lost),
+            projects: pinned(&lost),
+            action: Some(HealthAction {
+                label: "Open Hosts".into(),
+                target: "hosts".into(),
+            }),
+        });
+    }
+    if !repairing.is_empty() {
+        let title = if none_left && lost.is_empty() {
+            "New workers can't start: Quark is repairing the worker hosts.".to_string()
+        } else {
+            "Starting workers is slower than usual: Quark is repairing a worker host.".to_string()
+        };
+        out.push(HealthCheck {
+            id: "worker_hosts.repairing".into(),
+            area: "worker_hosts".into(),
+            state: HealthState::Repairing,
+            blocks_work: none_left && lost.is_empty(),
+            title,
+            summary: "Workers there pause and carry on from where they were when it is back. \
+                      Nothing to do."
+                .into(),
+            detail: Some(detail(&repairing)),
+            since: earliest(&repairing),
+            projects: pinned(&repairing),
+            action: None,
+        });
+    }
+    if !degraded.is_empty() {
+        out.push(HealthCheck {
+            id: "worker_hosts.degraded".into(),
+            area: "worker_hosts".into(),
+            state: HealthState::Watching,
+            blocks_work: false,
+            title: "A worker host is short of room, so fewer workers start there.".into(),
+            summary: "Quark places new workers elsewhere or waits for room.".into(),
+            detail: Some(detail(&degraded)),
+            since: earliest(&degraded),
+            projects: pinned(&degraded),
+            action: Some(HealthAction {
+                label: "Open Hosts".into(),
+                target: "hosts".into(),
+            }),
+        });
+    }
+}
+
+fn workers(i: &Inputs, now: OffsetDateTime, out: &mut Vec<HealthCheck>) {
+    let live = |t: &Task| t.cleared_at.is_none();
+    let waiting: Vec<&(Task, String)> = i
+        .tasks
+        .iter()
+        .filter(|(t, _)| live(t) && t.state == TaskState::Queued)
+        .filter(|(t, _)| parse(&t.updated_at).is_some_and(|u| now - u >= QUEUED_LONG))
+        .collect();
+    if !waiting.is_empty() {
+        let mut projects: Vec<String> = waiting.iter().map(|(t, _)| t.project_id.clone()).collect();
+        projects.sort();
+        projects.dedup();
+        out.push(HealthCheck {
+            id: "workers.waiting".into(),
+            area: "workers".into(),
+            state: HealthState::Watching,
+            blocks_work: false,
+            title: format!(
+                "Waiting for room to start {}.",
+                plural(waiting.len(), "worker", "workers")
+            ),
+            summary: "They start on their own as soon as a worker host has room.".into(),
+            detail: Some(
+                waiting
+                    .iter()
+                    .take(REASONS)
+                    .map(|(t, p)| match &t.state_note {
+                        Some(n) if !n.is_empty() => format!("{p} › {}: {n}", t.title),
+                        _ => format!("{p} › {}", t.title),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            since: waiting.iter().map(|(t, _)| t.updated_at.clone()).min(),
+            projects,
+            action: None,
+        });
+    }
+    let blocked: Vec<&(Task, String)> = i
+        .tasks
+        .iter()
+        .filter(|(t, _)| live(t) && t.state == TaskState::Blocked)
+        .collect();
+    // One check per Project, so its action opens the right one.
+    let mut by_project: Vec<(String, String, Vec<&Task>)> = Vec::new();
+    for (t, name) in blocked {
+        match by_project.iter_mut().find(|(id, _, _)| *id == t.project_id) {
+            Some((_, _, ts)) => ts.push(t),
+            None => by_project.push((t.project_id.clone(), name.clone(), vec![t])),
+        }
+    }
+    for (pid, name, ts) in by_project {
+        out.push(HealthCheck {
+            id: format!("workers.blocked.{pid}"),
+            area: "workers".into(),
+            state: HealthState::NeedsYou,
+            blocks_work: false,
+            title: format!(
+                "{} in {name} can't go on until someone acts.",
+                plural(ts.len(), "worker", "workers")
+            ),
+            summary: "The coordinator was told; open the project to see what each one needs."
+                .into(),
+            detail: Some(
+                ts.iter()
+                    .take(REASONS)
+                    .map(|t| match &t.state_note {
+                        Some(n) if !n.is_empty() => format!("{}: {n}", t.title),
+                        _ => t.title.clone(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ),
+            since: ts.iter().map(|t| t.updated_at.clone()).min(),
+            projects: vec![pid.clone()],
+            action: Some(HealthAction {
+                label: "Open project".into(),
+                target: format!("project:{pid}"),
+            }),
+        });
+    }
+}
+
+fn starts(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    if i.spawn_failures.is_empty() {
+        return;
+    }
+    let mut reasons: Vec<String> = Vec::new();
+    for (_, r) in i.spawn_failures.iter().rev() {
+        let r = r.trim();
+        if !r.is_empty() && !reasons.iter().any(|x| x == r) {
+            reasons.push(r.chars().take(300).collect());
+        }
+        if reasons.len() == REASONS {
+            break;
+        }
+    }
+    let n = i.spawn_failures.len();
+    out.push(HealthCheck {
+        id: "workers.start_failed".into(),
+        area: "workers".into(),
+        state: HealthState::Watching,
+        blocks_work: false,
+        title: format!(
+            "Workers failed to start {} in the last {} minutes.",
+            if n == 1 {
+                "once".to_string()
+            } else {
+                format!("{n} times")
+            },
+            RECENT.whole_minutes()
+        ),
+        summary: "Quark tries again; if it keeps failing, the reason below says what is missing."
+            .into(),
+        detail: (!reasons.is_empty()).then(|| reasons.join("; ")),
+        since: i.spawn_failures.first().map(|(ts, _)| ts.clone()),
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
+fn accounts(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    for a in &i.accounts {
+        if !a.enabled || a.removing {
+            continue;
+        }
+        let name = if a.default {
+            format!("{}'s own sign-in", a.harness)
+        } else {
+            a.label.clone()
+        };
+        // A harness's own login that was never set up is not trouble: it
+        // may simply not be used.
+        if !a.default && a.health.state == AuthState::NotConfigured {
+            out.push(HealthCheck {
+                id: format!("account.{}.signed_out", a.id),
+                area: "accounts".into(),
+                state: HealthState::NeedsYou,
+                blocks_work: false,
+                title: format!("{name} is signed out."),
+                summary: "Workers that use this account can't start until it is signed in again."
+                    .into(),
+                detail: Some(a.health.detail.clone()).filter(|d| !d.is_empty()),
+                since: None,
+                projects: Vec::new(),
+                action: Some(HealthAction {
+                    label: "Open Accounts".into(),
+                    target: "accounts".into(),
+                }),
+            });
+            continue;
+        }
+        if a.quota.state == QuotaState::Known
+            && a.quota.remaining_percent.is_some_and(|p| p <= QUOTA_OUT)
+        {
+            out.push(HealthCheck {
+                id: format!("account.{}.quota", a.id),
+                area: "accounts".into(),
+                state: HealthState::Watching,
+                blocks_work: false,
+                title: format!("{name} has run out of quota."),
+                summary: "Workers move to another account where the rules allow, or wait until \
+                          the quota comes back."
+                    .into(),
+                detail: a.quota.detail.clone(),
+                since: a.quota.checked_at.clone(),
+                projects: Vec::new(),
+                action: Some(HealthAction {
+                    label: "Open Accounts".into(),
+                    target: "accounts".into(),
+                }),
+            });
+        }
+    }
+}
+
+fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(setup) = &i.setup else { return };
+    for c in &setup.checks {
+        let missing_required = c.required && c.status == CheckStatus::Missing;
+        let low_disk = c.id == "disk" && c.status != CheckStatus::Ok;
+        if !missing_required && !low_disk {
+            continue;
+        }
+        let what = if i.hosted { "Quark" } else { "This Mac" };
+        out.push(HealthCheck {
+            id: format!("machine.{}", c.id),
+            area: "machine".into(),
+            state: if missing_required {
+                HealthState::NeedsYou
+            } else {
+                HealthState::Watching
+            },
+            blocks_work: missing_required,
+            title: if missing_required {
+                format!(
+                    "{what} is missing {}: {}.",
+                    c.title,
+                    c.why.trim_end_matches('.')
+                )
+            } else {
+                format!("{what} is low on disk space.")
+            },
+            summary: match &c.fix {
+                Some(f) if !f.command.is_empty() => format!("Fix: {}.", f.label),
+                _ => "Open Setup to see what to do.".into(),
+            },
+            detail: Some(c.detail.clone()).filter(|d| !d.is_empty()),
+            since: None,
+            projects: Vec::new(),
+            action: Some(HealthAction {
+                label: "Open Setup".into(),
+                target: "setup".into(),
+            }),
+        });
+    }
+}
+
+/// Start failures in the event log since `since`, oldest first.
+pub fn spawn_failures(events_db: &Path, since: OffsetDateTime) -> Vec<(String, String)> {
+    let read = || -> rusqlite::Result<Vec<(String, String)>> {
+        let c = Connection::open_with_flags(events_db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let _ = c.busy_timeout(std::time::Duration::from_secs(2));
+        let mut stmt = c.prepare(
+            "SELECT ts, payload FROM events WHERE kind = 'dispatch.spawn_failed' AND ts >= ?1
+             ORDER BY seq LIMIT 200",
+        )?;
+        let rows = stmt.query_map([fmt(since)], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows
+            .filter_map(|r| r.ok())
+            .map(|(ts, p)| {
+                let v: serde_json::Value = serde_json::from_str(&p).unwrap_or_default();
+                (ts, v["reason"].as_str().unwrap_or_default().to_string())
+            })
+            .collect())
+    };
+    if !events_db.exists() {
+        return Vec::new();
+    }
+    read().unwrap_or_else(|e| {
+        tracing::debug!(error = %e, "system health: could not read start failures");
+        Vec::new()
+    })
+}
+
+/// Reads [`SystemHealth`] for one daemon. Cheap to clone.
+#[derive(Clone)]
+pub struct Probe {
+    pub store: Arc<crate::store::Store>,
+    pub accounts: Arc<crate::accounts::Accounts>,
+    pub events: quark_eventlog::SqliteEventLog,
+    pub harnesses: Arc<HarnessRegistry>,
+    pub home: PathBuf,
+    pub hosted: bool,
+    pub github_connect_url: Option<String>,
+}
+
+type SetupCache = Mutex<HashMap<PathBuf, (Instant, SetupReport)>>;
+
+fn setup_cache() -> &'static SetupCache {
+    static CACHE: OnceLock<SetupCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+impl Probe {
+    /// The setup checks, read again when older than [`SETUP_EVERY`] or
+    /// `fresh`.
+    async fn setup(&self, fresh: bool) -> SetupReport {
+        if !fresh {
+            let cached = setup_cache().lock().unwrap().get(&self.home).cloned();
+            if let Some((at, r)) = cached {
+                // A stale reading is served while a fresh one is read, so a
+                // caller never waits on the probes once there is one.
+                if at.elapsed() >= SETUP_EVERY {
+                    setup_cache()
+                        .lock()
+                        .unwrap()
+                        .insert(self.home.clone(), (Instant::now(), r.clone()));
+                    let me = self.clone();
+                    tokio::spawn(async move {
+                        me.read_setup().await;
+                    });
+                }
+                return r;
+            }
+        }
+        self.read_setup().await
+    }
+
+    /// Run the setup checks and keep the reading.
+    async fn read_setup(&self) -> SetupReport {
+        let opts = CheckOptions {
+            hosted: self.hosted,
+            github_connect_url: self.github_connect_url.clone(),
+        };
+        let r = setup::check_with(&self.home, &self.harnesses, &opts).await;
+        setup_cache()
+            .lock()
+            .unwrap()
+            .insert(self.home.clone(), (Instant::now(), r.clone()));
+        r
+    }
+
+    /// The report now; `fresh` reads the setup checks again.
+    pub async fn read(&self, fresh: bool) -> SystemHealth {
+        let now = OffsetDateTime::now_utc();
+        let hosts = {
+            let model = crate::hosts::shared(&self.events);
+            let mut model = model.lock().await;
+            match model.catch_up().await {
+                Ok(()) => model.view(1, now, &crate::hosts::Names::default()).hosts,
+                Err(e) => {
+                    tracing::debug!(error = %e, "system health: hosts not read");
+                    Vec::new()
+                }
+            }
+        };
+        let store = self.store.clone();
+        let tasks = tokio::task::spawn_blocking(move || -> Vec<(Task, String)> {
+            let mut out = Vec::new();
+            for p in store.list_projects().unwrap_or_default() {
+                if p.archived_at.is_some() {
+                    continue;
+                }
+                for t in store.list_tasks(&p.id).unwrap_or_default() {
+                    out.push((t, p.name.clone()));
+                }
+            }
+            out
+        })
+        .await
+        .unwrap_or_default();
+        let accounts = self.accounts.list().await.unwrap_or_default();
+        let db = self.events.path().to_path_buf();
+        let spawn_failures = tokio::task::spawn_blocking(move || spawn_failures(&db, now - RECENT))
+            .await
+            .unwrap_or_default();
+        let setup = self.setup(fresh).await;
+        fold(Inputs {
+            now: Some(now),
+            hosts,
+            tasks,
+            accounts,
+            spawn_failures,
+            setup: Some(setup),
+            hosted: self.hosted,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use quark_systems::{HostCapacity, HostHealth, HostRuntime, PinnedProject};
+
+    fn host(name: &str, status: HostHealthStatus, reason: Option<&str>) -> HostView {
+        HostView {
+            id: name.into(),
+            name: name.into(),
+            runtime: HostRuntime::Ssh,
+            os: "linux".into(),
+            arch: "arm64".into(),
+            capacity: HostCapacity::default(),
+            health: HostHealth {
+                status,
+                reason: reason.map(Into::into),
+                since: Some("2026-12-18T15:02:00Z".into()),
+            },
+            latest: None,
+            series: Vec::new(),
+            projects: Vec::new(),
+            pinned: Vec::new(),
+            worktrees: None,
+        }
+    }
+
+    fn task(id: &str, project: &str, state: TaskState, updated: &str) -> (Task, String) {
+        let mut t: Task = serde_json::from_value(serde_json::json!({
+            "id": id, "project_id": project, "title": format!("Task {id}"),
+            "kind": null, "state": state.as_str(), "state_note": null, "harness": null,
+            "pull_request_url": null, "account_id": null, "failovers": [], "model": null,
+            "branch": null, "cleared_at": null, "host": null, "parked_at": null,
+            "created_at": updated, "updated_at": updated
+        }))
+        .unwrap();
+        t.state_note = Some("the agent's sign-in was refused".into());
+        (t, "Selah".into())
+    }
+
+    fn now() -> OffsetDateTime {
+        parse("2026-12-18T16:00:00Z").unwrap()
+    }
+
+    #[test]
+    fn nothing_wrong_is_ok() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![host("local", HostHealthStatus::Healthy, None)],
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Ok);
+        assert_eq!(h.headline, "Everything is working.");
+        assert!(h.render().contains("ok"));
+    }
+
+    #[test]
+    fn a_host_being_repaired_with_another_left_is_degraded() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![
+                host("local", HostHealthStatus::Healthy, None),
+                host(
+                    "worker-host-1",
+                    HostHealthStatus::Unreachable,
+                    Some("repairing it: restarting from its last saved state"),
+                ),
+            ],
+            hosted: true,
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Degraded);
+        let c = &h.checks[0];
+        assert_eq!(c.state, HealthState::Repairing);
+        assert!(!c.blocks_work);
+        assert!(c.title.starts_with("Starting workers is slower"));
+        assert!(
+            !c.title.contains("worker-host-1"),
+            "host names stay in detail"
+        );
+        assert!(c.detail.as_deref().unwrap().contains("worker-host-1"));
+    }
+
+    #[test]
+    fn no_host_left_is_down_and_says_not_to_retry() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![host(
+                "worker-host-1",
+                HostHealthStatus::Unreachable,
+                Some("the relay link ended"),
+            )],
+            hosted: true,
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Down);
+        assert!(h.headline.starts_with("New workers can't start"));
+        assert!(h.render().contains("don't keep retrying start_task"));
+    }
+
+    #[test]
+    fn a_host_quark_gave_up_on_needs_a_person() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![host(
+                "worker-host-1",
+                HostHealthStatus::Unreachable,
+                Some("Quark could not repair this worker host; its workers wait for it"),
+            )],
+            hosted: true,
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Down);
+        let c = &h.checks[0];
+        assert_eq!(c.id, "worker_hosts.lost");
+        assert_eq!(c.state, HealthState::NeedsYou);
+        assert!(c.summary.contains("Quark Cluster"));
+    }
+
+    #[test]
+    fn asleep_hosts_are_fine() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![host("w1", HostHealthStatus::Asleep, None)],
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Ok);
+    }
+
+    #[test]
+    fn pinned_hosts_touch_only_their_projects() {
+        let mut down = host("w2", HostHealthStatus::Unreachable, Some("connecting"));
+        down.pinned = vec![PinnedProject {
+            project_id: "prj_a".into(),
+            project_name: None,
+        }];
+        let h = fold(Inputs {
+            now: Some(now()),
+            hosts: vec![host("local", HostHealthStatus::Healthy, None), down],
+            ..Default::default()
+        });
+        assert_eq!(h.checks[0].projects, vec!["prj_a".to_string()]);
+        assert_eq!(h.clone().for_project("prj_b").level, HealthLevel::Ok);
+        assert_eq!(h.for_project("prj_a").level, HealthLevel::Degraded);
+    }
+
+    #[test]
+    fn long_queued_and_blocked_workers_are_reported() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            tasks: vec![
+                task("t1", "prj_a", TaskState::Queued, "2026-12-18T15:40:00Z"),
+                task("t2", "prj_a", TaskState::Queued, "2026-12-18T15:59:00Z"),
+                task("t3", "prj_a", TaskState::Blocked, "2026-12-18T15:00:00Z"),
+            ],
+            ..Default::default()
+        });
+        let ids: Vec<&str> = h.checks.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["workers.blocked.prj_a", "workers.waiting"]);
+        assert_eq!(h.checks[1].title, "Waiting for room to start 1 worker.");
+        assert_eq!(h.checks[0].action.as_ref().unwrap().target, "project:prj_a");
+        assert!(h.headline.contains("(1 other problem)"));
+    }
+
+    #[test]
+    fn start_failures_quote_distinct_reasons_newest_first() {
+        let h = fold(Inputs {
+            now: Some(now()),
+            spawn_failures: vec![
+                ("2026-12-18T15:50:00Z".into(), "no host has room".into()),
+                (
+                    "2026-12-18T15:51:00Z".into(),
+                    "worker host not connected".into(),
+                ),
+                (
+                    "2026-12-18T15:52:00Z".into(),
+                    "worker host not connected".into(),
+                ),
+            ],
+            ..Default::default()
+        });
+        let c = &h.checks[0];
+        assert_eq!(
+            c.title,
+            "Workers failed to start 3 times in the last 15 minutes."
+        );
+        assert_eq!(
+            c.detail.as_deref(),
+            Some("worker host not connected; no host has room")
+        );
+    }
+
+    #[test]
+    fn missing_required_setup_blocks_work() {
+        let setup = SetupReport {
+            ready: false,
+            checks: vec![setup::Check {
+                id: "tmux".into(),
+                title: "tmux".into(),
+                status: CheckStatus::Missing,
+                required: true,
+                detail: "not found".into(),
+                why: "Quark runs agents in tmux.".into(),
+                fix: None,
+            }],
+        };
+        let h = fold(Inputs {
+            now: Some(now()),
+            setup: Some(setup),
+            ..Default::default()
+        });
+        assert_eq!(h.level, HealthLevel::Down);
+        assert_eq!(
+            h.checks[0].title,
+            "This Mac is missing tmux: Quark runs agents in tmux."
+        );
+    }
+}

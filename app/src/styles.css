@@ -258,6 +258,8 @@ html.is-mac .drag-strip { display: block; flex: none; height: 28px; }
 .statusbar .spacer { flex: 1; }
 .statusbar a.sb-item { text-decoration: none; }
 .statusbar a.sb-item:hover { text-decoration: underline; }
+.statusbar button.sb-item { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; }
+.statusbar button.sb-item:hover { text-decoration: underline; }
 .statusbar .ui-dot.busy { box-shadow: none; }
 
 .kbd { display: inline-block; font: 10px var(--mono); color: var(--fg-faint); border: 1px solid var(--line-2); border-bottom-width: 2px; border-radius: 4px; padding: 0 4px; line-height: 15px; }

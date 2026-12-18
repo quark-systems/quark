@@ -19,6 +19,7 @@ import { markInstallSeen, seenInstall, setUpdateStatus, updateBanner, useUpdateS
 import { UpdateBannerView } from "./screens/Updates";
 import { Banner, Button } from "./ui";
 import { ScreenBoundary } from "./shell/ScreenBoundary";
+import { HealthBanner } from "./shell/SystemHealth";
 
 
 export function App() {
@@ -67,6 +68,7 @@ export function App() {
       <main className="main">
         <AuthExpiredBar />
         <WorkspaceAsleepBar />
+        {health && <HealthBanner />}
         {health && caps.updates && <UpdateBar />}
         {health && <TelemetryAsk />}
         <div className="main-stage">

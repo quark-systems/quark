@@ -39,6 +39,7 @@ mod routes;
 mod setup;
 mod side_chats;
 mod status;
+pub mod system_health;
 mod task_issues;
 mod telemetry;
 mod terminals;
@@ -182,6 +183,10 @@ const MODULES: &[Module] = &[
     Module {
         router: status::router,
         openapi: <status::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: system_health::router,
+        openapi: <system_health::Api as OpenApi>::openapi,
     },
     Module {
         router: diagnostics::router,

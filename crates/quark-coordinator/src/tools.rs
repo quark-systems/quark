@@ -47,6 +47,9 @@ impl WorkerQuestion {
 pub enum ToolCall {
     /// Every task with its state.
     Fleet {},
+    /// Whether Quark can do work now: worker hosts, workers waiting or
+    /// blocked, failed starts, accounts and this machine, in plain words.
+    SystemHealth {},
     /// One task: its instructions, state and recent worker messages.
     Task { task: TaskId },
     /// What a running worker's terminal shows now.
@@ -296,6 +299,7 @@ impl ToolCall {
     pub fn name(&self) -> &'static str {
         match self {
             ToolCall::Fleet {} => "fleet",
+            ToolCall::SystemHealth {} => "system_health",
             ToolCall::Task { .. } => "task",
             ToolCall::Screen { .. } => "screen",
             ToolCall::LoadSkill { .. } => "load_skill",
@@ -335,6 +339,7 @@ impl ToolCall {
         !matches!(
             self,
             ToolCall::Fleet {}
+                | ToolCall::SystemHealth {}
                 | ToolCall::Task { .. }
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
@@ -406,7 +411,7 @@ impl ToolCall {
             }
         };
         match self {
-            ToolCall::Fleet {} => Ok(()),
+            ToolCall::Fleet {} | ToolCall::SystemHealth {} => Ok(()),
             ToolCall::Task { task } | ToolCall::Screen { task } => blank("task", task.as_str()),
             ToolCall::ChooseProfile {
                 task,
@@ -1122,6 +1127,11 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(json!({}), &[]),
         },
         ToolSpec {
+            name: "system_health",
+            description: "Whether Quark can do work right now, in plain words: worker hosts down or being repaired, workers waiting for room or blocked, workers that failed to start lately, signed-out or exhausted accounts, and missing setup. Call it when a task won't start, a tool fails in a way that isn't about the task, or the user asks why nothing is happening; then tell the user what it means for their work and whether they need to act.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
             name: "screen",
             description: "What a running worker's terminal shows now, as text: what it is doing, or a prompt or error it is stuck on. Use it when a worker seems stuck or does not react to steers.",
             input_schema: object(json!({"task": text("Task id.")}), &["task"]),
@@ -1199,7 +1209,7 @@ mod tests {
                 json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1"]})
             }
             "load_skill" => json!({"name": "s"}),
-            "fleet" => json!({}),
+            "fleet" | "system_health" => json!({}),
             "task" | "screen" => json!({"task": "t1"}),
             other => panic!("no sample for {other}"),
         };

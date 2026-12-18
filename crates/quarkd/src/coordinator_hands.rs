@@ -289,6 +289,7 @@ pub struct EngineHands {
     channels: Option<Arc<quark_triggers::Engine>>,
     side_chats: Option<Arc<crate::side_chats::SideChats>>,
     issues: Option<crate::issues::Issues>,
+    health: Option<crate::system_health::Probe>,
 }
 
 impl EngineHands {
@@ -299,7 +300,31 @@ impl EngineHands {
             channels: None,
             side_chats: None,
             issues: None,
+            health: None,
         }
+    }
+
+    /// Answer `system_health`, and note trouble on `start_task`, through
+    /// `probe`.
+    pub fn with_health(mut self, probe: crate::system_health::Probe) -> Self {
+        self.health = Some(probe);
+        self
+    }
+
+    /// The Project's health when it is not ok, as a line to add to a
+    /// result.
+    async fn health_note(&self, project: &str) -> Option<String> {
+        let h = self.health.as_ref()?.read(false).await.for_project(project);
+        (h.level != crate::system_health::HealthLevel::Ok).then(|| {
+            format!(
+                "\nSystem health is {}: {} Call system_health before telling the user when this work will run.",
+                match h.level {
+                    crate::system_health::HealthLevel::Down => "down",
+                    _ => "degraded",
+                },
+                h.headline
+            )
+        })
     }
 
     /// Answer the issue tools through each Project's issue provider.
@@ -687,6 +712,18 @@ fn picked(s: &TaskStart) -> String {
     }
 }
 
+/// `e` with `note` after its words.
+fn with_note(e: CoreError, note: &str) -> CoreError {
+    match e {
+        CoreError::Invalid(m) => CoreError::Invalid(format!("{m}{note}")),
+        CoreError::NotFound(m) => CoreError::NotFound(format!("{m}{note}")),
+        CoreError::Refused(m) => CoreError::Refused(format!("{m}{note}")),
+        CoreError::Unsupported(m) => CoreError::Unsupported(format!("{m}{note}")),
+        CoreError::Backend(m) => CoreError::Backend(format!("{m}{note}")),
+        other => other,
+    }
+}
+
 fn not_yet(what: &str, slice: &str) -> CoreError {
     CoreError::Unsupported(format!("{what} needs {slice}, which is not native yet"))
 }
@@ -718,6 +755,16 @@ impl Hands for EngineHands {
                     tasks.iter().map(task_line).collect::<Vec<_>>().join("\n")
                 };
                 Ok(format!("{list}{}", pending_lines(&pending)))
+            }
+            ToolCall::SystemHealth {} => {
+                let probe = self.health.as_ref().ok_or_else(|| {
+                    CoreError::Unsupported("system health is not available in this daemon".into())
+                })?;
+                Ok(probe
+                    .read(false)
+                    .await
+                    .for_project(ws.project_id.as_str())
+                    .render())
             }
             ToolCall::Task { task } => {
                 let tasks = self.tasks(&ws).await?;
@@ -1014,7 +1061,16 @@ impl Hands for EngineHands {
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
                 };
-                let start = self.engine.start_task(&ws, &task).await.map_err(core)?;
+                let start = match self.engine.start_task(&ws, &task).await {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let e = core(e);
+                        return Err(match self.health_note(&ws.project_id).await {
+                            Some(note) => with_note(e, &note),
+                            None => e,
+                        });
+                    }
+                };
                 let mut out = match (&start.outcome, agent) {
                     (StartOutcome::Escalated { reason }, Some(a)) => {
                         named_cannot_run(&start.task_id, a, reason)
@@ -1028,6 +1084,9 @@ impl Hands for EngineHands {
                     out.push_str(&format!(
                         " It works on {issue}: Quark claims the issue while the task runs and closes it when the work lands."
                     ));
+                }
+                if let Some(note) = self.health_note(&ws.project_id).await {
+                    out.push_str(&note);
                 }
                 Ok(out)
             }
