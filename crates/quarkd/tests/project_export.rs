@@ -1403,3 +1403,102 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
     let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
     assert_eq!(links, json!([]));
 }
+
+#[tokio::test]
+async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    // No plan yet.
+    let (status, _) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let ws = from
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .workspace_path
+        .unwrap();
+    for (team, goal) in [("engine", "Build the engine"), ("lake", "Write the lake")] {
+        let dir = std::path::Path::new(&ws).join("export/teams").join(team);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("project.yaml"),
+            format!("name: Tempo {team}\ngoal: {goal}\n"),
+        )
+        .unwrap();
+    }
+    let (status, plan) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let names: Vec<&str> = plan["spec"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Tempo engine", "Tempo lake", "Program office"],
+        "{plan}"
+    );
+    assert_eq!(plan["spec"]["parent"], "Program office");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "short-lived", "wait_secs": 60, "split": plan["spec"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let made = report["moved"]["targets"].as_array().unwrap();
+    assert_eq!(made.len(), 3, "{report}");
+
+    // Frozen here; there, the teams belong to the program office.
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_some());
+    let there = to.store.list_all_projects().unwrap();
+    let office = there.iter().find(|p| p.name == "Program office").unwrap();
+    for team in ["Tempo engine", "Tempo lake"] {
+        let t = there.iter().find(|p| p.name == team).unwrap();
+        assert_eq!(t.parent_id.as_deref(), Some(office.id.as_str()), "{team}");
+        assert!(t.archived_at.is_none());
+    }
+
+    // No one copy to bring back.
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "split_move", "{body}");
+
+    // Undo archives every Project the split made there.
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "short-lived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    for p in to.store.list_all_projects().unwrap() {
+        assert!(p.archived_at.is_some(), "{} is still live there", p.name);
+    }
+}

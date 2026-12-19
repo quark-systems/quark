@@ -8370,6 +8370,67 @@
         }
       }
     },
+    "/v1/projects/{id}/split-plan": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's split plan, as the split a move takes.",
+        "description": "Reads `export/teams/<team>/` in the Project's workspace (see `quarkd\nexport --split`). 404 when there is no plan.",
+        "operationId": "split_plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rest",
+            "in": "query",
+            "description": "The program office: one more Project, of this name, that takes\neverything no team takes and that the teams belong to. Default\n`Program office`; empty for none.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan is there but cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/tasks": {
       "get": {
         "tags": [
@@ -8722,7 +8783,7 @@
           "projects"
         ],
         "summary": "Move a Project to another Quark.",
-        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWhen the target reports the Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting it up,\nnothing here changes and moving again finishes it.",
+        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
         "operationId": "move_project",
         "parameters": [
           {
@@ -8897,7 +8958,7 @@
             }
           },
           "409": {
-            "description": "`not_moved`, or `workers_running` at the target",
+            "description": "`not_moved`, `split_move` (it moved as several Projects), or `workers_running` at the target",
             "content": {
               "application/json": {
                 "schema": {
@@ -18963,6 +19024,17 @@
           "token"
         ],
         "properties": {
+          "split": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SplitSpec",
+                "description": "Move as these Projects instead of as one, such as teams and the\nprogram office they belong to: the bundle goes to the target's\n`/v1/imports/project`, and this Project is frozen once every one of\nthem is imported."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "to": {
             "type": "string",
             "description": "The target Quark's base URL, such as a Cluster's gateway\n(`https://…/dp/<id>`). The bundle goes to its\n`/v1/projects/{id}/import`."
@@ -19032,6 +19104,22 @@
               "null"
             ],
             "description": "Its id where it went; absent in a dry run for one still to create."
+          }
+        }
+      },
+      "MovedTarget": {
+        "type": "object",
+        "description": "A Project a split move made at the target.",
+        "required": [
+          "project_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
           }
         }
       },
@@ -20512,6 +20600,13 @@
               "null"
             ],
             "description": "When the move was undone and the Project unfrozen here."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovedTarget"
+            },
+            "description": "For a move as a split: the Projects it made at the target. Empty\nwhen the whole Project moved, keeping its id."
           }
         }
       },
@@ -22446,6 +22541,43 @@
           },
           "workers": {
             "$ref": "#/components/schemas/TokenSpend"
+          }
+        }
+      },
+      "SplitPlan": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.",
+        "required": [
+          "dir",
+          "spec",
+          "shared_memories",
+          "shared_artifacts",
+          "lenient"
+        ],
+        "properties": {
+          "dir": {
+            "type": "string",
+            "description": "The plan's folder."
+          },
+          "lenient": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Teams whose `project.yaml` is not valid YAML and was read line by\nline."
+          },
+          "shared_artifacts": {
+            "type": "integer",
+            "description": "Library files several teams list, which go to the program office.",
+            "minimum": 0
+          },
+          "shared_memories": {
+            "type": "integer",
+            "description": "Memories several teams list, which go to the program office.",
+            "minimum": 0
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
           }
         }
       },

@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Move as teams: a Project with a split plan (`export/teams/` in its workspace) moves to a Quark Cluster as its teams and
+  their program office (`split` on `POST /v1/projects/{id}:move`, `GET /v1/projects/{id}/split-plan`); Undo move archives
+  them all; a library file several teams list goes to the program office, like a shared memory (quark#614).
 - Issues across Projects in the app: an issue's Blocked by names issues it waits for in other Projects, a new
   Blocks section lists issues elsewhere waiting for it, and Beads gates no longer show as issues (quark#614).
 - Issues across Projects: an issue can wait for one in another Project (`POST`/`DELETE /v1/projects/{id}/links`,

@@ -97,5 +97,11 @@ On import (also in a preview):
 
 `POST /v1/projects/{id}:return` with a token is Move back, which brings that work too. It is refused with 409 `workers_running` while workers are at work at the target (read from its `GET /v1/projects/{id}/tasks`). Otherwise the target's copy is archived first, so it stops acting, then exported from its `GET /v1/projects/{id}/export` and imported here over the frozen copy: the Project repo's branches take the target's, decisions answered there are answered here, and Beads issues, memories and memory proposals are added or updated. Then the move is recorded as returned and the Project here runs again. If the export or import fails, the target's copy is unarchived and nothing here changes.
 
+#### Moving as teams
+
+With `split` (a `SplitSpec`, as `POST /v1/projects/{id}/export` takes) the Project moves as several Projects, such as teams and the program office they belong to. The split bundle goes to the target's `POST /v1/imports/project`, each Project there gets its new id, and the teams are put under the spec's `parent`. The Project here is frozen once every one of them is imported, and the move records them (`targets` on `GET /v1/projects/{id}/move`). `:unmove` archives every one of them there. `:return` is refused with 409 `split_move`: there is no one copy to bring back.
+
+`GET /v1/projects/{id}/split-plan[?rest=<name>]` reads the plan a coordinator keeps in its workspace's `export/teams/<team>/` (the layout `quarkd export --split` reads) and answers the spec, with a last target of `rest` (default `Program office`, empty for none) taking what no team takes. A memory or library file several teams list goes to that target. 404 when there is no plan. The desktop app's Move to Quark Cloud offers "As N teams and the Program office" when there is one.
+
 On a Quark Cluster, `:move`, `:unmove`, `:return`, `:archive` and `:unarchive` need the member role, and quarkd lets only the Project's owner or an admin take them. A Project on a Cluster moves to another Cluster the same way, with `:move` on the Cluster it runs on.
 

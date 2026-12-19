@@ -297,6 +297,32 @@ pub struct ProjectMove {
     pub generation: i64,
     /// When the move was undone and the Project unfrozen here.
     pub returned_at: Option<String>,
+    /// For a move as a split: the Projects it made at the target. Empty
+    /// when the whole Project moved, keeping its id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<MovedTarget>,
+}
+
+/// `GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPlan {
+    /// The plan's folder.
+    pub dir: String,
+    pub spec: SplitSpec,
+    /// Memories several teams list, which go to the program office.
+    pub shared_memories: usize,
+    /// Library files several teams list, which go to the program office.
+    pub shared_artifacts: usize,
+    /// Teams whose `project.yaml` is not valid YAML and was read line by
+    /// line.
+    pub lenient: Vec<String>,
+}
+
+/// A Project a split move made at the target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct MovedTarget {
+    pub project_id: String,
+    pub name: String,
 }
 
 /// `POST /v1/projects/{id}:move`: move the Project to another Quark.
@@ -312,6 +338,12 @@ pub struct MoveProject {
     /// Seconds the target may take to set the Project up; default 300.
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// Move as these Projects instead of as one, such as teams and the
+    /// program office they belong to: the bundle goes to the target's
+    /// `/v1/imports/project`, and this Project is frozen once every one of
+    /// them is imported.
+    #[serde(default)]
+    pub split: Option<SplitSpec>,
 }
 
 /// `POST /v1/projects/{id}:unmove`: undo a move while nothing has happened

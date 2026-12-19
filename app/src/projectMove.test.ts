@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Connection } from "./connections";
-import { moveTargets, targetOf, unfinished } from "./projectMove";
+import { movedAsSplit, moveTargets, targetOf, unfinished } from "./projectMove";
 
 const conn = (over: Partial<Connection>): Connection => ({
   id: "x", kind: "cloud", name: "Team", address: "https://cloud.example/dp/dp_1", control: "https://cloud.example",
@@ -31,5 +31,17 @@ describe("moving a project", () => {
       .toMatch(/still setting the project up: the Project was not ready in time\. Move again/);
     expect(unfinished({ import: { targets: [{ outcome: "not_imported", detail: "no agent is set up here" }] } }))
       .toBe("no agent is set up here");
+  });
+  it("names the team a split move is still waiting on", () => {
+    const r = { import: { targets: [
+      { name: "Program office", outcome: "imported" as const },
+      { name: "Engine", outcome: "pending" as const },
+    ] } };
+    expect(unfinished(r)).toBe("The Cluster is still setting Engine up. Move again to finish.");
+  });
+  it("tells a move as teams from a whole move", () => {
+    const m = { project_id: "p", moved_to: "u", moved_at: "", generation: 1 };
+    expect(movedAsSplit(m)).toBe(false);
+    expect(movedAsSplit({ ...m, targets: [{ project_id: "a", name: "A" }, { project_id: "b", name: "B" }] })).toBe(true);
   });
 });

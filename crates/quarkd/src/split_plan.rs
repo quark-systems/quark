@@ -40,6 +40,10 @@ pub struct PlanNotes {
     /// Memories several teams list, moved to the rest target (or left in
     /// the source Project when there is none).
     pub shared_memories: Vec<String>,
+    /// Library files several teams list, which (like shared memories) go
+    /// to the rest target or stay in the source Project: a file can only
+    /// go to one place.
+    pub shared_artifacts: Vec<String>,
     /// `project.yaml` files read line by line because they are not YAML.
     pub lenient: Vec<String>,
 }
@@ -63,6 +67,7 @@ pub fn read(dir: &Path, rest: Option<&str>) -> Result<(SplitSpec, PlanNotes), Pl
     let mut notes = PlanNotes::default();
     let mut targets = Vec::new();
     let mut memory_teams: BTreeMap<String, usize> = BTreeMap::new();
+    let mut artifact_teams: BTreeMap<String, usize> = BTreeMap::new();
     for team in &names {
         let (target, lenient) = team_target(team)?;
         if lenient {
@@ -71,17 +76,25 @@ pub fn read(dir: &Path, rest: Option<&str>) -> Result<(SplitSpec, PlanNotes), Pl
         for k in &target.memories {
             *memory_teams.entry(k.clone()).or_default() += 1;
         }
+        for a in target.artifacts.iter().collect::<BTreeSet<_>>() {
+            *artifact_teams.entry(a.clone()).or_default() += 1;
+        }
         targets.push(target);
     }
-    let shared: BTreeSet<String> = memory_teams
-        .into_iter()
-        .filter(|(_, n)| *n > 1)
-        .map(|(k, _)| k)
-        .collect();
+    let several = |m: BTreeMap<String, usize>| -> BTreeSet<String> {
+        m.into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(k, _)| k)
+            .collect()
+    };
+    let shared = several(memory_teams);
+    let shared_files = several(artifact_teams);
     for t in &mut targets {
         t.memories.retain(|k| !shared.contains(k));
+        t.artifacts.retain(|a| !shared_files.contains(a));
     }
     notes.shared_memories = shared.iter().cloned().collect();
+    notes.shared_artifacts = shared_files.iter().cloned().collect();
     if let Some(name) = rest {
         targets.push(SplitTarget {
             name: name.to_string(),
@@ -321,6 +334,7 @@ mod tests {
                     "memories.jsonl",
                     "{\"_type\":\"memory\",\"key\":\"naming\",\"value\":\"x\"}\n",
                 ),
+                ("artifacts.txt", "report/report.md\n"),
             ],
         );
         let (spec, notes) = read(root.path(), Some("Program office")).unwrap();
@@ -334,7 +348,9 @@ mod tests {
         assert_eq!(e.repos, Some(vec!["data-plane".into(), "api".into()]));
         assert_eq!(e.issues, vec!["t-1", "t-2"]);
         assert_eq!(e.memories, vec!["engine-only"]);
-        assert_eq!(e.artifacts, vec!["plan", "report"]);
+        // A file two teams list is the group's.
+        assert_eq!(e.artifacts, vec!["plan"]);
+        assert_eq!(notes.shared_artifacts, vec!["report"]);
         let ins = e.instructions.as_deref().unwrap();
         assert!(
             ins.starts_with("# Engine\n\nGuidance.\n\n## First sprint\n1. `t-1` first."),
@@ -342,7 +358,7 @@ mod tests {
         );
         let w = &spec.targets[1];
         assert_eq!((w.name.as_str(), w.repos.clone()), ("Writes", None));
-        assert!(w.memories.is_empty() && w.instructions.is_none());
+        assert!(w.memories.is_empty() && w.instructions.is_none() && w.artifacts.is_empty());
         assert_eq!(spec.parent.as_deref(), Some("Program office"));
         let rest = &spec.targets[2];
         assert!(rest.rest);
