@@ -136,7 +136,7 @@ function Quota() {
   if (!tight) return null;
   const { account: a, percent } = tight;
   // A harness's default login is named for the harness ("Kiro CLI"), not "Default".
-  const name = a.default ? harnessMark(a.harness).name : a.label;
+  const name = a.default ? [harnessMark(a.harness).name, a.identity].filter(Boolean).join(" · ") : a.label;
   const tone = percent <= QUOTA_OUT ? "bad" : percent <= QUOTA_LOW ? "warn" : "";
   return (
     <a className={"link sb-item sb-name " + tone} href={href({ name: "accounts" })} data-testid="statusbar-quota"

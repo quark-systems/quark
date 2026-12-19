@@ -495,11 +495,7 @@ fn accounts(i: &Inputs, out: &mut Vec<HealthCheck>) {
         if !a.enabled || a.removing {
             continue;
         }
-        let name = if a.default {
-            format!("{}'s own sign-in", a.harness)
-        } else {
-            a.label.clone()
-        };
+        let name = crate::accounts::display_name(a);
         // A harness's own login that was never set up is not trouble: it
         // may simply not be used.
         if !a.default && a.health.state == AuthState::NotConfigured {
