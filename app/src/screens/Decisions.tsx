@@ -97,6 +97,7 @@ export function Decisions({ project: pid, id }: { project?: string; id?: string 
                 <span className="dl-text">
                   <span className="dl-q" onMouseEnter={showFullTextWhenCut}><BeadText text={d.question} project={d.project_id} /></span>
                   {!pid && <span className="dl-project"><ProjectLabel project={d.project_id} size="sm" /></span>}
+                  {d.brief?.team && <span className="dl-project" data-testid="decision-team">From the team <ProjectLabel project={d.brief.team} size="sm" /></span>}
                   <span className={"dl-sub " + rowTone(d)} onMouseEnter={showFullTextWhenCut}><BeadText text={rowSummary(d, tasks, rules, byId)} project={d.project_id} /></span>
                 </span>
                 <span className="dl-when">

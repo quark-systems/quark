@@ -108,6 +108,10 @@ pub struct DecisionBrief {
     pub blocks: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<EvidenceLink>,
+    /// The team Project whose coordinator asked this in its program office
+    /// (quark#614); the answer goes back to that team too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<String>,
 }
 
 impl DecisionBrief {
@@ -125,6 +129,7 @@ impl DecisionBrief {
         self.recommended = text(self.recommended);
         self.recommended_why = text(self.recommended_why);
         self.asked_by = text(self.asked_by);
+        self.team = text(self.team);
         self.options = self
             .options
             .into_iter()

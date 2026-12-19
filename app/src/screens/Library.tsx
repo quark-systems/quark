@@ -13,6 +13,7 @@ import { Unavailable } from "../components/Unavailable";
 import { openArtifact } from "../shell/projectPanel";
 import { libraryList, makerOf, type MakerKind } from "../artifacts";
 import { useLabels } from "../persona";
+import { officeOf } from "../projectGroups";
 
 type Filter = "all" | LibraryKind;
 
@@ -62,6 +63,9 @@ function LibraryGrid({ pid }: { pid: string | null }) {
   }, [mine]);
   const shown = useMemo(() => libraryList(all, pid, { kind, q, archived, by }), [all, pid, kind, q, archived, by]);
   const pinned = shown.filter((a) => a.pinned), rest = shown.filter((a) => !a.pinned);
+  // A team reads its program office's library here; changing it happens in the office.
+  const office = pid ? officeOf(projects, pid) : null;
+  const fromOffice = useMemo(() => office ? libraryList(all, office.id, { kind, q, by }) : [], [all, office, kind, q, by]);
 
   if (status === "unavailable") return <Unavailable what="The library" endpoint={pid ? `/v1/projects/${pid}/artifacts` : "/v1/artifacts"} />;
 
@@ -130,6 +134,10 @@ function LibraryGrid({ pid }: { pid: string | null }) {
         {items(rest)}
       </section>}
       {mine.length > 0 && !shown.length && <p className="library-note faint">Nothing matches.</p>}
+      {office && fromOffice.length > 0 && <section className="library-section" data-testid="library-office">
+        <h3 className="library-section-head">From the program office, <ProjectLabel project={office.id} size="sm" /></h3>
+        <div className={view === "grid" ? "artifact-grid" : "artifact-list"}>{fromOffice.map(card)}</div>
+      </section>}
     </div>
   );
 }

@@ -567,6 +567,7 @@ mod tests {
                     label: "Report".into(),
                     url: Some("https://x.test".into()),
                 }],
+                team: None,
             },
             ..Default::default()
         };

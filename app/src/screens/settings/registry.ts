@@ -49,6 +49,7 @@ export const SETTINGS: SettingDef[] = [
   { id: "icon", group: "general", title: "Icon and colour", help: "How the left list and headers show this project.", keywords: "glyph color colour appearance symbol" },
   { id: "persona", group: "general", title: "Persona", help: "Role names and labels the project reads with. It changes words, not what agents do.", keywords: "captain names labels voice nautical" },
   { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
+  { id: "program-office", group: "general", title: "Program office", help: "Make this project a team under a program office. The office sets the plan its teams follow and keeps the memory they share; its coordinator can message this one and hand it work.", keywords: "parent group team teams program office hierarchy children" },
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
   { id: "issue-tracking", group: "connections", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },

@@ -15,6 +15,7 @@ import { PersonaPicker } from "../../components/PersonaPicker";
 import { ProjectCloudAccountPicker } from "../../components/ProjectCloudAccount";
 import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
+import { ProgramOffice } from "../../components/ProgramOffice";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectMoveSection } from "../../components/ProjectMove";
 import { ProjectRepos } from "../../components/ProjectRepos";
@@ -73,6 +74,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   icon: ({ ctx }) => ({ children: <ProjectIconPicker project={ctx.project} /> }),
   persona: ({ ctx }) => ({ control: <PersonaPicker projectId={ctx.pid} /> }),
   collections: ({ ctx }) => ({ children: <ProjectCollections project={ctx.project} /> }),
+  "program-office": ({ ctx }) => ({ control: <ProgramOffice project={ctx.project} /> }),
 
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),

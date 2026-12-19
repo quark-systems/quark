@@ -51,6 +51,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **Project**: a goal with its repositories, coordinator, workers and settings.
   _Avoid_: workspace, channel, repo.
+- **Program office**: a project other projects work under as its teams. It sets the plan they follow, keeps the memory they share and answers what crosses teams; its coordinator messages theirs and hands them work. Set in a team's Settings.
+  _Avoid_: parent, group, umbrella, portfolio.
+- **Team**: a project under a program office. Its coordinator reads the office's plan and shared memory and asks the office what crosses teams.
+  _Avoid_: child, sub-project, second mate.
 - **Import**: bringing projects, their work and memory over from another tool (firstmate first). Always previewed before anything is written; the other tool's folder is only read.
   _Avoid_: migrate, convert, sync.
 - **Archived project**: a project whose coordinator and workers are stopped and which is hidden from the left list and All projects, with everything kept. Unarchive brings it back. Deleting a project removes it from Quark for good; its repositories are never touched.

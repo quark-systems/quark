@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Program offices in the app: Settings › General › Program office puts a project under one; an office's Overview
+  lists its teams with their work and open decisions; a team's Library shows the office's artifacts; decisions a
+  team asked its office are marked "From the team" (`brief.team`) (quark#614).
 - Group briefs: a team's coordinator prompt names its program office, the office's charter, the group's pinned plan
   and the other teams, and a program office's names its teams; a team's workers get the group's memory beside the
   team's own (quark#614).
