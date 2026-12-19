@@ -21,7 +21,7 @@ export const AGENT_CONSENTS = [{ harness: "bob", consent: "license", name: "IBM 
 
 /** Who makes each agent. */
 export const VENDOR: Record<string, string> = {
-  "claude-code": "Anthropic", kiro: "AWS", bob: "IBM", codex: "OpenAI", gemini: "Google", "cursor-agent": "Cursor", opencode: "Open source", pi: "Open source",
+  "claude-code": "Anthropic", kiro: "AWS", bob: "IBM", codex: "OpenAI", antigravity: "Google", "cursor-agent": "Cursor", opencode: "Open source", pi: "Open source",
 };
 
 /** "4 of 5 people connected", "1 person connected" when the org's size is not known. */

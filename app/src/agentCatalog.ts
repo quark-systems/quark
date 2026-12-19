@@ -7,15 +7,15 @@ import { waysFor, type SignInWay } from "./accounts";
 /**
  * The agents an org chooses among, with the names of their two ways in. `onCluster` is how each signs
  * in on a Quark Cluster today, from the harness manifests: Claude Code takes a token from a subscription
- * (`host_token_command`), IBM Bob, Kiro and Codex take an API key (`key_env`); the rest can't add an account
- * there yet. A policy can still be set ahead of that.
+ * (`host_token_command`), Codex takes a ChatGPT sign-in or an OpenAI API key, IBM Bob and Kiro take an API key
+ * (`key_env`); the rest can't add an account there yet. A policy can still be set ahead of that.
  */
 export const AGENTS: { harness: string; name: string; subscription: string; apiKey: string; onCluster?: { subscription?: boolean; api_key?: boolean } }[] = [
   { harness: "claude-code", name: "Claude Code", subscription: "Claude subscription", apiKey: "Anthropic API key", onCluster: { subscription: true } },
-  { harness: "codex", name: "Codex", subscription: "ChatGPT sign-in", apiKey: "OpenAI API key", onCluster: { api_key: true } },
+  { harness: "codex", name: "Codex", subscription: "ChatGPT sign-in", apiKey: "OpenAI API key", onCluster: { subscription: true, api_key: true } },
   { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key", onCluster: { api_key: true } },
   { harness: "bob", name: "IBM Bob", subscription: "IBMid", apiKey: "Bob API key", onCluster: { api_key: true } },
-  { harness: "gemini", name: "Gemini CLI", subscription: "Google sign-in", apiKey: "Gemini API key" },
+  { harness: "antigravity", name: "Antigravity CLI", subscription: "Google sign-in", apiKey: "Gemini API key" },
   { harness: "cursor-agent", name: "Cursor", subscription: "Cursor sign-in", apiKey: "Cursor API key" },
   { harness: "opencode", name: "OpenCode", subscription: "Provider sign-in", apiKey: "Provider API key" },
   { harness: "pi", name: "Pi", subscription: "Provider sign-in", apiKey: "Provider API key" },
