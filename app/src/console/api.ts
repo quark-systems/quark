@@ -275,7 +275,8 @@ export const api = {
   checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),
   myCloudAccounts: () => call<{ accounts: MyCloudAccount[] }>("GET", "/v1/me/cloud-accounts").then((r) => r.accounts),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
-  setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
+  setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") =>
+    call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, method ? { key, method } : { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
   startChatGpt: () => call<ChatGptCode>("POST", "/v1/me/agents/codex/chatgpt"),
   finishChatGpt: (c: ChatGptCode) => call<ChatGptFinish>("POST", "/v1/me/agents/codex/chatgpt/finish", { device_auth_id: c.device_auth_id, user_code: c.user_code }),

@@ -316,6 +316,29 @@ mod tests {
     }
 
     #[test]
+    fn approves_a_key_accounts_api_key() {
+        let reg = ManifestRegistry::builtin();
+        let claude = reg.get("claude-code").unwrap();
+        let screen = |selected: &str| {
+            let opt = |o: &str| {
+                if o == selected {
+                    format!(" ❯ {o}\n")
+                } else {
+                    format!("   {o}\n")
+                }
+            };
+            format!(
+                " Detected a custom API key in your environment\n ANTHROPIC_API_KEY: sk-ant-...-usr_1\n Do you want to use this API key?\n{}{}",
+                opt("Yes"),
+                opt("No (recommended)")
+            )
+        };
+        let j = |s: &str| judge(claude, &snap(s), s);
+        assert_eq!(j(&screen("No (recommended)")), Screen::Answer(UP));
+        assert_eq!(j(&screen("Yes")), Screen::Answer(b"\r"));
+    }
+
+    #[test]
     fn dialogs_are_read_from_the_visible_screen() {
         let reg = ManifestRegistry::builtin();
         let kiro = reg.get("kiro").unwrap();

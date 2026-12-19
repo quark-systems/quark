@@ -848,7 +848,7 @@ async fn bob_takes_more_accounts_as_api_keys_kept_out_of_the_database() {
         &s.app,
         "POST",
         "/v1/accounts",
-        Some(json!({"harness": "claude-code", "api_key": KEY})),
+        Some(json!({"harness": "gemini", "api_key": KEY})),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -917,6 +917,7 @@ async fn bob_takes_more_accounts_as_api_keys_kept_out_of_the_database() {
 async fn a_default_account_signs_in_with_a_kept_key() {
     let s = setup_with(&["CLAUDE_CONFIG_DIR", "QUARK_SECRET_KIRO_API_KEY"]);
     exe(&s.dir.path().join("bin/kiro-cli"), "echo 1.20.0");
+    exe(&s.dir.path().join("bin/gemini"), "echo 0.40.0");
     const KEY: &str = "ksk_secret9876";
     let kiro = |pct: f64| {
         Ok(json!({
@@ -949,7 +950,7 @@ async fn a_default_account_signs_in_with_a_kept_key() {
     let (status, _) = call(
         &s.app,
         "PUT",
-        "/v1/accounts/default-claude-code/key",
+        "/v1/accounts/default-gemini/key",
         Some(json!({"api_key": KEY})),
     )
     .await;
@@ -1745,6 +1746,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         agents: kinds.iter().map(|k| k.to_string()).collect(),
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
+        claude_api_key: false,
         codex_chatgpt: None,
     };
 
@@ -1891,6 +1893,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
         agents: kinds.iter().map(|k| k.to_string()).collect(),
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
+        claude_api_key: false,
         codex_chatgpt: None,
     };
 
@@ -2072,6 +2075,7 @@ async fn the_owners_chatgpt_sign_in_is_a_placeholder_login_for_codex() {
         agents: vec!["codex".into()],
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
+        claude_api_key: false,
         codex_chatgpt: chatgpt.then(|| CodexChatGpt {
             account_id: "acc-1".into(),
             plan: Some("pro".into()),
@@ -2162,5 +2166,87 @@ async fn the_owners_chatgpt_sign_in_is_a_placeholder_login_for_codex() {
         api_key: true,
     }];
     reconcile(&accounts, &of(true), &keys_only).await.unwrap();
+    assert!(kept().await.is_empty(), "{:?}", kept().await);
+}
+
+/// Claude with the owner's Anthropic API key: a key account whose
+/// placeholder a launch sets in ANTHROPIC_API_KEY, for the edge to replace
+/// in x-api-key. A token in its place swaps the account, one sign-in per
+/// agent.
+#[tokio::test]
+async fn the_owners_anthropic_key_is_a_key_account_for_claude() {
+    use quarkd::person_agents::{reconcile, OwnerAgents, OwnerRef};
+    const VARS: &[&str] = &[
+        "CLAUDE_CONFIG_DIR",
+        "QUARK_SECRET_ANTHROPIC_API_KEY",
+        "QUARK_SECRET_CLAUDE_CODE_OAUTH_TOKEN",
+    ];
+    let s = setup_with(VARS);
+    exe(
+        &s.dir.path().join("bin/claude"),
+        "echo 2.1.345 (Claude Code)",
+    );
+    let env = HostEnv {
+        path: Some(s.dir.path().join("bin").into_os_string()),
+        home: Some(s.dir.path().join("home")),
+        vars: HashMap::new(),
+        ..Default::default()
+    };
+    let harnesses = Arc::new(HarnessRegistry::new(quarkd::harness::builtin(), env));
+    let accounts = Arc::new(
+        Accounts::new(s.store.clone(), harnesses, Arc::new(StubQuota::new()), VARS)
+            .with_secrets(Arc::new(MemorySecrets::new()))
+            .with_home(&s.dir.path().join("quark-home")),
+    );
+    let of = |key: bool| OwnerAgents {
+        owner: Some(OwnerRef {
+            id: "usr_1".into(),
+            name: "Dana".into(),
+        }),
+        agents: vec!["claude".into()],
+        claude_api_key: key,
+        ..OwnerAgents::default()
+    };
+    let kept = || {
+        let accounts = accounts.clone();
+        async move {
+            accounts
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| quarkd::person_agents::kept(a) && !a.removing)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    reconcile(&accounts, &of(true), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(
+        ours[0].api_key && !ours[0].token && ours[0].harness == "claude-code",
+        "{ours:?}"
+    );
+    let env = accounts.env_for(&ours[0].id).await.unwrap();
+    assert!(
+        env.iter()
+            .any(|(k, _)| k == "QUARK_SECRET_ANTHROPIC_API_KEY"),
+        "{env:?}"
+    );
+
+    // A token in its place.
+    reconcile(&accounts, &of(false), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(ours[0].token && !ours[0].api_key, "{ours:?}");
+
+    // An org that allows Claude only with subscriptions gets no key account.
+    let subs_only = vec![quarkd::agent_policies::AgentPolicy {
+        harness: "claude-code".into(),
+        allowed: true,
+        subscription: true,
+        api_key: false,
+    }];
+    reconcile(&accounts, &of(true), &subs_only).await.unwrap();
     assert!(kept().await.is_empty(), "{:?}", kept().await);
 }

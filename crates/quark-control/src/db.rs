@@ -588,7 +588,8 @@ impl Db {
 
     /// Each agent kind's members of `org` who signed in to it themselves:
     /// (kind, user, set_at), by kind then name. Codex signed in with a
-    /// ChatGPT plan is kind `codex:chatgpt`.
+    /// ChatGPT plan is kind `codex:chatgpt`, Claude with an Anthropic API
+    /// key `claude:api_key`.
     pub async fn org_person_agents(
         &self,
         org_id: &str,
@@ -598,7 +599,7 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT CASE WHEN a.method = 'chatgpt' THEN a.kind || ':chatgpt' ELSE a.kind END,
+                    "SELECT CASE WHEN a.method IN ('chatgpt', 'api_key') THEN a.kind || ':' || a.method ELSE a.kind END,
                             u.id, u.name, u.login, {}, a.set_at
                        FROM person_agents a JOIN memberships m ON m.user_id = a.user_id AND m.org_id = $1
                        JOIN users u ON u.id = a.user_id
@@ -1014,16 +1015,47 @@ impl Db {
         kind: &str,
         hint: &str,
     ) -> anyhow::Result<()> {
+        self.set_person_agent_as(user_id, kind, hint, "key").await
+    }
+
+    /// [`Self::set_person_agent`], signed in by `method`: `key` (a key or a
+    /// token) or, for Claude, `api_key` (an Anthropic API key rather than a
+    /// subscription's token).
+    pub async fn set_person_agent_as(
+        &self,
+        user_id: &str,
+        kind: &str,
+        hint: &str,
+        method: &str,
+    ) -> anyhow::Result<()> {
         self.conn()
             .await?
             .execute(
-                "INSERT INTO person_agents (user_id, kind, hint) VALUES ($1, $2, $3)
+                "INSERT INTO person_agents (user_id, kind, hint, method) VALUES ($1, $2, $3, $4)
                  ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
-                   method = 'key', account = NULL, plan = NULL",
-                &[&user_id, &kind, &hint],
+                   method = EXCLUDED.method, account = NULL, plan = NULL",
+                &[&user_id, &kind, &hint, &method],
             )
             .await?;
         Ok(())
+    }
+
+    /// How `user_id` signed in to `kind` (`key`, `api_key` or `chatgpt`),
+    /// if they did.
+    pub async fn person_agent_method(
+        &self,
+        user_id: &str,
+        kind: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT method FROM person_agents WHERE user_id = $1 AND kind = $2",
+                &[&user_id, &kind],
+            )
+            .await?
+            .map(|r| r.get(0)))
     }
 
     /// Keeps `user_id`'s Codex sign-in as their ChatGPT plan: `hint` is the
