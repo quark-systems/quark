@@ -8,6 +8,7 @@ use quark_coordinator::ToolCall;
 use quark_core::{CoreError, Result};
 use quark_systems::{Issue, IssueDetail, IssueLinkKind, IssuePatch, IssueRef, NewIssue};
 
+use crate::cross_links;
 use crate::issues::{create_one, IssueError, Issues};
 
 /// Most issues `issues` lists in one answer.
@@ -33,7 +34,7 @@ pub async fn run(issues: &Issues, project_id: &str, call: &ToolCall) -> Option<R
         ToolCall::Issue { id } => provider
             .get(id.trim())
             .await
-            .map(|d| detail(&d))
+            .map(|d| detail(&d) + &across(issues, project_id, id.trim()))
             .map_err(core),
         ToolCall::CreateIssue {
             title,
@@ -44,22 +45,35 @@ pub async fn run(issues: &Issues, project_id: &str, call: &ToolCall) -> Option<R
             blocked_by,
             parent,
         } => {
+            let (cross, local): (Vec<String>, Vec<String>) = blocked_by
+                .iter()
+                .cloned()
+                .partition(|b| cross_links::is_cross(b));
             let new = NewIssue {
                 title: title.clone(),
                 description: description.clone().unwrap_or_default(),
                 issue_type: issue_type.clone(),
                 priority: *priority,
                 labels: labels.clone(),
-                blocked_by: blocked_by.clone(),
+                blocked_by: local,
                 parent: parent.clone(),
             };
             if let Err(e) = crate::beads::validate_drafts(&[crate::issues::draft_of(&new)]) {
                 return Some(Err(CoreError::Invalid(e)));
             }
-            create_one(provider.as_ref(), &new, &issues.coordinator(project_id))
-                .await
-                .map(|id| format!("Filed {id}: {}.", title.trim()))
-                .map_err(core)
+            match create_one(provider.as_ref(), &new, &issues.coordinator(project_id)).await {
+                Err(e) => Err(core(e)),
+                Ok(id) => {
+                    let mut out = format!("Filed {id}: {}.", title.trim());
+                    for b in &cross {
+                        match link_across(issues, project_id, &id, b).await {
+                            Ok(said) => out.push_str(&format!(" {said}.")),
+                            Err(e) => out.push_str(&format!(" It was not linked to {b}: {e}")),
+                        }
+                    }
+                    Ok(out)
+                }
+            }
         }
         ToolCall::UpdateIssue {
             id,
@@ -109,6 +123,10 @@ async fn update(
     }
     let mut did = Vec::new();
     for b in blocked_by {
+        if cross_links::is_cross(b) {
+            did.push(link_across(issues, project_id, id, b).await.map_err(core)?);
+            continue;
+        }
         provider
             .link(id, IssueLinkKind::BlockedBy, b.trim())
             .await
@@ -116,6 +134,27 @@ async fn update(
         did.push(format!("it now waits for {}", b.trim()));
     }
     for b in unlink {
+        if cross_links::is_cross(b) {
+            let (other, issue) =
+                cross_links::resolve(issues.store(), project_id, b).map_err(core)?;
+            let key = crate::store::LinkKey {
+                project_id: project_id.to_string(),
+                issue_id: id.to_string(),
+                depends_on_project: other.id.clone(),
+                depends_on_issue: issue.clone(),
+            };
+            if !cross_links::unlink(issues, issues.store(), &key)
+                .await
+                .map_err(core)?
+            {
+                return Err(CoreError::NotFound(format!(
+                    "{id} does not wait for {}:{issue}",
+                    other.name
+                )));
+            }
+            did.push(format!("unlinked {}:{issue}", other.name));
+            continue;
+        }
         provider.unlink(id, b.trim()).await.map_err(core)?;
         did.push(format!("unlinked {}", b.trim()));
     }
@@ -133,6 +172,78 @@ async fn update(
         }
     }
     Ok(format!("{id}: {}.", did.join(", ")))
+}
+
+/// `id`'s links to issues in other Projects, for `issue`: what it waits
+/// for there and what there waits for it. Empty without any.
+fn across(issues: &Issues, project_id: &str, id: &str) -> String {
+    let Ok(links) = issues.store().list_project_links(project_id) else {
+        return String::new();
+    };
+    let name = |pid: &str| {
+        issues
+            .store()
+            .get_project(pid)
+            .map(|p| p.name)
+            .unwrap_or_else(|_| pid.to_string())
+    };
+    let state = |l: &quark_systems::ProjectLink| {
+        if l.resolved_at.is_some() {
+            " (closed)"
+        } else {
+            ""
+        }
+    };
+    let waits: Vec<String> = links
+        .iter()
+        .filter(|l| l.project_id == project_id && l.issue_id == id)
+        .map(|l| {
+            format!(
+                "{}:{}{}",
+                name(&l.depends_on_project),
+                l.depends_on_issue,
+                state(l)
+            )
+        })
+        .collect();
+    let blocks: Vec<String> = links
+        .iter()
+        .filter(|l| l.depends_on_project == project_id && l.depends_on_issue == id)
+        .map(|l| format!("{}:{}{}", name(&l.project_id), l.issue_id, state(l)))
+        .collect();
+    let mut out = String::new();
+    if !waits.is_empty() {
+        out.push_str(&format!(
+            "\nWaits for, in other Projects: {}",
+            waits.join(", ")
+        ));
+    }
+    if !blocks.is_empty() {
+        out.push_str(&format!(
+            "\nOther Projects wait for it: {}",
+            blocks.join(", ")
+        ));
+    }
+    out
+}
+
+/// Makes `id` wait for `r` (`<project>:<issue>`) in another Project.
+async fn link_across(
+    issues: &Issues,
+    project_id: &str,
+    id: &str,
+    r: &str,
+) -> std::result::Result<String, IssueError> {
+    let (other, issue) = cross_links::resolve(issues.store(), project_id, r)?;
+    let link = cross_links::link(issues, issues.store(), project_id, id, &other, &issue).await?;
+    Ok(if link.gate_id.is_some() {
+        format!(
+            "it now waits for {}:{issue}, and stays out of the ready list until that closes",
+            other.name
+        )
+    } else {
+        format!("it now waits for {}:{issue}", other.name)
+    })
 }
 
 fn keep(filter: &str, i: &Issue) -> bool {

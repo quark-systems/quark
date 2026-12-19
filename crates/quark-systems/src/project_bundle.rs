@@ -259,6 +259,30 @@ pub struct ProjectLink {
     /// The Beads dependency type, such as `blocks`.
     pub kind: String,
     pub created_at: String,
+    /// The Beads gate that keeps the waiting issue out of the ready list,
+    /// when its Project keeps its issues in Beads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gate_id: Option<String>,
+    /// When the blocker closed and the link stopped holding the issue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<String>,
+    /// The waiting issue's title, when `GET /v1/projects/{id}/links` could
+    /// read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issue_title: Option<String>,
+    /// The blocker's title, when it could be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depends_on_title: Option<String>,
+}
+
+/// `POST /v1/projects/{id}/links`: make an issue in this Project wait for
+/// an issue in another.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct NewProjectLink {
+    pub issue_id: String,
+    /// The other Project's id.
+    pub depends_on_project: String,
+    pub depends_on_issue: String,
 }
 
 /// Where a Project moved to. While `returned_at` is absent the Project is

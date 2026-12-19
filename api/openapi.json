@@ -6775,7 +6775,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "Dependencies between this Project's issues and another Project's: those\nwhose issue is here and those whose blocker is here.",
+        "summary": "Dependencies between this Project's issues and another Project's: those\nwhose issue is here and those whose blocker is here, resolved ones\nincluded, with each issue's title where its tracker answers.",
         "operationId": "links",
         "parameters": [
           {
@@ -6801,6 +6801,121 @@
               }
             }
           },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Make an issue in this Project wait for an open issue in another Project\non this Quark. When this Project keeps its issues in Beads, a gate holds\nthe issue out of the ready list until the other closes; Quark then\nresolves the link and tells this Project's coordinator.",
+        "operationId": "add_link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProjectLink"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The same Project, or the other issue is closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such Project or issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Stop an issue in this Project waiting for one in another, resolving\nthe gate that held it.",
+        "operationId": "remove_link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_id",
+            "in": "query",
+            "description": "The waiting issue, in this Project.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depends_on_project",
+            "in": "query",
+            "description": "The other Project's id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depends_on_issue",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
           "404": {
             "content": {
               "application/json": {
@@ -19051,6 +19166,27 @@
           }
         }
       },
+      "NewProjectLink": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}/links`: make an issue in this Project wait for\nan issue in another.",
+        "required": [
+          "issue_id",
+          "depends_on_project",
+          "depends_on_issue"
+        ],
+        "properties": {
+          "depends_on_issue": {
+            "type": "string"
+          },
+          "depends_on_project": {
+            "type": "string",
+            "description": "The other Project's id."
+          },
+          "issue_id": {
+            "type": "string"
+          }
+        }
+      },
       "NewSideChat": {
         "type": "object",
         "description": "`POST /v1/projects/{id}/side-chats`.",
@@ -20225,8 +20361,29 @@
           "depends_on_project": {
             "type": "string"
           },
+          "depends_on_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The blocker's title, when it could be read."
+          },
+          "gate_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Beads gate that keeps the waiting issue out of the ready list,\nwhen its Project keeps its issues in Beads."
+          },
           "issue_id": {
             "type": "string"
+          },
+          "issue_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The waiting issue's title, when `GET /v1/projects/{id}/links` could\nread it."
           },
           "kind": {
             "type": "string",
@@ -20234,6 +20391,13 @@
           },
           "project_id": {
             "type": "string"
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the blocker closed and the link stopped holding the issue."
           }
         }
       },

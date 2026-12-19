@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Issues across Projects: an issue can wait for one in another Project (`POST`/`DELETE /v1/projects/{id}/links`,
+  or `<project>:<issue>` in a coordinator's `blocked_by`). A Beads gate keeps it out of the ready list until the
+  blocker closes; quarkd then resolves the gate and tells the waiting coordinator. Issue listings now include
+  Beads gates (quark#614).
 - Program offices in the app: Settings › General › Program office puts a project under one; an office's Overview
   lists its teams with their work and open decisions; a team's Library shows the office's artifacts; decisions a
   team asked its office are marked "From the team" (`brief.team`) (quark#614).

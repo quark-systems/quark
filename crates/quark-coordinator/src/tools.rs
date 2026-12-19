@@ -741,11 +741,17 @@ impl ToolCall {
 pub const ISSUE_FILTERS: &[&str] = &["ready", "open", "in_progress", "blocked", "closed", "all"];
 
 fn issue_ref(field: &str, v: &str) -> std::result::Result<(), String> {
-    if is_issue_id(v.trim()) {
+    let v = v.trim();
+    // An issue in another Project: `<project>:<issue>`.
+    let issue = match v.split_once(':') {
+        Some((project, issue)) if !project.trim().is_empty() => issue.trim(),
+        _ => v,
+    };
+    if is_issue_id(issue) {
         Ok(())
     } else {
         Err(format!(
-            "`{field}` {v:?} is not an issue id such as quark-e1c"
+            "`{field}` {v:?} is not an issue id such as quark-e1c, or <project>:<issue> such as Engine:eng-12"
         ))
     }
 }
@@ -1011,7 +1017,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "type": {"type": "string", "enum": ["bug", "feature", "task", "epic", "chore"], "description": "Default task."},
                     "priority": {"type": "integer", "minimum": 0, "maximum": 4, "description": "0 (highest) to 4; default 2."},
                     "labels": {"type": "array", "items": {"type": "string"}},
-                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues this one waits for, by id."},
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues this one waits for, by id; one in another Project (such as a team in your group) as <project>:<issue>, the Project by name or id."},
                     "parent": text("The epic it is part of, by id.")
                 }),
                 &["title"],
@@ -1031,8 +1037,8 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "status": {"type": "string", "enum": ["open", "in_progress", "blocked", "deferred"]},
                     "close": text("Close it, with this reason (where the work landed, or why it is no longer needed)."),
                     "comment": text("A comment to add."),
-                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues it now waits for, by id."},
-                    "unlink": {"type": "array", "items": {"type": "string"}, "description": "Issues to remove its link to, by id."}
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues it now waits for, by id; one in another Project (such as a team in your group) as <project>:<issue>, the Project by name or id. Quark holds it out of the ready list until that issue closes, then tells you."},
+                    "unlink": {"type": "array", "items": {"type": "string"}, "description": "Issues to remove its link to, by id or <project>:<issue>."}
                 }),
                 &["id"],
             ),
@@ -1310,7 +1316,7 @@ mod tests {
                 json!({"title": "Fix login", "type": "bug", "priority": 1, "labels": ["ui"], "blocked_by": ["quark-a1"], "parent": "quark-9b8"})
             }
             "update_issue" => {
-                json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1"]})
+                json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1", "Engine:eng-12"]})
             }
             "load_skill" => json!({"name": "s"}),
             "fleet" | "system_health" => json!({}),

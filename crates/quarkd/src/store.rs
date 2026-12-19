@@ -39,6 +39,7 @@ mod outbox;
 mod owners;
 mod preferences;
 mod project_links;
+pub use project_links::LinkKey;
 mod project_moves;
 mod pull_requests;
 mod screen_prompts;

@@ -170,6 +170,11 @@ impl Issues {
         self
     }
 
+    /// The store the Projects are in.
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     /// Where `project_id` keeps its issues.
     pub fn tracking(&self, project_id: &str) -> IssueTracking {
         self.store.issue_tracking(project_id).unwrap_or_default()
@@ -246,6 +251,34 @@ impl Issues {
         )
         .relabel(dry_run)
         .await
+    }
+
+    /// Holds `blocks` in `project_id` out of the ready list with a Beads
+    /// gate, when the Project keeps its issues in Beads; `None` for an
+    /// external tracker, which has no gates.
+    pub async fn gate(
+        &self,
+        project_id: &str,
+        blocks: &str,
+        title: &str,
+        reason: &str,
+    ) -> Result<Option<String>, IssueError> {
+        if self.tracking(project_id).provider != IssueProviderKind::Builtin {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.beads
+                .gate(&self.store, &self.home, project_id, blocks, title, reason)
+                .await?,
+        ))
+    }
+
+    /// Resolves gate `id` in `project_id`'s Beads.
+    pub async fn resolve_gate(&self, project_id: &str, id: &str) -> Result<(), IssueError> {
+        Ok(self
+            .beads
+            .resolve_gate(&self.store, &self.home, project_id, id)
+            .await?)
     }
 
     /// The built-in provider, whatever the Project's tracking: its Beads

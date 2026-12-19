@@ -783,7 +783,8 @@ impl Beads {
     }
 
     async fn raw_issues(&self, dir: &Path) -> Result<Vec<BdIssue>, BeadsError> {
-        self.json(dir, &["list", "--all", "--limit", "0"]).await
+        self.json(dir, &["list", "--all", "--include-gates", "--limit", "0"])
+            .await
     }
 
     /// Every bead in the Project's database, highest priority first.
@@ -1082,6 +1083,55 @@ impl Beads {
         let dir = Self::ready_dir(home, project_id)?;
         self.bd(&dir, &["dep", "remove", id, to], &[]).await?;
         changed(store, project_id, Some(id.to_string()), "dep_remove");
+        Ok(())
+    }
+
+    /// Holds `blocks` out of the ready list with a gate titled `title`,
+    /// until [`Self::resolve_gate`]. Returns the gate's id.
+    pub async fn gate(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        blocks: &str,
+        title: &str,
+        reason: &str,
+    ) -> Result<String, BeadsError> {
+        valid_id(blocks)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let (title, reason) = (format!("--title={title}"), format!("--reason={reason}"));
+        let out = self
+            .bd(
+                &dir,
+                &[
+                    "gate", "create", "--blocks", blocks, &title, &reason, "--json",
+                ],
+                &[],
+            )
+            .await?;
+        let id = serde_json::from_str::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .ok_or_else(|| BeadsError::Bd {
+                args: "gate create".into(),
+                message: "no gate id in its answer".into(),
+            })?;
+        changed(store, project_id, Some(blocks.to_string()), "dep_add");
+        Ok(id)
+    }
+
+    /// Resolves (closes) gate `id`, freeing the issue it held.
+    pub async fn resolve_gate(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["gate", "resolve", id], &[]).await?;
+        changed(store, project_id, Some(id.to_string()), "close");
         Ok(())
     }
 
