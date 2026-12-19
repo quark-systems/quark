@@ -35,3 +35,4 @@ a.ov-task:hover { text-decoration: underline; }
 .overview .set-section { background: var(--bg-1); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px 12px; display: flex; flex-direction: column; gap: 8px; align-items: flex-start; min-width: 0; }
 .overview .set-section h2 { margin: 0; font: 600 11px var(--mono); text-transform: uppercase; letter-spacing: .06em; color: var(--fg-dim); }
 .overview .set-section p { margin: 0; }
+.ov-when.ov-stat { width: auto; white-space: nowrap; }

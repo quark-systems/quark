@@ -14646,6 +14646,13 @@
               "null"
             ],
             "description": "Why the asker recommends it."
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The team Project whose coordinator asked this in its program office\n(quark#614); the answer goes back to that team too."
           }
         }
       },

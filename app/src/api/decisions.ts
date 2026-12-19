@@ -19,6 +19,8 @@ export interface DecisionBrief {
   /** Pull request URLs, task or issue ids waiting on the answer. */
   blocks?: string[];
   evidence?: EvidenceLink[];
+  /** The team project whose coordinator asked this in its program office; the answer goes back to it too. */
+  team?: string | null;
 }
 export interface Decision {
   id: string;

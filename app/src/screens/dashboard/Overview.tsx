@@ -19,6 +19,8 @@ import { useLabels } from "../../persona";
 import { ArtifactCard } from "../../ui";
 import { libraryList, makerOf } from "../../artifacts";
 import { openArtifact } from "../../shell/projectPanel";
+import { ProjectLabel } from "../../ui/ProjectLabel";
+import { officeOf, teamsOf } from "../../projectGroups";
 
 /** How often the tab re-reads while open; the daemon folds new log entries on each read. */
 const REFRESH_MS = 5000;
@@ -90,6 +92,8 @@ export function Overview({ project: pid }: { project: string }) {
             </div>
           )}
           <Cards pid={pid} counts={counts} />
+          <Office pid={pid} />
+          <Teams pid={pid} />
           <PinnedArtifacts pid={pid} />
           <div className="ov-columns">
           <section className="set-section" data-testid="overview-digest">
@@ -263,5 +267,56 @@ function PinnedArtifacts({ pid }: { pid: string }) {
         ))}
       </div>
     </section>
+  );
+}
+
+/** Worker states that count as work under way on a team's row. */
+const UNDER_WAY = new Set(["queued", "running", "needs_decision", "blocked", "in_review"]);
+
+/** A program office's teams, each with its work under way and open decisions. */
+function Teams({ pid }: { pid: string }) {
+  const projects = useStore((s) => s.projects);
+  const tasks = useStore((s) => s.tasks);
+  const decisions = useStore((s) => s.decisions);
+  const teams = useMemo(() => teamsOf(projects, pid), [projects, pid]);
+  const rows = useMemo(() => teams.map((t) => ({
+    team: t,
+    working: Object.values(tasks).filter((x) => x.project_id === t.id && UNDER_WAY.has(x.state)).length,
+    open: Object.values(decisions).filter((d) => d.project_id === t.id && d.state === "open").length,
+  })), [teams, tasks, decisions]);
+  if (!rows.length) return null;
+  return (
+    <section className="set-section" data-testid="overview-teams">
+      <div className="ov-head"><h2>Teams</h2><span className="faint">{rows.length}</span></div>
+      <ul className="ov-list">
+        {rows.map(({ team, working, open }) => (
+          <li key={team.id} className="ov-row" data-testid="overview-team">
+            <div className="ov-main">
+              <div className="ov-line">
+                <a href={href({ name: "overview", project: team.id })}><ProjectLabel project={team.id} size="sm" /></a>
+              </div>
+              {team.goal && <div className="ov-note dim" title={team.goal}>{team.goal}</div>}
+            </div>
+            <span className="ov-when ov-stat faint">{working} under way</span>
+            {open > 0
+              ? <a className="ov-when ov-stat" href={href({ name: "decisions", project: team.id })}>{open} to decide</a>
+              : <span className="ov-when ov-stat faint">nothing to decide</span>}
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+/** For a team: the program office it works under. */
+function Office({ pid }: { pid: string }) {
+  const projects = useStore((s) => s.projects);
+  const office = officeOf(projects, pid);
+  if (!office) return null;
+  return (
+    <div className="ov-goal" data-testid="overview-office">
+      <span className="faint">Program office</span>
+      <p><a href={href({ name: "overview", project: office.id })}><ProjectLabel project={office.id} size="sm" /></a></p>
+    </div>
   );
 }

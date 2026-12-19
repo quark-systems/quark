@@ -1017,6 +1017,7 @@ impl Hands for EngineHands {
                         me.name,
                         brief.context.as_deref().unwrap_or("").trim()
                     ));
+                    brief.team = Some(me.id.clone());
                     let key = crate::store::child_decision_key(&me.id, &key);
                     let d = store.ask_from_coordinator(&parent.id, &key, &question, brief, None)?;
                     Ok((parent, d))
@@ -1868,6 +1869,7 @@ mod tests {
             there[0].brief.context.as_deref(),
             Some("From Quark: Two teams change them.")
         );
+        assert_eq!(there[0].brief.team.as_deref(), Some(p.as_str()));
         assert!(store
             .list_project_decisions(Some(p.as_str()), None)
             .unwrap()

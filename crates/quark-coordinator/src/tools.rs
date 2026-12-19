@@ -416,6 +416,7 @@ impl ToolCall {
                 asked_by: Some("coordinator".into()),
                 blocks: blocks.clone(),
                 evidence: evidence.clone(),
+                team: None,
             }
             .normalized(),
         )
