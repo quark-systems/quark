@@ -1412,9 +1412,20 @@ async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
     let url = serve(to.app.clone()).await;
 
     // No plan yet.
-    let (status, _) = call(&from.app, "GET", &format!("/v1/projects/{pid}/split-plan"), None).await;
+    let (status, _) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let ws = from.store.get_project(&pid).unwrap().workspace_path.unwrap();
+    let ws = from
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .workspace_path
+        .unwrap();
     for (team, goal) in [("engine", "Build the engine"), ("lake", "Write the lake")] {
         let dir = std::path::Path::new(&ws).join("export/teams").join(team);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1424,7 +1435,13 @@ async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
         )
         .unwrap();
     }
-    let (status, plan) = call(&from.app, "GET", &format!("/v1/projects/{pid}/split-plan"), None).await;
+    let (status, plan) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{plan}");
     let names: Vec<&str> = plan["spec"]["targets"]
         .as_array()
@@ -1432,7 +1449,11 @@ async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(names, ["Tempo engine", "Tempo lake", "Program office"], "{plan}");
+    assert_eq!(
+        names,
+        ["Tempo engine", "Tempo lake", "Program office"],
+        "{plan}"
+    );
     assert_eq!(plan["spec"]["parent"], "Program office");
 
     let (status, report) = call(

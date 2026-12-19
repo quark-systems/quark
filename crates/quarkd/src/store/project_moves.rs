@@ -54,9 +54,10 @@ impl Store {
         let targets = if targets.is_empty() {
             None
         } else {
-            Some(serde_json::to_string(targets).map_err(|e| {
-                super::StoreError::Invalid(format!("move targets: {e}"))
-            })?)
+            Some(
+                serde_json::to_string(targets)
+                    .map_err(|e| super::StoreError::Invalid(format!("move targets: {e}")))?,
+            )
         };
         self.write(|tx, _events| {
             tx.execute(
@@ -107,7 +108,10 @@ mod tests {
             })
             .unwrap();
         assert!(!s.is_moved(&p.id).unwrap());
-        assert_eq!(s.record_move(&p.id, "https://a", &[]).unwrap().generation, 1);
+        assert_eq!(
+            s.record_move(&p.id, "https://a", &[]).unwrap().generation,
+            1
+        );
         assert!(s.is_moved(&p.id).unwrap());
         s.record_return(&p.id).unwrap();
         assert!(!s.is_moved(&p.id).unwrap());

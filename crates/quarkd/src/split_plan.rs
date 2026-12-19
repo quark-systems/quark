@@ -82,7 +82,10 @@ pub fn read(dir: &Path, rest: Option<&str>) -> Result<(SplitSpec, PlanNotes), Pl
         targets.push(target);
     }
     let several = |m: BTreeMap<String, usize>| -> BTreeSet<String> {
-        m.into_iter().filter(|(_, n)| *n > 1).map(|(k, _)| k).collect()
+        m.into_iter()
+            .filter(|(_, n)| *n > 1)
+            .map(|(k, _)| k)
+            .collect()
     };
     let shared = several(memory_teams);
     let shared_files = several(artifact_teams);

@@ -15,8 +15,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, ProjectImportReport,
-    MovedTarget, ProjectMove, ReturnProject, ReturnReport, SplitPlan, Task, TaskState,
+    CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, MovedTarget,
+    ProjectImportReport, ProjectMove, ReturnProject, ReturnReport, SplitPlan, Task, TaskState,
     UnmoveProject,
 };
 use utoipa::OpenApi;
@@ -45,7 +45,10 @@ pub struct Api;
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/projects/{id}/move", axum::routing::get(get_move))
-        .route("/v1/projects/{id}/split-plan", axum::routing::get(split_plan))
+        .route(
+            "/v1/projects/{id}/split-plan",
+            axum::routing::get(split_plan),
+        )
 }
 
 /// Where a Project's coordinator keeps a split plan: `export/` in its
@@ -96,12 +99,11 @@ pub async fn split_plan(
         None => Some(OFFICE.to_string()),
     };
     let read_dir = dir.clone();
-    let (spec, notes) = tokio::task::spawn_blocking(move || {
-        crate::split_plan::read(&read_dir, rest.as_deref())
-    })
-    .await
-    .map_err(internal)?
-    .map_err(|e| ApiError::invalid(e.to_string()))?;
+    let (spec, notes) =
+        tokio::task::spawn_blocking(move || crate::split_plan::read(&read_dir, rest.as_deref()))
+            .await
+            .map_err(internal)?
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
     Ok(Json(SplitPlan {
         dir: dir.to_string_lossy().into_owned(),
         spec,
@@ -550,7 +552,9 @@ async fn bring_back(
 /// Whether the target imported every one of the `expected` Projects.
 fn imported(r: &ProjectImportReport, expected: usize) -> bool {
     r.targets.len() >= expected.max(1)
-        && r.targets.iter().all(|t| t.outcome == ImportOutcome::Imported)
+        && r.targets
+            .iter()
+            .all(|t| t.outcome == ImportOutcome::Imported)
 }
 
 fn at_work(t: &Task) -> bool {
