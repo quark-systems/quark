@@ -185,8 +185,13 @@ func main() {
 		gpt := newTokens(&awsStore{ddb: st.ddb, seal: st.seal, table: st.table, kind: chatgptKind,
 			plain: map[string]cachedPair{}, keys: map[string]cachedPair{}}, openai, hex.EncodeToString(owner))
 		s.chatgpt = gpt
+		// Owners' Builder ID sign-ins for Kiro, refreshed at AWS SSO OIDC with the client each sign-in registered.
+		kiro := newTokens(&awsStore{ddb: st.ddb, seal: st.seal, table: st.table, kind: kiroSSOKind,
+			plain: map[string]cachedPair{}, keys: map[string]cachedPair{}},
+			&awsOIDC{base: os.Getenv("KIRO_OIDC_URL"), client: &http.Client{Timeout: 20 * time.Second}}, hex.EncodeToString(owner))
+		s.kiroSSO = kiro
 		prevWait := wait
-		wait = func() { prevWait(); gpt.Wait() }
+		wait = func() { prevWait(); gpt.Wait(); kiro.Wait() }
 		// Quark Cloud's GitHub App (not quark8s's): its user tokens, kept at sign-in, are refreshed with its own client.
 		if id, secret := os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_ID"), os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_SECRET"); id != "" && secret != "" {
 			gh := &githubOAuth{tokenURL: env("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),

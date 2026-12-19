@@ -589,7 +589,7 @@ impl Db {
     /// Each agent kind's members of `org` who signed in to it themselves:
     /// (kind, user, set_at), by kind then name. Codex signed in with a
     /// ChatGPT plan is kind `codex:chatgpt`, Claude with an Anthropic API
-    /// key `claude:api_key`.
+    /// key `claude:api_key`, Kiro with a Builder ID `kiro:sso`.
     pub async fn org_person_agents(
         &self,
         org_id: &str,
@@ -599,7 +599,7 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT CASE WHEN a.method IN ('chatgpt', 'api_key') THEN a.kind || ':' || a.method ELSE a.kind END,
+                    "SELECT CASE WHEN a.method IN ('chatgpt', 'api_key', 'sso') THEN a.kind || ':' || a.method ELSE a.kind END,
                             u.id, u.name, u.login, {}, a.set_at
                        FROM person_agents a JOIN memberships m ON m.user_id = a.user_id AND m.org_id = $1
                        JOIN users u ON u.id = a.user_id
@@ -1078,6 +1078,45 @@ impl Db {
             )
             .await?;
         Ok(())
+    }
+
+    /// Keeps `user_id`'s Kiro sign-in as their AWS Builder ID: `hint` names
+    /// it, `start_url` and `region` are where it signs in (not secret: a
+    /// runtime's placeholder login carries them).
+    pub async fn set_person_kiro_sso(
+        &self,
+        user_id: &str,
+        hint: &str,
+        start_url: &str,
+        region: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_agents (user_id, kind, hint, method, account, plan)
+                 VALUES ($1, 'kiro', $2, 'sso', $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = 'sso', account = EXCLUDED.account, plan = EXCLUDED.plan",
+                &[&user_id, &hint, &start_url, &region],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Where `user_id`'s Kiro signs in (start URL, region), when they signed
+    /// in with a Builder ID rather than a key.
+    pub async fn person_kiro_sso(&self, user_id: &str) -> anyhow::Result<Option<(String, String)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT account, plan FROM person_agents
+                  WHERE user_id = $1 AND kind = 'kiro' AND method = 'sso'
+                    AND account IS NOT NULL AND plan IS NOT NULL",
+                &[&user_id],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1))))
     }
 
     /// The ChatGPT account (id, plan) `user_id`'s Codex signs in with, when

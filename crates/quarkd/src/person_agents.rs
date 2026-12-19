@@ -2,8 +2,8 @@
 //! core).
 //!
 //! A person saves a Claude token (`claude setup-token`) or an Anthropic API
-//! key, a Kiro key, an IBM Bob key, or an OpenAI API key or ChatGPT sign-in
-//! for Codex once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
+//! key, a Kiro key or Builder ID sign-in, an IBM Bob key, or an OpenAI API
+//! key or ChatGPT sign-in for Codex once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
 //! at its edge and adds it to the requests of every runtime they own, so it
 //! never enters a runtime. The core asks Quark Cloud whose it is and which
 //! kinds they keep ([`crate::remote_core::Core::owner_agents`]) and keeps one
@@ -55,6 +55,18 @@ pub struct OwnerAgents {
     /// replaces in `x-api-key`.
     #[serde(default)]
     pub claude_api_key: bool,
+    /// Kiro signs in with the owner's AWS Builder ID, not a key: where its
+    /// placeholder login says it signed in.
+    #[serde(default)]
+    pub kiro_sso: Option<KiroSso>,
+}
+
+/// Where the owner's Kiro sign-in is from. Not secret: the edge adds the
+/// token Kiro sends.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct KiroSso {
+    pub start_url: String,
+    pub region: String,
 }
 
 /// The owner's ChatGPT account for Codex. Not secret: Codex sends the id as
@@ -194,15 +206,16 @@ pub fn kind_of(harness: &str) -> Option<&'static str> {
 }
 
 /// Whether `a` is an account this module keeps: a placeholder key or
-/// token, or Codex's placeholder ChatGPT login.
+/// token, or Codex's or Kiro's placeholder login.
 pub fn kept(a: &quark_systems::Account) -> bool {
     a.source == Some(quark_systems::AccountSource::Account)
         && !a.default
         && (a.api_key
             || a.token
-            || a.config_dir
-                .as_deref()
-                .is_some_and(|d| is_chatgpt_dir(std::path::Path::new(d))))
+            || a.config_dir.as_deref().is_some_and(|d| {
+                let d = std::path::Path::new(d);
+                is_chatgpt_dir(d) || is_kiro_sso_dir(d)
+            }))
 }
 
 /// The harnesses `owner` keeps a sign-in for that the org allows.
@@ -217,9 +230,11 @@ pub fn wanted(kinds: &[String], policies: &[AgentPolicy]) -> Vec<(&'static str, 
 }
 
 /// [`wanted`] for what Quark Cloud said: Codex signed in with a ChatGPT
-/// plan, or Claude with an Anthropic API key, where it says so.
+/// plan, Claude with an Anthropic API key, or Kiro with a Builder ID, where
+/// it says so.
 fn wanted_with(agents: &OwnerAgents, policies: &[AgentPolicy]) -> Vec<(&'static str, Way)> {
     let chatgpt = agents.codex_chatgpt.is_some();
+    let builder_id = agents.kiro_sso.is_some();
     agents
         .agents
         .iter()
@@ -227,6 +242,7 @@ fn wanted_with(agents: &OwnerAgents, policies: &[AgentPolicy]) -> Vec<(&'static 
         .map(|(h, way)| match h {
             "codex" if chatgpt => (h, Way::Subscription),
             "claude-code" if agents.claude_api_key => (h, Way::ApiKey),
+            "kiro" if builder_id => (h, Way::Subscription),
             _ => (h, way),
         })
         .filter(|(h, way)| crate::agent_policies::check(policies, h, *way).is_ok())
@@ -308,21 +324,83 @@ fn write_placeholder(
     account: &CodexChatGpt,
     owner: &str,
 ) -> std::io::Result<()> {
+    write_private(dir, "auth.json", &placeholder_login(account, owner))
+}
+
+/// The variable a Kiro launch carries its placeholder Builder ID login in,
+/// as base64 of [`kiro_login`], for `quark_harness::prepare_folder` to
+/// write into Kiro's store wherever it starts: Kiro keeps one login per
+/// home folder, so it has no account directory to point at. Not secret: no
+/// token in it works.
+pub const KIRO_LOGIN_ENV: &str = "QUARK_KIRO_SSO_LOGIN";
+
+/// Where the owner's placeholder Kiro login lives on the core.
+pub fn kiro_sso_dir(home: &std::path::Path, owner: &str) -> std::path::PathBuf {
+    home.join("person-agents").join(format!("kiro-sso-{owner}"))
+}
+
+/// Whether `dir` is one [`kiro_sso_dir`] made.
+pub fn is_kiro_sso_dir(dir: &std::path::Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("kiro-sso-"))
+        && dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "person-agents")
+}
+
+/// Kiro's Builder ID login with placeholder tokens and client: the rows
+/// Kiro keeps (`kirocli:odic:token`, `kirocli:odic:device-registration`),
+/// as `{"token", "registration"}`. Kiro starts signed in, sends the access
+/// token to its service, and the edge replaces it with the owner's own.
+/// `prepare_folder` dates them ten years out when it writes them, so Kiro
+/// never refreshes them itself.
+pub fn kiro_login(sso: &KiroSso, owner: &str) -> serde_json::Value {
+    let scopes = [
+        "codewhisperer:completions",
+        "codewhisperer:analysis",
+        "codewhisperer:conversations",
+    ];
+    serde_json::json!({
+        "token": {
+            "access_token": format!("quark-placeholder-access-added-at-egress-{owner}"),
+            "refresh_token": format!("quark-placeholder-refresh-added-at-egress-{owner}"),
+            "region": sso.region,
+            "start_url": sso.start_url,
+            "oauth_flow": "DeviceCode",
+            "scopes": scopes,
+        },
+        "registration": {
+            "client_id": "quark-placeholder-client",
+            "client_secret": "quark-placeholder-client-secret",
+            "region": sso.region,
+            "oauth_flow": "DeviceCode",
+            "scopes": scopes,
+        },
+    })
+}
+
+/// Writes `value` as `file` in `dir`, both private.
+fn write_private(
+    dir: &std::path::Path,
+    file: &str,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    let file = dir.join("auth.json");
-    let tmp = dir.join(".auth.json.quark");
-    std::fs::write(&tmp, placeholder_login(account, owner).to_string())?;
+    let tmp = dir.join(format!(".{file}.quark"));
+    std::fs::write(&tmp, value.to_string())?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
-    std::fs::rename(tmp, file)
+    std::fs::rename(tmp, dir.join(file))
 }
 
 /// Makes the owner's accounts match `agents`: one placeholder account per
@@ -376,6 +454,20 @@ pub async fn reconcile(
         }
         _ => None,
     };
+    // Kiro with a Builder ID likewise, its login carried to every launch.
+    let builder_id = match (owner, &agents.kiro_sso) {
+        (Some(o), Some(sso)) if want.contains(&("kiro", Way::Subscription)) => {
+            let dir = kiro_sso_dir(&accounts.home(), &o.id);
+            match write_private(&dir, "login.json", &kiro_login(sso, &o.id)) {
+                Ok(()) => Some(dir),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not write Kiro's placeholder login");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     for (harness, way) in &want {
         if have.iter().any(|a| {
             kept(a) && !a.removing && a.harness == *harness && way_of(a) == *way && theirs(a)
@@ -383,8 +475,13 @@ pub async fn reconcile(
             continue;
         }
         let secret = owner.map(|o| placeholder(&o.id));
-        let input = if *harness == "codex" && *way == Way::Subscription {
-            let Some(dir) = &chatgpt else { continue };
+        let login_dir = match (*harness, *way) {
+            ("codex", Way::Subscription) => Some(&chatgpt),
+            ("kiro", Way::Subscription) => Some(&builder_id),
+            _ => None,
+        };
+        let input = if let Some(dir) = login_dir {
+            let Some(dir) = dir else { continue };
             CreateAccount {
                 harness: (*harness).into(),
                 label: Some(LABEL.into()),
@@ -632,5 +729,28 @@ mod tests {
         )
         .unwrap();
         assert!(said.claude_api_key);
+        // Kiro with a Builder ID is a subscription.
+        let builder_id = OwnerAgents {
+            agents: kinds.clone(),
+            kiro_sso: Some(KiroSso {
+                start_url: "https://view.awsapps.com/start".into(),
+                region: "us-east-1".into(),
+            }),
+            ..OwnerAgents::default()
+        };
+        assert!(wanted_with(&builder_id, &p).contains(&("kiro", Way::Subscription)));
+        let said: OwnerAgents = serde_json::from_str(
+            r#"{"owner": null, "agents": ["kiro"], "kiro_sso": {"start_url": "https://view.awsapps.com/start", "region": "us-east-1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(said.kiro_sso.unwrap().region, "us-east-1");
+    }
+
+    #[test]
+    fn only_its_own_folder_is_a_kiro_login() {
+        let home = std::path::Path::new("/q");
+        assert!(is_kiro_sso_dir(&kiro_sso_dir(home, "usr_1")));
+        assert!(!is_kiro_sso_dir(std::path::Path::new("/q/kiro-sso-usr_1")));
+        assert!(!is_kiro_sso_dir(&chatgpt_dir(home, "usr_1")));
     }
 }

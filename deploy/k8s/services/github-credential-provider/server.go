@@ -55,6 +55,8 @@ type server struct {
 	ownerTokens accessTokens
 	// chatgpt: an owner's ChatGPT sign-in for Codex (chatgpt.go), refreshed with OpenAI. nil serves none.
 	chatgpt accessTokens
+	// kiroSSO: an owner's Builder ID sign-in for Kiro (kiro_sso.go), refreshed at AWS SSO OIDC. nil serves none.
+	kiroSSO accessTokens
 }
 
 type apiKeys interface {
@@ -137,7 +139,10 @@ func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprov
 		return s.fetchOrgAgent(ctx, dp, kind)
 	}
 	if uri == chatgptURI {
-		return s.fetchOwnerChatGPT(ctx, dp)
+		return s.fetchOwnerRefreshed(ctx, dp, "chatgpt", s.chatgpt)
+	}
+	if uri == kiroSSOURI {
+		return s.fetchOwnerRefreshed(ctx, dp, "kiro-sso", s.kiroSSO)
 	}
 	if kind, ok := strings.CutPrefix(uri, personAgentURIPrefix); ok && slices.Contains(personAgentKinds, kind) {
 		return s.fetchPersonAgent(ctx, dp, kind)
@@ -227,33 +232,34 @@ func (s *server) fetchPersonAgent(ctx context.Context, dp, kind string) (*credpr
 	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(key)}, nil
 }
 
-// fetchOwnerChatGPT serves a runtime's actor its owner's ChatGPT access token, refreshed when it is about to expire.
-// A runtime is its owner's alone, so it is never added to anyone else's requests.
-func (s *server) fetchOwnerChatGPT(ctx context.Context, dp string) (*credprovider.FetchSecretResponse, error) {
-	if s.chatgpt == nil || s.owners == nil {
-		return nil, status.Error(codes.NotFound, "no one's ChatGPT sign-in here")
+// fetchOwnerRefreshed serves a runtime's actor its owner's access token of a sign-in the provider refreshes (kind
+// "chatgpt" or "kiro-sso"), refreshed when it is about to expire. A runtime is its owner's alone, so it is never added
+// to anyone else's requests.
+func (s *server) fetchOwnerRefreshed(ctx context.Context, dp, kind string, toks accessTokens) (*credprovider.FetchSecretResponse, error) {
+	if toks == nil || s.owners == nil {
+		return nil, status.Error(codes.NotFound, "no one's "+kind+" sign-in here")
 	}
 	owner, err := s.owners.Owner(ctx, dp)
 	if err != nil {
-		slog.Error("fetch failed", "dp", dp, "person_agent", "chatgpt", "err", err)
+		slog.Error("fetch failed", "dp", dp, "person_agent", kind, "err", err)
 		return nil, status.Error(codes.Unavailable, "owner unavailable")
 	}
 	if owner == "" {
 		return nil, status.Error(codes.NotFound, "the runtime has no owner")
 	}
-	tok, err := s.chatgpt.Access(ctx, owner)
+	tok, err := toks.Access(ctx, owner)
 	switch {
 	case errors.Is(err, errNotConnected):
-		slog.Info("fetch denied", "dp", dp, "person_agent", "chatgpt", "reason", "the owner keeps none")
-		return nil, status.Error(codes.NotFound, "the runtime's owner keeps no ChatGPT sign-in")
+		slog.Info("fetch denied", "dp", dp, "person_agent", kind, "reason", "the owner keeps none")
+		return nil, status.Error(codes.NotFound, "the runtime's owner keeps no "+kind+" sign-in")
 	case errors.Is(err, errReauth):
-		slog.Info("fetch denied", "dp", dp, "person_agent", "chatgpt", "reason", "OpenAI refused the refresh: sign in again")
-		return nil, status.Error(codes.NotFound, "the owner's ChatGPT sign-in has expired; they sign in again")
+		slog.Info("fetch denied", "dp", dp, "person_agent", kind, "reason", "the refresh was refused: sign in again")
+		return nil, status.Error(codes.NotFound, "the owner's "+kind+" sign-in has expired; they sign in again")
 	case err != nil:
-		slog.Error("fetch failed", "dp", dp, "person_agent", "chatgpt", "err", err)
+		slog.Error("fetch failed", "dp", dp, "person_agent", kind, "err", err)
 		return nil, status.Error(codes.Unavailable, "token unavailable")
 	}
-	slog.Debug("fetch", "dp", dp, "person_agent", "chatgpt")
+	slog.Debug("fetch", "dp", dp, "person_agent", kind)
 	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(tok)}, nil
 }
 

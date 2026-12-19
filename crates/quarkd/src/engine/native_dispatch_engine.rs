@@ -81,6 +81,9 @@ pub const ACCOUNT_ENVS: &[&str] = &[
     // Codex signed in with a person's ChatGPT plan on Quark Cloud: its
     // placeholder login, for a worker host to write.
     "QUARK_CODEX_CHATGPT_AUTH",
+    // Kiro signed in with a person's Builder ID on Quark Cloud: its
+    // placeholder login, written into Kiro's store before launch.
+    "QUARK_KIRO_SSO_LOGIN",
     "BOB_TEAM_ID",
 ];
 /// Longest task id made from a title, before any `-<n>` suffix.

@@ -207,6 +207,9 @@ export interface SignedIn { id: string; device: string; since: string; last: str
 /** OpenAI's sign-in for Codex under way: the person enters `user_code` at `verification_uri`. */
 export interface ChatGptCode { device_auth_id: string; user_code: string; verification_uri: string; interval: number }
 export interface ChatGptFinish { state: "pending" | "done"; email?: string | null; plan?: string | null }
+/** A Builder ID sign-in for Kiro under way: `pending` goes back to finish it. */
+export interface KiroCode { user_code: string; verification_uri: string; interval: number; pending: string }
+export interface KiroFinish { state: "pending" | "done" }
 export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; plan?: string | null; state?: "ok" | "broken" | null; projects?: number | null; quota?: SignInQuota | null }
 export interface SignInQuota { state: string; remaining_percent?: number | null; detail?: string | null; checked_at?: string | null }
 
@@ -280,6 +283,8 @@ export const api = {
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
   startChatGpt: () => call<ChatGptCode>("POST", "/v1/me/agents/codex/chatgpt"),
   finishChatGpt: (c: ChatGptCode) => call<ChatGptFinish>("POST", "/v1/me/agents/codex/chatgpt/finish", { device_auth_id: c.device_auth_id, user_code: c.user_code }),
+  startKiroSso: () => call<KiroCode>("POST", "/v1/me/agents/kiro/sso"),
+  finishKiroSso: (c: KiroCode) => call<KiroFinish>("POST", "/v1/me/agents/kiro/sso/finish", { pending: c.pending }),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),

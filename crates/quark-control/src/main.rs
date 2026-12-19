@@ -358,6 +358,9 @@ async fn main() -> anyhow::Result<()> {
         openai: Arc::new(quark_control::chatgpt::OpenAi::new(
             &std::env::var("OPENAI_AUTH_URL").unwrap_or_else(|_| "https://auth.openai.com".into()),
         )?),
+        kiro: Arc::new(quark_control::kiro_sso::AwsOidc::new(
+            std::env::var("KIRO_OIDC_URL").ok().as_deref(),
+        )?),
         sign_in: quark_control::sign_in::Policy::parse(
             &args.sign_in,
             &args.admins,

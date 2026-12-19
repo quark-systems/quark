@@ -108,6 +108,7 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         clusters: None,
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     });
     Some(quark_control::router(app))
@@ -153,6 +154,47 @@ impl quark_control::chatgpt::OpenAiAuth for FakeOpenAi {
             id_token,
             expires_in: Some(864000),
         }))
+    }
+}
+
+/// AWS's device sign-in for Kiro: the device code "ready" is approved,
+/// "refused" was denied, any other is still waiting.
+struct FakeKiro;
+
+#[async_trait]
+impl quark_control::kiro_sso::KiroAuth for FakeKiro {
+    async fn start(&self) -> anyhow::Result<quark_control::kiro_sso::DeviceCode> {
+        let pending = |code: &str| {
+            quark_control::kiro_sso::Pending {
+                region: "us-east-1".into(),
+                start_url: quark_control::kiro_sso::BUILDER_ID_START_URL.into(),
+                client_id: "cid".into(),
+                client_secret: "csecret".into(),
+                device_code: code.into(),
+            }
+            .encode()
+        };
+        Ok(quark_control::kiro_sso::DeviceCode {
+            user_code: "WXYZ-1234".into(),
+            verification_uri: "https://device.sso.us-east-1.amazonaws.com/?user_code=WXYZ-1234"
+                .into(),
+            interval: 5,
+            pending: pending("waiting"),
+        })
+    }
+    async fn finish(
+        &self,
+        p: &quark_control::kiro_sso::Pending,
+    ) -> anyhow::Result<Option<quark_control::kiro_sso::Tokens>> {
+        match p.device_code.as_str() {
+            "ready" => Ok(Some(quark_control::kiro_sso::Tokens {
+                access_token: "aoa-secret".into(),
+                refresh_token: "aor-secret".into(),
+                expires_in: Some(3600),
+            })),
+            "refused" => anyhow::bail!("AWS refused the sign-in (access_denied)"),
+            _ => Ok(None),
+        }
     }
 }
 
@@ -827,6 +869,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         clusters: None,
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
@@ -1727,6 +1770,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -2116,6 +2160,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -3072,6 +3117,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         clusters: Some(Arc::new(EgressCluster::default())),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ann = sign_in(&r, &person()).await;
@@ -3212,6 +3258,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
@@ -4294,7 +4341,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_eq!(
         v,
-        json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "trackers": [], "cloud_accounts": []})
+        json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "kiro_sso": null, "trackers": [], "cloud_accounts": []})
     );
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
@@ -4538,6 +4585,7 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let me = sign_in(&r, &person()).await;
@@ -4658,6 +4706,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
         clusters: None,
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse(
             "allowlist",
             &admin_id,
@@ -5055,6 +5104,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         clusters: Some(Arc::new(FleetCluster)),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
             .unwrap(),
     }));
@@ -5202,6 +5252,7 @@ async fn a_person_signs_codex_in_with_chatgpt() {
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
@@ -5386,6 +5437,7 @@ async fn a_person_signs_claude_in_with_an_api_key() {
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
@@ -5533,4 +5585,185 @@ async fn a_person_signs_claude_in_with_an_api_key() {
     let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/claude", Some(at), None).await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     assert_eq!(edge(before), vec![("anthropic".into(), false)]);
+}
+
+/// Kiro signed in with a person's Builder ID: AWS's device sign-in, the
+/// tokens and their client handed to the edge as `kiro-sso`, one sign-in
+/// per agent, and the core told where its placeholder login signs in.
+#[tokio::test]
+async fn a_person_signs_kiro_in_with_a_builder_id() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let edge = |from: usize| -> Vec<(String, bool)> {
+        cluster.people.lock().unwrap()[from..]
+            .iter()
+            .map(|c| (c.1.clone(), c.2.is_some()))
+            .collect()
+    };
+    let pending = |code: &str| {
+        quark_control::kiro_sso::Pending {
+            region: "us-east-1".into(),
+            start_url: quark_control::kiro_sso::BUILDER_ID_START_URL.into(),
+            client_id: "cid".into(),
+            client_secret: "csecret".into(),
+            device_code: code.into(),
+        }
+        .encode()
+    };
+    let finish = |code: &str| {
+        let r = r.clone();
+        let at = at.to_string();
+        let body = json!({"pending": pending(code)});
+        async move {
+            call(
+                &r,
+                "POST",
+                "/v1/me/agents/kiro/sso/finish",
+                Some(&at),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // A Kiro key first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, v, _) = call(&r, "POST", "/v1/me/agents/kiro/sso", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user_code"], "WXYZ-1234");
+    assert!(v["pending"].as_str().is_some_and(|p| !p.is_empty()));
+    let (s, v, _) = finish("waiting").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "pending"})));
+    let (s, _, _) = finish("refused").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/me/agents/kiro/sso/finish",
+        Some(at),
+        Some(json!({"pending": "nonsense"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let before = cluster.people.lock().unwrap().len();
+    let (s, v, _) = finish("ready").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "done"})));
+    // The edge gets tokens and client as its `kiro-sso`, and the key goes.
+    assert_eq!(
+        edge(before),
+        vec![("kiro-sso".into(), true), ("kiro".into(), false)]
+    );
+    let key: serde_json::Value =
+        serde_json::from_str(cluster.people.lock().unwrap()[before].2.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        key,
+        json!({"access_token": "aoa-secret", "refresh_token": "aor-secret", "client_id": "cid",
+            "client_secret": "csecret", "region": "us-east-1", "expires_in": 3600})
+    );
+
+    // Quark Cloud keeps where it signs in, never the tokens.
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let kiro = &v["agents"][0];
+    assert_eq!(
+        (kiro["kind"].as_str(), kiro["method"].as_str()),
+        (Some("kiro"), Some("subscription")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("secret"), "{v}");
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["kiro"]["people"][0]["method"], "subscription",
+        "{v}"
+    );
+
+    // An org that allows Kiro only with keys refuses it.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/kiro"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": false, "api_key": true})),
+    )
+    .await;
+    assert!(s.is_success());
+    let (s, _, _) = call(&r, "POST", "/v1/me/agents/kiro/sso", Some(at), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // A key again replaces it, at the edge too; then removed.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_efghwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("kiro".into(), true), ("kiro-sso".into(), false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
 }

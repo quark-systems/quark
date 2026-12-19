@@ -83,6 +83,8 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/me/agents/{kind}",
             put(set_my_agent).delete(remove_my_agent),
         )
+        .route("/v1/me/agents/kiro/sso", post(start_my_kiro_sso))
+        .route("/v1/me/agents/kiro/sso/finish", post(finish_my_kiro_sso))
         .route("/v1/me/agents/codex/chatgpt", post(start_my_chatgpt))
         .route(
             "/v1/me/agents/codex/chatgpt/finish",
@@ -2117,6 +2119,7 @@ async fn agent_policies(
             "claude" => ("claude-code", "subscription"),
             "claude:api_key" => ("claude-code", "api_key"),
             "codex:chatgpt" => ("codex", "subscription"),
+            "kiro:sso" => ("kiro", "subscription"),
             other => (other, "api_key"),
         };
         let entry = connections
@@ -2440,6 +2443,7 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
         .await?
         .as_deref()
         == Some(CLAUDE_API_KEY);
+    let kiro_sso = app.db.person_kiro_sso(&who.sub).await?.is_some();
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
             // Claude Code with the person's Anthropic API key.
@@ -2447,6 +2451,8 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
             "claude" => ("claude-code", "subscription"),
             // Codex signed in with the person's ChatGPT plan.
             "codex" if chatgpt.is_some() => ("codex", "subscription"),
+            // Kiro signed in with the person's Builder ID.
+            "kiro" if kiro_sso => ("kiro", "subscription"),
             other => (other, "api_key"),
         };
         let projects = app.db.projects_using(&who.sub, harness).await?;
@@ -2570,6 +2576,7 @@ fn edge_kind(kind: &str, method: Option<&str>) -> &'static str {
     match (kind, method) {
         ("claude", Some(CLAUDE_API_KEY)) => ANTHROPIC,
         ("codex", Some("chatgpt")) => CHATGPT,
+        ("kiro", Some(KIRO_SSO_METHOD)) => KIRO_SSO,
         ("claude", _) => "claude",
         ("codex", _) => "codex",
         ("bob", _) => "bob",
@@ -2712,6 +2719,100 @@ async fn remove_my_agent(
 /// (workspace-gateway person_chatgpt.go).
 const CHATGPT: &str = "chatgpt";
 
+/// The edge's name for Kiro signed in with a person's Builder ID
+/// (workspace-gateway person_kiro_sso.go), and how person_agents records it.
+const KIRO_SSO: &str = "kiro-sso";
+const KIRO_SSO_METHOD: &str = "sso";
+
+/// Starts the signed-in person's Builder ID sign-in for Kiro: AWS's device
+/// sign-in, whose code they approve at AWS. Then the page calls
+/// [`finish_my_kiro_sso`] every `interval` seconds with `pending`.
+async fn start_my_kiro_sso(
+    State(app): St,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::kiro_sso::DeviceCode>> {
+    let who = session(&app, &headers)?;
+    person_agent_allowed_as(&app, &who.sub, "kiro", true).await?;
+    if app.clusters.is_none() {
+        return Err(ApiError::bad(
+            "this Quark Cloud has no Quark Cluster to keep sign-ins",
+        ));
+    }
+    let code = app.kiro.start().await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "AWS didn't start a Builder ID sign-in");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "AWS didn't start the sign-in; try again",
+        )
+    })?;
+    Ok(Json(code))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FinishKiroSso {
+    pending: String,
+}
+
+/// Finishes the signed-in person's Builder ID sign-in for Kiro once they
+/// have approved it at AWS: `{"state": "pending"}` until then. The tokens
+/// and the client that refreshes them go to the Quark Cluster's edge and
+/// are forgotten here; the sign-in replaces a Kiro key the person kept.
+async fn finish_my_kiro_sso(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<FinishKiroSso>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let pending = crate::kiro_sso::Pending::decode(&r.pending)
+        .ok_or_else(|| ApiError::bad("expected the sign-in's pending value"))?;
+    person_agent_allowed_as(&app, &who.sub, "kiro", true).await?;
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let tokens = match app.kiro.finish(&pending).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(Json(json!({"state": "pending"}))),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "AWS didn't finish a Builder ID sign-in");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "AWS didn't finish the sign-in; start again",
+            ));
+        }
+    };
+    let before = app.db.person_agent_method(&who.sub, "kiro").await?;
+    let runtimes = app.db.runtimes_of(&who.sub, None).await?;
+    let key = crate::kiro_sso::edge_key(&tokens, &pending);
+    clusters
+        .set_person_agent(&who.sub, KIRO_SSO, Some(&key), &runtimes)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's Builder ID sign-in");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; start again")
+        })?;
+    // One sign-in per agent: it replaces a Kiro key.
+    let old = before
+        .as_deref()
+        .map(|m| edge_kind("kiro", Some(m)))
+        .filter(|o| *o != KIRO_SSO);
+    if let Some(old) = old {
+        if let Err(e) = clusters
+            .set_person_agent(&who.sub, old, None, &runtimes)
+            .await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's Kiro key");
+        }
+    }
+    app.db
+        .set_person_kiro_sso(&who.sub, "Builder ID", &pending.start_url, &pending.region)
+        .await?;
+    tracing::info!("a person signed Kiro in with a Builder ID");
+    Ok(Json(json!({"state": "done"})))
+}
+
 /// Starts the signed-in person's ChatGPT sign-in for Codex: OpenAI's device
 /// sign-in, whose code they enter at OpenAI. Then the page calls
 /// [`finish_my_chatgpt`] every `interval` seconds.
@@ -2834,7 +2935,7 @@ async fn core_owner_agents(
     let d = core_caller(&app, &headers, &dp).await?;
     let none = || {
         Json(
-            json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "trackers": [], "cloud_accounts": []}),
+            json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "kiro_sso": null, "trackers": [], "cloud_accounts": []}),
         )
     };
     let Some(owner) = d.created_by.as_deref() else {
@@ -2871,11 +2972,18 @@ async fn core_owner_agents(
         .await?
         .as_deref()
         == Some(CLAUDE_API_KEY);
+    let kiro_sso = app
+        .db
+        .person_kiro_sso(owner)
+        .await?
+        .map(|(start_url, region)| json!({"start_url": start_url, "region": region}));
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
         "codex_chatgpt": codex_chatgpt,
         "claude_api_key": claude_api_key,
+        // Kiro signed in with a Builder ID: where its placeholder login signs in.
+        "kiro_sso": kiro_sso,
         "trackers": trackers,
         "cloud_accounts": cloud_accounts,
     })))

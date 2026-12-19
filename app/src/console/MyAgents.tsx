@@ -2,11 +2,11 @@
 // on Home and on Your account. A person connects each once, and every project they run uses it.
 // Connecting pastes a token or key into the one secret field; it is checked, stored sealed at the
 // Quark Cluster's edge and never shown again. Disconnecting asks first.
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import { AGENTS } from "../agentCatalog";
 import { AgentRow, Banner, CopyField, Dialog, EmptyState, SecretField, Spinner, useToast } from "../ui";
 import { ButtonLink } from "../ui/button";
-import { api, type AgentPolicy, type ChatGptCode, type ChatGptFinish, type MyAgent } from "./api";
+import { api, type AgentPolicy, type ChatGptCode, type ChatGptFinish, type KiroCode, type KiroFinish, type MyAgent } from "./api";
 import { policyFor, PROJECT_AGENTS } from "./Agents";
 
 /** What a person stores for each agent (quark-control PERSON_AGENT_KINDS), and how they get it. */
@@ -20,16 +20,20 @@ export const MY_AGENTS: { kind: string; harness: string; method: "subscription" 
 /** Codex can also sign in with the person's ChatGPT plan, through OpenAI's own sign-in page. */
 const CHATGPT_KIND = "codex";
 
+/** Kiro can also sign in with the person's AWS Builder ID, through AWS's own sign-in page. */
+const BUILDER_ID_KIND = "kiro";
+
 /** Claude Code can also sign in with the person's Anthropic API key instead of a subscription's token. */
 export const CLAUDE_API_KEY: (typeof MY_AGENTS)[number] = {
   kind: "claude", harness: "claude-code", method: "api_key", what: "Anthropic API key", vendor: "Anthropic",
   steps: "Make an API key in the Claude Console's API keys page, then paste it",
 };
 
-/** What the saved sign-in is, in words: Codex's is a ChatGPT plan or an API key, Claude's a subscription or an API key. */
+/** What the saved sign-in is, in words: Codex's is a ChatGPT plan or an API key, Claude's a subscription or an API key, Kiro's a Builder ID or an API key. */
 function whatOf(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined): string {
   if (a.kind === CHATGPT_KIND && saved?.method === "subscription") return saved.plan ? `ChatGPT ${planName(saved.plan)} plan` : "ChatGPT plan";
   if (a.kind === CLAUDE_API_KEY.kind && saved?.method === "api_key") return CLAUDE_API_KEY.what;
+  if (a.kind === BUILDER_ID_KIND && saved?.method === "subscription") return "AWS Builder ID";
   return a.what;
 }
 
@@ -71,6 +75,9 @@ export interface MyAgentsClient {
   /** OpenAI's sign-in for Codex with a ChatGPT plan; without these only a key can be pasted. */
   startChatGpt?: () => Promise<ChatGptCode>;
   finishChatGpt?: (c: ChatGptCode) => Promise<ChatGptFinish>;
+  /** AWS's sign-in for Kiro with a Builder ID; without these only a key can be pasted. */
+  startKiroSso?: () => Promise<KiroCode>;
+  finishKiroSso?: (c: KiroCode) => Promise<KiroFinish>;
 }
 
 /** Quark Cloud's `error.code` on a refusal, however the client carried it. */
@@ -143,12 +150,17 @@ function ConnectAgent({ agent, client, onClose, connected, moving = false, ways,
 }) {
   // Codex: a ChatGPT plan (OpenAI's sign-in page) or an API key, as the org allows.
   const canPlan = agent.kind === CHATGPT_KIND && !!client.startChatGpt && !!client.finishChatGpt && (ways?.subscription ?? true);
+  // Kiro: a Builder ID (AWS's sign-in page) or an API key, as the org allows.
+  const canBuilderId = agent.kind === BUILDER_ID_KIND && !!client.startKiroSso && !!client.finishKiroSso && (ways?.subscription ?? true);
   const canKey = ways?.api_key ?? true;
   // Claude: a subscription's token or an Anthropic API key, as the org allows.
   const claude = agent.kind === CLAUDE_API_KEY.kind;
   const canToken = ways?.subscription ?? true;
-  const [way, setWay] = useState<"chatgpt" | "key" | "token">(
-    canPlan ? "chatgpt" : claude && canToken && !(canKey && saved?.method === "api_key") ? "token" : "key");
+  // The way it is connected now comes first; else a plan or Builder ID, else a key.
+  const [way, setWay] = useState<"code" | "key" | "token">(
+    (canPlan || canBuilderId) && !(canKey && saved?.method === "api_key") ? "code"
+      : claude && canToken && !(canKey && saved?.method === "api_key") ? "token" : "key");
+  const flow = useMemo(() => canPlan ? chatGptFlow(client) : canBuilderId ? builderIdFlow(client) : null, [canPlan, canBuilderId, client]);
   if (claude) {
     const key = way === "key" || !canToken;
     return <ConnectWithSecret key={key ? "key" : "token"} agent={key ? CLAUDE_API_KEY : agent} client={client} onClose={onClose} connected={connected} moving={moving}
@@ -156,39 +168,77 @@ function ConnectAgent({ agent, client, onClose, connected, moving = false, ways,
       switchTo={key ? (canToken ? { label: "Use a Claude subscription instead", go: () => setWay("token"), testid: "use-subscription" } : undefined)
         : canKey ? { label: "Use an Anthropic API key instead", go: () => setWay("key"), testid: "use-api-key" } : undefined} />;
   }
-  if (canPlan && way === "chatgpt") {
-    return <ConnectChatGpt client={client} onClose={onClose} connected={connected}
+  if (flow && (way === "code" || !canKey)) {
+    return <ConnectWithCode flow={flow} onClose={onClose} connected={connected}
       other={canKey ? () => setWay("key") : undefined} />;
   }
   return <ConnectWithSecret agent={agent} client={client} onClose={onClose} connected={connected} moving={moving}
-    switchTo={canPlan ? { label: "Sign in with a ChatGPT plan instead", go: () => setWay("chatgpt"), testid: "use-chatgpt" } : undefined} />;
+    switchTo={flow ? { label: canPlan ? "Sign in with a ChatGPT plan instead" : "Sign in with an AWS Builder ID instead", go: () => setWay("code"), testid: canPlan ? "use-chatgpt" : "use-builder-id" } : undefined} />;
 }
 
-/** Codex with the person's ChatGPT plan: OpenAI shows its own sign-in page, the person enters the code shown here, and Quark Cloud finishes. */
-function ConnectChatGpt({ client, onClose, connected, other }: {
-  client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
+/** One sign-in on a provider's own page, with a code the person enters there. */
+interface ShownCode { user_code: string; verification_uri: string; interval: number }
+interface CodeFinish { state: "pending" | "done"; email?: string | null; plan?: string | null }
+interface CodeFlow {
+  /** The agent's name, and its test id stem. */
+  agent: string; testid: string;
+  /** Who shows the sign-in page, and what it signs in with. */
+  provider: string; what: string;
+  intro: string; signIn: string; otherLabel: string;
+  /** The code the provider gave goes back as it came. */
+  start: () => Promise<ShownCode>; finish: (c: ShownCode) => Promise<CodeFinish>;
+  /** Words for a refusal with this `error.code`, else null. */
+  refusal: (code: string | null) => string | null;
+  doneText: (f: CodeFinish) => string;
+}
+
+function chatGptFlow(client: MyAgentsClient): CodeFlow {
+  return {
+    agent: "Codex", testid: "chatgpt", provider: "OpenAI", what: "ChatGPT plan",
+    intro: "Codex uses your ChatGPT plan for your projects. You sign in on OpenAI's own page; Quark keeps the sign-in sealed, and only your projects can use it.",
+    signIn: "Sign in with ChatGPT", otherLabel: "Use an OpenAI API key instead",
+    start: () => client.startChatGpt!(), finish: (c) => client.finishChatGpt!(c as ChatGptCode),
+    refusal: (code) => code === "not_chatgpt" ? "That OpenAI account has no ChatGPT plan. Sign in with the account that has one, or use an API key."
+      : code === "agent_not_allowed" ? "Your org doesn't allow Codex with a ChatGPT plan." : null,
+    doneText: (d) => `Connected with your ChatGPT${d.plan ? ` ${planName(d.plan)}` : ""} plan${d.email ? ` as ${d.email}` : ""}.`,
+  };
+}
+
+function builderIdFlow(client: MyAgentsClient): CodeFlow {
+  return {
+    agent: "Kiro", testid: "builder-id", provider: "AWS", what: "Builder ID",
+    intro: "Kiro uses your AWS Builder ID and its Kiro plan for your projects. You sign in on AWS's own page; Quark keeps the sign-in sealed, and only your projects can use it.",
+    signIn: "Sign in with Builder ID", otherLabel: "Use a Kiro API key instead",
+    start: () => client.startKiroSso!(), finish: (c) => client.finishKiroSso!(c as KiroCode),
+    refusal: (code) => code === "agent_not_allowed" ? "Your org doesn't allow Kiro with a Builder ID." : null,
+    doneText: () => "Connected with your AWS Builder ID.",
+  };
+}
+
+/** A sign-in on the provider's own page (Codex with a ChatGPT plan, Kiro with a Builder ID): the person enters the code shown here there, and Quark Cloud finishes. */
+function ConnectWithCode({ flow, onClose, connected, other }: {
+  flow: CodeFlow; onClose: () => void; connected: () => Promise<void>;
   /** Switch to pasting an API key instead. */
   other?: () => void;
 }) {
-  const [code, setCode] = useState<ChatGptCode | null>(null);
+  const [code, setCode] = useState<ShownCode | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [done, setDone] = useState<ChatGptFinish | null>(null);
-  // Ask OpenAI every few seconds whether the code was entered; OpenAI gives up on it after 15 minutes.
+  const [done, setDone] = useState<CodeFinish | null>(null);
+  // Ask every few seconds whether the code was entered; the provider gives up on it after 15 minutes or less.
   useEffect(() => {
-    if (!code || done || !client.finishChatGpt) return;
+    if (!code || done) return;
     let stop = false;
     const until = Date.now() + 15 * 60_000;
     const tick = async () => {
       if (stop) return;
       if (Date.now() > until) { setError("The code expired before it was entered. Start again."); setCode(null); return; }
       try {
-        const r = await client.finishChatGpt!(code);
+        const r = await flow.finish(code);
         if (stop) return;
         if (r.state === "done") { await connected(); setDone(r); return; }
       } catch (e) {
         if (stop) return;
-        setError(codeOf(e) === "not_chatgpt" ? "That OpenAI account has no ChatGPT plan. Sign in with the account that has one, or use an API key."
-          : e instanceof Error ? e.message : String(e));
+        setError(flow.refusal(codeOf(e)) ?? (e instanceof Error ? e.message : String(e)));
         setCode(null);
         return;
       }
@@ -196,37 +246,37 @@ function ConnectChatGpt({ client, onClose, connected, other }: {
     };
     let timer = window.setTimeout(() => void tick(), code.interval * 1000);
     return () => { stop = true; window.clearTimeout(timer); };
-  }, [code, done, client, connected]);
+  }, [code, done, flow, connected]);
 
   if (done) {
     return (
-      <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="agent-connected" title="Codex is connected" action="Done" onAction={() => {}}>
-        Connected with your ChatGPT{done.plan ? ` ${planName(done.plan)}` : ""} plan{done.email ? ` as ${done.email}` : ""}. Every project you run can use it, and Quark keeps it signed in. You can disconnect it any time from Your account.
+      <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="agent-connected" title={`${flow.agent} is connected`} action="Done" onAction={() => {}}>
+        {flow.doneText(done)} Every project you run can use it, and Quark keeps it signed in. You can disconnect it any time from Your account.
       </Dialog>
     );
   }
   const start = async () => {
     setError(null);
-    try { setCode(await client.startChatGpt!()); } catch (e) {
-      setError(codeOf(e) === "agent_not_allowed" ? "Your org doesn't allow Codex with a ChatGPT plan." : e instanceof Error ? e.message : String(e));
+    try { setCode(await flow.start()); } catch (e) {
+      setError(flow.refusal(codeOf(e)) ?? (e instanceof Error ? e.message : String(e)));
     }
     return false;
   };
   return (
-    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="connect-chatgpt" title="Connect Codex" keep="Cancel"
-      action={code ? "Waiting for OpenAI…" : error ? "Start again" : "Sign in with ChatGPT"} running="Starting…" canAct={!code} onAction={start}>
-      <p className="m-0 text-dim">Codex uses your ChatGPT plan for your projects. You sign in on OpenAI's own page; Quark keeps the sign-in sealed, and only your projects can use it.</p>
+    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid={`connect-${flow.testid}`} title={`Connect ${flow.agent}`} keep="Cancel"
+      action={code ? `Waiting for ${flow.provider}…` : error ? "Start again" : flow.signIn} running="Starting…" canAct={!code} onAction={start}>
+      <p className="m-0 text-dim">{flow.intro}</p>
       {code && (
-        <div className="flex flex-col gap-1.5" data-testid="chatgpt-code">
+        <div className="flex flex-col gap-1.5" data-testid={`${flow.testid}-code`}>
           <span className="font-medium">1. Copy this code</span>
           <CopyField label="Your code" value={code.user_code} />
-          <span className="font-medium">2. Open OpenAI's sign-in page, sign in, and enter the code</span>
-          <ButtonLink kind="primary" href={code.verification_uri} target="_blank" rel="noreferrer" data-testid="chatgpt-open">Open OpenAI's page</ButtonLink>
+          <span className="font-medium">2. Open {flow.provider}'s sign-in page, sign in, and enter the code</span>
+          <ButtonLink kind="primary" href={code.verification_uri} target="_blank" rel="noreferrer" data-testid={`${flow.testid}-open`}>Open {flow.provider}'s page</ButtonLink>
           <span className="flex items-center gap-2 text-dim"><Spinner label="Waiting for you to enter the code" /></span>
         </div>
       )}
-      {error && <Banner tone="danger" title="Codex isn't connected.">{error}</Banner>}
-      {other && !code && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-api-key">Use an OpenAI API key instead</button>}
+      {error && <Banner tone="danger" title={`${flow.agent} isn't connected.`}>{error}</Banner>}
+      {other && !code && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-api-key">{flow.otherLabel}</button>}
     </Dialog>
   );
 }
