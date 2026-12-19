@@ -45,6 +45,19 @@ pub struct OwnerAgents {
     /// The org's cloud accounts the owner may use.
     #[serde(default)]
     pub cloud_accounts: Vec<OwnerCloudAccount>,
+    /// Codex signs in with the owner's ChatGPT plan, not a key: the account
+    /// its placeholder login names.
+    #[serde(default)]
+    pub codex_chatgpt: Option<CodexChatGpt>,
+}
+
+/// The owner's ChatGPT account for Codex. Not secret: Codex sends the id as
+/// `chatgpt-account-id`, beside the token the edge adds.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct CodexChatGpt {
+    pub account_id: String,
+    #[serde(default)]
+    pub plan: Option<String>,
 }
 
 /// One of the org's cloud accounts the runtime's owner may use: a Project of
@@ -174,18 +187,130 @@ pub fn kind_of(harness: &str) -> Option<&'static str> {
         .find(|k| harness_of(k).is_some_and(|(h, _)| h == harness))
 }
 
-/// Whether `a` is an account this module keeps.
+/// Whether `a` is an account this module keeps: a placeholder key or
+/// token, or Codex's placeholder ChatGPT login.
 pub fn kept(a: &quark_systems::Account) -> bool {
-    a.source == Some(quark_systems::AccountSource::Account) && !a.default && (a.api_key || a.token)
+    a.source == Some(quark_systems::AccountSource::Account)
+        && !a.default
+        && (a.api_key
+            || a.token
+            || a.config_dir
+                .as_deref()
+                .is_some_and(|d| is_chatgpt_dir(std::path::Path::new(d))))
 }
 
 /// The harnesses `owner` keeps a sign-in for that the org allows.
 pub fn wanted(kinds: &[String], policies: &[AgentPolicy]) -> Vec<(&'static str, Way)> {
+    wanted_with(kinds, false, policies)
+}
+
+/// [`wanted`], with Codex signed in with a ChatGPT plan when `chatgpt`.
+fn wanted_with(
+    kinds: &[String],
+    chatgpt: bool,
+    policies: &[AgentPolicy],
+) -> Vec<(&'static str, Way)> {
     kinds
         .iter()
         .filter_map(|k| harness_of(k))
+        .map(|(h, way)| match h {
+            "codex" if chatgpt => (h, Way::Subscription),
+            _ => (h, way),
+        })
         .filter(|(h, way)| crate::agent_policies::check(policies, h, *way).is_ok())
         .collect()
+}
+
+/// How a kept account signs in: a key, or a token or login.
+fn way_of(a: &quark_systems::Account) -> Way {
+    if a.api_key {
+        Way::ApiKey
+    } else {
+        Way::Subscription
+    }
+}
+
+/// The variable a Codex launch carries its placeholder ChatGPT login in, as
+/// base64 of its `auth.json`, for a worker host to write before it starts
+/// (`quark_harness::prepare_folder`). Not secret: no token in it works.
+pub const CODEX_LOGIN_ENV: &str = "QUARK_CODEX_CHATGPT_AUTH";
+
+/// Where the owner's placeholder ChatGPT login for Codex lives on the core:
+/// an account directory (`CODEX_HOME`) of its own.
+pub fn chatgpt_dir(home: &std::path::Path, owner: &str) -> std::path::PathBuf {
+    home.join("person-agents")
+        .join(format!("codex-chatgpt-{owner}"))
+}
+
+/// Whether `dir` is one [`chatgpt_dir`] made.
+pub fn is_chatgpt_dir(dir: &std::path::Path) -> bool {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("codex-chatgpt-"))
+        && dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "person-agents")
+}
+
+/// Codex's `auth.json` for a ChatGPT login whose tokens are placeholders:
+/// Codex starts signed in to `account`, sends the access token on
+/// chatgpt.com, and the edge replaces it with the owner's own. The tokens
+/// say they last ten years, so Codex never tries to refresh them itself.
+pub fn placeholder_login(account: &CodexChatGpt, owner: &str) -> serde_json::Value {
+    use base64::Engine as _;
+    let b64 = |v: &serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+    };
+    let now = time::OffsetDateTime::now_utc();
+    let mut auth = serde_json::json!({"chatgpt_account_id": account.account_id});
+    if let Some(plan) = &account.plan {
+        auth["chatgpt_plan_type"] = plan.clone().into();
+    }
+    let claims = serde_json::json!({
+        "exp": (now + time::Duration::days(3650)).unix_timestamp(),
+        "https://api.openai.com/auth": auth,
+    });
+    let jwt = format!(
+        "{}.{}.quark-placeholder",
+        b64(&serde_json::json!({"alg": "none", "typ": "JWT"})),
+        b64(&claims)
+    );
+    serde_json::json!({
+        "OPENAI_API_KEY": null,
+        "tokens": {
+            "id_token": jwt,
+            "access_token": jwt,
+            "refresh_token": format!("quark-placeholder-refresh-added-at-egress-{owner}"),
+            "account_id": account.account_id,
+        },
+        "last_refresh": now
+            .format(&time::format_description::well_known::Rfc3339)
+            .unwrap_or_default(),
+    })
+}
+
+/// Writes the owner's placeholder login into its directory, made private.
+fn write_placeholder(
+    dir: &std::path::Path,
+    account: &CodexChatGpt,
+    owner: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    let file = dir.join("auth.json");
+    let tmp = dir.join(".auth.json.quark");
+    std::fs::write(&tmp, placeholder_login(account, owner).to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, file)
 }
 
 /// Makes the owner's accounts match `agents`: one placeholder account per
@@ -201,7 +326,7 @@ pub async fn reconcile(
     let owner = agents.owner.as_ref();
     let mut want: Vec<(&str, Way)> = Vec::new();
     if owner.is_some() {
-        for (h, way) in wanted(&agents.agents, policies) {
+        for (h, way) in wanted_with(&agents.agents, agents.codex_chatgpt.is_some(), policies) {
             if accounts.installed(h).await {
                 want.push((h, way));
             }
@@ -211,9 +336,12 @@ pub async fn reconcile(
         owner.is_some_and(|o| a.owner.as_ref().is_some_and(|w| w.user_id == o.id))
     };
     let mut changes = Vec::new();
-    for a in have.iter().filter(|a| {
-        kept(a) && !a.removing && !(theirs(a) && want.iter().any(|(h, _)| *h == a.harness))
-    }) {
+    let wanted_as =
+        |a: &quark_systems::Account| want.iter().any(|(h, w)| *h == a.harness && *w == way_of(a));
+    for a in have
+        .iter()
+        .filter(|a| kept(a) && !a.removing && !(theirs(a) && wanted_as(a)))
+    {
         // Running work keeps it until it finishes.
         if accounts.remove_when_idle(&a.id).await? {
             changes.push(format!("removed {} for {}", a.id, a.harness));
@@ -221,20 +349,44 @@ pub async fn reconcile(
             changes.push(format!("removing {} for {} once idle", a.id, a.harness));
         }
     }
+    // Codex with a ChatGPT plan signs in with a placeholder login in a
+    // directory of its own, kept current every round.
+    let chatgpt = match (owner, &agents.codex_chatgpt) {
+        (Some(o), Some(account)) if want.contains(&("codex", Way::Subscription)) => {
+            let dir = chatgpt_dir(&accounts.home(), &o.id);
+            match write_placeholder(&dir, account, &o.id) {
+                Ok(()) => Some(dir),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not write Codex's placeholder ChatGPT login");
+                    None
+                }
+            }
+        }
+        _ => None,
+    };
     for (harness, way) in &want {
-        if have
-            .iter()
-            .any(|a| kept(a) && !a.removing && a.harness == *harness && theirs(a))
-        {
+        if have.iter().any(|a| {
+            kept(a) && !a.removing && a.harness == *harness && way_of(a) == *way && theirs(a)
+        }) {
             continue;
         }
         let secret = owner.map(|o| placeholder(&o.id));
-        let input = CreateAccount {
-            harness: (*harness).into(),
-            label: Some(LABEL.into()),
-            api_key: (*way == Way::ApiKey).then(|| secret.clone()).flatten(),
-            token: (*way == Way::Subscription).then_some(secret).flatten(),
-            ..CreateAccount::default()
+        let input = if *harness == "codex" && *way == Way::Subscription {
+            let Some(dir) = &chatgpt else { continue };
+            CreateAccount {
+                harness: (*harness).into(),
+                label: Some(LABEL.into()),
+                config_dir: dir.display().to_string(),
+                ..CreateAccount::default()
+            }
+        } else {
+            CreateAccount {
+                harness: (*harness).into(),
+                label: Some(LABEL.into()),
+                api_key: (*way == Way::ApiKey).then(|| secret.clone()).flatten(),
+                token: (*way == Way::Subscription).then_some(secret).flatten(),
+                ..CreateAccount::default()
+            }
         };
         match accounts.create(input).await {
             Ok(a) => {

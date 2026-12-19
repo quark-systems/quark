@@ -291,6 +291,9 @@ pub struct Accounts {
     /// A data plane's core: no one logs in here, so harnesses' own logins
     /// are not accounts (only a kept key makes one).
     on_core: bool,
+    /// quarkd's home, where placeholder logins are written
+    /// ([`crate::person_agents`]); `$QUARK_HOME` or `~/.quark` when unset.
+    home: Option<PathBuf>,
 }
 
 impl Accounts {
@@ -310,7 +313,21 @@ impl Accounts {
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
             on_core: false,
+            home: None,
         }
+    }
+
+    /// quarkd's home directory.
+    pub fn with_home(mut self, home: &Path) -> Self {
+        self.home = Some(home.to_path_buf());
+        self
+    }
+
+    /// quarkd's home directory.
+    pub fn home(&self) -> PathBuf {
+        self.home
+            .clone()
+            .unwrap_or_else(crate::config::default_home)
     }
 
     /// Keep key accounts' keys in `secrets` instead of the Keychain.
@@ -1272,6 +1289,18 @@ impl Accounts {
             .collect())
     }
 
+    /// The environment a launch under account `id` starts with, as a lease
+    /// of it gives.
+    pub async fn env_for(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let a = self.get(id).await?;
+        let h = self
+            .harnesses
+            .get(&a.harness)
+            .ok_or(AccountError::NotFound)?
+            .clone();
+        Ok(env_of(h.as_ref(), &a))
+    }
+
     /// The account a task's worker moves to after its own reported a rate
     /// limit: the least busy ready account of `harness` in `pool`, or, with
     /// no pool named, in any pool the task's account is in. The task's own
@@ -1468,6 +1497,21 @@ fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
     .into_iter()
     .filter(|_| !a.default || a.api_key)
     .collect();
+    // Codex's placeholder ChatGPT login goes along for a worker host, whose
+    // own directory the launch doesn't use.
+    if let Some(login) = a
+        .config_dir
+        .as_deref()
+        .map(Path::new)
+        .filter(|d| !a.default && crate::person_agents::is_chatgpt_dir(d))
+        .and_then(|d| std::fs::read(d.join("auth.json")).ok())
+    {
+        use base64::Engine as _;
+        env.push((
+            crate::person_agents::CODEX_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login),
+        ));
+    }
     if let (Some(var), Some(_)) = (h.host_token_env(), &a.host_token) {
         let service = credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN);
         // A token account signs in with it here too: it has no directory.

@@ -1,0 +1,13 @@
+# A person's own ChatGPT sign-in for Codex (Quark Cloud's You page, OpenAI's device sign-in) for the project runtimes
+# they own (services/workspace-gateway/person_chatgpt.go): Codex runs on a placeholder ChatGPT login Quark writes in its
+# auth.json (quark-harness), and atenet-egress puts the person's access token in Authorization on chatgpt.com, where
+# Codex sends its turns and usage reads. github-credential-provider unseals it and refreshes it with OpenAI (cluster.go,
+# chatgpt.go). The chatgpt-account-id header Codex sends is the person's own account id, not a secret.
+rules:
+- https:
+    hostnames: [chatgpt.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/chatgpt

@@ -125,7 +125,8 @@ var errNoOrgAgent = errors.New("the org provides no such agent")
 
 // personAgentKinds are the sign-ins a person keeps, agents and issue trackers (workspace-gateway person_agents.go and
 // trackers.go): served to the actors of the runtimes they own at ate-secret://github.quark8s.internal/person-agent/<kind>.
-var personAgentKinds = []string{"bob", "claude", "codex", "jira", "kiro", "linear"}
+// "chatgpt" is a refreshed token pair, not a key (chatgpt.go).
+var personAgentKinds = []string{"bob", "chatgpt", "claude", "codex", "jira", "kiro", "linear"}
 
 const personAgentURIPrefix = "ate-secret://" + providerName + "/person-agent/"
 

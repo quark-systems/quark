@@ -5,7 +5,7 @@
 // token (`POST /v1/auth/web/session`) and calls the API directly.
 import { isHostedPage, remoteConnection } from "./api/client";
 import { remoteAvailable } from "./remote";
-import type { MyAgent } from "./console/api";
+import type { ChatGptCode, ChatGptFinish, MyAgent } from "./console/api";
 
 export type OrgRole = "viewer" | "member" | "admin";
 /** `avatar_url`: their GitHub picture, from sign-in. */
@@ -116,6 +116,9 @@ export const cloud = {
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
   setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
+  /** Codex with the person's ChatGPT plan: OpenAI's own sign-in page, finished by Quark Cloud. */
+  startChatGpt: () => call<ChatGptCode>("POST", "/v1/me/agents/codex/chatgpt"),
+  finishChatGpt: (c: ChatGptCode) => call<ChatGptFinish>("POST", "/v1/me/agents/codex/chatgpt/finish", { device_auth_id: c.device_auth_id, user_code: c.user_code }),
 };
 
 /** Quark Cloud's admin console, a web app of its own at `/console/`. */

@@ -397,7 +397,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         Arc::new(quota_readers),
         engine.account_envs(),
     )
-    .with_credentials(credentials.clone());
+    .with_credentials(credentials.clone())
+    .with_home(&config.home);
     let accounts = Arc::new(if config.remote.is_some() {
         accounts.on_core()
     } else {

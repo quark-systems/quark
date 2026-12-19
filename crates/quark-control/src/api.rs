@@ -83,6 +83,11 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/me/agents/{kind}",
             put(set_my_agent).delete(remove_my_agent),
         )
+        .route("/v1/me/agents/codex/chatgpt", post(start_my_chatgpt))
+        .route(
+            "/v1/me/agents/codex/chatgpt/finish",
+            post(finish_my_chatgpt),
+        )
         .route("/v1/orgs", post(create_org))
         .route("/v1/invitations/accept", post(accept_invitation))
         .route("/v1/tokens", post(issue_token))
@@ -2110,6 +2115,7 @@ async fn agent_policies(
     for (kind, user, at) in app.db.org_person_agents(&org).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
+            "codex:chatgpt" => ("codex", "subscription"),
             other => (other, "api_key"),
         };
         let entry = connections
@@ -2421,9 +2427,12 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
     let refused = app.db.refused_sign_ins(&who.sub).await?;
     // The latest reading of each, from the runtime that read it last.
     let mut quota = app.db.sign_in_quota(&who.sub).await?;
+    let chatgpt = app.db.person_chatgpt(&who.sub).await?;
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
+            // Codex signed in with the person's ChatGPT plan.
+            "codex" if chatgpt.is_some() => ("codex", "subscription"),
             other => (other, "api_key"),
         };
         let projects = app.db.projects_using(&who.sub, harness).await?;
@@ -2435,6 +2444,7 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
             "since": since.format(rfc).ok(),
             "projects": projects,
             "quota": quota.remove(&kind),
+            "plan": if harness == "codex" { chatgpt.as_ref().and_then(|(_, p)| p.clone()) } else { None },
             // Only Claude Code's refusals are noticed on a runtime (its
             // transcript says `authentication_failed`); other agents' state
             // is unknown.
@@ -2463,6 +2473,17 @@ async fn person_agent_allowed(app: &App, user: &str, kind: &str) -> ApiResult<()
         "claude" => ("claude-code", true),
         other => (other, false),
     };
+    person_agent_allowed_as(app, user, harness, subscription).await
+}
+
+/// Whether one of `user`'s orgs (or none) allows `harness`, signed in with
+/// a subscription or with a key.
+async fn person_agent_allowed_as(
+    app: &App,
+    user: &str,
+    harness: &str,
+    subscription: bool,
+) -> ApiResult<()> {
     let orgs = app.db.orgs_of(user).await?;
     if orgs.is_empty() {
         return Ok(());
@@ -2517,13 +2538,23 @@ async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiR
         .clusters
         .as_ref()
         .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let runtimes = app.db.runtimes_of(user, None).await?;
     clusters
-        .set_person_agent(user, kind, Some(key), &app.db.runtimes_of(user, None).await?)
+        .set_person_agent(user, kind, Some(key), &runtimes)
         .await
         .map_err(|e| {
             tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's sign-in");
             ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; try again")
         })?;
+    // One sign-in per agent: a key replaces Codex's ChatGPT sign-in.
+    if kind == "codex" && app.db.person_chatgpt(user).await?.is_some() {
+        if let Err(e) = clusters
+            .set_person_agent(user, CHATGPT, None, &runtimes)
+            .await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's ChatGPT sign-in");
+        }
+    }
     let hint: String = key
         .chars()
         .rev()
@@ -2592,10 +2623,13 @@ async fn remove_my_agent(
     person_agent_kind(&kind)?;
     // Forgotten here first, so runtimes stop offering it even if the Quark
     // Cluster can't be reached; its key then goes on the retry.
+    let chatgpt = kind == "codex" && app.db.person_chatgpt(&who.sub).await?.is_some();
     app.db.delete_person_agent(&who.sub, &kind).await?;
     if let Some(clusters) = &app.clusters {
+        // Codex's ChatGPT sign-in is the edge's `chatgpt`.
+        let edge_kind = if chatgpt { CHATGPT } else { kind.as_str() };
         clusters
-            .set_person_agent(&who.sub, &kind, None, &app.db.runtimes_of(&who.sub, None).await?)
+            .set_person_agent(&who.sub, edge_kind, None, &app.db.runtimes_of(&who.sub, None).await?)
             .await
             .map_err(|e| {
                 tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't remove the person's sign-in");
@@ -2603,6 +2637,120 @@ async fn remove_my_agent(
             })?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The edge's name for Codex signed in with a person's ChatGPT plan
+/// (workspace-gateway person_chatgpt.go).
+const CHATGPT: &str = "chatgpt";
+
+/// Starts the signed-in person's ChatGPT sign-in for Codex: OpenAI's device
+/// sign-in, whose code they enter at OpenAI. Then the page calls
+/// [`finish_my_chatgpt`] every `interval` seconds.
+async fn start_my_chatgpt(
+    State(app): St,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::chatgpt::DeviceCode>> {
+    let who = session(&app, &headers)?;
+    person_agent_allowed_as(&app, &who.sub, "codex", true).await?;
+    if app.clusters.is_none() {
+        return Err(ApiError::bad(
+            "this Quark Cloud has no Quark Cluster to keep sign-ins",
+        ));
+    }
+    let code = app.openai.start().await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "OpenAI didn't start a ChatGPT sign-in");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "OpenAI didn't start the sign-in; try again",
+        )
+    })?;
+    Ok(Json(code))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FinishChatGpt {
+    device_auth_id: String,
+    user_code: String,
+}
+
+/// Finishes the signed-in person's ChatGPT sign-in for Codex once they have
+/// entered the code at OpenAI: `{"state": "pending"}` until then. The tokens
+/// go to the Quark Cluster's edge and are forgotten here; the sign-in
+/// replaces a Codex key the person kept.
+async fn finish_my_chatgpt(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<FinishChatGpt>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let ok = |s: &str| !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_graphic());
+    if !ok(&r.device_auth_id) || !ok(&r.user_code) {
+        return Err(ApiError::bad(
+            "expected the sign-in's device_auth_id and user_code",
+        ));
+    }
+    person_agent_allowed_as(&app, &who.sub, "codex", true).await?;
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let tokens = match app.openai.finish(&r.device_auth_id, &r.user_code).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(Json(json!({"state": "pending"}))),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "OpenAI didn't finish a ChatGPT sign-in");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "OpenAI didn't finish the sign-in; start again",
+            ));
+        }
+    };
+    let account = crate::chatgpt::account_of(&tokens.id_token).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "not_chatgpt",
+            "OpenAI's answer names no ChatGPT account; sign in with a ChatGPT plan",
+        )
+    })?;
+    let runtimes = app.db.runtimes_of(&who.sub, None).await?;
+    clusters
+        .set_person_agent(&who.sub, CHATGPT, Some(&crate::chatgpt::edge_key(&tokens)), &runtimes)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's ChatGPT sign-in");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; start again")
+        })?;
+    // One sign-in per agent: it replaces a Codex key.
+    let had_key = app.db.person_chatgpt(&who.sub).await?.is_none()
+        && app
+            .db
+            .person_agents(&who.sub)
+            .await?
+            .iter()
+            .any(|(k, _, _)| k == "codex");
+    if had_key {
+        if let Err(e) = clusters
+            .set_person_agent(&who.sub, "codex", None, &runtimes)
+            .await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's Codex key");
+        }
+    }
+    let hint = account.email.clone().unwrap_or_else(|| "ChatGPT".into());
+    app.db
+        .set_person_chatgpt(
+            &who.sub,
+            &hint,
+            &account.account_id,
+            account.plan.as_deref(),
+        )
+        .await?;
+    tracing::info!(plan = ?account.plan, "a person signed Codex in with ChatGPT");
+    Ok(Json(
+        json!({"state": "done", "email": account.email, "plan": account.plan}),
+    ))
 }
 
 /// The sign-ins of the person who owns a runtime, for its core: it keeps an
@@ -2615,7 +2763,11 @@ async fn core_owner_agents(
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = core_caller(&app, &headers, &dp).await?;
-    let none = || Json(json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []}));
+    let none = || {
+        Json(
+            json!({"owner": null, "agents": [], "codex_chatgpt": null, "trackers": [], "cloud_accounts": []}),
+        )
+    };
     let Some(owner) = d.created_by.as_deref() else {
         return Ok(none());
     };
@@ -2637,9 +2789,16 @@ async fn core_owner_agents(
         .collect();
     let trackers = crate::trackers::owner_trackers(&app, &d.org_id, owner).await?;
     let cloud_accounts = crate::cloud_accounts::owner_accounts(&app, &d.org_id, owner).await?;
+    // Codex signed in with ChatGPT: the account its placeholder login names.
+    let codex_chatgpt = app
+        .db
+        .person_chatgpt(owner)
+        .await?
+        .map(|(account_id, plan)| json!({"account_id": account_id, "plan": plan}));
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
+        "codex_chatgpt": codex_chatgpt,
         "trackers": trackers,
         "cloud_accounts": cloud_accounts,
     })))
