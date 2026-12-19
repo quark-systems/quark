@@ -34,6 +34,11 @@ describe("a person's agent, in one line", () => {
       .toBe("Connected with your ChatGPT Pro plan · as jane@example.com");
     expect(myAgentLine(codex, { kind: "codex", hint: "wxyz", since: null, method: "api_key" }, true)).toBe("Connected with your OpenAI API key");
   });
+  it("names Kiro's Builder ID", () => {
+    const kiro = MY_AGENTS.find((a) => a.kind === "kiro")!;
+    expect(myAgentLine(kiro, { kind: "kiro", hint: "Builder ID", since: null, method: "subscription" }, true)).toBe("Connected with your AWS Builder ID");
+    expect(myAgentLine(kiro, { kind: "kiro", hint: "wxyz", since: null, method: "api_key" }, true)).toBe("Connected with your Kiro API key");
+  });
   it("names Claude's Anthropic API key", () => {
     expect(myAgentLine(claude, { kind: "claude", hint: "wxyz", since: null, method: "api_key" }, true)).toBe("Connected with your Anthropic API key");
     expect(myAgentLine(claude, { kind: "claude", hint: "wxyz", since: null, method: "subscription" }, true)).toBe("Connected with your Claude subscription");

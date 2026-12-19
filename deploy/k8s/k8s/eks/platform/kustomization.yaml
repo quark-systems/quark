@@ -30,6 +30,7 @@ configMapGenerator:
       - ../../workspaces/egress-rules-person-agent-bob.yaml
       - ../../workspaces/egress-rules-person-agent-claude.yaml
       - ../../workspaces/egress-rules-person-agent-kiro.yaml
+      - ../../workspaces/egress-rules-person-agent-kiro-sso.yaml
       - ../../workspaces/egress-rules-person-agent-codex.yaml
       - ../../workspaces/egress-rules-person-agent-chatgpt.yaml
       - ../../workspaces/egress-rules-person-tracker-jira.yaml

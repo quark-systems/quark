@@ -67,6 +67,9 @@ pub fn prepare_folder(
     if m.id == "codex" {
         write_codex_login(env, home)?;
     }
+    if m.id == "kiro" {
+        write_kiro_login(env, home)?;
+    }
     if let Some(h) = m.hooks.as_ref().filter(|h| h.install == BOB) {
         return match home {
             Some(home) => install_bob_hooks(h, home),
@@ -194,6 +197,118 @@ fn write_codex_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
     }
     std::fs::rename(tmp, dir.join("auth.json"))
+}
+
+/// The variable a Kiro launch carries a placeholder Builder ID login in
+/// (quarkd's `person_agents::KIRO_LOGIN_ENV`): base64 of
+/// `{"token", "registration"}`, the rows Kiro keeps its login in.
+const KIRO_LOGIN_ENV: &str = "QUARK_KIRO_SSO_LOGIN";
+/// Kiro's rows in its store's `auth_kv` table.
+const KIRO_TOKEN_KEY: &str = "kirocli:odic:token";
+const KIRO_REGISTRATION_KEY: &str = "kirocli:odic:device-registration";
+
+/// Kiro's store under `home`: its data directory (`XDG_DATA_HOME` on Linux
+/// when `env` sets it) and `data.sqlite3`.
+fn kiro_store(env: &BTreeMap<String, String>, home: &Path) -> PathBuf {
+    let data = if cfg!(target_os = "macos") {
+        home.join("Library").join("Application Support")
+    } else {
+        match env.get("XDG_DATA_HOME").filter(|d| !d.is_empty()) {
+            Some(d) => PathBuf::from(d),
+            None => home.join(".local").join("share"),
+        }
+    };
+    data.join("kiro-cli").join("data.sqlite3")
+}
+
+/// Signs Kiro in under `home` with the placeholder Builder ID login a launch
+/// carries, dated ten years out so Kiro never refreshes it itself. Its
+/// tokens are placeholders the Quark Cluster's edge replaces with the
+/// owner's own.
+///
+/// Kiro makes its store on first run, with tables of its own, so a missing
+/// store is made by running `kiro-cli whoami` once; then the two rows are
+/// written as `kiro-cli login` writes them.
+fn write_kiro_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std::io::Result<()> {
+    use base64::Engine as _;
+    let Some(raw) = env.get(KIRO_LOGIN_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let Some(home) = home else {
+        return Ok(());
+    };
+    let bad = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{KIRO_LOGIN_ENV}: {what}"),
+        )
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|_| bad("not base64"))?;
+    let login: Value = serde_json::from_slice(&bytes).map_err(|_| bad("not JSON"))?;
+    let (mut token, mut registration) = (login["token"].clone(), login["registration"].clone());
+    if !token["access_token"].is_string() || !registration["client_id"].is_string() {
+        return Err(bad("no Builder ID login"));
+    }
+    let later = (time::OffsetDateTime::now_utc() + time::Duration::days(3650))
+        .replace_nanosecond(0)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default();
+    token["expires_at"] = json!(later);
+    registration["client_secret_expires_at"] = json!(later);
+    let store = kiro_store(env, home);
+    if !store.is_file() {
+        make_kiro_store(env, home);
+    }
+    if !store.is_file() {
+        return Err(std::io::Error::other(format!(
+            "Kiro made no store at {}",
+            store.display()
+        )));
+    }
+    let db = rusqlite::Connection::open(&store).map_err(std::io::Error::other)?;
+    db.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(std::io::Error::other)?;
+    for (key, value) in [
+        (KIRO_TOKEN_KEY, token),
+        (KIRO_REGISTRATION_KEY, registration),
+    ] {
+        db.execute(
+            "INSERT INTO auth_kv (key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, value.to_string()],
+        )
+        .map_err(std::io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Runs `kiro-cli whoami` under `home` so Kiro makes its store, giving up
+/// after 30 seconds. Its answer doesn't matter: nobody is signed in yet.
+fn make_kiro_store(env: &BTreeMap<String, String>, home: &Path) {
+    let mut cmd = std::process::Command::new("kiro-cli");
+    cmd.arg("whoami")
+        .env("HOME", home)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    if let Some(path) = env.get("PATH") {
+        cmd.env("PATH", path);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return;
+    };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Claude Code's sign-in token variable; Quark's secret-backed forms
@@ -696,6 +811,64 @@ mod tests {
         // Anything else is refused, not written.
         env.insert(CODEX_LOGIN_ENV.into(), "not base64!".into());
         assert!(prepare_folder(codex, &folder, &env, Some(&home)).is_err());
+    }
+
+    #[test]
+    fn a_kiro_launch_signs_in_with_its_placeholder_login() {
+        use base64::Engine as _;
+        let reg = ManifestRegistry::builtin();
+        let kiro = reg.get("kiro").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        let no_bins = dir.path().join("bin");
+        std::fs::create_dir_all(&no_bins).unwrap();
+        let login = json!({
+            "token": {"access_token": "placeholder", "refresh_token": "r", "region": "us-east-1",
+                "start_url": "https://view.awsapps.com/start", "oauth_flow": "DeviceCode"},
+            "registration": {"client_id": "c", "client_secret": "s", "region": "us-east-1"},
+        });
+        let mut env = BTreeMap::from([
+            (
+                KIRO_LOGIN_ENV.to_string(),
+                base64::engine::general_purpose::STANDARD.encode(login.to_string()),
+            ),
+            ("PATH".to_string(), no_bins.display().to_string()),
+        ]);
+        // No store, and no Kiro to make one: refused, not made up.
+        assert!(prepare_folder(kiro, &folder, &env, Some(&home)).is_err());
+        // The store Kiro makes on first run, with a login of its own.
+        let store = kiro_store(&env, &home);
+        std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+        let db = rusqlite::Connection::open(&store).unwrap();
+        db.execute_batch(
+            "CREATE TABLE auth_kv (key TEXT PRIMARY KEY, value TEXT); \
+             CREATE TABLE state (key TEXT PRIMARY KEY, value BLOB); \
+             INSERT INTO auth_kv VALUES ('kirocli:odic:token', '{}');",
+        )
+        .unwrap();
+        prepare_folder(kiro, &folder, &env, Some(&home)).unwrap();
+        prepare_folder(kiro, &folder, &env, Some(&home)).unwrap();
+        let row = |key: &str| -> Value {
+            let v: String = db
+                .query_row("SELECT value FROM auth_kv WHERE key = ?1", [key], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            serde_json::from_str(&v).unwrap()
+        };
+        let token = row(KIRO_TOKEN_KEY);
+        assert_eq!(token["access_token"], "placeholder");
+        assert!(token["expires_at"].as_str().unwrap() > "2035");
+        assert_eq!(row(KIRO_REGISTRATION_KEY)["client_id"], "c");
+        let rows: i64 = db
+            .query_row("SELECT count(*) FROM auth_kv", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 2);
+        // Anything else is refused, not written.
+        env.insert(KIRO_LOGIN_ENV.into(), "not base64!".into());
+        assert!(prepare_folder(kiro, &folder, &env, Some(&home)).is_err());
     }
 
     #[test]

@@ -43,6 +43,10 @@ func (m *memPersonAgents) SaveAgent(_ context.Context, person, kind, key string)
 	m.agents[person][kind] = key
 	return nil
 }
+func (m *memPersonAgents) SaveKiroSSO(_ context.Context, person string, t kiroSSOTokens) error {
+	return m.SaveAgent(context.Background(), person, kiroSSOKind, t.Access+" "+t.Refresh)
+}
+
 func (m *memPersonAgents) SaveChatGPT(_ context.Context, person string, t chatgptTokens) error {
 	return m.SaveAgent(context.Background(), person, "chatgpt", t.Access+" "+t.Refresh)
 }
@@ -183,6 +187,7 @@ func TestPersonAgentEgressRules(t *testing.T) {
 		"kiro":      {kiroHosts, "Authorization", "Bearer "},
 		"codex":     {[]string{"api.openai.com"}, "Authorization", "Bearer "},
 		"chatgpt":   {[]string{"chatgpt.com"}, "Authorization", "Bearer "},
+		"kiro-sso":  {kiroHosts, "Authorization", "Bearer "},
 	}
 	for _, kind := range personAgentKinds {
 		if slices.Contains(trackerKinds, kind) {
@@ -260,5 +265,31 @@ func TestPersonChatGPTSignIn(t *testing.T) {
 	got, ok := parseChatGPTTokens(`{"access_token":"a","refresh_token":"r","expires_in":60}`, time.Unix(1000, 0))
 	if !ok || got.AccessExp != time.Unix(1060, 0) {
 		t.Fatalf("expires_in: %v %v", got, ok)
+	}
+}
+
+// A Builder ID sign-in for Kiro is kept with the client that refreshes it, and only when it can be refreshed.
+func TestKiroSSOTokens(t *testing.T) {
+	now := time.Unix(1000, 0)
+	ok := `{"access_token":"aoa","refresh_token":"aor","client_id":"cid","client_secret":"cs","region":"us-east-1","expires_in":3600}`
+	got, good := parseKiroSSOTokens(ok, now)
+	if !good || got.Access != "aoa" || !got.AccessExp.Equal(now.Add(time.Hour)) {
+		t.Fatalf("%v %v", got, good)
+	}
+	var r map[string]string
+	if json.Unmarshal([]byte(got.Refresh), &r) != nil || r["refresh_token"] != "aor" || r["client_id"] != "cid" ||
+		r["client_secret"] != "cs" || r["region"] != "us-east-1" {
+		t.Fatalf("refresh value %q", got.Refresh)
+	}
+	for _, bad := range []string{
+		`{"access_token":"aoa","client_id":"cid","client_secret":"cs","region":"us-east-1","expires_in":3600}`,
+		`{"access_token":"aoa","refresh_token":"aor","client_secret":"cs","region":"us-east-1","expires_in":3600}`,
+		`{"access_token":"aoa","refresh_token":"aor","client_id":"cid","client_secret":"cs","region":"evil.com/x","expires_in":3600}`,
+		`{"access_token":"aoa","refresh_token":"aor","client_id":"cid","client_secret":"cs","region":"us-east-1"}`,
+		`not json`,
+	} {
+		if _, good := parseKiroSSOTokens(bad, now); good {
+			t.Errorf("took %s", bad)
+		}
 	}
 }

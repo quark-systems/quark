@@ -14,6 +14,7 @@ pub mod db;
 pub mod github;
 pub mod idp;
 pub mod instance;
+pub mod kiro_sso;
 pub mod pages;
 pub mod releases;
 pub mod secret;
@@ -61,6 +62,8 @@ pub struct App {
     pub sites: Arc<dyn trackers::Sites>,
     /// OpenAI's device sign-in, for Codex with a person's ChatGPT plan.
     pub openai: Arc<dyn chatgpt::OpenAiAuth>,
+    /// AWS's device sign-in, for Kiro with a person's Builder ID.
+    pub kiro: Arc<dyn kiro_sso::KiroAuth>,
     /// Who may sign in: anyone, or the allowlist ([`sign_in`]).
     pub sign_in: sign_in::Policy,
 }

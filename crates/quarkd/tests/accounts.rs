@@ -1747,6 +1747,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
         claude_api_key: false,
+        kiro_sso: None,
         codex_chatgpt: None,
     };
 
@@ -1894,6 +1895,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
         claude_api_key: false,
+        kiro_sso: None,
         codex_chatgpt: None,
     };
 
@@ -2076,6 +2078,7 @@ async fn the_owners_chatgpt_sign_in_is_a_placeholder_login_for_codex() {
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
         claude_api_key: false,
+        kiro_sso: None,
         codex_chatgpt: chatgpt.then(|| CodexChatGpt {
             account_id: "acc-1".into(),
             plan: Some("pro".into()),
@@ -2248,5 +2251,94 @@ async fn the_owners_anthropic_key_is_a_key_account_for_claude() {
         api_key: false,
     }];
     reconcile(&accounts, &of(true), &subs_only).await.unwrap();
+    assert!(kept().await.is_empty(), "{:?}", kept().await);
+}
+
+#[tokio::test]
+async fn the_owners_builder_id_is_a_placeholder_login_for_kiro() {
+    use base64::Engine as _;
+    use quarkd::person_agents::{reconcile, KiroSso, OwnerAgents, OwnerRef, KIRO_LOGIN_ENV};
+    const VARS: &[&str] = &["QUARK_SECRET_KIRO_API_KEY", "QUARK_KIRO_SSO_LOGIN"];
+    let s = setup_with(VARS);
+    exe(&s.dir.path().join("bin/kiro-cli"), "echo kiro-cli 3.13.0");
+    let env = HostEnv {
+        path: Some(s.dir.path().join("bin").into_os_string()),
+        home: Some(s.dir.path().join("home")),
+        vars: HashMap::new(),
+        ..Default::default()
+    };
+    let harnesses = Arc::new(HarnessRegistry::new(quarkd::harness::builtin(), env));
+    let accounts = Arc::new(
+        Accounts::new(s.store.clone(), harnesses, Arc::new(StubQuota::new()), VARS)
+            .with_secrets(Arc::new(MemorySecrets::new()))
+            .with_home(&s.dir.path().join("quark-home")),
+    );
+    let of = |sso: bool| OwnerAgents {
+        owner: Some(OwnerRef {
+            id: "usr_1".into(),
+            name: "Dana".into(),
+        }),
+        agents: vec!["kiro".into()],
+        kiro_sso: sso.then(|| KiroSso {
+            start_url: "https://view.awsapps.com/start".into(),
+            region: "us-east-1".into(),
+        }),
+        ..OwnerAgents::default()
+    };
+    let kept = || {
+        let accounts = accounts.clone();
+        async move {
+            accounts
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| quarkd::person_agents::kept(a) && !a.removing)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    reconcile(&accounts, &of(true), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(
+        !ours[0].api_key && !ours[0].token && ours[0].harness == "kiro" && ours[0].launchable,
+        "{ours:?}"
+    );
+    let env = accounts.env_for(&ours[0].id).await.unwrap();
+    let login = env
+        .iter()
+        .find(|(k, _)| k == KIRO_LOGIN_ENV)
+        .map(|(_, v)| v)
+        .expect("the login goes along");
+    let login: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(login)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        login["token"]["start_url"],
+        "https://view.awsapps.com/start"
+    );
+    assert!(login["token"]["access_token"]
+        .as_str()
+        .unwrap()
+        .starts_with("quark-placeholder"));
+
+    // A key in its place.
+    reconcile(&accounts, &of(false), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(ours[0].api_key, "{ours:?}");
+
+    // An org that allows Kiro only with keys gets no Builder ID login.
+    let keys_only = vec![quarkd::agent_policies::AgentPolicy {
+        harness: "kiro".into(),
+        allowed: true,
+        subscription: false,
+        api_key: true,
+    }];
+    reconcile(&accounts, &of(true), &keys_only).await.unwrap();
     assert!(kept().await.is_empty(), "{:?}", kept().await);
 }

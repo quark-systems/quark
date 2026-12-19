@@ -581,6 +581,16 @@ impl Accounts {
                             .iter()
                             .all(|(v, _)| self.forwarded.contains(&v.as_str())),
                     )
+                } else if crate::person_agents::is_kiro_sso_dir(Path::new(&r.config_dir)) {
+                    (
+                        Some(r.config_dir.clone()),
+                        quark_systems::HarnessAuth {
+                            state: AuthState::Configured,
+                            detail: "signs in with its owner's Builder ID".into(),
+                        },
+                        self.forwarded
+                            .contains(&crate::person_agents::KIRO_LOGIN_ENV),
+                    )
                 } else {
                     let account = harness::Account {
                         config_dir: Some(PathBuf::from(&r.config_dir)),
@@ -673,7 +683,12 @@ impl Accounts {
         if let Some(token) = input.token.as_deref() {
             return self.create_token(h.as_ref(), token, &input).await;
         }
-        if h.account_env().is_none() {
+        // Kiro's placeholder Builder ID login has a directory of its own,
+        // though Kiro reads its one login from the home folder
+        // ([`crate::person_agents::KIRO_LOGIN_ENV`]).
+        let kiro_login = h.id() == "kiro"
+            && crate::person_agents::is_kiro_sso_dir(Path::new(input.config_dir.trim()));
+        if h.account_env().is_none() && !kiro_login {
             return Err(AccountError::Invalid(match h.key_env() {
                 Some(_) => format!(
                     "{} accounts beyond the default are API keys: give api_key, not config_dir",
@@ -1509,6 +1524,20 @@ fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
         use base64::Engine as _;
         env.push((
             crate::person_agents::CODEX_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login),
+        ));
+    }
+    // So does Kiro's, which every launch writes into Kiro's store.
+    if let Some(login) = a
+        .config_dir
+        .as_deref()
+        .map(Path::new)
+        .filter(|d| !a.default && crate::person_agents::is_kiro_sso_dir(d))
+        .and_then(|d| std::fs::read(d.join("login.json")).ok())
+    {
+        use base64::Engine as _;
+        env.push((
+            crate::person_agents::KIRO_LOGIN_ENV.to_string(),
             base64::engine::general_purpose::STANDARD.encode(login),
         ));
     }

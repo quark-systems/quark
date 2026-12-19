@@ -18,6 +18,7 @@ base64.workspace = true
 tokio = { workspace = true, features = ["process", "time"] }
 toml = "0.9"
 time.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

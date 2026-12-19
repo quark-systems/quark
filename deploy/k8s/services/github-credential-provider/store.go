@@ -124,6 +124,7 @@ type pairKind struct {
 var (
 	githubKind  = pairKind{pk: "USER#", attr: "github", purpose: tokenPurpose, who: "user"}
 	chatgptKind = pairKind{pk: "PERSON#", attr: "chatgpt", purpose: "chatgpt-token", who: "person"}
+	kiroSSOKind = pairKind{pk: "PERSON#", attr: "kirosso", purpose: "kiro-sso-token", who: "person"}
 )
 
 func (a *awsStore) pair() pairKind {

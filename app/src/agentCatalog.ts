@@ -17,7 +17,7 @@ export const AGENTS: {
 }[] = [
   { harness: "claude-code", name: "Claude Code", subscription: "Claude subscription", apiKey: "Anthropic API key", onCluster: { subscription: true, api_key: true } },
   { harness: "codex", name: "Codex", subscription: "ChatGPT sign-in", apiKey: "OpenAI API key", onCluster: { subscription: true, api_key: true } },
-  { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key", onCluster: { api_key: true } },
+  { harness: "kiro", name: "Kiro", subscription: "AWS Builder ID", apiKey: "Kiro API key", onCluster: { subscription: true, api_key: true } },
   { harness: "bob", name: "IBM Bob", subscription: "IBMid", apiKey: "Bob API key", onCluster: { api_key: true }, keyOnly: true },
   { harness: "antigravity", name: "Antigravity CLI", subscription: "Google sign-in", apiKey: "Gemini API key" },
   { harness: "cursor-agent", name: "Cursor", subscription: "Cursor sign-in", apiKey: "Cursor API key" },
