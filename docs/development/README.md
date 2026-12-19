@@ -31,7 +31,6 @@ The `quark-*` crates are the native engine, one per subsystem, meeting at the co
 | [`quark-persona`](../../crates/quark-persona) | Persona packs: the built-in plain, nautical and kitchen brigade packs, the TOML and prompt-fragment loader, and the global default with per-Project overrides. |
 | [`quark-runtime`](../../crates/quark-runtime) | Runtimes for the native Quark engine: run commands, move files and host terminal sessions on the local machine or an SSH host, behind one interface. |
 | [`quark-sessions`](../../crates/quark-sessions) | Terminal sessions for the native Quark engine: tmux control mode and the PTY supervisor, behind quark-core's SessionBackend. |
-| [`quark-subcoordinator`](../../crates/quark-subcoordinator) | Sub-coordinators for the native Quark engine (slice 7): persistent coordinator homes on this machine or an SSH host, seeded, launched, supervised, steered and handed work, with every change in the event log. |
 | [`quark-supervisor`](../../crates/quark-supervisor) | Spawn, steer and supervise workers for the native Quark engine (slice 4): worktree, harness manifest, isolation and session composed behind one supervisor, with every change in the event log. |
 | [`quark-systems`](../../crates/quark-systems) | Neutral /v1 API and event types for the Quark control plane |
 | [`quark-transcript`](../../crates/quark-transcript) | Parsers for harness session logs (Claude Code, Codex, Pi, Kiro CLI) into neutral transcript entries. |

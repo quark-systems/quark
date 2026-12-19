@@ -81,6 +81,14 @@ The app calls a parent a **program office** and its children **teams**
 - A decision a team asked in its office carries `brief.team`, and the
   Decisions list marks it "From the team …".
 
+## What it replaced
+
+Firstmate's second mates and the slice 7 `quark-subcoordinator` crate
+(persistent coordinator homes on SSH hosts, never wired into quarkd) are
+gone: every Project's coordinator runs under quarkd, and a group of
+Projects replaces a first mate over second mates. `quark-runtime` stays for
+reaching hosts ([runtimes.md](runtimes.md)).
+
 ## Next
 
 - Phase 3: issue dependencies across Projects (`project_links`), mirrored as

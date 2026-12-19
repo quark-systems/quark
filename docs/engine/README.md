@@ -10,7 +10,7 @@ It was built slice by slice beside firstmate, the bash engine Quark drove before
 - [Spawn, steer and supervise](supervision.md) (slice 4): the worker lifecycle.
 - [Dispatch, pools and admission](dispatch.md) (slice 5): which agent, account and host run a task.
 - [The judgment-only coordinator](coordinator.md) (slice 6): prompt layers, wake queue and native tools.
-- [Sub-coordinators and runtimes](sub-coordinators.md) (slice 7): coordinator homes, local and SSH.
+- [Runtimes](runtimes.md): reaching a host, local and SSH. Second mates became [Project groups](project-groups.md).
 - [Triggers, channels and the away policy](triggers.md) (slice 7): the inbox, watches and quiet modes.
 - [Worktree pool](worktrees.md) (slice 9): isolated worktrees from the native pool, with treehouse as a fallback.
 - [Remote workers](remote-workers.md) (Phase 6, proposed): workers on SSH and boxd machines, driven by the local quarkd.
