@@ -514,6 +514,24 @@ fn maker(by: &str) -> String {
 }
 
 /// One line per artifact: slug, kind, version, title, maker, when.
+/// Project `pid`'s team named `team`, by id or name.
+fn team_of(store: &Store, pid: &str, team: &str) -> crate::store::Result<quark_systems::Project> {
+    let team = team.trim();
+    let kids = store.project_children(pid)?;
+    if kids.is_empty() {
+        return Err(StoreError::Conflict(
+            "This Project has no teams under it; `group` shows its group.".into(),
+        ));
+    }
+    kids.into_iter()
+        .find(|p| p.id == team || p.name.eq_ignore_ascii_case(team))
+        .ok_or_else(|| {
+            StoreError::Conflict(format!(
+                "{team:?} is not one of this Project's teams; `group` lists them."
+            ))
+        })
+}
+
 /// What `group` shows: the parent and the teams beside this Project, or
 /// the teams under it, with the parent's open decisions and library.
 fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
@@ -551,15 +569,36 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
             artifact_lines(&library)
         ));
     }
-    let teams: Vec<String> = store
-        .project_children(pid)?
-        .iter()
-        .filter(|p| p.archived_at.is_none())
-        .map(line)
-        .collect();
+    let mut teams = Vec::new();
+    for p in store.project_children(pid)? {
+        if p.archived_at.is_some() {
+            continue;
+        }
+        let working = store
+            .list_tasks(&p.id)?
+            .iter()
+            .filter(|t| {
+                matches!(
+                    t.state,
+                    quark_systems::TaskState::Queued
+                        | quark_systems::TaskState::Running
+                        | quark_systems::TaskState::NeedsDecision
+                        | quark_systems::TaskState::Blocked
+                        | quark_systems::TaskState::InReview
+                )
+            })
+            .count();
+        let open = store
+            .list_project_decisions(Some(&p.id), Some(quark_systems::DecisionState::Open))?
+            .len();
+        teams.push(format!(
+            "{} [{working} tasks under way, {open} open decisions]",
+            line(&p)
+        ));
+    }
     if !teams.is_empty() {
         out.push_str(&format!(
-            "This Project is the program office of:\n{}\n",
+            "This Project is the program office of (message one with send_to_team, give one work with handoff):\n{}\n",
             teams.join("\n")
         ));
     }
@@ -1346,6 +1385,112 @@ impl Hands for EngineHands {
                     .await?;
                 Ok(format!("Told {}'s coordinator.", parent.name))
             }
+            ToolCall::GroupMemory { key } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let holder = blocking_refused("no group".into(), move || {
+                    let me = store.get_project(&pid)?;
+                    match me.parent_id {
+                        Some(p) => store.get_project(&p),
+                        None if !store.project_children(&pid)?.is_empty() => Ok(me),
+                        None => Err(StoreError::Conflict(
+                            "This Project has no group, so no group memory; its own is in `bd memories`."
+                                .into(),
+                        )),
+                    }
+                })
+                .await?;
+                let issues = self.issues.as_ref().ok_or_else(|| {
+                    CoreError::Invalid("memories are not available in this daemon".into())
+                })?;
+                let all = issues
+                    .memories(&holder.id)
+                    .await
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(match key.as_deref().map(str::trim) {
+                    Some(k) => all
+                        .iter()
+                        .find(|(key, _)| key == k)
+                        .map(|(key, v)| format!("{key}: {v}"))
+                        .ok_or_else(|| {
+                            CoreError::NotFound(format!("{} has no memory {k}", holder.name))
+                        })?,
+                    None if all.is_empty() => format!("{} has no memories yet.", holder.name),
+                    None => {
+                        let mut out = format!("{}'s memory, which every team follows:\n", holder.name);
+                        for (k, v) in &all {
+                            let first = v.lines().next().unwrap_or("").trim();
+                            out.push_str(&format!("- {k}: {first}\n"));
+                        }
+                        out.trim_end().to_string()
+                    }
+                })
+            }
+            ToolCall::SendToTeam { team, text } => {
+                let (store, pid, name) = (self.store.clone(), ws.project_id.clone(), team.clone());
+                let (me, team) = blocking_refused(format!("no team {name}"), move || {
+                    Ok((store.get_project(&pid)?, team_of(&store, &pid, &name)?))
+                })
+                .await?;
+                let channels = self.channels.as_ref().ok_or_else(|| {
+                    not_yet("messaging a team", "the channels API (slice 7)")
+                })?;
+                let note = quark_triggers::Inbound::note(
+                    me.name.clone(),
+                    format!("From {}, your program office:\n{}", me.name, text.trim()),
+                );
+                channels.receive(&ProjectId::new(team.id.clone()), note).await?;
+                Ok(format!("Sent to {}'s coordinator.", team.name))
+            }
+            ToolCall::Handoff {
+                team,
+                title,
+                description,
+                issue_type,
+                priority,
+                labels,
+            } => {
+                let (store, pid, name) = (self.store.clone(), ws.project_id.clone(), team.clone());
+                let (me, team) = blocking_refused(format!("no team {name}"), move || {
+                    Ok((store.get_project(&pid)?, team_of(&store, &pid, &name)?))
+                })
+                .await?;
+                let issues = self.issues.as_ref().ok_or_else(|| {
+                    CoreError::Invalid("issues are not available in this daemon".into())
+                })?;
+                let new = quark_systems::NewIssue {
+                    title: title.trim().to_string(),
+                    description: description.clone().unwrap_or_default(),
+                    issue_type: issue_type.clone(),
+                    priority: *priority,
+                    labels: labels.clone(),
+                    blocked_by: Vec::new(),
+                    parent: None,
+                };
+                crate::beads::validate_drafts(&[crate::issues::draft_of(&new)])
+                    .map_err(CoreError::Invalid)?;
+                let provider = issues.provider(&team.id);
+                let id = crate::issues::create_one(
+                    provider.as_ref(),
+                    &new,
+                    &issues.coordinator(&ws.project_id),
+                )
+                .await
+                .map_err(|e| CoreError::Refused(e.to_string()))?;
+                if let Some(channels) = &self.channels {
+                    let note = quark_triggers::Inbound::note(
+                        me.name.clone(),
+                        format!(
+                            "{} handed you {id}: {}. Read it with `issue {id}`.",
+                            me.name,
+                            new.title
+                        ),
+                    );
+                    if let Err(e) = channels.receive(&ProjectId::new(team.id.clone()), note).await {
+                        tracing::warn!(team = %team.id, error = %e, "could not tell the team about a handoff");
+                    }
+                }
+                Ok(format!("Filed {id} in {}: {}.", team.name, new.title))
+            }
             ToolCall::ResolveComment { id, note } => {
                 let (store, pid, id) = (
                     self.store.clone(),
@@ -1737,6 +1882,37 @@ mod tests {
             .await
             .unwrap();
         assert!(office_view.contains("program office of"), "{office_view}");
+        assert!(
+            office_view.contains("Quark")
+                && office_view.contains("[0 tasks under way, 0 open decisions]"),
+            "{office_view}"
+        );
+        let office_p = ProjectId::new(office.id.clone());
+        let err = hands
+            .run(
+                &office_p,
+                &ToolCall::SendToTeam {
+                    team: "Nobody".into(),
+                    text: "hi".into(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("not one of this Project's teams"),
+            "{err}"
+        );
+        // A team has no teams of its own to message.
+        assert!(hands
+            .run(
+                &p,
+                &ToolCall::SendToTeam {
+                    team: "Tempo".into(),
+                    text: "hi".into(),
+                },
+            )
+            .await
+            .is_err());
 
         // Without the channels API there is nowhere to report to.
         assert!(hands
@@ -2236,6 +2412,72 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("\"agent\""), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_team_and_its_program_office_message_each_other() {
+        let (store, engine, team) = setup();
+        let office = store
+            .create_project(CreateProject {
+                name: "Tempo".into(),
+                goal: None,
+                workspace_path: Some("/office".into()),
+                repos: vec![],
+                agent_config: None,
+                dispatch_preset: None,
+                delivery: None,
+            })
+            .unwrap();
+        store
+            .set_project_parent(team.as_str(), Some(&office.id))
+            .unwrap();
+        let office_p = ProjectId::new(office.id.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(quark_eventlog::SqliteEventLog::open(dir.path().join("e.db")).unwrap());
+        let channels = Arc::new(
+            quark_triggers::Engine::open(
+                log,
+                quark_core::HostId::from("h"),
+                Arc::new(quark_triggers::NoEffects),
+                Arc::new(quark_triggers::Processes),
+            )
+            .await
+            .unwrap(),
+        );
+        let hands = EngineHands::new(store, engine).with_channels(Some(channels.clone()));
+        let out = hands
+            .run(
+                &team,
+                &ToolCall::ReportStatus {
+                    text: "Writer spike landed.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "Told Tempo's coordinator.");
+        let inbox = channels.inbox(&office_p).await;
+        assert_eq!(inbox.len(), 1);
+        assert!(
+            inbox[0].body.contains("Status from Quark"),
+            "{:?}",
+            inbox[0]
+        );
+        assert!(inbox[0].body.contains("Writer spike landed."));
+
+        let out = hands
+            .run(
+                &office_p,
+                &ToolCall::SendToTeam {
+                    team: "quark".into(),
+                    text: "The gateway is yours.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(out, "Sent to Quark's coordinator.");
+        let inbox = channels.inbox(&team).await;
+        assert_eq!(inbox.len(), 1);
+        assert!(inbox[0].body.contains("From Tempo, your program office"));
     }
 
     #[tokio::test]

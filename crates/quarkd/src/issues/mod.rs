@@ -320,6 +320,20 @@ impl Issues {
 
     /// Authorship for a write the Project's coordinator makes: the
     /// Project's owner, and the coordinator with its harness and model.
+    /// Project `project_id`'s Beads memories, key and text.
+    pub async fn memories(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, String)>, crate::beads::BeadsError> {
+        Ok(self
+            .beads
+            .memories(&self.store, &self.home, project_id)
+            .await?
+            .into_iter()
+            .map(|m| (m.key, m.value))
+            .collect())
+    }
+
     pub fn coordinator(&self, project_id: &str) -> Authorship {
         let project = self.store.get_project(project_id).ok();
         let agent = match project.as_ref().and_then(|p| p.agent_config.as_ref()) {
