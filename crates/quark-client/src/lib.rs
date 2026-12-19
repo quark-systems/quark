@@ -21,3 +21,21 @@ pub mod store;
 pub use cloud::{Cloud, DataPlaneEntry, DataPlaneToken, DeviceCode};
 pub use secrets::{default_secrets, FileSecrets, KeychainSecrets, Secrets};
 pub use store::{Connection, ConnectionKind, Store};
+
+/// Sent on every request to Quark Cloud and Quark Clusters. Quark Cloud sits
+/// behind AWS WAF, whose common rule set refuses a request with no
+/// User-Agent with a 403, and reqwest sends none by default.
+pub const USER_AGENT: &str = concat!("Quark/", env!("CARGO_PKG_VERSION"));
+
+/// An HTTP client builder that names Quark in its User-Agent.
+pub fn http_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder().user_agent(USER_AGENT)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn requests_name_quark() {
+        assert!(super::USER_AGENT.starts_with("Quark/"));
+    }
+}
