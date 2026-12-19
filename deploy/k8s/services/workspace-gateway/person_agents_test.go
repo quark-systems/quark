@@ -88,7 +88,7 @@ func TestPersonAgentsReachTheirOwnersRuntimes(t *testing.T) {
 		method, path, body string
 		want               int
 	}{
-		{"PUT", "/_people/usr_1/agents/anthropic", `{"key":"k"}`, 404},
+		{"PUT", "/_people/usr_1/agents/gemini", `{"key":"k"}`, 404},
 		{"PUT", "/_people/USR/agents/claude", `{"key":"k"}`, 404},
 		{"PUT", "/_people/usr_1/keys/claude", `{"key":"k"}`, 404},
 		{"PUT", "/_people/usr_1/agents/claude", `{"key":""}`, 400},
@@ -177,11 +177,12 @@ func TestPersonAgentEgressRules(t *testing.T) {
 		hosts          []string
 		header, prefix string
 	}{
-		"claude":  {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
-		"bob":     {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
-		"kiro":    {kiroHosts, "Authorization", "Bearer "},
-		"codex":   {[]string{"api.openai.com"}, "Authorization", "Bearer "},
-		"chatgpt": {[]string{"chatgpt.com"}, "Authorization", "Bearer "},
+		"claude":    {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
+		"anthropic": {[]string{"api.anthropic.com"}, "x-api-key", ""},
+		"bob":       {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
+		"kiro":      {kiroHosts, "Authorization", "Bearer "},
+		"codex":     {[]string{"api.openai.com"}, "Authorization", "Bearer "},
+		"chatgpt":   {[]string{"chatgpt.com"}, "Authorization", "Bearer "},
 	}
 	for _, kind := range personAgentKinds {
 		if slices.Contains(trackerKinds, kind) {

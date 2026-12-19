@@ -4294,7 +4294,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_eq!(
         v,
-        json!({"owner": null, "agents": [], "codex_chatgpt": null, "trackers": [], "cloud_accounts": []})
+        json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "trackers": [], "cloud_accounts": []})
     );
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
@@ -5359,4 +5359,178 @@ async fn a_person_signs_codex_in_with_chatgpt() {
     );
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
     assert_eq!(v["agents"], json!([]));
+}
+
+/// Claude Code with a person's Anthropic API key: the edge keeps it as its
+/// `anthropic` (x-api-key), it replaces a Claude token and back, the org's
+/// policy decides by the way chosen, and the core learns which it is.
+#[tokio::test]
+async fn a_person_signs_claude_in_with_an_api_key() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let edge = |from: usize| -> Vec<(String, bool)> {
+        cluster.people.lock().unwrap()[from..]
+            .iter()
+            .map(|c| (c.1.clone(), c.2.is_some()))
+            .collect()
+    };
+
+    // A token first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-oat01-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // Then a key, chosen: the edge keeps it as `anthropic` and drops the token.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-efghwxyz", "method": "api_key"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("anthropic".into(), true), ("claude".into(), false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let claude = &v["agents"][0];
+    assert_eq!(
+        (
+            claude["kind"].as_str(),
+            claude["harness"].as_str(),
+            claude["method"].as_str()
+        ),
+        (Some("claude"), Some("claude-code"), Some("api_key")),
+        "{v}"
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["claude-code"]["people"][0]["method"], "api_key",
+        "{v}"
+    );
+
+    // An org that allows only subscriptions refuses a key, not a token.
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/claude-code"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": true, "api_key": false})),
+    )
+    .await;
+    assert!(s.is_success(), "{s} {v}");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-ijklwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-oat01-mnopwxyz", "method": "subscription"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("claude".into(), true), ("anthropic".into(), false)]
+    );
+
+    // Another agent takes no subscription method.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_abcdwxyz", "method": "subscription"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A key again, then removed: the edge's `anthropic` goes.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/claude-code"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": true, "api_key": true})),
+    )
+    .await;
+    assert!(s.is_success());
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-qrstwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/claude", Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(edge(before), vec![("anthropic".into(), false)]);
 }

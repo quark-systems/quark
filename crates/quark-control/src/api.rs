@@ -2115,6 +2115,7 @@ async fn agent_policies(
     for (kind, user, at) in app.db.org_person_agents(&org).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
+            "claude:api_key" => ("claude-code", "api_key"),
             "codex:chatgpt" => ("codex", "subscription"),
             other => (other, "api_key"),
         };
@@ -2303,6 +2304,10 @@ async fn org_agents(
 #[derive(Deserialize)]
 struct OrgAgentRequest {
     key: String,
+    /// A person's Claude sign-in only: `api_key` for an Anthropic API key,
+    /// `subscription` (the default) for a `claude setup-token` token.
+    #[serde(default)]
+    method: Option<String>,
 }
 
 /// The org's Clusters on the Quark Cluster, which use its agents at their edge.
@@ -2406,7 +2411,8 @@ async fn core_org_agents(
 
 /// The sign-ins a person keeps for themselves (keep in step with
 /// workspace-gateway's personAgentKinds and quarkd's person agents): a Claude
-/// token from `claude setup-token`, a Kiro or an IBM Bob API key.
+/// token from `claude setup-token` or an Anthropic API key, a Kiro or an IBM
+/// Bob API key, an OpenAI API key or a ChatGPT sign-in for Codex.
 pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "codex", "kiro"];
 
 fn person_agent_kind(kind: &str) -> ApiResult<()> {
@@ -2428,8 +2434,16 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
     // The latest reading of each, from the runtime that read it last.
     let mut quota = app.db.sign_in_quota(&who.sub).await?;
     let chatgpt = app.db.person_chatgpt(&who.sub).await?;
+    let claude_key = app
+        .db
+        .person_agent_method(&who.sub, "claude")
+        .await?
+        .as_deref()
+        == Some(CLAUDE_API_KEY);
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
+            // Claude Code with the person's Anthropic API key.
+            "claude" if claude_key => ("claude-code", "api_key"),
             "claude" => ("claude-code", "subscription"),
             // Codex signed in with the person's ChatGPT plan.
             "codex" if chatgpt.is_some() => ("codex", "subscription"),
@@ -2467,10 +2481,11 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
 /// Quark Cloud keeps its last four characters.
 /// A person may keep a sign-in of an agent only when one of their orgs
 /// allows that agent and that way of signing in (a Claude token is a
-/// subscription; Bob and Kiro keys are API keys). Someone in no org yet may.
-async fn person_agent_allowed(app: &App, user: &str, kind: &str) -> ApiResult<()> {
+/// subscription; an Anthropic, Bob, Kiro or OpenAI key is an API key).
+/// Someone in no org yet may.
+async fn person_agent_allowed(app: &App, user: &str, kind: &str, api_key: bool) -> ApiResult<()> {
     let (harness, subscription) = match kind {
-        "claude" => ("claude-code", true),
+        "claude" => ("claude-code", !api_key),
         other => (other, false),
     };
     person_agent_allowed_as(app, user, harness, subscription).await
@@ -2520,14 +2535,65 @@ async fn set_my_agent(
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     person_agent_kind(&kind)?;
-    keep_person_agent(&app, &who.sub, &kind, &r.key).await?;
+    let api_key = match (kind.as_str(), r.method.as_deref()) {
+        (_, None) => claude_api_key(&kind, &r.key),
+        ("claude", Some("api_key")) => true,
+        ("claude", Some("subscription")) => false,
+        (_, Some("api_key")) if kind != "claude" => false,
+        _ => {
+            return Err(ApiError::bad(
+                "method is `subscription` or `api_key`, and only Claude takes both",
+            ))
+        }
+    };
+    keep_person_agent(&app, &who.sub, &kind, &r.key, api_key).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How a person's Claude sign-in is kept when they signed in with an
+/// Anthropic API key (person_agents.method), not a subscription's token.
+const CLAUDE_API_KEY: &str = "api_key";
+
+/// The edge's name for a person's Anthropic API key for Claude Code
+/// (workspace-gateway egress-rules-person-agent-anthropic.yaml): it goes in
+/// `x-api-key`, where a Claude token (`claude`) goes in `Authorization`.
+const ANTHROPIC: &str = "anthropic";
+
+/// Whether a Claude sign-in given without a method is an Anthropic API key,
+/// by its shape (`sk-ant-api…`; `claude setup-token` makes `sk-ant-oat…`).
+fn claude_api_key(kind: &str, key: &str) -> bool {
+    kind == "claude" && key.trim().starts_with("sk-ant-api")
+}
+
+/// The edge's kind for `user`'s sign-in of `kind`, kept by `method`.
+fn edge_kind(kind: &str, method: Option<&str>) -> &'static str {
+    match (kind, method) {
+        ("claude", Some(CLAUDE_API_KEY)) => ANTHROPIC,
+        ("codex", Some("chatgpt")) => CHATGPT,
+        ("claude", _) => "claude",
+        ("codex", _) => "codex",
+        ("bob", _) => "bob",
+        ("kiro", _) => "kiro",
+        _ => "",
+    }
 }
 
 /// Keeps `key` as `user`'s sign-in of `kind`: the key at the Quark Cluster's
 /// edge, its last four characters here.
-async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiResult<()> {
-    person_agent_allowed(app, user, kind).await?;
+async fn keep_person_agent(
+    app: &App,
+    user: &str,
+    kind: &str,
+    key: &str,
+    api_key: bool,
+) -> ApiResult<()> {
+    person_agent_allowed(app, user, kind, api_key).await?;
+    let before = app.db.person_agent_method(user, kind).await?;
+    let method = if kind == "claude" && api_key {
+        CLAUDE_API_KEY
+    } else {
+        "key"
+    };
     let key = key.trim();
     if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
         return Err(ApiError::bad(
@@ -2539,20 +2605,20 @@ async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiR
         .as_ref()
         .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
     let runtimes = app.db.runtimes_of(user, None).await?;
+    let edge = edge_kind(kind, Some(method));
     clusters
-        .set_person_agent(user, kind, Some(key), &runtimes)
+        .set_person_agent(user, edge, Some(key), &runtimes)
         .await
         .map_err(|e| {
             tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's sign-in");
             ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; try again")
         })?;
-    // One sign-in per agent: a key replaces Codex's ChatGPT sign-in.
-    if kind == "codex" && app.db.person_chatgpt(user).await?.is_some() {
-        if let Err(e) = clusters
-            .set_person_agent(user, CHATGPT, None, &runtimes)
-            .await
-        {
-            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's ChatGPT sign-in");
+    // One sign-in per agent: a key replaces Codex's ChatGPT sign-in, and a
+    // Claude token and an Anthropic key replace each other.
+    let old = before.as_deref().map(|m| edge_kind(kind, Some(m)));
+    if let Some(old) = old.filter(|o| *o != edge) {
+        if let Err(e) = clusters.set_person_agent(user, old, None, &runtimes).await {
+            tracing::warn!(kind = %old, error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's other sign-in");
         }
     }
     let hint: String = key
@@ -2563,7 +2629,9 @@ async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiR
         .into_iter()
         .rev()
         .collect();
-    app.db.set_person_agent(user, kind, &hint).await?;
+    app.db
+        .set_person_agent_as(user, kind, &hint, method)
+        .await?;
     Ok(())
 }
 
@@ -2608,7 +2676,7 @@ async fn core_move_owner_agent(
             "the owner already keeps a sign-in of this kind",
         ));
     }
-    keep_person_agent(&app, owner, &kind, &r.key).await?;
+    keep_person_agent(&app, owner, &kind, &r.key, claude_api_key(&kind, &r.key)).await?;
     tracing::info!(data_plane = %d.id, kind = %kind, "a runtime's sign-in moved to its owner's account");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2623,13 +2691,14 @@ async fn remove_my_agent(
     person_agent_kind(&kind)?;
     // Forgotten here first, so runtimes stop offering it even if the Quark
     // Cluster can't be reached; its key then goes on the retry.
-    let chatgpt = kind == "codex" && app.db.person_chatgpt(&who.sub).await?.is_some();
+    let method = app.db.person_agent_method(&who.sub, &kind).await?;
     app.db.delete_person_agent(&who.sub, &kind).await?;
     if let Some(clusters) = &app.clusters {
-        // Codex's ChatGPT sign-in is the edge's `chatgpt`.
-        let edge_kind = if chatgpt { CHATGPT } else { kind.as_str() };
+        // Codex's ChatGPT sign-in is the edge's `chatgpt`, Claude's
+        // Anthropic key its `anthropic`.
+        let edge = edge_kind(&kind, method.as_deref());
         clusters
-            .set_person_agent(&who.sub, edge_kind, None, &app.db.runtimes_of(&who.sub, None).await?)
+            .set_person_agent(&who.sub, edge, None, &app.db.runtimes_of(&who.sub, None).await?)
             .await
             .map_err(|e| {
                 tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't remove the person's sign-in");
@@ -2765,7 +2834,7 @@ async fn core_owner_agents(
     let d = core_caller(&app, &headers, &dp).await?;
     let none = || {
         Json(
-            json!({"owner": null, "agents": [], "codex_chatgpt": null, "trackers": [], "cloud_accounts": []}),
+            json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "trackers": [], "cloud_accounts": []}),
         )
     };
     let Some(owner) = d.created_by.as_deref() else {
@@ -2795,10 +2864,18 @@ async fn core_owner_agents(
         .person_chatgpt(owner)
         .await?
         .map(|(account_id, plan)| json!({"account_id": account_id, "plan": plan}));
+    // Claude signs in with an Anthropic API key, not a subscription's token.
+    let claude_api_key = app
+        .db
+        .person_agent_method(owner, "claude")
+        .await?
+        .as_deref()
+        == Some(CLAUDE_API_KEY);
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
         "codex_chatgpt": codex_chatgpt,
+        "claude_api_key": claude_api_key,
         "trackers": trackers,
         "cloud_accounts": cloud_accounts,
     })))

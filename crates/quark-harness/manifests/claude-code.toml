@@ -43,6 +43,13 @@ options = ["No, exit", "Yes, I accept"]
 choose = "Yes, I accept"
 cursor = "❯"
 
+# A key account's ANTHROPIC_API_KEY, which Quark approved for it.
+[[launch.dialogs]]
+detect = ["Detected a custom API key", "Do you want to use this API key?"]
+options = ["Yes", "No (recommended)"]
+choose = "Yes"
+cursor = "❯"
+
 # macOS keeps the login in the keychain, so a missing file proves nothing.
 [account]
 env = "CLAUDE_CONFIG_DIR"
@@ -54,6 +61,9 @@ auth_keychain = ["Claude Code-credentials"]
 # Workers on worker hosts sign in with the account's kept setup-token.
 host_token_env = "CLAUDE_CODE_OAUTH_TOKEN"
 host_token_command = "claude setup-token"
+# Extra accounts may also be Anthropic API keys (a person's own on Quark
+# Cloud, whose edge puts it in x-api-key), set in ANTHROPIC_API_KEY on launch.
+key_env = "ANTHROPIC_API_KEY"
 
 [hooks]
 install = "claude-settings"

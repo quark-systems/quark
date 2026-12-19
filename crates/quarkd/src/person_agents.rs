@@ -1,8 +1,9 @@
 //! The owner's own agent sign-ins on a project runtime (a Quark Cluster's
 //! core).
 //!
-//! A person saves a Claude token (`claude setup-token`), a Kiro key, an IBM
-//! Bob key or an OpenAI API key for Codex once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
+//! A person saves a Claude token (`claude setup-token`) or an Anthropic API
+//! key, a Kiro key, an IBM Bob key, or an OpenAI API key or ChatGPT sign-in
+//! for Codex once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
 //! at its edge and adds it to the requests of every runtime they own, so it
 //! never enters a runtime. The core asks Quark Cloud whose it is and which
 //! kinds they keep ([`crate::remote_core::Core::owner_agents`]) and keeps one
@@ -49,6 +50,11 @@ pub struct OwnerAgents {
     /// its placeholder login names.
     #[serde(default)]
     pub codex_chatgpt: Option<CodexChatGpt>,
+    /// Claude signs in with the owner's Anthropic API key, not a
+    /// subscription's token: a key account, whose placeholder the edge
+    /// replaces in `x-api-key`.
+    #[serde(default)]
+    pub claude_api_key: bool,
 }
 
 /// The owner's ChatGPT account for Codex. Not secret: Codex sends the id as
@@ -201,20 +207,26 @@ pub fn kept(a: &quark_systems::Account) -> bool {
 
 /// The harnesses `owner` keeps a sign-in for that the org allows.
 pub fn wanted(kinds: &[String], policies: &[AgentPolicy]) -> Vec<(&'static str, Way)> {
-    wanted_with(kinds, false, policies)
+    wanted_with(
+        &OwnerAgents {
+            agents: kinds.to_vec(),
+            ..OwnerAgents::default()
+        },
+        policies,
+    )
 }
 
-/// [`wanted`], with Codex signed in with a ChatGPT plan when `chatgpt`.
-fn wanted_with(
-    kinds: &[String],
-    chatgpt: bool,
-    policies: &[AgentPolicy],
-) -> Vec<(&'static str, Way)> {
-    kinds
+/// [`wanted`] for what Quark Cloud said: Codex signed in with a ChatGPT
+/// plan, or Claude with an Anthropic API key, where it says so.
+fn wanted_with(agents: &OwnerAgents, policies: &[AgentPolicy]) -> Vec<(&'static str, Way)> {
+    let chatgpt = agents.codex_chatgpt.is_some();
+    agents
+        .agents
         .iter()
         .filter_map(|k| harness_of(k))
         .map(|(h, way)| match h {
             "codex" if chatgpt => (h, Way::Subscription),
+            "claude-code" if agents.claude_api_key => (h, Way::ApiKey),
             _ => (h, way),
         })
         .filter(|(h, way)| crate::agent_policies::check(policies, h, *way).is_ok())
@@ -326,7 +338,7 @@ pub async fn reconcile(
     let owner = agents.owner.as_ref();
     let mut want: Vec<(&str, Way)> = Vec::new();
     if owner.is_some() {
-        for (h, way) in wanted_with(&agents.agents, agents.codex_chatgpt.is_some(), policies) {
+        for (h, way) in wanted_with(agents, policies) {
             if accounts.installed(h).await {
                 want.push((h, way));
             }
@@ -604,5 +616,21 @@ mod tests {
             policy("kiro", true, true, true),
         ];
         assert_eq!(wanted(&kinds, &p), vec![("kiro", Way::ApiKey)]);
+        // Claude with an Anthropic API key is a key, which that org allows.
+        let with_key = OwnerAgents {
+            agents: kinds.clone(),
+            claude_api_key: true,
+            ..OwnerAgents::default()
+        };
+        assert_eq!(
+            wanted_with(&with_key, &p),
+            vec![("claude-code", Way::ApiKey), ("kiro", Way::ApiKey)]
+        );
+        // Quark Cloud says so in the owner's agents.
+        let said: OwnerAgents = serde_json::from_str(
+            r#"{"owner": null, "agents": ["claude"], "claude_api_key": true}"#,
+        )
+        .unwrap();
+        assert!(said.claude_api_key);
     }
 }

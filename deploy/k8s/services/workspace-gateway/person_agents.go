@@ -30,9 +30,10 @@ import (
 
 // personAgentKinds are the sign-ins a person can keep here: agents, each with its own rules file, and issue trackers
 // (trackers.go), whose rules a runtime gets only where its org has the tracker on. "chatgpt" is Codex signed in with
-// a ChatGPT plan (person_chatgpt.go): a token pair the credential provider refreshes, not a key. Keep in step with
+// a ChatGPT plan (person_chatgpt.go): a token pair the credential provider refreshes, not a key. "anthropic" is Claude
+// Code with an Anthropic API key (x-api-key), where "claude" is a subscription's token. Keep in step with
 // github-credential-provider's personAgentKinds, quark-control's PERSON_AGENT_KINDS and quarkd's person_agents.
-var personAgentKinds = []string{"bob", "chatgpt", "claude", "codex", "jira", "kiro", "linear"}
+var personAgentKinds = []string{"anthropic", "bob", "chatgpt", "claude", "codex", "jira", "kiro", "linear"}
 
 // personID is quark-control's user id: usr_ and lowercase hex.
 var personID = regexp.MustCompile(`^usr_[a-z0-9]{1,58}$`)
@@ -314,7 +315,7 @@ func (p *ateProvisioner) personAgentRules(kinds []string) ([]*ateapi.EgressRule,
 
 // personOverOrg names, for each person kind, the org kind whose hosts it shares. The edge adds one credential per
 // host and doesn't look at the placeholder, so a runtime gets the owner's own sign-in and not the org's there.
-var personOverOrg = map[string]string{"claude": "anthropic", "bob": "bob", "kiro": "kiro"}
+var personOverOrg = map[string]string{"anthropic": "anthropic", "claude": "anthropic", "bob": "bob", "kiro": "kiro"}
 
 // withoutOverlap is the org kinds whose hosts none of the person kinds use.
 func withoutOverlap(org, person []string) []string {

@@ -34,6 +34,10 @@ describe("a person's agent, in one line", () => {
       .toBe("Connected with your ChatGPT Pro plan · as jane@example.com");
     expect(myAgentLine(codex, { kind: "codex", hint: "wxyz", since: null, method: "api_key" }, true)).toBe("Connected with your OpenAI API key");
   });
+  it("names Claude's Anthropic API key", () => {
+    expect(myAgentLine(claude, { kind: "claude", hint: "wxyz", since: null, method: "api_key" }, true)).toBe("Connected with your Anthropic API key");
+    expect(myAgentLine(claude, { kind: "claude", hint: "wxyz", since: null, method: "subscription" }, true)).toBe("Connected with your Claude subscription");
+  });
   it("never shows any part of the stored secret", () => {
     expect(myAgentLine(claude, { kind: "claude", hint: "x9Qd", since: null }, true)).not.toContain("x9Qd");
   });

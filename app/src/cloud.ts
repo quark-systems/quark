@@ -114,7 +114,8 @@ export const cloud = {
   deleteCluster: (o: string, id: string) => call<null>("DELETE", `${org(o)}/data-planes/${encodeURIComponent(id)}`),
   /** The person's own agent sign-ins, kept at the Quark Cluster's edge: the same list the console's Your account shows. */
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
-  setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
+  setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") =>
+    call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, method ? { key, method } : { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
   /** Codex with the person's ChatGPT plan: OpenAI's own sign-in page, finished by Quark Cloud. */
   startChatGpt: () => call<ChatGptCode>("POST", "/v1/me/agents/codex/chatgpt"),

@@ -20,9 +20,16 @@ export const MY_AGENTS: { kind: string; harness: string; method: "subscription" 
 /** Codex can also sign in with the person's ChatGPT plan, through OpenAI's own sign-in page. */
 const CHATGPT_KIND = "codex";
 
-/** What the saved sign-in is, in words: Codex's is a ChatGPT plan or an API key. */
+/** Claude Code can also sign in with the person's Anthropic API key instead of a subscription's token. */
+export const CLAUDE_API_KEY: (typeof MY_AGENTS)[number] = {
+  kind: "claude", harness: "claude-code", method: "api_key", what: "Anthropic API key", vendor: "Anthropic",
+  steps: "Make an API key in the Claude Console's API keys page, then paste it",
+};
+
+/** What the saved sign-in is, in words: Codex's is a ChatGPT plan or an API key, Claude's a subscription or an API key. */
 function whatOf(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined): string {
   if (a.kind === CHATGPT_KIND && saved?.method === "subscription") return saved.plan ? `ChatGPT ${planName(saved.plan)} plan` : "ChatGPT plan";
+  if (a.kind === CLAUDE_API_KEY.kind && saved?.method === "api_key") return CLAUDE_API_KEY.what;
   return a.what;
 }
 
@@ -58,7 +65,8 @@ export interface RuntimeSignIn { hint?: string | null }
 /** Where a person's agents are kept: Quark Cloud's `/v1/me/agents`, reached from the console or from the Quark app. */
 export interface MyAgentsClient {
   myAgents: () => Promise<{ agents: MyAgent[]; ready: boolean }>;
-  setMyAgent: (kind: string, key: string) => Promise<unknown>;
+  /** `method` only for Claude: `api_key` for an Anthropic API key, a subscription's token otherwise. */
+  setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") => Promise<unknown>;
   removeMyAgent: (kind: string) => Promise<unknown>;
   /** OpenAI's sign-in for Codex with a ChatGPT plan; without these only a key can be pasted. */
   startChatGpt?: () => Promise<ChatGptCode>;
@@ -114,7 +122,7 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
         {rows.length === 0 && <EmptyState title="No agents are allowed yet">{org ? `An admin of ${org} chooses which agents are allowed.` : "An admin chooses which agents are allowed."}</EmptyState>}
       </div>
       {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} moving={!saved(connecting.kind) && !!here?.[connecting.kind]}
-        ways={policies ? policyFor(policies, connecting.harness) : undefined} />}
+        ways={policies ? policyFor(policies, connecting.harness) : undefined} saved={saved(connecting.kind)} />}
       <Dialog open={!!leaving} onOpenChange={(o) => { if (!o) setLeaving(null); }} danger testid="disconnect-agent"
         title={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}?`} keep="Keep it connected" action={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}`} running="Disconnecting…"
         consequences={leaving ? ["Agents working with it now stop at their next step.", `Your projects cannot start new work with ${nameOf(leaving.harness)} until you connect again.`, "Quark deletes the stored sign-in."] : undefined}
@@ -124,23 +132,36 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
 }
 
 /** Connect one agent, the way its org allows. */
-function ConnectAgent({ agent, client, onClose, connected, moving = false, ways }: {
+function ConnectAgent({ agent, client, onClose, connected, moving = false, ways, saved }: {
   agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
   /** It already works from a sign-in kept in this runtime; this saves one to the account instead. */
   moving?: boolean;
   /** How the org lets people sign in to it; any way when not given. */
   ways?: { subscription: boolean; api_key: boolean };
+  /** The sign-in it has now, whose way is offered first. */
+  saved?: MyAgent;
 }) {
   // Codex: a ChatGPT plan (OpenAI's sign-in page) or an API key, as the org allows.
   const canPlan = agent.kind === CHATGPT_KIND && !!client.startChatGpt && !!client.finishChatGpt && (ways?.subscription ?? true);
   const canKey = ways?.api_key ?? true;
-  const [way, setWay] = useState<"chatgpt" | "key">(canPlan ? "chatgpt" : "key");
+  // Claude: a subscription's token or an Anthropic API key, as the org allows.
+  const claude = agent.kind === CLAUDE_API_KEY.kind;
+  const canToken = ways?.subscription ?? true;
+  const [way, setWay] = useState<"chatgpt" | "key" | "token">(
+    canPlan ? "chatgpt" : claude && canToken && !(canKey && saved?.method === "api_key") ? "token" : "key");
+  if (claude) {
+    const key = way === "key" || !canToken;
+    return <ConnectWithSecret key={key ? "key" : "token"} agent={key ? CLAUDE_API_KEY : agent} client={client} onClose={onClose} connected={connected} moving={moving}
+      method={key ? "api_key" : "subscription"}
+      switchTo={key ? (canToken ? { label: "Use a Claude subscription instead", go: () => setWay("token"), testid: "use-subscription" } : undefined)
+        : canKey ? { label: "Use an Anthropic API key instead", go: () => setWay("key"), testid: "use-api-key" } : undefined} />;
+  }
   if (canPlan && way === "chatgpt") {
     return <ConnectChatGpt client={client} onClose={onClose} connected={connected}
       other={canKey ? () => setWay("key") : undefined} />;
   }
   return <ConnectWithSecret agent={agent} client={client} onClose={onClose} connected={connected} moving={moving}
-    other={canPlan ? () => setWay("chatgpt") : undefined} />;
+    switchTo={canPlan ? { label: "Sign in with a ChatGPT plan instead", go: () => setWay("chatgpt"), testid: "use-chatgpt" } : undefined} />;
 }
 
 /** Codex with the person's ChatGPT plan: OpenAI shows its own sign-in page, the person enters the code shown here, and Quark Cloud finishes. */
@@ -211,11 +232,13 @@ function ConnectChatGpt({ client, onClose, connected, other }: {
 }
 
 /** Connect one agent with a token or key: paste, check, done. The same dialog reconnects one that stopped working. */
-function ConnectWithSecret({ agent, client, onClose, connected, moving = false, other }: {
+function ConnectWithSecret({ agent, client, onClose, connected, moving = false, switchTo, method }: {
   agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
   moving?: boolean;
-  /** Switch to signing in with a ChatGPT plan instead. */
-  other?: () => void;
+  /** Switch to the agent's other way of signing in. */
+  switchTo?: { label: string; go: () => void; testid: string };
+  /** Claude only: which of its ways this is. */
+  method?: "subscription" | "api_key";
 }) {
   const name = nameOf(agent.harness);
   const [secret, setSecret] = useState("");
@@ -233,7 +256,7 @@ function ConnectWithSecret({ agent, client, onClose, connected, moving = false, 
   const send = async () => {
     setState("checking"); setRefused(null);
     try {
-      await client.setMyAgent(agent.kind, secret.trim());
+      await (method ? client.setMyAgent(agent.kind, secret.trim(), method) : client.setMyAgent(agent.kind, secret.trim()));
     } catch (e) {
       // Refused: say why beside the field and keep what was pasted out of sight until it is cleared or replaced.
       const code = codeOf(e);
@@ -264,7 +287,7 @@ function ConnectWithSecret({ agent, client, onClose, connected, moving = false, 
         <SecretField label={`Your ${agent.what}`} value={secret} onChange={(v) => { setSecret(v); if (state === "error") { setState("idle"); setRefused(null); } }}
           state={state} error={refused} testid="connect-secret" />
       </div>
-      {other && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-chatgpt">Sign in with a ChatGPT plan instead</button>}
+      {switchTo && <button type="button" className="self-start text-accent underline" onClick={switchTo.go} data-testid={switchTo.testid}>{switchTo.label}</button>}
     </Dialog>
   );
 }
