@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alarmNote, alarmWhen, bytes, checks, checksLine, events, healthLine, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, worst } from "./instanceModel";
+import { alarmNote, alarmWhen, bytes, checks, checksLine, events, metricsNote, healthLine, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName, runtimeWord, sortAlarms, worst } from "./instanceModel";
 import { isInstancePage, pageFor, pageHref, readRoute } from "./route";
 import type { InstanceAlarm, InstanceFleet, InstanceNode } from "./api";
 import { RULES } from "./SignIn";
@@ -98,6 +98,13 @@ describe("checks and recent events", () => {
     expect(c.filter((x) => x.state !== "done").map((x) => x.name)).toEqual(["Gateway", "Nodes", "Room to start", "Metrics"]);
     expect(c.find((x) => x.name === "Metrics")?.detail).toBe("Prometheus timed out");
     expect(checksLine(c)).toBe("2 of 6 pass");
+  });
+  it("says monitoring isn't set up as a quiet check that doesn't count", () => {
+    const f = fleet({ metrics: { ok: false, problem: "Prometheus is not set up (PROMETHEUS_URL)", problems: [], set_up: false } });
+    const c = checks(f);
+    expect(c.find((x) => x.name === "Metrics")).toMatchObject({ state: "idle", word: "Not set up" });
+    expect(checksLine(c)).toBe(`${c.length - 1} of ${c.length - 1} pass`);
+    expect(metricsNote(f)).toMatch(/isn't set up/);
   });
   it("lists alarms opening and clearing, newest first", () => {
     const e = events(fleet({

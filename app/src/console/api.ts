@@ -81,7 +81,8 @@ export interface InstanceRuntime {
 export interface InstanceOrg { id: string; name: string; slug: string; people: number; created_at: string; memory_bytes: number; runtimes: InstanceRuntime[] }
 export interface InstanceFleet {
   host: string; at: string;
-  metrics: { ok: boolean; problem: string | null; problems: string[] };
+  /** `set_up` false: the Quark Cluster has no Prometheus; a note, never an alarm. */
+  metrics: { ok: boolean; problem: string | null; problems: string[]; set_up?: boolean };
   cluster_reachable: boolean;
   totals: {
     orgs: number; people: number; runtimes: number; runtimes_awake: number; projects: number;

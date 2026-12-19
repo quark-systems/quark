@@ -150,7 +150,15 @@ export function matches(q: string, ...words: (string | null | undefined)[]): boo
 }
 
 /** One health check on Overview, from what the fleet answer already holds. */
-export interface Check { group: "cluster" | "cloud"; name: string; state: "done" | "warn" | "failed"; word: string; detail: string }
+export interface Check { group: "cluster" | "cloud"; name: string; state: "done" | "warn" | "failed" | "idle"; word: string; detail: string }
+
+/** Why there are no node numbers, in a sentence; "" when there are. */
+export function metricsNote(f: Pick<InstanceFleet, "metrics">): string {
+  if (f.metrics.ok) return "";
+  return f.metrics.set_up === false
+    ? "Monitoring isn't set up on this Quark Cluster, so nodes' CPU, memory and disk aren't shown."
+    : f.metrics.problem || "The Quark Cluster's metrics didn't answer.";
+}
 
 /** The checks the fleet answer can make today: the Quark Cluster's gateway, nodes, scheduling and metrics, and
  *  Quark Cloud's own database (it answered) and runtimes' releases. */
@@ -172,7 +180,9 @@ export function checks(f: InstanceFleet): Check[] {
   }
   out.push(f.metrics.ok
     ? { group: "cluster", name: "Metrics", state: "done", word: "Passing", detail: "Prometheus answering" }
-    : { group: "cluster", name: "Metrics", state: "warn", word: "Missing", detail: f.metrics.problem || "Prometheus not answering" });
+    : f.metrics.set_up === false
+      ? { group: "cluster", name: "Metrics", state: "idle", word: "Not set up", detail: "No Prometheus on this Quark Cluster" }
+      : { group: "cluster", name: "Metrics", state: "warn", word: "Missing", detail: f.metrics.problem || "Prometheus not answering" });
   out.push({ group: "cloud", name: "Database", state: "done", word: "Passing", detail: "Answering" });
   const versions = f.orgs.flatMap((o) => o.runtimes).map((r) => r.version).filter((v): v is string => !!v);
   if (versions.length) {
@@ -184,10 +194,11 @@ export function checks(f: InstanceFleet): Check[] {
   return out;
 }
 
-/** "8 of 9 pass". */
+/** "8 of 9 pass"; checks for what isn't set up don't count. */
 export function checksLine(list: Check[]): string {
-  const ok = list.filter((c) => c.state === "done").length;
-  return `${ok} of ${list.length} pass`;
+  const run = list.filter((c) => c.state !== "idle");
+  const ok = run.filter((c) => c.state === "done").length;
+  return `${ok} of ${run.length} pass`;
 }
 
 /** One line in Overview's Recent events: alarms opening and clearing, newest first. */
