@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- Kiro on Quark Cloud signs in with the person's AWS Builder ID (device sign-in on AWS's page) as well as a Kiro API key;
+  the edge keeps and refreshes the tokens and runtimes hold only a placeholder login (quark#647).
 - Move as teams: a Project with a split plan (`export/teams/` in its workspace) moves to a Quark Cluster as its teams and
   their program office (`split` on `POST /v1/projects/{id}:move`, `GET /v1/projects/{id}/split-plan`); Undo move archives
   them all; a library file several teams list goes to the program office, like a shared memory (quark#614).
