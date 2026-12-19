@@ -179,6 +179,14 @@ func main() {
 		s.agents = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
 		people := &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now, person: true}
 		s.people, s.owners = people, people
+		// Owners' ChatGPT sign-ins for Codex, refreshed with Codex's own OAuth client at auth.openai.com.
+		openai := &openaiOAuth{tokenURL: env("OPENAI_TOKEN_URL", "https://auth.openai.com/oauth/token"),
+			clientID: chatgptClientID, client: &http.Client{Timeout: 20 * time.Second}}
+		gpt := newTokens(&awsStore{ddb: st.ddb, seal: st.seal, table: st.table, kind: chatgptKind,
+			plain: map[string]cachedPair{}, keys: map[string]cachedPair{}}, openai, hex.EncodeToString(owner))
+		s.chatgpt = gpt
+		prevWait := wait
+		wait = func() { prevWait(); gpt.Wait() }
 		// Quark Cloud's GitHub App (not quark8s's): its user tokens, kept at sign-in, are refreshed with its own client.
 		if id, secret := os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_ID"), os.Getenv("QUARK_CLOUD_GITHUB_CLIENT_SECRET"); id != "" && secret != "" {
 			gh := &githubOAuth{tokenURL: env("GITHUB_TOKEN_URL", "https://github.com/login/oauth/access_token"),

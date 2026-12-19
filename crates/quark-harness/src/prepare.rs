@@ -64,6 +64,9 @@ pub fn prepare_folder(
             edit_json(&home.join(&c.file), |v| v[c.key.as_str()] = json!(true))?;
         }
     }
+    if m.id == "codex" {
+        write_codex_login(env, home)?;
+    }
     if let Some(h) = m.hooks.as_ref().filter(|h| h.install == BOB) {
         return match home {
             Some(home) => install_bob_hooks(h, home),
@@ -144,6 +147,53 @@ pub fn prepare_folder(
     edit_json(&settings, |v| {
         v["skipDangerousModePermissionPrompt"] = json!(true);
     })
+}
+
+/// The variable a Codex launch carries a placeholder ChatGPT login in
+/// (quarkd's `person_agents::CODEX_LOGIN_ENV`): base64 of its `auth.json`.
+const CODEX_LOGIN_ENV: &str = "QUARK_CODEX_CHATGPT_AUTH";
+
+/// Writes the placeholder ChatGPT login a Codex launch carries into the
+/// account's `CODEX_HOME`, else `~/.codex` under `home` (a worker host's),
+/// with `last_refresh` now so Codex doesn't try to refresh it. Its tokens
+/// are placeholders the Quark Cluster's edge replaces with the owner's own.
+fn write_codex_login(env: &BTreeMap<String, String>, home: Option<&Path>) -> std::io::Result<()> {
+    use base64::Engine as _;
+    let Some(raw) = env.get(CODEX_LOGIN_ENV).filter(|v| !v.is_empty()) else {
+        return Ok(());
+    };
+    let bad = |what: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{CODEX_LOGIN_ENV}: {what}"),
+        )
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.trim())
+        .map_err(|_| bad("not base64"))?;
+    let mut login: Value = serde_json::from_slice(&bytes).map_err(|_| bad("not JSON"))?;
+    if !login["tokens"]["access_token"].is_string() {
+        return Err(bad("no ChatGPT tokens"));
+    }
+    login["last_refresh"] = json!(time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default());
+    let dir = match env.get("CODEX_HOME").filter(|d| !d.is_empty()) {
+        Some(d) => PathBuf::from(d),
+        None => match home {
+            Some(h) => h.join(".codex"),
+            None => return Ok(()),
+        },
+    };
+    std::fs::create_dir_all(&dir)?;
+    let tmp = dir.join(".auth.json.quark");
+    std::fs::write(&tmp, login.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(tmp, dir.join("auth.json"))
 }
 
 /// Claude Code's sign-in token variable; Quark's secret-backed forms
@@ -609,6 +659,43 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "{}");
         let args = std::fs::read_to_string(dir.path().join("curl.args")).unwrap();
         assert!(args.contains("http://127.0.0.1:9/worker/hooks/t/g/Stop"));
+    }
+
+    #[test]
+    fn a_codex_launch_writes_its_placeholder_chatgpt_login() {
+        use base64::Engine as _;
+        let reg = ManifestRegistry::builtin();
+        let codex = reg.get("codex").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("ws");
+        std::fs::create_dir_all(&folder).unwrap();
+        let home = dir.path().join("home");
+        // Nothing to write without one.
+        prepare_folder(codex, &folder, &BTreeMap::new(), Some(&home)).unwrap();
+        assert!(!home.join(".codex/auth.json").exists());
+        let login = json!({"OPENAI_API_KEY": null, "last_refresh": "2020-01-01T00:00:00Z",
+            "tokens": {"access_token": "a.b.c", "id_token": "a.b.c", "refresh_token": "r", "account_id": "acc-1"}});
+        let env = BTreeMap::from([(
+            CODEX_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login.to_string()),
+        )]);
+        // A worker host: the default directory, made current.
+        prepare_folder(codex, &folder, &env, Some(&home)).unwrap();
+        let written = read(&home.join(".codex/auth.json"));
+        assert_eq!(written["tokens"], login["tokens"]);
+        assert_ne!(written["last_refresh"], "2020-01-01T00:00:00Z");
+        // The account's own directory where the launch names one.
+        let mut env = env;
+        let own = dir.path().join("own");
+        env.insert("CODEX_HOME".into(), own.display().to_string());
+        prepare_folder(codex, &folder, &env, Some(&home)).unwrap();
+        assert_eq!(
+            read(&own.join("auth.json"))["tokens"]["account_id"],
+            "acc-1"
+        );
+        // Anything else is refused, not written.
+        env.insert(CODEX_LOGIN_ENV.into(), "not base64!".into());
+        assert!(prepare_folder(codex, &folder, &env, Some(&home)).is_err());
     }
 
     #[test]

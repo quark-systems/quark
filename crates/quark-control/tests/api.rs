@@ -107,6 +107,7 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         github: Arc::new(FakeGitHub),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     });
     Some(quark_control::router(app))
@@ -114,6 +115,46 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
 
 /// An org's tracker turned on or off at the edge: org, kind, host, runtimes.
 type TrackerCall = (String, String, Option<String>, Vec<String>);
+
+/// OpenAI's device sign-in: code `ready` finishes as Jane's Pro account,
+/// `noaccount` as tokens naming no ChatGPT account, any other is pending.
+#[derive(Default)]
+struct FakeOpenAi;
+
+#[async_trait]
+impl quark_control::chatgpt::OpenAiAuth for FakeOpenAi {
+    async fn start(&self) -> anyhow::Result<quark_control::chatgpt::DeviceCode> {
+        Ok(quark_control::chatgpt::DeviceCode {
+            device_auth_id: "dev_1".into(),
+            user_code: "ABCD-1234".into(),
+            verification_uri: "https://auth.openai.com/codex/device".into(),
+            interval: 5,
+        })
+    }
+    async fn finish(
+        &self,
+        _device_auth_id: &str,
+        user_code: &str,
+    ) -> anyhow::Result<Option<quark_control::chatgpt::Tokens>> {
+        use base64::Engine as _;
+        let b = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let id = |claims: serde_json::Value| format!("{}.{}.sig", b(json!({})), b(claims));
+        let id_token = match user_code {
+            "ready" => id(json!({"email": "jane@example.com",
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acc-1", "chatgpt_plan_type": "pro"}})),
+            "noaccount" => id(json!({"email": "jane@example.com"})),
+            _ => return Ok(None),
+        };
+        Ok(Some(quark_control::chatgpt::Tokens {
+            access_token: "at-secret".into(),
+            refresh_token: "rt-secret".into(),
+            id_token,
+            expires_in: Some(864000),
+        }))
+    }
+}
 
 /// Jira sites: acme is one, down can't be reached, any other is no site.
 struct FakeSites;
@@ -785,6 +826,7 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
@@ -1684,6 +1726,7 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -2072,6 +2115,7 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -3027,6 +3071,7 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         github: Arc::new(FakeGitHub),
         clusters: Some(Arc::new(EgressCluster::default())),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let ann = sign_in(&r, &person()).await;
@@ -3166,6 +3211,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
@@ -4248,7 +4294,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_eq!(
         v,
-        json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []})
+        json!({"owner": null, "agents": [], "codex_chatgpt": null, "trackers": [], "cloud_accounts": []})
     );
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
@@ -4491,6 +4537,7 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: Default::default(),
     }));
     let me = sign_in(&r, &person()).await;
@@ -4610,6 +4657,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
         github: Arc::new(FakeGitHub),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: quark_control::sign_in::Policy::parse(
             "allowlist",
             &admin_id,
@@ -5006,6 +5054,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         github: Arc::new(FakeGitHub),
         clusters: Some(Arc::new(FleetCluster)),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
         sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
             .unwrap(),
     }));
@@ -5127,4 +5176,187 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+/// Codex signed in with a person's ChatGPT plan: OpenAI's device sign-in,
+/// the tokens handed to the edge and forgotten, one sign-in per agent.
+#[tokio::test]
+async fn a_person_signs_codex_in_with_chatgpt() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let ada_id = ada["user"]["id"].as_str().unwrap().to_string();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+
+    // She keeps a Codex key first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/codex",
+        Some(at),
+        Some(json!({"key": "sk-proj-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, v, _) = call(&r, "POST", "/v1/me/agents/codex/chatgpt", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user_code"], "ABCD-1234");
+    assert_eq!(
+        v["verification_uri"],
+        "https://auth.openai.com/codex/device"
+    );
+    let finish = |code: &'static str| {
+        let r = r.clone();
+        let at = at.to_string();
+        async move {
+            call(
+                &r,
+                "POST",
+                "/v1/me/agents/codex/chatgpt/finish",
+                Some(&at),
+                Some(json!({"device_auth_id": "dev_1", "user_code": code})),
+            )
+            .await
+        }
+    };
+    let (s, v, _) = finish("waiting").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "pending"})));
+    let (s, _, _) = finish("noaccount").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let (s, _, _) = finish("bad code").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, v, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "done", "email": "jane@example.com", "plan": "pro"})
+    );
+    // The edge gets the tokens as its `chatgpt`, and the key goes.
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        (calls[0].0.as_str(), calls[0].1.as_str(), &calls[0].3),
+        (ada_id.as_str(), "chatgpt", &vec![dp.clone()])
+    );
+    let key: serde_json::Value = serde_json::from_str(calls[0].2.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        key,
+        json!({"access_token": "at-secret", "refresh_token": "rt-secret", "expires_in": 864000})
+    );
+    assert_eq!(
+        (calls[1].1.as_str(), calls[1].2.as_deref()),
+        ("codex", None)
+    );
+
+    // Quark Cloud keeps the email and plan, never the tokens.
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let codex = &v["agents"][0];
+    assert_eq!(
+        (
+            codex["kind"].as_str(),
+            codex["method"].as_str(),
+            codex["hint"].as_str(),
+            codex["plan"].as_str()
+        ),
+        (
+            Some("codex"),
+            Some("subscription"),
+            Some("jane@example.com"),
+            Some("pro")
+        ),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("secret"), "{v}");
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["codex"]["people"][0]["method"], "subscription",
+        "{v}"
+    );
+
+    // A key again replaces it, at the edge too.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/codex",
+        Some(at),
+        Some(json!({"key": "sk-proj-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.1.as_str(), c.2.is_some()))
+            .collect::<Vec<_>>(),
+        vec![("codex", true), ("chatgpt", false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
+
+    // Back to ChatGPT, then removed: the edge's `chatgpt` goes.
+    let (s, _, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::OK);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/codex", Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.1.as_str(), c.2.is_some()))
+            .collect::<Vec<_>>(),
+        vec![("chatgpt", false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"], json!([]));
 }

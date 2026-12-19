@@ -355,6 +355,9 @@ async fn main() -> anyhow::Result<()> {
         github,
         clusters,
         sites: Arc::new(quark_control::trackers::AtlassianSites::new()?),
+        openai: Arc::new(quark_control::chatgpt::OpenAi::new(
+            &std::env::var("OPENAI_AUTH_URL").unwrap_or_else(|_| "https://auth.openai.com".into()),
+        )?),
         sign_in: quark_control::sign_in::Policy::parse(
             &args.sign_in,
             &args.admins,

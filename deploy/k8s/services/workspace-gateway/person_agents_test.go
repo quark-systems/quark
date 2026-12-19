@@ -2,9 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
@@ -38,6 +42,9 @@ func (m *memPersonAgents) SaveAgent(_ context.Context, person, kind, key string)
 	}
 	m.agents[person][kind] = key
 	return nil
+}
+func (m *memPersonAgents) SaveChatGPT(_ context.Context, person string, t chatgptTokens) error {
+	return m.SaveAgent(context.Background(), person, "chatgpt", t.Access+" "+t.Refresh)
 }
 func (m *memPersonAgents) DeleteAgent(_ context.Context, person, kind string) error {
 	delete(m.agents[person], kind)
@@ -170,10 +177,11 @@ func TestPersonAgentEgressRules(t *testing.T) {
 		hosts          []string
 		header, prefix string
 	}{
-		"claude": {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
-		"bob":    {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
-		"kiro":   {kiroHosts, "Authorization", "Bearer "},
-		"codex":  {[]string{"api.openai.com"}, "Authorization", "Bearer "},
+		"claude":  {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
+		"bob":     {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
+		"kiro":    {kiroHosts, "Authorization", "Bearer "},
+		"codex":   {[]string{"api.openai.com"}, "Authorization", "Bearer "},
+		"chatgpt": {[]string{"chatgpt.com"}, "Authorization", "Bearer "},
 	}
 	for _, kind := range personAgentKinds {
 		if slices.Contains(trackerKinds, kind) {
@@ -206,5 +214,50 @@ func TestPersonAgentEgressRules(t *testing.T) {
 				t.Errorf("a workspace got a person agent rule: %v", h)
 			}
 		}
+	}
+}
+
+// A ChatGPT sign-in is a token pair, kept only when it can be refreshed and has a known expiry.
+func TestPersonChatGPTSignIn(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	store := newMemPersonAgents()
+	f.c.people = store
+	jwt := func(exp int64) string {
+		return "e30." + base64.RawURLEncoding.EncodeToString([]byte(fmt.Sprintf(`{"exp":%d}`, exp))) + ".sig"
+	}
+	future, past := time.Now().Add(time.Hour).Unix(), time.Now().Add(-time.Hour).Unix()
+	body := func(v map[string]any) string {
+		k, _ := json.Marshal(v)
+		b, _ := json.Marshal(map[string]any{"key": string(k), "clusters": []string{"dp_abc"}})
+		return string(b)
+	}
+	for _, c := range []struct {
+		name string
+		v    map[string]any
+	}{
+		{"no refresh token", map[string]any{"access_token": jwt(future)}},
+		{"no expiry", map[string]any{"access_token": "opaque", "refresh_token": "r"}},
+		{"expired", map[string]any{"access_token": jwt(past), "refresh_token": "r"}},
+		{"spaces", map[string]any{"access_token": "a b", "refresh_token": "r", "expires_in": 60}},
+	} {
+		if w := f.do("PUT", "/_people/usr_1/agents/chatgpt", "svc-token", body(c.v)); w.Code != 400 {
+			t.Fatalf("%s: %d %s", c.name, w.Code, w.Body)
+		}
+	}
+	if w := f.do("PUT", "/_people/usr_1/agents/chatgpt", "svc-token", `{"key":"not json"}`); w.Code != 400 {
+		t.Fatalf("not json: %d", w.Code)
+	}
+	f.prov.egress = nil
+	if w := f.do("PUT", "/_people/usr_1/agents/chatgpt", "svc-token",
+		body(map[string]any{"access_token": jwt(future), "refresh_token": "rt_1"})); w.Code != 204 {
+		t.Fatalf("save: %d %s", w.Code, w.Body)
+	}
+	if store.agents["usr_1"]["chatgpt"] != jwt(future)+" rt_1" ||
+		!slices.Equal(f.prov.egress, []string{"dp-abc/core quark-core kiro=false people=chatgpt"}) {
+		t.Fatalf("stored %v, egress %v", store.agents, f.prov.egress)
+	}
+	got, ok := parseChatGPTTokens(`{"access_token":"a","refresh_token":"r","expires_in":60}`, time.Unix(1000, 0))
+	if !ok || got.AccessExp != time.Unix(1060, 0) {
+		t.Fatalf("expires_in: %v %v", got, ok)
 	}
 }

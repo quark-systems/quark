@@ -76,6 +76,9 @@ pub const ACCOUNT_ENVS: &[&str] = &[
     "QUARK_SECRET_KIRO_API_KEY",
     // Codex key accounts: the OpenAI API key's reference.
     "QUARK_SECRET_OPENAI_API_KEY",
+    // Codex signed in with a person's ChatGPT plan on Quark Cloud: its
+    // placeholder login, for a worker host to write.
+    "QUARK_CODEX_CHATGPT_AUTH",
     "BOB_TEAM_ID",
 ];
 /// Longest task id made from a title, before any `-<n>` suffix.

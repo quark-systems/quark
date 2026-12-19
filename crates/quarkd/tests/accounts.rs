@@ -1745,6 +1745,7 @@ async fn the_owners_sign_ins_become_their_placeholder_accounts() {
         agents: kinds.iter().map(|k| k.to_string()).collect(),
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
+        codex_chatgpt: None,
     };
 
     // Kiro isn't installed here.
@@ -1890,6 +1891,7 @@ async fn the_owners_runtime_kept_sign_ins_move_to_their_account() {
         agents: kinds.iter().map(|k| k.to_string()).collect(),
         trackers: Vec::new(),
         cloud_accounts: Vec::new(),
+        codex_chatgpt: None,
     };
 
     let token_of = |id: &str| {
@@ -2033,4 +2035,132 @@ async fn a_project_chooses_a_cloud_account_its_owner_may_use() {
     assert_eq!((st, &v["account"]), (StatusCode::OK, &Value::Null));
     let (st, _) = call(&s.app, "GET", "/v1/projects/nope/cloud-account", None).await;
     assert_eq!(st, StatusCode::NOT_FOUND);
+}
+
+/// Codex signed in with the owner's ChatGPT plan: an account directory of
+/// its own with a placeholder login the edge's token replaces, which a
+/// launch carries for a worker host to write. A key in its place swaps the
+/// account, one sign-in per agent.
+#[tokio::test]
+async fn the_owners_chatgpt_sign_in_is_a_placeholder_login_for_codex() {
+    use quarkd::person_agents::{reconcile, CodexChatGpt, OwnerAgents, OwnerRef, CODEX_LOGIN_ENV};
+    let s = setup_with(&["CODEX_HOME", "QUARK_SECRET_OPENAI_API_KEY", CODEX_LOGIN_ENV]);
+    exe(&s.dir.path().join("bin/codex"), "echo codex-cli 0.179.0");
+    let home = s.dir.path().join("quark-home");
+    let env = HostEnv {
+        path: Some(s.dir.path().join("bin").into_os_string()),
+        home: Some(s.dir.path().join("home")),
+        vars: HashMap::new(),
+        ..Default::default()
+    };
+    let harnesses = Arc::new(HarnessRegistry::new(quarkd::harness::builtin(), env));
+    let accounts = Arc::new(
+        Accounts::new(
+            s.store.clone(),
+            harnesses,
+            Arc::new(StubQuota::new()),
+            &["CODEX_HOME", "QUARK_SECRET_OPENAI_API_KEY", CODEX_LOGIN_ENV],
+        )
+        .with_secrets(Arc::new(MemorySecrets::new()))
+        .with_home(&home),
+    );
+    let of = |chatgpt: bool| OwnerAgents {
+        owner: Some(OwnerRef {
+            id: "usr_1".into(),
+            name: "Dana".into(),
+        }),
+        agents: vec!["codex".into()],
+        trackers: Vec::new(),
+        cloud_accounts: Vec::new(),
+        codex_chatgpt: chatgpt.then(|| CodexChatGpt {
+            account_id: "acc-1".into(),
+            plan: Some("pro".into()),
+        }),
+    };
+    let kept = || {
+        let accounts = accounts.clone();
+        async move {
+            accounts
+                .list()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|a| quarkd::person_agents::kept(a) && !a.removing)
+                .collect::<Vec<_>>()
+        }
+    };
+
+    reconcile(&accounts, &of(true), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    let dir = home.join("person-agents/codex-chatgpt-usr_1");
+    assert_eq!(ours[0].config_dir.as_deref(), Some(dir.to_str().unwrap()));
+    assert!(!ours[0].api_key && !ours[0].token);
+    assert_eq!(ours[0].label, "Codex · Dana");
+    let login: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.join("auth.json")).unwrap()).unwrap();
+    assert_eq!(login["tokens"]["account_id"], "acc-1");
+    assert!(login["tokens"]["refresh_token"]
+        .as_str()
+        .unwrap()
+        .contains("placeholder"));
+    // Codex reads the account and plan from the token's claims.
+    use base64::Engine as _;
+    let claims = login["tokens"]["access_token"]
+        .as_str()
+        .unwrap()
+        .split('.')
+        .nth(1)
+        .unwrap()
+        .to_string();
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(claims)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        claims["https://api.openai.com/auth"]["chatgpt_plan_type"],
+        "pro"
+    );
+
+    // A launch with it carries the login for a worker host.
+    let env = accounts.env_for(&ours[0].id).await.unwrap();
+    let carried = env
+        .iter()
+        .find(|(k, _)| k == CODEX_LOGIN_ENV)
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let carried: serde_json::Value = serde_json::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(carried)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(carried["tokens"], login["tokens"]);
+    assert!(
+        env.iter()
+            .any(|(k, v)| k == "CODEX_HOME" && v == dir.to_str().unwrap()),
+        "{env:?}"
+    );
+
+    // Again: nothing new.
+    reconcile(&accounts, &of(true), &[]).await.unwrap();
+    assert_eq!(kept().await.len(), 1);
+
+    // An API key in its place.
+    reconcile(&accounts, &of(false), &[]).await.unwrap();
+    let ours = kept().await;
+    assert_eq!(ours.len(), 1, "{ours:?}");
+    assert!(ours[0].api_key && ours[0].harness == "codex", "{ours:?}");
+
+    // An org that allows Codex only with keys gets no ChatGPT login.
+    let keys_only = vec![quarkd::agent_policies::AgentPolicy {
+        harness: "codex".into(),
+        allowed: true,
+        subscription: false,
+        api_key: true,
+    }];
+    reconcile(&accounts, &of(true), &keys_only).await.unwrap();
+    assert!(kept().await.is_empty(), "{:?}", kept().await);
 }

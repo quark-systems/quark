@@ -114,6 +114,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "027_sign_in_quota",
         include_str!("../migrations/027_sign_in_quota.sql"),
     ),
+    (
+        "028_person_agent_method",
+        include_str!("../migrations/028_person_agent_method.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -583,7 +587,8 @@ impl Db {
     }
 
     /// Each agent kind's members of `org` who signed in to it themselves:
-    /// (kind, user, set_at), by kind then name.
+    /// (kind, user, set_at), by kind then name. Codex signed in with a
+    /// ChatGPT plan is kind `codex:chatgpt`.
     pub async fn org_person_agents(
         &self,
         org_id: &str,
@@ -593,7 +598,8 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT a.kind, u.id, u.name, u.login, {}, a.set_at
+                    "SELECT CASE WHEN a.method = 'chatgpt' THEN a.kind || ':chatgpt' ELSE a.kind END,
+                            u.id, u.name, u.login, {}, a.set_at
                        FROM person_agents a JOIN memberships m ON m.user_id = a.user_id AND m.org_id = $1
                        JOIN users u ON u.id = a.user_id
                       ORDER BY a.kind, lower(u.name)",
@@ -1012,11 +1018,52 @@ impl Db {
             .await?
             .execute(
                 "INSERT INTO person_agents (user_id, kind, hint) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now()",
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = 'key', account = NULL, plan = NULL",
                 &[&user_id, &kind, &hint],
             )
             .await?;
         Ok(())
+    }
+
+    /// Keeps `user_id`'s Codex sign-in as their ChatGPT plan: `hint` is the
+    /// account's email, `account` its ChatGPT account id.
+    pub async fn set_person_chatgpt(
+        &self,
+        user_id: &str,
+        hint: &str,
+        account: &str,
+        plan: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_agents (user_id, kind, hint, method, account, plan)
+                 VALUES ($1, 'codex', $2, 'chatgpt', $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = 'chatgpt', account = EXCLUDED.account, plan = EXCLUDED.plan",
+                &[&user_id, &hint, &account, &plan],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The ChatGPT account (id, plan) `user_id`'s Codex signs in with, when
+    /// they signed in with their plan rather than a key.
+    pub async fn person_chatgpt(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT account, plan FROM person_agents
+                  WHERE user_id = $1 AND kind = 'codex' AND method = 'chatgpt' AND account IS NOT NULL",
+                &[&user_id],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1))))
     }
 
     pub async fn delete_person_agent(&self, user_id: &str, kind: &str) -> anyhow::Result<()> {

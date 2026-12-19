@@ -5,7 +5,8 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { AGENTS } from "../agentCatalog";
 import { AgentRow, Banner, CopyField, Dialog, EmptyState, SecretField, Spinner, useToast } from "../ui";
-import { api, type AgentPolicy, type MyAgent } from "./api";
+import { ButtonLink } from "../ui/button";
+import { api, type AgentPolicy, type ChatGptCode, type ChatGptFinish, type MyAgent } from "./api";
 import { policyFor, PROJECT_AGENTS } from "./Agents";
 
 /** What a person stores for each agent (quark-control PERSON_AGENT_KINDS), and how they get it. */
@@ -15,6 +16,17 @@ export const MY_AGENTS: { kind: string; harness: string; method: "subscription" 
   { kind: "bob", harness: "bob", method: "api_key", what: "Bob API key", vendor: "IBM", steps: "Make an API key in IBM Bob's settings, then paste it" },
   { kind: "codex", harness: "codex", method: "api_key", what: "OpenAI API key", vendor: "OpenAI", steps: "Make an API key in the OpenAI platform's API keys page, then paste it" },
 ];
+
+/** Codex can also sign in with the person's ChatGPT plan, through OpenAI's own sign-in page. */
+const CHATGPT_KIND = "codex";
+
+/** What the saved sign-in is, in words: Codex's is a ChatGPT plan or an API key. */
+function whatOf(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined): string {
+  if (a.kind === CHATGPT_KIND && saved?.method === "subscription") return saved.plan ? `ChatGPT ${planName(saved.plan)} plan` : "ChatGPT plan";
+  return a.what;
+}
+
+const planName = (p: string) => p.length <= 4 ? p.charAt(0).toUpperCase() + p.slice(1) : p;
 
 const nameOf = (harness: string) => AGENTS.find((a) => a.harness === harness)?.name ?? harness;
 const dayOf = (ts: string) => new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
@@ -28,9 +40,10 @@ function quotaText(saved: MyAgent): string | null {
 
 /** One line on a person's agent: how it is connected, or what connecting takes. */
 export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined, allowed: boolean, org?: string, here?: RuntimeSignIn): string {
-  if (saved?.state === "broken") return `${a.vendor} stopped accepting your ${a.what}. Connect it again.`;
+  if (saved?.state === "broken") return `${a.vendor} stopped accepting your ${whatOf(a, saved)}. Connect it again.`;
   if (saved) {
-    return [`Connected with your ${a.what}`, saved.since && `since ${dayOf(saved.since)}`,
+    const chatgpt = a.kind === CHATGPT_KIND && saved.method === "subscription";
+    return [`Connected with your ${whatOf(a, saved)}`, chatgpt && saved.hint && `as ${saved.hint}`, saved.since && `since ${dayOf(saved.since)}`,
       typeof saved.projects === "number" && `used by ${saved.projects} ${saved.projects === 1 ? "project" : "projects"}`,
       quotaText(saved),
       !allowed && org && `not allowed in ${org}`].filter(Boolean).join(" · ");
@@ -47,6 +60,9 @@ export interface MyAgentsClient {
   myAgents: () => Promise<{ agents: MyAgent[]; ready: boolean }>;
   setMyAgent: (kind: string, key: string) => Promise<unknown>;
   removeMyAgent: (kind: string) => Promise<unknown>;
+  /** OpenAI's sign-in for Codex with a ChatGPT plan; without these only a key can be pasted. */
+  startChatGpt?: () => Promise<ChatGptCode>;
+  finishChatGpt?: (c: ChatGptCode) => Promise<ChatGptFinish>;
 }
 
 /** Quark Cloud's `error.code` on a refusal, however the client carried it. */
@@ -97,7 +113,8 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
         })}
         {rows.length === 0 && <EmptyState title="No agents are allowed yet">{org ? `An admin of ${org} chooses which agents are allowed.` : "An admin chooses which agents are allowed."}</EmptyState>}
       </div>
-      {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} moving={!saved(connecting.kind) && !!here?.[connecting.kind]} />}
+      {connecting && <ConnectAgent agent={connecting} client={client} onClose={() => setConnecting(null)} connected={changed} moving={!saved(connecting.kind) && !!here?.[connecting.kind]}
+        ways={policies ? policyFor(policies, connecting.harness) : undefined} />}
       <Dialog open={!!leaving} onOpenChange={(o) => { if (!o) setLeaving(null); }} danger testid="disconnect-agent"
         title={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}?`} keep="Keep it connected" action={`Disconnect ${leaving ? nameOf(leaving.harness) : ""}`} running="Disconnecting…"
         consequences={leaving ? ["Agents working with it now stop at their next step.", `Your projects cannot start new work with ${nameOf(leaving.harness)} until you connect again.`, "Quark deletes the stored sign-in."] : undefined}
@@ -106,11 +123,99 @@ export function MyAgents({ policies, org, onChange, testid = "my-agents", client
   );
 }
 
-/** Connect one agent: paste, check, done. The same dialog reconnects one that stopped working. */
-function ConnectAgent({ agent, client, onClose, connected, moving = false }: {
+/** Connect one agent, the way its org allows. */
+function ConnectAgent({ agent, client, onClose, connected, moving = false, ways }: {
   agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
   /** It already works from a sign-in kept in this runtime; this saves one to the account instead. */
   moving?: boolean;
+  /** How the org lets people sign in to it; any way when not given. */
+  ways?: { subscription: boolean; api_key: boolean };
+}) {
+  // Codex: a ChatGPT plan (OpenAI's sign-in page) or an API key, as the org allows.
+  const canPlan = agent.kind === CHATGPT_KIND && !!client.startChatGpt && !!client.finishChatGpt && (ways?.subscription ?? true);
+  const canKey = ways?.api_key ?? true;
+  const [way, setWay] = useState<"chatgpt" | "key">(canPlan ? "chatgpt" : "key");
+  if (canPlan && way === "chatgpt") {
+    return <ConnectChatGpt client={client} onClose={onClose} connected={connected}
+      other={canKey ? () => setWay("key") : undefined} />;
+  }
+  return <ConnectWithSecret agent={agent} client={client} onClose={onClose} connected={connected} moving={moving}
+    other={canPlan ? () => setWay("chatgpt") : undefined} />;
+}
+
+/** Codex with the person's ChatGPT plan: OpenAI shows its own sign-in page, the person enters the code shown here, and Quark Cloud finishes. */
+function ConnectChatGpt({ client, onClose, connected, other }: {
+  client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
+  /** Switch to pasting an API key instead. */
+  other?: () => void;
+}) {
+  const [code, setCode] = useState<ChatGptCode | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [done, setDone] = useState<ChatGptFinish | null>(null);
+  // Ask OpenAI every few seconds whether the code was entered; OpenAI gives up on it after 15 minutes.
+  useEffect(() => {
+    if (!code || done || !client.finishChatGpt) return;
+    let stop = false;
+    const until = Date.now() + 15 * 60_000;
+    const tick = async () => {
+      if (stop) return;
+      if (Date.now() > until) { setError("The code expired before it was entered. Start again."); setCode(null); return; }
+      try {
+        const r = await client.finishChatGpt!(code);
+        if (stop) return;
+        if (r.state === "done") { await connected(); setDone(r); return; }
+      } catch (e) {
+        if (stop) return;
+        setError(codeOf(e) === "not_chatgpt" ? "That OpenAI account has no ChatGPT plan. Sign in with the account that has one, or use an API key."
+          : e instanceof Error ? e.message : String(e));
+        setCode(null);
+        return;
+      }
+      timer = window.setTimeout(() => void tick(), code.interval * 1000);
+    };
+    let timer = window.setTimeout(() => void tick(), code.interval * 1000);
+    return () => { stop = true; window.clearTimeout(timer); };
+  }, [code, done, client, connected]);
+
+  if (done) {
+    return (
+      <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="agent-connected" title="Codex is connected" action="Done" onAction={() => {}}>
+        Connected with your ChatGPT{done.plan ? ` ${planName(done.plan)}` : ""} plan{done.email ? ` as ${done.email}` : ""}. Every project you run can use it, and Quark keeps it signed in. You can disconnect it any time from Your account.
+      </Dialog>
+    );
+  }
+  const start = async () => {
+    setError(null);
+    try { setCode(await client.startChatGpt!()); } catch (e) {
+      setError(codeOf(e) === "agent_not_allowed" ? "Your org doesn't allow Codex with a ChatGPT plan." : e instanceof Error ? e.message : String(e));
+    }
+    return false;
+  };
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o) onClose(); }} testid="connect-chatgpt" title="Connect Codex" keep="Cancel"
+      action={code ? "Waiting for OpenAI…" : error ? "Start again" : "Sign in with ChatGPT"} running="Starting…" canAct={!code} onAction={start}>
+      <p className="m-0 text-dim">Codex uses your ChatGPT plan for your projects. You sign in on OpenAI's own page; Quark keeps the sign-in sealed, and only your projects can use it.</p>
+      {code && (
+        <div className="flex flex-col gap-1.5" data-testid="chatgpt-code">
+          <span className="font-medium">1. Copy this code</span>
+          <CopyField label="Your code" value={code.user_code} />
+          <span className="font-medium">2. Open OpenAI's sign-in page, sign in, and enter the code</span>
+          <ButtonLink kind="primary" href={code.verification_uri} target="_blank" rel="noreferrer" data-testid="chatgpt-open">Open OpenAI's page</ButtonLink>
+          <span className="flex items-center gap-2 text-dim"><Spinner label="Waiting for you to enter the code" /></span>
+        </div>
+      )}
+      {error && <Banner tone="danger" title="Codex isn't connected.">{error}</Banner>}
+      {other && !code && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-api-key">Use an OpenAI API key instead</button>}
+    </Dialog>
+  );
+}
+
+/** Connect one agent with a token or key: paste, check, done. The same dialog reconnects one that stopped working. */
+function ConnectWithSecret({ agent, client, onClose, connected, moving = false, other }: {
+  agent: (typeof MY_AGENTS)[number]; client: MyAgentsClient; onClose: () => void; connected: () => Promise<void>;
+  moving?: boolean;
+  /** Switch to signing in with a ChatGPT plan instead. */
+  other?: () => void;
 }) {
   const name = nameOf(agent.harness);
   const [secret, setSecret] = useState("");
@@ -159,6 +264,7 @@ function ConnectAgent({ agent, client, onClose, connected, moving = false }: {
         <SecretField label={`Your ${agent.what}`} value={secret} onChange={(v) => { setSecret(v); if (state === "error") { setState("idle"); setRefused(null); } }}
           state={state} error={refused} testid="connect-secret" />
       </div>
+      {other && <button type="button" className="self-start text-accent underline" onClick={other} data-testid="use-chatgpt">Sign in with a ChatGPT plan instead</button>}
     </Dialog>
   );
 }
