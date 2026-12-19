@@ -113,7 +113,7 @@ export function Agents({ org, me }: { org: CloudOrg; me?: string }) {
         <SectionHead id="agents-on-cloud" note={`${on} of ${rows.length} on`}>Available on Quark Cloud</SectionHead>
         <div className="rounded-l border border-line bg-surface-1 [&>*+*]:border-t [&>*+*]:border-line" data-testid="agent-policies">
           {rows.map((r) => {
-            const methods: AgentMethod[] = (["subscription", "api_key"] as const).map((f) => ({
+            const methods: AgentMethod[] = (r.a.keyOnly ? ["api_key"] as const : ["subscription", "api_key"] as const).map((f) => ({
               id: f, label: METHOD_WORD[f], checked: !!r.a.onCluster?.[f] && r.p[f],
               unavailable: r.a.onCluster?.[f] ? undefined : `${r.a.name} can't sign in this way on Quark Cloud yet.`,
             }));
