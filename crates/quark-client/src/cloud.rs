@@ -204,10 +204,10 @@ impl Cloud {
             .map_err(|e| e.to_string())?;
         start
             .query_pairs_mut()
-            .append_pair(
-                "redirect_uri",
-                &format!("http://127.0.0.1:{port}/signed-in"),
-            )
+            // Only the port: a loopback URL in the query is refused (403) by
+            // AWS WAF in front of Quark Cloud. Quark Cloud sends the browser
+            // back to http://127.0.0.1:<port>/signed-in.
+            .append_pair("redirect_port", &port.to_string())
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256")
             .append_pair("state", &state)
