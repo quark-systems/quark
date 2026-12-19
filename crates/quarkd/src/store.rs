@@ -51,7 +51,9 @@ pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
-pub use coordinator::{coordinator_decision_id, coordinator_decision_key};
+pub use coordinator::{
+    child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,
+};
 pub use credentials::CredentialRow;
 pub use decisions::is_imported_decision;
 pub use failover::is_daemon_decision;

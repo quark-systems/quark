@@ -1160,7 +1160,15 @@ pub(crate) async fn answer(
     // A decision that stands in for a worker's (or the daemon's) question:
     // its answer goes to the worker, and the coordinator hears it as an FYI.
     let mut tell_coordinator = false;
-    if let Some(key) = crate::store::coordinator_decision_key(&target.engine_id) {
+    let mut tell_team = None;
+    if let Some(team) = crate::store::coordinator_decision_key(&target.engine_id)
+        .and_then(crate::store::child_of_decision_key)
+    {
+        // A team raised it in its parent (quark#614): both coordinators
+        // hear the answer.
+        tell_coordinator = true;
+        tell_team = Some(team.to_string());
+    } else if let Some(key) = crate::store::coordinator_decision_key(&target.engine_id) {
         // The native coordinator's own question: the answer wakes it
         // through the event log.
         quark_coordinator::events::record_answer(
@@ -1262,6 +1270,9 @@ pub(crate) async fn answer(
     })?;
     if tell_coordinator {
         tell_coordinator_decided(state, &ws.project_id, &decision).await;
+    }
+    if let Some(team) = tell_team {
+        tell_coordinator_decided(state, &team, &decision).await;
     }
     Ok(decision)
 }

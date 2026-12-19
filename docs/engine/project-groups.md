@@ -29,11 +29,22 @@ target imported, unless a target already has a parent.
 target, the program office, as the parent. That target also takes the
 memories that more than one team lists: group memory lives in the parent.
 
+## Coordinator tools
+
+- `group` shows the parent, the teams beside this one (or the teams under
+  it), the parent's open decisions and its library.
+- `read_artifact` falls back to the parent's library, so a team reads the
+  plan by its id or slug. A team cannot change the parent's artifacts.
+- `ask_user` with `parent: true` opens the decision in the parent under the
+  key `child/<team id>/<key>`, with "From <team>:" before its context. The
+  answer goes to the parent's coordinator, and to the team's coordinator as
+  a decided note (`api/routes.rs`).
+- `report_status` leaves a note in the parent coordinator's inbox.
+
 ## Next
 
-- Coordinator tools: children read the parent's library, decisions and
-  group memory, and `raise_decision` opens a decision in the parent. The
-  parent gets `send_to_child`, `handoff` and `push_memory`.
+- Parent tools: `send_to_child`, `handoff` (file an issue in a team) and
+  `push_memory` (group memory every team reads).
 - Briefs: a child's coordinator and workers get the parent's charter and
   group memory.
 - App: the parent's Overview lists its teams, and Project Settings sets the
