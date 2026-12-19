@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Team coordinators in a group: `group` shows the parent, the teams beside it and the parent's open decisions and
+  library; `read_artifact` reads the parent's artifacts; `ask_user` with `parent` asks in the parent and the answer
+  wakes both coordinators; `report_status` leaves the parent's coordinator a note (quark#614).
 - Parent Projects: `PUT /v1/projects/{id}/parent` puts a Project under a program office, one level deep, and
   `GET /v1/projects/{id}/children` lists a parent's Projects. A split's `parent` target, or `--rest` from
   `quarkd export --split`, becomes the other targets' parent on import (quark#614).

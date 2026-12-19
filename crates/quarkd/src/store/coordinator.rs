@@ -38,6 +38,17 @@ pub fn coordinator_decision_id(key: &str) -> String {
     format!("{PREFIX}{key}")
 }
 
+/// The key a team's coordinator asks a decision under in its parent
+/// (quark#614): the answer goes back to that team too.
+pub fn child_decision_key(child: &str, key: &str) -> String {
+    format!("child/{child}/{key}")
+}
+
+/// The team Project that asked a decision in its parent, from its key.
+pub fn child_of_decision_key(key: &str) -> Option<&str> {
+    key.strip_prefix("child/")?.split_once('/').map(|(c, _)| c)
+}
+
 /// The key the coordinator asked a decision under, when the engine id is
 /// one of its decisions.
 pub fn coordinator_decision_key(engine_id: &str) -> Option<&str> {

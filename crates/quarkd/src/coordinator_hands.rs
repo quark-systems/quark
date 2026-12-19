@@ -514,6 +514,61 @@ fn maker(by: &str) -> String {
 }
 
 /// One line per artifact: slug, kind, version, title, maker, when.
+/// What `group` shows: the parent and the teams beside this Project, or
+/// the teams under it, with the parent's open decisions and library.
+fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
+    let me = store.get_project(pid)?;
+    let line = |p: &quark_systems::Project| match &p.goal {
+        Some(g) if !g.trim().is_empty() => format!("- {} ({}): {}", p.name, p.id, g.trim()),
+        _ => format!("- {} ({})", p.name, p.id),
+    };
+    let mut out = String::new();
+    if let Some(parent_id) = &me.parent_id {
+        let parent = store.get_project(parent_id)?;
+        out.push_str(&format!("Parent (program office):\n{}\n", line(&parent)));
+        let teams: Vec<String> = store
+            .project_children(parent_id)?
+            .iter()
+            .filter(|p| p.id != me.id && p.archived_at.is_none())
+            .map(line)
+            .collect();
+        if !teams.is_empty() {
+            out.push_str(&format!("\nTeams beside this one:\n{}\n", teams.join("\n")));
+        }
+        let open = store
+            .list_project_decisions(Some(parent_id), Some(quark_systems::DecisionState::Open))?;
+        if open.is_empty() {
+            out.push_str("\nThe parent has no open decisions.\n");
+        } else {
+            out.push_str("\nThe parent's open decisions:\n");
+            for d in &open {
+                out.push_str(&format!("- D-{}: {}\n", d.number, d.question.trim()));
+            }
+        }
+        let library = store.list_artifacts(parent_id, &Default::default())?;
+        out.push_str(&format!(
+            "\nThe parent's library (read one with read_artifact):\n{}\n",
+            artifact_lines(&library)
+        ));
+    }
+    let teams: Vec<String> = store
+        .project_children(pid)?
+        .iter()
+        .filter(|p| p.archived_at.is_none())
+        .map(line)
+        .collect();
+    if !teams.is_empty() {
+        out.push_str(&format!(
+            "This Project is the program office of:\n{}\n",
+            teams.join("\n")
+        ));
+    }
+    if out.is_empty() {
+        return Ok("This Project has no group: no parent and no teams under it.".into());
+    }
+    Ok(out.trim_end().to_string())
+}
+
 fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
     if list.is_empty() {
         return "The library has no artifacts.".into();
@@ -903,6 +958,42 @@ impl Hands for EngineHands {
             ToolCall::AskUser {
                 key,
                 question,
+                answers: None,
+                parent: true,
+                ..
+            } => {
+                let mut brief = call.brief().unwrap_or_default();
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (key, question) = (key.clone(), question.clone());
+                let (parent, d) = blocking_refused("nothing to ask".into(), move || {
+                    let me = store.get_project(&pid)?;
+                    let Some(parent_id) = me.parent_id.clone() else {
+                        return Err(StoreError::Conflict(
+                            "This Project has no parent; ask the user with `ask_user` without `parent`.".into(),
+                        ));
+                    };
+                    let parent = store.get_project(&parent_id)?;
+                    brief.context = Some(format!(
+                        "From {}: {}",
+                        me.name,
+                        brief.context.as_deref().unwrap_or("").trim()
+                    ));
+                    let key = crate::store::child_decision_key(&me.id, &key);
+                    let d = store.ask_from_coordinator(&parent.id, &key, &question, brief, None)?;
+                    Ok((parent, d))
+                })
+                .await?;
+                Ok(format!(
+                    "Asked in {} (decision {}). The answer wakes you and its coordinator; keep the rest of the work moving.",
+                    parent.name, d.number
+                ))
+            }
+            ToolCall::AskUser { parent: true, .. } => Err(CoreError::Invalid(
+                "`answers` and `parent` do not go together: a worker's question is asked in this Project".into(),
+            )),
+            ToolCall::AskUser {
+                key,
+                question,
                 answers,
                 ..
             } => {
@@ -1192,10 +1283,22 @@ impl Hands for EngineHands {
                 );
                 let (project, artifact, versions, comments) =
                     blocking_refused(format!("there is no artifact {id}"), move || {
-                        let a = store.get_artifact(&pid, &id)?;
+                        // This Project's own, else its parent's (read-only).
+                        let (owner, a) = match store.get_artifact(&pid, &id) {
+                            Ok(a) => (pid, a),
+                            Err(StoreError::NotFound) => {
+                                let parent = store
+                                    .get_project(&pid)?
+                                    .parent_id
+                                    .ok_or(StoreError::NotFound)?;
+                                let a = store.get_artifact(&parent, &id)?;
+                                (parent, a)
+                            }
+                            Err(e) => return Err(e),
+                        };
                         let v = store.artifact_versions(&a.id)?;
                         let c = store.artifact_comments(&a.id)?;
-                        Ok((store.get_project(&pid)?, a, v, c))
+                        Ok((store.get_project(&owner)?, a, v, c))
                     })
                     .await?;
                 let n = version.unwrap_or(artifact.current_version);
@@ -1211,6 +1314,37 @@ impl Hands for EngineHands {
                     .map_err(|e| CoreError::Backend(e.to_string()))??
                 };
                 Ok(artifact_text(&artifact, &versions, &v, &read, &comments))
+            }
+            ToolCall::Group {} => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                blocking(move || group_text(&store, &pid)).await
+            }
+            ToolCall::ReportStatus { text } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (me, parent) = blocking_refused("no parent".into(), move || {
+                    let me = store.get_project(&pid)?;
+                    let parent = match &me.parent_id {
+                        Some(p) => store.get_project(p)?,
+                        None => {
+                            return Err(StoreError::Conflict(
+                                "This Project has no parent to report to.".into(),
+                            ))
+                        }
+                    };
+                    Ok((me, parent))
+                })
+                .await?;
+                let channels = self.channels.as_ref().ok_or_else(|| {
+                    not_yet("reporting to the parent", "the channels API (slice 7)")
+                })?;
+                let note = quark_triggers::Inbound::note(
+                    me.name.clone(),
+                    format!("Status from {} ({}):\n{}", me.name, me.id, text.trim()),
+                );
+                channels
+                    .receive(&ProjectId::new(parent.id.clone()), note)
+                    .await?;
+                Ok(format!("Told {}'s coordinator.", parent.name))
             }
             ToolCall::ResolveComment { id, note } => {
                 let (store, pid, id) = (
@@ -1533,6 +1667,87 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].source, MemorySource::Coordinator);
         assert!(engine.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_team_reads_its_group_and_asks_in_its_parent() {
+        let (store, engine, p) = setup();
+        let hands = EngineHands::new(store.clone(), engine.clone());
+        let none = hands.run(&p, &ToolCall::Group {}).await.unwrap();
+        assert!(none.contains("no group"), "{none}");
+        let ask = |parent: bool| {
+            ToolCall::parse(
+                "ask_user",
+                &serde_json::json!({
+                    "key": "gateway",
+                    "question": "Who owns the gateway routes?",
+                    "context": "Two teams change them.",
+                    "options": ["Engine", "Agent Access"],
+                    "recommended": "Engine",
+                    "recommended_why": "it serves them",
+                    "parent": parent
+                }),
+            )
+            .unwrap()
+        };
+        assert!(hands.run(&p, &ask(true)).await.is_err());
+
+        let office = store
+            .create_project(CreateProject {
+                name: "Tempo".into(),
+                goal: Some("Run the program.".into()),
+                workspace_path: Some("/office".into()),
+                repos: vec![],
+                agent_config: None,
+                dispatch_preset: None,
+                delivery: None,
+            })
+            .unwrap();
+        store
+            .set_project_parent(p.as_str(), Some(&office.id))
+            .unwrap();
+        let group = hands.run(&p, &ToolCall::Group {}).await.unwrap();
+        assert!(
+            group.contains("Tempo") && group.contains("Run the program."),
+            "{group}"
+        );
+        assert!(group.contains("no open decisions"), "{group}");
+
+        let out = hands.run(&p, &ask(true)).await.unwrap();
+        assert!(out.contains("Asked in Tempo (decision 1)"), "{out}");
+        let there = store
+            .list_project_decisions(Some(&office.id), Some(DecisionState::Open))
+            .unwrap();
+        assert_eq!(there.len(), 1);
+        assert_eq!(
+            there[0].brief.context.as_deref(),
+            Some("From Quark: Two teams change them.")
+        );
+        assert!(store
+            .list_project_decisions(Some(p.as_str()), None)
+            .unwrap()
+            .is_empty());
+        let group = hands.run(&p, &ToolCall::Group {}).await.unwrap();
+        assert!(
+            group.contains("D-1: Who owns the gateway routes?"),
+            "{group}"
+        );
+        let office_view = hands
+            .run(&ProjectId::new(office.id.clone()), &ToolCall::Group {})
+            .await
+            .unwrap();
+        assert!(office_view.contains("program office of"), "{office_view}");
+
+        // Without the channels API there is nowhere to report to.
+        assert!(hands
+            .run(
+                &p,
+                &ToolCall::ReportStatus {
+                    text: "Writer spike landed.".into()
+                }
+            )
+            .await
+            .is_err());
     }
 
     #[tokio::test]

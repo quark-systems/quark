@@ -154,6 +154,11 @@ pub enum ToolCall {
         /// answer goes to that worker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<WorkerQuestion>,
+        /// Ask in the parent Project (the program office) instead: a
+        /// decision that spans its teams. The answer wakes both
+        /// coordinators.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parent: bool,
     },
     /// Withdraw an open decision the coordinator asked, which no longer
     /// needs the user.
@@ -293,6 +298,12 @@ pub enum ToolCall {
     ReadSideChat { id: String, question: String },
     /// Report what you did about a side chat's brief, on its trail.
     SideChatStatus { id: String, text: String },
+    /// The Project's group: its parent (program office) and the teams
+    /// beside it, or its own teams; the parent's open decisions and
+    /// library.
+    Group {},
+    /// Tell the parent Project's coordinator how this team stands.
+    ReportStatus { text: String },
 }
 
 impl ToolCall {
@@ -330,6 +341,8 @@ impl ToolCall {
             ToolCall::UpdateIssue { .. } => "update_issue",
             ToolCall::ReadSideChat { .. } => "read_side_chat",
             ToolCall::SideChatStatus { .. } => "side_chat_status",
+            ToolCall::Group {} => "group",
+            ToolCall::ReportStatus { .. } => "report_status",
         }
     }
 
@@ -349,6 +362,7 @@ impl ToolCall {
                 | ToolCall::ReadSideChat { .. }
                 | ToolCall::Issues { .. }
                 | ToolCall::Issue { .. }
+                | ToolCall::Group {}
         )
     }
 
@@ -675,6 +689,8 @@ impl ToolCall {
                 blank("id", id)?;
                 blank("text", text)
             }
+            ToolCall::Group {} => Ok(()),
+            ToolCall::ReportStatus { text } => blank("text", text),
         }
     }
 }
@@ -906,6 +922,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                         "required": ["task", "key"],
                         "additionalProperties": false
                     },
+                    "parent": {"type": "boolean", "description": "Ask in the parent Project (the program office) instead, for a decision that spans its teams; see `group`. The answer wakes you and the parent's coordinator."},
                     "evidence": {
                         "type": "array",
                         "items": {
@@ -1109,6 +1126,16 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "group",
+            description: "The Project's group, when it has one: its parent Project (the program office that keeps the plan, cross-team decisions and group memory) and the teams beside this one, or the teams under this Project. Lists the parent's open decisions and library; read a parent artifact with `read_artifact` by its id or slug. Ask a decision that spans teams with `ask_user` and `parent`; tell the parent how this team stands with `report_status`.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "report_status",
+            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task.",
+            input_schema: object(json!({"text": text("The status, a few lines.")}), &["text"]),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -1200,6 +1227,8 @@ mod tests {
             "resolve_comment" => json!({"id": "cmt_1", "note": "Cut to two steps in v3"}),
             "read_side_chat" => json!({"id": "sc_1", "question": "Which repo?"}),
             "side_chat_status" => json!({"id": "sc_1", "text": "Started a worker"}),
+            "group" => json!({}),
+            "report_status" => json!({"text": "Writer spike landed; candidate writer next."}),
             "issues" => json!({"filter": "blocked", "q": "login"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
