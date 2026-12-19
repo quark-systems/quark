@@ -33,6 +33,7 @@ pub mod coordinator_issues;
 pub mod coordinator_prompt;
 pub mod credentials;
 pub mod crew_dispatch;
+pub mod cross_links;
 pub mod diagnose;
 pub mod dispatch;
 pub mod dispatch_defaults;
@@ -541,6 +542,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         )
         .with_auto_setup(),
     );
+    // Issues waiting on another Project's are freed when it closes.
+    let cross_links_task = tokio::spawn(cross_links::run(
+        issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
+            .with_credentials(accounts.credentials().clone()),
+        store.clone(),
+        triggers.clone(),
+        cross_links::INTERVAL,
+    ));
     // Side chats with the coordinators, each its own harness session.
     let side_chats = Arc::new(
         side_chats::SideChats::new(
@@ -865,6 +874,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     quota_task.abort();
     removals_task.abort();
+    cross_links_task.abort();
     if let Some(t) = dispatch_task {
         t.abort();
     }

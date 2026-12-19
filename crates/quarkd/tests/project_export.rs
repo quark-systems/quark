@@ -1267,3 +1267,139 @@ async fn a_program_office_holds_team_projects() {
     h.store.delete_project(&office).unwrap();
     assert!(h.store.get_project(&engine).unwrap().parent_id.is_none());
 }
+
+/// A Project with a Beads database, named `name`.
+async fn ready_named(h: &Harness, name: &str) -> String {
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": name, "goal": "g", "agent_config": {"harness": "claude-code"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        let (_, p) = call(&h.app, "GET", &format!("/v1/projects/{id}"), None).await;
+        if p["status"] == "ready" {
+            beads_ready(h, &id).await;
+            return id;
+        }
+        assert_ne!(p["status"], "failed", "{p}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Project {id} still provisioning");
+}
+
+#[tokio::test]
+async fn an_issue_waits_for_another_projects_until_it_closes() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not installed");
+        return;
+    }
+    let h = harness();
+    let lake = ready_named(&h, "Lake writes").await;
+    let engine = ready_named(&h, "Engine").await;
+    let file = |pid: String, title: &'static str| {
+        let app = h.app.clone();
+        async move {
+            let (status, i) = call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{pid}/issues"),
+                Some(json!({"title": title})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{i}");
+            i["id"].as_str().unwrap().to_string()
+        }
+    };
+    let waiting = file(lake.clone(), "Write through the new engine").await;
+    let blocker = file(engine.clone(), "Ship the engine API").await;
+    let ready = |pid: String| {
+        let app = h.app.clone();
+        async move {
+            let (_, list) = call(&app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["ready"] == true && i["issue_type"] != "gate")
+                .map(|i| i["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(ready(lake.clone()).await.contains(&waiting));
+
+    // Lake writes' issue now waits for Engine's: a gate holds it.
+    let (status, link) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": blocker}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{link}");
+    assert!(link["gate_id"].is_string(), "{link}");
+    assert!(!ready(lake.clone()).await.contains(&waiting));
+    let (_, from_engine) = call(&h.app, "GET", &format!("/v1/projects/{engine}/links"), None).await;
+    assert_eq!(
+        from_engine[0]["issue_title"], "Write through the new engine",
+        "{from_engine}"
+    );
+    assert_eq!(from_engine[0]["depends_on_title"], "Ship the engine API");
+
+    // Nothing changes while the blocker is open.
+    let issues = quarkd::issues::Issues::new(
+        Arc::new(Beads::new(
+            Some(bd().into()),
+            "http://127.0.0.1:7380".into(),
+        )),
+        h.store.clone(),
+        h.home.path().to_path_buf(),
+    );
+    assert_eq!(
+        quarkd::cross_links::reconcile(&issues, &h.store, None).await,
+        0
+    );
+
+    // Engine closes it: the link resolves and the issue is ready again.
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("/v1/projects/{engine}/issues/{blocker}"),
+        Some(json!({"close": "Shipped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        quarkd::cross_links::reconcile(&issues, &h.store, None).await,
+        1
+    );
+    assert!(ready(lake.clone()).await.contains(&waiting));
+    let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
+    assert!(links[0]["resolved_at"].is_string(), "{links}");
+
+    // A closed blocker cannot be linked, and a link can be removed.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": blocker}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/v1/projects/{lake}/links?issue_id={waiting}&depends_on_project={engine}&depends_on_issue={blocker}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
+    assert_eq!(links, json!([]));
+}

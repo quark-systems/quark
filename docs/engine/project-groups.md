@@ -89,7 +89,34 @@ gone: every Project's coordinator runs under quarkd, and a group of
 Projects replaces a first mate over second mates. `quark-runtime` stays for
 reaching hosts ([runtimes.md](runtimes.md)).
 
+## Issues across Projects
+
+An issue can wait for an issue in another Project on the same Quark, such
+as a team's issue on another team's (`crates/quarkd/src/cross_links.rs`).
+
+- The link is a row in `project_links` (the waiting issue and its
+  blocker). A split records the ones it cut; coordinators and the app add
+  and remove them.
+- When the waiting Project keeps its issues in Beads, a human gate titled
+  "Waits for <Project>: <id> <title>" blocks the issue, so it leaves
+  `bd ready` and the coordinator's `issues` ready list. Beads lists gates
+  only with `--include-gates`, which Quark's listing passes. A Project on
+  an external tracker records the link without a gate.
+- Every 30 seconds quarkd reads each open link's blocker in its own
+  Project's tracker. Once it is closed, quarkd resolves the gate, marks
+  the link resolved (`resolved_at`) and leaves the waiting coordinator a
+  note: "Engine:eng-12 closed, so lake-4 no longer waits for it."
+- Coordinators write a blocker in another Project as `<project>:<issue>`,
+  naming the Project by name or id, in `create_issue` and
+  `update_issue`'s `blocked_by` and `unlink`. `issue` lists what an issue
+  waits for in other Projects and what waits for it.
+- API: `GET /v1/projects/{id}/links` (both sides, with titles where the
+  trackers answer), `POST` (`{issue_id, depends_on_project,
+  depends_on_issue}`; the blocker must be open) and `DELETE` (the same
+  three as query parameters), which resolves the gate. Members may add
+  and remove links on a Cluster.
+
 ## Next
 
-- Phase 3: issue dependencies across Projects (`project_links`), mirrored as
-  Beads gates, waking the blocked team when the blocker closes.
+- App: an issue's Blocked by and Blocks name the other Project and issue.
+- Phase 4: the firstmate import creates second mates as team Projects.

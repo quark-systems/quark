@@ -17,18 +17,16 @@ use crate::project_export::{self, ExportError, Sources};
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(export, export_split, links),
+    paths(export, export_split),
     components(schemas(BundleManifest, SplitSpec, SplitTarget, BundleLink, ProjectLink))
 )]
 pub struct Api;
 
 pub fn router() -> axum::Router<AppState> {
-    axum::Router::new()
-        .route(
-            "/v1/projects/{id}/export",
-            axum::routing::get(export).post(export_split),
-        )
-        .route("/v1/projects/{id}/links", axum::routing::get(links))
+    axum::Router::new().route(
+        "/v1/projects/{id}/export",
+        axum::routing::get(export).post(export_split),
+    )
 }
 
 #[derive(Debug, Default, Deserialize, IntoParams)]
@@ -189,26 +187,4 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
         "export_failed",
         e.to_string(),
     )
-}
-
-/// Dependencies between this Project's issues and another Project's: those
-/// whose issue is here and those whose blocker is here.
-#[utoipa::path(
-    get,
-    path = "/v1/projects/{id}/links",
-    tag = "projects",
-    params(("id" = String, Path, description = "Project id")),
-    responses((status = 200, body = Vec<ProjectLink>), (status = 404, body = ErrorBody))
-)]
-pub async fn links(
-    State(state): State<AppState>,
-    Path(id): Path<String>,
-) -> Result<Json<Vec<ProjectLink>>, ApiError> {
-    Ok(Json(
-        db(&state, move |s| {
-            s.get_project(&id)?;
-            s.list_project_links(&id)
-        })
-        .await?,
-    ))
 }

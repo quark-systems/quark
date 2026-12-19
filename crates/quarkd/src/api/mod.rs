@@ -34,6 +34,7 @@ mod personas;
 mod preferences;
 mod project_export;
 mod project_import;
+mod project_links;
 mod project_move;
 mod project_parents;
 mod project_repos;
@@ -147,6 +148,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_move::router,
         openapi: <project_move::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_links::router,
+        openapi: <project_links::Api as OpenApi>::openapi,
     },
     Module {
         router: project_parents::router,
