@@ -373,7 +373,14 @@ async fn jwks(State(app): St) -> Json<Jwks> {
 
 #[derive(Deserialize)]
 struct StartQuery {
-    redirect_uri: String,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    /// Instead of `redirect_uri`: the app's loopback port, for
+    /// `http://127.0.0.1:<port>/signed-in`. A URL with a loopback address in
+    /// the query trips AWS WAF's common rule set (403) in front of a Quark
+    /// Cloud deployed behind it, so the desktop app sends only the port.
+    #[serde(default)]
+    redirect_port: Option<u16>,
     code_challenge: String,
     #[serde(default)]
     code_challenge_method: Option<String>,
@@ -426,7 +433,16 @@ async fn auth_start(
             "sign-in is not set up on this control plane yet",
         ));
     }
-    if !redirect_allowed(&q.redirect_uri) {
+    let redirect_uri = match (q.redirect_port, q.redirect_uri) {
+        (Some(port), None) if port != 0 => format!("http://127.0.0.1:{port}/signed-in"),
+        (None, Some(uri)) => uri,
+        _ => {
+            return Err(ApiError::bad(
+                "give either redirect_uri or a non-zero redirect_port",
+            ))
+        }
+    };
+    if !redirect_allowed(&redirect_uri) {
         return Err(ApiError::bad("redirect_uri must be loopback or quark://"));
     }
     if q.code_challenge_method.as_deref().unwrap_or("S256") != "S256"
@@ -437,7 +453,7 @@ async fn auth_start(
     Ok(Redirect::to(
         &begin_login(
             &app,
-            &q.redirect_uri,
+            &redirect_uri,
             q.state,
             &q.code_challenge,
             q.device.as_deref().unwrap_or("unknown device"),

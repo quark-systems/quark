@@ -274,13 +274,23 @@ fn person() -> String {
 /// Sign `who` (`subject:login`) in the way the app does; returns the
 /// token pair.
 async fn sign_in(r: &axum::Router, who: &str) -> Value {
+    sign_in_via(
+        r,
+        who,
+        "redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb",
+        "http://127.0.0.1:4444/cb?",
+    )
+    .await
+}
+
+async fn sign_in_via(r: &axum::Router, who: &str, redirect: &str, comes_back: &str) -> Value {
     let verifier = "v".repeat(20) + &B64.encode(who.as_bytes()) + &"x".repeat(20);
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let (s, _, loc) = call(
         r,
         "GET",
         &format!(
-            "/v1/auth/github/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&code_challenge={challenge}&state=app1&device=test"
+            "/v1/auth/github/start?{redirect}&code_challenge={challenge}&state=app1&device=test"
         ),
         None,
         None,
@@ -298,7 +308,7 @@ async fn sign_in(r: &axum::Router, who: &str) -> Value {
     .await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let back = loc.unwrap();
-    assert!(back.starts_with("http://127.0.0.1:4444/cb?"));
+    assert!(back.starts_with(comes_back), "{back}");
     assert_eq!(query(&back, "state").as_deref(), Some("app1"));
     let code = query(&back, "code").unwrap();
 
@@ -749,6 +759,40 @@ async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     )
     .await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);
+}
+
+/// The desktop app sends only its loopback port: AWS WAF in front of Quark
+/// Cloud refuses a query holding a loopback URL.
+#[tokio::test]
+async fn sign_in_with_a_loopback_port() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let t = sign_in_via(
+        &r,
+        &person(),
+        "redirect_port=4545",
+        "http://127.0.0.1:4545/signed-in?",
+    )
+    .await;
+    assert!(t["access_token"].is_string(), "{t}");
+    let c = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    for q in [
+        "redirect_port=0".to_string(),
+        "redirect_port=4545&redirect_uri=quark%3A%2F%2Fcb".to_string(),
+        String::new(),
+    ] {
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!("/v1/auth/github/start?{q}&code_challenge={c}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+    }
 }
 
 #[tokio::test]
