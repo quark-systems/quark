@@ -373,6 +373,11 @@ page lists every merged pull request.
   quark8s. `just kind-up` builds Quark from the checkout and runs it in a workspace actor, beside
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
 
+### Removed
+
+- The `quark-subcoordinator` crate (slice 7 sub-coordinator homes, never wired into quarkd): Project groups
+  replace firstmate's second mates. `docs/engine/sub-coordinators.md` is now `runtimes.md` (quark#614).
+
 ### Fixed
 
 - Dispatch selection no longer waits on the coordinator. A quota-balanced tie goes to the candidate listed first,
