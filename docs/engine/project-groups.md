@@ -116,7 +116,10 @@ as a team's issue on another team's (`crates/quarkd/src/cross_links.rs`).
   three as query parameters), which resolves the gate. Members may add
   and remove links on a Cluster.
 
+In the app, an issue's Blocked by lists the issues it waits for in other Projects (with their
+Project's mark), and a Blocks section lists the issues elsewhere that wait for it. The gate
+itself never shows as an issue.
+
 ## Next
 
-- App: an issue's Blocked by and Blocks name the other Project and issue.
 - Phase 4: the firstmate import creates second mates as team Projects.

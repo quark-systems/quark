@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- Issues across Projects in the app: an issue's Blocked by names issues it waits for in other Projects, a new
+  Blocks section lists issues elsewhere waiting for it, and Beads gates no longer show as issues (quark#614).
 - Issues across Projects: an issue can wait for one in another Project (`POST`/`DELETE /v1/projects/{id}/links`,
   or `<project>:<issue>` in a coordinator's `blocked_by`). A Beads gate keeps it out of the ready list until the
   blocker closes; quarkd then resolves the gate and tells the waiting coordinator. Issue listings now include

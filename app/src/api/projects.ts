@@ -31,6 +31,16 @@ export type DispatchPreset = "defaults" | "single" | "light_trivial";
 export type DeliveryPolicy = "gated" | "direct";
 export type ProjectStatus = "provisioning" | "ready" | "failed";
 
+/** `issue_id` in `project_id` waits for `depends_on_issue` in `depends_on_project` (quark#614). */
+export interface ProjectLink {
+  project_id: string; issue_id: string; depends_on_project: string; depends_on_issue: string;
+  kind: string; created_at: string;
+  /** The Beads gate that holds the waiting issue out of the ready list. */
+  gate_id?: string | null;
+  /** When the blocker closed. */
+  resolved_at?: string | null;
+  issue_title?: string | null; depends_on_title?: string | null;
+}
 export interface Project {
   id: string; name: string; goal?: string | null; workspace_path?: string | null;
   created_at: string; updated_at: string;
@@ -136,6 +146,14 @@ export const projectsApi = {
   /** Puts the project under a parent (a program office), or takes it out with null. */
   setProjectParent: (id: string, parentId: string | null) =>
     req<Project>("PUT", `/v1/projects/${enc(id)}/parent`, { parent_id: parentId }),
+  /** Issues here that wait on another project's, and issues there that wait on this one's. */
+  projectLinks: (id: string) => req<ProjectLink[]>("GET", `/v1/projects/${enc(id)}/links`),
+  /** Makes an issue here wait for an open issue in another project. */
+  addProjectLink: (id: string, link: { issue_id: string; depends_on_project: string; depends_on_issue: string }) =>
+    req<ProjectLink>("POST", `/v1/projects/${enc(id)}/links`, link),
+  /** Stops an issue here waiting for one in another project. */
+  removeProjectLink: (id: string, l: { issue_id: string; depends_on_project: string; depends_on_issue: string }) =>
+    req<void>("DELETE", `/v1/projects/${enc(id)}/links?issue_id=${enc(l.issue_id)}&depends_on_project=${enc(l.depends_on_project)}&depends_on_issue=${enc(l.depends_on_issue)}`),
   /** The projects under this one, oldest first. */
   projectChildren: (id: string) => req<Project[]>("GET", `/v1/projects/${enc(id)}/children`),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),
