@@ -30,6 +30,10 @@ describe("chipList", () => {
     expect(chipList(all, "closed").map((i) => i.id)).toEqual(["qk-31", "qk-30"]);
     expect(chipCounts(all)).toEqual({ ready: 2, in_progress: 1, blocked: 1, closed: 2 });
   });
+  it("lists no gate under any chip, open or closed", () => {
+    const gates = [issue("qk-g1", { issue_type: "gate", status: "closed", ready: false }), issue("qk-g2", { issue_type: "gate", blocked: true, ready: false })];
+    expect(chipCounts(gates)).toEqual({ ready: 0, in_progress: 0, blocked: 0, closed: 0 });
+  });
 });
 
 describe("issueMeta", () => {
@@ -38,6 +42,11 @@ describe("issueMeta", () => {
     expect(issueMeta(byId["qk-39"], byId)).toBe("feature · in progress · transcript-search");
     expect(issueMeta(byId["qk-41"], byId)).toBe("feature · ready");
     expect(issueMeta(byId["qk-d14"], byId)).toBe("decision · waiting on you");
+  });
+  it("names the other Project's issue a gate stands for, not the gate", () => {
+    const gate = issue("lake-wf1", { issue_type: "gate", title: "Waits for Engine: engine-erl Ship the engine API" });
+    const waits = issue("lake-uul", { issue_type: "task", blocked_by: ["lake-wf1"], ready: false, blocked: true });
+    expect(issueMeta(waits, { [gate.id]: gate, [waits.id]: waits })).toBe("task · blocked by Engine: engine-erl Ship the engine API");
   });
 });
 

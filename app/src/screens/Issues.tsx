@@ -5,7 +5,7 @@
 //
 // Keys: j/k or ↑/↓ move, n opens New issue, Esc closes it.
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { api, BeadsStatus, Issue, IssueDetail, IssueRef } from "../api";
+import { api, BeadsStatus, Issue, IssueDetail, IssueRef, ProjectLink } from "../api";
 import { go, href } from "../nav";
 import { loadBeads, setBeads, setIssueSeed, useStore } from "../store";
 import { step } from "../inbox";
@@ -23,6 +23,8 @@ import { rememberBeadNames } from "../beadNames";
 import { Discuss } from "../components/sidechat/ChatsPanel";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
+import { holding, linksFor } from "../crossLinks";
+import { ProjectLabel } from "../ui/ProjectLabel";
 
 export function Issues({ project: pid, id }: { project: string; id?: string }) {
   const project = useStore((s) => s.projects[pid]);
@@ -244,8 +246,36 @@ function LinkRow({ pid, r, note }: { pid: string; r: IssueRef; note?: string }) 
   );
 }
 
+/** An issue in another project this one waits for, or that waits for this one. */
+function CrossRow({ project, id, title, resolved }: { project: string; id: string; title?: string | null; resolved: boolean }) {
+  return (
+    <a className="link-row" href={href({ name: "issues", project, id })} data-testid="issue-cross-link">
+      <span className="dot" style={{ background: resolved ? "var(--green)" : "var(--fg-faint)" }} />
+      <span className="grow ellipsis"><ProjectLabel project={project} size="sm" /> {id}{title ? ` · ${title}` : ""}</span>
+      <span className="small-text">{resolved ? "done" : "open"}</span>
+    </a>
+  );
+}
+
+/** This project's links to other projects' issues, read again when the issue changes. */
+function useProjectLinks(pid: string, issue: IssueDetail): ProjectLink[] {
+  const [links, setLinks] = useState<ProjectLink[]>([]);
+  useEffect(() => {
+    let live = true;
+    api.projectLinks(pid).then((l) => { if (live) setLinks(l); }, () => { if (live) setLinks([]); });
+    return () => { live = false; };
+  }, [pid, issue.id, issue.updated_at]);
+  return links;
+}
+
 function IssueView({ pid, i, asking, onAsk }: { pid: string; i: IssueDetail; asking: boolean; onAsk: () => void }) {
-  const waits = openBlockers(i.blocked_by_issues);
+  const cross = linksFor(useProjectLinks(pid, i), pid, i.id);
+  // A gate stands for a link to another project; that link's row says it better.
+  const blockedBy = i.blocked_by_issues.filter((r) => !cross.gates.has(r.id));
+  const waits = [
+    ...openBlockers(blockedBy).map((r) => `${r.id}: ${r.title}`),
+    ...cross.waits.filter(holding).map((l) => `${l.depends_on_issue}${l.depends_on_title ? `: ${l.depends_on_title}` : ""}`),
+  ];
   const gh = githubNumber(i.external_ref);
   const [busy, setBusy] = useState(false);
   const [sent, setSent] = useState(false);
@@ -267,14 +297,21 @@ function IssueView({ pid, i, asking, onAsk }: { pid: string; i: IssueDetail; ask
         <div className="flex items-start gap-2"><h2 className="min-w-0 flex-1">{i.title}</h2><Discuss pid={pid} anchor={{ kind: "issue", id: i.id, title: i.title }} /></div>
         {i.description && <div className="issue-desc"><BeadText text={i.description} project={pid} link /></div>}
       </div>
-      {i.blocked_by_issues.length > 0 && (
+      {(blockedBy.length > 0 || cross.waits.length > 0) && (
         <section className="issue-section" aria-label="Blocked by">
           <div className="issue-label">Blocked by</div>
-          {i.blocked_by_issues.map((r) => <LinkRow key={r.id} pid={pid} r={r} />)}
+          {blockedBy.map((r) => <LinkRow key={r.id} pid={pid} r={r} />)}
+          {cross.waits.map((l) => <CrossRow key={l.depends_on_project + l.depends_on_issue} project={l.depends_on_project} id={l.depends_on_issue} title={l.depends_on_title} resolved={!holding(l)} />)}
           {i.blocks_issues.length > 0 && <Unblocks refs={i.blocks_issues} />}
         </section>
       )}
-      {!i.blocked_by_issues.length && i.blocks_issues.length > 0 && <Unblocks refs={i.blocks_issues} />}
+      {!blockedBy.length && !cross.waits.length && i.blocks_issues.length > 0 && <Unblocks refs={i.blocks_issues} />}
+      {cross.blocks.length > 0 && (
+        <section className="issue-section" aria-label="Blocks">
+          <div className="issue-label">Blocks</div>
+          {cross.blocks.map((l) => <CrossRow key={l.project_id + l.issue_id} project={l.project_id} id={l.issue_id} title={l.issue_title} resolved={!holding(l)} />)}
+        </section>
+      )}
       {i.related_issues.length > 0 && (
         <section className="issue-section" aria-label="Related">
           <div className="issue-label">Related</div>
@@ -296,7 +333,7 @@ function IssueView({ pid, i, asking, onAsk }: { pid: string; i: IssueDetail; ask
       {!closed && (
         <div className="issue-actions">
           <button type="button" className="btn big" disabled={busy || sent || waits.length > 0} onClick={() => void start()} data-testid="start-worker">
-            {waits.length ? `Start a worker · waits for ${waits.map((r) => `${r.id}: ${r.title}`).join(", ")}` : sent ? "Sent to the coordinator" : "Start a worker"}
+            {waits.length ? `Start a worker · waits for ${waits.join(", ")}` : sent ? "Sent to the coordinator" : "Start a worker"}
           </button>
           <button type="button" className={"btn big" + (asking ? " on" : "")} aria-pressed={asking} onClick={onAsk}>Ask the coordinator</button>
           {err && <span className="bad small-text">{err}</span>}
