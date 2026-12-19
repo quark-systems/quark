@@ -18,12 +18,20 @@ export const MY_AGENTS: { kind: string; harness: string; method: "subscription" 
 const nameOf = (harness: string) => AGENTS.find((a) => a.harness === harness)?.name ?? harness;
 const dayOf = (ts: string) => new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
 
+/** How much of the sign-in's quota is left, as the person's runtime last read it. */
+function quotaText(saved: MyAgent): string | null {
+  const q = saved.quota;
+  if (!q || q.state !== "known" || typeof q.remaining_percent !== "number") return null;
+  return q.remaining_percent <= 0 ? "out of quota" : `${Math.round(q.remaining_percent)}% of quota left`;
+}
+
 /** One line on a person's agent: how it is connected, or what connecting takes. */
 export function myAgentLine(a: (typeof MY_AGENTS)[number], saved: MyAgent | undefined, allowed: boolean, org?: string, here?: RuntimeSignIn): string {
   if (saved?.state === "broken") return `${a.vendor} stopped accepting your ${a.what}. Connect it again.`;
   if (saved) {
     return [`Connected with your ${a.what}`, saved.since && `since ${dayOf(saved.since)}`,
       typeof saved.projects === "number" && `used by ${saved.projects} ${saved.projects === 1 ? "project" : "projects"}`,
+      quotaText(saved),
       !allowed && org && `not allowed in ${org}`].filter(Boolean).join(" · ");
   }
   if (here) return `Connected in this runtime${here.hint ? ` with a ${a.command ? "token" : "key"} ending ${here.hint}` : ""} · moving to your account`;

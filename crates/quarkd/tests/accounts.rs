@@ -1370,6 +1370,18 @@ async fn a_token_account_signs_in_with_its_token_here_and_on_worker_hosts() {
     let service = format!("quark/accounts/{id}/host-token");
     assert_eq!(s.secrets.services(), std::slice::from_ref(&service));
 
+    // Its quota is read with its token, as Claude's usage API takes it.
+    s.quota.set(format!("key:{TOKEN}"), reading("claude", 35.0));
+    s.accounts.refresh_quota(Some(&id)).await.unwrap();
+    let read = s.accounts.get(&id).await.unwrap();
+    assert_eq!(
+        read.quota.state,
+        quark_systems::QuotaState::Known,
+        "{:?}",
+        read.quota
+    );
+    assert_eq!(read.quota.remaining_percent, Some(35.0));
+
     // Its launches carry the token for this machine and for worker hosts, and no directory.
     let pool = s.accounts.pool_accounts("claude-code", None).await.unwrap();
     let mine = pool.iter().find(|a| a.id == id).unwrap();

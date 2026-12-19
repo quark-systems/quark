@@ -139,12 +139,12 @@ export function Accounts() {
             {onCluster() && <CloudAgents accounts={accounts} />}
             {err && <div className="form-error">{err}</div>}
             {onCluster() ? (
-              // Quota, pools and worker hosts work as before; adding and removing happens above.
+              // The same rows as on a Mac (quota, pools, on and off); connecting and disconnecting happens above.
               groups.length > 0 && (
-                <details className="accounts-advanced" data-testid="accounts-advanced">
-                  <summary>Advanced: quota, pools and worker hosts</summary>
-                  <div className="accounts-advanced-body">{lists}</div>
-                </details>
+                <section className="accounts-advanced-body" data-testid="accounts-advanced">
+                  <h2 className="text-m">Quota and pools</h2>
+                  {lists}
+                </section>
               )
             ) : lists}
             {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}

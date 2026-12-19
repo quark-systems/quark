@@ -1375,10 +1375,17 @@ impl Accounts {
             (dir, _) => dir.clone(),
         };
         let quota = if account.token {
-            AccountQuota::empty(
-                QuotaState::Unsupported,
-                Some("a token account's quota is not read yet".into()),
-            )
+            match self.kept_secret(&account).await {
+                Ok(Some(token)) => match self.quota.read_key(provider, &token).await {
+                    Ok(json) => parse_quota(provider, &json),
+                    Err(detail) => AccountQuota::empty(QuotaState::Unsupported, Some(detail)),
+                },
+                Ok(None) => AccountQuota::empty(
+                    QuotaState::Error,
+                    Some("no token is kept for the account".into()),
+                ),
+                Err(e) => AccountQuota::empty(QuotaState::Error, Some(e.to_string())),
+            }
         } else if account.api_key {
             match self.secrets.get(&key_service(&account.id)).await {
                 Ok(key) => match self.quota.read_key(provider, &key).await {

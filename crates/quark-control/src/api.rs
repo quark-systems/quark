@@ -1901,6 +1901,19 @@ async fn heartbeat(
             ));
         }
     }
+    if let Some(qs) = &b.sign_in_quota {
+        if qs.len() > 10
+            || !qs.iter().all(|q| {
+                PERSON_AGENT_KINDS.contains(&q.kind.as_str())
+                    && q.quota.is_object()
+                    && q.quota.to_string().len() <= 8 * 1024
+            })
+        {
+            return Err(ApiError::bad(
+                "sign_in_quota: each a sign-in kind and a quota reading of at most 8 KB",
+            ));
+        }
+    }
     if let Some(ps) = &b.projects {
         let fits = |v: &str, n: usize| !v.is_empty() && v.len() <= n;
         if ps.len() > 1000
@@ -2406,6 +2419,8 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
     // A sign-in an agent refused since it was saved is broken; the runtimes
     // say so in their heartbeats.
     let refused = app.db.refused_sign_ins(&who.sub).await?;
+    // The latest reading of each, from the runtime that read it last.
+    let mut quota = app.db.sign_in_quota(&who.sub).await?;
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
@@ -2419,6 +2434,7 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
             "hint": hint,
             "since": since.format(rfc).ok(),
             "projects": projects,
+            "quota": quota.remove(&kind),
             // Only Claude Code's refusals are noticed on a runtime (its
             // transcript says `authentication_failed`); other agents' state
             // is unknown.

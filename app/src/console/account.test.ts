@@ -19,6 +19,12 @@ describe("a person's agent, in one line", () => {
     expect(myAgentLine(claude, { kind: "claude", hint: "", since: null, projects: 1 }, true)).toBe("Connected with your Claude subscription · used by 1 project");
     expect(myAgentLine(claude, { kind: "claude", hint: "", since: null }, false, "Acme Robotics")).toBe("Connected with your Claude subscription · not allowed in Acme Robotics");
   });
+  it("says how much quota is left, as the runtime last read it", () => {
+    const at = (remaining_percent: number) => ({ kind: "claude", hint: "", since: null, quota: { state: "known", remaining_percent } });
+    expect(myAgentLine(claude, at(41.6), true)).toBe("Connected with your Claude subscription · 42% of quota left");
+    expect(myAgentLine(claude, at(0), true)).toBe("Connected with your Claude subscription · out of quota");
+    expect(myAgentLine(claude, { ...at(10), quota: { state: "error" } }, true)).toBe("Connected with your Claude subscription");
+  });
   it("asks for a reconnect when the vendor stopped accepting it", () => {
     expect(myAgentLine(claude, { kind: "claude", hint: "", since: null, state: "broken" }, true)).toBe("Anthropic stopped accepting your Claude subscription. Connect it again.");
   });

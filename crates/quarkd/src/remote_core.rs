@@ -600,6 +600,7 @@ impl Core {
         nodes: i32,
         projects: &[ProjectSummary],
         refused: &[RefusedSignIn],
+        quota: &[SignInQuota],
     ) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
@@ -622,6 +623,7 @@ impl Core {
                 "nodes": nodes,
                 "projects": projects,
                 "refused_sign_ins": refused,
+                "sign_in_quota": quota,
             }))
             .send()
             .await?
@@ -637,15 +639,16 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 let s = store.clone();
-                let (projects, refused) = tokio::task::spawn_blocking(move || {
+                let (projects, refused, quota) = tokio::task::spawn_blocking(move || {
                     (
                         project_summaries(&s).unwrap_or_default(),
                         refused_sign_ins(&s).unwrap_or_default(),
+                        sign_in_quota(&s).unwrap_or_default(),
                     )
                 })
                 .await
                 .unwrap_or_default();
-                if let Err(e) = self.heartbeat(0, &projects, &refused).await {
+                if let Err(e) = self.heartbeat(0, &projects, &refused, &quota).await {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -708,6 +711,49 @@ fn refused_of(
     out
 }
 
+/// The latest quota reading of one of the owner's own sign-ins, for Quark
+/// Cloud to show with the sign-in and share with the person's other
+/// clients.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct SignInQuota {
+    /// The sign-in's kind on Quark Cloud: `claude`, `bob` or `kiro`.
+    pub kind: &'static str,
+    pub quota: quark_systems::AccountQuota,
+}
+
+fn sign_in_quota(s: &crate::store::Store) -> anyhow::Result<Vec<SignInQuota>> {
+    Ok(quota_of(&s.account_rows()?, &s.account_quotas()?))
+}
+
+/// Readings of the owner's sign-ins that have numbers or say why not; one
+/// per kind.
+fn quota_of(
+    accounts: &[crate::store::AccountRow],
+    quotas: &std::collections::HashMap<String, quark_systems::AccountQuota>,
+) -> Vec<SignInQuota> {
+    use quark_systems::QuotaState;
+    let mut out: Vec<SignInQuota> = Vec::new();
+    for a in accounts
+        .iter()
+        .filter(|a| a.label == crate::person_agents::LABEL)
+    {
+        let (Some(kind), Some(q)) = (crate::person_agents::kind_of(&a.harness), quotas.get(&a.id))
+        else {
+            continue;
+        };
+        if !matches!(q.state, QuotaState::Known | QuotaState::Error)
+            || out.iter().any(|o| o.kind == kind)
+        {
+            continue;
+        }
+        out.push(SignInQuota {
+            kind,
+            quota: q.clone(),
+        });
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl crate::person_agents::MoveTo for Core {
     async fn move_owner_agent(
@@ -742,6 +788,32 @@ mod refused_tests {
             "account_id": account, "created_at": at, "updated_at": at,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_owners_sign_ins_report_their_quota() {
+        use quark_systems::{AccountQuota, QuotaState};
+        let accounts = [
+            account("acc_mine", "claude-code", crate::person_agents::LABEL),
+            account("acc_other", "claude-code", "Team"),
+            account("acc_kiro", "kiro", crate::person_agents::LABEL),
+        ];
+        let known = AccountQuota {
+            remaining_percent: Some(12.0),
+            ..AccountQuota::empty(QuotaState::Known, None)
+        };
+        let quotas = std::collections::HashMap::from([
+            ("acc_mine".to_string(), known.clone()),
+            ("acc_other".to_string(), known.clone()),
+            (
+                "acc_kiro".to_string(),
+                AccountQuota::empty(QuotaState::Pending, None),
+            ),
+        ]);
+        let got = super::quota_of(&accounts, &quotas);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "claude");
+        assert_eq!(got[0].quota.remaining_percent, Some(12.0));
     }
 
     #[test]

@@ -4209,6 +4209,20 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"][0]["state"], "ok", "{v}");
 
+    // His runtime reports how much of the sign-in's quota is left: Your
+    // agents shows it with the sign-in.
+    let mut b = beat(Value::Null);
+    b["sign_in_quota"] = json!([{"kind": "nope", "quota": {"state": "known"}}]);
+    let (s, _, _) = call(&r, "POST", &hb, Some(&bob_core), Some(b)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let mut b = beat(Value::Null);
+    b["sign_in_quota"] =
+        json!([{"kind": "claude", "quota": {"state": "known", "remaining_percent": 12.0}}]);
+    let (s, _, _) = call(&r, "POST", &hb, Some(&bob_core), Some(b)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["quota"]["remaining_percent"], 12.0, "{v}");
+
     // Bob leaves: his runtime is released at the edge, and its core no longer
     // offers his sign-ins.
     let (s, _, _) = call(
