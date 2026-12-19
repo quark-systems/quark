@@ -667,6 +667,14 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
                                 .unwrap_or("no team: they stay in this Project")
                         );
                     }
+                    if !notes.shared_artifacts.is_empty() {
+                        eprintln!(
+                            "{} library files more than one team lists go to {}",
+                            notes.shared_artifacts.len(),
+                            rest.as_deref()
+                                .unwrap_or("no team: they stay in this Project")
+                        );
+                    }
                     if print_spec {
                         println!("{}", serde_json::to_string_pretty(&spec)?);
                         return Ok(());

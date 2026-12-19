@@ -16,7 +16,8 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, ProjectImportReport,
-    ProjectMove, ReturnProject, ReturnReport, Task, TaskState, UnmoveProject,
+    MovedTarget, ProjectMove, ReturnProject, ReturnReport, SplitPlan, Task, TaskState,
+    UnmoveProject,
 };
 use utoipa::OpenApi;
 
@@ -27,8 +28,10 @@ const DEFAULT_WAIT: u64 = 300;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(move_project, unmove_project, return_project, get_move),
+    paths(move_project, unmove_project, return_project, get_move, split_plan),
     components(schemas(
+        SplitPlan,
+        MovedTarget,
         MoveProject,
         UnmoveProject,
         ReturnProject,
@@ -40,8 +43,76 @@ const DEFAULT_WAIT: u64 = 300;
 pub struct Api;
 
 pub fn router() -> axum::Router<AppState> {
-    axum::Router::new().route("/v1/projects/{id}/move", axum::routing::get(get_move))
+    axum::Router::new()
+        .route("/v1/projects/{id}/move", axum::routing::get(get_move))
+        .route("/v1/projects/{id}/split-plan", axum::routing::get(split_plan))
 }
+
+/// Where a Project's coordinator keeps a split plan: `export/` in its
+/// workspace, with one `teams/<team>/` folder per new Project.
+pub const PLAN_DIR: &str = "export";
+
+#[derive(Debug, Default, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SplitPlanQuery {
+    /// The program office: one more Project, of this name, that takes
+    /// everything no team takes and that the teams belong to. Default
+    /// `Program office`; empty for none.
+    pub rest: Option<String>,
+}
+
+/// The Project's split plan, as the split a move takes.
+///
+/// Reads `export/teams/<team>/` in the Project's workspace (see `quarkd
+/// export --split`). 404 when there is no plan.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/split-plan",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id"), SplitPlanQuery),
+    responses(
+        (status = 200, body = SplitPlan),
+        (status = 400, body = ErrorBody, description = "The plan is there but cannot be read"),
+        (status = 404, body = ErrorBody, description = "No Project, or no plan")
+    )
+)]
+pub async fn split_plan(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<SplitPlanQuery>,
+) -> Result<Json<SplitPlan>, ApiError> {
+    let project = db(&state, move |s| s.get_project(&id)).await?;
+    let Some(dir) = project
+        .workspace_path
+        .as_deref()
+        .map(|w| std::path::Path::new(w).join(PLAN_DIR))
+        .filter(|d| d.join("teams").is_dir())
+    else {
+        return Err(ApiError::not_found());
+    };
+    let rest = match q.rest {
+        Some(r) if r.trim().is_empty() => None,
+        Some(r) => Some(r.trim().to_string()),
+        None => Some(OFFICE.to_string()),
+    };
+    let read_dir = dir.clone();
+    let (spec, notes) = tokio::task::spawn_blocking(move || {
+        crate::split_plan::read(&read_dir, rest.as_deref())
+    })
+    .await
+    .map_err(internal)?
+    .map_err(|e| ApiError::invalid(e.to_string()))?;
+    Ok(Json(SplitPlan {
+        dir: dir.to_string_lossy().into_owned(),
+        spec,
+        shared_memories: notes.shared_memories.len(),
+        shared_artifacts: notes.shared_artifacts.len(),
+        lenient: notes.lenient,
+    }))
+}
+
+/// The default name of the Project a split's teams belong to.
+pub const OFFICE: &str = "Program office";
 
 /// The Project's latest move.
 #[utoipa::path(
@@ -66,8 +137,10 @@ pub async fn get_move(
 /// Refused while workers are still at work (they must reach review or be
 /// cancelled first) or when preflight blocks the export. Sends the bundle
 /// to `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.
-/// When the target reports the Project imported, the Project here is
-/// frozen and the move recorded; when the target is still setting it up,
+/// With `split` the Project moves as several (teams and their program
+/// office, say): the split bundle goes to `to`'s `/v1/imports/project`.
+/// When the target reports every Project imported, the Project here is
+/// frozen and the move recorded; when the target is still setting one up,
 /// nothing here changes and moving again finishes it.
 #[utoipa::path(
     post,
@@ -125,7 +198,10 @@ pub async fn move_project(
         beads: &state.beads,
         home: &state.layout.home,
     };
-    let manifest = project_export::export(&src, &project, root.path()).await?;
+    let manifest = match &input.split {
+        Some(spec) => project_export::export_split(&src, &project, spec, root.path()).await?,
+        None => project_export::export(&src, &project, root.path()).await?,
+    };
     if let Some(block) = manifest
         .checks
         .iter()
@@ -148,18 +224,25 @@ pub async fn move_project(
     .map_err(internal)??;
 
     let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
-    let url = format!("{to}/v1/projects/{id}/import?wait_secs={wait}");
+    // A split makes new Projects there, so it goes to the import of
+    // bundles; a whole Project keeps its id and goes to its own import.
+    let url = if input.split.is_some() {
+        format!("{to}/v1/imports/project?wait_secs={wait}")
+    } else {
+        format!("{to}/v1/projects/{id}/import?wait_secs={wait}")
+    };
     let file = tokio::fs::File::open(packed.path())
         .await
         .map_err(internal)?;
     let len = file.metadata().await.map_err(internal)?.len();
     let body = reqwest::Body::wrap_stream(tokio_util_stream(file));
+    let targets = manifest.targets.len().max(1) as u64;
     let res = reqwest::Client::new()
         .post(&url)
         .bearer_auth(&input.token)
         .header("content-type", "application/gzip")
         .header("content-length", len)
-        .timeout(Duration::from_secs(wait + 600))
+        .timeout(Duration::from_secs(wait * targets + 600))
         .body(body)
         .send()
         .await
@@ -177,16 +260,24 @@ pub async fn move_project(
     }
     let import: ProjectImportReport = serde_json::from_str(&text)
         .map_err(|e| bad_gateway(format!("{to} answered with no import report: {e}")))?;
-    let done = import
-        .targets
-        .first()
-        .is_some_and(|t| t.outcome == ImportOutcome::Imported);
-    if !done {
+    if !imported(&import, manifest.targets.len()) {
         return Ok(Json(MoveReport {
             import,
             moved: None,
         }));
     }
+    let made: Vec<MovedTarget> = if input.split.is_some() {
+        import
+            .targets
+            .iter()
+            .map(|t| MovedTarget {
+                project_id: t.project_id.clone(),
+                name: t.name.clone(),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     // Freeze: archived, coordinator stopped, the move recorded.
     super::lifecycle::archive(&state, &id).await?;
@@ -195,7 +286,7 @@ pub async fn move_project(
     }
     let moved = {
         let (id, to) = (id.clone(), to.clone());
-        db(&state, move |s| s.record_move(&id, &to)).await?
+        db(&state, move |s| s.record_move(&id, &to, &made)).await?
     };
     tracing::info!(project = %id, to = %to, generation = moved.generation, "Project moved");
     Ok(Json(MoveReport {
@@ -240,22 +331,30 @@ pub async fn unmove_project(
             "the Project has not moved",
         ));
     };
-    let url = format!("{}/v1/projects/{id}:archive", m.moved_to);
-    let res = reqwest::Client::new()
-        .post(&url)
-        .bearer_auth(&input.token)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(|e| bad_gateway(format!("reaching {}: {e}", m.moved_to)))?;
-    // Gone there already is as good as archived.
-    if !res.status().is_success() && res.status() != StatusCode::NOT_FOUND {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        return Err(bad_gateway(format!(
-            "{} did not archive its copy ({status}): {text}",
-            m.moved_to
-        )));
+    // A split's Projects there, or the Project's own copy.
+    let there: Vec<String> = if m.targets.is_empty() {
+        vec![id.clone()]
+    } else {
+        m.targets.iter().map(|t| t.project_id.clone()).collect()
+    };
+    for pid in &there {
+        let url = format!("{}/v1/projects/{pid}:archive", m.moved_to);
+        let res = reqwest::Client::new()
+            .post(&url)
+            .bearer_auth(&input.token)
+            .timeout(Duration::from_secs(120))
+            .send()
+            .await
+            .map_err(|e| bad_gateway(format!("reaching {}: {e}", m.moved_to)))?;
+        // Gone there already is as good as archived.
+        if !res.status().is_success() && res.status() != StatusCode::NOT_FOUND {
+            let status = res.status();
+            let text = res.text().await.unwrap_or_default();
+            return Err(bad_gateway(format!(
+                "{} did not archive {pid} ({status}): {text}",
+                m.moved_to
+            )));
+        }
     }
     let returned = {
         let id = id.clone();
@@ -290,7 +389,7 @@ pub async fn unmove_project(
     responses(
         (status = 200, body = ReturnReport),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`not_moved`, or `workers_running` at the target"),
+        (status = 409, body = ErrorBody, description = "`not_moved`, `split_move` (it moved as several Projects), or `workers_running` at the target"),
         (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed")
     )
 )]
@@ -311,6 +410,13 @@ pub async fn return_project(
             "the Project has not moved",
         ));
     };
+    if !m.targets.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "split_move",
+            "the Project moved as several Projects, so there is no one copy to bring back; undo the move instead, or move each one back on its own",
+        ));
+    }
     let there = m.moved_to.clone();
     let client = reqwest::Client::new();
     let reach = |e: reqwest::Error| bad_gateway(format!("reaching {there}: {e}"));
@@ -441,6 +547,12 @@ async fn bring_back(
 
 /// A worker still at work: it must reach review or be cancelled before
 /// its Project moves.
+/// Whether the target imported every one of the `expected` Projects.
+fn imported(r: &ProjectImportReport, expected: usize) -> bool {
+    r.targets.len() >= expected.max(1)
+        && r.targets.iter().all(|t| t.outcome == ImportOutcome::Imported)
+}
+
 fn at_work(t: &Task) -> bool {
     matches!(
         t.state,
