@@ -173,6 +173,7 @@ func TestPersonAgentEgressRules(t *testing.T) {
 		"claude": {[]string{"api.anthropic.com"}, "Authorization", "Bearer "},
 		"bob":    {[]string{"api.us-east.bob.ibm.com"}, "Authorization", "apikey "},
 		"kiro":   {kiroHosts, "Authorization", "Bearer "},
+		"codex":  {[]string{"api.openai.com"}, "Authorization", "Bearer "},
 	}
 	for _, kind := range personAgentKinds {
 		if slices.Contains(trackerKinds, kind) {

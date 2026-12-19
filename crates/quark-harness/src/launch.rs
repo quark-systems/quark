@@ -35,6 +35,12 @@ impl LaunchVars {
     /// directory as a TOML string, for a config override on the command line
     /// (Codex's `-c projects={ {cwd_toml} = … }`).
     fn value(&self, name: &str) -> Option<std::borrow::Cow<'_, str>> {
+        // `{if:NAME}`: nothing, when placeholder NAME has a value. It keeps an
+        // optional group to launches where NAME is set without putting its
+        // value on the command line (a key account's secret reference).
+        if let Some(cond) = name.strip_prefix("if:") {
+            return self.value(cond).map(|_| "".into());
+        }
         if name == "cwd_toml" {
             // A JSON string is a valid TOML basic string.
             let cwd = self.cwd.as_deref()?;
@@ -142,6 +148,50 @@ mod tests {
         let a = argv(bob, &v);
         let at = a.iter().position(|x| x == "--team-id").unwrap();
         assert_eq!(a[at + 1], "team-7");
+    }
+
+    #[test]
+    fn a_condition_keeps_a_group_without_its_value() {
+        let mut v = vars(None, None);
+        assert_eq!(v.fill("-c x=1{if:env:SECRET}"), None);
+        v.env
+            .insert("SECRET".into(), "keychain:quark/accounts/a/key".into());
+        assert_eq!(v.fill("-c x=1{if:env:SECRET}").as_deref(), Some("-c x=1"));
+        assert_eq!(
+            v.fill("p={ a = 1 }{if:env:SECRET}").as_deref(),
+            Some("p={ a = 1 }")
+        );
+    }
+
+    #[test]
+    fn a_codex_key_account_names_a_provider_that_reads_its_key() {
+        let reg = ManifestRegistry::builtin();
+        let mut v = vars(None, None);
+        v.env.insert(
+            "QUARK_SECRET_OPENAI_API_KEY".into(),
+            "keychain:quark/accounts/acc_1/key".into(),
+        );
+        let got = argv(reg.get("codex").unwrap(), &v);
+        assert!(
+            got.contains(&"model_provider=\"quark-openai-key\"".to_string()),
+            "{got:?}"
+        );
+        let provider = got
+            .iter()
+            .find(|a| a.starts_with("model_providers.quark-openai-key="))
+            .expect("the provider");
+        assert!(
+            provider.contains("env_key = \"OPENAI_API_KEY\""),
+            "{provider}"
+        );
+        // The key's reference never reaches the command line.
+        assert!(!got.iter().any(|a| a.contains("keychain:")), "{got:?}");
+        // A login account names none.
+        let plain = argv(reg.get("codex").unwrap(), &vars(None, None));
+        assert!(
+            !plain.iter().any(|a| a.contains("quark-openai-key")),
+            "{plain:?}"
+        );
     }
 
     #[test]

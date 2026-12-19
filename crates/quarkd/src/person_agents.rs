@@ -1,8 +1,8 @@
 //! The owner's own agent sign-ins on a project runtime (a Quark Cluster's
 //! core).
 //!
-//! A person saves a Claude token (`claude setup-token`), a Kiro key or an IBM
-//! Bob key once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
+//! A person saves a Claude token (`claude setup-token`), a Kiro key, an IBM
+//! Bob key or an OpenAI API key for Codex once, on Quark Cloud's You page. The Quark Cluster keeps it sealed
 //! at its edge and adds it to the requests of every runtime they own, so it
 //! never enters a runtime. The core asks Quark Cloud whose it is and which
 //! kinds they keep ([`crate::remote_core::Core::owner_agents`]) and keeps one
@@ -162,13 +162,14 @@ pub fn harness_of(kind: &str) -> Option<(&'static str, Way)> {
         "claude" => Some(("claude-code", Way::Subscription)),
         "bob" => Some(("bob", Way::ApiKey)),
         "kiro" => Some(("kiro", Way::ApiKey)),
+        "codex" => Some(("codex", Way::ApiKey)),
         _ => None,
     }
 }
 
 /// The kind of sign-in a harness uses: [`harness_of`] the other way round.
 pub fn kind_of(harness: &str) -> Option<&'static str> {
-    ["claude", "bob", "kiro"]
+    ["claude", "bob", "kiro", "codex"]
         .into_iter()
         .find(|k| harness_of(k).is_some_and(|(h, _)| h == harness))
 }
@@ -416,6 +417,7 @@ mod tests {
         );
         assert_eq!(harness_of("bob"), Some(("bob", Way::ApiKey)));
         assert_eq!(harness_of("kiro"), Some(("kiro", Way::ApiKey)));
+        assert_eq!(harness_of("codex"), Some(("codex", Way::ApiKey)));
         assert_eq!(harness_of("anthropic"), None);
     }
 
@@ -425,13 +427,13 @@ mod tests {
             id: "usr_1".into(),
             name: "Dana".into(),
         };
-        for h in ["claude-code", "bob", "kiro"] {
+        for h in ["claude-code", "bob", "kiro", "codex"] {
             assert!(kept_with(h, Some(&owner)), "{h}");
             // Off a Quark Cluster, or before Quark Cloud has said whose it is.
             assert!(!kept_with(h, None), "{h}");
         }
         // Agents Quark Cloud keeps no sign-in for stay the runtime's own.
-        assert!(!kept_with("codex", Some(&owner)));
+        assert!(!kept_with("gemini", Some(&owner)));
     }
 
     #[test]

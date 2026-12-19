@@ -1,0 +1,13 @@
+# A person's own OpenAI API key for Codex (Quark Cloud's You page) for the project runtimes they own
+# (services/workspace-gateway/person_agents.go): Codex runs with OPENAI_API_KEY set to a placeholder, through a
+# provider Quark names on its command line (quark-harness manifests/codex.toml), and atenet-egress puts the person's
+# key in Authorization on api.openai.com. github-credential-provider unseals it (cluster.go). A ChatGPT sign-in talks
+# to chatgpt.com, which this rule leaves alone.
+rules:
+- https:
+    hostnames: [api.openai.com]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/codex
