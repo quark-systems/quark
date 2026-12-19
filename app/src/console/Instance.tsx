@@ -12,7 +12,7 @@ import {
 } from "../ui";
 import { api, type HistoryWindow, type InstanceAlarm, type InstanceFleet, type InstanceHistory, type InstanceNode, type InstanceOrg } from "./api";
 import {
-  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName,
+  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, metricsNote, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName,
   runtimeWord, sortAlarms, troubled, worst, type Check,
 } from "./instanceModel";
 import { PageHead, SectionHead, Table, Td } from "./kit";
@@ -92,7 +92,7 @@ export function InstanceOverview({ link, go }: {
           <span className="font-semibold">{healthLine(fleet.alarm_counts)}</span>
           <span className="text-s text-dim">
             {fleet.cluster_reachable ? "Quark Cluster answering" : "Quark Cluster not answering"}
-            {" · "}{fleet.metrics.ok ? "Metrics from Prometheus" : "No metrics"}
+            {" · "}{fleet.metrics.ok ? "Metrics from Prometheus" : fleet.metrics.set_up === false ? "Monitoring not set up" : "No metrics"}
           </span>
         </span>
         {w !== "ok" && <a {...link("instance-alarms")} className={buttonClass("secondary")}>See alarms</a>}
@@ -186,7 +186,7 @@ function NodesTable({ fleet, open }: { fleet: InstanceFleet; open: (n: string) =
   return (
     <Table label="Nodes" testid="instance-nodes" head={[{ label: "Node" }, { label: "State" }, { label: "CPU" }, { label: "Memory" }, { label: "Disk" }, { label: "Holds" }]}
       empty={fleet.nodes.length === 0 ? <EmptyState title={fleet.metrics.ok ? "No nodes" : "No metrics"}>
-        {fleet.metrics.ok ? "When every runtime sleeps the cluster may scale to none." : fleet.metrics.problem ?? "The Quark Cluster's metrics didn't answer."}</EmptyState> : undefined}>
+        {fleet.metrics.ok ? "When every runtime sleeps the cluster may scale to none." : metricsNote(fleet)}</EmptyState> : undefined}>
       {fleet.nodes.map((n) => {
         const s = nodeWord(n, th.crit);
         return (
@@ -424,7 +424,7 @@ function FleetByNode({ fleet, open }: { fleet: InstanceFleet; open: (n: string) 
   const th = fleet.thresholds;
   const present = new Set(fleet.nodes.flatMap((n) => n.by_org.filter((b) => b.memory_bytes > 0).map((b) => b.org)));
   if (!fleet.nodes.length) {
-    return <EmptyState title={fleet.metrics.ok ? "No nodes" : "No metrics"}>{fleet.metrics.ok ? "When every runtime sleeps the cluster may scale to none." : fleet.metrics.problem ?? ""}</EmptyState>;
+    return <EmptyState title={fleet.metrics.ok ? "No nodes" : "No metrics"}>{fleet.metrics.ok ? "When every runtime sleeps the cluster may scale to none." : metricsNote(fleet)}</EmptyState>;
   }
   return (
     <div className="flex flex-col gap-3">

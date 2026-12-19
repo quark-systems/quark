@@ -104,6 +104,9 @@ pub struct Seen {
     pub cluster_reachable: bool,
     /// Why the metrics are missing; `None` when they came.
     pub metrics_problem: Option<String>,
+    /// The Quark Cluster has no metrics to give (no Prometheus set up): a
+    /// fact about the deployment, shown as a note, never an alarm.
+    pub metrics_not_set_up: bool,
     pub nodes: Vec<NodeSeen>,
     pub unschedulable: f64,
     /// When each alarm was first seen, from earlier calls.
@@ -176,12 +179,13 @@ pub fn alarms(seen: &Seen) -> Vec<Alarm> {
         }
     };
 
-    // The platform's own trouble: only the instance admin can fix it.
-    if let Some(p) = &seen.metrics_problem {
+    // The platform's own trouble: only the instance admin can fix it. Metrics
+    // that were never set up aren't trouble, and missing numbers stop no work.
+    if let (Some(p), false) = (&seen.metrics_problem, seen.metrics_not_set_up) {
         out.push(plain(
             "metrics",
             "prometheus",
-            "needs",
+            "warn",
             Alarm {
                 title: "Fleet numbers are missing: the Quark Cluster's metrics didn't answer"
                     .into(),
@@ -421,6 +425,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
     let mut reachable = true;
     let mut metrics: Value = Value::Null;
     let mut metrics_problem = None;
+    let mut metrics_not_set_up = false;
     if let Some(clusters) = app.clusters.clone() {
         let mut asks = tokio::task::JoinSet::new();
         let active: Vec<String> = runtimes
@@ -474,6 +479,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
         match fleet {
             Ok((200, v)) => metrics = v,
             Ok((503, v)) => {
+                metrics_not_set_up = v["error"]["code"] == "no_metrics";
                 metrics_problem = Some(
                     v["error"]["message"]
                         .as_str()
@@ -486,6 +492,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
         }
     } else {
         metrics_problem = Some("this Quark Cloud has no Quark Cluster".into());
+        metrics_not_set_up = true;
     }
 
     // Nodes, with each org's share of their memory.
@@ -587,6 +594,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
         cluster: cluster.clone(),
         cluster_reachable: reachable,
         metrics_problem: metrics_problem.clone(),
+        metrics_not_set_up,
         nodes: nodes_seen,
         unschedulable: num(&metrics["unschedulable"]).unwrap_or(0.0),
         first_seen: HashMap::new(),
@@ -686,7 +694,7 @@ async fn gather(app: &App) -> ApiResult<Value> {
     Ok(json!({
         "host": host,
         "at": rfc(OffsetDateTime::now_utc()),
-        "metrics": {"ok": have, "problem": metrics_problem,
+        "metrics": {"ok": have, "problem": metrics_problem, "set_up": !metrics_not_set_up,
                     "problems": metrics["problems"].as_array().cloned().unwrap_or_default()},
         "cluster_reachable": reachable,
         "totals": {
@@ -935,15 +943,23 @@ mod tests {
         let mut s = base();
         s.runtimes = vec![runtime("dp_1", "active")];
         s.cluster_reachable = false;
-        s.metrics_problem = Some("Prometheus is not set up".into());
+        s.metrics_problem = Some("Prometheus timed out".into());
         let ids: Vec<(String, String)> = alarms(&s).into_iter().map(|a| (a.id, a.state)).collect();
         assert_eq!(
             ids,
             vec![
-                ("metrics:prometheus".into(), "needs".into()),
+                ("metrics:prometheus".into(), "warn".into()),
                 ("cluster:unreachable".into(), "needs".into()),
             ]
         );
+    }
+
+    #[test]
+    fn metrics_never_set_up_raise_no_alarm() {
+        let mut s = base();
+        s.metrics_problem = Some("Prometheus is not set up (PROMETHEUS_URL)".into());
+        s.metrics_not_set_up = true;
+        assert!(alarms(&s).is_empty());
     }
 
     #[test]
