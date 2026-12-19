@@ -37,7 +37,7 @@ mod supervisor;
 pub use events::{Assignment, Cause, SupervisorEvent};
 pub use fleet::{Fleet, Generation, Parked, Steer, SteerStatus, Unhealthy, Worker};
 pub use hosts::{HostPlace, WorkerHosts};
-pub use launch::WorkerUrls;
+pub use launch::{DeploymentEnv, WorkerUrls};
 pub use ready::dialog_key;
 pub use secrets::Secrets;
 pub use stall::WAKE_GAP;

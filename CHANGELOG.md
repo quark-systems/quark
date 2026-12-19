@@ -58,6 +58,16 @@ page lists every merged pull request.
   with a plain-words problem list. The status bar shows its light and opens the list; a banner shows while new
   workers can't start, something waits on you, or Quark is repairing a host. The coordinator gets a `system_health`
   tool, and `start_task` says when the Project's health is not ok.
+- Agent sidecar on Quark Clusters: a deployment can run a daemon of its own beside the agents in every Cluster actor.
+  Quark Cloud deployed with `QUARK_CONTROL_AGENT_SIDECAR_CONFIG` (its settings) and optionally
+  `QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV` (every agent's variables) serves them to Clusters' cores at
+  `GET /v1/data-planes/{dp}/agent-sidecar` with the runtime owner's ids. The core writes
+  `/tmp/quark-agent-sidecar/config.env` on itself and on every worker host, with each actor's own
+  `AGENT_SIDECAR_RUNTIME_ID` (the same across cold boots), keeps it current, writes it again after a cold boot, and
+  gives every worker and coordinator it starts the variables. On EKS, `scripts/eks.py` reads the
+  instance's `agent-sidecar.env` (beside the binary's install keys) and secrets in Secrets Manager
+  (`agent-sidecar-secrets`). Unset, nothing changes.
+  See [Agent sidecar](docs/configuration/agent-sidecar.md).
 - Quark Cloud admins choose how runtimes move to a new release on the console's Updates page: by hand, while each
   runtime sleeps (it wakes on the newest release, nothing running stops), or in a weekly window set in their own time.
   `GET|PUT /v1/orgs/{org}/updates`; quark-control upgrades due runtimes every five minutes.

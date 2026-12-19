@@ -138,6 +138,10 @@ choice:
 - **Telemetry.** A remote host has no sampler of its own: quarkd probes it
   over `Exec` every minute (`quark_runtime::probe` plus `df`/`free`). A host
   with no fresh sample is judged by worker count alone, as today.
+- **Agent sidecar.** On a Quark Cluster whose deployment runs an agent
+  sidecar, each worker host gets the sidecar's settings file over its relay
+  when it connects and after every ask of Quark Cloud, before any worker is
+  placed there ([Agent sidecar](../configuration/agent-sidecar.md)).
 - **Hosted machines on demand.** When no host has room and a backend can
   make more, dispatch asks the backend for a machine (6.4). The PoC uses a
   fixed set of boxd machines.

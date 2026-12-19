@@ -4598,6 +4598,126 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
     );
 }
 
+#[tokio::test]
+async fn a_clusters_core_gets_the_deployments_agent_sidecar_and_no_other_core_does() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    use quark_control::agent_sidecar::{AGENT_ENV_VAR, CONFIG_VAR};
+    // No other test reads these.
+    std::env::remove_var(CONFIG_VAR);
+    std::env::remove_var(AGENT_ENV_VAR);
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        sign_in: Default::default(),
+    }));
+    let me = sign_in(&r, &person()).await;
+    let at = me["access_token"].as_str().unwrap();
+    let (_, o, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Sidecar"})),
+    )
+    .await;
+    let org = o["id"].as_str().unwrap().to_string();
+    // A data plane's core, registered, and a token it signed.
+    let core = async |region: &str| {
+        let (s, made, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/orgs/{org}/data-planes"),
+            Some(at),
+            Some(json!({"name": region, "region": region})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::CREATED, "{made}");
+        let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+        let code = match made["registration_code"].as_str() {
+            Some(c) => c.to_string(),
+            None => code_for(&cluster, &dp).await,
+        };
+        let key = KeyPair::generate().unwrap();
+        let (s, v, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/data-planes/{dp}/register"),
+            None,
+            Some(json!({"code": code, "jwk": key.public(), "address": "https://core.test/sc", "version": "0.5.0"})),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        let token = Issuer::new(v["core_issuer"].as_str().unwrap(), key)
+            .core(
+                &dp,
+                URL,
+                &org,
+                Duration::from_secs(300),
+                OffsetDateTime::now_utc(),
+            )
+            .unwrap();
+        (dp, token)
+    };
+    let (dp, ct) = core("cluster").await;
+    let (other, ot) = core("us-west-2").await;
+    let path = format!("/v1/data-planes/{dp}/agent-sidecar");
+
+    // Deployed without one: the Cluster is told off, nothing else.
+    let (s, v, _) = call(&r, "GET", &path, Some(&ct), None).await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"enabled": false})));
+
+    std::env::set_var(
+        CONFIG_VAR,
+        r#"{"AGENT_SIDECAR_SETUP_COMMAND": "sidecar setup", "AGENT_SIDECAR_URL": "https://sidecar.example"}"#,
+    );
+    std::env::set_var(AGENT_ENV_VAR, r#"{"SIDECAR_URL": "http://127.0.0.1:4141"}"#);
+    let (s, v, _) = call(&r, "GET", &path, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({
+            "enabled": true,
+            "config": {"AGENT_SIDECAR_SETUP_COMMAND": "sidecar setup", "AGENT_SIDECAR_URL": "https://sidecar.example"},
+            "agent_env": {"SIDECAR_URL": "http://127.0.0.1:4141"},
+            "user_id": me["user"]["id"],
+            "org_id": org,
+        })
+    );
+
+    // Only that core asks: not a person, not another data plane's core,
+    // and a data plane that isn't a Quark Cluster runs no sidecar.
+    let (s, _, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(&r, "GET", &path, Some(&ot), None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{other}/agent-sidecar"),
+        Some(&ot),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    std::env::remove_var(CONFIG_VAR);
+    std::env::remove_var(AGENT_ENV_VAR);
+}
+
 /// GitHub logins as `user<n>` map to ids `<n>`; anything else is no one.
 struct FakeLookup;
 

@@ -268,7 +268,12 @@ impl ProjectSetup {
         }
         // A first run in a new workspace would open on Claude Code's trust
         // question, where Enter means "No, exit".
-        let mut env = launch_env(manifest, account_env, &ws.project_id);
+        let mut env = launch_env(
+            manifest,
+            account_env,
+            &crate::agent_sidecar::deployment_env().get(),
+            &ws.project_id,
+        );
         if wiring == Wiring::Antigravity {
             // Tells this start from the last in the hooks' calls.
             let nanos = std::time::SystemTime::now()
@@ -571,12 +576,17 @@ fn launch_model(m: &HarnessManifest, agent: &AgentConfig) -> Option<String> {
     }
 }
 
+/// The coordinator's environment: the harness's own, the deployment's
+/// ([`crate::agent_sidecar`]), then the account's, and its Project, each over
+/// the one before, as a worker's (`quark_supervisor::launch::plan`).
 fn launch_env(
     m: &HarnessManifest,
     account_env: &[(String, String)],
+    deployment_env: &BTreeMap<String, String>,
     project: &str,
 ) -> Vec<(String, String)> {
     let mut env: BTreeMap<String, String> = m.launch.env.clone();
+    env.extend(deployment_env.clone());
     env.extend(account_env.iter().cloned());
     env.insert(PROJECT_ENV.into(), project.into());
     env.into_iter().collect()
@@ -1080,9 +1090,30 @@ mod tests {
         )
         .is_err());
 
-        let env = launch_env(m, &[("CLAUDE_CONFIG_DIR".into(), "/a".into())], "p1");
+        let account = [("CLAUDE_CONFIG_DIR".into(), "/a".into())];
+        let env = launch_env(m, &account, &BTreeMap::new(), "p1");
         assert!(env.contains(&("CLAUDE_CONFIG_DIR".into(), "/a".into())));
         assert!(env.contains(&(PROJECT_ENV.into(), "p1".into())));
+        // The deployment's variables reach the coordinator, under its
+        // account's and its Project; none set changes nothing.
+        let deployment = BTreeMap::from([
+            (
+                "SIDECAR_URL".to_string(),
+                "http://127.0.0.1:4141".to_string(),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), "/deploy".to_string()),
+            (PROJECT_ENV.to_string(), "other".to_string()),
+        ]);
+        let with = launch_env(m, &account, &deployment, "p1");
+        assert!(with.contains(&("SIDECAR_URL".into(), "http://127.0.0.1:4141".into())));
+        assert!(with.contains(&("CLAUDE_CONFIG_DIR".into(), "/a".into())));
+        assert!(with.contains(&(PROJECT_ENV.into(), "p1".into())));
+        assert_eq!(
+            with.into_iter()
+                .filter(|(k, _)| k != "SIDECAR_URL")
+                .collect::<Vec<_>>(),
+            env
+        );
 
         let cut = fit("é".repeat(100), 60);
         assert!(cut.len() <= 60 && cut.ends_with("fit.)\n"));

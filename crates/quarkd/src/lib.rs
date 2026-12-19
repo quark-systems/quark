@@ -8,6 +8,7 @@ pub mod account_change;
 pub mod accounts;
 pub mod activity;
 pub mod agent_policies;
+pub mod agent_sidecar;
 pub mod ai_spans;
 pub mod api;
 pub mod artifacts;
@@ -309,6 +310,23 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         },
         None => None,
     };
+    // A Quark Cluster's agent sidecar: its settings in every actor, and the
+    // variables every agent starts with. Asked for before worker hosts
+    // connect and coordinators are recovered, so agents started after a cold
+    // boot have them.
+    let agent_sidecar = match (&config.remote, &core) {
+        (Some(r), Some((c, _))) => {
+            let s = Arc::new(agent_sidecar::AgentSidecar::new(
+                c.clone(),
+                &r.data_plane,
+                std::path::PathBuf::from(agent_sidecar::DIR),
+                agent_sidecar::deployment_env(),
+            ));
+            s.first().await;
+            Some(s)
+        }
+        _ => None,
+    };
     // Workers may also run on the hosts in `<home>/hosts.yaml`.
     let worker_hosts = match (&native, &dispatch) {
         (Some(n), Some(d)) => {
@@ -347,6 +365,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                     }),
                     _ => None,
                 },
+                agent_sidecar: agent_sidecar.clone(),
             };
             match worker_hosts::WorkerHosts::start(&config.home, wiring).await {
                 Ok(w) => Some(w),
@@ -744,6 +763,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             state.accounts.clone(),
             quark_harness::consents::path(&state.layout.home),
         ));
+        if let Some(s) = &agent_sidecar {
+            remote_tasks.push(s.clone().spawn(native.as_ref().map(|n| n.places.clone())));
+        }
         if hosted {
             hosted_core_app = Some(public);
         } else {

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Arc, RwLock};
 
 use quark_core::harness::HarnessManifest;
 use quark_core::{CoreError, ProjectId, Result, TaskId};
@@ -64,6 +65,25 @@ impl WorkerUrls {
     }
 }
 
+/// Variables the deployment gives every agent, such as where its agent
+/// sidecar listens (quarkd's `agent_sidecar`). Shared: whoever keeps them
+/// current sets them, and every launch from then on reads them. Empty, as it
+/// starts, changes no launch.
+#[derive(Debug, Clone, Default)]
+pub struct DeploymentEnv(Arc<RwLock<BTreeMap<String, String>>>);
+
+impl DeploymentEnv {
+    /// The variables now.
+    pub fn get(&self) -> BTreeMap<String, String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replace them, for launches from now on.
+    pub fn set(&self, env: BTreeMap<String, String>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = env;
+    }
+}
+
 /// Everything about one generation's launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -95,6 +115,9 @@ pub struct Inputs<'a> {
     /// Steering messages its predecessors never received.
     pub steers: &'a [Steer],
     pub extra_env: &'a BTreeMap<String, String>,
+    /// The deployment's variables ([`DeploymentEnv`]): over the harness's
+    /// own, under the worker's (`extra_env`) and Quark's.
+    pub deployment_env: &'a BTreeMap<String, String>,
     pub urls: Option<&'a WorkerUrls>,
     /// Continue the agent's latest conversation in the worktree (the
     /// manifest's `launch.resume` or `launch.resume_argv`), which already
@@ -136,6 +159,9 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
     };
     let on_argv = m.launch.prompt_via == "argv";
     let mut env = m.launch.env.clone();
+    // The deployment's never replace what Quark sets for this worker: its
+    // account, its Project's credentials, its way back to Quark.
+    env.extend(i.deployment_env.clone());
     env.extend(i.extra_env.clone());
     // Before the placeholders are filled: a manifest can hand the worker's
     // MCP endpoint to its agent (`{env:QUARK_MCP_URL}`).
@@ -291,10 +317,13 @@ mod tests {
             note: None,
             steers,
             extra_env: env,
+            deployment_env: &NO_ENV,
             urls,
             resume: false,
         }
     }
+
+    static NO_ENV: BTreeMap<String, String> = BTreeMap::new();
 
     #[test]
     fn argv_harness_gets_brief_on_command_line() {
@@ -345,6 +374,45 @@ mod tests {
         // Without worker routes there is no server to name.
         let p = plan(&inputs(&ids, m, &[], &env, None)).unwrap();
         assert!(!p.argv.iter().any(|a| a == "--mcp-config"));
+    }
+
+    #[test]
+    fn the_deployments_variables_reach_every_worker_under_its_own() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let m = reg.get("claude-code").unwrap();
+        let env = BTreeMap::from([("CLAUDE_CONFIG_DIR".to_string(), "/a".to_string())]);
+        let urls = WorkerUrls {
+            base: "http://127.0.0.1:7777/v1/worker".into(),
+        };
+        // None set: the same launch as ever.
+        let before = plan(&inputs(&ids, m, &[], &env, Some(&urls))).unwrap();
+        let empty = DeploymentEnv::default();
+        let none = empty.get();
+        let mut i = inputs(&ids, m, &[], &env, Some(&urls));
+        i.deployment_env = &none;
+        assert_eq!(plan(&i).unwrap(), before);
+
+        // Whoever keeps them current holds a clone of the handle.
+        let shared = DeploymentEnv::default();
+        shared.clone().set(BTreeMap::from([
+            (
+                "SIDECAR_URL".to_string(),
+                "http://127.0.0.1:4141".to_string(),
+            ),
+            ("CLAUDE_CONFIG_DIR".to_string(), "/deploy".to_string()),
+            (env::MCP_URL.to_string(), "http://elsewhere".to_string()),
+            (env::TASK.to_string(), "other".to_string()),
+        ]));
+        let deployment = shared.get();
+        i.deployment_env = &deployment;
+        let p = plan(&i).unwrap();
+        assert_eq!(p.env["SIDECAR_URL"], "http://127.0.0.1:4141");
+        // The worker's account and Quark's own variables win.
+        assert_eq!(p.env["CLAUDE_CONFIG_DIR"], "/a");
+        assert_eq!(p.env[env::MCP_URL], before.env[env::MCP_URL]);
+        assert_eq!(p.env[env::TASK], "t1");
+        assert_eq!(p.argv, before.argv);
     }
 
     #[test]

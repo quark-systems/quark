@@ -1265,6 +1265,26 @@ impl Core {
         Ok(Some(res.error_for_status()?.json().await?))
     }
 
+    /// The deployment's agent sidecar settings for this runtime
+    /// ([`crate::agent_sidecar`]); `None` where it runs none: not a Quark
+    /// Cluster, or an older Quark Cloud.
+    pub async fn agent_sidecar(&self) -> anyhow::Result<Option<crate::agent_sidecar::Answer>> {
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/agent-sidecar",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(res.error_for_status()?.json().await?))
+    }
+
     fn machines_url(&self, rest: &str) -> String {
         format!(
             "{}/v1/data-planes/{}/machines{rest}",
