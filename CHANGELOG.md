@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Program office coordinators: `send_to_team` messages a team's coordinator, `handoff` files an issue in a team's
+  tracker and tells its coordinator, `group` rolls up each team's work and open decisions, and `group_memory` reads
+  the group's memory (quark#614).
 - Team coordinators in a group: `group` shows the parent, the teams beside it and the parent's open decisions and
   library; `read_artifact` reads the parent's artifacts; `ask_user` with `parent` asks in the parent and the answer
   wakes both coordinators; `report_status` leaves the parent's coordinator a note (quark#614).

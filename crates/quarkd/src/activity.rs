@@ -508,6 +508,9 @@ impl Fold {
                     "side_chat_status" => "Reported back to a side chat".to_string(),
                     "group" => "Looked at its group".to_string(),
                     "report_status" => "Reported to the program office".to_string(),
+                    "group_memory" => "Read the group's memory".to_string(),
+                    "send_to_team" => "Messaged a team".to_string(),
+                    "handoff" => "Handed work to a team".to_string(),
                     _ => return vec![],
                 };
                 vec![(

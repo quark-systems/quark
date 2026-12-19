@@ -304,6 +304,28 @@ pub enum ToolCall {
     Group {},
     /// Tell the parent Project's coordinator how this team stands.
     ReportStatus { text: String },
+    /// The group's memory: the parent Project's memories, which every
+    /// team reads. One in full by `key`, else all of them.
+    GroupMemory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// A parent's message to one of its teams' coordinators.
+    SendToTeam { team: String, text: String },
+    /// A parent hands work to a team: files an issue in the team's
+    /// tracker and tells its coordinator.
+    Handoff {
+        team: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        issue_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    },
 }
 
 impl ToolCall {
@@ -343,6 +365,9 @@ impl ToolCall {
             ToolCall::SideChatStatus { .. } => "side_chat_status",
             ToolCall::Group {} => "group",
             ToolCall::ReportStatus { .. } => "report_status",
+            ToolCall::GroupMemory { .. } => "group_memory",
+            ToolCall::SendToTeam { .. } => "send_to_team",
+            ToolCall::Handoff { .. } => "handoff",
         }
     }
 
@@ -363,6 +388,7 @@ impl ToolCall {
                 | ToolCall::Issues { .. }
                 | ToolCall::Issue { .. }
                 | ToolCall::Group {}
+                | ToolCall::GroupMemory { .. }
         )
     }
 
@@ -691,6 +717,21 @@ impl ToolCall {
             }
             ToolCall::Group {} => Ok(()),
             ToolCall::ReportStatus { text } => blank("text", text),
+            ToolCall::GroupMemory { .. } => Ok(()),
+            ToolCall::SendToTeam { team, text } => {
+                blank("team", team)?;
+                blank("text", text)
+            }
+            ToolCall::Handoff {
+                team,
+                title,
+                priority,
+                ..
+            } => {
+                blank("team", team)?;
+                blank("title", title)?;
+                priority_ok(*priority)
+            }
         }
     }
 }
@@ -1136,6 +1177,34 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(json!({"text": text("The status, a few lines.")}), &["text"]),
         },
         ToolSpec {
+            name: "group_memory",
+            description: "The group's memory: what the parent Project (the program office) remembers, which every team in the group reads and follows. Without `key`, one line per memory; with `key`, that memory in full. A program office changes it with `remember`, `revise_memory` and `forget_memory` like any memory.",
+            input_schema: object(json!({"key": text("A memory's key, to read it in full.")}), &[]),
+        },
+        ToolSpec {
+            name: "send_to_team",
+            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It arrives as a note in that coordinator's inbox.",
+            input_schema: object(
+                json!({"team": text("The team Project's id or name."), "text": text("The message.")}),
+                &["team", "text"],
+            ),
+        },
+        ToolSpec {
+            name: "handoff",
+            description: "For a program office: hand work to one of your teams. Files the issue in that team's tracker, recorded as yours, and tells its coordinator. Make the description self-contained: the team does not see your conversation.",
+            input_schema: object(
+                json!({
+                    "team": text("The team Project's id or name."),
+                    "title": text("A short title."),
+                    "description": text("What to do and why, self-contained."),
+                    "type": {"type": "string", "description": "bug, feature, task, epic or chore."},
+                    "priority": {"type": "integer", "description": "0 (highest) to 4."},
+                    "labels": {"type": "array", "items": text("A label.")}
+                }),
+                &["team", "title", "description"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -1229,6 +1298,11 @@ mod tests {
             "side_chat_status" => json!({"id": "sc_1", "text": "Started a worker"}),
             "group" => json!({}),
             "report_status" => json!({"text": "Writer spike landed; candidate writer next."}),
+            "group_memory" => json!({"key": "branch-naming"}),
+            "send_to_team" => json!({"team": "Tempo Engine", "text": "The gateway is yours."}),
+            "handoff" => {
+                json!({"team": "prj_1", "title": "Own the gateway routes", "description": "Per D-3.", "type": "task", "priority": 1, "labels": ["gateway"]})
+            }
             "issues" => json!({"filter": "blocked", "q": "login"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {

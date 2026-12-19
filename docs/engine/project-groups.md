@@ -41,10 +41,14 @@ memories that more than one team lists: group memory lives in the parent.
   a decided note (`api/routes.rs`).
 - `report_status` leaves a note in the parent coordinator's inbox.
 
-## Next
-
-- Parent tools: `send_to_child`, `handoff` (file an issue in a team) and
-  `push_memory` (group memory every team reads).
+- `group_memory` lists the parent's Beads memories, or shows one by key.
+  Group memory is the parent's own memory: a program office changes it
+  with `remember`, `revise_memory` and `forget_memory`, reviewed by the
+  person as usual, so no separate push is needed.
+- For a program office, `group` lists each team with its tasks under way
+  and open decisions. `send_to_team` leaves a note in a team coordinator's
+  inbox. `handoff` files an issue in the team's tracker, recorded as the
+  office coordinator's, and tells the team's coordinator.
 - Briefs: a child's coordinator and workers get the parent's charter and
   group memory.
 - App: the parent's Overview lists its teams, and Project Settings sets the
