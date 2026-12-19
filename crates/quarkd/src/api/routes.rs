@@ -252,7 +252,7 @@ const OWNER_VERBS: [&str; 5] = ["move", "unmove", "return", "archive", "unarchiv
 
 /// Refuses a signed-in caller who neither owns Project `id` nor is an
 /// admin. Without a token (the Local quarkd) everyone may.
-async fn owner_or_admin(
+pub(super) async fn owner_or_admin(
     state: &AppState,
     claims: Option<&quark_auth::Claims>,
     id: &str,

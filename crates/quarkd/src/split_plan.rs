@@ -90,7 +90,13 @@ pub fn read(dir: &Path, rest: Option<&str>) -> Result<(SplitSpec, PlanNotes), Pl
             ..Default::default()
         });
     }
-    Ok((SplitSpec { targets }, notes))
+    Ok((
+        SplitSpec {
+            targets,
+            parent: rest.map(str::to_string),
+        },
+        notes,
+    ))
 }
 
 fn team_target(team: &Path) -> Result<(SplitTarget, bool), PlanError> {
@@ -337,6 +343,7 @@ mod tests {
         let w = &spec.targets[1];
         assert_eq!((w.name.as_str(), w.repos.clone()), ("Writes", None));
         assert!(w.memories.is_empty() && w.instructions.is_none());
+        assert_eq!(spec.parent.as_deref(), Some("Program office"));
         let rest = &spec.targets[2];
         assert!(rest.rest);
         assert_eq!(rest.memories, vec!["naming"]);

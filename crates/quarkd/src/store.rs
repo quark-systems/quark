@@ -367,6 +367,75 @@ impl Store {
 
     /// Archives the Project, or brings it back with `archived` false.
     /// Repeating either is a no-op that still returns the Project.
+    /// Sets or clears Project `id`'s parent (quark#614). One level only: a
+    /// parent may not have a parent, and a Project with children may not
+    /// get one. Emits `project.updated`.
+    pub fn set_project_parent(&self, id: &str, parent: Option<&str>) -> Result<Project> {
+        self.write(|tx, events| {
+            let mut project = get_project(tx, id)?;
+            if project.parent_id.as_deref() == parent {
+                return Ok(project);
+            }
+            if let Some(pid) = parent {
+                if pid == id {
+                    return Err(StoreError::Conflict(
+                        "a Project cannot be its own parent".into(),
+                    ));
+                }
+                let p = get_project(tx, pid).map_err(|e| match e {
+                    StoreError::NotFound => {
+                        StoreError::Invalid(format!("there is no Project {pid}"))
+                    }
+                    e => e,
+                })?;
+                if p.parent_id.is_some() {
+                    return Err(StoreError::Conflict(format!(
+                        "{} already belongs to another Project; parents are one level deep",
+                        p.name
+                    )));
+                }
+                let children: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM projects WHERE parent_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if children > 0 {
+                    return Err(StoreError::Conflict(format!(
+                        "{} has its own Projects; parents are one level deep",
+                        project.name
+                    )));
+                }
+            }
+            project.parent_id = parent.map(str::to_string);
+            project.updated_at = now_rfc3339();
+            tx.execute(
+                "UPDATE projects SET parent_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![project.id, project.parent_id, project.updated_at],
+            )?;
+            append_event(
+                tx,
+                events,
+                Some(&project.id),
+                EventType::ProjectUpdated,
+                serde_json::to_value(&project)?,
+            )?;
+            Ok(project)
+        })
+    }
+
+    /// The Projects whose parent is `id`, oldest first.
+    pub fn project_children(&self, id: &str) -> Result<Vec<Project>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "{PROJECT_SELECT} WHERE parent_id = ?1 ORDER BY created_at, id"
+            ))?;
+            let rows = stmt
+                .query_map([id], project_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn set_project_archived(&self, id: &str, archived: bool) -> Result<Project> {
         self.write(|tx, events| {
             let mut project = get_project(tx, id)?;
@@ -401,6 +470,10 @@ impl Store {
             tx.execute("DELETE FROM dispatch_records WHERE project_id = ?1", [id])?;
             tx.execute("DELETE FROM adapter_calls WHERE project_id = ?1", [id])?;
             tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.execute(
+                "UPDATE projects SET parent_id = NULL WHERE parent_id = ?1",
+                [id],
+            )?;
             append_event(
                 tx,
                 events,
@@ -463,6 +536,7 @@ impl Store {
                 hidden: false,
                 icon: None,
                 icon_color: None,
+                parent_id: None,
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -2161,8 +2235,8 @@ pub fn valid_project_id(id: &str) -> bool {
 
 const PROJECT_SELECT: &str = "SELECT id, name, goal, workspace_path, created_at, updated_at, \
                               status, status_detail, spec, project_repo_path, \
-                              standing_approval, archived_at, hidden, icon, icon_color \
-                              FROM projects";
+                              standing_approval, archived_at, hidden, icon, icon_color, \
+                              parent_id FROM projects";
 
 /// The creation inputs kept with a Project row.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -2243,6 +2317,7 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         hidden: r.get(12)?,
         icon: r.get(13)?,
         icon_color: r.get(14)?,
+        parent_id: r.get(15)?,
     })
 }
 

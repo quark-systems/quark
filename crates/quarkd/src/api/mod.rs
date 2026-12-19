@@ -35,6 +35,7 @@ mod preferences;
 mod project_export;
 mod project_import;
 mod project_move;
+mod project_parents;
 mod project_repos;
 pub mod pull_requests;
 mod repositories;
@@ -146,6 +147,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_move::router,
         openapi: <project_move::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_parents::router,
+        openapi: <project_parents::Api as OpenApi>::openapi,
     },
     Module {
         router: pull_requests::router,

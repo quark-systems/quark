@@ -190,6 +190,9 @@ pub(crate) async fn import_bundle(
         targets.push(target(state, q, owner, t, &loaded, id, wait, refresh).await?);
     }
     let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
+    if !q.dry_run {
+        set_parents(state, &manifest, &ids, &targets).await?;
+    }
     Ok(ProjectImportReport {
         source: manifest.source,
         dry_run: q.dry_run,
@@ -241,6 +244,38 @@ async fn record_links(
         }
     }
     Ok(out)
+}
+
+/// Makes the manifest's parent target the parent of every other target
+/// that was imported; a Project already in a parent keeps it.
+async fn set_parents(
+    state: &AppState,
+    m: &BundleManifest,
+    ids: &std::collections::BTreeMap<String, String>,
+    targets: &[ImportedTarget],
+) -> Result<(), ApiError> {
+    let Some(parent) = m.parent.as_ref().and_then(|d| ids.get(d)).cloned() else {
+        return Ok(());
+    };
+    let imported = |id: &str| {
+        targets
+            .iter()
+            .any(|t| t.project_id == id && t.outcome == ImportOutcome::Imported)
+    };
+    if !imported(&parent) {
+        return Ok(());
+    }
+    for id in ids.values().filter(|id| **id != parent && imported(id)) {
+        let (id, parent) = (id.clone(), parent.clone());
+        db(state, move |s| {
+            if s.get_project(&id)?.parent_id.is_none() {
+                s.set_project_parent(&id, Some(&parent))?;
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    Ok(())
 }
 
 /// The id target `t` becomes: the source Project's for a one-target bundle

@@ -104,6 +104,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0056_project_cloud_region", additive),
     migration!("0057_project_links", additive),
     migration!("0058_project_moves", additive),
+    migration!("0059_project_parents", additive),
 ];
 
 /// The schema version a fully migrated database has.
