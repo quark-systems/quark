@@ -239,7 +239,9 @@ pub async fn move_project(
     let len = file.metadata().await.map_err(internal)?.len();
     let body = reqwest::Body::wrap_stream(tokio_util_stream(file));
     let targets = manifest.targets.len().max(1) as u64;
-    let res = reqwest::Client::new()
+    let res = quark_client::http_builder()
+        .build()
+        .map_err(internal)?
         .post(&url)
         .bearer_auth(&input.token)
         .header("content-type", "application/gzip")
@@ -341,7 +343,9 @@ pub async fn unmove_project(
     };
     for pid in &there {
         let url = format!("{}/v1/projects/{pid}:archive", m.moved_to);
-        let res = reqwest::Client::new()
+        let res = quark_client::http_builder()
+            .build()
+            .map_err(internal)?
             .post(&url)
             .bearer_auth(&input.token)
             .timeout(Duration::from_secs(120))
@@ -420,7 +424,7 @@ pub async fn return_project(
         ));
     }
     let there = m.moved_to.clone();
-    let client = reqwest::Client::new();
+    let client = quark_client::http_builder().build().map_err(internal)?;
     let reach = |e: reqwest::Error| bad_gateway(format!("reaching {there}: {e}"));
 
     // Nothing may be at work there.

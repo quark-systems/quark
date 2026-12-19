@@ -129,7 +129,7 @@ fn control_url(raw: &str) -> Result<String, String> {
 }
 
 fn http() -> reqwest::Client {
-    reqwest::Client::builder()
+    crate::http_builder()
         .timeout(Duration::from_secs(30))
         .build()
         .expect("http client")

@@ -170,8 +170,9 @@ pub async fn run(action: Action) -> anyhow::Result<()> {
                 }
                 _ => (c.address.clone(), None),
             };
-            let mut req =
-                reqwest::Client::new().get(format!("{}/v1/health", address.trim_end_matches('/')));
+            let mut req = quark_client::http_builder()
+                .build()?
+                .get(format!("{}/v1/health", address.trim_end_matches('/')));
             if let Some(t) = token {
                 req = req.bearer_auth(t);
             }
