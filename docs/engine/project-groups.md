@@ -49,7 +49,23 @@ memories that more than one team lists: group memory lives in the parent.
   and open decisions. `send_to_team` leaves a note in a team coordinator's
   inbox. `handoff` files an issue in the team's tracker, recorded as the
   office coordinator's, and tells the team's coordinator.
-- Briefs: a child's coordinator and workers get the parent's charter and
-  group memory.
+## Briefs
+
+- A coordinator's prompt has a "Your group" layer, written by quarkd to
+  `.quark/group.md` in the workspace each coordinator pass
+  (`crates/quarkd/src/group_brief.rs`). A team's names its program office
+  and the office's goal, the other teams, the office's charter (its
+  Project repo's `instructions.md`, cut at 16 KiB), the group's plan (the
+  office's pinned artifacts) and which tools reach the office. A program
+  office's lists its teams and says its memory is the group's.
+- The layer holds nothing that changes by the hour, so the prompt changes
+  (and an idle coordinator restarts on it) only when the group, the
+  charter or the pinned plan does. `group` shows the group as it is now.
+- A team's workers get the group's memory in their briefs and from
+  `recall`: `WorkerMemory` adds the program office's memories to the
+  team's own, and the team's own win where both have a key.
+
+## Next
+
 - App: the parent's Overview lists its teams, and Project Settings sets the
   parent.

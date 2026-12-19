@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- Group briefs: a team's coordinator prompt names its program office, the office's charter, the group's pinned plan
+  and the other teams, and a program office's names its teams; a team's workers get the group's memory beside the
+  team's own (quark#614).
 - Program office coordinators: `send_to_team` messages a team's coordinator, `handoff` files an issue in a team's
   tracker and tells its coordinator, `group` rolls up each team's work and open decisions, and `group_memory` reads
   the group's memory (quark#614).

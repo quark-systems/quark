@@ -43,6 +43,7 @@ pub mod firstmate;
 pub mod fleet_check;
 pub mod forge;
 pub mod gates;
+pub mod group_brief;
 pub mod guard;
 pub mod harness;
 pub mod home_format;
@@ -607,10 +608,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 )
                 .merge(coordinator_http::memory_router(
                     c.tokens(),
-                    Arc::new(beads::WorkerMemory::new(
-                        std::env::var_os("QUARK_BD").map(Into::into),
-                        layout.home.clone(),
-                    )),
+                    Arc::new(
+                        beads::WorkerMemory::new(
+                            std::env::var_os("QUARK_BD").map(Into::into),
+                            layout.home.clone(),
+                        )
+                        .with_store(store.clone()),
+                    ),
                     Arc::new(events.clone()),
                 ));
                 (

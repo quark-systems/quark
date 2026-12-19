@@ -1,6 +1,6 @@
 //! The coordinator's layered prompt.
 //!
-//! Five layers, in order:
+//! Six layers, in order:
 //!
 //! 1. **Built-in**: a short prompt versioned with quarkd
 //!    (`prompts/coordinator.md`, [`BUILTIN_REVISION`]) that says what the
@@ -10,8 +10,11 @@
 //! 3. **Instructions**: the Project repo's `instructions.md`, then each code
 //!    repo's `AGENTS.md` (or `CLAUDE.md` when it is not just a pointer to
 //!    `AGENTS.md`).
-//! 4. **Memory**: the Project's memory entries and the user's own.
-//! 5. **Skills**: the name and description of each skill; the body is
+//! 4. **Group**: for a team Project, its program office's charter and
+//!    where the group's plan and memory are; for a program office, its
+//!    teams. quarkd writes it (`.quark/group.md` in the workspace).
+//! 5. **Memory**: the Project's memory entries and the user's own.
+//! 6. **Skills**: the name and description of each skill; the body is
 //!    loaded on demand with the `load_skill` tool.
 //!
 //! Large inputs are cut at a byte budget with a note, so one oversized
@@ -50,6 +53,9 @@ pub struct Sources {
     pub memory: Vec<PathBuf>,
     /// Extra skill directories (each holding `<skill>/SKILL.md`).
     pub skills: Vec<PathBuf>,
+    /// The Project's group, as quarkd wrote it; no layer when the file is
+    /// missing or empty.
+    pub group: Option<PathBuf>,
 }
 
 /// What a layer is.
@@ -59,6 +65,7 @@ pub enum LayerKind {
     Builtin,
     Persona,
     Instructions,
+    Group,
     Memory,
     Skills,
 }
@@ -141,6 +148,17 @@ impl LayeredPrompt {
                 });
             }
         }
+        if let Some(path) = &sources.group {
+            if let Some(text) = read(path).filter(|t| !t.trim().is_empty()) {
+                let (text, truncated) = cut(&text, MAX_INSTRUCTIONS_BYTES);
+                layers.push(Layer {
+                    kind: LayerKind::Group,
+                    source: file_name(path),
+                    text,
+                    truncated,
+                });
+            }
+        }
         if let Some(layer) = memory(&sources.memory) {
             layers.push(layer);
         }
@@ -168,6 +186,7 @@ impl LayeredPrompt {
                 LayerKind::Builtin => "Quark coordinator".to_string(),
                 LayerKind::Persona => "Voice".to_string(),
                 LayerKind::Instructions => format!("Project instructions ({})", l.source),
+                LayerKind::Group => "Your group".to_string(),
                 LayerKind::Memory => "Memory".to_string(),
                 LayerKind::Skills => "Skills (load one with `load_skill`)".to_string(),
             };
@@ -459,6 +478,8 @@ mod tests {
             &repo.join(".agents/skills/verify-quark/SKILL.md"),
             "---\nname: verify-quark\ndescription: >\n  Launch Quark and\n  drive it.\n---\n# Body\nsteps\n",
         );
+        let group = dir.path().join("group.md");
+        write(&group, "A team in Tempo.\n");
         let mem = dir.path().join("memory");
         write(
             &mem.join("0001-gates.md"),
@@ -469,6 +490,7 @@ mod tests {
             repos: vec![("quark".into(), repo.clone())],
             memory: vec![mem, dir.path().join("missing")],
             skills: vec![],
+            group: Some(group),
         });
         let kinds: Vec<LayerKind> = p.layers.iter().map(|l| l.kind).collect();
         assert_eq!(
@@ -477,6 +499,7 @@ mod tests {
                 LayerKind::Builtin,
                 LayerKind::Persona,
                 LayerKind::Instructions,
+                LayerKind::Group,
                 LayerKind::Memory,
                 LayerKind::Skills
             ]
@@ -484,6 +507,7 @@ mod tests {
         assert_eq!(p.layers[2].source, "quark/AGENTS.md");
         let text = p.render();
         assert!(text.starts_with("# Quark coordinator\n"));
+        assert!(text.contains("# Your group\n\nA team in Tempo."));
         assert!(text.contains("you address them as \"captain\""));
         assert!(text.contains("- Run the gates on the committed head."));
         assert!(!text.contains("2026-10-01"));
