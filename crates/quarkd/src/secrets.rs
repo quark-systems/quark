@@ -45,6 +45,25 @@ impl Default for Keychain {
     }
 }
 
+/// `cmd.spawn()`, tried again briefly on `ETXTBSY`: a helper written just
+/// now (as tests do) can be busy while another thread's freshly forked
+/// child still holds its write handle, until that child execs.
+async fn spawn_retrying_busy(
+    cmd: &mut tokio::process::Command,
+) -> std::io::Result<tokio::process::Child> {
+    const TEXT_FILE_BUSY: i32 = 26;
+    let mut tries = 0u64;
+    loop {
+        match cmd.spawn() {
+            Err(e) if e.raw_os_error() == Some(TEXT_FILE_BUSY) && tries < 20 => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(10 * tries)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 impl Keychain {
     async fn run(&self, args: &[&str], stdin: Option<String>) -> Result<String, String> {
         let mut cmd = tokio::process::Command::new(&self.bin);
@@ -57,8 +76,8 @@ impl Keychain {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_retrying_busy(&mut cmd)
+            .await
             .map_err(|e| format!("the Keychain is not available here ({}: {e})", self.bin))?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(text.as_bytes())
@@ -282,8 +301,8 @@ impl SecretsManager {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = cmd
-            .spawn()
+        let mut child = spawn_retrying_busy(&mut cmd)
+            .await
             .map_err(|e| format!("Secrets Manager is not reachable ({}: {e})", self.bin))?;
         if let (Some(text), Some(mut pipe)) = (stdin, child.stdin.take()) {
             pipe.write_all(text.as_bytes())

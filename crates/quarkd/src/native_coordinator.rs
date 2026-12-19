@@ -116,8 +116,14 @@ impl NativeCoordinator {
             let layout = self.layout.clone();
             let ws = workspace.clone();
             let pid = project.id.clone();
-            let built =
-                tokio::task::spawn_blocking(move || build_prompt(&layout, &pid, &ws)).await?;
+            let store = self.store.clone();
+            let built = tokio::task::spawn_blocking(move || {
+                if let Err(e) = crate::group_brief::refresh(&store, &pid, &ws) {
+                    tracing::warn!(project = %pid, error = %format!("{e:#}"), "group brief not written");
+                }
+                build_prompt(&layout, &pid, &ws)
+            })
+            .await?;
             let harness = project
                 .agent_config
                 .as_ref()
@@ -279,6 +285,11 @@ fn sources(workspace: &Path, persona: quark_core::PersonaPack, user_memory: Path
         repos,
         memory: vec![project_repo.join("memory"), user_memory],
         skills: Vec::new(),
+        group: Some(
+            workspace
+                .join(crate::engine::native_project::STATE_DIR)
+                .join(crate::group_brief::FILE),
+        ),
     }
 }
 
