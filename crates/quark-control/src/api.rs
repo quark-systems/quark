@@ -2401,7 +2401,7 @@ async fn core_org_agents(
 /// The sign-ins a person keeps for themselves (keep in step with
 /// workspace-gateway's personAgentKinds and quarkd's person agents): a Claude
 /// token from `claude setup-token`, a Kiro or an IBM Bob API key.
-pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "kiro"];
+pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "codex", "kiro"];
 
 fn person_agent_kind(kind: &str) -> ApiResult<()> {
     if PERSON_AGENT_KINDS.contains(&kind) {

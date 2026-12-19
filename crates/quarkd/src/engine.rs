@@ -821,6 +821,8 @@ const STUB_ACCOUNT_ENVS: &[&str] = &[
     "BOBSHELL_API_KEY",
     // Kiro CLI keys, the default login's included.
     "QUARK_SECRET_KIRO_API_KEY",
+    // Codex key accounts: the OpenAI API key's reference.
+    "QUARK_SECRET_OPENAI_API_KEY",
     "BOB_TEAM_ID",
 ];
 

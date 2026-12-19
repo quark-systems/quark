@@ -13,6 +13,7 @@ export const MY_AGENTS: { kind: string; harness: string; method: "subscription" 
   { kind: "claude", harness: "claude-code", method: "subscription", what: "Claude subscription", vendor: "Anthropic", command: "claude setup-token", steps: "Paste the token it prints" },
   { kind: "kiro", harness: "kiro", method: "api_key", what: "Kiro API key", vendor: "AWS", steps: "Make an API key in Kiro's settings, then paste it" },
   { kind: "bob", harness: "bob", method: "api_key", what: "Bob API key", vendor: "IBM", steps: "Make an API key in IBM Bob's settings, then paste it" },
+  { kind: "codex", harness: "codex", method: "api_key", what: "OpenAI API key", vendor: "OpenAI", steps: "Make an API key in the OpenAI platform's API keys page, then paste it" },
 ];
 
 const nameOf = (harness: string) => AGENTS.find((a) => a.harness === harness)?.name ?? harness;
