@@ -148,6 +148,73 @@ async fn answer<T: serde::de::DeserializeOwned>(r: reqwest::Response) -> Result<
     serde_json::from_str(&body).map_err(|e| e.to_string())
 }
 
+/// Starts a browser sign-in and returns the identity provider's page for
+/// the browser to open.
+///
+/// This client asks Quark Cloud itself, so the browser never carries a
+/// loopback URL in its query: AWS WAF in front of Quark Cloud refuses one
+/// (403). It sends only the loopback port (`redirect_port`); a Quark Cloud
+/// from before that answers 400 and gets `redirect_uri` instead.
+async fn start_sign_in(
+    control: &str,
+    port: u16,
+    challenge: &str,
+    state: &str,
+    device: &str,
+) -> Result<String, String> {
+    let client = crate::http_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|e| e.to_string())?;
+    // For a Quark Cloud without `redirect_port`. The WAF refuses
+    // `http://127.0.0.1…` in a query but not this short spelling of the same
+    // address, which Quark Cloud's URL parser reads as 127.0.0.1.
+    let loopback = format!("http://127.1:{port}/signed-in");
+    let port = port.to_string();
+    let mut refused = String::new();
+    for (key, value) in [
+        ("redirect_port", port.as_str()),
+        ("redirect_uri", loopback.as_str()),
+    ] {
+        let mut start = url::Url::parse(&format!("{control}/v1/auth/github/start"))
+            .map_err(|e| e.to_string())?;
+        start
+            .query_pairs_mut()
+            .append_pair(key, value)
+            .append_pair("code_challenge", challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("state", state)
+            .append_pair("device", device);
+        let res = client.get(start).send().await.map_err(|e| e.to_string())?;
+        let status = res.status();
+        if status.is_redirection() {
+            let to = res
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+                .ok_or("Quark Cloud didn't say where to sign in")?;
+            let to = url::Url::parse(control)
+                .and_then(|base| base.join(to))
+                .map_err(|e| e.to_string())?;
+            return Ok(to.into());
+        }
+        let body = res.text().await.unwrap_or_default();
+        refused = serde_json::from_str::<Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(String::from))
+            .unwrap_or_else(|| match status.as_u16() {
+                403 => "Quark Cloud's firewall refused the sign-in".to_string(),
+                _ => format!("Quark Cloud answered {status}"),
+            });
+        // Only an older Quark Cloud's 400 is worth the second try.
+        if status != reqwest::StatusCode::BAD_REQUEST {
+            break;
+        }
+    }
+    Err(refused)
+}
+
 /// A PKCE verifier and its S256 challenge.
 fn pkce() -> (String, String) {
     let verifier = B64.encode(rand::random::<[u8; 32]>());
@@ -200,19 +267,8 @@ impl Cloud {
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let (verifier, challenge) = pkce();
         let state = hex(&rand::random::<[u8; 16]>());
-        let mut start = url::Url::parse(&format!("{control}/v1/auth/github/start"))
-            .map_err(|e| e.to_string())?;
-        start
-            .query_pairs_mut()
-            // Only the port: a loopback URL in the query is refused (403) by
-            // AWS WAF in front of Quark Cloud. Quark Cloud sends the browser
-            // back to http://127.0.0.1:<port>/signed-in.
-            .append_pair("redirect_port", &port.to_string())
-            .append_pair("code_challenge", &challenge)
-            .append_pair("code_challenge_method", "S256")
-            .append_pair("state", &state)
-            .append_pair("device", device);
-        open(start.as_str())?;
+        let provider = start_sign_in(&control, port, &challenge, &state, device).await?;
+        open(&provider)?;
 
         let code = tokio::time::timeout(SIGN_IN_WAIT, async {
             loop {
