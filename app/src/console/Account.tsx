@@ -9,14 +9,12 @@ import { Table, Td, PageHead, SectionHead, lastActive } from "./kit";
 import { MyTrackers } from "./Trackers";
 import { MyCloudAccounts } from "./CloudAccounts";
 import { MyAgents } from "./MyAgents";
-import { MySecrets } from "./Secrets";
 import { MyTelemetry } from "./Telemetry";
 import { ROLE_WORD, shownRole } from "./People";
 
 /** The sections of the page, in order: the nav links to each. */
 export const ACCOUNT_SECTIONS = [
   { id: "profile", label: "Profile" }, { id: "agents", label: "Your agents" }, { id: "connections", label: "Your connections" },
-  { id: "secrets", label: "Your secrets" },
   { id: "devices", label: "Devices" }, { id: "orgs", label: "Orgs" }, { id: "telemetry", label: "Telemetry" },
 ] as const;
 
@@ -105,8 +103,6 @@ export function Account({ user, orgs, open, changed, createOrg }: {
           <MyCloudAccounts />
         </div>
       </section>
-
-      <MySecrets user={user} orgs={orgs} />
 
       <section id="devices" className="flex scroll-mt-6 flex-col gap-2.5" aria-labelledby="acc-devices">
         <SectionHead id="acc-devices" note="Where you are signed in to Quark Cloud."

@@ -19,6 +19,7 @@ import { ProgramOffice } from "../../components/ProgramOffice";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectMoveSection } from "../../components/ProjectMove";
 import { ProjectRepos } from "../../components/ProjectRepos";
+import { ProjectSecrets } from "../../components/ProjectSecrets";
 import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
@@ -78,6 +79,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
 
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
+  secrets: ({ ctx }) => ({ children: <ProjectSecrets pid={ctx.pid} projectName={ctx.project.name} /> }),
   "cloud-account": ({ ctx }) => (ctx.cloud ? { control: <ProjectCloudAccountPicker pid={ctx.pid} cloud={ctx.cloud} onChange={ctx.setCloud} /> } : {}),
 
   agent: ({ ctx }) => {

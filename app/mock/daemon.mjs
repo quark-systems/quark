@@ -55,6 +55,13 @@ const setupChecks = [
 const setupReport = () => ({ ready: setupChecks.every((c) => !c.required || c.status !== "missing"), checks: setupChecks });
 
 const projects = new Map();
+/** Custom secrets per project id (src/secrets.ts); values are never kept, only the last 4 characters. */
+const projectSecrets = new Map();
+const demoSecrets = () => [
+  { id: "sec_hf", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "x9Qa", since: "2026-12-18T15:00:00Z", last_used: new Date(Date.now() - 40 * 60000).toISOString() },
+  { id: "sec_groq", name: "Groq", env: "GROQ_API_KEY", hosts: ["api.groq.com"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "7d2k", since: "2026-12-17T15:00:00Z", last_used: "2026-12-18T20:00:00Z" },
+  { id: "sec_cosign", name: "Release signing", env: "COSIGN_PASSWORD", hosts: [], header: "", prefix: "", mode: "value", hint: "pa55", since: "2026-12-19T15:00:00Z", last_used: null },
+];
 const tasks = new Map();
 const decisions = new Map();
 const rules = new Map();
@@ -2111,6 +2118,27 @@ const server = http.createServer(async (req, res) => {
     proj.updated_at = now();
     emit("project.updated", { ...proj }, proj.id);
     return send(res, 200, proj);
+  }
+  // GET/POST /v1/projects/{id}/secrets and PUT/DELETE .../secrets/{sid}: the project's custom secrets
+  // (src/secrets.ts). The demo answers as a project on Quark Cloud, so the edge is there.
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/secrets(?:\/([^/]+))?$/))) {
+    const proj = projects.get(decodeURIComponent(r[1]));
+    if (!proj) return notFound(res);
+    if (!projectSecrets.has(proj.id)) projectSecrets.set(proj.id, proj.id === "quark" ? demoSecrets() : []);
+    const list = projectSecrets.get(proj.id);
+    const sid = r[2] && decodeURIComponent(r[2]);
+    if (req.method === "GET" && !sid) return send(res, 200, { secrets: list, rules: { allowed: true, value_mode: true, hosts: null, blocked: [] }, where: "cloud" });
+    if (req.method === "DELETE" && sid) { const i = list.findIndex((x) => x.id === sid); if (i < 0) return notFound(res); list.splice(i, 1); return send(res, 204, null); }
+    if ((req.method === "POST" && !sid) || (req.method === "PUT" && sid)) {
+      const b = await readJson(req);
+      if (!b || typeof b.env !== "string") return invalid(res, "env is required");
+      const old = sid ? list.find((x) => x.id === sid) : null;
+      if (sid && !old) return notFound(res);
+      const rec = { ...(old ?? { id: `sec_${hex40().slice(0, 8)}`, since: new Date().toISOString(), last_used: null }), name: b.name, env: b.env, hosts: b.hosts ?? [], header: b.header ?? "", prefix: b.prefix ?? "", mode: b.mode, hint: b.value ? String(b.value).slice(-4) : old?.hint ?? "" };
+      if (old) Object.assign(old, rec); else list.push(rec);
+      return send(res, 200, rec);
+    }
+    return send(res, 405, { error: { code: "method", message: "method not allowed" } });
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/settings$/)) && (req.method === "GET" || req.method === "PATCH")) {
     const proj = projects.get(decodeURIComponent(r[1]));
