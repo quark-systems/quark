@@ -1,5 +1,5 @@
 // Sign in to a Quark control plane and pick a data plane to work in (desktop app only).
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { openExternal } from "../links";
 import { remoteConnection } from "../api";
 import { dataPlanes, deviceApprove, deviceLookup, lastControl, leaveRemote, linkGitHub, orgGitHub, signIn, connectDataPlane,
@@ -115,7 +115,11 @@ const MOVE_OFFER_KEY = "quark.moveOffer.dismissed";
 
 /** On signing in from Local: the projects still here, each with a link to move it (quark#614). */
 function MoveOffer({ onPick }: { onPick: () => void }) {
-  const projects = useStore((s) => Object.values(s.projects).filter((p) => !p.archived_at));
+  // Select the stored map and filter outside the selector: a selector that builds a new
+  // array on every call never settles, and React gives up with "Maximum update depth
+  // exceeded", which blanked the whole app right after signing in.
+  const all = useStore((s) => s.projects);
+  const projects = useMemo(() => Object.values(all).filter((p) => !p.archived_at), [all]);
   const [dismissed, setDismissed] = useState(() => {
     try { return localStorage.getItem(MOVE_OFFER_KEY) === "1"; } catch { return false; }
   });
