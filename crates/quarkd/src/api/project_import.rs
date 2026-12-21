@@ -216,7 +216,15 @@ pub(crate) async fn import_bundle(
     if refresh || (q.moved && !q.dry_run) {
         drop_links(state, &manifest, &ids).await?;
     }
-    let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
+    let links = record_links(
+        state,
+        &manifest,
+        &ids,
+        &targets,
+        q.dry_run,
+        refresh || q.moved,
+    )
+    .await?;
     if !q.dry_run {
         set_parents(state, &manifest, &ids, &targets).await?;
     }
@@ -273,6 +281,7 @@ async fn record_links(
     ids: &std::collections::BTreeMap<String, String>,
     targets: &[ImportedTarget],
     dry_run: bool,
+    moved: bool,
 ) -> Result<ImportCount, ApiError> {
     let mut out = ImportCount::default();
     let created = |dir: &str| {
@@ -298,13 +307,30 @@ async fn record_links(
         let l = l.clone();
         if db(state, move |s| {
             let new = s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)?;
+            let key = LinkKey {
+                project_id: project,
+                issue_id: l.issue,
+                depends_on_project: on,
+                depends_on_issue: l.depends_on,
+            };
             if new && l.resolved {
-                s.resolve_project_link(&LinkKey {
-                    project_id: project,
-                    issue_id: l.issue,
-                    depends_on_project: on,
-                    depends_on_issue: l.depends_on,
-                })?;
+                s.resolve_project_link(&key)?;
+            } else if !new && moved && !l.resolved {
+                // Its blocker closed here after an earlier move, but is open
+                // again in what arrives now: hold the issue anew.
+                let done = s
+                    .get_project_link(&key)?
+                    .is_some_and(|have| have.resolved_at.is_some());
+                if done {
+                    s.remove_project_link(&key)?;
+                    s.add_project_link(
+                        &key.project_id,
+                        &key.issue_id,
+                        &key.depends_on_project,
+                        &key.depends_on_issue,
+                        &l.kind,
+                    )?;
+                }
             }
             Ok(new)
         })
@@ -594,7 +620,7 @@ async fn target(
                 &format!("{why}; import again once Beads is set up"),
             ));
         }
-        match beads(state, &id, loaded).await {
+        match beads(state, &id, loaded, again).await {
             Ok((issues, memories)) => {
                 out.issues = issues;
                 out.memories = memories;
@@ -806,6 +832,7 @@ async fn beads(
     state: &AppState,
     id: &str,
     loaded: &Loaded,
+    replace: bool,
 ) -> Result<(ImportCount, ImportCount), String> {
     let home = &state.layout.home;
     let before = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -825,7 +852,7 @@ async fn beads(
         let present = keys.iter().filter(|k| have.contains(*k)).count();
         state
             .beads
-            .import_jsonl(home, id, &file)
+            .import_jsonl(home, id, &file, replace)
             .await
             .map_err(|e| e.to_string())?;
         counts.push(ImportCount {

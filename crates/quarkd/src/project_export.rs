@@ -154,34 +154,47 @@ pub async fn export_group(
     Ok(group)
 }
 
-/// A warning for each Project outside `members` that shares open issue
-/// links with one of them: those links do not move.
+/// The open links between one of `members` and a Project that is not.
+pub fn outside_links(
+    store: &Store,
+    members: &[Project],
+) -> Result<Vec<quark_systems::ProjectLink>, StoreError> {
+    let inside = |id: &str| members.iter().any(|m| m.id == id);
+    let mut out = Vec::new();
+    for m in members {
+        // Only one end is a member, so no link is listed twice.
+        out.extend(store.list_project_links(&m.id)?.into_iter().filter(|l| {
+            l.resolved_at.is_none() && inside(&l.project_id) != inside(&l.depends_on_project)
+        }));
+    }
+    Ok(out)
+}
+
+/// A blocking check for each Project outside `members` that shares open
+/// issue links with one of them: they cannot follow a move.
 fn links_outside(store: &Store, members: &[Project]) -> Result<Vec<PreflightCheck>, ExportError> {
     let inside = |id: &str| members.iter().any(|m| m.id == id);
     let mut outside: BTreeMap<String, usize> = BTreeMap::new();
-    for m in members {
-        for l in store.list_project_links(&m.id)? {
-            if l.resolved_at.is_some() {
-                continue;
-            }
-            for other in [&l.project_id, &l.depends_on_project] {
-                if !inside(other) {
-                    *outside.entry(other.clone()).or_default() += 1;
-                }
-            }
-        }
+    for l in outside_links(store, members)? {
+        let other = if inside(&l.project_id) {
+            l.depends_on_project
+        } else {
+            l.project_id
+        };
+        *outside.entry(other).or_default() += 1;
     }
     Ok(outside
         .into_iter()
         .map(|(id, n)| {
             let name = store.get_project(&id).map_or(id, |p| p.name);
             PreflightCheck {
-                level: CheckLevel::Warn,
+                level: CheckLevel::Block,
                 code: "linked_outside".into(),
                 target: None,
                 message: format!(
-                    "{n} issue {} with {name} will not move, because {name} stays here",
-                    if n == 1 { "link" } else { "links" }
+                    "{n} issue {} with {name}, which stays here; finish or remove {} before moving",
+                    if n == 1 { "link" } else { "links" },
+                    if n == 1 { "it" } else { "them" }
                 ),
             }
         })

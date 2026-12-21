@@ -6964,6 +6964,49 @@
         }
       }
     },
+    "/v1/projects/{id}/links/outside": {
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Remove the open links that stop a move: those between this Project, or\nits program office and all its teams, and any other Project. Each issue\nthat was waiting gets a comment naming what it waited for. Answers the\nlinks it removed.",
+        "operationId": "remove_outside",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectLink"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory": {
       "get": {
         "tags": [

@@ -476,7 +476,7 @@ fn changed_issues(state: &AppState, project_id: &str) {
 
 /// Who a person's write in the app is recorded as: the Project's owner,
 /// when it has one, else the tracker's own credential.
-fn by_person(state: &AppState, project_id: &str) -> Authorship {
+pub(super) fn by_person(state: &AppState, project_id: &str) -> Authorship {
     Authorship::person(issues(state).owner(project_id))
 }
 

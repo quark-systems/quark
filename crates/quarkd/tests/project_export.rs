@@ -1402,6 +1402,22 @@ async fn a_group_moves_and_comes_back_whole() {
         }
     };
     let archived = |h: &Harness, id: &str| h.store.get_project(id).unwrap().archived_at.is_some();
+    // They stop the move until they are removed, which leaves a note.
+    let (status, body) = go("move", lake.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "preflight", "{body}");
+    let uri = format!("/v1/projects/{office}/links/outside");
+    let (status, removed) = call(&from.app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed.as_array().unwrap().len(), 1, "{removed}");
+    let uri = format!("/v1/projects/{lake}/issues/{waiting}");
+    let (_, issue) = call(&from.app, "GET", &uri, None).await;
+    assert!(
+        issue
+            .to_string()
+            .contains(&format!("waited for {outside} in Selah")),
+        "{issue}"
+    );
     let (status, report) = go("move", lake.clone()).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert_eq!(report["moved"]["group"], office.as_str(), "{report}");
@@ -1441,14 +1457,38 @@ async fn a_group_moves_and_comes_back_whole() {
     let n = from.store.get_project(&new).unwrap();
     assert_eq!(n.parent_id.as_deref(), Some(office.as_str()));
     assert_eq!(reconcile(&from).await, 1);
-    // Selah's issue still holds it here.
-    assert!(!ready(from.app.clone(), lake.clone(), waiting.clone()).await);
+    assert!(ready(from.app.clone(), lake.clone(), waiting.clone()).await);
+
+    // A blocker that closes there is open again after an undo, and still
+    // holds the issue when the group moves once more.
+    let second = file(from.app.clone(), engine.clone(), "Tune the engine").await;
+    let (status, l) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": second}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{l}");
+    let (status, report) = go("move", office.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let uri = format!("/v1/projects/{engine}/issues/{second}");
+    let (status, _) = call(&to.app, "PATCH", &uri, Some(json!({"close": "Tuned"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reconcile(&to).await, 1);
+    assert!(ready(to.app.clone(), lake.clone(), waiting.clone()).await);
+    let (status, m) = go("unmove", office.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{m}");
 
     // Moving again wakes the copies there, and undo leaves them archived.
     let (status, report) = go("move", office.clone()).await;
     assert_eq!(status, StatusCode::OK, "{report}");
     assert!(report["moved"].is_object(), "{report}");
     assert!(!archived(&to, &lake) && archived(&to, &old));
+    assert_eq!(reconcile(&to).await, 0);
+    assert!(!ready(to.app.clone(), lake.clone(), waiting.clone()).await);
     let (status, m) = go("unmove", lake.clone()).await;
     assert_eq!(status, StatusCode::OK, "{m}");
     assert!(m["returned_at"].is_string(), "{m}");

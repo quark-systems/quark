@@ -30,6 +30,7 @@ async function group(page: Page) {
   }, [local, acme]);
   const all = [project("prj_t", "Tempo", null), project("prj_e", "Engine", "prj_t"), project("prj_l", "Lake writes", "prj_t")];
   const moves: any[] = [];
+  let linked = true;
   // The demo daemon stands in for Local, plus this group.
   await page.route((u) => u.origin === HERE && u.pathname.startsWith("/v1/projects"), async (r) => {
     const url = new URL(r.request().url());
@@ -44,10 +45,11 @@ async function group(page: Page) {
       if (m[2] === "") return json(p);
       if (m[2] === "/move") return json({ error: { code: "not_found", message: "never moved" } }, 404);
       if (m[2] === "/parent") { p.parent_id = r.request().postDataJSON().parent_id; return json(p); }
+      if (m[2] === "/links/outside") { linked = false; return json([]); }
       if (m[2] === "/export") {
         const targets = p === all[0] || p.parent_id ? all.filter((x) => x === all[0] || x.parent_id) : [p];
-        return json({ targets: targets.map((x) => ({ name: x.name, project_id: x.id, counts })), checks: [
-          { level: "warn", code: "linked_outside", message: "2 issue links with Selah will not move, because Selah stays here" },
+        return json({ targets: targets.map((x) => ({ name: x.name, project_id: x.id, counts })), checks: !linked ? [] : [
+          { level: "block", code: "linked_outside", message: "2 issue links with Selah, which stays here; finish or remove them before moving" },
         ] });
       }
       if (m[2] === ":move") {
@@ -62,29 +64,33 @@ async function group(page: Page) {
   return moves;
 }
 
-test("a team moves with its whole group, or is taken out first", async ({ page }) => {
+test("a team moves with its program office and the other teams, or is taken out first", async ({ page }) => {
   const moves = await group(page);
   await page.goto(`/?daemon=${HERE}#/p/prj_e/settings/lifecycle`);
   await page.getByTestId("move-project").click();
   const wizard = page.getByTestId("move-wizard");
-  await expect(wizard).toContainText("Engine is a team in Tempo, so moving it moves the whole group.");
+  await expect(wizard).toContainText("Engine is a team in Tempo, so Tempo and all its teams move together.");
   await expect(page.getByTestId("move-teams").getByRole("listitem")).toHaveText([
     /^Tempo \(program office\): 4 open issues/, /^Engine: 4 open issues/, /^Lake writes: /,
   ]);
-  await expect(page.getByTestId("move-checks")).toContainText("Selah stays here");
+  await expect(page.getByTestId("move-checks")).toContainText("2 issue links with Selah, which stays here");
+  await expect(page.getByTestId("move-confirm")).toBeDisabled();
   if (process.env.SHOT) await wizard.screenshot({ path: `${process.env.SHOT}/team.png` });
+  await page.getByTestId("remove-outside-links").click();
+  await expect(page.getByTestId("move-checks")).toHaveCount(0);
   await expect(page.getByTestId("move-confirm")).toHaveText("Move 3 projects to Acme");
   await page.getByTestId("move-confirm").click();
-  await expect(page.getByTestId("project-moved")).toContainText("with the whole group of Tempo");
+  await expect(page.getByTestId("project-moved")).toContainText("with Tempo and all its teams");
   expect(moves).toEqual([["prj_e", { to: "https://acme.quark.example", token: "short-lived", group: true }]]);
 });
 
-test("a team taken out of its group moves alone", async ({ page }) => {
+test("a team taken out of its program office moves alone", async ({ page }) => {
   const moves = await group(page);
   await page.goto(`/?daemon=${HERE}#/p/prj_e/settings/lifecycle`);
   await page.getByTestId("move-project").click();
   await page.getByTestId("leave-group").click();
   await expect(page.getByTestId("move-group")).toHaveCount(0);
+  await page.getByTestId("remove-outside-links").click();
   await expect(page.getByTestId("move-confirm")).toHaveText("Move to Acme");
   await page.getByTestId("move-confirm").click();
   await expect(page.getByTestId("project-moved")).toBeVisible();

@@ -104,7 +104,7 @@ With `"group": true` on `:move`, naming any Project of a group, the program offi
 - The bundle's format is `quark.group.v1`: one target per Project, each with the `project_id` it keeps, `archived` when it was, and `links` between their issues. `GET /v1/projects/{id}/export?group=true` serves the same bundle, and `dry_run=true` previews it. A Quark that predates this format refuses the bundle and changes nothing.
 - It goes to the target's `POST /v1/imports/project`. The Projects here freeze only once every one is imported. Moving again finishes a move the target reported `pending`.
 - Beads gates are not exported. The target makes a new gate for each open link within 30 seconds.
-- A link to a Project outside the group does not move. Preflight warns with `linked_outside`.
+- An open issue link with a Project outside the group stops the move: preflight blocks with `linked_outside`, for a Project moving alone too. `DELETE /v1/projects/{id}/links/outside` removes those links and comments on each waiting issue what it waited for.
 - `:unmove` and `:return` on any member take the whole group, teams added there since included. An archived team stays archived.
 - `moved=true` on an import says the bundle is a move, so copies an earlier undo left archived there take the new state and run again.
 

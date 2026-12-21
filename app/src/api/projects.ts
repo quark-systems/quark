@@ -161,6 +161,8 @@ export const projectsApi = {
   /** Stops an issue here waiting for one in another project. */
   removeProjectLink: (id: string, l: { issue_id: string; depends_on_project: string; depends_on_issue: string }) =>
     req<void>("DELETE", `/v1/projects/${enc(id)}/links?issue_id=${enc(l.issue_id)}&depends_on_project=${enc(l.depends_on_project)}&depends_on_issue=${enc(l.depends_on_issue)}`),
+  /** Removes the open links to projects outside this one's group, with a comment on each waiting issue. */
+  removeOutsideLinks: (id: string) => req<ProjectLink[]>("DELETE", `/v1/projects/${enc(id)}/links/outside`),
   /** The projects under this one, oldest first. */
   projectChildren: (id: string) => req<Project[]>("GET", `/v1/projects/${enc(id)}/children`),
   archiveProject: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:archive`),

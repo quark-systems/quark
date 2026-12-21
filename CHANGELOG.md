@@ -12,7 +12,8 @@ page lists every merged pull request.
 
 - Move a group: a program office and all its teams move to a Quark Cluster together, keeping their ids, office and issue
   links, and Undo move and Move back take the whole group (`group` on `POST /v1/projects/{id}:move` and
-  `GET /v1/projects/{id}/export`). Starting from a team, the app offers the whole group or taking the team out first. The
+  `GET /v1/projects/{id}/export`). Open issue links with a
+  project that stays behind stop a move until they close or you remove them (`DELETE /v1/projects/{id}/links/outside`). Starting from a team, the app offers the whole group or taking the team out first. The
   app no longer offers to split a project while moving it. Issue links that arrive with an import now hold their issue,
   and moving a project again after undoing a move wakes its copy there (quark#614).
 - A team, or a program office with teams, no longer moves to a Quark Cluster alone, which dropped its office and its links

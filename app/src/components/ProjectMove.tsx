@@ -75,7 +75,7 @@ function Moved({ project, move, onUndone }: { project: Project; move: ProjectMov
     <div className="flex flex-col gap-3" data-testid="project-moved">
       <Banner tone="info" title={split ? `Moved to ${target?.name ?? "Quark Cloud"} as ${move.targets!.length} projects` : `Moved to ${target?.name ?? "Quark Cloud"}`}
         action={target ? <Button onClick={() => switchTo(target)} data-testid="open-moved-project">Open on Quark Cloud</Button> : undefined}>
-        On {when}{split ? ` as ${move.targets!.map((t) => t.name).join(", ")}` : ""}{office ? ` with the whole group of ${office}` : ""}. This copy is frozen: its coordinator is stopped and nothing here changes.
+        On {when}{split ? ` as ${move.targets!.map((t) => t.name).join(", ")}` : ""}{office ? ` with ${office} and all its teams` : ""}. This copy is frozen: its coordinator is stopped and nothing here changes.
       </Banner>
       {!split && <div className="set-row">
         <Button disabled={back.busy || undo.busy || !target} data-testid="move-back"
@@ -124,6 +124,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
   const go = useAction();
   const [note, setNote] = useState<string | null>(null);
   const out = useAction();
+  const unlink = useAction();
   const projects = useStore((s) => s.projects);
   const group = useMemo(() => groupOf(projects, project.id), [projects, project.id]);
   // Leaving the group, or an office that has only archived teams, changes what the preview holds.
@@ -146,7 +147,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
         <Button onClick={() => setOpen(true)} disabled={targets.length === 0} data-testid="move-project">Move to Quark Cloud…</Button>
         <span className="dim">{targets.length
           ? group
-            ? `Runs on Local. It moves with its whole group: ${group.office.name} and ${plural(group.teams.length, "team")}.`
+            ? `Runs on Local. It moves with its program office and the other teams: ${group.office.name} and ${plural(group.teams.length, "team")}.`
             : "Runs on Local. Moving it sends it to your Cluster and freezes this copy."
           : "Runs on Local. Sign in to Quark Cloud first to move it to your Cluster."}</span>
       </div>
@@ -175,7 +176,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
       )}
       {group && project.id !== group.office.id && (
         <div className="set-row" data-testid="move-group">
-          <span className="dim">{project.name} is a team in {group.office.name}, so moving it moves the whole group. To move it alone, take it out first: it loses {group.office.name}'s shared memory, library and handoffs.</span>
+          <span className="dim">{project.name} is a team in {group.office.name}, so {group.office.name} and all its teams move together. To move it alone, take it out first: it loses {group.office.name}'s shared memory, library and handoffs.</span>
           <Button kind="quiet" disabled={out.busy || go.busy} data-testid="leave-group"
             onClick={() => void out.run(async () => addProject(await api.setProjectParent(project.id, null)))}>
             Take out of {group.office.name}
@@ -201,6 +202,19 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
           ))}
         </ul>
       )}
+      {checks.some((c) => c.code === "linked_outside") && (
+        <div className="set-row">
+          <Button disabled={unlink.busy || go.busy} data-testid="remove-outside-links"
+            onClick={() => void unlink.run(async () => {
+              await api.removeOutsideLinks(project.id);
+              setPreview(await api.movePreview(project.id));
+            })}>
+            Remove these links
+          </Button>
+          <span className="dim">Those issues stop waiting. Each gets a comment naming what it waited for.</span>
+        </div>
+      )}
+      {unlink.err && <div className="set-error" role="alert">{unlink.err}</div>}
       {preview?.left_behind && preview.left_behind.memories > 0 && (
         <FieldHint>{plural(preview.left_behind.memories, "memory", "memories")} about this computer stay here.</FieldHint>
       )}
