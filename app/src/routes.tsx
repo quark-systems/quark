@@ -17,6 +17,7 @@ import { Inbox } from "./screens/Inbox";
 import { PullRequests } from "./screens/PullRequests";
 import { PullRequestView } from "./screens/PullRequestView";
 import { Accounts } from "./screens/Accounts";
+import { Connections } from "./screens/Connections";
 import { Hosts } from "./screens/Hosts";
 import { SettingsPage } from "./screens/settings/SettingsPage";
 import { Metrics } from "./screens/dashboard/Metrics";
@@ -57,6 +58,7 @@ export const SCREENS: Screens = {
   pr: (r) => <PullRequestView key={r.id} id={r.id} />,
   accounts: () => <Accounts />,
   defaults: () => <Dispatch key="defaults" />,
+  connections: (r) => <Connections id={r.id} />,
   hosts: () => <Hosts />,
   setup: () => <Setup />,
   updates: (r) => <Updates key={r.action ?? ""} check={r.action === "check"} />,

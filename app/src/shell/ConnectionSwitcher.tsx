@@ -1,79 +1,129 @@
-// The connection switcher (client connections design, step 4): every connection this
-// app has used or can reach, grouped by where it runs, in one menu on the status bar.
-// Picking one moves this window there; New window opens another window on the same
-// connection, which can then switch on its own (one connection per window).
-import { useEffect, useMemo, useState } from "react";
-import { type Connection, canOpenWindows, currentConnection, listConnections, onConnectionsChanged, openInNewWindow, switchTo } from "../connections";
+// The connection switcher, at the top of the left list: which Quark this window shows, and a menu
+// to show another one here or in a new window. Everything else about connections is on the
+// Connections screen.
+import React, { useEffect } from "react";
+import { canOpenWindows, checkConnection, type Connection, openInNewWindow, switchTo } from "../connections";
+import { go, parseRoute } from "../nav";
 import { start } from "../store";
-import { Fit, Icon, Menu, type MenuAction, type MenuGroup } from "../ui";
+import { errText } from "../util";
+import { Fit, Icon, Kbd, Menu, type IconName, type MenuGroup } from "../ui";
+import { type ShownConnection, statusLine, useConnections } from "./connectionStatus";
 
-function stateNote(c: Connection): string | undefined {
-  if (c.state?.signed_in === false) return "signed out";
-  if (c.state?.asleep) return "asleep";
-  return undefined;
+export function connectionIcon(c: Connection): IconName {
+  return c.kind === "cloud" ? "cloud" : c.id === "local" ? "computer" : "link";
 }
 
-function hostOf(url: string): string {
-  try { return new URL(url).host; } catch { return url; }
+/** Shows `c` in this window, from anywhere in the app. */
+export function showConnection(c: Connection) {
+  switchTo(c);
+  // The Connections screen is no connection's own place, so a switch made on it goes to the projects.
+  if (parseRoute(location.hash).name === "connections") go({ name: "projects" });
+  void start();
 }
 
-/** The menu's groups: this computer's daemons, then one group per Quark Cloud, then actions. */
-export function switcherGroups(list: Connection[], currentId: string, actions: {
+/** Opens `c` in its own window; says why when it can't. */
+export function openWindow(c: Connection) {
+  openInNewWindow(c).catch((e) => console.warn("open window", errText(e)));
+}
+
+/** The menu: every connection with its status, then adding and managing them. */
+export function switcherGroups(list: ShownConnection[], actions: {
   pick: (c: Connection) => void;
-  newWindow?: () => void;
-  addAddress: () => void;
-  openCloud?: () => void;
-}): MenuGroup[] {
-  const entry = (c: Connection): MenuAction => ({
-    label: c.name,
-    icon: c.id === currentId ? <Icon name="check" size={13} /> : undefined,
-    detail: c.id === currentId ? "this window" : stateNote(c),
-    muted: c.state?.signed_in === false,
-    onSelect: () => { if (c.id !== currentId) actions.pick(c); },
-    testid: `connection-${c.id}`,
-  });
-  const groups: MenuGroup[] = [];
-  const here = list.filter((c) => c.kind === "local");
-  if (here.length) groups.push({ label: "This computer and other daemons", actions: here.map(entry) });
-  const clouds = new Map<string, Connection[]>();
-  for (const c of list) {
-    if (c.kind !== "cloud" || !c.control) continue;
-    clouds.set(c.control, [...(clouds.get(c.control) ?? []), c]);
-  }
-  for (const [control, cs] of clouds) {
-    groups.push({ label: `Quark Cloud · ${hostOf(control)}`, actions: [...cs].sort((a, b) => a.name.localeCompare(b.name)).map(entry) });
-  }
-  const more: MenuAction[] = [];
-  if (actions.newWindow) more.push({ label: "New window", icon: <Icon name="window" size={13} />, onSelect: actions.newWindow, testid: "connection-new-window" });
-  more.push({ label: "Another daemon address…", icon: <Icon name="computer" size={13} />, onSelect: actions.addAddress, testid: "connection-add-address" });
-  if (actions.openCloud) more.push({ label: "Quark Cloud…", icon: <Icon name="cloud" size={13} />, onSelect: actions.openCloud, testid: "connection-open-cloud" });
-  groups.push({ actions: more });
-  return groups;
+  newWindow?: (c: Connection) => void;
+  add: () => void;
+  manage: () => void;
+}, mod?: string): MenuGroup[] {
+  return [
+    {
+      label: "Show in this window",
+      actions: list.map(({ c, status, current }, i) => ({
+        label: c.name,
+        icon: <Icon name={connectionIcon(c)} />,
+        description: <Line c={c} status={status} />,
+        current,
+        detail: mod && i < 9 ? <Kbd keys={`${mod}${i + 1}`} /> : undefined,
+        onSelect: () => { if (!current) actions.pick(c); },
+        testid: `connection-${c.id}`,
+        aside: actions.newWindow && {
+          icon: <Icon name="window" size={15} />, label: `Open ${c.name} in a new window`,
+          onSelect: () => actions.newWindow!(c), testid: `connection-window-${c.id}`,
+        },
+      })),
+    },
+    {
+      actions: [
+        { label: "Add connection…", icon: <Icon name="plus" />, onSelect: actions.add, testid: "connection-add" },
+        { label: "Manage connections…", icon: <Icon name="settings" />, onSelect: actions.manage, testid: "connection-manage" },
+      ],
+    },
+  ];
 }
 
-export function ConnectionSwitcher({ onAddAddress, onOpenCloud }: { onAddAddress: () => void; onOpenCloud?: () => void }) {
-  const [list, setList] = useState(listConnections);
-  useEffect(() => onConnectionsChanged(() => setList(listConnections())), []);
-  const current = currentConnection();
-  const [error, setError] = useState<string | null>(null);
-  const groups = useMemo(() => switcherGroups(list, current.id, {
-    pick: (c) => { setError(null); switchTo(c); void start(); },
-    newWindow: canOpenWindows() ? () => { openInNewWindow(current).catch((e) => setError(String(e?.message ?? e))); } : undefined,
-    addAddress: onAddAddress,
-    openCloud: onOpenCloud,
-  }), [list, current.id, onAddAddress, onOpenCloud]);
+function Line({ c, status }: Pick<ShownConnection, "c" | "status">) {
+  return (
+    <span className="flex min-w-0 items-center gap-1.5 text-s text-dim">
+      <span className={`ui-dot ${status.tone}`} aria-hidden="true" />
+      <Fit>{statusLine(c, status)}</Fit>
+    </span>
+  );
+}
+
+/** How long a connection's last check stands before opening the menu asks again. */
+const FRESH_MS = 30_000;
+const checked = new Map<string, number>();
+
+/** Asks the connections this window isn't showing how they are, so the menu doesn't say what was true yesterday. */
+function refresh(list: ShownConnection[]) {
+  for (const { c, current } of list) {
+    if (current || Date.now() - (checked.get(c.id) ?? 0) < FRESH_MS) continue;
+    checked.set(c.id, Date.now());
+    void checkConnection(c);
+  }
+}
+
+export function ConnectionSwitcher({ mod }: { mod: string }) {
+  const { list, current } = useConnections();
+  const { c, status } = current;
+  const keys = canOpenWindows();
+
+  useEffect(() => {
+    // A browser keeps these keys for its own tabs, so they are the desktop app's only.
+    if (!keys) return;
+    const onKey = (e: KeyboardEvent) => {
+      const held = mod === "⌘" ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+      if (!held || e.shiftKey || e.altKey || !/^Digit[1-9]$/.test(e.code)) return;
+      const to = list[Number(e.code.slice(5)) - 1];
+      if (!to) return;
+      // Capture phase, so it works while a terminal has focus.
+      e.preventDefault(); e.stopPropagation();
+      if (!to.current) showConnection(to.c);
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [list, keys, mod]);
 
   return (
-    <>
-      <Menu label="Connections" groups={groups} trigger={
-        <button className="link mono sb-item sb-name" data-testid="connection-switcher"
-          title={`${current.name} · ${current.address}`} aria-label={`Connection: ${current.name}`}>
-          <Icon name={current.kind === "cloud" ? "cloud" : "computer"} size={13} />
-          <Fit>{current.kind === "cloud" ? current.name : current.address}</Fit>
-          <Icon name="chevron-down" size={11} />
-        </button>
-      } />
-      {error && <Fit className="bad">{error}</Fit>}
-    </>
+    <div className="px-2.5 pb-2">
+      <Menu label="Connections" onOpen={() => refresh(list)} width={348}
+        groups={switcherGroups(list, {
+          pick: showConnection,
+          newWindow: keys ? openWindow : undefined,
+          add: () => go({ name: "connections", id: "add" }),
+          manage: () => go({ name: "connections" }),
+        }, keys ? mod : undefined)}
+        trigger={
+          <button type="button" data-testid="connection-switcher" aria-label={`Connection: ${c.name}, ${status.word}`}
+            className="flex min-h-12 w-full cursor-pointer items-center gap-2.5 rounded-m border border-line-2 bg-surface-2 px-2.5 py-1.5 text-left font-sans text-control text-fg hover:bg-selection focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-accent data-[state=open]:bg-selection">
+            <span className="text-dim"><Icon name={connectionIcon(c)} /></span>
+            <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+              <Fit className="font-semibold">{c.name}</Fit>
+              <span className="flex min-w-0 items-center gap-1.5 text-s text-dim">
+                <span className={`ui-dot ${status.tone}`} aria-hidden="true" /><Fit>{status.word}</Fit>
+              </span>
+            </span>
+            <span className="text-dim"><Icon name="up-down" size={14} /></span>
+          </button>
+        } />
+    </div>
   );
 }

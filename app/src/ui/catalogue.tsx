@@ -307,7 +307,7 @@ export const CATALOGUE: CatalogueEntry[] = [
   {
     name: "Menu",
     when: "Offer a few app-wide actions or one choice from a small set behind a button, such as the app menu's Appearance. Not for picking a form value (use Select).",
-    contract: "trigger is a button element with its own aria-label; label names the menu; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect; description adds a second line, as on a choice; danger for removal, last in its own group and ending in … when a Dialog follows; disabled). Groups are split by a line and may carry an uppercase label.",
+    contract: "trigger is a button element with its own aria-label; label names the menu; onOpen refreshes what it lists; width fixes its width when rows vary; a group is a choice (value, options, onChange: the picked one shows a check and the menu stays open), a checkbox (label, checked, onCheckedChange: a switch that also keeps the menu open), checkboxes (several such switches, as a filter's file types) or actions (label, icon, detail, onSelect; description adds a second line, as on a choice; current ticks the one in use when the actions switch between things; aside is a second thing to do with the row, an icon button at its end; danger for removal, last in its own group and ending in … when a Dialog follows; disabled). Groups are split by a line and may carry an uppercase label.",
     example: () => <MenuExample />,
   },
   {

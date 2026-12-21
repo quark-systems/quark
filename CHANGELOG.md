@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Connections in the desktop app: a switcher at the top of the left list (This computer is always first, ⌘1 to ⌘9,
+  open in a new window), a Connections screen to add, rename, check, sign in or out of, and remove them and to pick
+  the one Quark opens on, and a page with a way back to This computer when one doesn't answer or is signed out.
+  Signing in to Quark Cloud no longer moves the window. Replaces the status bar menu and the Quark Cloud panel.
 - Kiro on Quark Cloud signs in with the person's AWS Builder ID (device sign-in on AWS's page) as well as a Kiro API key;
   the edge keeps and refreshes the tokens and runtimes hold only a placeholder login (quark#647).
 - Move as teams: a Project with a split plan (`export/teams/` in its workspace) moves to a Quark Cluster as its teams and

@@ -1,0 +1,94 @@
+// When the window's connection can't show anything: a page that says which one, why, and the ways
+// on, always with a way back to this computer. Once something has loaded it is a bar instead, so
+// what is on the screen stays readable.
+import React, { useEffect, useState } from "react";
+import { type Connection, listConnections } from "../connections";
+import { connectionKind } from "../api/client";
+import { go } from "../nav";
+import { start, useStore } from "../store";
+import { Banner, Button, StateShape } from "../ui";
+import { useSignIn } from "./cloudSignIn";
+import { showConnection } from "./ConnectionSwitcher";
+import { useConnections } from "./connectionStatus";
+
+const where = (c: Connection) => (c.kind === "cloud" ? c.control ?? c.address : c.address).replace(/^https?:\/\//, "");
+
+/** This computer, when the window shows something else and the app can go there. */
+function wayBack(current: string): Connection | null {
+  return listConnections().find((c) => c.id === "local" && c.id !== current) ?? null;
+}
+
+export function ConnectionDownPage({ why }: { why: "down" | "signed_out" }) {
+  const { c } = useConnections().current;
+  const back = wayBack(c.id);
+  const [trying, setTrying] = useState(false);
+  const { waiting, error, run, cancel } = useSignIn();
+  const out = why === "signed_out";
+  const retry = async () => { setTrying(true); try { await start(); } finally { setTrying(false); } };
+  return (
+    <div className="screen scroll grid place-items-center p-7" data-testid="connection-down">
+      <div role="alert" className="flex w-full max-w-[480px] min-w-0 flex-col gap-3.5 font-sans text-control text-dim">
+        <StateShape state={out ? "needs" : "warn"} className="scale-150" />
+        <h1 className="m-0 font-sans text-[22px] leading-[1.3] font-semibold text-fg wrap-anywhere">
+          {out ? `Signed out of ${c.name}` : `Can't reach ${c.name}`}
+        </h1>
+        <p className="m-0 leading-normal wrap-anywhere">
+          {waiting ? "Finish signing in in your browser. This page opens your projects when you're done."
+            : out ? "Sign in through your browser to see its projects. Your other connections are not affected."
+              : <>Nothing answered at <span className="font-mono text-fg">{where(c)}</span>. Quark keeps trying while this window is open.</>}
+        </p>
+        {error && <Banner tone="danger" title="Sign in didn't work.">{error}</Banner>}
+        <div className="flex flex-wrap gap-2 pt-1">
+          {out
+            ? <Button kind="primary" disabled={waiting} data-testid="sign-in-again" onClick={() => void run(c.control ?? "")}>{waiting ? "Waiting for the browser…" : "Sign in"}</Button>
+            : <Button kind="primary" disabled={trying} data-testid="connection-retry" onClick={() => void retry()}>{trying ? "Trying…" : "Try again"}</Button>}
+          {waiting && <Button onClick={cancel}>Cancel</Button>}
+          {back && !waiting && <Button data-testid="connection-back" onClick={() => showConnection(back)}>{`Switch to ${back.name}`}</Button>}
+          {c.id !== "local" && !waiting && <Button kind="quiet" onClick={() => go({ name: "connections", id: c.id })}>Edit connection</Button>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** How long a connection that was working may be quiet before the bar says so: a restart takes less. */
+const QUIET_MS = 5_000;
+
+export function ConnectionDownBar() {
+  const { c } = useConnections().current;
+  const loaded = useStore((s) => !!s.health);
+  const authExpired = useStore((s) => s.authExpired);
+  const lost = useStore((s) => !!s.health && !s.connected && !s.asleep && !s.authExpired);
+  const [quiet, setQuiet] = useState(false);
+  useEffect(() => {
+    if (!lost) { setQuiet(false); return; }
+    const t = setTimeout(() => setQuiet(true), QUIET_MS);
+    return () => clearTimeout(t);
+  }, [lost, c.id]);
+  const { waiting, error, run } = useSignIn();
+  const back = wayBack(c.id);
+  // A hosted page signs in through its gateway, whose sign-in runs on page load.
+  const cloud = connectionKind() === "cloud";
+  if (authExpired && (loaded || !cloud)) {
+    return (
+      <div className="session-banner auth-expired" role="alert" data-testid="auth-expired-banner">
+        <span className="min-w-0 wrap-anywhere">{!cloud ? "You were signed out. Sign in again to reconnect."
+          : error ? `Sign in didn't work. ${error}` : `Signed out of ${c.name}. Sign in to go on.`}</span>
+        <span className="spacer" />
+        {cloud && back && <Button onClick={() => showConnection(back)}>{`Switch to ${back.name}`}</Button>}
+        <Button kind="primary" data-testid="sign-in-again" disabled={waiting}
+          onClick={() => { if (cloud) void run(c.control ?? ""); else location.reload(); }}>
+          {waiting ? "Waiting for the browser…" : cloud ? "Sign in" : "Sign in again"}
+        </Button>
+      </div>
+    );
+  }
+  if (!lost || !quiet) return null;
+  return (
+    <div className="session-banner" role="status" data-testid="connection-lost">
+      <span className="min-w-0 wrap-anywhere">Lost {c.name}. Trying again…</span>
+      <span className="spacer" />
+      {back && <Button onClick={() => showConnection(back)}>{`Switch to ${back.name}`}</Button>}
+    </div>
+  );
+}

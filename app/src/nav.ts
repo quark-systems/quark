@@ -29,6 +29,7 @@ export const ROUTES = {
   pr: "pr/:id", // one pull request: checks, reviews, diff
   accounts: "accounts", // harness accounts, pools and quota
   defaults: "dispatch", // Dispatch in the app menu: the app-wide dispatch rules every project follows until it has its own
+  connections: "connections/:id?", // Connections: every Quark this app can show, optionally with one's details open
   hosts: "hosts", // every host: health, telemetry, what runs there, worktree pools
   updates: "updates/:action?", // Quark updates: what's available, install, roll back, settings; `check` checks on open
   setup: "setup", // what this machine still needs before Quark can run a project, with fixes

@@ -1,13 +1,9 @@
-// The status bar along the bottom of the window: the connection, then what runs and what limits it.
+// The status bar along the bottom of the window: whether it is connected, then what runs and what limits it.
+// Which connection it shows, and changing it, is at the top of the left list.
 // Every item is short and fixed; a name in it (a data plane, an account) truncates with Fit.
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { Account, daemonUrl, isHostedPage, remoteConnection, setDaemonUrl } from "../api";
-import { DEFAULT_DAEMON, setRemoteConnection } from "../api/client";
-import { ConnectionSwitcher } from "./ConnectionSwitcher";
-import { remoteAvailable } from "../remote";
-import { RemotePanel } from "./RemotePanel";
-import { DEVICE_CODE_EVENT, type DeviceCodeLink } from "../remote";
-import { loadAccounts, start, useStore } from "../store";
+import React, { useEffect, useMemo, useState } from "react";
+import { Account, daemonUrl, isHostedPage } from "../api";
+import { loadAccounts, useStore } from "../store";
 import { href } from "../nav";
 import { Fit, Icon } from "../ui";
 import { HarnessLogo } from "../components/WorkerCard/HarnessLogo";
@@ -42,42 +38,12 @@ export function workerCounts(tasks: { project_id: string; state: string; cleared
   return { running, queued };
 }
 
-const OPEN_REMOTE = "quark:open-remote";
-/** Opens the Quark Cloud panel (sign in, pick a Cluster) from anywhere in the window. */
-export function openRemotePanel() { window.dispatchEvent(new Event(OPEN_REMOTE)); }
-
 export function StatusBar() {
   const connected = useStore((s) => s.connected);
   const error = useStore((s) => s.error);
   const health = useStore((s) => s.health);
-  const [editing, setEditing] = useState(false);
-  const [url, setUrl] = useState(daemonUrl());
-  const [remoteOpen, setRemoteOpen] = useState(false);
-  const [deviceCode, setDeviceCode] = useState<DeviceCodeLink | null>(null);
-  useEffect(() => {
-    const open = () => setRemoteOpen(true);
-    // A device sign-in QR code opened the app: the panel opens on its approve step.
-    const device = (e: Event) => {
-      const d = (e as CustomEvent<DeviceCodeLink>).detail;
-      if (d?.control && d?.code) { setDeviceCode(d); setRemoteOpen(true); }
-    };
-    window.addEventListener(OPEN_REMOTE, open);
-    window.addEventListener(DEVICE_CODE_EVENT, device);
-    return () => { window.removeEventListener(OPEN_REMOTE, open); window.removeEventListener(DEVICE_CODE_EVENT, device); };
-  }, []);
-  const remote = remoteConnection();
-  // Served by a hosted quarkd, the page belongs to that daemon: its address is shown, not changed.
+  // Served by a hosted quarkd, the page belongs to that daemon: its address is shown.
   const hosted = isHostedPage() || !!health?.hosted;
-
-  const addAddress = useCallback(() => { setUrl(remote ? DEFAULT_DAEMON : daemonUrl()); setEditing(true); }, [remote]);
-  const openCloud = useCallback(() => setRemoteOpen(true), []);
-  const save = () => {
-    // Another address is a daemon of its own, not this Cluster's.
-    if (remote) setRemoteConnection(null);
-    setDaemonUrl(url);
-    setEditing(false);
-    void start();
-  };
 
   return (
     <footer className="statusbar" data-testid="statusbar">
@@ -85,19 +51,7 @@ export function StatusBar() {
         title={health ? `quarkd ${health.build ?? health.version}` : undefined}>
         <span className={"ui-dot " + (connected ? "ready" : "failed")} aria-hidden="true" />{connected ? "connected" : "disconnected"}
       </span>
-      {remoteOpen && <RemotePanel key={deviceCode?.code ?? "panel"} deviceCode={deviceCode}
-        onClose={() => { setRemoteOpen(false); setDeviceCode(null); }} />}
-      {hosted ? (
-        <span className="mono sb-item sb-name" data-testid="daemon-url"><Fit>{daemonUrl()}</Fit></span>
-      ) : editing ? (
-        <form className="daemon-form" onSubmit={(e) => { e.preventDefault(); save(); }}>
-          <input autoFocus value={url} onChange={(e) => setUrl(e.target.value)} aria-label="Daemon URL"
-            onKeyDown={(e) => { if (e.key === "Escape") setEditing(false); }} />
-          <button className="btn small" type="submit">Connect</button>
-        </form>
-      ) : (
-        <ConnectionSwitcher onAddAddress={addAddress} onOpenCloud={remoteAvailable() ? openCloud : undefined} />
-      )}
+      {hosted && <span className="mono sb-item sb-name" data-testid="daemon-url"><Fit>{daemonUrl()}</Fit></span>}
       {connected && <HealthItem />}
       {connected && <Workers />}
       {connected && <Quota />}
