@@ -627,3 +627,51 @@ func TestClusterActivityPingIsRecordedWithoutWaking(t *testing.T) {
 	default:
 	}
 }
+
+// The desktop app calls a Cluster from its own origin: its preflight (no token) and this gateway's own errors must
+// carry CORS headers, and the core's answers only quarkd's.
+func TestClusterAnswersTheDesktopAppsCORS(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	req := func(method, origin, auth string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/dp/dp_abc/v1/projects", nil)
+		r.Header.Set("Origin", origin)
+		if method == http.MethodOptions {
+			r.Header.Set("Access-Control-Request-Method", "GET")
+			r.Header.Set("Access-Control-Request-Headers", "authorization")
+		}
+		if auth != "" {
+			r.Header.Set("Authorization", "Bearer "+auth)
+		}
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+
+	w := req(http.MethodOptions, "tauri://localhost", "")
+	if w.Code != 204 || w.Header().Get("Access-Control-Allow-Origin") != "tauri://localhost" ||
+		!strings.Contains(w.Header().Get("Access-Control-Allow-Headers"), "authorization") {
+		t.Fatalf("preflight: %d %v", w.Code, w.Header())
+	}
+	select {
+	case r := <-f.seen:
+		t.Fatalf("preflight reached the core: %s", r.URL.Path)
+	default:
+	}
+
+	w = req(http.MethodGet, "http://localhost:1420", "")
+	if w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "http://localhost:1420" ||
+		!strings.Contains(w.Header().Get("Access-Control-Expose-Headers"), asleepHeader) {
+		t.Fatalf("401: %d %v", w.Code, w.Header())
+	}
+
+	if w = req(http.MethodOptions, "https://evil.example", ""); w.Code != 401 || w.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("other origin's preflight: %d %v", w.Code, w.Header())
+	}
+
+	w = req(http.MethodGet, "tauri://localhost", f.token(t, nil))
+	<-f.seen
+	if w.Code != 200 || len(w.Header().Values("Access-Control-Allow-Origin")) != 0 {
+		t.Fatalf("proxied answer keeps only the core's CORS: %d %v", w.Code, w.Header())
+	}
+}
