@@ -3442,6 +3442,39 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
     );
 }
 
+#[tokio::test]
+async fn orgs_made_at_once_with_one_name_get_their_own_slugs() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    // A name no other run used, so none finds its slug already taken.
+    let name = format!("Rush {}", OffsetDateTime::now_utc().unix_timestamp_nanos());
+    let mut calls = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let (r, at, name) = (r.clone(), at.to_string(), name.clone());
+        calls.spawn(async move {
+            call(
+                &r,
+                "POST",
+                "/v1/orgs",
+                Some(&at),
+                Some(json!({ "name": name })),
+            )
+            .await
+        });
+    }
+    let mut slugs = std::collections::HashSet::new();
+    while let Some(done) = calls.join_next().await {
+        let (s, org, _) = done.unwrap();
+        assert!(s.is_success(), "{s} {org}");
+        slugs.insert(org["slug"].as_str().unwrap().to_string());
+    }
+    assert_eq!(slugs.len(), 8);
+}
+
 /// Waits for the Quark Cluster to be handed `dp`'s registration code.
 async fn code_for(cluster: &EgressCluster, dp: &str) -> String {
     for _ in 0..200 {

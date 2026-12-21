@@ -401,6 +401,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Two orgs made on Quark Cloud at the same moment with the same name both succeed; one used to fail with an internal
+  error.
 - Quark Desktop and QuarkBar built from source no longer ask for the macOS login password every few minutes. Builds
   without a team's signature keep the Quark Cloud sign-in in `dev-secrets.json` (0600) beside the connection list
   instead of the Keychain; sign in to Quark Cloud once more after updating. Signed releases still use the Keychain.
