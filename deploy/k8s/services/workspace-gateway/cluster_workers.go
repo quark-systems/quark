@@ -164,7 +164,31 @@ func (c *clusters) serveMachines(w http.ResponseWriter, r *http.Request, dp, res
 		}
 		writeJSON(w, machineOf(a))
 	case action == "" && r.Method == http.MethodPut:
+		// {"project": id} makes it a host for that project's workers alone, with its secrets (project_secrets.go).
+		// No body, or an older core: a host for any project.
+		var body struct {
+			Project *string `json:"project"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"project\": ...} or no body")
+			return
+		}
+		if body.Project != nil {
+			if *body.Project != "" && !projectID.MatchString(*body.Project) {
+				clusterError(w, http.StatusBadRequest, "bad_request", "not a project id")
+				return
+			}
+			if c.secrets != nil {
+				if err := c.secrets.PinMachine(r.Context(), dp, name, *body.Project); err != nil {
+					clusterError(w, http.StatusBadGateway, "provision_failed", "the host's project: "+err.Error())
+					return
+				}
+			}
+		}
 		opts, err := c.coreEgress(r.Context(), dp)
+		if err == nil {
+			opts, err = c.workerEgress(r.Context(), dp, name, opts)
+		}
 		if err != nil {
 			clusterError(w, http.StatusBadGateway, "provision_failed", "the org's agents: "+err.Error())
 			return

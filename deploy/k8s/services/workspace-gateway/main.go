@@ -306,6 +306,7 @@ func main() {
 		cl := newClusters(g, g.proxy.Transport, tok, cloud, internal, keys, prov)
 		cl.agents = &awsOrgAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.people = &awsPersonAgents{ddb: ddb, kms: kmsc, table: users, keyID: k}
+		cl.secrets = &awsProjectSecrets{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.ghTokens = &awsTokenStore{ddb: ddb, kms: kmsc, table: users, keyID: k}
 		cl.roles = stsRoles{sts: sts.NewFromConfig(cfg)}
 		own, err := ownAccountFromGuard(os.Getenv("AWS_AGENT_GUARD_POLICY_ARN"))

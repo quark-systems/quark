@@ -259,7 +259,12 @@ func (c *clusters) resyncCore(ctx context.Context, dp string) {
 	for _, a := range actors {
 		if name := a.GetMetadata().GetName(); strings.HasPrefix(name, workerPrefix) {
 			ref := actorRef{atespace: clusterRef(dp).atespace, name: name}
-			if err := c.g.prov.EgressPolicy(ctx, ref, workerTemplate, opts); err != nil {
+			wopts, err := c.workerEgress(ctx, dp, strings.TrimPrefix(name, workerPrefix), opts)
+			if err != nil {
+				slog.Warn("worker egress", "dp", dp, "machine", name, "err", err)
+				continue
+			}
+			if err := c.g.prov.EgressPolicy(ctx, ref, workerTemplate, wopts); err != nil {
 				slog.Warn("worker egress policy", "dp", dp, "machine", name, "err", err)
 			}
 		}

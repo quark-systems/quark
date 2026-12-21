@@ -765,7 +765,7 @@ impl quark_supervisor::HostPlace for Place {
 /// Every worker host's connection loop.
 pub struct WorkerHosts {
     places: Places,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
 }
 
 impl WorkerHosts {
@@ -845,6 +845,7 @@ impl WorkerHosts {
         } else {
             None
         };
+        let mut cluster_machines = None;
         let cluster: Option<Arc<dyn Backend>> = if file
             .hosts
             .iter()
@@ -867,6 +868,7 @@ impl WorkerHosts {
                 enrolments.clone(),
                 &nodes.data_plane,
             ));
+            cluster_machines = Some(backend.clone());
             let waiting = Arc::new(crate::remote_nodes::DialIns::default());
             let gate = Arc::new(crate::remote_nodes::Gate::new(
                 nodes.issuer.clone(),
@@ -886,75 +888,43 @@ impl WorkerHosts {
         } else {
             None
         };
+        let adder = HostAdder {
+            boxd,
+            ec2,
+            cluster,
+            boxd_spec,
+            dial_ins,
+            wiring: wiring.clone(),
+            local,
+            home: home.to_path_buf(),
+        };
         for h in file.hosts {
-            let reach = h.reach()?;
-            let backend = match &reach {
-                Reach::Machine { backend, .. } if backend == "boxd" => boxd.clone(),
-                Reach::Machine { backend, .. } if backend == "ec2" => ec2.clone(),
-                Reach::Machine { backend, .. } if backend == "cluster" => cluster.clone(),
-                Reach::Machine { backend, .. } => bail!("host {}: no backend {backend}", h.id),
-                Reach::Ssh(_) => None,
-            };
-            let is_ec2 = matches!(&reach, Reach::Machine { backend, .. } if backend == "ec2" || backend == "cluster");
-            let host_cpus = h.cpus;
-            wiring.sessions.expect_host(h.id.clone());
-            wiring.remotes.write().unwrap().insert(h.id.clone());
-            wiring
-                .registry
-                .register(Host {
-                    id: h.id.clone(),
-                    name: h.machine.clone().or(h.ssh.clone()).unwrap_or_default(),
-                    runtime: match reach {
-                        Reach::Machine { .. } => RuntimeKind::Hosted,
-                        Reach::Ssh(_) => RuntimeKind::Ssh,
-                    },
-                    platform: Platform {
-                        os: "linux".into(),
-                        arch: String::new(),
-                    },
-                    capacity: Capacity {
-                        cpus: if is_ec2 {
-                            h.cpus
-                        } else {
-                            h.cpus.max(boxd_spec.vcpu.unwrap_or(0))
-                        },
-                        memory_bytes: 0,
-                        disk_bytes: 0,
-                        max_workers: h.max_workers,
-                    },
-                    health: Health::Unreachable {
-                        reason: "connecting".into(),
-                    },
-                    projects: h.projects.clone(),
-                    tasks: Vec::new(),
-                })
-                .await
-                .with_context(|| format!("registering worker host {}", h.id))?;
-            let (demand, wake) = wiring.places.expect(h.id.clone());
-            let conn = Connection {
-                idle_after: h.idle_after(&reach),
-                demand,
-                wake,
-                relay: h.relay(&reach),
-                reach,
-                host: h,
-                backend,
-                vcpu: if is_ec2 {
-                    (host_cpus > 0).then_some(host_cpus)
-                } else {
-                    boxd_spec.vcpu
-                },
-                snapshot: if is_ec2 {
-                    None
-                } else {
-                    boxd_spec.snapshot.clone()
-                },
-                dial_ins: dial_ins.clone(),
-                wiring: wiring.clone(),
-                local: local.clone(),
-                quark_home: home.to_path_buf(),
-            };
-            tasks.push(tokio::spawn(conn.run()));
+            tasks.push(adder.add(h).await?);
+        }
+        let tasks = Arc::new(std::sync::Mutex::new(tasks));
+        // A Project with secrets at the edge runs its workers on worker hosts
+        // of its own: the edge adds a secret per worker host, not per worker.
+        if let Some(machines) = cluster_machines {
+            let hosts = Arc::new(ClusterProjectHosts {
+                adder,
+                machines,
+                idle_minutes: std::env::var(CLUSTER_WORKER_IDLE_ENV)
+                    .ok()
+                    .and_then(|m| m.trim().parse::<u32>().ok()),
+                made: std::sync::Mutex::new(std::collections::HashSet::new()),
+                tasks: tasks.clone(),
+            });
+            match wiring.credentials.store().projects_with_edge_secrets() {
+                Ok(projects) => {
+                    for p in projects {
+                        crate::project_secrets::ProjectHosts::ensure(hosts.as_ref(), &p);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not read which Projects keep secrets at the edge")
+                }
+            }
+            crate::project_secrets::set_hosts(hosts);
         }
         Ok(Self {
             places: wiring.places.clone(),
@@ -963,12 +933,167 @@ impl WorkerHosts {
     }
 
     pub fn stop(self) {
-        for t in self.tasks {
+        for t in self
+            .tasks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .drain(..)
+        {
             t.abort();
         }
         for p in self.places.connected.read().unwrap().values() {
             p.link.close();
         }
+    }
+}
+
+/// What adds a worker host: the backends and the core's wiring.
+#[derive(Clone)]
+struct HostAdder {
+    boxd: Option<Arc<dyn Backend>>,
+    ec2: Option<Arc<dyn Backend>>,
+    cluster: Option<Arc<dyn Backend>>,
+    boxd_spec: BoxdSettings,
+    dial_ins: Option<Arc<crate::remote_nodes::DialIns>>,
+    wiring: Wiring,
+    local: Arc<dyn Exec>,
+    home: PathBuf,
+}
+
+impl HostAdder {
+    /// Register `h` and keep it connected.
+    async fn add(&self, h: HostConfig) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let reach = h.reach()?;
+        let backend = match &reach {
+            Reach::Machine { backend, .. } if backend == "boxd" => self.boxd.clone(),
+            Reach::Machine { backend, .. } if backend == "ec2" => self.ec2.clone(),
+            Reach::Machine { backend, .. } if backend == "cluster" => self.cluster.clone(),
+            Reach::Machine { backend, .. } => bail!("host {}: no backend {backend}", h.id),
+            Reach::Ssh(_) => None,
+        };
+        let is_ec2 = matches!(&reach, Reach::Machine { backend, .. } if backend == "ec2" || backend == "cluster");
+        let host_cpus = h.cpus;
+        self.wiring.sessions.expect_host(h.id.clone());
+        self.wiring.remotes.write().unwrap().insert(h.id.clone());
+        self.wiring
+            .registry
+            .register(Host {
+                id: h.id.clone(),
+                name: h.machine.clone().or(h.ssh.clone()).unwrap_or_default(),
+                runtime: match reach {
+                    Reach::Machine { .. } => RuntimeKind::Hosted,
+                    Reach::Ssh(_) => RuntimeKind::Ssh,
+                },
+                platform: Platform {
+                    os: "linux".into(),
+                    arch: String::new(),
+                },
+                capacity: Capacity {
+                    cpus: if is_ec2 {
+                        h.cpus
+                    } else {
+                        h.cpus.max(self.boxd_spec.vcpu.unwrap_or(0))
+                    },
+                    memory_bytes: 0,
+                    disk_bytes: 0,
+                    max_workers: h.max_workers,
+                },
+                health: Health::Unreachable {
+                    reason: "connecting".into(),
+                },
+                projects: h.projects.clone(),
+                tasks: Vec::new(),
+            })
+            .await
+            .with_context(|| format!("registering worker host {}", h.id))?;
+        let (demand, wake) = self.wiring.places.expect(h.id.clone());
+        let conn = Connection {
+            idle_after: h.idle_after(&reach),
+            demand,
+            wake,
+            relay: h.relay(&reach),
+            reach,
+            host: h,
+            backend,
+            vcpu: if is_ec2 {
+                (host_cpus > 0).then_some(host_cpus)
+            } else {
+                self.boxd_spec.vcpu
+            },
+            snapshot: if is_ec2 {
+                None
+            } else {
+                self.boxd_spec.snapshot.clone()
+            },
+            dial_ins: self.dial_ins.clone(),
+            wiring: self.wiring.clone(),
+            local: self.local.clone(),
+            quark_home: self.home.clone(),
+        };
+        Ok(tokio::spawn(conn.run()))
+    }
+}
+
+/// The name of the Quark Cluster worker host that runs `project`'s workers
+/// alone: `p` and 10 hex digits of its id's hash, within a machine name's
+/// 40 characters whatever the id.
+pub fn project_machine(project: &str) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(project.as_bytes());
+    let hex: String = h.iter().map(|b| format!("{b:02x}")).collect();
+    format!("p{}", &hex[..10])
+}
+
+/// The worker host config for `project`'s own Quark Cluster worker host.
+fn project_host(project: &str, idle_minutes: Option<u32>) -> HostConfig {
+    let machine = project_machine(project);
+    HostConfig {
+        id: HostId::from(format!("project-host-{machine}")),
+        backend: Some("cluster".into()),
+        machine: Some(machine),
+        ssh: None,
+        relay: None,
+        relay_port: RELAY_PORT,
+        projects: vec![ProjectId::from(project.to_string())],
+        max_workers: 0,
+        cpus: 0,
+        idle_minutes,
+    }
+}
+
+/// Gives Projects worker hosts of their own on the Quark Cluster
+/// ([`crate::project_secrets::ProjectHosts`]).
+struct ClusterProjectHosts {
+    adder: HostAdder,
+    machines: Arc<crate::cluster_machines::ClusterMachines>,
+    idle_minutes: Option<u32>,
+    made: std::sync::Mutex<std::collections::HashSet<String>>,
+    tasks: Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl crate::project_secrets::ProjectHosts for ClusterProjectHosts {
+    fn ensure(&self, project: &str) {
+        if !self
+            .made
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(project.to_string())
+        {
+            return;
+        }
+        let h = project_host(project, self.idle_minutes);
+        let machine = h.machine.clone().unwrap_or_default();
+        self.machines.pin(&machine, project);
+        tracing::info!(%project, host = %h.id, %machine, "the Project gets a worker host of its own for its secrets");
+        let (adder, tasks, project) = (self.adder.clone(), self.tasks.clone(), project.to_string());
+        tokio::spawn(async move {
+            match adder.add(h).await {
+                Ok(t) => tasks.lock().unwrap_or_else(|e| e.into_inner()).push(t),
+                Err(e) => {
+                    tracing::warn!(%project, error = %format!("{e:#}"), "could not add the Project's own worker host")
+                }
+            }
+        });
     }
 }
 
@@ -1712,6 +1837,30 @@ fn upstream(listen: SocketAddr) -> SocketAddr {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_project_with_edge_secrets_gets_a_worker_host_of_its_own() {
+        let h = project_host("prj_01a0fe6f61ca72a5803eeb6b29a2b60a", Some(15));
+        let machine = h.machine.clone().unwrap();
+        assert_eq!(machine.len(), 11);
+        assert!(machine.starts_with('p') && machine[1..].bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            project_machine("prj_01a0fe6f61ca72a5803eeb6b29a2b60a"),
+            machine,
+            "stable"
+        );
+        assert_ne!(project_machine("prj_other"), machine);
+        assert_eq!(h.backend.as_deref(), Some("cluster"));
+        assert_eq!(
+            h.projects,
+            vec![ProjectId::from(
+                "prj_01a0fe6f61ca72a5803eeb6b29a2b60a".to_string()
+            )]
+        );
+        assert_eq!(h.id.as_str(), format!("project-host-{machine}"));
+        // The shared hosts' machines are w<n>: never the same name.
+        assert!(!machine.starts_with('w'));
+    }
 
     #[test]
     fn a_host_that_stays_down_is_reverted_then_replaced_then_reported() {

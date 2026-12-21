@@ -239,6 +239,21 @@ export interface SignInRule { mode: SignInMode; admins: string[]; people: Allowe
 /** `deployment_admin`: may manage who signs in (the console's Sign-in page). */
 export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: boolean; sign_in?: SignInMode }
 
+/**
+ * One of the person's custom secrets: a key a tool reads from an environment variable. Quark Cloud keeps
+ * the rules and the last 4 characters (`hint`), never the value: the Quark Cluster's edge keeps that sealed.
+ * `mode` "edge": workers get a stand-in and the edge puts the value in `header` (after `prefix`) on requests
+ * to `hosts`. "value": workers get the real value in their environment (weaker; the org may not allow it).
+ * `projects`: the project ids whose workers get it; null for all of the person's projects.
+ */
+/** What the person may keep, from the orgs they are in: the strictest of each. */
+/** An org's rules for its members' custom secrets (admins). `hosts` null: any host. */
+export interface SecretPolicy {
+  allowed: boolean; value_mode: boolean; hosts: string[] | null; blocked: string[];
+  /** How many projects keep secrets, how many secrets, and how many use the real value. */
+  projects?: number; secrets?: number; value_secrets?: number;
+}
+
 export const api = {
   me: () => call<Me>("GET", "/v1/me"),
   /** Quark Cloud's releases, newest first, and the one running. */
@@ -277,6 +292,8 @@ export const api = {
   /** Assumes the role again and answers the account as it now stands. */
   checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),
   myCloudAccounts: () => call<{ accounts: MyCloudAccount[] }>("GET", "/v1/me/cloud-accounts").then((r) => r.accounts),
+  secretPolicy: (o: string) => call<SecretPolicy>("GET", `${org(o)}/secret-policy`),
+  setSecretPolicy: (o: string, p: Omit<SecretPolicy, "projects" | "secrets" | "value_secrets">) => call<SecretPolicy>("PUT", `${org(o)}/secret-policy`, p),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
   setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") =>
     call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, method ? { key, method } : { key }),

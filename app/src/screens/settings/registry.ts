@@ -36,7 +36,7 @@ export interface SettingDef {
 export const GROUPS: SettingsGroup[] = [
   { id: "general", label: "General", question: "What is it called and how does it show?", icon: "id-card", keywords: "identity name look appearance" },
   { id: "repositories", label: "Repositories", question: "What does it work on?", icon: "repository", keywords: "repo repos git code sources" },
-  { id: "connections", label: "Connections", question: "What outside services does it use?", icon: "link", keywords: "connections integrations services issues tracker cloud aws accounts" },
+  { id: "connections", label: "Connections", question: "What outside services does it use?", icon: "link", keywords: "connections integrations services issues tracker cloud aws accounts secrets keys tokens" },
   { id: "coordinator", label: "Coordinator", question: "Who runs it?", icon: "compass", keywords: "agent model harness context captain" },
   { id: "dispatch", label: "Dispatch", question: "Which agent gets each task?", icon: "fork", keywords: "workers routing assign rules" },
   { id: "merging", label: "Merging", question: "How does work ship?", icon: "shield-check", keywords: "verification merge merging ship gates checks pull request pr ci verify" },
@@ -53,6 +53,7 @@ export const SETTINGS: SettingDef[] = [
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
   { id: "issue-tracking", group: "connections", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
+  { id: "secrets", group: "connections", title: "Secrets", help: "Keys this project's tools read from a variable, such as HF_TOKEN. Each project keeps its own values; on Quark Cloud the agent never sees them.", keywords: "secret secrets token api key keys env environment variable vault hugging face hf_token credential", wide: true },
   { id: "cloud-account", group: "connections", title: "Cloud account", help: "The cloud account this project's agents work in, and their AWS region there. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role region deploy infrastructure gcp azure" },
 
   { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },

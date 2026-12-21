@@ -764,6 +764,12 @@ impl Spawner for RecordingSpawner {
             .assignment
             .env
             .extend(crate::cloud_credentials::env_for(request.project.as_str()));
+        // Its custom secrets: a stand-in for one at the edge, a reference
+        // the supervisor resolves for one with the real value.
+        request
+            .assignment
+            .env
+            .extend(crate::project_secrets::env_for(request.project.as_str()));
         let res = self.inner.spawn(host, request).await;
         if let Err(e) = &res {
             self.failures

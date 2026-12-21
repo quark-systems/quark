@@ -106,14 +106,15 @@ type clusters struct {
 	// githubEgress: Quark Cloud gives cores a placeholder GitHub token and the egress adds the real one
 	// (CLUSTER_GITHUB_EGRESS), so cores get egress-rules-cluster-github.yaml.
 	githubEgress bool
-	agents       orgAgentStore    // org-provided agents (org_agents.go); nil keeps none
-	people       personAgentStore // people's own agents (person_agents.go); nil keeps none
-	ghTokens     tokenStore       // people's GitHub sign-ins from Quark Cloud (person_github.go); nil keeps none
-	roles        roleAssumer      // orgs' AWS roles (aws_roles.go); nil assumes none
-	own          ownAccount       // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
-	workers      *clusterWorkers  // worker hosts (cluster_workers.go); nil runs none
-	egressSynced map[string]bool  // dp -> its egress policy was put since this gateway started
-	upgrading    map[string]bool  // dp -> an upgrade of it is running (upgrade)
+	agents       orgAgentStore      // org-provided agents (org_agents.go); nil keeps none
+	people       personAgentStore   // people's own agents (person_agents.go); nil keeps none
+	secrets      projectSecretStore // projects' custom secrets (project_secrets.go); nil keeps none
+	ghTokens     tokenStore         // people's GitHub sign-ins from Quark Cloud (person_github.go); nil keeps none
+	roles        roleAssumer        // orgs' AWS roles (aws_roles.go); nil assumes none
+	own          ownAccount         // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
+	workers      *clusterWorkers    // worker hosts (cluster_workers.go); nil runs none
+	egressSynced map[string]bool    // dp -> its egress policy was put since this gateway started
+	upgrading    map[string]bool    // dp -> an upgrade of it is running (upgrade)
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
@@ -264,6 +265,14 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	dp, sub, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/_clusters/"), "/")
 	if !dataPlaneID.MatchString(dp) {
 		clusterError(w, http.StatusBadRequest, "bad_request", "not a data plane id")
+		return
+	}
+	if sub == "secret-policy" {
+		c.serveSecretPolicy(w, r, dp)
+		return
+	}
+	if strings.HasPrefix(sub, "projects/") {
+		c.serveProjectSecrets(w, r, dp, strings.TrimPrefix(sub, "projects/"))
 		return
 	}
 	if sub == "machines" || strings.HasPrefix(sub, "machines/") {

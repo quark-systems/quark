@@ -1637,6 +1637,7 @@ struct EgressCluster {
     orgs: std::sync::Mutex<Vec<(String, String)>>, // (data plane, org)
     agents: std::sync::Mutex<Vec<AgentCall>>,
     machines: std::sync::Mutex<Vec<MachineCall>>,
+    secrets: std::sync::Mutex<Vec<MachineCall>>,
     owners: std::sync::Mutex<Vec<(String, String)>>, // (data plane, owner)
     people: std::sync::Mutex<Vec<AgentCall>>,        // (user, kind, key, clusters)
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
@@ -1788,6 +1789,26 @@ impl quark_control::clusters::Clusters for EgressCluster {
             ("POST", p) if p.ends_with("/link") => (202, serde_json::Value::Null),
             ("POST", _) | ("DELETE", _) => (204, serde_json::Value::Null),
             _ => (200, json!({"name": "w1", "id": "u", "state": "running"})),
+        })
+    }
+    async fn secrets(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), method.into(), path.into(), body));
+        Ok(if path.contains("sec_bad") {
+            (
+                422,
+                json!({"error": {"message": "Quark already signs in to github.com"}}),
+            )
+        } else {
+            (204, serde_json::Value::Null)
         })
     }
 }
@@ -2145,6 +2166,158 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         Some(json!({"knock": "{\"nonce\":\"n\"}"}))
     )));
     assert_eq!(calls.len(), 5, "{calls:?}");
+
+    // A worker host made for one project carries its name to the Quark Cluster.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{machines}/p1"),
+        Some(&ct),
+        Some(json!({"project": "prj_1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        cluster.machines.lock().unwrap().last().unwrap(),
+        &(
+            dp.clone(),
+            "PUT".into(),
+            "/p1".into(),
+            Some(json!({"project": "prj_1"}))
+        )
+    );
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{machines}/p1"),
+        Some(&ct),
+        Some(json!({"project": "../x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Custom secrets: the default policy allows them at the edge, not the real value.
+    let policy = format!("/v1/orgs/{org}/secret-policy");
+    let (s, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["allowed"].as_bool(),
+            v["value_mode"].as_bool(),
+            v["hosts"].is_null()
+        ),
+        (Some(true), Some(false), true)
+    );
+    let secret = format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_hf0001");
+    let hf = json!({"mode": "edge", "hosts": ["huggingface.co", "*.huggingface.co"], "header": "Authorization", "prefix": "Bearer ", "value": "hf_abc"});
+    let (s, _, _) = call(&r, "PUT", &secret, Some(at), Some(hf.clone())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "only the core");
+    let (s, v, _) = call(&r, "PUT", &secret, Some(&ct), Some(hf.clone())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    {
+        let sent = cluster.secrets.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].2, "/secret-policy");
+        assert_eq!(sent[1].2, "/projects/prj_1/secrets/sec_hf0001");
+        assert_eq!(sent[1].3.as_ref().unwrap()["value"], "hf_abc");
+    }
+    let real = json!({"mode": "value", "hosts": ["api.groq.com"]});
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0001"),
+        Some(&ct),
+        Some(real.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v, _) = call(&r, "PUT", &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_bad0001"), Some(&ct),
+        Some(json!({"mode": "edge", "hosts": ["github.com"], "header": "Authorization", "value": "x"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // The admin allows the real value, for listed hosts only.
+    let (s, v, _) = call(&r, "PUT", &policy, Some(at),
+        Some(json!({"allowed": true, "value_mode": true, "hosts": ["Huggingface.co", "api.groq.com"], "blocked": []}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["hosts"], json!(["huggingface.co", "api.groq.com"]));
+    let n = cluster.secrets.lock().unwrap().len();
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0001"),
+        Some(&ct),
+        Some(real),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(
+        cluster.secrets.lock().unwrap().len(),
+        n,
+        "a real value never reaches the edge"
+    );
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0002"),
+        Some(&ct),
+        Some(json!({"mode": "value", "hosts": ["api.groq.com"], "value": "gsk"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(&r, "PUT", &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_rp0001"), Some(&ct),
+        Some(json!({"mode": "edge", "hosts": ["api.replicate.com"], "header": "Authorization", "value": "r8"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a host the org doesn't list");
+    let (_, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(
+        (
+            v["secrets"].as_i64(),
+            v["projects"].as_i64(),
+            v["value_secrets"].as_i64()
+        ),
+        (Some(2), Some(1), Some(1)),
+        "{v}"
+    );
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{dp}/secret-policy"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["value_mode"].as_bool(), v["edge"].as_bool()),
+        (StatusCode::OK, Some(true), Some(true)),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("hf_abc"));
+
+    // Off: kept here and pushed to the edge.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &policy,
+        Some(at),
+        Some(json!({"allowed": false, "value_mode": false, "hosts": null})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        cluster.secrets.lock().unwrap().last().unwrap(),
+        &(
+            dp.clone(),
+            "PUT".into(),
+            "/secret-policy".into(),
+            Some(json!({"allowed": false, "hosts": null, "blocked": []}))
+        )
+    );
+    let (s, _, _) = call(&r, "PUT", &secret, Some(&ct), Some(hf)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(&r, "DELETE", &secret, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "removing is always allowed");
+    assert_eq!(cluster.secrets.lock().unwrap().last().unwrap().1, "DELETE");
+    let (_, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(v["secrets"].as_i64(), Some(1));
 }
 
 /// A Quark Cluster that can't make Clusters (its own database is down, say):

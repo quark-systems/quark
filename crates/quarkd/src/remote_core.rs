@@ -1033,6 +1033,74 @@ pub struct GitHubAccess {
 }
 
 #[async_trait::async_trait]
+impl crate::project_secrets::Cloud for Core {
+    async fn rules(&self) -> anyhow::Result<Option<crate::project_secrets::CloudRules>> {
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/secret-policy",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(res.error_for_status()?.json().await?))
+    }
+
+    async fn put(
+        &self,
+        project: &str,
+        id: &str,
+        body: serde_json::Value,
+    ) -> Result<(), crate::project_secrets::Refused> {
+        use crate::project_secrets::Refused;
+        let token = self.core_token().map_err(Refused::Unavailable)?;
+        let res = self
+            .http
+            .put(self.project_secret_url(project, id))
+            .bearer_auth(token)
+            .json(&body)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| Refused::Unavailable(e.into()))?;
+        let status = res.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = res.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.pointer("/error/message")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| text.trim().to_string());
+        Err(match status {
+            StatusCode::FORBIDDEN => Refused::Policy(message),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => Refused::Invalid(message),
+            s => Refused::Unavailable(anyhow::anyhow!("Quark Cloud answered {s}: {message}")),
+        })
+    }
+
+    async fn remove(&self, project: &str, id: &str) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .delete(self.project_secret_url(project, id))
+            .bearer_auth(self.core_token()?)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await?;
+        if !res.status().is_success() && res.status() != StatusCode::NOT_FOUND {
+            anyhow::bail!("Quark Cloud answered {}", res.status());
+        }
+        Ok(())
+    }
+}
+
+#[async_trait::async_trait]
 impl crate::credentials::GitHubAccessSource for Core {
     async fn github_access(&self, repo: &str) -> anyhow::Result<Option<GitHubAccess>> {
         Core::github_access(self, repo).await
@@ -1265,6 +1333,14 @@ impl Core {
             return Ok(None);
         }
         Ok(Some(res.error_for_status()?.json().await?))
+    }
+
+    fn project_secret_url(&self, project: &str, id: &str) -> String {
+        format!(
+            "{}/v1/data-planes/{}/projects/{project}/secrets/{id}",
+            self.cfg.reach(),
+            self.cfg.data_plane
+        )
     }
 
     fn machines_url(&self, rest: &str) -> String {
@@ -1663,8 +1739,10 @@ impl crate::cluster_machines::ClusterApi for Core {
     async fn put_machine(
         &self,
         name: &str,
+        project: Option<&str>,
     ) -> anyhow::Result<crate::cluster_machines::MachineInfo> {
-        self.machines_call(Method::PUT, &format!("/{name}"), None)
+        let body = project.map(|p| serde_json::json!({ "project": p }));
+        self.machines_call(Method::PUT, &format!("/{name}"), body)
             .await?
             .context("Quark Cloud runs no worker hosts for this Cluster")?
             .json()

@@ -362,5 +362,6 @@ where
 /// one: a relaunch's environment replaces the one it started with.
 fn with_cloud(project: &str, mut env: Vec<(String, String)>) -> Vec<(String, String)> {
     env.extend(crate::cloud_credentials::env_for(project));
+    env.extend(crate::project_secrets::env_for(project));
     env
 }

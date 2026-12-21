@@ -1,0 +1,167 @@
+//! A Project's custom secrets (`project_secrets`): what each is and where it
+//! goes, never its value ([`crate::project_secrets`]).
+
+use rusqlite::{params, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use super::{Result, Store};
+
+/// One of a Project's secrets, without its value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ProjectSecretRow {
+    pub id: String,
+    pub project_id: String,
+    /// What the person calls it, such as "Hugging Face".
+    pub name: String,
+    /// The variable its tools read, such as `HF_TOKEN`.
+    pub env: String,
+    /// The hosts it goes to (at the edge, the only ones).
+    pub hosts: Vec<String>,
+    /// The header the edge puts it in, after `prefix`.
+    pub header: String,
+    pub prefix: String,
+    /// `edge` (a stand-in in the worker, the value added at the Quark
+    /// Cluster's edge) or `value` (the real value in the worker).
+    pub mode: String,
+    /// Its last 4 characters.
+    pub hint: String,
+    pub set_at: String,
+}
+
+const SELECT: &str =
+    "SELECT id, project_id, name, env, hosts, header, prefix, mode, hint, set_at FROM project_secrets";
+
+fn row_from(r: &rusqlite::Row) -> rusqlite::Result<ProjectSecretRow> {
+    let hosts: String = r.get(4)?;
+    Ok(ProjectSecretRow {
+        id: r.get(0)?,
+        project_id: r.get(1)?,
+        name: r.get(2)?,
+        env: r.get(3)?,
+        hosts: serde_json::from_str(&hosts).unwrap_or_default(),
+        header: r.get(5)?,
+        prefix: r.get(6)?,
+        mode: r.get(7)?,
+        hint: r.get(8)?,
+        set_at: r.get(9)?,
+    })
+}
+
+impl Store {
+    /// The Project's secrets, by variable.
+    pub fn project_secrets(&self, project_id: &str) -> Result<Vec<ProjectSecretRow>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!("{SELECT} WHERE project_id = ?1 ORDER BY env"))?;
+            let rows = stmt.query_map([project_id], row_from)?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    /// Projects with a secret at the edge.
+    pub fn projects_with_edge_secrets(&self) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT DISTINCT project_id FROM project_secrets WHERE mode = 'edge' ORDER BY project_id",
+            )?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
+    pub fn project_secret(&self, project_id: &str, id: &str) -> Result<Option<ProjectSecretRow>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("{SELECT} WHERE project_id = ?1 AND id = ?2"),
+                params![project_id, id],
+                row_from,
+            )
+            .optional()?)
+        })
+    }
+
+    /// Adds or replaces a secret's record.
+    pub fn put_project_secret(&self, row: &ProjectSecretRow) -> Result<()> {
+        let hosts = serde_json::to_string(&row.hosts).unwrap_or_else(|_| "[]".into());
+        self.write(|tx, _| {
+            tx.execute(
+                "INSERT INTO project_secrets (id, project_id, name, env, hosts, header, prefix, mode, hint, set_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT (id) DO UPDATE SET name = ?3, env = ?4, hosts = ?5, header = ?6, prefix = ?7,
+                    mode = ?8, hint = ?9, set_at = ?10",
+                params![
+                    row.id,
+                    row.project_id,
+                    row.name,
+                    row.env,
+                    hosts,
+                    row.header,
+                    row.prefix,
+                    row.mode,
+                    row.hint,
+                    row.set_at
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn delete_project_secret(&self, project_id: &str, id: &str) -> Result<()> {
+        self.write(|tx, _| {
+            tx.execute(
+                "DELETE FROM project_secrets WHERE project_id = ?1 AND id = ?2",
+                params![project_id, id],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(id: &str, project: &str, env: &str, mode: &str) -> ProjectSecretRow {
+        ProjectSecretRow {
+            id: id.into(),
+            project_id: project.into(),
+            name: env.into(),
+            env: env.into(),
+            hosts: vec!["huggingface.co".into()],
+            header: "Authorization".into(),
+            prefix: "Bearer ".into(),
+            mode: mode.into(),
+            hint: "abcd".into(),
+            set_at: "2026-12-21T00:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn secrets_are_kept_per_project() {
+        let s = Store::open_in_memory().unwrap();
+        s.put_project_secret(&row("sec_a00001", "p1", "HF_TOKEN", "edge"))
+            .unwrap();
+        // The same variable in another project, with its own value.
+        s.put_project_secret(&row("sec_b00001", "p2", "HF_TOKEN", "value"))
+            .unwrap();
+        assert_eq!(s.project_secrets("p1").unwrap().len(), 1);
+        assert_eq!(
+            s.project_secrets("p1").unwrap()[0].hosts,
+            vec!["huggingface.co"]
+        );
+        assert_eq!(s.projects_with_edge_secrets().unwrap(), vec!["p1"]);
+        // One variable once per project.
+        assert!(s
+            .put_project_secret(&row("sec_c00001", "p1", "HF_TOKEN", "edge"))
+            .is_err());
+        let mut changed = row("sec_a00001", "p1", "HF_TOKEN", "value");
+        changed.hint = "wxyz".into();
+        s.put_project_secret(&changed).unwrap();
+        assert_eq!(
+            s.project_secret("p1", "sec_a00001").unwrap().unwrap().hint,
+            "wxyz"
+        );
+        assert!(s.project_secret("p2", "sec_a00001").unwrap().is_none());
+        s.delete_project_secret("p1", "sec_a00001").unwrap();
+        assert!(s.project_secrets("p1").unwrap().is_empty());
+    }
+}

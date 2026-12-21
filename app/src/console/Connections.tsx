@@ -7,6 +7,7 @@ import { api, type CloudOrg, type OrgGitHub } from "./api";
 import { PageHead, SectionHead } from "./kit";
 import { OrgTrackers } from "./Trackers";
 import { OrgCloudAccounts } from "./CloudAccounts";
+import { OrgSecretPolicy } from "./Secrets";
 
 /** GitHub's mark (Octicons, MIT). */
 export function GitHubMark({ size = 22 }: { size?: number }) {
@@ -122,6 +123,8 @@ export function Connections({ org }: { org: CloudOrg }) {
       </section>
 
       <OrgCloudAccounts org={org} />
+
+      <OrgSecretPolicy org={org} />
 
       <Dialog open={unlinking} onOpenChange={setUnlinking} danger testid="github-disconnect"
         title={`Disconnect GitHub from ${org.name}?`} keep="Keep GitHub connected" action="Disconnect GitHub" running="Disconnecting…"
