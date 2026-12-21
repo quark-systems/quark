@@ -11,9 +11,11 @@ function load(): Promise<MermaidApi> {
   loading ??= import("mermaid").then((m) => m.default);
   return loading.then((m) => {
     // Every time, so a diagram follows the app's current appearance.
+    // Mermaid 13 draws labels as SVG text only, so plain-text labels are the default
+    // (the old htmlLabels: false options were removed in 13).
     m.initialize({
       startOnLoad: false, securityLevel: "strict", theme: isLight() ? "default" : "dark",
-      htmlLabels: false, flowchart: { htmlLabels: false }, fontFamily: "inherit",
+      fontFamily: "inherit",
     });
     return m;
   });
