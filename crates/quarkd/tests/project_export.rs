@@ -1271,8 +1271,10 @@ async fn a_program_office_holds_team_projects() {
 #[tokio::test]
 async fn a_team_or_its_office_does_not_move_alone() {
     let from = harness();
-    let office = ready_named(&from, "Tempo").await;
-    let team = ready_named(&from, "Engine").await;
+    let office = ready_project(&from).await;
+    let team = ready_project(&from).await;
+    let named = |id: &str| from.store.get_project(id).unwrap().name;
+    let (office_name, team_name) = (named(&office), named(&team));
     from.store.set_project_parent(&team, Some(&office)).unwrap();
     let to = harness();
     let url = serve(to.app.clone()).await;
@@ -1289,14 +1291,17 @@ async fn a_team_or_its_office_does_not_move_alone() {
         }
     };
     for (id, says) in [
-        (&team, "Engine is a team in Tempo"),
-        (&office, "Tempo is the program office of Engine"),
+        (&team, format!("{team_name} is a team in {office_name}")),
+        (
+            &office,
+            format!("{office_name} is the program office of {team_name}"),
+        ),
     ] {
         let (status, body) = go(id.clone()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "in_group", "{body}");
         let message = body["error"]["message"].as_str().unwrap();
-        assert!(message.starts_with(says), "{message}");
+        assert!(message.starts_with(&says), "{message}");
         assert!(from.store.get_project(id).unwrap().archived_at.is_none());
         assert!(to.store.get_project(id).is_err());
     }
