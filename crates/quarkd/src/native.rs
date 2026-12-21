@@ -65,6 +65,8 @@ pub struct NativeSupervision {
     pub worktrees: Arc<RoutedWorktrees>,
     /// Where the supervisor launches workers on worker hosts.
     pub places: crate::worker_hosts::Places,
+    /// Reads the files workers publish, here or on worker hosts.
+    pub files: crate::worker_files::WorkerFiles,
     task: tokio::task::JoinHandle<()>,
     reaper: tokio::task::JoinHandle<()>,
 }
@@ -105,6 +107,12 @@ impl NativeSupervision {
         )));
         let sessions = Arc::new(RoutedSessions::new(ptys));
         let places = crate::worker_hosts::Places::default();
+        let files = crate::worker_files::WorkerFiles::default()
+            .with_hosts({
+                let places = places.clone();
+                Arc::new(move |h| places.exec(h))
+            })
+            .with_kept(config.home.join("artifact-files"));
         let (manifests, errors) = ManifestRegistry::load(&config.home.join("harnesses"));
         for e in errors {
             tracing::warn!(path = %e.path.display(), error = %e.error, "harness manifest skipped");
@@ -136,7 +144,10 @@ impl NativeSupervision {
                 )
                 .with_store(store.clone()),
             ))
-            .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts { store })),
+            .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts {
+                store,
+                files: files.clone(),
+            })),
         );
         let orphans = supervisor.recover().await?;
         tracing::info!(socket = %socket.display(), orphans, "native supervisor running");
@@ -146,6 +157,7 @@ impl NativeSupervision {
             sessions,
             worktrees,
             places,
+            files,
             task,
             reaper,
         })

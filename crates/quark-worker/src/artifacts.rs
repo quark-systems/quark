@@ -4,10 +4,13 @@
 //! quarkd copies it at call time (worktrees are reused and swept), commits
 //! it to the Project repo's `library/` and answers with what it became. A
 //! worker without MCP writes `artifact [path=docs/plan.md]: Migration plan`
-//! to its status file instead ([`crate::file`]).
+//! to its status file instead ([`crate::file`]); the supervisor has the file
+//! kept ([`ArtifactSink::keep`]) as soon as it reads the line.
+
+use std::path::Path;
 
 use async_trait::async_trait;
-use quark_core::{ProjectId, Result, TaskId};
+use quark_core::{HostId, ProjectId, Result, TaskId};
 
 /// What the worker asked to publish.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -35,6 +38,20 @@ pub trait ArtifactSink: Send + Sync {
         task: &TaskId,
         req: ArtifactRequest,
     ) -> Result<String>;
+
+    /// Keep a copy of the file an `artifact` status line names, until the
+    /// line is published: the worktree (on worker host `host`, `None` for
+    /// this machine) may be given back before then.
+    async fn keep(
+        &self,
+        _project: &ProjectId,
+        _task: &TaskId,
+        _host: Option<&HostId>,
+        _worktree: &Path,
+        _path: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     /// Mark comment `id` on one of the Project's artifacts addressed by
     /// `task`'s worker, saying what was done.

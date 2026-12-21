@@ -38,6 +38,8 @@ const MAX_DIALOG_KEYS: usize = 12;
 /// Longest [`Supervisor::steer_now`] waits for an interrupted worker's
 /// composer before typing the message anyway.
 pub const STEER_NOW_WAIT: Duration = Duration::from_secs(10);
+/// Longest a pass spends copying one file an `artifact` line names.
+const KEEP_ARTIFACT_WAIT: Duration = Duration::from_secs(60);
 /// Longest a new worker waits for the Project's memory before starting
 /// without it.
 const MEMORY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -2058,6 +2060,30 @@ impl Supervisor {
         Ok(n)
     }
 
+    /// Copies the file an `artifact` line names while the worktree is still
+    /// the task's: a `done` right after it can give the worktree back in
+    /// this same pass, before the line is published. A failure is only
+    /// logged; publishing reads the file again and reports what is wrong.
+    async fn keep_artifact(&self, w: &Worker, message: &quark_core::WorkerMessage) {
+        let quark_core::WorkerMessage::Artifact { path, .. } = message else {
+            return;
+        };
+        let (Some(sink), Some(wt)) = (&self.artifacts, &w.worktree) else {
+            return;
+        };
+        if w.is_released() {
+            return;
+        }
+        let host = w.assignment.host.as_ref();
+        let keep = sink.keep(&w.project, &w.task, host, &wt.path, path);
+        let err = match tokio::time::timeout(KEEP_ARTIFACT_WAIT, keep).await {
+            Ok(Ok(())) => return,
+            Ok(Err(e)) => e.to_string(),
+            Err(_) => "timed out".into(),
+        };
+        tracing::warn!(task = %w.task, %path, error = %err, "artifact file not kept");
+    }
+
     /// One worker message to transitions; returns how many were recorded.
     /// A message from a replaced generation changes nothing. A transition
     /// the machine refuses (a replayed message after a crash, a `done`
@@ -2067,6 +2093,7 @@ impl Supervisor {
         let Some(w) = self.fleet.get(project, &env.task) else {
             return 0;
         };
+        self.keep_artifact(&w, &env.message).await;
         if w.current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
             return 0;
         }

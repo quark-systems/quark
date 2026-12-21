@@ -14,11 +14,12 @@ use http_body_util::BodyExt;
 use quark_systems::{EventType, TaskKind, TaskState};
 use quarkd::api::{self, AppState};
 use quarkd::chat::RecordingInput;
-use quarkd::engine::{EngineTask, FleetSnapshot, StatusEntry, StubEngine};
+use quarkd::engine::{EngineSpawn, EngineTask, FleetSnapshot, StatusEntry, StubEngine, StubWrite};
 use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
 use quarkd::provision::Layout;
 use quarkd::store::Store;
+use quarkd::worker_files::WorkerFiles;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -444,6 +445,170 @@ async fn a_workers_status_line_publishes_from_its_worktree() {
     assert_eq!(list.as_array().unwrap().len(), 1);
     // Each line is handled once.
     assert_eq!(artifact_events(&h.store), [EventType::ArtifactPublished]);
+}
+
+/// A worker host: this machine, where `/there` is `root`, which quarkd's own
+/// disk does not have.
+struct There {
+    local: quark_runtime::LocalRuntime,
+    root: std::path::PathBuf,
+}
+
+#[async_trait::async_trait]
+impl quark_core::host::Runtime for There {
+    fn kind(&self) -> quark_core::host::RuntimeKind {
+        self.local.kind()
+    }
+
+    fn host(&self) -> &quark_core::HostId {
+        self.local.host()
+    }
+
+    async fn health(&self) -> quark_core::Result<quark_core::host::Health> {
+        self.local.health().await
+    }
+}
+
+#[async_trait::async_trait]
+impl quark_runtime::Exec for There {
+    async fn run(&self, cmd: &quark_runtime::Cmd) -> quark_core::Result<quark_runtime::Output> {
+        let mut cmd = cmd.clone();
+        for arg in &mut cmd.argv {
+            if arg == "/there" {
+                *arg = self.root.to_string_lossy().into_owned();
+            }
+        }
+        self.local.run(&cmd).await
+    }
+}
+
+#[tokio::test]
+async fn a_worker_on_a_worker_host_publishes_and_hears_of_failures() {
+    use quark_core::{ProjectId, TaskId};
+    use quark_worker::{ArtifactRequest, ArtifactSink};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let mut h = harness();
+    let pid = ready_project(&h).await;
+    let root = h.home.path().join("on-the-host");
+    std::fs::create_dir_all(root.join("tmp")).unwrap();
+    std::fs::write(root.join("tmp/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(root.join("tmp/estimate.md"), "# Estimate\n").unwrap();
+    let up = Arc::new(AtomicBool::new(false));
+    let files = WorkerFiles::default()
+        .with_kept(h.home.path().join("kept"))
+        .with_hosts({
+            let (up, there) = (
+                up.clone(),
+                Arc::new(There {
+                    local: quark_runtime::LocalRuntime::new("m1".into()),
+                    root: root.clone(),
+                }),
+            );
+            Arc::new(move |host| {
+                (host.as_str() == "m1" && up.load(Ordering::Relaxed))
+                    .then(|| there.clone() as Arc<dyn quark_runtime::Exec>)
+            })
+        });
+    h.projector = Projector::new(h.store.clone(), h.engine.clone())
+        .with_session_roots(Default::default())
+        .with_worker_files(files.clone());
+    let mut snapshot = task(TaskState::Running);
+    snapshot.tasks[0].worktree = Some("/there".into());
+    snapshot.tasks[0].host = Some("m1".into());
+    h.engine.set_snapshot(snapshot.clone());
+    // The host is recorded with the worker's agent.
+    h.engine.set_spawn(
+        "fix-42",
+        EngineSpawn {
+            generation: "g1".into(),
+            harness: "kiro".into(),
+            model: None,
+            effort: None,
+            spawned_at: None,
+            project: None,
+        },
+    );
+    h.engine
+        .push_status("fix-42", line("artifact [path=tmp/plan.md]: The plan"));
+    let titles = || {
+        let mut t: Vec<String> = h
+            .store
+            .list_artifacts(&pid, &Default::default())
+            .unwrap()
+            .into_iter()
+            .map(|a| a.title)
+            .collect();
+        t.sort();
+        t
+    };
+
+    // While its host is out of reach the line waits.
+    h.projector.refresh_all().await.unwrap();
+    assert!(titles().is_empty());
+    assert_eq!(h.store.pending_artifacts(&pid).unwrap().len(), 1);
+    up.store(true, Ordering::Relaxed);
+    h.projector.refresh_all().await.unwrap();
+    assert_eq!(titles(), ["The plan"]);
+
+    // The MCP tool reads the file there too, and says what is wrong.
+    let sink = quarkd::artifacts::WorkerArtifacts {
+        store: h.store.clone(),
+        files: files.clone(),
+    };
+    let (project, id) = (ProjectId::from(pid.as_str()), TaskId::from("fix-42"));
+    let req = |path: &str| ArtifactRequest {
+        path: path.into(),
+        ..Default::default()
+    };
+    let said = sink.publish(&project, &id, req("tmp/estimate.md")).await;
+    assert!(said.unwrap().contains("\"Estimate\""));
+    let err = sink.publish(&project, &id, req("nope.md")).await;
+    assert!(err.unwrap_err().to_string().contains("no such file"));
+    assert_eq!(titles(), ["Estimate", "The plan"]);
+
+    // A line that cannot be published is told to the worker, once, and is
+    // in the task's activity log.
+    h.engine
+        .push_status("fix-42", line("artifact [path=../cache.md]: Cache"));
+    h.projector.refresh_all().await.unwrap();
+    h.projector.refresh_all().await.unwrap();
+    let told: Vec<String> = h
+        .engine
+        .writes()
+        .into_iter()
+        .filter_map(|w| match w {
+            StubWrite::Message { text, .. } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].contains("artifact [path=../cache.md]: Cache"));
+    let task_id = h.store.list_tasks(&pid).unwrap()[0].id.clone();
+    let log = h.store.list_task_events(&task_id, 0, 100).unwrap();
+    let refused: Vec<_> = log
+        .iter()
+        .filter(|e| e.kind == "artifact-refused")
+        .collect();
+    assert_eq!(refused.len(), 1);
+    assert!(refused[0].note.contains("\"Cache\" was not published"));
+
+    // The worktree is gone before the line is published: the copy kept when
+    // the line was read is.
+    std::fs::write(root.join("tmp/last.md"), "# Last\n").unwrap();
+    let there = std::path::Path::new("/there");
+    let host = quark_core::HostId::from("m1");
+    sink.keep(&project, &id, Some(&host), there, "tmp/last.md")
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+    h.engine
+        .push_status("fix-42", line("artifact [path=tmp/last.md]: Last"));
+    snapshot.tasks[0].state = TaskState::Done;
+    snapshot.tasks[0].worktree = None;
+    h.engine.set_snapshot(snapshot);
+    h.projector.refresh_all().await.unwrap();
+    assert_eq!(titles(), ["Estimate", "Last", "The plan"]);
 }
 
 #[tokio::test]

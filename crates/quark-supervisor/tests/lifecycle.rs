@@ -1509,6 +1509,66 @@ async fn a_worker_on_a_worker_host_keeps_its_files_and_environment_there() {
     assert!(sup.spawn(req).await.is_err());
 }
 
+/// Keeps the files `artifact` lines name.
+#[derive(Default)]
+struct Keeper(std::sync::Mutex<Vec<(String, String)>>);
+
+#[async_trait::async_trait]
+impl quark_worker::ArtifactSink for Keeper {
+    async fn publish(
+        &self,
+        _: &ProjectId,
+        _: &TaskId,
+        _: quark_worker::ArtifactRequest,
+    ) -> quark_core::Result<String> {
+        unreachable!("only the MCP tool publishes through the sink")
+    }
+
+    async fn keep(
+        &self,
+        _: &ProjectId,
+        _: &TaskId,
+        _: Option<&quark_core::HostId>,
+        worktree: &std::path::Path,
+        path: &str,
+    ) -> quark_core::Result<()> {
+        let text = std::fs::read_to_string(worktree.join(path))
+            .map_err(|e| CoreError::Invalid(e.to_string()))?;
+        self.0.lock().unwrap().push((path.to_string(), text));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_artifact_line_keeps_its_file_before_done_gives_the_worktree_back() {
+    let env = Env::new();
+    // Ignored files do not hold a worktree back.
+    std::fs::write(env.repo.join(".git/info/exclude"), "out/\n").unwrap();
+    let keeper = Arc::new(Keeper::default());
+    let sup = env
+        .supervisor(Arc::new(PtySupervisor::new()))
+        .await
+        .with_artifacts(keeper.clone());
+    let (p, t) = ids("t1");
+    let w = sup.spawn(env.request("t1")).await.unwrap();
+    let (path, g) = (w.worktree.unwrap().path, w.current.unwrap());
+    std::fs::create_dir(path.join("out")).unwrap();
+    std::fs::write(path.join("out/plan.md"), "# Plan\n").unwrap();
+    std::fs::write(
+        g.dir.join("status"),
+        "artifact [path=out/plan.md]: The plan\ndone: wrote the plan\n",
+    )
+    .unwrap();
+    // One pass reads both lines and gives the worktree back.
+    assert_eq!(sup.tick().await.unwrap().released, 1);
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    assert!(!path.exists());
+    assert_eq!(
+        *keeper.0.lock().unwrap(),
+        [("out/plan.md".to_string(), "# Plan\n".to_string())]
+    );
+}
+
 /// A supervisor that parks a waiting worker as soon as its screen settles.
 async fn parking(env: &Env, conversations: bool) -> quark_supervisor::Supervisor {
     let mut config = env.config();

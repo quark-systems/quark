@@ -102,6 +102,7 @@ pub mod triage;
 pub mod update;
 pub mod update_install;
 pub mod usage;
+pub mod worker_files;
 pub mod worker_hosts;
 pub mod worktree;
 
@@ -438,7 +439,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         })
         .with_failover(Arc::new(failover));
     let projector = match &native {
-        Some(n) => projector.with_places(n.places.clone()),
+        Some(n) => projector
+            .with_places(n.places.clone())
+            .with_worker_files(n.files.clone()),
         None => projector,
     };
     let log: Arc<dyn quark_core::EventLog> = Arc::new(events.clone());

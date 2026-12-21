@@ -52,7 +52,7 @@ pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
-pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
+pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_REFUSED_KIND, ARTIFACT_VERB};
 pub use coordinator::{
     child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,
 };
@@ -1243,7 +1243,6 @@ impl Store {
         })
     }
 
-    /// The task's working tree on this machine, if the engine reported one.
     /// The worker host a task runs on, `None` for this machine.
     pub fn task_host(&self, id: &str) -> Result<Option<String>> {
         self.read(|c| {
@@ -1253,6 +1252,8 @@ impl Store {
         })
     }
 
+    /// The task's working tree on its host ([`Store::task_host`]), if the
+    /// engine reported one.
     pub fn task_worktree(&self, id: &str) -> Result<Option<String>> {
         self.read(|c| {
             c.query_row("SELECT worktree_path FROM tasks WHERE id = ?1", [id], |r| {

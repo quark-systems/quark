@@ -187,6 +187,14 @@ relay from the last offset (`HostPlace::read_from`) while the host is
 connected, and records the lines as it does for a local file. Hooks and the
 worker MCP route reach quarkd through the relay's listen port.
 
+Files a worker publishes to the library are read over the relay too
+(`crates/quarkd/src/worker_files.rs`), in pieces, and only from inside its
+worktree. The supervisor copies the file an `artifact [path=...]` line names
+to `<home>/artifact-files/` as soon as it reads the line, before a `done` can
+give the worktree back; copies are dropped after a day. A line waits up to a
+day for a host out of reach. One that can't be published is entered in the
+task's activity log and told to the worker.
+
 ## Terminals
 
 `TmuxSessions::attach` polls the screen over the runtime: the first chunk
