@@ -198,6 +198,52 @@ impl Source {
         .map_err(|e| e.to_string())?
     }
 
+    /// The agents set up to run work here, by harness id, `lead` first.
+    pub async fn available(&self, lead: Option<&str>) -> Result<Vec<String>, String> {
+        let (infos, accounts) = self.inputs().await?;
+        Ok(agents(&infos, &accounts, lead)
+            .into_iter()
+            .map(|h| h.id.clone())
+            .collect())
+    }
+
+    /// `yaml`, a Project's `dispatch.yaml` from another Quark, with its
+    /// candidates refilled from the agents set up here, `lead` first: a
+    /// rule keeps the candidates whose agent is here and gets this Quark's
+    /// agents when none is. Returns the rules and the harnesses dropped.
+    pub async fn rebuild(
+        &self,
+        yaml: &str,
+        lead: Option<&str>,
+    ) -> Result<(String, Vec<String>), String> {
+        let (infos, accounts) = self.inputs().await?;
+        let (yaml, lead) = (yaml.to_string(), lead.map(str::to_string));
+        tokio::task::spawn_blocking(move || {
+            let written = crew_dispatch::as_written(&yaml)?;
+            let draft = crew_dispatch::draft(&written);
+            let filled = fill(&draft, &infos, &accounts, lead.as_deref())
+                .ok_or_else(|| NO_AGENT.to_string())?;
+            let harnesses = |d: &DispatchRulesDraft| -> std::collections::BTreeSet<String> {
+                d.rules
+                    .iter()
+                    .flat_map(|r| r.candidates.iter())
+                    .chain(d.default.iter())
+                    .map(|c| c.harness.clone())
+                    .collect()
+            };
+            let kept = harnesses(&filled);
+            let dropped = harnesses(&draft).difference(&kept).cloned().collect();
+            if filled == draft {
+                return Ok((yaml, dropped));
+            }
+            let out = crew_dispatch::render(&filled, Some(PROJECT_HEADER))?;
+            crew_dispatch::compile(&out, None)?;
+            Ok((out, dropped))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Whether at least one agent is set up to run work here.
     pub async fn any_agent(&self) -> Result<bool, String> {
         let (infos, accounts) = self.inputs().await?;

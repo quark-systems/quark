@@ -38,6 +38,10 @@ mod migrations;
 mod outbox;
 mod owners;
 mod preferences;
+mod project_links;
+pub use project_links::LinkKey;
+mod project_moves;
+mod project_secrets;
 mod pull_requests;
 mod screen_prompts;
 mod side_chats;
@@ -49,11 +53,15 @@ pub use task_issues::TaskIssueLink;
 
 pub use accounts::{default_account_id, AccountRow, AccountState, KEYCHAIN_PREFIX, TOKEN_ACCOUNT};
 pub use artifacts::{ArtifactFilter, PendingArtifact, ARTIFACT_VERB};
-pub use coordinator::{coordinator_decision_id, coordinator_decision_key};
+pub use coordinator::{
+    child_decision_key, child_of_decision_key, coordinator_decision_id, coordinator_decision_key,
+};
 pub use credentials::CredentialRow;
+pub use decisions::is_imported_decision;
 pub use failover::is_daemon_decision;
 pub use memory::{NewProposal, PendingLearning};
 pub use owners::ProjectOwner;
+pub use project_secrets::ProjectSecretRow;
 pub use pull_requests::{
     artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
     StrandedMerge,
@@ -364,6 +372,75 @@ impl Store {
 
     /// Archives the Project, or brings it back with `archived` false.
     /// Repeating either is a no-op that still returns the Project.
+    /// Sets or clears Project `id`'s parent (quark#614). One level only: a
+    /// parent may not have a parent, and a Project with children may not
+    /// get one. Emits `project.updated`.
+    pub fn set_project_parent(&self, id: &str, parent: Option<&str>) -> Result<Project> {
+        self.write(|tx, events| {
+            let mut project = get_project(tx, id)?;
+            if project.parent_id.as_deref() == parent {
+                return Ok(project);
+            }
+            if let Some(pid) = parent {
+                if pid == id {
+                    return Err(StoreError::Conflict(
+                        "a Project cannot be its own parent".into(),
+                    ));
+                }
+                let p = get_project(tx, pid).map_err(|e| match e {
+                    StoreError::NotFound => {
+                        StoreError::Invalid(format!("there is no Project {pid}"))
+                    }
+                    e => e,
+                })?;
+                if p.parent_id.is_some() {
+                    return Err(StoreError::Conflict(format!(
+                        "{} already belongs to another Project; parents are one level deep",
+                        p.name
+                    )));
+                }
+                let children: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM projects WHERE parent_id = ?1",
+                    [id],
+                    |r| r.get(0),
+                )?;
+                if children > 0 {
+                    return Err(StoreError::Conflict(format!(
+                        "{} has its own Projects; parents are one level deep",
+                        project.name
+                    )));
+                }
+            }
+            project.parent_id = parent.map(str::to_string);
+            project.updated_at = now_rfc3339();
+            tx.execute(
+                "UPDATE projects SET parent_id = ?2, updated_at = ?3 WHERE id = ?1",
+                params![project.id, project.parent_id, project.updated_at],
+            )?;
+            append_event(
+                tx,
+                events,
+                Some(&project.id),
+                EventType::ProjectUpdated,
+                serde_json::to_value(&project)?,
+            )?;
+            Ok(project)
+        })
+    }
+
+    /// The Projects whose parent is `id`, oldest first.
+    pub fn project_children(&self, id: &str) -> Result<Vec<Project>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "{PROJECT_SELECT} WHERE parent_id = ?1 ORDER BY created_at, id"
+            ))?;
+            let rows = stmt
+                .query_map([id], project_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn set_project_archived(&self, id: &str, archived: bool) -> Result<Project> {
         self.write(|tx, events| {
             let mut project = get_project(tx, id)?;
@@ -398,6 +475,10 @@ impl Store {
             tx.execute("DELETE FROM dispatch_records WHERE project_id = ?1", [id])?;
             tx.execute("DELETE FROM adapter_calls WHERE project_id = ?1", [id])?;
             tx.execute("DELETE FROM projects WHERE id = ?1", [id])?;
+            tx.execute(
+                "UPDATE projects SET parent_id = NULL WHERE parent_id = ?1",
+                [id],
+            )?;
             append_event(
                 tx,
                 events,
@@ -420,6 +501,17 @@ impl Store {
     /// the caller then drives provisioning and reports through
     /// [`Store::set_project_status`].
     pub fn create_project(&self, input: CreateProject) -> Result<Project> {
+        self.create_project_as(None, input)
+    }
+
+    /// [`Store::create_project`] under `id` when given, as an import that
+    /// keeps the Project's id does (quark#614). Refuses an id already taken.
+    pub fn create_project_as(&self, id: Option<String>, input: CreateProject) -> Result<Project> {
+        if let Some(id) = &id {
+            if !valid_project_id(id) {
+                return Err(StoreError::Invalid(format!("{id:?} is not a Project id")));
+            }
+        }
         let name = input.name.trim().to_string();
         if name.is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
@@ -428,7 +520,7 @@ impl Store {
             let now = now_rfc3339();
             let provisioning = !input.repos.is_empty();
             let project = Project {
-                id: new_id("prj"),
+                id: id.unwrap_or_else(|| new_id("prj")),
                 name,
                 goal: input.goal,
                 workspace_path: input.workspace_path,
@@ -449,6 +541,7 @@ impl Store {
                 hidden: false,
                 icon: None,
                 icon_color: None,
+                parent_id: None,
                 created_at: now.clone(),
                 updated_at: now,
             };
@@ -2133,10 +2226,22 @@ fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::now_v7().simple())
 }
 
+/// Whether `id` has the shape of a Project id: `prj_` then 1 to 64 lowercase
+/// letters, digits, `-` or `_`.
+pub fn valid_project_id(id: &str) -> bool {
+    id.strip_prefix("prj_").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest.len() <= 64
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    })
+}
+
 const PROJECT_SELECT: &str = "SELECT id, name, goal, workspace_path, created_at, updated_at, \
                               status, status_detail, spec, project_repo_path, \
-                              standing_approval, archived_at, hidden, icon, icon_color \
-                              FROM projects";
+                              standing_approval, archived_at, hidden, icon, icon_color, \
+                              parent_id FROM projects";
 
 /// The creation inputs kept with a Project row.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
@@ -2217,6 +2322,7 @@ fn project_from_row(r: &Row) -> rusqlite::Result<Project> {
         hidden: r.get(12)?,
         icon: r.get(13)?,
         icon_color: r.get(14)?,
+        parent_id: r.get(15)?,
     })
 }
 

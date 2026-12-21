@@ -164,6 +164,9 @@ type egressOptions struct {
 	PersonAgents []string
 	// Trackers: the issue trackers the Cluster's org has on and its owner signed in to, kind -> host (trackers.go).
 	Trackers map[string]string
+	// ProjectSecrets: a worker host's project's custom secrets, added at egress on their hosts (project_secrets.go).
+	// Only worker hosts pinned to one project get them; a core never does.
+	ProjectSecrets []projectSecretMeta
 }
 
 // clusterGitHubRulesFile holds a Cluster core's GitHub rules, beside egress-policy.yaml.
@@ -227,6 +230,9 @@ func (p *ateProvisioner) egressPolicy(ref actorRef, persona string, opts egressO
 			return nil, err
 		}
 		pol.Rules = append(pol.Rules, trackers...)
+		if persona == workerTemplate && len(opts.ProjectSecrets) > 0 {
+			pol.Rules = append(pol.Rules, projectSecretRules(opts.ProjectSecrets, takenPatterns(pol.Rules))...)
+		}
 	}
 	switch extra, err := loadProto[ateapi.EgressPolicy](strings.TrimSuffix(p.egressFile, ".yaml") + "-" + persona + ".yaml"); {
 	case err == nil:

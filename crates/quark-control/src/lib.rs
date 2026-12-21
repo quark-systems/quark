@@ -8,14 +8,18 @@
 
 pub mod agent_sidecar;
 pub mod api;
+pub mod chatgpt;
 pub mod cloud_accounts;
 pub mod clusters;
 pub mod db;
 pub mod github;
 pub mod idp;
+pub mod instance;
+pub mod kiro_sso;
 pub mod pages;
 pub mod releases;
 pub mod secret;
+pub mod secrets;
 pub mod sign_in;
 pub mod telemetry;
 pub mod trackers;
@@ -58,6 +62,10 @@ pub struct App {
     pub clusters: Option<Arc<dyn clusters::Clusters>>,
     /// Checks the Jira sites orgs point their trackers at.
     pub sites: Arc<dyn trackers::Sites>,
+    /// OpenAI's device sign-in, for Codex with a person's ChatGPT plan.
+    pub openai: Arc<dyn chatgpt::OpenAiAuth>,
+    /// AWS's device sign-in, for Kiro with a person's Builder ID.
+    pub kiro: Arc<dyn kiro_sso::KiroAuth>,
     /// Who may sign in: anyone, or the allowlist ([`sign_in`]).
     pub sign_in: sign_in::Policy,
 }

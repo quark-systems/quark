@@ -55,3 +55,8 @@ grafana:
     requests:
       cpu: 50m
       memory: 256Mi
+
+# Node size, zone and pool on kube_node_labels, for Quark Cloud's fleet view (services/workspace-gateway/fleet.go).
+kube-state-metrics:
+  metricLabelsAllowlist:
+    - nodes=[node.kubernetes.io/instance-type,topology.kubernetes.io/zone,karpenter.sh/nodepool]

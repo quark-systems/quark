@@ -1,0 +1,13 @@
+# A person's own Builder ID sign-in for Kiro (Quark Cloud's You page) for the project runtimes they own
+# (services/workspace-gateway/person_kiro_sso.go): Kiro CLI runs with a placeholder Builder ID login, and atenet-egress
+# puts the person's access token, which github-credential-provider keeps refreshed, in Authorization on Kiro's hosts.
+# A Kiro API key goes there instead (egress-rules-person-agent-kiro.yaml); a person keeps one or the other.
+rules:
+- https:
+    hostnames: [management.us-east-1.kiro.dev, runtime.us-east-1.kiro.dev, management.eu-central-1.kiro.dev,
+      runtime.eu-central-1.kiro.dev]
+    effects:
+      replaceHeaders:
+      - header: Authorization
+        prefix: "Bearer "
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/kiro-sso

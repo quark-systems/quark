@@ -1,0 +1,12 @@
+# A person's own Anthropic API key for Claude Code (Quark Cloud's You page) for the project runtimes they own
+# (services/workspace-gateway/person_agents.go): Claude Code runs with ANTHROPIC_API_KEY set to a placeholder, and
+# atenet-egress puts the person's key in x-api-key on api.anthropic.com. github-credential-provider unseals it
+# (cluster.go). A Claude subscription's token goes in Authorization instead (egress-rules-person-agent-claude.yaml);
+# a person keeps one or the other.
+rules:
+- https:
+    hostnames: [api.anthropic.com]
+    effects:
+      replaceHeaders:
+      - header: x-api-key
+        credentialUri: ate-secret://github.quark8s.internal/person-agent/anthropic

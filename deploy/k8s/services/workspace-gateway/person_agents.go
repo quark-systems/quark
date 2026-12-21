@@ -29,9 +29,12 @@ import (
 )
 
 // personAgentKinds are the sign-ins a person can keep here: agents, each with its own rules file, and issue trackers
-// (trackers.go), whose rules a runtime gets only where its org has the tracker on. Keep in step with
+// (trackers.go), whose rules a runtime gets only where its org has the tracker on. "chatgpt" is Codex signed in with
+// a ChatGPT plan (person_chatgpt.go): a token pair the credential provider refreshes, not a key. "anthropic" is Claude
+// Code with an Anthropic API key (x-api-key), where "claude" is a subscription's token. "kiro-sso" is Kiro signed in
+// with a Builder ID (person_kiro_sso.go), refreshed like "chatgpt", where "kiro" is a key. Keep in step with
 // github-credential-provider's personAgentKinds, quark-control's PERSON_AGENT_KINDS and quarkd's person_agents.
-var personAgentKinds = []string{"bob", "claude", "jira", "kiro", "linear"}
+var personAgentKinds = []string{"anthropic", "bob", "chatgpt", "claude", "codex", "jira", "kiro", "kiro-sso", "linear"}
 
 // personID is quark-control's user id: usr_ and lowercase hex.
 var personID = regexp.MustCompile(`^usr_[a-z0-9]{1,58}$`)
@@ -47,6 +50,10 @@ type personAgentStore interface {
 	// ClusterOwner is the runtime's owner; "" when not recorded.
 	ClusterOwner(ctx context.Context, dp string) (string, error)
 	SaveAgent(ctx context.Context, person, kind, key string) error
+	// SaveChatGPT keeps a ChatGPT sign-in's tokens as a new version, for github-credential-provider to refresh.
+	SaveChatGPT(ctx context.Context, person string, t chatgptTokens) error
+	// SaveKiroSSO keeps a Builder ID sign-in's tokens as a new version, for github-credential-provider to refresh.
+	SaveKiroSSO(ctx context.Context, person string, t kiroSSOTokens) error
 	DeleteAgent(ctx context.Context, person, kind string) error
 	// Agents are the kinds the person keeps, sorted.
 	Agents(ctx context.Context, person string) ([]string, error)
@@ -112,6 +119,12 @@ func (a *awsPersonAgents) SaveAgent(ctx context.Context, person, kind, key strin
 }
 
 func (a *awsPersonAgents) DeleteAgent(ctx context.Context, person, kind string) error {
+	if kind == "chatgpt" {
+		return a.deleteChatGPT(ctx, person)
+	}
+	if kind == kiroSSOKind {
+		return a.deleteKiroSSO(ctx, person)
+	}
 	_, err := a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("PERSON#" + person),
 		UpdateExpression: aws.String("REMOVE #k"), ExpressionAttributeNames: map[string]string{"#k": "agent_" + kind}})
 	return err
@@ -127,6 +140,12 @@ func (a *awsPersonAgents) Agents(ctx context.Context, person string) ([]string, 
 		if k, ok := strings.CutPrefix(attr, "agent_"); ok && slices.Contains(personAgentKinds, k) {
 			kinds = append(kinds, k)
 		}
+	}
+	if _, ok := out.Item[chatgptAttr+"_ct"]; ok {
+		kinds = append(kinds, "chatgpt")
+	}
+	if _, ok := out.Item[kiroSSOAttr+"_ct"]; ok {
+		kinds = append(kinds, kiroSSOKind)
 	}
 	slices.Sort(kinds)
 	return kinds, nil
@@ -200,7 +219,7 @@ func (c *clusters) managePersonAgent(w http.ResponseWriter, r *http.Request) {
 		Key      string   `json:"key"`
 		Clusters []string `json:"clusters"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, orgAgentKeyMax+64*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+	if err := json.NewDecoder(io.LimitReader(r.Body, chatgptTokensMax+64*1024)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 		clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"key\": ..., \"clusters\": [...]}")
 		return
 	}
@@ -214,6 +233,24 @@ func (c *clusters) managePersonAgent(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPut:
 		key := strings.TrimSpace(body.Key)
+		if kind == "chatgpt" {
+			t, ok := parseChatGPTTokens(key, time.Now())
+			if !ok {
+				clusterError(w, http.StatusBadRequest, "bad_request", "expected a ChatGPT access and refresh token")
+				return
+			}
+			err = c.people.SaveChatGPT(r.Context(), person, t)
+			break
+		}
+		if kind == kiroSSOKind {
+			t, ok := parseKiroSSOTokens(key, time.Now())
+			if !ok {
+				clusterError(w, http.StatusBadRequest, "bad_request", "expected a Builder ID access and refresh token and their client")
+				return
+			}
+			err = c.people.SaveKiroSSO(r.Context(), person, t)
+			break
+		}
 		if key == "" || len(key) > orgAgentKeyMax || strings.ContainsAny(key, "\r\n") {
 			clusterError(w, http.StatusBadRequest, "bad_request", "the key must be one line")
 			return
@@ -296,7 +333,7 @@ func (p *ateProvisioner) personAgentRules(kinds []string) ([]*ateapi.EgressRule,
 
 // personOverOrg names, for each person kind, the org kind whose hosts it shares. The edge adds one credential per
 // host and doesn't look at the placeholder, so a runtime gets the owner's own sign-in and not the org's there.
-var personOverOrg = map[string]string{"claude": "anthropic", "bob": "bob", "kiro": "kiro"}
+var personOverOrg = map[string]string{"anthropic": "anthropic", "claude": "anthropic", "bob": "bob", "kiro": "kiro", "kiro-sso": "kiro"}
 
 // withoutOverlap is the org kinds whose hosts none of the person kinds use.
 func withoutOverlap(org, person []string) []string {

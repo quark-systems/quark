@@ -154,6 +154,11 @@ pub enum ToolCall {
         /// answer goes to that worker.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         answers: Option<WorkerQuestion>,
+        /// Ask in the parent Project (the program office) instead: a
+        /// decision that spans its teams. The answer wakes both
+        /// coordinators.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parent: bool,
     },
     /// Withdraw an open decision the coordinator asked, which no longer
     /// needs the user.
@@ -293,6 +298,34 @@ pub enum ToolCall {
     ReadSideChat { id: String, question: String },
     /// Report what you did about a side chat's brief, on its trail.
     SideChatStatus { id: String, text: String },
+    /// The Project's group: its parent (program office) and the teams
+    /// beside it, or its own teams; the parent's open decisions and
+    /// library.
+    Group {},
+    /// Tell the parent Project's coordinator how this team stands.
+    ReportStatus { text: String },
+    /// The group's memory: the parent Project's memories, which every
+    /// team reads. One in full by `key`, else all of them.
+    GroupMemory {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
+    /// A parent's message to one of its teams' coordinators.
+    SendToTeam { team: String, text: String },
+    /// A parent hands work to a team: files an issue in the team's
+    /// tracker and tells its coordinator.
+    Handoff {
+        team: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+        issue_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        labels: Vec<String>,
+    },
 }
 
 impl ToolCall {
@@ -330,6 +363,11 @@ impl ToolCall {
             ToolCall::UpdateIssue { .. } => "update_issue",
             ToolCall::ReadSideChat { .. } => "read_side_chat",
             ToolCall::SideChatStatus { .. } => "side_chat_status",
+            ToolCall::Group {} => "group",
+            ToolCall::ReportStatus { .. } => "report_status",
+            ToolCall::GroupMemory { .. } => "group_memory",
+            ToolCall::SendToTeam { .. } => "send_to_team",
+            ToolCall::Handoff { .. } => "handoff",
         }
     }
 
@@ -349,6 +387,8 @@ impl ToolCall {
                 | ToolCall::ReadSideChat { .. }
                 | ToolCall::Issues { .. }
                 | ToolCall::Issue { .. }
+                | ToolCall::Group {}
+                | ToolCall::GroupMemory { .. }
         )
     }
 
@@ -376,6 +416,7 @@ impl ToolCall {
                 asked_by: Some("coordinator".into()),
                 blocks: blocks.clone(),
                 evidence: evidence.clone(),
+                team: None,
             }
             .normalized(),
         )
@@ -675,6 +716,23 @@ impl ToolCall {
                 blank("id", id)?;
                 blank("text", text)
             }
+            ToolCall::Group {} => Ok(()),
+            ToolCall::ReportStatus { text } => blank("text", text),
+            ToolCall::GroupMemory { .. } => Ok(()),
+            ToolCall::SendToTeam { team, text } => {
+                blank("team", team)?;
+                blank("text", text)
+            }
+            ToolCall::Handoff {
+                team,
+                title,
+                priority,
+                ..
+            } => {
+                blank("team", team)?;
+                blank("title", title)?;
+                priority_ok(*priority)
+            }
         }
     }
 }
@@ -683,11 +741,17 @@ impl ToolCall {
 pub const ISSUE_FILTERS: &[&str] = &["ready", "open", "in_progress", "blocked", "closed", "all"];
 
 fn issue_ref(field: &str, v: &str) -> std::result::Result<(), String> {
-    if is_issue_id(v.trim()) {
+    let v = v.trim();
+    // An issue in another Project: `<project>:<issue>`.
+    let issue = match v.split_once(':') {
+        Some((project, issue)) if !project.trim().is_empty() => issue.trim(),
+        _ => v,
+    };
+    if is_issue_id(issue) {
         Ok(())
     } else {
         Err(format!(
-            "`{field}` {v:?} is not an issue id such as quark-e1c"
+            "`{field}` {v:?} is not an issue id such as quark-e1c, or <project>:<issue> such as Engine:eng-12"
         ))
     }
 }
@@ -906,6 +970,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                         "required": ["task", "key"],
                         "additionalProperties": false
                     },
+                    "parent": {"type": "boolean", "description": "Ask in the parent Project (the program office) instead, for a decision that spans its teams; see `group`. The answer wakes you and the parent's coordinator."},
                     "evidence": {
                         "type": "array",
                         "items": {
@@ -952,7 +1017,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "type": {"type": "string", "enum": ["bug", "feature", "task", "epic", "chore"], "description": "Default task."},
                     "priority": {"type": "integer", "minimum": 0, "maximum": 4, "description": "0 (highest) to 4; default 2."},
                     "labels": {"type": "array", "items": {"type": "string"}},
-                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues this one waits for, by id."},
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues this one waits for, by id; one in another Project (such as a team in your group) as <project>:<issue>, the Project by name or id."},
                     "parent": text("The epic it is part of, by id.")
                 }),
                 &["title"],
@@ -972,8 +1037,8 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "status": {"type": "string", "enum": ["open", "in_progress", "blocked", "deferred"]},
                     "close": text("Close it, with this reason (where the work landed, or why it is no longer needed)."),
                     "comment": text("A comment to add."),
-                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues it now waits for, by id."},
-                    "unlink": {"type": "array", "items": {"type": "string"}, "description": "Issues to remove its link to, by id."}
+                    "blocked_by": {"type": "array", "items": {"type": "string"}, "description": "Issues it now waits for, by id; one in another Project (such as a team in your group) as <project>:<issue>, the Project by name or id. Quark holds it out of the ready list until that issue closes, then tells you."},
+                    "unlink": {"type": "array", "items": {"type": "string"}, "description": "Issues to remove its link to, by id or <project>:<issue>."}
                 }),
                 &["id"],
             ),
@@ -1109,6 +1174,44 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "group",
+            description: "The Project's group, when it has one: its parent Project (the program office that keeps the plan, cross-team decisions and group memory) and the teams beside this one, or the teams under this Project. Lists the parent's open decisions and library; read a parent artifact with `read_artifact` by its id or slug. Ask a decision that spans teams with `ask_user` and `parent`; tell the parent how this team stands with `report_status`.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "report_status",
+            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task.",
+            input_schema: object(json!({"text": text("The status, a few lines.")}), &["text"]),
+        },
+        ToolSpec {
+            name: "group_memory",
+            description: "The group's memory: what the parent Project (the program office) remembers, which every team in the group reads and follows. Without `key`, one line per memory; with `key`, that memory in full. A program office changes it with `remember`, `revise_memory` and `forget_memory` like any memory.",
+            input_schema: object(json!({"key": text("A memory's key, to read it in full.")}), &[]),
+        },
+        ToolSpec {
+            name: "send_to_team",
+            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It arrives as a note in that coordinator's inbox.",
+            input_schema: object(
+                json!({"team": text("The team Project's id or name."), "text": text("The message.")}),
+                &["team", "text"],
+            ),
+        },
+        ToolSpec {
+            name: "handoff",
+            description: "For a program office: hand work to one of your teams. Files the issue in that team's tracker, recorded as yours, and tells its coordinator. Make the description self-contained: the team does not see your conversation.",
+            input_schema: object(
+                json!({
+                    "team": text("The team Project's id or name."),
+                    "title": text("A short title."),
+                    "description": text("What to do and why, self-contained."),
+                    "type": {"type": "string", "description": "bug, feature, task, epic or chore."},
+                    "priority": {"type": "integer", "description": "0 (highest) to 4."},
+                    "labels": {"type": "array", "items": text("A label.")}
+                }),
+                &["team", "title", "description"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -1200,13 +1303,20 @@ mod tests {
             "resolve_comment" => json!({"id": "cmt_1", "note": "Cut to two steps in v3"}),
             "read_side_chat" => json!({"id": "sc_1", "question": "Which repo?"}),
             "side_chat_status" => json!({"id": "sc_1", "text": "Started a worker"}),
+            "group" => json!({}),
+            "report_status" => json!({"text": "Writer spike landed; candidate writer next."}),
+            "group_memory" => json!({"key": "branch-naming"}),
+            "send_to_team" => json!({"team": "Tempo Engine", "text": "The gateway is yours."}),
+            "handoff" => {
+                json!({"team": "prj_1", "title": "Own the gateway routes", "description": "Per D-3.", "type": "task", "priority": 1, "labels": ["gateway"]})
+            }
             "issues" => json!({"filter": "blocked", "q": "login"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
                 json!({"title": "Fix login", "type": "bug", "priority": 1, "labels": ["ui"], "blocked_by": ["quark-a1"], "parent": "quark-9b8"})
             }
             "update_issue" => {
-                json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1"]})
+                json!({"id": "quark-e1c", "comment": "Seen again", "blocked_by": ["quark-a1", "Engine:eng-12"]})
             }
             "load_skill" => json!({"name": "s"}),
             "fleet" | "system_health" => json!({}),

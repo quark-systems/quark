@@ -14,9 +14,11 @@ quark-systems.workspace = true
 async-trait.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+base64.workspace = true
 tokio = { workspace = true, features = ["process", "time"] }
 toml = "0.9"
 time.workspace = true
+rusqlite.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

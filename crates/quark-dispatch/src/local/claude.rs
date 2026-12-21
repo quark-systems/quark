@@ -584,6 +584,13 @@ impl super::LocalReading for ClaudeUsage {
         self.reading_for(self.default_dir.as_deref(), false).await
     }
 
+    /// A token account's reading (`claude setup-token`): the usage API with
+    /// the token. On a Quark Cluster the runtime holds a placeholder that
+    /// the edge replaces on api.anthropic.com, as for the agent itself.
+    async fn read_with_key(&self, key: &str) -> Option<Value> {
+        Some(self.read_token(key.trim()).await)
+    }
+
     async fn read_account(&self, config_dir: Option<&Path>, grant: bool) -> Option<Value> {
         let selector = match config_dir {
             Some(d) => Some(d.to_string_lossy().into_owned()),

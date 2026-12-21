@@ -7,11 +7,13 @@
 locals {
   agent_namespace = "agent-system"
   # Encryption-context purposes (services/workspace-gateway: clusters.go, org_agents.go, person_agents.go,
-  # person_github.go).
+  # person_github.go, person_chatgpt.go, person_kiro_sso.go).
   cluster_secrets_purpose = "cluster-secrets-key"
   org_agent_purpose       = "org-agent-key"
   person_agent_purpose    = "person-agent-key"
   github_token_purpose    = "github-user-token"
+  chatgpt_token_purpose   = "chatgpt-token"
+  kiro_sso_token_purpose  = "kiro-sso-token"
 }
 
 # Dedicated key so only these two roles (and the account admins) can ever decrypt sealed keys.
@@ -64,7 +66,7 @@ data "aws_iam_policy_document" "gateway" {
     condition {
       test     = "StringEquals"
       variable = "kms:EncryptionContext:purpose"
-      values   = [local.cluster_secrets_purpose, local.org_agent_purpose, local.person_agent_purpose, local.github_token_purpose]
+      values   = [local.cluster_secrets_purpose, local.org_agent_purpose, local.person_agent_purpose, local.github_token_purpose, local.chatgpt_token_purpose, local.kiro_sso_token_purpose]
     }
   }
   # Orgs' AWS accounts (aws_roles.go): an org's role in its own account trusts this role with the external id Quark
@@ -115,7 +117,8 @@ data "aws_iam_policy_document" "provider" {
       values   = [local.org_agent_purpose, local.person_agent_purpose]
     }
   }
-  # People's GitHub sign-ins (person_github.go): the provider refreshes them, so it writes back the new pair.
+  # People's GitHub, ChatGPT and Kiro sign-ins (person_github.go, person_chatgpt.go, person_kiro_sso.go): the provider refreshes them, so it
+  # writes back the new pair.
   statement {
     sid       = "RefreshGitHubSignIns"
     actions   = ["dynamodb:UpdateItem"]
@@ -128,7 +131,7 @@ data "aws_iam_policy_document" "provider" {
     condition {
       test     = "StringEquals"
       variable = "kms:EncryptionContext:purpose"
-      values   = [local.github_token_purpose]
+      values   = [local.github_token_purpose, local.chatgpt_token_purpose, local.kiro_sso_token_purpose]
     }
   }
 }

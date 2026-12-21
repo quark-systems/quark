@@ -1,13 +1,16 @@
 //! Who may sign in to this Quark Cloud.
 //!
-//! Open by default: anyone the identity provider vouches for. With
-//! `QUARK_CONTROL_SIGN_IN=allowlist` only GitHub accounts on the allowlist
+//! Open by default: anyone the identity provider vouches for. Under the
+//! allowlist rule only GitHub accounts on the allowlist
 //! may (by numeric id, which a rename can't change), plus its deployment
 //! admins (`QUARK_CONTROL_ADMINS`, GitHub ids) who manage the list in the
 //! console, plus anyone a pending org invitation names: signing in puts them
 //! on the list. Taking someone off ends their sign-ins at once; their
 //! access tokens run out within minutes. Dev and test identities, which
 //! exist only on a Quark Cloud on this machine, are never limited.
+//!
+//! The rule is an instance setting its admins change in the console.
+//! `QUARK_CONTROL_SIGN_IN` only seeds it the first time Quark Cloud starts.
 
 use std::sync::Arc;
 
@@ -59,10 +62,14 @@ impl Lookup for GitHubLookup {
     }
 }
 
-/// This Quark Cloud's sign-in rule.
+/// The instance setting that holds the sign-in rule.
+pub const RULE: &str = "sign_in";
+
+/// This Quark Cloud's sign-in config.
 #[derive(Clone)]
 pub struct Policy {
-    /// Only the allowlist (and admins, and people invited) may sign in.
+    /// The rule the deployment seeds: only the allowlist (and admins, and
+    /// people invited) may sign in. The stored rule, once there, wins.
     pub allowlist: bool,
     /// Deployment admins' GitHub ids: always allowed; they manage the list.
     pub admins: Vec<String>,
@@ -131,6 +138,34 @@ impl Policy {
     }
 }
 
+/// Stores the deployment's rule as the instance setting, unless one is
+/// stored already. Called once at start.
+pub async fn seed(app: &App) -> anyhow::Result<()> {
+    app.db.seed_instance_setting(RULE, app.sign_in.mode()).await
+}
+
+/// Whether only the allowlist may sign in now: the stored rule, else the
+/// deployment's. Without admins nobody could manage a list, so it's open.
+pub async fn allowlist(app: &App) -> anyhow::Result<bool> {
+    if app.sign_in.admins.is_empty() {
+        return Ok(false);
+    }
+    Ok(match app.db.instance_setting(RULE).await?.as_deref() {
+        Some("allowlist") => true,
+        Some(_) => false,
+        None => app.sign_in.allowlist,
+    })
+}
+
+/// The rule now, `open` or `allowlist`.
+pub async fn mode(app: &App) -> anyhow::Result<&'static str> {
+    Ok(if allowlist(app).await? {
+        "allowlist"
+    } else {
+        "open"
+    })
+}
+
 /// Whether someone the identity provider vouched for may sign in. A pending
 /// invitation naming their login puts them on the allowlist.
 pub async fn may_sign_in(
@@ -140,7 +175,7 @@ pub async fn may_sign_in(
     login: Option<&str>,
 ) -> anyhow::Result<bool> {
     let p = &app.sign_in;
-    if !p.allowlist || provider != GITHUB || p.is_admin(subject) {
+    if provider != GITHUB || p.is_admin(subject) || !allowlist(app).await? {
         return Ok(true);
     }
     if app.db.sign_in_allowed(subject).await? {
@@ -159,7 +194,7 @@ pub async fn may_sign_in(
 
 /// Whether a signed-in person may still get tokens.
 pub async fn user_may(app: &App, user_id: &str) -> anyhow::Result<bool> {
-    if !app.sign_in.allowlist {
+    if !allowlist(app).await? {
         return Ok(true);
     }
     match app.db.identity_of(user_id, GITHUB).await? {

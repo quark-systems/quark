@@ -55,6 +55,48 @@ export interface OrgTelemetry {
   /** `chosen`: your own pick (null: the org's default); `level`: what your projects send at. */
   me: { chosen: TelemetryLevelName | null; level: TelemetryLevelName; agreed: TelemetryLevelName | null; agreed_at: string | null; notice_due: boolean; agreement_required: boolean };
 }
+/** The instance admin's view of the whole Quark Cloud (crates/quark-control/src/instance.rs). Names, states and use only. */
+export type InstanceAlarmState = "needs" | "busy" | "warn" | "done";
+export interface InstanceAlarm {
+  id: string; state: InstanceAlarmState; title: string; place: string; note: string;
+  /** "owner": the runtime's owner was told first. */
+  told?: string | null; org?: string | null; runtime?: string | null; node?: string | null;
+  since?: string | null; escalates_at?: string | null; cleared_at?: string | null; snoozed_until?: string | null; link?: string | null;
+}
+export interface AlarmCounts { needs: number; busy: number; warn: number; done: number }
+export interface Use { used: number | null; total: number | null; percent: number | null }
+export interface InstanceNode {
+  name: string; instance_type?: string | null; zone?: string | null; pool?: string | null; ready: boolean | null; created?: number | null;
+  memory: Use; cpu: Use; disk: Use;
+  /** Memory by org on this node; `org` "other" for what no org owns. */
+  by_org: { org: string; memory_bytes: number; percent: number | null }[];
+  system_bytes: number | null; system_percent: number | null; runtimes: string[];
+}
+export interface InstanceRuntime {
+  id: string; status: string; state: string | null; owner: CloudUser | null; version: string | null; last_seen: string | null;
+  wake_error: string | null; wake_error_since: string | null; memory_bytes: number | null; nodes: string[];
+  worker_hosts: WorkerHost[] | null;
+  projects: { id: string; name: string; activity: string | null; last_active: string | null }[];
+}
+export interface InstanceOrg { id: string; name: string; slug: string; people: number; created_at: string; memory_bytes: number; runtimes: InstanceRuntime[] }
+export interface InstanceFleet {
+  host: string; at: string;
+  /** `set_up` false: the Quark Cluster has no Prometheus; a note, never an alarm. */
+  metrics: { ok: boolean; problem: string | null; problems: string[]; set_up?: boolean };
+  cluster_reachable: boolean;
+  totals: {
+    orgs: number; people: number; runtimes: number; runtimes_awake: number; projects: number;
+    worker_hosts: number; worker_hosts_awake: number; nodes: number; nodes_ready: number;
+    memory: Use | null; cpu: Use | null; disk: Use | null;
+    workers: Record<string, number> | null; unschedulable: number | null;
+  };
+  orgs: InstanceOrg[]; nodes: InstanceNode[];
+  alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts;
+  thresholds: { warn: number; crit: number };
+}
+export type HistoryWindow = "1h" | "24h" | "7d";
+/** Percent over time: `series.cpu|memory|disk`, a point every `step` seconds from `start`. */
+export interface InstanceHistory { start: number; step: number; series: Record<string, (number | null)[]> }
 /** `capacity`: how many runtimes the cluster holds awake at once, and how many are. */
 export interface Fleet { reachable: boolean; clusters: Record<string, LiveCluster>; capacity?: { max_awake: number; awake: number } | null }
 /** How long each Cluster's core was awake this month (UTC), measured from its heartbeats. Absent: not awake at all. */
@@ -161,7 +203,15 @@ export interface Identity { provider: string; login: string | null; since: strin
 export interface SignedIn { id: string; device: string; since: string; last: string }
 /** One of the person's own agent sign-ins, kept at the Quark Cluster's edge: never the key. */
 /** `state` "broken": the vendor last refused it, so it has to be connected again. `projects`: how many of the person's projects use it. */
-export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; state?: "ok" | "broken" | null; projects?: number | null }
+/** `quota`: the latest reading a runtime of theirs took (quarkd's AccountQuota); absent until one reports. */
+/** OpenAI's sign-in for Codex under way: the person enters `user_code` at `verification_uri`. */
+export interface ChatGptCode { device_auth_id: string; user_code: string; verification_uri: string; interval: number }
+export interface ChatGptFinish { state: "pending" | "done"; email?: string | null; plan?: string | null }
+/** A Builder ID sign-in for Kiro under way: `pending` goes back to finish it. */
+export interface KiroCode { user_code: string; verification_uri: string; interval: number; pending: string }
+export interface KiroFinish { state: "pending" | "done" }
+export interface MyAgent { kind: string; hint: string; since: string | null; method?: "subscription" | "api_key" | null; plan?: string | null; state?: "ok" | "broken" | null; projects?: number | null; quota?: SignInQuota | null }
+export interface SignInQuota { state: string; remaining_percent?: number | null; detail?: string | null; checked_at?: string | null }
 
 /** What an admin needs to make the role Quark assumes in their AWS account. */
 /** `own_account`: org admins may also add a role in the AWS account Quark Cloud runs in, under `role_path` with
@@ -189,6 +239,21 @@ export interface SignInRule { mode: SignInMode; admins: string[]; people: Allowe
 /** `deployment_admin`: may manage who signs in (the console's Sign-in page). */
 export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: boolean; sign_in?: SignInMode }
 
+/**
+ * One of the person's custom secrets: a key a tool reads from an environment variable. Quark Cloud keeps
+ * the rules and the last 4 characters (`hint`), never the value: the Quark Cluster's edge keeps that sealed.
+ * `mode` "edge": workers get a stand-in and the edge puts the value in `header` (after `prefix`) on requests
+ * to `hosts`. "value": workers get the real value in their environment (weaker; the org may not allow it).
+ * `projects`: the project ids whose workers get it; null for all of the person's projects.
+ */
+/** What the person may keep, from the orgs they are in: the strictest of each. */
+/** An org's rules for its members' custom secrets (admins). `hosts` null: any host. */
+export interface SecretPolicy {
+  allowed: boolean; value_mode: boolean; hosts: string[] | null; blocked: string[];
+  /** How many projects keep secrets, how many secrets, and how many use the real value. */
+  projects?: number; secrets?: number; value_secrets?: number;
+}
+
 export const api = {
   me: () => call<Me>("GET", "/v1/me"),
   /** Quark Cloud's releases, newest first, and the one running. */
@@ -196,7 +261,14 @@ export const api = {
   setUpdatePolicy: (o: string, p: { mode: UpdateMode; day?: number; hour?: number }) => call<UpdatePolicy>("PUT", `${org(o)}/updates`, p),
   releases: (limit = 30) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
+  instanceFleet: () => call<InstanceFleet>("GET", "/v1/instance/fleet"),
+  instanceAlarms: () => call<{ alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts }>("GET", "/v1/instance/alarms"),
+  instanceHistory: (node: string | null, window: HistoryWindow) =>
+    call<InstanceHistory>("GET", `/v1/instance/history?window=${window}${node ? `&node=${encodeURIComponent(node)}` : ""}`),
+  snoozeAlarm: (id: string, hours: number | null) =>
+    call<null>(hours ? "PUT" : "DELETE", `/v1/instance/alarms/${encodeURIComponent(id)}/snooze`, hours ? { hours } : undefined),
   allowSignIn: (login: string) => call<{ github_id: string; login: string }>("POST", "/v1/sign-in/people", { login }),
+  setSignInRule: (mode: SignInMode) => call<{ mode: SignInMode }>("PUT", "/v1/sign-in/rule", { mode }),
   disallowSignIn: (githubId: string) => call<null>("DELETE", `/v1/sign-in/people/${encodeURIComponent(githubId)}`),
   identities: () => call<{ identities: Identity[] }>("GET", "/v1/me/identities").then((r) => r.identities),
   sessions: () => call<{ sessions: SignedIn[] }>("GET", "/v1/me/sessions").then((r) => r.sessions),
@@ -220,9 +292,16 @@ export const api = {
   /** Assumes the role again and answers the account as it now stands. */
   checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),
   myCloudAccounts: () => call<{ accounts: MyCloudAccount[] }>("GET", "/v1/me/cloud-accounts").then((r) => r.accounts),
+  secretPolicy: (o: string) => call<SecretPolicy>("GET", `${org(o)}/secret-policy`),
+  setSecretPolicy: (o: string, p: Omit<SecretPolicy, "projects" | "secrets" | "value_secrets">) => call<SecretPolicy>("PUT", `${org(o)}/secret-policy`, p),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
-  setMyAgent: (kind: string, key: string) => call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, { key }),
+  setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") =>
+    call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, method ? { key, method } : { key }),
   removeMyAgent: (kind: string) => call<null>("DELETE", `/v1/me/agents/${encodeURIComponent(kind)}`),
+  startChatGpt: () => call<ChatGptCode>("POST", "/v1/me/agents/codex/chatgpt"),
+  finishChatGpt: (c: ChatGptCode) => call<ChatGptFinish>("POST", "/v1/me/agents/codex/chatgpt/finish", { device_auth_id: c.device_auth_id, user_code: c.user_code }),
+  startKiroSso: () => call<KiroCode>("POST", "/v1/me/agents/kiro/sso"),
+  finishKiroSso: (c: KiroCode) => call<KiroFinish>("POST", "/v1/me/agents/kiro/sso/finish", { pending: c.pending }),
   members: (o: string) => call<{ members: OrgMember[] }>("GET", `${org(o)}/members`).then((r) => r.members),
   setRole: (o: string, user: string, role: OrgRole) => call<null>("PATCH", `${org(o)}/members/${encodeURIComponent(user)}`, { role }),
   setOwner: (o: string, user: string, owner: boolean) => call<null>("PUT", `${org(o)}/members/${encodeURIComponent(user)}/owner`, { owner }),

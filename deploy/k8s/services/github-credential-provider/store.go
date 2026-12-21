@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -68,8 +69,12 @@ func encContext(user string) map[string]string {
 }
 
 func (s *sealer) seal(ctx context.Context, user, access, refresh string) ([]byte, error) {
+	return s.sealIn(ctx, encContext(user), access, refresh)
+}
+
+func (s *sealer) sealIn(ctx context.Context, ec map[string]string, access, refresh string) ([]byte, error) {
 	pt, _ := json.Marshal(sealedPair{access, refresh})
-	out, err := s.kms.Encrypt(ctx, &kms.EncryptInput{KeyId: &s.keyID, Plaintext: pt, EncryptionContext: encContext(user)})
+	out, err := s.kms.Encrypt(ctx, &kms.EncryptInput{KeyId: &s.keyID, Plaintext: pt, EncryptionContext: ec})
 	if err != nil {
 		return nil, err
 	}
@@ -77,7 +82,11 @@ func (s *sealer) seal(ctx context.Context, user, access, refresh string) ([]byte
 }
 
 func (s *sealer) open(ctx context.Context, user string, ct []byte) (sealedPair, error) {
-	out, err := s.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &s.keyID, CiphertextBlob: ct, EncryptionContext: encContext(user)})
+	return s.openIn(ctx, encContext(user), ct)
+}
+
+func (s *sealer) openIn(ctx context.Context, ec map[string]string, ct []byte) (sealedPair, error) {
+	out, err := s.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &s.keyID, CiphertextBlob: ct, EncryptionContext: ec})
 	if err != nil {
 		return sealedPair{}, err
 	}
@@ -92,6 +101,10 @@ type awsStore struct {
 	ddb   ddbAPI
 	seal  *sealer
 	table string
+	// kind names whose token pair this store keeps; the zero value is a workspace user's GitHub sign-in (USER#<id>
+	// github_*). chatgptKind keeps a person's ChatGPT sign-in (PERSON#<id> chatgpt_*, workspace-gateway
+	// person_chatgpt.go).
+	kind pairKind
 
 	mu    sync.Mutex
 	plain map[string]cachedPair // user -> last decrypted pair, so a request costs a GetItem but no KMS call
@@ -101,6 +114,36 @@ type awsStore struct {
 type cachedPair struct {
 	ct   []byte
 	pair sealedPair
+}
+
+// pairKind is where a token pair lives: the item, its attributes' prefix and the KMS encryption context.
+type pairKind struct {
+	pk, attr, purpose, who string
+}
+
+var (
+	githubKind  = pairKind{pk: "USER#", attr: "github", purpose: tokenPurpose, who: "user"}
+	chatgptKind = pairKind{pk: "PERSON#", attr: "chatgpt", purpose: "chatgpt-token", who: "person"}
+	kiroSSOKind = pairKind{pk: "PERSON#", attr: "kirosso", purpose: "kiro-sso-token", who: "person"}
+)
+
+func (a *awsStore) pair() pairKind {
+	if a.kind.pk == "" {
+		return githubKind
+	}
+	return a.kind
+}
+
+func (a *awsStore) itemKey(user string) map[string]types.AttributeValue {
+	return map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: a.pair().pk + user}}
+}
+
+// at names attribute <attr>_<name>, as github_ct or chatgpt_ver.
+func (a *awsStore) at(name string) string { return a.pair().attr + "_" + name }
+
+func (a *awsStore) encContext(user string) map[string]string {
+	k := a.pair()
+	return map[string]string{"purpose": k.purpose, k.who: user}
 }
 
 func key(user string) map[string]types.AttributeValue {
@@ -121,13 +164,14 @@ func getNum(item map[string]types.AttributeValue, k string) int64 {
 
 func (a *awsStore) Get(ctx context.Context, user string) (*record, error) {
 	out, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{
-		TableName: &a.table, Key: key(user), ConsistentRead: aws.Bool(true),
-		ProjectionExpression: aws.String("github_ct, github_access_exp, github_refresh_exp, github_ver, github_lease_until, github_status"),
+		TableName: &a.table, Key: a.itemKey(user), ConsistentRead: aws.Bool(true),
+		ProjectionExpression: aws.String(strings.Join([]string{a.at("ct"), a.at("access_exp"), a.at("refresh_exp"),
+			a.at("ver"), a.at("lease_until"), a.at("status")}, ", ")),
 	})
 	if err != nil {
 		return nil, err
 	}
-	ctAttr, ok := out.Item["github_ct"].(*types.AttributeValueMemberB)
+	ctAttr, ok := out.Item[a.at("ct")].(*types.AttributeValueMemberB)
 	if !ok {
 		return nil, nil
 	}
@@ -135,12 +179,12 @@ func (a *awsStore) Get(ctx context.Context, user string) (*record, error) {
 	if err != nil {
 		return nil, err
 	}
-	st, _ := out.Item["github_status"].(*types.AttributeValueMemberS)
+	st, _ := out.Item[a.at("status")].(*types.AttributeValueMemberS)
 	return &record{
-		Version: getNum(out.Item, "github_ver"), Access: pair.Access, Refresh: pair.Refresh,
-		AccessExp:  time.Unix(getNum(out.Item, "github_access_exp"), 0),
-		RefreshExp: time.Unix(getNum(out.Item, "github_refresh_exp"), 0),
-		LeaseUntil: time.Unix(getNum(out.Item, "github_lease_until"), 0),
+		Version: getNum(out.Item, a.at("ver")), Access: pair.Access, Refresh: pair.Refresh,
+		AccessExp:  time.Unix(getNum(out.Item, a.at("access_exp")), 0),
+		RefreshExp: time.Unix(getNum(out.Item, a.at("refresh_exp")), 0),
+		LeaseUntil: time.Unix(getNum(out.Item, a.at("lease_until")), 0),
 		Reauth:     st != nil && st.Value == "reauth_required",
 	}, nil
 }
@@ -152,7 +196,7 @@ func (a *awsStore) decrypt(ctx context.Context, user string, ct []byte) (sealedP
 	if ok && bytes.Equal(c.ct, ct) {
 		return c.pair, nil
 	}
-	p, err := a.seal.open(ctx, user, ct)
+	p, err := a.seal.openIn(ctx, a.encContext(user), ct)
 	if err != nil {
 		return sealedPair{}, err
 	}
@@ -160,6 +204,19 @@ func (a *awsStore) decrypt(ctx context.Context, user string, ct []byte) (sealedP
 	a.plain[user] = cachedPair{ct: bytes.Clone(ct), pair: p}
 	a.mu.Unlock()
 	return p, nil
+}
+
+// expr spells out the #names in an update or condition expression as this store's attributes: #ct is github_ct
+// for a GitHub sign-in and chatgpt_ct for a ChatGPT one.
+func (a *awsStore) expr(e string) string {
+	for _, n := range []string{"lease", "ver", "status", "updated", "ct", "ae", "re"} {
+		attr := map[string]string{"ae": "access_exp", "re": "refresh_exp", "lease": "lease_until"}[n]
+		if attr == "" {
+			attr = n
+		}
+		e = strings.ReplaceAll(e, "#"+n, a.at(attr))
+	}
+	return e
 }
 
 // conditional runs an UpdateItem and reports false (not an error) when its condition fails.
@@ -175,9 +232,9 @@ func (a *awsStore) conditional(ctx context.Context, in *dynamodb.UpdateItemInput
 
 func (a *awsStore) Lease(ctx context.Context, user string, version int64, until, now time.Time) (bool, error) {
 	return a.conditional(ctx, &dynamodb.UpdateItemInput{
-		Key:                 key(user),
-		UpdateExpression:    aws.String("SET github_lease_until = :until"),
-		ConditionExpression: aws.String("github_ver = :v AND (attribute_not_exists(github_lease_until) OR github_lease_until < :now)"),
+		Key:                 a.itemKey(user),
+		UpdateExpression:    aws.String(a.expr("SET #lease = :until")),
+		ConditionExpression: aws.String(a.expr("#ver = :v AND (attribute_not_exists(#lease) OR #lease < :now)")),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":until": num(until.Unix()), ":v": num(version), ":now": num(now.Unix()),
 		},
@@ -185,15 +242,15 @@ func (a *awsStore) Lease(ctx context.Context, user string, version int64, until,
 }
 
 func (a *awsStore) SaveRefreshed(ctx context.Context, user string, version int64, r record) (bool, error) {
-	ct, err := a.seal.seal(ctx, user, r.Access, r.Refresh)
+	ct, err := a.seal.sealIn(ctx, a.encContext(user), r.Access, r.Refresh)
 	if err != nil {
 		return false, err
 	}
 	return a.conditional(ctx, &dynamodb.UpdateItemInput{
-		Key: key(user),
-		UpdateExpression: aws.String("SET github_ct = :ct, github_access_exp = :ae, github_refresh_exp = :re, " +
-			"github_ver = :next, github_status = :ok, github_updated = :now REMOVE github_lease_until"),
-		ConditionExpression: aws.String("github_ver = :v"),
+		Key: a.itemKey(user),
+		UpdateExpression: aws.String(a.expr("SET #ct = :ct, #ae = :ae, #re = :re, " +
+			"#ver = :next, #status = :ok, #updated = :now REMOVE #lease")),
+		ConditionExpression: aws.String(a.expr("#ver = :v")),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":ct": &types.AttributeValueMemberB{Value: ct}, ":ae": num(r.AccessExp.Unix()), ":re": num(r.RefreshExp.Unix()),
 			":next": num(version + 1), ":v": num(version), ":ok": &types.AttributeValueMemberS{Value: "ok"},
@@ -204,9 +261,9 @@ func (a *awsStore) SaveRefreshed(ctx context.Context, user string, version int64
 
 func (a *awsStore) MarkReauth(ctx context.Context, user string, version int64) error {
 	_, err := a.conditional(ctx, &dynamodb.UpdateItemInput{
-		Key:                 key(user),
-		UpdateExpression:    aws.String("SET github_status = :s REMOVE github_lease_until"),
-		ConditionExpression: aws.String("github_ver = :v"),
+		Key:                 a.itemKey(user),
+		UpdateExpression:    aws.String(a.expr("SET #status = :s REMOVE #lease")),
+		ConditionExpression: aws.String(a.expr("#ver = :v")),
 		ExpressionAttributeValues: map[string]types.AttributeValue{
 			":s": &types.AttributeValueMemberS{Value: "reauth_required"}, ":v": num(version),
 		},

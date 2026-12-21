@@ -102,6 +102,26 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "024_cloud_account_pass_roles",
         include_str!("../migrations/024_cloud_account_pass_roles.sql"),
     ),
+    (
+        "025_instance_alarms",
+        include_str!("../migrations/025_instance_alarms.sql"),
+    ),
+    (
+        "026_instance_settings",
+        include_str!("../migrations/026_instance_settings.sql"),
+    ),
+    (
+        "027_sign_in_quota",
+        include_str!("../migrations/027_sign_in_quota.sql"),
+    ),
+    (
+        "028_person_agent_method",
+        include_str!("../migrations/028_person_agent_method.sql"),
+    ),
+    (
+        "029_project_secrets",
+        include_str!("../migrations/029_project_secrets.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -275,6 +295,107 @@ impl Db {
             )
             .await?;
         Ok(())
+    }
+
+    /// The org's stored custom secrets policy (src/secrets.rs), if one was set.
+    pub async fn secret_policy(&self, org_id: &str) -> anyhow::Result<Option<SecretPolicyRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT p.allowed, p.value_mode, p.hosts, p.blocked, u.name, p.set_at
+                 FROM org_secret_policy p LEFT JOIN users u ON u.id = p.set_by
+                 WHERE p.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| SecretPolicyRow {
+            allowed: r.get(0),
+            value_mode: r.get(1),
+            hosts: r.get(2),
+            blocked: r.get(3),
+            set_by_name: r.get(4),
+            set_at: r.get(5),
+        }))
+    }
+
+    pub async fn set_secret_policy(
+        &self,
+        org_id: &str,
+        allowed: bool,
+        value_mode: bool,
+        hosts: Option<&[String]>,
+        blocked: &[String],
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_secret_policy (org_id, allowed, value_mode, hosts, blocked, set_by)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (org_id) DO UPDATE
+                    SET allowed = EXCLUDED.allowed, value_mode = EXCLUDED.value_mode,
+                        hosts = EXCLUDED.hosts, blocked = EXCLUDED.blocked,
+                        set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &allowed, &value_mode, &hosts, &blocked, &by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records what a runtime's project keeps for a secret: its mode and hosts, never its value.
+    pub async fn put_project_secret(
+        &self,
+        data_plane: &str,
+        project: &str,
+        secret: &str,
+        mode: &str,
+        hosts: &[String],
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO project_secrets (data_plane_id, project_id, secret_id, mode, hosts)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (data_plane_id, project_id, secret_id) DO UPDATE
+                    SET mode = EXCLUDED.mode, hosts = EXCLUDED.hosts, set_at = now()",
+                &[&data_plane, &project, &secret, &mode, &hosts],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_project_secret(
+        &self,
+        data_plane: &str,
+        project: &str,
+        secret: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM project_secrets
+                 WHERE data_plane_id = $1 AND project_id = $2 AND secret_id = $3",
+                &[&data_plane, &project, &secret],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The org's projects' secrets: how many, in how many projects, and how many keep the real value.
+    pub async fn project_secret_counts(&self, org_id: &str) -> anyhow::Result<(i64, i64, i64)> {
+        let r = self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT count(*), count(DISTINCT (s.data_plane_id, s.project_id)),
+                        count(*) FILTER (WHERE s.mode = 'value')
+                 FROM project_secrets s JOIN data_planes d ON d.id = s.data_plane_id
+                 WHERE d.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok((r.get(0), r.get(1), r.get(2)))
     }
 
     /// Every org whose runtimes Quark Cloud upgrades on its own.
@@ -571,7 +692,9 @@ impl Db {
     }
 
     /// Each agent kind's members of `org` who signed in to it themselves:
-    /// (kind, user, set_at), by kind then name.
+    /// (kind, user, set_at), by kind then name. Codex signed in with a
+    /// ChatGPT plan is kind `codex:chatgpt`, Claude with an Anthropic API
+    /// key `claude:api_key`, Kiro with a Builder ID `kiro:sso`.
     pub async fn org_person_agents(
         &self,
         org_id: &str,
@@ -581,7 +704,8 @@ impl Db {
             .await?
             .query(
                 &format!(
-                    "SELECT a.kind, u.id, u.name, u.login, {}, a.set_at
+                    "SELECT CASE WHEN a.method IN ('chatgpt', 'api_key', 'sso') THEN a.kind || ':' || a.method ELSE a.kind END,
+                            u.id, u.name, u.login, {}, a.set_at
                        FROM person_agents a JOIN memberships m ON m.user_id = a.user_id AND m.org_id = $1
                        JOIN users u ON u.id = a.user_id
                       ORDER BY a.kind, lower(u.name)",
@@ -925,6 +1049,28 @@ impl Db {
             .collect())
     }
 
+    /// The latest quota reading of each of `user_id`'s own sign-ins, by
+    /// kind, from whichever of their runtimes reported last.
+    pub async fn sign_in_quota(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<std::collections::HashMap<String, serde_json::Value>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT DISTINCT ON (q.kind) q.kind, q.quota FROM runtime_sign_in_quota q
+                   JOIN data_planes d ON d.id = q.data_plane_id
+                  WHERE d.created_by = $1 AND d.status = 'active'
+                  ORDER BY q.kind, q.checked_at DESC",
+                &[&user_id],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
+    }
+
     /// The kinds of `user_id`'s own sign-ins that an agent in one of their
     /// runtimes refused after the sign-in was last saved.
     pub async fn refused_sign_ins(&self, user_id: &str) -> anyhow::Result<Vec<String>> {
@@ -974,15 +1120,126 @@ impl Db {
         kind: &str,
         hint: &str,
     ) -> anyhow::Result<()> {
+        self.set_person_agent_as(user_id, kind, hint, "key").await
+    }
+
+    /// [`Self::set_person_agent`], signed in by `method`: `key` (a key or a
+    /// token) or, for Claude, `api_key` (an Anthropic API key rather than a
+    /// subscription's token).
+    pub async fn set_person_agent_as(
+        &self,
+        user_id: &str,
+        kind: &str,
+        hint: &str,
+        method: &str,
+    ) -> anyhow::Result<()> {
         self.conn()
             .await?
             .execute(
-                "INSERT INTO person_agents (user_id, kind, hint) VALUES ($1, $2, $3)
-                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now()",
-                &[&user_id, &kind, &hint],
+                "INSERT INTO person_agents (user_id, kind, hint, method) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = EXCLUDED.method, account = NULL, plan = NULL",
+                &[&user_id, &kind, &hint, &method],
             )
             .await?;
         Ok(())
+    }
+
+    /// How `user_id` signed in to `kind` (`key`, `api_key` or `chatgpt`),
+    /// if they did.
+    pub async fn person_agent_method(
+        &self,
+        user_id: &str,
+        kind: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT method FROM person_agents WHERE user_id = $1 AND kind = $2",
+                &[&user_id, &kind],
+            )
+            .await?
+            .map(|r| r.get(0)))
+    }
+
+    /// Keeps `user_id`'s Codex sign-in as their ChatGPT plan: `hint` is the
+    /// account's email, `account` its ChatGPT account id.
+    pub async fn set_person_chatgpt(
+        &self,
+        user_id: &str,
+        hint: &str,
+        account: &str,
+        plan: Option<&str>,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_agents (user_id, kind, hint, method, account, plan)
+                 VALUES ($1, 'codex', $2, 'chatgpt', $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = 'chatgpt', account = EXCLUDED.account, plan = EXCLUDED.plan",
+                &[&user_id, &hint, &account, &plan],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Keeps `user_id`'s Kiro sign-in as their AWS Builder ID: `hint` names
+    /// it, `start_url` and `region` are where it signs in (not secret: a
+    /// runtime's placeholder login carries them).
+    pub async fn set_person_kiro_sso(
+        &self,
+        user_id: &str,
+        hint: &str,
+        start_url: &str,
+        region: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO person_agents (user_id, kind, hint, method, account, plan)
+                 VALUES ($1, 'kiro', $2, 'sso', $3, $4)
+                 ON CONFLICT (user_id, kind) DO UPDATE SET hint = EXCLUDED.hint, set_at = now(),
+                   method = 'sso', account = EXCLUDED.account, plan = EXCLUDED.plan",
+                &[&user_id, &hint, &start_url, &region],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Where `user_id`'s Kiro signs in (start URL, region), when they signed
+    /// in with a Builder ID rather than a key.
+    pub async fn person_kiro_sso(&self, user_id: &str) -> anyhow::Result<Option<(String, String)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT account, plan FROM person_agents
+                  WHERE user_id = $1 AND kind = 'kiro' AND method = 'sso'
+                    AND account IS NOT NULL AND plan IS NOT NULL",
+                &[&user_id],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1))))
+    }
+
+    /// The ChatGPT account (id, plan) `user_id`'s Codex signs in with, when
+    /// they signed in with their plan rather than a key.
+    pub async fn person_chatgpt(
+        &self,
+        user_id: &str,
+    ) -> anyhow::Result<Option<(String, Option<String>)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT account, plan FROM person_agents
+                  WHERE user_id = $1 AND kind = 'codex' AND method = 'chatgpt' AND account IS NOT NULL",
+                &[&user_id],
+            )
+            .await?
+            .map(|r| (r.get(0), r.get(1))))
     }
 
     pub async fn delete_person_agent(&self, user_id: &str, kind: &str) -> anyhow::Result<()> {
@@ -2159,6 +2416,49 @@ impl Db {
             .await
     }
 
+    /// An instance setting's value, when one is stored.
+    pub async fn instance_setting(&self, key: &str) -> anyhow::Result<Option<String>> {
+        Ok(self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT value FROM instance_settings WHERE key = $1",
+                &[&key],
+            )
+            .await?
+            .map(|r| r.get(0)))
+    }
+
+    /// Stores an instance setting's first value; one already stored stays.
+    pub async fn seed_instance_setting(&self, key: &str, value: &str) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO instance_settings (key, value) VALUES ($1, $2) ON CONFLICT (key) DO NOTHING",
+                &[&key, &value],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Sets an instance setting, recording who set it.
+    pub async fn set_instance_setting(
+        &self,
+        key: &str,
+        value: &str,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO instance_settings (key, value, set_by) VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, set_by = EXCLUDED.set_by, set_at = now()",
+                &[&key, &value, &by],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Whether the GitHub account `github_id` is on the sign-in allowlist.
     pub async fn sign_in_allowed(&self, github_id: &str) -> anyhow::Result<bool> {
         Ok(self
@@ -2532,6 +2832,22 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(quota) = &beat.sign_in_quota {
+            tx.execute(
+                "DELETE FROM runtime_sign_in_quota WHERE data_plane_id = $1",
+                &[&id],
+            )
+            .await?;
+            for q in quota {
+                tx.execute(
+                    "INSERT INTO runtime_sign_in_quota (data_plane_id, kind, quota, checked_at)
+                     SELECT $1, $2, $3, now() FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id, kind) DO UPDATE SET quota = EXCLUDED.quota, checked_at = EXCLUDED.checked_at",
+                    &[&id, &q.kind, &q.quota],
+                )
+                .await?;
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -2598,6 +2914,194 @@ impl Db {
                 kept_until: r.get(15),
             })
             .collect())
+    }
+
+    /// Every org on this Quark Cloud, with how many people are in it: the
+    /// instance admin's fleet view (instance.rs). Names only, no content.
+    pub async fn instance_orgs(&self) -> anyhow::Result<Vec<InstanceOrg>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT o.id, o.name, o.slug, o.created_at,
+                        (SELECT count(*) FROM memberships m WHERE m.org_id = o.id)
+                   FROM orgs o ORDER BY lower(o.name), o.id",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| InstanceOrg {
+                id: r.get(0),
+                name: r.get(1),
+                slug: r.get(2),
+                created_at: r.get(3),
+                people: r.get(4),
+            })
+            .collect())
+    }
+
+    /// Every runtime (data plane) that isn't deleted, with its owner.
+    pub async fn instance_runtimes(&self) -> anyhow::Result<Vec<InstanceRuntime>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                &format!(
+                    "SELECT d.id, d.org_id, d.status, d.version, d.last_seen, d.created_at,
+                            u.id, u.name, u.login, {}
+                       FROM data_planes d LEFT JOIN users u ON u.id = d.created_by
+                      WHERE d.status <> 'deleted'
+                      ORDER BY d.org_id, d.created_at",
+                    avatar_sql("u.id")
+                ),
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| InstanceRuntime {
+                id: r.get(0),
+                org_id: r.get(1),
+                status: r.get(2),
+                version: r.get(3),
+                last_seen: r.get(4),
+                created_at: r.get(5),
+                owner: r.get::<_, Option<String>>(6).map(|id| User {
+                    id,
+                    name: r.get(7),
+                    login: r.get(8),
+                    avatar_url: r.get(9),
+                }),
+            })
+            .collect())
+    }
+
+    /// Every runtime's Quark projects, as their cores last reported them.
+    pub async fn instance_projects(&self) -> anyhow::Result<Vec<InstanceProject>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT p.data_plane_id, p.project_id, p.name,
+                        CASE WHEN p.activity = 'working'
+                              AND (d.last_seen IS NULL OR d.last_seen < now() - interval '3 minutes')
+                             THEN 'idle' ELSE p.activity END,
+                        p.last_active
+                   FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
+                  WHERE d.status <> 'deleted'
+                  ORDER BY lower(p.name), p.project_id",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| InstanceProject {
+                runtime: r.get(0),
+                id: r.get(1),
+                name: r.get(2),
+                activity: r.get(3),
+                last_active: r.get(4),
+            })
+            .collect())
+    }
+
+    /// Records the alarms that hold now (`current`, by id) and clears the
+    /// rest. Returns when each current one was first seen, and the alarms
+    /// that cleared within the last day with when they cleared.
+    pub async fn record_alarms(
+        &self,
+        current: &[(String, serde_json::Value)],
+    ) -> anyhow::Result<(
+        std::collections::HashMap<String, OffsetDateTime>,
+        Vec<(serde_json::Value, OffsetDateTime)>,
+    )> {
+        let mut c = self.conn().await?;
+        let tx = c.transaction().await?;
+        let ids: Vec<&str> = current.iter().map(|(id, _)| id.as_str()).collect();
+        for (id, alarm) in current {
+            tx.execute(
+                "INSERT INTO instance_alarms (id, alarm) VALUES ($1, $2)
+                 ON CONFLICT (id) DO UPDATE SET alarm = $2, last_seen = now(),
+                     first_seen = CASE WHEN instance_alarms.resolved_at IS NULL
+                                       THEN instance_alarms.first_seen ELSE now() END,
+                     resolved_at = NULL",
+                &[id, alarm],
+            )
+            .await?;
+        }
+        tx.execute(
+            "UPDATE instance_alarms SET resolved_at = now()
+              WHERE resolved_at IS NULL AND NOT (id = ANY($1))",
+            &[&ids],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM instance_alarms WHERE resolved_at < now() - interval '1 day'",
+            &[],
+        )
+        .await?;
+        let first = tx
+            .query(
+                "SELECT id, first_seen FROM instance_alarms WHERE resolved_at IS NULL",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let cleared = tx
+            .query(
+                "SELECT alarm, resolved_at FROM instance_alarms
+                  WHERE resolved_at IS NOT NULL ORDER BY resolved_at DESC LIMIT 50",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        tx.commit().await?;
+        Ok((first, cleared))
+    }
+
+    /// Alarms an instance admin snoozed that haven't woken yet.
+    pub async fn alarm_snoozes(&self) -> anyhow::Result<Vec<(String, OffsetDateTime)>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT alarm, until FROM instance_alarm_snoozes WHERE until > now()",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect())
+    }
+
+    /// Snoozes `alarm` until `until`; `None` wakes it again.
+    pub async fn snooze_alarm(
+        &self,
+        alarm: &str,
+        until: Option<OffsetDateTime>,
+        by: &str,
+    ) -> anyhow::Result<()> {
+        let c = self.conn().await?;
+        match until {
+            Some(until) => {
+                c.execute(
+                    "INSERT INTO instance_alarm_snoozes (alarm, until, by_user) VALUES ($1, $2, $3)
+                     ON CONFLICT (alarm) DO UPDATE SET until = $2, by_user = $3, created_at = now()",
+                    &[&alarm, &until, &by],
+                )
+                .await?;
+            }
+            None => {
+                c.execute(
+                    "DELETE FROM instance_alarm_snoozes WHERE alarm = $1",
+                    &[&alarm],
+                )
+                .await?;
+            }
+        }
+        Ok(())
     }
 
     /// Each of the org's Clusters' awake seconds by UTC day, from `from` on.
@@ -2898,6 +3402,17 @@ pub struct AgentConsent {
     pub at: OffsetDateTime,
 }
 
+/// An org's stored custom secrets policy (src/secrets.rs).
+#[derive(Debug, Clone)]
+pub struct SecretPolicyRow {
+    pub allowed: bool,
+    pub value_mode: bool,
+    pub hosts: Option<Vec<String>>,
+    pub blocked: Vec<String>,
+    pub set_by_name: Option<String>,
+    pub set_at: OffsetDateTime,
+}
+
 /// An org's stored update policy (src/updates.rs).
 #[derive(Debug, Clone)]
 pub struct UpdatePolicyRow {
@@ -2935,6 +3450,41 @@ pub struct AgentPolicy {
     pub allowed: bool,
     pub subscription: bool,
     pub api_key: bool,
+}
+
+/// An org as the instance admin sees it: no members' names, no content.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceOrg {
+    pub id: String,
+    pub name: String,
+    pub slug: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub people: i64,
+}
+
+/// A runtime as the instance admin sees it.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceRuntime {
+    pub id: String,
+    pub org_id: String,
+    pub status: String,
+    pub version: Option<String>,
+    #[serde(with = "time::serde::rfc3339::option")]
+    pub last_seen: Option<OffsetDateTime>,
+    #[serde(with = "time::serde::rfc3339")]
+    pub created_at: OffsetDateTime,
+    pub owner: Option<User>,
+}
+
+/// A Quark project as the instance admin sees it: its name and state.
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceProject {
+    pub runtime: String,
+    pub id: String,
+    pub name: String,
+    pub activity: Option<String>,
+    pub last_active: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3024,6 +3574,18 @@ pub struct Heartbeat {
     /// too old to say.
     #[serde(default)]
     pub refused_sign_ins: Option<Vec<RefusedSignIn>>,
+    /// The latest quota readings of the owner's own sign-ins; `None` from a
+    /// core too old to say.
+    #[serde(default)]
+    pub sign_in_quota: Option<Vec<SignInQuota>>,
+}
+
+/// The latest quota reading of one of the owner's own sign-ins, as a
+/// runtime read it (quarkd's `AccountQuota`).
+#[derive(Debug, Clone, serde::Deserialize, Serialize, PartialEq)]
+pub struct SignInQuota {
+    pub kind: String,
+    pub quota: serde_json::Value,
 }
 
 /// One of the owner's own sign-ins that an agent in the runtime refused.

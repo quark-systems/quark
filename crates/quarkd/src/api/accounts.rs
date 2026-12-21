@@ -819,6 +819,7 @@ mod tests {
             host_token: None,
             token: false,
             source: None,
+            identity: None,
             owner: owner.map(|u| AccountOwner {
                 user_id: u.into(),
                 name: u.into(),

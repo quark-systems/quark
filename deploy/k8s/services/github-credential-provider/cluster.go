@@ -125,7 +125,9 @@ var errNoOrgAgent = errors.New("the org provides no such agent")
 
 // personAgentKinds are the sign-ins a person keeps, agents and issue trackers (workspace-gateway person_agents.go and
 // trackers.go): served to the actors of the runtimes they own at ate-secret://github.quark8s.internal/person-agent/<kind>.
-var personAgentKinds = []string{"bob", "claude", "jira", "kiro", "linear"}
+// "chatgpt" and "kiro-sso" are refreshed token pairs, not keys (chatgpt.go, kiro_sso.go). "anthropic" is an Anthropic
+// API key for Claude Code.
+var personAgentKinds = []string{"anthropic", "bob", "chatgpt", "claude", "codex", "jira", "kiro", "kiro-sso", "linear"}
 
 const personAgentURIPrefix = "ate-secret://" + providerName + "/person-agent/"
 
@@ -229,6 +231,99 @@ func (d *ddbOrgAgents) fetch(ctx context.Context, dp, kind string) (string, erro
 	}
 	out, err := d.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &d.keyID, CiphertextBlob: ct.Value,
 		EncryptionContext: map[string]string{"purpose": purpose, who: org.Value, "kind": kind}})
+	if err != nil {
+		return "", err
+	}
+	return string(out.Plaintext), nil
+}
+
+// projectSecretURIPrefix serves a project's custom secret (workspace-gateway project_secrets.go) to a Cluster's worker
+// host pinned to that project: ate-secret://github.quark8s.internal/project-secret/<id>.
+const projectSecretURIPrefix = "ate-secret://" + providerName + "/project-secret/"
+
+// projectSecretID is quarkd's id for a project's secret.
+var projectSecretID = regexp.MustCompile(`^sec_[a-z0-9]{6,40}$`)
+
+// workerActorPrefix starts a Cluster's worker host's actor name (workspace-gateway workerPrefix): only those may get a
+// project's secrets, never the core, which runs every project.
+const workerActorPrefix = "w-"
+
+var errNoProjectSecret = errors.New("no such secret for this worker host's project")
+
+type projectSecrets interface {
+	// Value is secret id of the project worker host machine of dp is pinned to; errNoProjectSecret when the host is
+	// pinned to no project or that project keeps no such secret.
+	Value(ctx context.Context, dp, machine, id string) (string, error)
+}
+
+// projectSecretContext is workspace-gateway's: the purpose, the runtime, the project and the secret.
+func projectSecretContext(dp, project, id string) map[string]string {
+	return map[string]string{"purpose": "project-secret", "dp": dp, "project": project, "secret": id}
+}
+
+// ddbProjectSecrets reads what workspace-gateway's awsProjectSecrets writes: CLUSTER#<dp> {machine_<name>: project}
+// and PSECRETS#<dp>#<project> {ct_<id>}. Values are cached for orgAgentTTL, so a change, a removal or a host's new
+// project reaches the egress within that.
+type ddbProjectSecrets struct {
+	ddb   ddbAPI
+	kms   kmsAPI
+	table string
+	keyID string
+	now   func() time.Time
+
+	mu    sync.Mutex
+	cache map[string]cachedOrgAgent // dp/machine/id
+}
+
+func (d *ddbProjectSecrets) Value(ctx context.Context, dp, machine, id string) (string, error) {
+	k := dp + "/" + machine + "/" + id
+	d.mu.Lock()
+	c, ok := d.cache[k]
+	d.mu.Unlock()
+	if ok && d.now().Sub(c.at) < orgAgentTTL {
+		return c.key, c.err
+	}
+	v, err := d.fetch(ctx, dp, machine, id)
+	if err != nil && !errors.Is(err, errNoProjectSecret) {
+		return "", err
+	}
+	d.mu.Lock()
+	if d.cache == nil {
+		d.cache = map[string]cachedOrgAgent{}
+	}
+	d.cache[k] = cachedOrgAgent{key: v, err: err, at: d.now()}
+	d.mu.Unlock()
+	return v, err
+}
+
+func (d *ddbProjectSecrets) get(ctx context.Context, pk, attr string) (types.AttributeValue, error) {
+	out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, ConsistentRead: aws.Bool(true),
+		Key:                  map[string]types.AttributeValue{"pk": &types.AttributeValueMemberS{Value: pk}},
+		ProjectionExpression: aws.String("#a"), ExpressionAttributeNames: map[string]string{"#a": attr}})
+	if err != nil {
+		return nil, err
+	}
+	return out.Item[attr], nil
+}
+
+func (d *ddbProjectSecrets) fetch(ctx context.Context, dp, machine, id string) (string, error) {
+	v, err := d.get(ctx, "CLUSTER#"+dp, "machine_"+machine)
+	if err != nil {
+		return "", err
+	}
+	project, ok := v.(*types.AttributeValueMemberS)
+	if !ok || project.Value == "" {
+		return "", errNoProjectSecret // a host for any project: no project's secrets
+	}
+	if v, err = d.get(ctx, "PSECRETS#"+dp+"#"+project.Value, "ct_"+id); err != nil {
+		return "", err
+	}
+	ct, ok := v.(*types.AttributeValueMemberB)
+	if !ok {
+		return "", errNoProjectSecret
+	}
+	out, err := d.kms.Decrypt(ctx, &kms.DecryptInput{KeyId: &d.keyID, CiphertextBlob: ct.Value,
+		EncryptionContext: projectSecretContext(dp, project.Value, id)})
 	if err != nil {
 		return "", err
 	}

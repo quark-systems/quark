@@ -136,6 +136,17 @@ pub(super) async fn create_and_provision(
     input: CreateProject,
     owner: Option<crate::store::ProjectOwner>,
 ) -> Result<Project, ApiError> {
+    create_and_provision_as(state, None, input, owner).await
+}
+
+/// [`create_and_provision`] under `id` when given, as a Project import that
+/// keeps the Project's id does.
+pub(super) async fn create_and_provision_as(
+    state: &AppState,
+    id: Option<String>,
+    input: CreateProject,
+    owner: Option<crate::store::ProjectOwner>,
+) -> Result<Project, ApiError> {
     let input = provision::normalize(input).map_err(ApiError::invalid)?;
     // A Project needs an agent to run its coordinator and workers.
     if !super::dispatch::defaults_source(state)
@@ -154,7 +165,7 @@ pub(super) async fn create_and_provision(
     }
     // The owner is recorded before provisioning starts its coordinator.
     let project = db(state, move |s| {
-        let p = s.create_project(input)?;
+        let p = s.create_project_as(id, input)?;
         if let Some(o) = &owner {
             s.set_project_owner(&p.id, o)?;
         }
@@ -189,10 +200,84 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
     ));
 }
 
-/// Dispatches `POST /v1/projects/{id}:<action>`.
+/// Dispatches `POST /v1/projects/{id}:<action>`; `:move`, `:unmove` and
+/// `:return` take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
+    claims: Option<axum::Extension<quark_auth::Claims>>,
     Path(target): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<axum::response::Response, ApiError> {
+    use axum::response::IntoResponse;
+    fn json<T: serde::de::DeserializeOwned>(b: &[u8]) -> Result<T, ApiError> {
+        serde_json::from_slice(b).map_err(|e| ApiError::invalid(format!("request body: {e}")))
+    }
+    if let Some((id, verb)) = target.rsplit_once(':') {
+        if OWNER_VERBS.contains(&verb) {
+            owner_or_admin(&state, claims.as_deref(), id).await?;
+        }
+    }
+    match target.rsplit_once(':') {
+        Some((id, "move")) => {
+            Ok(
+                super::project_move::move_project(state, Path(id.to_string()), Json(json(&body)?))
+                    .await?
+                    .into_response(),
+            )
+        }
+        Some((id, "unmove")) => Ok(super::project_move::unmove_project(
+            state,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
+        Some((id, "return")) => Ok(super::project_move::return_project(
+            state,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
+        _ => project_lifecycle(state, target)
+            .await
+            .map(IntoResponse::into_response),
+    }
+}
+
+/// Project actions a member may take on their own Project (moving it,
+/// and archiving it as a move does); remote_core lets members through and
+/// [`owner_or_admin`] checks whose it is.
+const OWNER_VERBS: [&str; 5] = ["move", "unmove", "return", "archive", "unarchive"];
+
+/// Refuses a signed-in caller who neither owns Project `id` nor is an
+/// admin. Without a token (the Local quarkd) everyone may.
+pub(super) async fn owner_or_admin(
+    state: &AppState,
+    claims: Option<&quark_auth::Claims>,
+    id: &str,
+) -> Result<(), ApiError> {
+    let Some(c) = claims else {
+        return Ok(());
+    };
+    if c.role == Some(quark_auth::Role::Admin) {
+        return Ok(());
+    }
+    let pid = id.to_string();
+    let owner = db(state, move |s| s.project_owner(&pid)).await?;
+    if owner.is_some_and(|o| o.user_id == c.sub) {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::FORBIDDEN,
+        "forbidden",
+        "only the Project's owner or an admin may do that",
+    ))
+}
+
+async fn project_lifecycle(
+    state: State<AppState>,
+    target: String,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
     match target.rsplit_once(':') {
         Some((id, "provision")) => provision_project(state, Path(id.to_string())).await,
@@ -202,11 +287,12 @@ pub async fn project_action(
         Some((id, "unarchive")) => {
             super::lifecycle::unarchive_project(state, Path(id.to_string())).await
         }
+
         Some(_) => Err(ApiError::not_found()),
         None => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/projects/{id}:provision, :archive or :unarchive",
+            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move or :unmove",
         )),
     }
 }
@@ -680,6 +766,7 @@ async fn relaunch_account(
     let mut env = lease.map(|l| l.env).unwrap_or_default();
     // A relaunch's environment replaces the one the worker started with.
     env.extend(crate::cloud_credentials::env_for(&project.id));
+    env.extend(crate::project_secrets::env_for(&project.id));
     Ok(env)
 }
 
@@ -1074,7 +1161,15 @@ pub(crate) async fn answer(
     // A decision that stands in for a worker's (or the daemon's) question:
     // its answer goes to the worker, and the coordinator hears it as an FYI.
     let mut tell_coordinator = false;
-    if let Some(key) = crate::store::coordinator_decision_key(&target.engine_id) {
+    let mut tell_team = None;
+    if let Some(team) = crate::store::coordinator_decision_key(&target.engine_id)
+        .and_then(crate::store::child_of_decision_key)
+    {
+        // A team raised it in its parent (quark#614): both coordinators
+        // hear the answer.
+        tell_coordinator = true;
+        tell_team = Some(team.to_string());
+    } else if let Some(key) = crate::store::coordinator_decision_key(&target.engine_id) {
         // The native coordinator's own question: the answer wakes it
         // through the event log.
         quark_coordinator::events::record_answer(
@@ -1121,6 +1216,10 @@ pub(crate) async fn answer(
         .await
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, "prompt_gone", e))?;
         tracing::info!(decision = %id, project = %ws.project_id, "{done} on the coordinator's screen");
+    } else if crate::store::is_imported_decision(&target.engine_id) {
+        // A question that came in with a Project import (quark#614): what
+        // asked it stayed behind, so only the coordinator hears the answer.
+        tell_coordinator = true;
     } else if crate::store::is_daemon_decision(&target.engine_id) {
         // The daemon's own question about a rate limit: the answer
         // relaunches the worker instead of going to the engine.
@@ -1172,6 +1271,9 @@ pub(crate) async fn answer(
     })?;
     if tell_coordinator {
         tell_coordinator_decided(state, &ws.project_id, &decision).await;
+    }
+    if let Some(team) = tell_team {
+        tell_coordinator_decided(state, &team, &decision).await;
     }
     Ok(decision)
 }

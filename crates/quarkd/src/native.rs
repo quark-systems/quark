@@ -132,10 +132,13 @@ impl NativeSupervision {
             .with_conversations(Arc::new(Transcripts::from_env()))
             .with_hosts(Arc::new(places.clone()))
             .with_secrets(Arc::new(crate::secrets::default_store()))
-            .with_memory(Arc::new(crate::beads::WorkerMemory::new(
-                std::env::var_os("QUARK_BD").map(Into::into),
-                config.home.clone(),
-            )))
+            .with_memory(Arc::new(
+                crate::beads::WorkerMemory::new(
+                    std::env::var_os("QUARK_BD").map(Into::into),
+                    config.home.clone(),
+                )
+                .with_store(store.clone()),
+            ))
             .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts { store })),
         );
         let orphans = supervisor.recover().await?;

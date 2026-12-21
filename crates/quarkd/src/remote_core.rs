@@ -158,6 +158,8 @@ const POST: &[&str] = &["POST"];
 const RULES: &[Rule] = &[
     // Reads that are POSTs.
     rule(POST, "/v1/terminals/{id}/snapshot", Action::View),
+    // A split export reads the Project like the GET does (quark#614).
+    rule(POST, "/v1/projects/{id}/export", Action::View),
     // Who and what the data plane trusts, and how it runs: admin.
     // Every member adds their own agent sign-ins and changes only those;
     // admins choose agents in Quark Cloud, not sign-ins
@@ -171,6 +173,10 @@ const RULES: &[Rule] = &[
     rule(POST, "/v1/harnesses:validate", Action::Steer),
     // A member turning an agent on accepts its one-time license there.
     rule(POST, "/v1/harnesses/{id}/consents/{c}", Action::Steer),
+    // Every member may move their own Projects in (quark#614); the
+    // handler refuses a Project that is someone else's.
+    rule(POST, "/v1/imports/project", Action::Steer),
+    rule(POST, "/v1/projects/{id}/import", Action::Steer),
     rule(W, "/v1/imports/*", Action::Admin),
     rule(W, "/v1/personas/*", Action::Admin),
     rule(W, "/v1/projects/{id}/persona", Action::Admin),
@@ -190,6 +196,14 @@ const RULES: &[Rule] = &[
     // or removing a Project stays admin.
     rule(POST, "/v1/projects", Action::Steer),
     rule(POST, "/v1/projects/{id}:provision", Action::Steer),
+    // Moving one's own Project, and archiving it as a move does; quarkd
+    // checks the caller owns it (api/routes.rs owner_or_admin).
+    rule(POST, "/v1/projects/{id}:move", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unmove", Action::Steer),
+    rule(POST, "/v1/projects/{id}:return", Action::Steer),
+    rule(POST, "/v1/projects/{id}:archive", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unarchive", Action::Steer),
+    rule(W, "/v1/projects/{id}/parent", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.
@@ -216,6 +230,8 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/attachments", Action::Steer),
     rule(W, "/v1/projects/{id}/inbox", Action::Steer),
     rule(W, "/v1/projects/{id}/issue-drafts", Action::Steer),
+    // An issue waiting on another Project's (quark#614).
+    rule(W, "/v1/projects/{id}/links", Action::Steer),
     rule(W, "/v1/issue-drafts/*", Action::Steer),
     rule(W, "/v1/projects/{id}/beads:sync", Action::Steer),
     rule(W, "/v1/projects/{id}/beads/memories/{key}", Action::Steer),
@@ -586,6 +602,7 @@ impl Core {
         nodes: i32,
         projects: &[ProjectSummary],
         refused: &[RefusedSignIn],
+        quota: &[SignInQuota],
     ) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
@@ -608,6 +625,7 @@ impl Core {
                 "nodes": nodes,
                 "projects": projects,
                 "refused_sign_ins": refused,
+                "sign_in_quota": quota,
             }))
             .send()
             .await?
@@ -623,15 +641,16 @@ impl Core {
         tokio::spawn(async move {
             loop {
                 let s = store.clone();
-                let (projects, refused) = tokio::task::spawn_blocking(move || {
+                let (projects, refused, quota) = tokio::task::spawn_blocking(move || {
                     (
                         project_summaries(&s).unwrap_or_default(),
                         refused_sign_ins(&s).unwrap_or_default(),
+                        sign_in_quota(&s).unwrap_or_default(),
                     )
                 })
                 .await
                 .unwrap_or_default();
-                if let Err(e) = self.heartbeat(0, &projects, &refused).await {
+                if let Err(e) = self.heartbeat(0, &projects, &refused, &quota).await {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -694,6 +713,49 @@ fn refused_of(
     out
 }
 
+/// The latest quota reading of one of the owner's own sign-ins, for Quark
+/// Cloud to show with the sign-in and share with the person's other
+/// clients.
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+pub struct SignInQuota {
+    /// The sign-in's kind on Quark Cloud: `claude`, `bob` or `kiro`.
+    pub kind: &'static str,
+    pub quota: quark_systems::AccountQuota,
+}
+
+fn sign_in_quota(s: &crate::store::Store) -> anyhow::Result<Vec<SignInQuota>> {
+    Ok(quota_of(&s.account_rows()?, &s.account_quotas()?))
+}
+
+/// Readings of the owner's sign-ins that have numbers or say why not; one
+/// per kind.
+fn quota_of(
+    accounts: &[crate::store::AccountRow],
+    quotas: &std::collections::HashMap<String, quark_systems::AccountQuota>,
+) -> Vec<SignInQuota> {
+    use quark_systems::QuotaState;
+    let mut out: Vec<SignInQuota> = Vec::new();
+    for a in accounts
+        .iter()
+        .filter(|a| a.label == crate::person_agents::LABEL)
+    {
+        let (Some(kind), Some(q)) = (crate::person_agents::kind_of(&a.harness), quotas.get(&a.id))
+        else {
+            continue;
+        };
+        if !matches!(q.state, QuotaState::Known | QuotaState::Error)
+            || out.iter().any(|o| o.kind == kind)
+        {
+            continue;
+        }
+        out.push(SignInQuota {
+            kind,
+            quota: q.clone(),
+        });
+    }
+    out
+}
+
 #[async_trait::async_trait]
 impl crate::person_agents::MoveTo for Core {
     async fn move_owner_agent(
@@ -728,6 +790,32 @@ mod refused_tests {
             "account_id": account, "created_at": at, "updated_at": at,
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn the_owners_sign_ins_report_their_quota() {
+        use quark_systems::{AccountQuota, QuotaState};
+        let accounts = [
+            account("acc_mine", "claude-code", crate::person_agents::LABEL),
+            account("acc_other", "claude-code", "Team"),
+            account("acc_kiro", "kiro", crate::person_agents::LABEL),
+        ];
+        let known = AccountQuota {
+            remaining_percent: Some(12.0),
+            ..AccountQuota::empty(QuotaState::Known, None)
+        };
+        let quotas = std::collections::HashMap::from([
+            ("acc_mine".to_string(), known.clone()),
+            ("acc_other".to_string(), known.clone()),
+            (
+                "acc_kiro".to_string(),
+                AccountQuota::empty(QuotaState::Pending, None),
+            ),
+        ]);
+        let got = super::quota_of(&accounts, &quotas);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].kind, "claude");
+        assert_eq!(got[0].quota.remaining_percent, Some(12.0));
     }
 
     #[test]
@@ -942,6 +1030,74 @@ pub struct GitHubAccess {
     pub can_push: Option<bool>,
     pub missing: Option<String>,
     pub fix: Option<String>,
+}
+
+#[async_trait::async_trait]
+impl crate::project_secrets::Cloud for Core {
+    async fn rules(&self) -> anyhow::Result<Option<crate::project_secrets::CloudRules>> {
+        let res = self
+            .http
+            .get(format!(
+                "{}/v1/data-planes/{}/secret-policy",
+                self.cfg.reach(),
+                self.cfg.data_plane
+            ))
+            .bearer_auth(self.core_token()?)
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await?;
+        if res.status() == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        Ok(Some(res.error_for_status()?.json().await?))
+    }
+
+    async fn put(
+        &self,
+        project: &str,
+        id: &str,
+        body: serde_json::Value,
+    ) -> Result<(), crate::project_secrets::Refused> {
+        use crate::project_secrets::Refused;
+        let token = self.core_token().map_err(Refused::Unavailable)?;
+        let res = self
+            .http
+            .put(self.project_secret_url(project, id))
+            .bearer_auth(token)
+            .json(&body)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|e| Refused::Unavailable(e.into()))?;
+        let status = res.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let text = res.text().await.unwrap_or_default();
+        let message = serde_json::from_str::<serde_json::Value>(&text)
+            .ok()
+            .and_then(|v| v.pointer("/error/message")?.as_str().map(str::to_string))
+            .unwrap_or_else(|| text.trim().to_string());
+        Err(match status {
+            StatusCode::FORBIDDEN => Refused::Policy(message),
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => Refused::Invalid(message),
+            s => Refused::Unavailable(anyhow::anyhow!("Quark Cloud answered {s}: {message}")),
+        })
+    }
+
+    async fn remove(&self, project: &str, id: &str) -> anyhow::Result<()> {
+        let res = self
+            .http
+            .delete(self.project_secret_url(project, id))
+            .bearer_auth(self.core_token()?)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await?;
+        if !res.status().is_success() && res.status() != StatusCode::NOT_FOUND {
+            anyhow::bail!("Quark Cloud answered {}", res.status());
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -1197,6 +1353,14 @@ impl Core {
             return Ok(None);
         }
         Ok(Some(res.error_for_status()?.json().await?))
+    }
+
+    fn project_secret_url(&self, project: &str, id: &str) -> String {
+        format!(
+            "{}/v1/data-planes/{}/projects/{project}/secrets/{id}",
+            self.cfg.reach(),
+            self.cfg.data_plane
+        )
     }
 
     fn machines_url(&self, rest: &str) -> String {
@@ -1595,8 +1759,10 @@ impl crate::cluster_machines::ClusterApi for Core {
     async fn put_machine(
         &self,
         name: &str,
+        project: Option<&str>,
     ) -> anyhow::Result<crate::cluster_machines::MachineInfo> {
-        self.machines_call(Method::PUT, &format!("/{name}"), None)
+        let body = project.map(|p| serde_json::json!({ "project": p }));
+        self.machines_call(Method::PUT, &format!("/{name}"), body)
             .await?
             .context("Quark Cloud runs no worker hosts for this Cluster")?
             .json()
@@ -1684,6 +1850,13 @@ mod tests {
             ("POST", "/v1/harnesses:validate", Steer),
             ("POST", "/v1/harnesses/bob/consents/license", Steer),
             ("POST", "/v1/imports/firstmate", Admin),
+            ("POST", "/v1/imports/project", Steer),
+            ("POST", "/v1/projects/p1/import", Steer),
+            ("POST", "/v1/projects/p1:move", Steer),
+            ("POST", "/v1/projects/p1:return", Steer),
+            ("POST", "/v1/projects/p1:archive", Steer),
+            ("DELETE", "/v1/projects/p1", Admin),
+            ("POST", "/v1/projects/p1/export", View),
             ("PUT", "/v1/personas/default", Admin),
             ("PUT", "/v1/projects/p1/persona", Admin),
             ("PATCH", "/v1/preferences", Admin),
@@ -1721,6 +1894,8 @@ mod tests {
             ("POST", "/v1/projects/p1/attachments", Steer),
             ("POST", "/v1/projects/p1/inbox", Steer),
             ("POST", "/v1/projects/p1/issue-drafts", Steer),
+            ("POST", "/v1/projects/p1/links", Steer),
+            ("DELETE", "/v1/projects/p1/links", Steer),
             ("PUT", "/v1/issue-drafts/i1", Steer),
             ("POST", "/v1/projects/p1/beads:sync", Steer),
             ("DELETE", "/v1/projects/p1/beads/memories/k", Steer),

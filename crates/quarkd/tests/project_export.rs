@@ -1,0 +1,1504 @@
+//! Exporting a Project as a `quark.project.v1` bundle (quark#614): the dry
+//! run's counts, the packed bundle's layout and hashes, the Project repo as
+//! a git bundle that clones, and that no secret goes in.
+//!
+//! The Beads half drives the real `bd` and `dolt` and is skipped where they
+//! are not installed; set `QUARK_BD` to use a `bd` that is not on `PATH`.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use http_body_util::BodyExt;
+use quark_systems::{BundleManifest, MemoryEvidence, MemorySource};
+use quarkd::api::{self, AppState};
+use quarkd::beads::Beads;
+use quarkd::chat::RecordingInput;
+use quarkd::engine::{Hold, StubEngine};
+use quarkd::harness::HarnessRegistry;
+use quarkd::provision::Layout;
+use quarkd::store::{NewProposal, Store};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tower::ServiceExt;
+
+const SECRET: &str = "TOP-SECRET-KEY-VALUE";
+
+struct Harness {
+    home: tempfile::TempDir,
+    app: Router,
+    store: Arc<Store>,
+}
+
+impl Drop for Harness {
+    /// Server mode leaves a Dolt sql-server running for the database.
+    fn drop(&mut self) {
+        let Ok(dirs) = std::fs::read_dir(self.home.path().join("beads")) else {
+            return;
+        };
+        for dir in dirs.flatten() {
+            let _ = std::process::Command::new(bd())
+                .args(["dolt", "stop"])
+                .current_dir(dir.path())
+                .output();
+        }
+    }
+}
+
+fn bd() -> String {
+    std::env::var("QUARK_BD").unwrap_or_else(|_| "bd".into())
+}
+
+fn installed() -> bool {
+    let runs = |bin: &str| {
+        std::process::Command::new(bin)
+            .arg("version")
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    runs(&bd()) && runs("dolt")
+}
+
+fn harness() -> Harness {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let home = tempfile::tempdir().unwrap();
+    let harnesses = Arc::new(HarnessRegistry::new(
+        quarkd::harness::builtin(),
+        common::agent_host(home.path()),
+    ));
+    let state = AppState {
+        store: store.clone(),
+        engine: Arc::new(StubEngine::new()),
+        harnesses: harnesses.clone(),
+        accounts: Arc::new(quarkd::accounts::Accounts::new(
+            store.clone(),
+            harnesses,
+            Arc::new(quarkd::accounts::StubQuota::new()),
+            &["CLAUDE_CONFIG_DIR"],
+        )),
+        sessions: quarkd::sessions::Sessions::disabled("not used in this test"),
+        layout: Layout::new(home.path()).with_user_memory(Some(home.path().join("shared"))),
+        chat: Arc::new(RecordingInput::new()),
+        forge: Arc::new(quarkd::forge::StubForge::new()),
+        events: quark_eventlog::SqliteEventLog::open(":memory:").unwrap(),
+        triggers: None,
+        compaction: Default::default(),
+        coordinator: None,
+        side_chats: None,
+        beads: Arc::new(
+            Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into()).with_auto_setup(),
+        ),
+    };
+    Harness {
+        home,
+        app: api::router(state).layer(axum::Extension(Arc::new(
+            quarkd::runtime::DaemonRuntime::default(),
+        ))),
+        store,
+    }
+}
+
+async fn raw(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Vec<u8>) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (status, bytes.to_vec())
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let (status, bytes) = raw(app, method, uri, body).await;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap()
+    };
+    (status, value)
+}
+
+async fn ready_project(h: &Harness) -> String {
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({
+            "name": "Tempo: Portability",
+            "goal": "Move the lake between clouds",
+            "repos": [{"url": "https://github.com/acme/tempo-api.git"}],
+            "agent_config": {"harness": "claude-code"}
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        let (_, p) = call(&h.app, "GET", &format!("/v1/projects/{id}"), None).await;
+        if p["status"] == "ready" {
+            return id;
+        }
+        assert_ne!(p["status"], "failed", "{p}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Project {id} still provisioning");
+}
+
+async fn beads_ready(h: &Harness, pid: &str) {
+    for _ in 0..600 {
+        let (_, s) = call(&h.app, "GET", &format!("/v1/projects/{pid}/beads"), None).await;
+        match s["state"].as_str() {
+            Some("ready") => return,
+            Some("setting_up") => tokio::time::sleep(Duration::from_millis(100)).await,
+            _ => panic!("setup did not finish: {s}"),
+        }
+    }
+    panic!("Beads still setting up");
+}
+
+fn seed_decisions_and_proposals(h: &Harness, pid: &str) {
+    let hold = |id: &str, q: &str| Hold {
+        id: id.into(),
+        task_id: None,
+        question: q.into(),
+        answer: None,
+        answered_by: None,
+        brief: serde_json::from_value(json!({
+            "context": "Two teams share the gateway.",
+            "options": ["Gateway team owns it", "Each team owns its route"],
+            "recommended": "Gateway team owns it"
+        }))
+        .unwrap(),
+    };
+    h.store
+        .apply_holds(
+            pid,
+            &[
+                hold("owner", "Who owns the gateway routes?"),
+                hold("naming", "Which branch naming do the teams share?"),
+            ],
+            "2026-12-18T00:00:00Z",
+        )
+        .unwrap();
+    let naming = h
+        .store
+        .list_project_decisions(Some(pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.question.starts_with("Which branch"))
+        .unwrap();
+    h.store
+        .answer_decision(&naming.id, "team/<name>/<topic>", "matt")
+        .unwrap();
+    h.store
+        .propose_memory(
+            pid,
+            NewProposal {
+                task_event_id: None,
+                task_id: None,
+                text: "Run the lake tests against the dev3 cluster.".into(),
+                evidence: MemoryEvidence::default(),
+                source: MemorySource::Coordinator,
+                change: Default::default(),
+                target: None,
+                reason: None,
+            },
+        )
+        .unwrap();
+}
+
+/// Unpacks a gzipped tar into name to bytes.
+fn unpack(bytes: &[u8]) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(bytes));
+    for entry in tar.entries().unwrap() {
+        let mut entry = entry.unwrap();
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let name = entry.path().unwrap().to_string_lossy().into_owned();
+        let mut body = Vec::new();
+        entry.read_to_end(&mut body).unwrap();
+        out.insert(name, body);
+    }
+    out
+}
+
+fn sha256(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unknown_project_is_not_found() {
+    let h = harness();
+    let (status, _) = call(&h.app, "GET", "/v1/projects/nope/export?dry_run=true", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_project_exports_as_one_bundle() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    seed_decisions_and_proposals(&h, &pid);
+    // A secret the Project could reach must never be in the bundle.
+    std::env::set_var("QUARK_TEST_EXPORT_KEY", SECRET);
+    let with_beads = installed();
+    if with_beads {
+        beads_ready(&h, &pid).await;
+        let dir = quarkd::beads::dir_of(h.home.path(), &pid);
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new(bd())
+                .args(args)
+                .current_dir(&dir)
+                .env("BD_NON_INTERACTIVE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let a = run(&["create", "Write the lake mover", "--silent"]);
+        let b = run(&["create", "Plan the cut-over", "--silent"]);
+        run(&["dep", "add", &b, &a]);
+        run(&["close", &a]);
+        run(&[
+            "remember",
+            "--key",
+            "branch-naming",
+            "--",
+            "Branches are team/<name>/<topic>.",
+        ]);
+    } else {
+        eprintln!("skipping the Beads half: bd or dolt is not installed");
+    }
+
+    // A dry run counts and writes nothing.
+    let (status, m) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    let dry: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(dry.format, "quark.project.v1");
+    assert_eq!(dry.source.project_id, pid);
+    assert_eq!(dry.targets.len(), 1);
+    let t = &dry.targets[0];
+    assert_eq!(t.dir, "tempo-portability");
+    assert!(t.files.is_empty());
+    assert_eq!(t.counts.decisions, 2);
+    assert_eq!(t.counts.open_decisions, 1);
+    assert_eq!(t.counts.memory_proposals, 1);
+
+    // The bundle itself.
+    let (status, bytes) = raw(&h.app, "GET", &format!("/v1/projects/{pid}/export"), None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let files = unpack(&bytes);
+    let manifest: BundleManifest = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    let t = &manifest.targets[0];
+    assert_eq!(t.counts, dry.targets[0].counts);
+    for name in [
+        "project.json",
+        "issues.jsonl",
+        "memories.jsonl",
+        "decisions.jsonl",
+        "memory-proposals.jsonl",
+    ] {
+        assert!(
+            t.files.contains_key(name),
+            "{name} missing from {:?}",
+            t.files
+        );
+    }
+    for (rel, hash) in &t.files {
+        let body = &files[&format!("targets/{}/{rel}", t.dir)];
+        assert_eq!(&sha256(body), hash, "{rel}");
+    }
+    for (name, body) in &files {
+        assert!(
+            !String::from_utf8_lossy(body).contains(SECRET),
+            "{name} holds a secret"
+        );
+    }
+
+    let at = |rel: &str| {
+        String::from_utf8_lossy(&files[&format!("targets/{}/{rel}", t.dir)]).into_owned()
+    };
+    let project: Value = serde_json::from_str(&at("project.json")).unwrap();
+    assert_eq!(project["name"], "Tempo: Portability");
+    assert_eq!(
+        project["repos"][0]["url"],
+        "https://github.com/acme/tempo-api.git"
+    );
+    assert!(project.get("id").is_none(), "{project}");
+    assert!(project.get("workspace_path").is_none(), "{project}");
+    let decisions: Vec<Value> = at("decisions.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions
+        .iter()
+        .any(|d| d["answer"] == "team/<name>/<topic>"));
+    assert!(decisions
+        .iter()
+        .any(|d| d["brief"]["recommended"] == "Gateway team owns it"));
+    assert!(at("memory-proposals.jsonl").contains("dev3 cluster"));
+
+    // The Project repo comes as a git bundle that clones.
+    {
+        let head = t
+            .project_repo_head
+            .as_ref()
+            .expect("a provisioned Project has a Project repo");
+        let dir = tempfile::tempdir().unwrap();
+        let bundle = dir.path().join("project.git");
+        std::fs::write(&bundle, &files[&format!("targets/{}/project.git", t.dir)]).unwrap();
+        let clone = dir.path().join("clone");
+        let out = std::process::Command::new("git")
+            .args(["clone", "--quiet", "--branch", "main"])
+            .arg(&bundle)
+            .arg(&clone)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(clone.join("instructions.md").is_file());
+        assert!(clone.join("dispatch.yaml").is_file());
+        let got = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&clone)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), head);
+    }
+
+    if with_beads {
+        assert_eq!(t.counts.issues, 2, "{}", at("issues.jsonl"));
+        assert_eq!(t.counts.open_issues, 1);
+        assert_eq!(t.counts.memories, 1);
+        let issues = at("issues.jsonl");
+        let planned: Value = issues
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .find(|i| i["title"] == "Plan the cut-over")
+            .unwrap();
+        assert_eq!(
+            planned["dependencies"].as_array().map(Vec::len),
+            Some(1),
+            "{planned}"
+        );
+        assert!(at("memories.jsonl").contains("branch-naming"));
+        assert!(!issues.contains("\"_type\":\"memory\""));
+    }
+}
+
+async fn post_bundle(app: &Router, uri: &str, bytes: Vec<u8>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/gzip")
+        .body(Body::from(bytes))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+fn git_out(dir: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// Repacks `files` as a gzipped tar.
+fn pack(files: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+    let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    let mut tar = tar::Builder::new(gz);
+    for (name, body) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(body.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, name, body.as_slice()).unwrap();
+    }
+    tar.into_inner().unwrap().finish().unwrap()
+}
+
+#[tokio::test]
+async fn a_bundle_imports_into_another_quark() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let with_beads = installed();
+    if with_beads {
+        beads_ready(&from, &pid).await;
+        let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+        for args in [
+            &["create", "Write the lake mover", "--silent"][..],
+            &["remember", "--key", "dev3", "--", "Deploys go to dev3."][..],
+        ] {
+            let out = std::process::Command::new(bd())
+                .args(args)
+                .current_dir(&dir)
+                .env("BD_NON_INTERACTIVE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    } else {
+        eprintln!("skipping the Beads half: bd or dolt is not installed");
+    }
+    let (status, bytes) = raw(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let manifest: BundleManifest =
+        serde_json::from_slice(&unpack(&bytes)["manifest.json"]).unwrap();
+    let head = manifest.targets[0].project_repo_head.clone().unwrap();
+
+    let to = harness();
+    // A preview writes nothing.
+    let (status, preview) =
+        post_bundle(&to.app, "/v1/imports/project?dry_run=true", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["dry_run"], true);
+    let t = &preview["targets"][0];
+    assert_eq!(t["project_id"], pid.as_str());
+    assert_eq!(t["project"], "created");
+    assert_eq!(t["project_repo"], "imported");
+    assert_eq!(t["decisions"]["imported"], 2);
+    assert_eq!(to.store.list_projects().unwrap().len(), 0);
+
+    // The import keeps the id, the Project repo and the decisions.
+    let (status, report) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let t = &report["targets"][0];
+    assert_eq!(t["outcome"], "imported", "{report}");
+    assert_eq!(t["project"], "created");
+    assert_eq!(t["decisions"]["imported"], 2);
+    assert_eq!(t["memory_proposals"]["imported"], 1);
+    let p = to.store.get_project(&pid).unwrap();
+    assert_eq!(p.name, "Tempo: Portability");
+    let bare = std::path::PathBuf::from(p.project_repo_path.unwrap());
+    assert_eq!(git_out(&bare, &["rev-parse", "refs/heads/main"]), head);
+    let decisions = to.store.list_project_decisions(Some(&pid), None).unwrap();
+    assert_eq!(decisions.len(), 2);
+    assert!(decisions
+        .iter()
+        .any(|d| d.answer.as_deref() == Some("team/<name>/<topic>")));
+    let proposals = to.store.list_memory_proposals(&pid, None).unwrap();
+    assert!(proposals[0].text.contains("dev3 cluster"));
+    if with_beads {
+        assert_eq!(t["issues"]["imported"], 1, "{report}");
+        assert_eq!(t["memories"]["imported"], 1, "{report}");
+        let (_, issues) = call(&to.app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+        assert!(
+            issues.to_string().contains("Write the lake mover"),
+            "{issues}"
+        );
+    }
+
+    // The open decision is answerable here: the coordinator hears it.
+    let open = decisions
+        .iter()
+        .find(|d| d.answer.is_none())
+        .expect("one decision is open");
+    let (status, answered) = call(
+        &to.app,
+        "POST",
+        &format!("/v1/decisions/{}:answer", open.id),
+        Some(json!({"answer": "Gateway team owns it"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    // Withdrawing holds the engine no longer has leaves it alone.
+    to.store
+        .apply_holds(&pid, &[], "2026-12-18T01:00:00Z")
+        .unwrap();
+    assert_eq!(
+        to.store.get_decision(&open.id).unwrap().answer.as_deref(),
+        Some("Gateway team owns it")
+    );
+
+    // Importing again finds everything there.
+    let (status, again) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    let t = &again["targets"][0];
+    assert_eq!(t["project"], "existing");
+    assert_eq!(t["decisions"]["present"], 2);
+    assert_eq!(t["memory_proposals"]["present"], 1);
+    if with_beads {
+        assert_eq!(t["issues"]["present"], 1, "{again}");
+        assert_eq!(t["memories"]["present"], 1, "{again}");
+    }
+
+    // Only a bundle of that Project goes to its own import route.
+    let (status, _) = post_bundle(&to.app, "/v1/projects/prj_other/import", bytes.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // A changed file is refused before anything is written.
+    let mut files = unpack(&bytes);
+    let key = format!("targets/{}/project.json", manifest.targets[0].dir);
+    files.get_mut(&key).unwrap().extend_from_slice(b" ");
+    let third = harness();
+    let (status, body) = post_bundle(&third.app, "/v1/imports/project", pack(&files)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert!(
+        body.to_string().contains("does not match its hash"),
+        "{body}"
+    );
+    assert_eq!(third.store.list_projects().unwrap().len(), 0);
+    let (status, _) =
+        post_bundle(&third.app, "/v1/imports/project", b"not a bundle".to_vec()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+async fn add_artifact(app: &Router, pid: &str, name: &str) -> String {
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/projects/{pid}/artifacts?name={name}"))
+        .header("content-type", "application/octet-stream")
+        .body(Body::from(format!("# {name}\n")))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let body: Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["artifact"]["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no artifact id in {body}"))
+        .to_string()
+}
+
+#[tokio::test]
+async fn a_project_splits_into_two() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let plan = add_artifact(&from.app, &pid, "plan.md").await;
+    let lake = add_artifact(&from.app, &pid, "lake.md").await;
+    beads_ready(&from, &pid).await;
+    let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(bd())
+            .args(args)
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let gateway = run(&[
+        "create",
+        "Own the gateway",
+        "--labels",
+        "team-a",
+        "--silent",
+    ]);
+    let lake_issue = run(&["create", "Move the lake", "--labels", "team-b", "--silent"]);
+    let stays = run(&["create", "Tidy the laptop", "--silent"]);
+    run(&["dep", "add", &lake_issue, &gateway]);
+    run(&["dep", "add", &gateway, &stays]);
+    run(&[
+        "remember",
+        "--key",
+        "gateway-owner",
+        "--",
+        "Team A owns the gateway.",
+    ]);
+    let owner = from
+        .store
+        .list_project_decisions(Some(&pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.question.starts_with("Who owns"))
+        .unwrap()
+        .id;
+
+    let spec = json!({"targets": [
+        {"name": "Team A", "labels": ["team-a"], "memories": ["gateway-owner"],
+         "decisions": [owner], "artifacts": [plan]},
+        {"name": "Team B", "labels": ["team-b"], "artifacts": [lake], "repos": [],
+         "instructions": "# Team B\n\nMove the lake.\n"}
+    ], "parent": "Team A"});
+    // Naming something the Project lacks, or one item twice, is refused.
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "X", "issues": ["nope-1"]}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "X", "labels": ["team-a"]}, {"name": "Y", "issues": [gateway]}]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, m) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(spec.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    let m: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(m.targets.len(), 2);
+    let (a, b) = (&m.targets[0].counts, &m.targets[1].counts);
+    assert_eq!(
+        (a.issues, a.memories, a.decisions, a.artifacts),
+        (1, 1, 1, 1)
+    );
+    assert_eq!(
+        (b.issues, b.memories, b.decisions, b.artifacts),
+        (1, 0, 0, 1)
+    );
+    assert_eq!(m.left_behind.issues, 1);
+    assert_eq!(m.left_behind.decisions, 1);
+    assert_eq!(m.left_behind.memory_proposals, 1);
+    assert_eq!(m.links.len(), 2, "{:?}", m.links);
+
+    let req = Request::builder()
+        .method("POST")
+        .uri(format!("/v1/projects/{pid}/export"))
+        .header("content-type", "application/json")
+        .body(Body::from(spec.to_string()))
+        .unwrap();
+    let res = from.app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+    let files = unpack(&bytes);
+    let issues_b = String::from_utf8_lossy(&files["targets/team-b/issues.jsonl"]).into_owned();
+    assert!(issues_b.contains("Move the lake"));
+    assert!(
+        !issues_b.contains(&gateway),
+        "the cut dependency is gone: {issues_b}"
+    );
+    let project_b: Value = serde_json::from_slice(&files["targets/team-b/project.json"]).unwrap();
+    assert_eq!(project_b["name"], "Team B");
+    assert_eq!(project_b["repos"], json!([]));
+
+    let to = harness();
+    let (status, report) =
+        post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["links"]["imported"], 2, "{report}");
+    let id_a = report["targets"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let id_b = report["targets"][1]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id_a, pid);
+    for t in report["targets"].as_array().unwrap() {
+        assert_eq!(t["outcome"], "imported", "{report}");
+    }
+    // Team B's library has only its artifact.
+    let pb = to.store.get_project(&id_b).unwrap();
+    let listed = git_out(
+        std::path::Path::new(pb.project_repo_path.as_deref().unwrap()),
+        &["ls-tree", "--name-only", "main", "library/"],
+    );
+    assert!(
+        listed.contains("library/lake") && !listed.contains("library/plan"),
+        "{listed}"
+    );
+    let ins = git_out(
+        std::path::Path::new(pb.project_repo_path.as_deref().unwrap()),
+        &["show", "main:instructions.md"],
+    );
+    assert!(ins.contains("Move the lake."), "{ins}");
+    assert_eq!(pb.parent_id.as_deref(), Some(id_a.as_str()));
+    assert!(to.store.get_project(&id_a).unwrap().parent_id.is_none());
+    let (_, links) = call(&to.app, "GET", &format!("/v1/projects/{id_a}/links"), None).await;
+    let links = links.as_array().unwrap().clone();
+    assert!(
+        links.iter().any(|l| l["project_id"] == id_b.as_str()
+            && l["issue_id"] == lake_issue.as_str()
+            && l["depends_on_project"] == id_a.as_str()
+            && l["depends_on_issue"] == gateway.as_str()),
+        "{links:?}"
+    );
+    assert!(
+        links.iter().any(|l| l["project_id"] == id_a.as_str()
+            && l["depends_on_project"] == pid.as_str()
+            && l["depends_on_issue"] == stays.as_str()),
+        "{links:?}"
+    );
+
+    // Importing again makes nothing new: the split's ids are stable.
+    let (_, again) = post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bytes).await;
+    assert_eq!(again["targets"][0]["project_id"], id_a.as_str());
+    assert_eq!(again["targets"][0]["project"], "existing");
+    assert_eq!(again["links"]["present"], 2, "{again}");
+}
+
+/// `bytes` with target file `rel` changed by `edit` and the manifest's
+/// hash for it brought up to date.
+fn rewrite(bytes: &[u8], rel: &str, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut files = unpack(bytes);
+    let mut manifest: BundleManifest = serde_json::from_slice(&files["manifest.json"]).unwrap();
+    let dir = manifest.targets[0].dir.clone();
+    let key = format!("targets/{dir}/{rel}");
+    let mut v: Value = serde_json::from_slice(&files[&key]).unwrap();
+    edit(&mut v);
+    let body = serde_json::to_vec_pretty(&v).unwrap();
+    manifest.targets[0].files.insert(rel.into(), sha256(&body));
+    files.insert(key, body);
+    files.insert(
+        "manifest.json".into(),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    );
+    pack(&files)
+}
+
+#[tokio::test]
+async fn preflight_switches_agents_and_blocks_local_folders() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let (_, bytes) = raw(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export"),
+        None,
+    )
+    .await;
+
+    // A coordinator agent this Quark lacks runs on one it has.
+    let foreign = rewrite(&bytes, "project.json", |p| {
+        p["agent_config"] = json!({"harness": "not-set-up-here"});
+    });
+    let to = harness();
+    let (status, preview) =
+        post_bundle(&to.app, "/v1/imports/project?dry_run=true", foreign.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    let checks = preview["targets"][0]["checks"].to_string();
+    assert!(checks.contains("coordinator_switched"), "{preview}");
+    let (_, report) = post_bundle(&to.app, "/v1/imports/project?wait_secs=60", foreign).await;
+    assert_eq!(report["targets"][0]["outcome"], "imported", "{report}");
+    assert_ne!(report["targets"][0]["dispatch"], "not_imported", "{report}");
+    let harness_here = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .agent_config
+        .unwrap()
+        .harness;
+    assert_ne!(harness_here, "not-set-up-here");
+    let bare = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    let dispatch = git_out(std::path::Path::new(&bare), &["show", "main:dispatch.yaml"]);
+    assert!(!dispatch.contains("not-set-up-here"), "{dispatch}");
+
+    // A repo that is a folder on the other machine blocks the target.
+    let local = rewrite(&bytes, "project.json", |p| {
+        p["repos"] = json!([{"url": "/Users/someone/src/tempo-api", "name": "tempo-api"}]);
+    });
+    let third = harness();
+    let (status, report) = post_bundle(&third.app, "/v1/imports/project", local).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["targets"][0]["outcome"], "not_imported", "{report}");
+    assert!(report["targets"][0]["checks"]
+        .to_string()
+        .contains("repo_local"));
+    assert!(third.store.list_projects().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn memories_about_this_machine_stay_behind() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let from = harness();
+    let pid = ready_project(&from).await;
+    beads_ready(&from, &pid).await;
+    let dir = quarkd::beads::dir_of(from.home.path(), &pid);
+    for (key, text) in [
+        ("dev3", "Deploy with the script in ~/.cache/dev3."),
+        ("naming", "Branches are team-name-topic."),
+    ] {
+        let out = std::process::Command::new(bd())
+            .args(["remember", "--key", key, "--", text])
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let (_, m) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        None,
+    )
+    .await;
+    let m: BundleManifest = serde_json::from_value(m).unwrap();
+    assert_eq!(m.targets[0].counts.memories, 1);
+    assert_eq!(m.left_behind.memories, 1);
+    assert!(m
+        .checks
+        .iter()
+        .any(|c| c.code == "memory_host_bound" && c.message.contains("dev3")));
+    // Naming it moves it anyway.
+    let (_, m) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export?dry_run=true"),
+        Some(json!({"targets": [{"name": "All", "rest": true, "memories": ["dev3"]}]})),
+    )
+    .await;
+    assert_eq!(m["targets"][0]["counts"]["memories"], 2, "{m}");
+}
+
+/// Serves `app` on a loopback port and returns its base URL.
+async fn serve(app: Router) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_project_moves_and_the_move_can_be_undone() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": "not a url", "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": format!("{url}/"), "token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(
+        report["import"]["targets"][0]["outcome"], "imported",
+        "{report}"
+    );
+    assert_eq!(report["moved"]["generation"], 1, "{report}");
+    assert_eq!(report["moved"]["moved_to"], url.as_str());
+
+    // Frozen here, live there.
+    let here = from.store.get_project(&pid).unwrap();
+    assert!(here.archived_at.is_some());
+    let there = to.store.get_project(&pid).unwrap();
+    assert!(there.archived_at.is_none());
+    assert_eq!(
+        to.store
+            .list_project_decisions(Some(&pid), None)
+            .unwrap()
+            .len(),
+        2
+    );
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unarchive"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (_, m) = call(&from.app, "GET", &format!("/v1/projects/{pid}/move"), None).await;
+    assert!(m["returned_at"].is_null(), "{m}");
+
+    // Undo: the copy there is archived, the Project here comes back.
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "short-lived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(back["returned_at"].is_string());
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(to.store.get_project(&pid).unwrap().archived_at.is_some());
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_move_waits_for_running_workers() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    from.store
+        .apply_snapshot(
+            &pid,
+            &quarkd::engine::FleetSnapshot {
+                tasks: vec![quarkd::engine::EngineTask {
+                    id: "t1".into(),
+                    title: "Write the lake mover".into(),
+                    kind: Some(quark_systems::TaskKind::Ship),
+                    state: quark_systems::TaskState::Running,
+                    state_note: None,
+                    state_source: None,
+                    harness: Some("claude".into()),
+                    pull_request_url: None,
+                    pull_request_urls: Vec::new(),
+                    terminal: None,
+                    worktree: None,
+                    worktree_at: None,
+                    host: None,
+                    unhealthy: None,
+                    unanswered_since: None,
+                    parked_at: None,
+                }],
+            },
+        )
+        .unwrap();
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": "http://127.0.0.1:9", "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "workers_running");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn a_moved_project_moves_back_with_its_new_work() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    seed_decisions_and_proposals(&from, &pid);
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{back}");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(report["moved"].is_object(), "{report}");
+
+    // Work there after the move: a decision answered, a commit to the
+    // Project repo, a memory.
+    let open = to
+        .store
+        .list_project_decisions(Some(&pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.answer.is_none())
+        .unwrap();
+    let (status, answered) = call(
+        &to.app,
+        "POST",
+        &format!("/v1/decisions/{}:answer", open.id),
+        Some(json!({"answer": "Gateway team owns it"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answered}");
+    let bare_there = to
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let clone = work.path().join("c");
+    let git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(work.path(), &["clone", "--quiet", &bare_there, "c"]);
+    std::fs::write(clone.join("plan.md"), "Cut over in March.\n").unwrap();
+    git(&clone, &["add", "plan.md"]);
+    git(&clone, &["commit", "--quiet", "-m", "Plan the cut-over"]);
+    git(&clone, &["push", "--quiet", "origin", "HEAD:main"]);
+    let head_there = git_out(std::path::Path::new(&bare_there), &["rev-parse", "main"]);
+    let beads = installed();
+    if beads {
+        beads_ready(&to, &pid).await;
+        let out = std::process::Command::new(bd())
+            .args(["remember", "--key", "cutover", "--", "Cut over in March."])
+            .current_dir(quarkd::beads::dir_of(to.home.path(), &pid))
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "short-lived", "wait_secs": 60})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(back["moved"]["returned_at"].is_string(), "{back}");
+    assert_eq!(
+        back["import"]["targets"][0]["outcome"], "imported",
+        "{back}"
+    );
+
+    // Live here with the work done there; frozen there.
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(to.store.get_project(&pid).unwrap().archived_at.is_some());
+    assert_eq!(
+        from.store.get_decision(&open.id).unwrap().answer.as_deref(),
+        Some("Gateway team owns it")
+    );
+    let bare_here = from
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    assert_eq!(
+        git_out(std::path::Path::new(&bare_here), &["rev-parse", "main"]),
+        head_there
+    );
+    if beads {
+        let out = std::process::Command::new(bd())
+            .args(["memories", "--json"])
+            .current_dir(quarkd::beads::dir_of(from.home.path(), &pid))
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("cutover"));
+    }
+    let (status, _) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn a_program_office_holds_team_projects() {
+    let h = harness();
+    let mk = |name: &'static str| {
+        let app = h.app.clone();
+        async move {
+            let (status, p) = call(
+                &app,
+                "POST",
+                "/v1/projects",
+                Some(json!({"name": name, "goal": "g"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{p}");
+            p["id"].as_str().unwrap().to_string()
+        }
+    };
+    let office = mk("Tempo").await;
+    let engine = mk("Tempo Engine").await;
+    let writes = mk("Tempo Lake Writes").await;
+    let put = |id: String, parent: Value| {
+        let app = h.app.clone();
+        async move {
+            call(
+                &app,
+                "PUT",
+                &format!("/v1/projects/{id}/parent"),
+                Some(json!({ "parent_id": parent })),
+            )
+            .await
+        }
+    };
+    let (status, p) = put(engine.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::OK, "{p}");
+    assert_eq!(p["parent_id"], office.as_str());
+    let (status, _) = put(writes.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, kids) = call(
+        &h.app,
+        "GET",
+        &format!("/v1/projects/{office}/children"),
+        None,
+    )
+    .await;
+    let names: Vec<&str> = kids
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Tempo Engine", "Tempo Lake Writes"]);
+
+    // One level only, never itself, and the parent must exist.
+    let (status, _) = put(office.clone(), json!(engine)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(writes.clone(), json!(engine)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(office.clone(), json!(office)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = put(writes.clone(), json!("prj_nope")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Out of the parent, and the parent gone clears the rest.
+    let (status, p) = put(writes.clone(), Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(p["parent_id"].is_null());
+    h.store.delete_project(&office).unwrap();
+    assert!(h.store.get_project(&engine).unwrap().parent_id.is_none());
+}
+
+/// A Project with a Beads database, named `name`.
+async fn ready_named(h: &Harness, name: &str) -> String {
+    let (status, created) = call(
+        &h.app,
+        "POST",
+        "/v1/projects",
+        Some(json!({"name": name, "goal": "g", "agent_config": {"harness": "claude-code"}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_string();
+    for _ in 0..200 {
+        let (_, p) = call(&h.app, "GET", &format!("/v1/projects/{id}"), None).await;
+        if p["status"] == "ready" {
+            beads_ready(h, &id).await;
+            return id;
+        }
+        assert_ne!(p["status"], "failed", "{p}");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("Project {id} still provisioning");
+}
+
+#[tokio::test]
+async fn an_issue_waits_for_another_projects_until_it_closes() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not installed");
+        return;
+    }
+    let h = harness();
+    let lake = ready_named(&h, "Lake writes").await;
+    let engine = ready_named(&h, "Engine").await;
+    let file = |pid: String, title: &'static str| {
+        let app = h.app.clone();
+        async move {
+            let (status, i) = call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{pid}/issues"),
+                Some(json!({"title": title})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{i}");
+            i["id"].as_str().unwrap().to_string()
+        }
+    };
+    let waiting = file(lake.clone(), "Write through the new engine").await;
+    let blocker = file(engine.clone(), "Ship the engine API").await;
+    let ready = |pid: String| {
+        let app = h.app.clone();
+        async move {
+            let (_, list) = call(&app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["ready"] == true && i["issue_type"] != "gate")
+                .map(|i| i["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert!(ready(lake.clone()).await.contains(&waiting));
+
+    // Lake writes' issue now waits for Engine's: a gate holds it.
+    let (status, link) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": blocker}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{link}");
+    assert!(link["gate_id"].is_string(), "{link}");
+    assert!(!ready(lake.clone()).await.contains(&waiting));
+    let (_, from_engine) = call(&h.app, "GET", &format!("/v1/projects/{engine}/links"), None).await;
+    assert_eq!(
+        from_engine[0]["issue_title"], "Write through the new engine",
+        "{from_engine}"
+    );
+    assert_eq!(from_engine[0]["depends_on_title"], "Ship the engine API");
+
+    // Nothing changes while the blocker is open.
+    let issues = quarkd::issues::Issues::new(
+        Arc::new(Beads::new(
+            Some(bd().into()),
+            "http://127.0.0.1:7380".into(),
+        )),
+        h.store.clone(),
+        h.home.path().to_path_buf(),
+    );
+    assert_eq!(
+        quarkd::cross_links::reconcile(&issues, &h.store, None).await,
+        0
+    );
+
+    // Engine closes it: the link resolves and the issue is ready again.
+    let (status, _) = call(
+        &h.app,
+        "PATCH",
+        &format!("/v1/projects/{engine}/issues/{blocker}"),
+        Some(json!({"close": "Shipped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        quarkd::cross_links::reconcile(&issues, &h.store, None).await,
+        1
+    );
+    assert!(ready(lake.clone()).await.contains(&waiting));
+    let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
+    assert!(links[0]["resolved_at"].is_string(), "{links}");
+
+    // A closed blocker cannot be linked, and a link can be removed.
+    let (status, _) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": blocker}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = call(
+        &h.app,
+        "DELETE",
+        &format!("/v1/projects/{lake}/links?issue_id={waiting}&depends_on_project={engine}&depends_on_issue={blocker}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
+    assert_eq!(links, json!([]));
+}
+
+#[tokio::test]
+async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+
+    // No plan yet.
+    let (status, _) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let ws = from
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .workspace_path
+        .unwrap();
+    for (team, goal) in [("engine", "Build the engine"), ("lake", "Write the lake")] {
+        let dir = std::path::Path::new(&ws).join("export/teams").join(team);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("project.yaml"),
+            format!("name: Tempo {team}\ngoal: {goal}\n"),
+        )
+        .unwrap();
+    }
+    let (status, plan) = call(
+        &from.app,
+        "GET",
+        &format!("/v1/projects/{pid}/split-plan"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{plan}");
+    let names: Vec<&str> = plan["spec"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["Tempo engine", "Tempo lake", "Program office"],
+        "{plan}"
+    );
+    assert_eq!(plan["spec"]["parent"], "Program office");
+
+    let (status, report) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "short-lived", "wait_secs": 60, "split": plan["spec"]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let made = report["moved"]["targets"].as_array().unwrap();
+    assert_eq!(made.len(), 3, "{report}");
+
+    // Frozen here; there, the teams belong to the program office.
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_some());
+    let there = to.store.list_all_projects().unwrap();
+    let office = there.iter().find(|p| p.name == "Program office").unwrap();
+    for team in ["Tempo engine", "Tempo lake"] {
+        let t = there.iter().find(|p| p.name == team).unwrap();
+        assert_eq!(t.parent_id.as_deref(), Some(office.id.as_str()), "{team}");
+        assert!(t.archived_at.is_none());
+    }
+
+    // No one copy to bring back.
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:return"),
+        Some(json!({"token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "split_move", "{body}");
+
+    // Undo archives every Project the split made there.
+    let (status, back) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unmove"),
+        Some(json!({"token": "short-lived"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    for p in to.store.list_all_projects().unwrap() {
+        assert!(p.archived_at.is_some(), "{} is still live there", p.name);
+    }
+}

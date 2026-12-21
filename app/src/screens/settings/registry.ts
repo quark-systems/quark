@@ -36,7 +36,7 @@ export interface SettingDef {
 export const GROUPS: SettingsGroup[] = [
   { id: "general", label: "General", question: "What is it called and how does it show?", icon: "id-card", keywords: "identity name look appearance" },
   { id: "repositories", label: "Repositories", question: "What does it work on?", icon: "repository", keywords: "repo repos git code sources" },
-  { id: "connections", label: "Connections", question: "What outside services does it use?", icon: "link", keywords: "connections integrations services issues tracker cloud aws accounts" },
+  { id: "connections", label: "Connections", question: "What outside services does it use?", icon: "link", keywords: "connections integrations services issues tracker cloud aws accounts secrets keys tokens" },
   { id: "coordinator", label: "Coordinator", question: "Who runs it?", icon: "compass", keywords: "agent model harness context captain" },
   { id: "dispatch", label: "Dispatch", question: "Which agent gets each task?", icon: "fork", keywords: "workers routing assign rules" },
   { id: "merging", label: "Merging", question: "How does work ship?", icon: "shield-check", keywords: "verification merge merging ship gates checks pull request pr ci verify" },
@@ -49,9 +49,11 @@ export const SETTINGS: SettingDef[] = [
   { id: "icon", group: "general", title: "Icon and colour", help: "How the left list and headers show this project.", keywords: "glyph color colour appearance symbol" },
   { id: "persona", group: "general", title: "Persona", help: "Role names and labels the project reads with. It changes words, not what agents do.", keywords: "captain names labels voice nautical" },
   { id: "collections", group: "general", title: "Collections", help: "Headings the left list groups this project under.", keywords: "group folder left list sidebar" },
+  { id: "program-office", group: "general", title: "Program office", help: "Make this project a team under a program office. The office sets the plan its teams follow and keeps the memory they share; its coordinator can message this one and hand it work.", keywords: "parent group team teams program office hierarchy children" },
 
   { id: "repositories", group: "repositories", title: "Repositories and folders", help: "Cloned into the project's workspace. A removed one is set aside, never deleted.", keywords: "repo repos git clone folder source add remove" },
   { id: "issue-tracking", group: "connections", title: "Issue tracking", help: "Where the project's issues live: built in, one GitHub repository, one Jira project, or one Linear team. Decisions and memory stay in Beads.", keywords: "github issues beads tracker external jira linear move migrate switch" },
+  { id: "secrets", group: "connections", title: "Secrets", help: "Keys this project's tools read from a variable, such as HF_TOKEN. Each project keeps its own values; on Quark Cloud the agent never sees them.", keywords: "secret secrets token api key keys env environment variable vault hugging face hf_token credential", wide: true },
   { id: "cloud-account", group: "connections", title: "Cloud account", help: "The cloud account this project's agents work in, and their AWS region there. They get short-lived access through a role your org set up; no key is stored.", keywords: "aws amazon cloud account role region deploy infrastructure gcp azure" },
 
   { id: "agent", group: "coordinator", title: "Coordinator agent", help: "The harness, model, effort and account pool the coordinator runs with. Workers use it too unless dispatch picks another.", keywords: "model harness effort pool claude codex kiro bob pi account change agent" },
@@ -69,6 +71,7 @@ export const SETTINGS: SettingDef[] = [
   { id: "trigger-rules", group: "notifications", title: "Trigger rules", help: "When an event, a time or a command check fires: wake the coordinator, leave it a note, steer a worker or run a command.", keywords: "cron schedule automation webhook when then rules" },
 
   { id: "hide", group: "lifecycle", title: "Hide from lists", help: "Leaves it out of the left list, All projects, decisions, the PR center and the palette. It keeps running.", keywords: "visibility hidden" },
+  { id: "where-it-runs", group: "lifecycle", title: "Where this project runs", help: "Local, or your Cluster on Quark Cloud. Moving it sends its settings, issues, memory and decisions there and freezes this copy. Sign-ins stay here.", keywords: "move migrate cloud cluster local transfer export" },
   { id: "archive", group: "lifecycle", title: "Archive or delete", help: "Archive stops its coordinator and workers and keeps everything. Delete removes what Quark keeps for it.", keywords: "stop pause remove destroy delete archive" },
 ];
 

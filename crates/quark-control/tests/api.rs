@@ -107,6 +107,8 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
         github: Arc::new(FakeGitHub),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     });
     Some(quark_control::router(app))
@@ -114,6 +116,87 @@ async fn app_with(idp: Arc<dyn quark_control::idp::IdentityProvider>) -> Option<
 
 /// An org's tracker turned on or off at the edge: org, kind, host, runtimes.
 type TrackerCall = (String, String, Option<String>, Vec<String>);
+
+/// OpenAI's device sign-in: code `ready` finishes as Jane's Pro account,
+/// `noaccount` as tokens naming no ChatGPT account, any other is pending.
+#[derive(Default)]
+struct FakeOpenAi;
+
+#[async_trait]
+impl quark_control::chatgpt::OpenAiAuth for FakeOpenAi {
+    async fn start(&self) -> anyhow::Result<quark_control::chatgpt::DeviceCode> {
+        Ok(quark_control::chatgpt::DeviceCode {
+            device_auth_id: "dev_1".into(),
+            user_code: "ABCD-1234".into(),
+            verification_uri: "https://auth.openai.com/codex/device".into(),
+            interval: 5,
+        })
+    }
+    async fn finish(
+        &self,
+        _device_auth_id: &str,
+        user_code: &str,
+    ) -> anyhow::Result<Option<quark_control::chatgpt::Tokens>> {
+        use base64::Engine as _;
+        let b = |v: serde_json::Value| {
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(v.to_string())
+        };
+        let id = |claims: serde_json::Value| format!("{}.{}.sig", b(json!({})), b(claims));
+        let id_token = match user_code {
+            "ready" => id(json!({"email": "jane@example.com",
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acc-1", "chatgpt_plan_type": "pro"}})),
+            "noaccount" => id(json!({"email": "jane@example.com"})),
+            _ => return Ok(None),
+        };
+        Ok(Some(quark_control::chatgpt::Tokens {
+            access_token: "at-secret".into(),
+            refresh_token: "rt-secret".into(),
+            id_token,
+            expires_in: Some(864000),
+        }))
+    }
+}
+
+/// AWS's device sign-in for Kiro: the device code "ready" is approved,
+/// "refused" was denied, any other is still waiting.
+struct FakeKiro;
+
+#[async_trait]
+impl quark_control::kiro_sso::KiroAuth for FakeKiro {
+    async fn start(&self) -> anyhow::Result<quark_control::kiro_sso::DeviceCode> {
+        let pending = |code: &str| {
+            quark_control::kiro_sso::Pending {
+                region: "us-east-1".into(),
+                start_url: quark_control::kiro_sso::BUILDER_ID_START_URL.into(),
+                client_id: "cid".into(),
+                client_secret: "csecret".into(),
+                device_code: code.into(),
+            }
+            .encode()
+        };
+        Ok(quark_control::kiro_sso::DeviceCode {
+            user_code: "WXYZ-1234".into(),
+            verification_uri: "https://device.sso.us-east-1.amazonaws.com/?user_code=WXYZ-1234"
+                .into(),
+            interval: 5,
+            pending: pending("waiting"),
+        })
+    }
+    async fn finish(
+        &self,
+        p: &quark_control::kiro_sso::Pending,
+    ) -> anyhow::Result<Option<quark_control::kiro_sso::Tokens>> {
+        match p.device_code.as_str() {
+            "ready" => Ok(Some(quark_control::kiro_sso::Tokens {
+                access_token: "aoa-secret".into(),
+                refresh_token: "aor-secret".into(),
+                expires_in: Some(3600),
+            })),
+            "refused" => anyhow::bail!("AWS refused the sign-in (access_denied)"),
+            _ => Ok(None),
+        }
+    }
+}
 
 /// Jira sites: acme is one, down can't be reached, any other is no site.
 struct FakeSites;
@@ -191,13 +274,23 @@ fn person() -> String {
 /// Sign `who` (`subject:login`) in the way the app does; returns the
 /// token pair.
 async fn sign_in(r: &axum::Router, who: &str) -> Value {
+    sign_in_via(
+        r,
+        who,
+        "redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb",
+        "http://127.0.0.1:4444/cb?",
+    )
+    .await
+}
+
+async fn sign_in_via(r: &axum::Router, who: &str, redirect: &str, comes_back: &str) -> Value {
     let verifier = "v".repeat(20) + &B64.encode(who.as_bytes()) + &"x".repeat(20);
     let challenge = B64.encode(Sha256::digest(verifier.as_bytes()));
     let (s, _, loc) = call(
         r,
         "GET",
         &format!(
-            "/v1/auth/github/start?redirect_uri=http%3A%2F%2F127.0.0.1%3A4444%2Fcb&code_challenge={challenge}&state=app1&device=test"
+            "/v1/auth/github/start?{redirect}&code_challenge={challenge}&state=app1&device=test"
         ),
         None,
         None,
@@ -215,7 +308,7 @@ async fn sign_in(r: &axum::Router, who: &str) -> Value {
     .await;
     assert_eq!(s, StatusCode::SEE_OTHER);
     let back = loc.unwrap();
-    assert!(back.starts_with("http://127.0.0.1:4444/cb?"));
+    assert!(back.starts_with(comes_back), "{back}");
     assert_eq!(query(&back, "state").as_deref(), Some("app1"));
     let code = query(&back, "code").unwrap();
 
@@ -668,6 +761,40 @@ async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     assert_eq!(s, StatusCode::UNAUTHORIZED);
 }
 
+/// The desktop app sends only its loopback port: AWS WAF in front of Quark
+/// Cloud refuses a query holding a loopback URL.
+#[tokio::test]
+async fn sign_in_with_a_loopback_port() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let t = sign_in_via(
+        &r,
+        &person(),
+        "redirect_port=4545",
+        "http://127.0.0.1:4545/signed-in?",
+    )
+    .await;
+    assert!(t["access_token"].is_string(), "{t}");
+    let c = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM";
+    for q in [
+        "redirect_port=0".to_string(),
+        "redirect_port=4545&redirect_uri=quark%3A%2F%2Fcb".to_string(),
+        String::new(),
+    ] {
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!("/v1/auth/github/start?{q}&code_challenge={c}"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{q}");
+    }
+}
+
 #[tokio::test]
 async fn sign_in_refuses_network_redirects_and_plain_challenges() {
     let Some(r) = app().await else {
@@ -785,6 +912,8 @@ async fn sign_in_without_a_provider_app_is_unavailable() {
         idp: Arc::new(quark_control::idp::NotConfigured("github")),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let challenge = B64.encode(Sha256::digest(b"v".repeat(43)));
@@ -1508,6 +1637,7 @@ struct EgressCluster {
     orgs: std::sync::Mutex<Vec<(String, String)>>, // (data plane, org)
     agents: std::sync::Mutex<Vec<AgentCall>>,
     machines: std::sync::Mutex<Vec<MachineCall>>,
+    secrets: std::sync::Mutex<Vec<MachineCall>>,
     owners: std::sync::Mutex<Vec<(String, String)>>, // (data plane, owner)
     people: std::sync::Mutex<Vec<AgentCall>>,        // (user, kind, key, clusters)
     released: std::sync::Mutex<Vec<(String, Vec<String>)>>,
@@ -1661,6 +1791,26 @@ impl quark_control::clusters::Clusters for EgressCluster {
             _ => (200, json!({"name": "w1", "id": "u", "state": "running"})),
         })
     }
+    async fn secrets(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        self.secrets
+            .lock()
+            .unwrap()
+            .push((data_plane.into(), method.into(), path.into(), body));
+        Ok(if path.contains("sec_bad") {
+            (
+                422,
+                json!({"error": {"message": "Quark already signs in to github.com"}}),
+            )
+        } else {
+            (204, serde_json::Value::Null)
+        })
+    }
 }
 
 #[tokio::test]
@@ -1684,6 +1834,8 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -2014,6 +2166,158 @@ async fn a_clusters_core_gets_a_placeholder_and_its_quark_cluster_the_token() {
         Some(json!({"knock": "{\"nonce\":\"n\"}"}))
     )));
     assert_eq!(calls.len(), 5, "{calls:?}");
+
+    // A worker host made for one project carries its name to the Quark Cluster.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{machines}/p1"),
+        Some(&ct),
+        Some(json!({"project": "prj_1"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        cluster.machines.lock().unwrap().last().unwrap(),
+        &(
+            dp.clone(),
+            "PUT".into(),
+            "/p1".into(),
+            Some(json!({"project": "prj_1"}))
+        )
+    );
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("{machines}/p1"),
+        Some(&ct),
+        Some(json!({"project": "../x"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // Custom secrets: the default policy allows them at the edge, not the real value.
+    let policy = format!("/v1/orgs/{org}/secret-policy");
+    let (s, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            v["allowed"].as_bool(),
+            v["value_mode"].as_bool(),
+            v["hosts"].is_null()
+        ),
+        (Some(true), Some(false), true)
+    );
+    let secret = format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_hf0001");
+    let hf = json!({"mode": "edge", "hosts": ["huggingface.co", "*.huggingface.co"], "header": "Authorization", "prefix": "Bearer ", "value": "hf_abc"});
+    let (s, _, _) = call(&r, "PUT", &secret, Some(at), Some(hf.clone())).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "only the core");
+    let (s, v, _) = call(&r, "PUT", &secret, Some(&ct), Some(hf.clone())).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    {
+        let sent = cluster.secrets.lock().unwrap().clone();
+        assert_eq!(sent.len(), 2, "{sent:?}");
+        assert_eq!(sent[0].2, "/secret-policy");
+        assert_eq!(sent[1].2, "/projects/prj_1/secrets/sec_hf0001");
+        assert_eq!(sent[1].3.as_ref().unwrap()["value"], "hf_abc");
+    }
+    let real = json!({"mode": "value", "hosts": ["api.groq.com"]});
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0001"),
+        Some(&ct),
+        Some(real.clone()),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "{v}");
+    let (s, v, _) = call(&r, "PUT", &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_bad0001"), Some(&ct),
+        Some(json!({"mode": "edge", "hosts": ["github.com"], "header": "Authorization", "value": "x"}))).await;
+    assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+
+    // The admin allows the real value, for listed hosts only.
+    let (s, v, _) = call(&r, "PUT", &policy, Some(at),
+        Some(json!({"allowed": true, "value_mode": true, "hosts": ["Huggingface.co", "api.groq.com"], "blocked": []}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["hosts"], json!(["huggingface.co", "api.groq.com"]));
+    let n = cluster.secrets.lock().unwrap().len();
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0001"),
+        Some(&ct),
+        Some(real),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    assert_eq!(
+        cluster.secrets.lock().unwrap().len(),
+        n,
+        "a real value never reaches the edge"
+    );
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_gq0002"),
+        Some(&ct),
+        Some(json!({"mode": "value", "hosts": ["api.groq.com"], "value": "gsk"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(&r, "PUT", &format!("/v1/data-planes/{dp}/projects/prj_1/secrets/sec_rp0001"), Some(&ct),
+        Some(json!({"mode": "edge", "hosts": ["api.replicate.com"], "header": "Authorization", "value": "r8"}))).await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "a host the org doesn't list");
+    let (_, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(
+        (
+            v["secrets"].as_i64(),
+            v["projects"].as_i64(),
+            v["value_secrets"].as_i64()
+        ),
+        (Some(2), Some(1), Some(1)),
+        "{v}"
+    );
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/data-planes/{dp}/secret-policy"),
+        Some(&ct),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (s, v["value_mode"].as_bool(), v["edge"].as_bool()),
+        (StatusCode::OK, Some(true), Some(true)),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("hf_abc"));
+
+    // Off: kept here and pushed to the edge.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &policy,
+        Some(at),
+        Some(json!({"allowed": false, "value_mode": false, "hosts": null})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        cluster.secrets.lock().unwrap().last().unwrap(),
+        &(
+            dp.clone(),
+            "PUT".into(),
+            "/secret-policy".into(),
+            Some(json!({"allowed": false, "hosts": null, "blocked": []}))
+        )
+    );
+    let (s, _, _) = call(&r, "PUT", &secret, Some(&ct), Some(hf)).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = call(&r, "DELETE", &secret, Some(&ct), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "removing is always allowed");
+    assert_eq!(cluster.secrets.lock().unwrap().last().unwrap().1, "DELETE");
+    let (_, v, _) = call(&r, "GET", &policy, Some(at), None).await;
+    assert_eq!(v["secrets"].as_i64(), Some(1));
 }
 
 /// A Quark Cluster that can't make Clusters (its own database is down, say):
@@ -2072,6 +2376,8 @@ async fn a_cluster_that_cant_be_made_waits_for_try_again_instead_of_piling_up() 
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let who = person();
@@ -3027,6 +3333,8 @@ async fn any_member_starts_a_project_and_only_its_owner_or_an_admin_deletes_it()
         github: Arc::new(FakeGitHub),
         clusters: Some(Arc::new(EgressCluster::default())),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ann = sign_in(&r, &person()).await;
@@ -3166,6 +3474,8 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let ada = sign_in(&r, &person()).await;
@@ -4209,6 +4519,20 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
     assert_eq!(v["agents"][0]["state"], "ok", "{v}");
 
+    // His runtime reports how much of the sign-in's quota is left: Your
+    // agents shows it with the sign-in.
+    let mut b = beat(Value::Null);
+    b["sign_in_quota"] = json!([{"kind": "nope", "quota": {"state": "known"}}]);
+    let (s, _, _) = call(&r, "POST", &hb, Some(&bob_core), Some(b)).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let mut b = beat(Value::Null);
+    b["sign_in_quota"] =
+        json!([{"kind": "claude", "quota": {"state": "known", "remaining_percent": 12.0}}]);
+    let (s, _, _) = call(&r, "POST", &hb, Some(&bob_core), Some(b)).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(bt), None).await;
+    assert_eq!(v["agents"][0]["quota"]["remaining_percent"], 12.0, "{v}");
+
     // Bob leaves: his runtime is released at the edge, and its core no longer
     // offers his sign-ins.
     let (s, _, _) = call(
@@ -4234,7 +4558,7 @@ async fn a_persons_own_sign_ins_reach_only_the_runtimes_they_own() {
     .await;
     assert_eq!(
         v,
-        json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []})
+        json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "kiro_sso": null, "trackers": [], "cloud_accounts": []})
     );
     // His runtime is stopped and kept for 30 days; admins still see his projects.
     let (_, v, _) = call(
@@ -4477,6 +4801,8 @@ async fn a_runtime_whose_core_lost_its_code_is_made_again_with_a_new_one() {
         github: Arc::new(FakeGitHub),
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: Default::default(),
     }));
     let me = sign_in(&r, &person()).await;
@@ -4563,6 +4889,8 @@ async fn a_clusters_core_gets_the_deployments_agent_sidecar_and_no_other_core_do
         clusters: Some(cluster.clone()),
         sites: Arc::new(FakeSites),
         sign_in: Default::default(),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
     }));
     let me = sign_in(&r, &person()).await;
     let at = me["access_token"].as_str().unwrap();
@@ -4716,6 +5044,8 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
         github: Arc::new(FakeGitHub),
         clusters: None,
         sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
         sign_in: quark_control::sign_in::Policy::parse(
             "allowlist",
             &admin_id,
@@ -4723,6 +5053,24 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
         )
         .unwrap(),
     }));
+
+    // The deployment admin always gets in. The rule is stored for the whole
+    // Quark Cloud (one database for every test), so set it here.
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "allowlist"})),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["mode"]),
+        (StatusCode::OK, &json!("allowlist")),
+        "{v}"
+    );
 
     // A stranger is turned away before they get an account.
     let stranger = person();
@@ -4734,9 +5082,7 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
     );
     assert_eq!(query(&back, "code"), None);
 
-    // The deployment admin gets in and sees the list.
-    let a = sign_in(&r, &admin).await;
-    let at = a["access_token"].as_str().unwrap();
+    // The admin sees the list.
     let (_, me, _) = call(&r, "GET", "/v1/me", Some(at), None).await;
     assert_eq!(
         (&me["deployment_admin"], &me["sign_in"]),
@@ -4835,6 +5181,39 @@ async fn an_allowlisted_quark_cloud_lets_in_only_the_people_it_knows() {
     )
     .await;
     assert_eq!(s, StatusCode::CONFLICT);
+
+    // The rule changes here, with no redeploy: open lets the stranger in.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "closed"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(ft),
+        Some(json!({"mode": "open"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN, "only admins change the rule");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/sign-in/rule",
+        Some(at),
+        Some(json!({"mode": "open"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let (_, list, _) = call(&r, "GET", "/v1/sign-in", Some(at), None).await;
+    assert_eq!(list["mode"], "open");
+    let back = sign_in_lands(&r, &stranger).await;
+    assert!(query(&back, "code").is_some(), "{back}");
 }
 
 #[tokio::test]
@@ -4990,4 +5369,740 @@ async fn admins_choose_how_runtimes_move_to_a_new_release_and_members_read_it() 
     assert_eq!((s, v["mode"].as_str()), (StatusCode::OK, Some("asleep")));
     let (s, _, _) = call(&r, "PUT", &path, Some(ot), Some(json!({"mode": "manual"}))).await;
     assert_eq!(s, StatusCode::FORBIDDEN);
+}
+
+/// A Quark Cluster with one node at 93% memory, whose metrics also say how
+/// much the fleet's runtimes use.
+struct FleetCluster;
+
+#[async_trait]
+impl quark_control::clusters::Clusters for FleetCluster {
+    async fn provision(&self, _: &str, _: &str, _: Option<&str>, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn set_org_agent(
+        &self,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: &[String],
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+    async fn delete(&self, _: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn is_cluster(&self, _: &str) -> bool {
+        false
+    }
+    fn github_at_egress(&self) -> bool {
+        false
+    }
+    async fn fleet(&self, query: &str) -> anyhow::Result<(u16, Value)> {
+        if query.starts_with("history") {
+            return Ok((
+                200,
+                json!({"start": 0, "step": 60, "series": {"cpu": [1.0]}, "q": query}),
+            ));
+        }
+        Ok((
+            200,
+            json!({
+                "nodes": [{"name": "n-fleet-test", "ready": true, "memory_bytes": 100.0, "memory_used_bytes": 93.0,
+                           "cpu_cores": 16.0, "cpu_used_cores": 4.0, "disk_bytes": 100.0, "disk_used_bytes": 10.0,
+                           "instance_type": "r8g.4xlarge", "zone": "us-west-2a"}],
+                "spaces": [{"atespace": "u-someone", "node": "n-fleet-test", "memory_bytes": 20.0}],
+                "workers": {"ready": 3.0},
+                "unschedulable": 0.0,
+                "problems": [],
+            }),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin = person();
+    let admin_id = admin.split_once(':').unwrap().0.to_string();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(Arc::new(FleetCluster)),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
+            .unwrap(),
+    }));
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Fleet Org"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+
+    // Someone else may not look. (On the list, whatever the stored rule.)
+    let other = person();
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/sign-in/people",
+        Some(at),
+        Some(json!({"login": other.split_once(':').unwrap().1})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let b = sign_in(&r, &other).await;
+    let bt = b["access_token"].as_str().unwrap();
+    for path in [
+        "/v1/instance/fleet",
+        "/v1/instance/alarms",
+        "/v1/instance/history",
+    ] {
+        let (s, _, _) = call(&r, "GET", path, Some(bt), None).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{path}");
+    }
+
+    let (s, v, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["host"], "cp.test");
+    assert_eq!(v["metrics"]["ok"], true);
+    assert!(v["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|o| o["id"] == org && o["people"] == 1));
+    let node = v["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "n-fleet-test")
+        .unwrap();
+    assert_eq!(node["memory"]["percent"], 93.0);
+    assert_eq!(node["by_org"][0]["org"], "other");
+    assert_eq!(node["system_bytes"], 73.0);
+    let alarm = v["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "node-memory:n-fleet-test")
+        .cloned()
+        .unwrap();
+    assert_eq!(alarm["state"], "busy");
+    assert!(alarm["escalates_at"].is_string());
+
+    // Snoozed, it stays listed but isn't counted; woken, it counts again.
+    let busy = v["alarm_counts"]["busy"].as_u64().unwrap();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        Some(json!({"hours": 4})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
+    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy - 1);
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        Some(json!({"hours": 500})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let (s, _, _) = call(
+        &r,
+        "DELETE",
+        "/v1/instance/alarms/node-memory:n-fleet-test/snooze",
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
+    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy);
+
+    // History goes to the Quark Cluster, checked first.
+    let (s, v, _) = call(
+        &r,
+        "GET",
+        "/v1/instance/history?node=n-fleet-test&window=7d",
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["q"], "history?node=n-fleet-test&window=7d");
+    for bad in ["?window=90d", "?node=a%26b"] {
+        let (s, _, _) = call(
+            &r,
+            "GET",
+            &format!("/v1/instance/history{bad}"),
+            Some(at),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
+    }
+}
+
+/// Codex signed in with a person's ChatGPT plan: OpenAI's device sign-in,
+/// the tokens handed to the edge and forgotten, one sign-in per agent.
+#[tokio::test]
+async fn a_person_signs_codex_in_with_chatgpt() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let ada_id = ada["user"]["id"].as_str().unwrap().to_string();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+
+    // She keeps a Codex key first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/codex",
+        Some(at),
+        Some(json!({"key": "sk-proj-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, v, _) = call(&r, "POST", "/v1/me/agents/codex/chatgpt", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user_code"], "ABCD-1234");
+    assert_eq!(
+        v["verification_uri"],
+        "https://auth.openai.com/codex/device"
+    );
+    let finish = |code: &'static str| {
+        let r = r.clone();
+        let at = at.to_string();
+        async move {
+            call(
+                &r,
+                "POST",
+                "/v1/me/agents/codex/chatgpt/finish",
+                Some(&at),
+                Some(json!({"device_auth_id": "dev_1", "user_code": code})),
+            )
+            .await
+        }
+    };
+    let (s, v, _) = finish("waiting").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "pending"})));
+    let (s, _, _) = finish("noaccount").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let (s, _, _) = finish("bad code").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, v, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({"state": "done", "email": "jane@example.com", "plan": "pro"})
+    );
+    // The edge gets the tokens as its `chatgpt`, and the key goes.
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    assert_eq!(
+        (calls[0].0.as_str(), calls[0].1.as_str(), &calls[0].3),
+        (ada_id.as_str(), "chatgpt", &vec![dp.clone()])
+    );
+    let key: serde_json::Value = serde_json::from_str(calls[0].2.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        key,
+        json!({"access_token": "at-secret", "refresh_token": "rt-secret", "expires_in": 864000})
+    );
+    assert_eq!(
+        (calls[1].1.as_str(), calls[1].2.as_deref()),
+        ("codex", None)
+    );
+
+    // Quark Cloud keeps the email and plan, never the tokens.
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let codex = &v["agents"][0];
+    assert_eq!(
+        (
+            codex["kind"].as_str(),
+            codex["method"].as_str(),
+            codex["hint"].as_str(),
+            codex["plan"].as_str()
+        ),
+        (
+            Some("codex"),
+            Some("subscription"),
+            Some("jane@example.com"),
+            Some("pro")
+        ),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("secret"), "{v}");
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["codex"]["people"][0]["method"], "subscription",
+        "{v}"
+    );
+
+    // A key again replaces it, at the edge too.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/codex",
+        Some(at),
+        Some(json!({"key": "sk-proj-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.1.as_str(), c.2.is_some()))
+            .collect::<Vec<_>>(),
+        vec![("codex", true), ("chatgpt", false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
+
+    // Back to ChatGPT, then removed: the edge's `chatgpt` goes.
+    let (s, _, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::OK);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/codex", Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let calls: Vec<_> = cluster.people.lock().unwrap()[before..].to_vec();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|c| (c.1.as_str(), c.2.is_some()))
+            .collect::<Vec<_>>(),
+        vec![("chatgpt", false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"], json!([]));
+}
+
+/// Claude Code with a person's Anthropic API key: the edge keeps it as its
+/// `anthropic` (x-api-key), it replaces a Claude token and back, the org's
+/// policy decides by the way chosen, and the core learns which it is.
+#[tokio::test]
+async fn a_person_signs_claude_in_with_an_api_key() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let edge = |from: usize| -> Vec<(String, bool)> {
+        cluster.people.lock().unwrap()[from..]
+            .iter()
+            .map(|c| (c.1.clone(), c.2.is_some()))
+            .collect()
+    };
+
+    // A token first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-oat01-abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    // Then a key, chosen: the edge keeps it as `anthropic` and drops the token.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-efghwxyz", "method": "api_key"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("anthropic".into(), true), ("claude".into(), false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let claude = &v["agents"][0];
+    assert_eq!(
+        (
+            claude["kind"].as_str(),
+            claude["harness"].as_str(),
+            claude["method"].as_str()
+        ),
+        (Some("claude"), Some("claude-code"), Some("api_key")),
+        "{v}"
+    );
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["claude-code"]["people"][0]["method"], "api_key",
+        "{v}"
+    );
+
+    // An org that allows only subscriptions refuses a key, not a token.
+    let (s, v, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/claude-code"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": true, "api_key": false})),
+    )
+    .await;
+    assert!(s.is_success(), "{s} {v}");
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-ijklwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-oat01-mnopwxyz", "method": "subscription"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("claude".into(), true), ("anthropic".into(), false)]
+    );
+
+    // Another agent takes no subscription method.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_abcdwxyz", "method": "subscription"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // A key again, then removed: the edge's `anthropic` goes.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/claude-code"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": true, "api_key": true})),
+    )
+    .await;
+    assert!(s.is_success());
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/claude",
+        Some(at),
+        Some(json!({"key": "sk-ant-api03-qrstwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(&r, "DELETE", "/v1/me/agents/claude", Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(edge(before), vec![("anthropic".into(), false)]);
+}
+
+/// Kiro signed in with a person's Builder ID: AWS's device sign-in, the
+/// tokens and their client handed to the edge as `kiro-sso`, one sign-in
+/// per agent, and the core told where its placeholder login signs in.
+#[tokio::test]
+async fn a_person_signs_kiro_in_with_a_builder_id() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let cluster = Arc::new(EgressCluster::default());
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(cluster.clone()),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: Default::default(),
+    }));
+    let ada = sign_in(&r, &person()).await;
+    let at = ada["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Mine"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "p", "region": "cluster"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let edge = |from: usize| -> Vec<(String, bool)> {
+        cluster.people.lock().unwrap()[from..]
+            .iter()
+            .map(|c| (c.1.clone(), c.2.is_some()))
+            .collect()
+    };
+    let pending = |code: &str| {
+        quark_control::kiro_sso::Pending {
+            region: "us-east-1".into(),
+            start_url: quark_control::kiro_sso::BUILDER_ID_START_URL.into(),
+            client_id: "cid".into(),
+            client_secret: "csecret".into(),
+            device_code: code.into(),
+        }
+        .encode()
+    };
+    let finish = |code: &str| {
+        let r = r.clone();
+        let at = at.to_string();
+        let body = json!({"pending": pending(code)});
+        async move {
+            call(
+                &r,
+                "POST",
+                "/v1/me/agents/kiro/sso/finish",
+                Some(&at),
+                Some(body),
+            )
+            .await
+        }
+    };
+
+    // A Kiro key first.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_abcdwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+
+    let (s, v, _) = call(&r, "POST", "/v1/me/agents/kiro/sso", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["user_code"], "WXYZ-1234");
+    assert!(v["pending"].as_str().is_some_and(|p| !p.is_empty()));
+    let (s, v, _) = finish("waiting").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "pending"})));
+    let (s, _, _) = finish("refused").await;
+    assert_eq!(s, StatusCode::BAD_GATEWAY);
+    let (s, _, _) = call(
+        &r,
+        "POST",
+        "/v1/me/agents/kiro/sso/finish",
+        Some(at),
+        Some(json!({"pending": "nonsense"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    let before = cluster.people.lock().unwrap().len();
+    let (s, v, _) = finish("ready").await;
+    assert_eq!((s, v), (StatusCode::OK, json!({"state": "done"})));
+    // The edge gets tokens and client as its `kiro-sso`, and the key goes.
+    assert_eq!(
+        edge(before),
+        vec![("kiro-sso".into(), true), ("kiro".into(), false)]
+    );
+    let key: serde_json::Value =
+        serde_json::from_str(cluster.people.lock().unwrap()[before].2.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        key,
+        json!({"access_token": "aoa-secret", "refresh_token": "aor-secret", "client_id": "cid",
+            "client_secret": "csecret", "region": "us-east-1", "expires_in": 3600})
+    );
+
+    // Quark Cloud keeps where it signs in, never the tokens.
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    let kiro = &v["agents"][0];
+    assert_eq!(
+        (kiro["kind"].as_str(), kiro["method"].as_str()),
+        (Some("kiro"), Some("subscription")),
+        "{v}"
+    );
+    assert!(!v.to_string().contains("secret"), "{v}");
+    let (_, v, _) = call(
+        &r,
+        "GET",
+        &format!("/v1/orgs/{org}/agent-policies"),
+        Some(at),
+        None,
+    )
+    .await;
+    assert_eq!(
+        v["connections"]["kiro"]["people"][0]["method"], "subscription",
+        "{v}"
+    );
+
+    // An org that allows Kiro only with keys refuses it.
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        &format!("/v1/orgs/{org}/agent-policies/kiro"),
+        Some(at),
+        Some(json!({"allowed": true, "subscription": false, "api_key": true})),
+    )
+    .await;
+    assert!(s.is_success());
+    let (s, _, _) = call(&r, "POST", "/v1/me/agents/kiro/sso", Some(at), None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _, _) = finish("ready").await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+
+    // A key again replaces it, at the edge too; then removed.
+    let before = cluster.people.lock().unwrap().len();
+    let (s, _, _) = call(
+        &r,
+        "PUT",
+        "/v1/me/agents/kiro",
+        Some(at),
+        Some(json!({"key": "ksk_efghwxyz"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    assert_eq!(
+        edge(before),
+        vec![("kiro".into(), true), ("kiro-sso".into(), false)]
+    );
+    let (_, v, _) = call(&r, "GET", "/v1/me/agents", Some(at), None).await;
+    assert_eq!(v["agents"][0]["method"], "api_key", "{v}");
 }

@@ -34,6 +34,7 @@ pub mod coordinator_issues;
 pub mod coordinator_prompt;
 pub mod credentials;
 pub mod crew_dispatch;
+pub mod cross_links;
 pub mod diagnose;
 pub mod dispatch;
 pub mod dispatch_defaults;
@@ -44,6 +45,7 @@ pub mod firstmate;
 pub mod fleet_check;
 pub mod forge;
 pub mod gates;
+pub mod group_brief;
 pub mod guard;
 pub mod harness;
 pub mod home_format;
@@ -54,6 +56,7 @@ pub mod housekeeping;
 pub mod internal;
 pub mod issue_drafts;
 pub mod issues;
+pub mod login_identity;
 pub mod memory;
 pub mod metrics;
 pub mod native;
@@ -70,7 +73,10 @@ pub mod pr_center;
 pub mod pr_conflicts;
 pub mod pr_discovery;
 pub mod product_events;
+pub mod project_export;
+pub mod project_import;
 pub mod project_repo;
+pub mod project_secrets;
 pub mod project_sources;
 pub mod projector;
 pub mod provision;
@@ -86,6 +92,7 @@ pub mod setup;
 pub mod shells;
 pub mod side_chats;
 pub mod spend;
+pub mod split_plan;
 pub mod status;
 pub mod store;
 pub mod switch;
@@ -204,6 +211,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         store.clone(),
         Arc::new(secret_store),
     ));
+    // Projects' custom secrets go into their workers' environment.
+    project_secrets::serve(store.clone());
     // Move legacy Keychain items to their owners before they are used.
     if config.remote.is_none() && capabilities.keychain && cfg!(target_os = "macos") {
         let projects: Vec<String> = store
@@ -412,7 +421,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         Arc::new(quota_readers),
         engine.account_envs(),
     )
-    .with_credentials(credentials.clone());
+    .with_credentials(credentials.clone())
+    .with_home(&config.home);
     let accounts = Arc::new(if config.remote.is_some() {
         accounts.on_core()
     } else {
@@ -554,6 +564,14 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         )
         .with_auto_setup(),
     );
+    // Issues waiting on another Project's are freed when it closes.
+    let cross_links_task = tokio::spawn(cross_links::run(
+        issues::Issues::new(beads.clone(), store.clone(), layout.home.clone())
+            .with_credentials(accounts.credentials().clone()),
+        store.clone(),
+        triggers.clone(),
+        cross_links::INTERVAL,
+    ));
     // Side chats with the coordinators, each its own harness session.
     let side_chats = Arc::new(
         side_chats::SideChats::new(
@@ -621,10 +639,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 )
                 .merge(coordinator_http::memory_router(
                     c.tokens(),
-                    Arc::new(beads::WorkerMemory::new(
-                        std::env::var_os("QUARK_BD").map(Into::into),
-                        layout.home.clone(),
-                    )),
+                    Arc::new(
+                        beads::WorkerMemory::new(
+                            std::env::var_os("QUARK_BD").map(Into::into),
+                            layout.home.clone(),
+                        )
+                        .with_store(store.clone()),
+                    ),
                     Arc::new(events.clone()),
                 ));
                 (
@@ -742,6 +763,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             )
         };
         remote_tasks.push(core.clone().spawn_heartbeats(state.store.clone()));
+        // Quark Cloud checks Projects' custom secrets and passes those at the
+        // edge on to the Quark Cluster.
+        project_secrets::set_cloud(core.clone());
         if let Some(c) = &cloud {
             match cloud_credentials::serve(c.clone()).await {
                 Ok(t) => remote_tasks.push(t),
@@ -878,6 +902,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     }
     quota_task.abort();
     removals_task.abort();
+    cross_links_task.abort();
     if let Some(t) = dispatch_task {
         t.abort();
     }

@@ -40,7 +40,7 @@ Every state change is appended to the `EventLog` first; everything else is a rea
 | `WorkerProtocol`, `WorkerMessage` | `worker` | `report`, `ask`, `learned`, `done` (plus hook signals) over MCP, hooks or files; each lands as a `worker.message` event before `receive` returns. `recall` (MCP, or `GET /memory/...`) reads the Project's memory and records nothing | `quark-worker` |
 | `VerifyPipeline`, `MergeGuard` | `verify` | gate stages; `rebase_and_reverify`; `main_health`; `may_merge` refuses a stale head and, while main is red, anything but a change that turns it green; `may_dispatch` allows only one fix-main task while main is red | `quark-verify` |
 | `Isolation` | `isolation` | wraps a command for native, sandbox (Seatbelt, bubblewrap) or container mode, so it composes with any session backend | `quark-isolation` |
-| `Runtime`, `HostRegistry` | `host` | local, SSH, hosted and private-cloud hosts with identity, platform, capacity and health | `quark-runtime` (local, SSH; see `sub-coordinators.md`), `quark-hosts` |
+| `Runtime`, `HostRegistry` | `host` | local, SSH, hosted and private-cloud hosts with identity, platform, capacity and health | `quark-runtime` (local, SSH; see `runtimes.md`), `quark-hosts` |
 | `Telemetry` | `telemetry` | one sample per call: CPU, memory, pressure, disk, Quark's own disk use, per-Project and per-task usage | `quark-hosts` |
 | `PersonaPack`, `PersonaSource` | `persona` | role labels, address, voice, vocabulary, UI labels and prompt fragments; global with per-Project override | `quark-persona` |
 | `Slice`, `Divergence` | `slice` | the port's slices, and what a shadow comparison records when the reference and native disagree | `quark-worktree`'s `ShadowPool` |

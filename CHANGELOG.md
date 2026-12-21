@@ -10,10 +10,65 @@ page lists every merged pull request.
 
 ### Added
 
+- Kiro on Quark Cloud signs in with the person's AWS Builder ID (device sign-in on AWS's page) as well as a Kiro API key;
+  the edge keeps and refreshes the tokens and runtimes hold only a placeholder login (quark#647).
+- Move as teams: a Project with a split plan (`export/teams/` in its workspace) moves to a Quark Cluster as its teams and
+  their program office (`split` on `POST /v1/projects/{id}:move`, `GET /v1/projects/{id}/split-plan`); Undo move archives
+  them all; a library file several teams list goes to the program office, like a shared memory (quark#614).
+- Issues across Projects in the app: an issue's Blocked by names issues it waits for in other Projects, a new
+  Blocks section lists issues elsewhere waiting for it, and Beads gates no longer show as issues (quark#614).
+- Issues across Projects: an issue can wait for one in another Project (`POST`/`DELETE /v1/projects/{id}/links`,
+  or `<project>:<issue>` in a coordinator's `blocked_by`). A Beads gate keeps it out of the ready list until the
+  blocker closes; quarkd then resolves the gate and tells the waiting coordinator. Issue listings now include
+  Beads gates (quark#614).
+- Program offices in the app: Settings › General › Program office puts a project under one; an office's Overview
+  lists its teams with their work and open decisions; a team's Library shows the office's artifacts; decisions a
+  team asked its office are marked "From the team" (`brief.team`) (quark#614).
+- Group briefs: a team's coordinator prompt names its program office, the office's charter, the group's pinned plan
+  and the other teams, and a program office's names its teams; a team's workers get the group's memory beside the
+  team's own (quark#614).
+- Program office coordinators: `send_to_team` messages a team's coordinator, `handoff` files an issue in a team's
+  tracker and tells its coordinator, `group` rolls up each team's work and open decisions, and `group_memory` reads
+  the group's memory (quark#614).
+- Team coordinators in a group: `group` shows the parent, the teams beside it and the parent's open decisions and
+  library; `read_artifact` reads the parent's artifacts; `ask_user` with `parent` asks in the parent and the answer
+  wakes both coordinators; `report_status` leaves the parent's coordinator a note (quark#614).
+- Parent Projects: `PUT /v1/projects/{id}/parent` puts a Project under a program office, one level deep, and
+  `GET /v1/projects/{id}/children` lists a parent's Projects. A split's `parent` target, or `--rest` from
+  `quarkd export --split`, becomes the other targets' parent on import (quark#614).
+- Split from a folder of team plans: `quarkd export <project> --split <dir> [--rest <name>]` reads `teams/<team>/`
+  (`project.yaml`, `issues.jsonl`, `memories.jsonl`, `artifacts.txt`, `instructions.md`, `first-sprint.md`); memories
+  several teams share go to the `--rest` program office. A split target's `instructions` replace its
+  `instructions.md` (quark#614).
+- Move back: `POST /v1/projects/{id}:return` archives a moved Project's copy at the target, brings its Project repo,
+  decision answers, issues and memories back over the frozen copy and runs it here again; the desktop app's Moved card
+  has Move back. On a Cluster, members may move, return and archive their own Projects, so a Project also moves
+  Cluster to Cluster (quark#614).
+- Desktop app: Settings › Lifecycle › Where this project runs moves a Local project to your Cluster on Quark Cloud,
+  with a preview of what goes, what stays and what blocks it; a moved project shows Open on Quark Cloud and Undo move.
+  After signing in to Quark Cloud, the Cloud panel offers the move once (quark#614).
+- Move a Project: `POST /v1/projects/{id}:move` sends it to another Quark (such as a Cluster) with a short-lived
+  token, then freezes it here; `:unmove` archives the copy there and brings it back. Refused while workers are at
+  work (quark#614).
+- Move preflight: exports resolve local-folder repos to their origin, leave memories about the machine behind and
+  list workers still at work; imports switch a coordinator to an agent set up here and rebuild `dispatch.yaml` from
+  this Quark's agents. Both report `checks` (quark#614).
+- Project split: `POST /v1/projects/{id}/export` with targets that each take issues (by id or label), memories,
+  decisions, memory proposals and artifacts, one taking the rest. Dependencies cut by the split become links between
+  Projects, recorded on import and listed by `GET /v1/projects/{id}/links` (quark#614).
+- Project import: `POST /v1/imports/project` and `quarkd import project <bundle>` make a Project from a bundle,
+  with its Project repo, Beads issues and memories, decisions and memory proposals; a moved Project keeps its id.
+  Imported decisions can be answered and tell the coordinator. Importing again finishes a pending import (quark#614).
+- Project export: `GET /v1/projects/{id}/export` and `quarkd export <project>` write a Project as a
+  `quark.project.v1` bundle: its settings, its Project repo (instructions, dispatch rules, memory, library) with Git
+  LFS objects, its Beads issues and memories, its decisions and its memory proposals under review. No sign-in or key
+  is ever in it. `dry_run` lists what it would hold. First step toward moving and splitting Projects (quark#614).
 - Quark Cloud: an org admin can list up to 10 existing roles agents may pass (iam:PassRole) with an AWS account in
   Quark Cloud's own account (Connections › the account's Settings › Roles agents may pass), such as a CloudFormation
   service role or an EC2 instance role. Quark's guard lets sessions pass exactly those, only to CloudFormation and
   EC2, and still never Quark's own roles. Before, the guard refused passing any role outside `/quark-agents/`.
+  A runtime drops the AWS credentials it keeps for an account when that list changes (within its 5-minute sync), so
+  its workers don't wait out the hour for the new roles.
 - System health: the app and the coordinator can now tell why work isn't happening. `GET /v1/system-health` folds
   worker hosts (down, being repaired, or past repair), workers waiting for room or blocked, workers that failed to
   start in the last 15 minutes, signed-out or exhausted accounts, and missing setup into `ok`, `degraded` or `down`
@@ -338,6 +393,11 @@ page lists every merged pull request.
 - `deploy/k8s`: a local Quark Cluster on Kubernetes (kind, with gVisor actors), from a copy of
   quark8s. `just kind-up` builds Quark from the checkout and runs it in a workspace actor, beside
   any quark8s cluster on the same machine (`deploy/k8s/VENDORED.md`).
+
+### Removed
+
+- The `quark-subcoordinator` crate (slice 7 sub-coordinator homes, never wired into quarkd): Project groups
+  replace firstmate's second mates. `docs/engine/sub-coordinators.md` is now `runtimes.md` (quark#614).
 
 ### Fixed
 

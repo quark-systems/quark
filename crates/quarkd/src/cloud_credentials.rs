@@ -9,7 +9,9 @@
 //! so one Project's workers can't take another's credentials, and the core
 //! asks Quark Cloud for an hour's credentials for that Project's account,
 //! kept in memory until 15 minutes before they expire (when AWS's own
-//! clients start asking again). The port and the secret the tokens come
+//! clients start asking again), or until Quark Cloud says the account's
+//! roles to pass changed: those ride on the session, so credentials from
+//! before the change can't pass the new roles. The port and the secret the tokens come
 //! from outlast a restart, so a resumed worker's environment still works.
 //!
 //! Workers on worker hosts can't reach this core's loopback port. The same
@@ -67,7 +69,21 @@ pub struct CloudCredentials {
     source: Arc<dyn CredentialSource>,
     secret: [u8; 32],
     port: u16,
-    cache: Mutex<HashMap<String, (serde_json::Value, OffsetDateTime)>>,
+    /// Per account: the credentials, when they are asked for again, and the
+    /// roles to pass Quark Cloud last listed when they were got (`None`: not
+    /// listed then).
+    cache: Mutex<HashMap<String, Cached>>,
+}
+
+type Cached = (serde_json::Value, OffsetDateTime, Option<Vec<String>>);
+
+/// The roles to pass Quark Cloud last listed for `account`; `None` while it
+/// lists no such account.
+fn pass_roles(account: &str) -> Option<Vec<String>> {
+    crate::person_agents::cloud_accounts()
+        .into_iter()
+        .find(|a| a.id == account)
+        .map(|a| a.pass_roles)
 }
 
 static SERVING: OnceLock<Arc<CloudCredentials>> = OnceLock::new();
@@ -128,8 +144,12 @@ impl CloudCredentials {
             .ok_or(StatusCode::NOT_FOUND)?;
         let mut cache = self.cache.lock().await;
         let now = OffsetDateTime::now_utc();
-        if let Some((c, until)) = cache.get(&account) {
-            if *until - RENEW_BEFORE > now {
+        let listed = pass_roles(&account);
+        if let Some((c, until, kept)) = cache.get(&account) {
+            // Roles to pass changed since: ask again. An account Quark Cloud
+            // doesn't list (yet) keeps what it has; Quark Cloud decides.
+            let changed = listed.is_some() && listed != *kept;
+            if *until - RENEW_BEFORE > now && !changed {
                 return Ok(c.clone());
             }
         }
@@ -142,7 +162,7 @@ impl CloudCredentials {
                             .ok()
                     })
                     .unwrap_or(now + RENEW_BEFORE);
-                cache.insert(account, (c.clone(), until));
+                cache.insert(account, (c.clone(), until, listed));
                 Ok(c)
             }
             Ok(None) => {
@@ -284,7 +304,7 @@ mod tests {
     impl CredentialSource for Fake {
         async fn credentials(&self, account: &str) -> anyhow::Result<Option<serde_json::Value>> {
             *self.0.lock().unwrap() += 1;
-            Ok((account == "aws_dev").then(|| {
+            Ok(account.starts_with("aws_dev").then(|| {
                 serde_json::json!({"AccessKeyId": "ASIA", "SecretAccessKey": "s", "Token": "t",
                     "Expiration": (OffsetDateTime::now_utc() + Duration::from_secs(3600))
                         .format(&time::format_description::well_known::Rfc3339).unwrap()})
@@ -363,5 +383,46 @@ mod tests {
         assert_eq!(*fake.0.lock().unwrap(), 1, "kept until near expiry");
         let res = app.oneshot(ask("p2", &c.token("p2"))).await.unwrap();
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "Quark Cloud refused");
+    }
+
+    /// Roles to pass ride on the AWS session, so when Quark Cloud lists
+    /// different ones for an account, credentials kept from before are asked
+    /// for again instead of waiting out the hour.
+    #[tokio::test]
+    async fn new_roles_to_pass_drop_the_kept_credentials() {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        let fake = Arc::new(Fake(std::sync::Mutex::new(0)));
+        let home = tempfile::tempdir().unwrap();
+        let c = Arc::new(CloudCredentials::new(
+            store.clone(),
+            fake.clone(),
+            4243,
+            secret(home.path()).unwrap(),
+        ));
+        store
+            .set_project_cloud_account("p1", Some("aws_dev_pass"))
+            .unwrap();
+        let listed = |roles: &[&str]| {
+            crate::person_agents::set_cloud_accounts(vec![
+                crate::person_agents::OwnerCloudAccount {
+                    id: "aws_dev_pass".into(),
+                    name: "Dev".into(),
+                    account: "022707028066".into(),
+                    provider: "aws".into(),
+                    default_region: None,
+                    pass_roles: roles.iter().map(|r| r.to_string()).collect(),
+                },
+            ])
+        };
+        listed(&[]);
+        let asks = || *fake.0.lock().unwrap();
+        c.credentials_for("p1").await.unwrap();
+        c.credentials_for("p1").await.unwrap();
+        assert_eq!(asks(), 1, "kept");
+        listed(&["arn:aws:iam::022707028066:role/sandbox-cfn"]);
+        c.credentials_for("p1").await.unwrap();
+        assert_eq!(asks(), 2, "asked again for the new roles");
+        c.credentials_for("p1").await.unwrap();
+        assert_eq!(asks(), 2, "then kept again");
     }
 }

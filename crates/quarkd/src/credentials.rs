@@ -163,6 +163,28 @@ impl Credentials {
         Self { store, secrets }
     }
 
+    /// The store whose records say which credentials are kept.
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
+    /// Keep `secret` under the Keychain (or secret store) `service`, with no
+    /// record: the caller keeps its own ([`crate::project_secrets`]).
+    pub async fn keep(&self, service: &str, secret: &str) -> Result<()> {
+        self.secrets.set(service, secret).await.map_err(|e| {
+            StoreError::Invalid(format!("could not keep the secret in the Keychain: {e}"))
+        })
+    }
+
+    /// Forget what `service` keeps.
+    pub async fn forget(&self, service: &str) -> Result<()> {
+        self.secrets.delete(service).await.map_err(|e| {
+            StoreError::Invalid(format!(
+                "could not remove the secret from the Keychain: {e}"
+            ))
+        })
+    }
+
     /// [`git_env`] for `project`.
     pub fn git_env(&self, project: &str) -> Vec<(String, String)> {
         git_env(&self.store, project)

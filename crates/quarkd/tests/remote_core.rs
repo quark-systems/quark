@@ -431,6 +431,13 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         2,
         std::slice::from_ref(&selah),
         std::slice::from_ref(&refused),
+        &[remote_core::SignInQuota {
+            kind: "claude",
+            quota: quark_systems::AccountQuota {
+                remaining_percent: Some(12.0),
+                ..quark_systems::AccountQuota::empty(quark_systems::QuotaState::Known, None)
+            },
+        }],
     )
     .await
     .unwrap();
@@ -446,6 +453,8 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         beat["refused_sign_ins"],
         serde_json::json!([{"kind": "claude", "since": "2026-12-14T02:00:00Z"}])
     );
+    assert_eq!(beat["sign_in_quota"][0]["kind"], "claude");
+    assert_eq!(beat["sign_in_quota"][0]["quota"]["remaining_percent"], 12.0);
     assert_eq!(beat["address"], "https://core.test/dp_1");
 
     // A restart reuses the key and registration, and bumps the epoch.
@@ -453,7 +462,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         .await
         .unwrap();
     assert_eq!(again.info.epoch, 2);
-    again.heartbeat(0, &[], &[]).await.unwrap();
+    again.heartbeat(0, &[], &[], &[]).await.unwrap();
     assert_eq!(cp.beats.lock().unwrap().len(), 2);
 
     // A fresh home with no code can't start.

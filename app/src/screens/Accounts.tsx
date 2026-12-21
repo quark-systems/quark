@@ -45,13 +45,13 @@ function CloudAgents({ accounts }: { accounts: Account[] }) {
  * Sign-ins kept inside this runtime (a token or key account that is on and configured), by agent
  * kind. An earlier Quark kept a person's sign-in there; it still works, and the runtime moves it
  * to their account by itself, so until then Your agents says so for any agent the person's
- * account has no sign-in for. One the account already signs in (`source: "account"`) is not one.
+ * account has no sign-in for. One the account already signs in (`source: "account"`), or the org's key (`source: "org"`), is not one.
  */
 export function runtimeSignIns(accounts: Account[]): Record<string, RuntimeSignIn | undefined> {
   const out: Record<string, RuntimeSignIn | undefined> = {};
   for (const m of MY_AGENTS) {
     const a = accounts.find((x) => x.harness === m.harness && x.enabled !== false && !x.removing
-      && (x.token || x.api_key) && x.source !== "account" && x.health?.state === "configured");
+      && (x.token || x.api_key) && x.source !== "account" && x.source !== "org" && x.health?.state === "configured");
     if (a) out[m.kind] = { hint: a.host_token?.hint ? `…${a.host_token.hint.replace(/^…/, "")}` : null };
   }
   return out;
@@ -139,12 +139,12 @@ export function Accounts() {
             {onCluster() && <CloudAgents accounts={accounts} />}
             {err && <div className="form-error">{err}</div>}
             {onCluster() ? (
-              // Quota, pools and worker hosts work as before; adding and removing happens above.
+              // The same rows as on a Mac (quota, pools, on and off); connecting and disconnecting happens above.
               groups.length > 0 && (
-                <details className="accounts-advanced" data-testid="accounts-advanced">
-                  <summary>Advanced: quota, pools and worker hosts</summary>
-                  <div className="accounts-advanced-body">{lists}</div>
-                </details>
+                <section className="accounts-advanced-body" data-testid="accounts-advanced">
+                  <h2 className="text-m">Quota and pools</h2>
+                  {lists}
+                </section>
               )
             ) : lists}
             {!onCluster() && <AddAccount harnesses={harnesses} accounts={accounts} keychainEnabled={caps.keychain} />}
@@ -229,6 +229,7 @@ function AccountRow({ account: a, onError, keyEnv, harness, keychainEnabled, clo
           <Toggle checked={enabled && change !== "disable"} onCheckedChange={toggle} disabled={busy || change !== null}
             label={enabled ? `Quark may use ${a.label}; turn off to disable it` : `Enable ${a.label} for Quark`} testid="account-enabled" />
           <b>{a.label}</b>
+          {a.identity && <span className="faint ellipsis" title={a.identity} data-testid="account-identity">{a.identity}</span>}
           {a.default && <span className="pill">Default</span>}
           {standing && <span className={"pill " + standing.cls} title={standing.title} data-testid="account-availability">{standing.label}</span>}
           {!a.launchable && <span className="pill yellow" title="The engine cannot start this harness under another account yet">Quota only</span>}

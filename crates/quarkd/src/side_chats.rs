@@ -61,6 +61,14 @@ pub const SHELL_READS: &[&str] = &[
     "head",
     "tail",
     "wc",
+    "grep",
+    "egrep",
+    "rg",
+    "find",
+    "tree",
+    "stat",
+    "file",
+    "jq",
     "git log",
     "git show",
     "git diff",
@@ -87,9 +95,25 @@ pub const SHELL_READS: &[&str] = &[
     "gh release list",
 ];
 /// Parts of a command that make an allowed read write or reach further:
-/// file output (`--output`, redirects), a browser (`--web`) and command
-/// substitution.
-pub const SHELL_DENIED: &[&str] = &["*--output*", "*>*", "*--web*", "*$(*", "*`*"];
+/// file output (`--output`, redirects; Kiro's patterns cannot tell
+/// `2>/dev/null` from `> file`, so every `>` is refused and the prompt says
+/// so), a browser (`--web`), command substitution, `find` actions that run
+/// or write (`-exec`, `-ok`, `-delete`, `-fprint`, `-fls`) and `rg --pre`,
+/// which runs a program on each file.
+pub const SHELL_DENIED: &[&str] = &[
+    "*--output*",
+    "*>*",
+    "*--web*",
+    "*$(*",
+    "*`*",
+    "* -exec*",
+    "* -ok*",
+    "* -delete*",
+    "* -fprint*",
+    "* -fls*",
+    "*--pre *",
+    "*--pre=*",
+];
 /// How long one answer may take.
 const TURN_TIMEOUT: Duration = Duration::from_secs(300);
 /// Longest question accepted, in bytes.
@@ -107,10 +131,17 @@ const BRIEF_CLOSE: &str = "</quark-brief>";
 pub const SYSTEM: &str = "You are a side chat with the coordinator of a Quark Project: a second \
 conversation the person opened to discuss something without interrupting the main coordinator. \
 You never act. You read and advise only: never edit files, run commands that change anything, \
-start or steer workers, answer decisions, merge, or send messages. You may investigate: read files \
-in the Project's workspace and its repositories, and run read-only commands there without asking \
-(git log, show, diff, status, blame, grep; gh pr view, diff, checks; gh issue view; gh run view). \
-Run git inside a repository (cd into it first). Any other command is refused; never retry one. When something should be done, \
+start or steer workers, answer decisions, merge, or send messages.\n\n\
+Investigate before you answer: read files in the Project's workspace and its repositories, and run \
+read-only commands there without asking: ls, cat, head, tail, wc, grep, rg, find, tree, jq; git log, \
+show, diff, status, blame, grep, ls-files; gh pr view, diff, checks, list; gh issue view; gh run \
+view. Your shell starts outside the workspace, so give paths in full or cd first, and run git \
+inside a repository (cd <repo> && git log -5), never git -C. Run one simple command per call. \
+Never add redirects such as 2>/dev/null or 2>&1, command substitution, or find -exec: they are \
+refused. Use ls for a directory and your read tool for a file. When a command is refused, try a \
+simpler allowed one instead; only after that fails too, say plainly what you could not check. \
+Never guess at code you could have read.\n\n\
+When something should be done, \
 propose it as a suggestion; the person presses it. To get the main coordinator to act, suggest \
 send_to_coordinator.\n\n\
 Answer briefly and plainly. When a claim comes from something you read (a decision, worker, pull \
@@ -1993,6 +2024,67 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&file).unwrap(),
             agent
         );
+    }
+
+    /// Kiro's shell patterns: `*` matches any run of characters.
+    fn glob(p: &str, s: &str) -> bool {
+        let parts: Vec<&str> = p.split('*').collect();
+        let (first, last) = (parts[0], parts[parts.len() - 1]);
+        if !s.starts_with(first) || s.len() < first.len() + last.len() || !s.ends_with(last) {
+            return false;
+        }
+        let mut rest = &s[first.len()..s.len() - last.len()];
+        for mid in &parts[1..parts.len() - 1] {
+            match rest.find(mid) {
+                Some(i) => rest = &rest[i + mid.len()..],
+                None => return false,
+            }
+        }
+        parts.len() > 1 || s == p
+    }
+
+    fn kiro_allows(cmd: &str) -> bool {
+        let rules = kiro_agent()["permissions"]["rules"].clone();
+        let matches = |effect: &str| {
+            rules.as_array().unwrap().iter().any(|r| {
+                r["capability"] == "shell"
+                    && r["effect"] == effect
+                    && r["match"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|m| glob(m.as_str().unwrap(), cmd))
+            })
+        };
+        !matches("deny") && matches("allow")
+    }
+
+    #[test]
+    fn side_chats_can_search_but_not_write() {
+        for ok in [
+            "grep -rn booked_currency src",
+            "rg -n reported_cost_currency",
+            "find . -maxdepth 3 -name '*.ts'",
+            "ls /w/repos/task-executor",
+            "git log --pretty=oneline -5",
+            "gh pr diff 612 -R org/tempo",
+            "tree -L 2",
+        ] {
+            assert!(kiro_allows(ok), "{ok}");
+        }
+        for no in [
+            "ls x 2>/dev/null",
+            "git log > out.txt",
+            "find . -name x -delete",
+            "find . -exec rm {} ;",
+            "rg --pre cat x",
+            "git diff --output=x",
+            "git -C /w push",
+            "rm -rf x",
+            "sed -i s/a/b/ f",
+        ] {
+            assert!(!kiro_allows(no), "{no}");
+        }
     }
 
     #[test]

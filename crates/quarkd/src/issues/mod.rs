@@ -170,6 +170,11 @@ impl Issues {
         self
     }
 
+    /// The store the Projects are in.
+    pub fn store(&self) -> &Arc<Store> {
+        &self.store
+    }
+
     /// Where `project_id` keeps its issues.
     pub fn tracking(&self, project_id: &str) -> IssueTracking {
         self.store.issue_tracking(project_id).unwrap_or_default()
@@ -248,6 +253,34 @@ impl Issues {
         .await
     }
 
+    /// Holds `blocks` in `project_id` out of the ready list with a Beads
+    /// gate, when the Project keeps its issues in Beads; `None` for an
+    /// external tracker, which has no gates.
+    pub async fn gate(
+        &self,
+        project_id: &str,
+        blocks: &str,
+        title: &str,
+        reason: &str,
+    ) -> Result<Option<String>, IssueError> {
+        if self.tracking(project_id).provider != IssueProviderKind::Builtin {
+            return Ok(None);
+        }
+        Ok(Some(
+            self.beads
+                .gate(&self.store, &self.home, project_id, blocks, title, reason)
+                .await?,
+        ))
+    }
+
+    /// Resolves gate `id` in `project_id`'s Beads.
+    pub async fn resolve_gate(&self, project_id: &str, id: &str) -> Result<(), IssueError> {
+        Ok(self
+            .beads
+            .resolve_gate(&self.store, &self.home, project_id, id)
+            .await?)
+    }
+
     /// The built-in provider, whatever the Project's tracking: its Beads
     /// database, which keeps decisions in every mode.
     pub fn builtin(&self, project_id: &str) -> Box<dyn IssueProvider> {
@@ -320,6 +353,20 @@ impl Issues {
 
     /// Authorship for a write the Project's coordinator makes: the
     /// Project's owner, and the coordinator with its harness and model.
+    /// Project `project_id`'s Beads memories, key and text.
+    pub async fn memories(
+        &self,
+        project_id: &str,
+    ) -> Result<Vec<(String, String)>, crate::beads::BeadsError> {
+        Ok(self
+            .beads
+            .memories(&self.store, &self.home, project_id)
+            .await?
+            .into_iter()
+            .map(|m| (m.key, m.value))
+            .collect())
+    }
+
     pub fn coordinator(&self, project_id: &str) -> Authorship {
         let project = self.store.get_project(project_id).ok();
         let agent = match project.as_ref().and_then(|p| p.agent_config.as_ref()) {

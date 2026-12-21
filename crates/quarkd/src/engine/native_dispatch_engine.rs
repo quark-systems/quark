@@ -74,6 +74,16 @@ pub const ACCOUNT_ENVS: &[&str] = &[
     "BOBSHELL_API_KEY",
     // Kiro CLI keys, the default login's included.
     "QUARK_SECRET_KIRO_API_KEY",
+    // Codex key accounts: the OpenAI API key's reference.
+    "QUARK_SECRET_OPENAI_API_KEY",
+    // Claude Code key accounts: the Anthropic API key's reference.
+    "QUARK_SECRET_ANTHROPIC_API_KEY",
+    // Codex signed in with a person's ChatGPT plan on Quark Cloud: its
+    // placeholder login, for a worker host to write.
+    "QUARK_CODEX_CHATGPT_AUTH",
+    // Kiro signed in with a person's Builder ID on Quark Cloud: its
+    // placeholder login, written into Kiro's store before launch.
+    "QUARK_KIRO_SSO_LOGIN",
     "BOB_TEAM_ID",
 ];
 /// Longest task id made from a title, before any `-<n>` suffix.
@@ -754,6 +764,12 @@ impl Spawner for RecordingSpawner {
             .assignment
             .env
             .extend(crate::cloud_credentials::env_for(request.project.as_str()));
+        // Its custom secrets: a stand-in for one at the edge, a reference
+        // the supervisor resolves for one with the real value.
+        request
+            .assignment
+            .env
+            .extend(crate::project_secrets::env_for(request.project.as_str()));
         let res = self.inner.spawn(host, request).await;
         if let Err(e) = &res {
             self.failures

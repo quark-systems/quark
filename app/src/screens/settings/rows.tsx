@@ -15,8 +15,11 @@ import { PersonaPicker } from "../../components/PersonaPicker";
 import { ProjectCloudAccountPicker } from "../../components/ProjectCloudAccount";
 import { ProjectCollections } from "../../components/ProjectCollections";
 import { ProjectIconPicker } from "../../components/ProjectIconPicker";
+import { ProgramOffice } from "../../components/ProgramOffice";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
+import { ProjectMoveSection } from "../../components/ProjectMove";
 import { ProjectRepos } from "../../components/ProjectRepos";
+import { ProjectSecrets } from "../../components/ProjectSecrets";
 import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
@@ -72,9 +75,11 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   icon: ({ ctx }) => ({ children: <ProjectIconPicker project={ctx.project} /> }),
   persona: ({ ctx }) => ({ control: <PersonaPicker projectId={ctx.pid} /> }),
   collections: ({ ctx }) => ({ children: <ProjectCollections project={ctx.project} /> }),
+  "program-office": ({ ctx }) => ({ control: <ProgramOffice project={ctx.project} /> }),
 
   repositories: ({ ctx }) => ({ children: <ProjectRepos project={ctx.project} /> }),
   "issue-tracking": ({ ctx }) => ({ children: <IssueTracking project={ctx.project} /> }),
+  secrets: ({ ctx }) => ({ children: <ProjectSecrets pid={ctx.pid} projectName={ctx.project.name} /> }),
   "cloud-account": ({ ctx }) => (ctx.cloud ? { control: <ProjectCloudAccountPicker pid={ctx.pid} cloud={ctx.cloud} onChange={ctx.setCloud} /> } : {}),
 
   agent: ({ ctx }) => {
@@ -134,6 +139,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
   }),
 
   hide: ({ ctx }) => ({ control: <HideProject project={ctx.project} /> }),
+  "where-it-runs": ({ ctx }) => ({ children: <ProjectMoveSection project={ctx.project} /> }),
   archive: ({ ctx }) => ({ children: <ProjectLifecycle project={ctx.project} /> }),
 };
 

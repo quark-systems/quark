@@ -103,6 +103,10 @@ pub struct Account {
     /// else, and for an account that keeps none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<AccountSource>,
+    /// Who the agent's own sign-in says this is, e.g. the email of a
+    /// Claude or Codex login, when Quark can read it from the login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<String>,
 }
 
 /// Where a sign-in on a Quark Cluster keeps its token or key.
@@ -116,6 +120,9 @@ pub enum AccountSource {
     /// account. Moved to their account and then removed; new ones are
     /// refused.
     Runtime,
+    /// Provided by the org (an org agent key): the runtime holds a
+    /// placeholder the Quark Cluster's edge replaces with the org's key.
+    Org,
 }
 
 /// The person an account belongs to.

@@ -32,7 +32,13 @@ mod overview;
 mod owners;
 mod personas;
 mod preferences;
+mod project_export;
+mod project_import;
+mod project_links;
+mod project_move;
+mod project_parents;
 mod project_repos;
+mod project_secrets;
 pub mod pull_requests;
 mod repositories;
 mod routes;
@@ -113,6 +119,10 @@ const MODULES: &[Module] = &[
         openapi: <cloud_account::Api as OpenApi>::openapi,
     },
     Module {
+        router: project_secrets::router,
+        openapi: <project_secrets::Api as OpenApi>::openapi,
+    },
+    Module {
         router: routes::router,
         openapi: <routes::Api as OpenApi>::openapi,
     },
@@ -131,6 +141,26 @@ const MODULES: &[Module] = &[
     Module {
         router: firstmate_import::router,
         openapi: <firstmate_import::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_export::router,
+        openapi: <project_export::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_import::router,
+        openapi: <project_import::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_move::router,
+        openapi: <project_move::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_links::router,
+        openapi: <project_links::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_parents::router,
+        openapi: <project_parents::Api as OpenApi>::openapi,
     },
     Module {
         router: pull_requests::router,

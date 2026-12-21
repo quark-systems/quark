@@ -122,6 +122,19 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<(u16, serde_json::Value)> {
         anyhow::bail!("this Quark Cluster runs no worker hosts")
     }
+    /// Passes a call about a Cluster's custom secrets (src/secrets.rs) to the
+    /// Quark Cluster: `method` on `/_clusters/<dp><path>`, where `path` is
+    /// `/secret-policy` or `/projects/<project>/secrets[/<id>]`. Returns the
+    /// Quark Cluster's status and JSON body (`null` for none).
+    async fn secrets(
+        &self,
+        _data_plane: &str,
+        _method: &str,
+        _path: &str,
+        _body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster keeps no project secrets")
+    }
     /// The Cluster's core as the Quark Cluster sees it, or `None` when it has
     /// no such Cluster.
     async fn state(&self, _data_plane: &str) -> anyhow::Result<Option<ClusterState>> {
@@ -131,6 +144,13 @@ pub trait Clusters: Send + Sync {
     /// to sleep) or `upgrade` (move it to the newest image).
     async fn act(&self, _data_plane: &str, _action: ClusterAction) -> anyhow::Result<()> {
         anyhow::bail!("this Quark Cluster can't do that")
+    }
+    /// The Quark Cluster's nodes and what runs on them, from its metrics
+    /// (workspace-gateway fleet.go): GET `/_fleet` with `query` (`""` for
+    /// now, `history?node=…&window=…` for a chart). Returns its status and
+    /// JSON body.
+    async fn fleet(&self, _query: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster reports no fleet")
     }
 }
 
@@ -199,6 +219,33 @@ pub struct Gateway {
 }
 
 impl Gateway {
+    /// `method` on `/_clusters/<dp><path>`: the Quark Cluster's status and JSON body (`null` for none).
+    async fn call(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let method = reqwest::Method::from_bytes(method.as_bytes())?;
+        let mut req = self
+            .http
+            .request(method, format!("{}{path}", self.at(data_plane)))
+            .bearer_auth(&self.token);
+        if let Some(b) = body {
+            req = req.json(&b);
+        }
+        let res = req.send().await.context("reaching the Quark Cluster")?;
+        let status = res.status().as_u16();
+        let text = res.text().await.unwrap_or_default();
+        let body = if text.trim().is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+        };
+        Ok((status, body))
+    }
+
     pub fn new(url: &str, token: &str, github_egress: bool) -> anyhow::Result<Self> {
         Ok(Self {
             url: url.trim_end_matches('/').to_string(),
@@ -542,22 +589,36 @@ impl Clusters for Gateway {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> anyhow::Result<(u16, serde_json::Value)> {
-        let method = reqwest::Method::from_bytes(method.as_bytes())?;
-        let mut req = self
-            .http
-            .request(method, format!("{}/machines{path}", self.at(data_plane)))
-            .bearer_auth(&self.token);
-        if let Some(b) = body {
-            req = req.json(&b);
-        }
-        let res = req.send().await.context("reaching the Quark Cluster")?;
-        let status = res.status().as_u16();
-        let text = res.text().await.unwrap_or_default();
-        let body = if text.trim().is_empty() {
-            serde_json::Value::Null
+        self.call(data_plane, method, &format!("/machines{path}"), body)
+            .await
+    }
+
+    async fn secrets(
+        &self,
+        data_plane: &str,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        self.call(data_plane, method, path, body).await
+    }
+
+    async fn fleet(&self, query: &str) -> anyhow::Result<(u16, serde_json::Value)> {
+        let url = if query.is_empty() {
+            format!("{}/_fleet", self.url)
         } else {
-            serde_json::from_str(&text).unwrap_or(serde_json::Value::String(text))
+            format!("{}/_fleet/{query}", self.url)
         };
+        let res = self
+            .http
+            .get(url)
+            .bearer_auth(&self.token)
+            .timeout(Duration::from_secs(12))
+            .send()
+            .await
+            .context("reaching the Quark Cluster")?;
+        let status = res.status().as_u16();
+        let body = res.json().await.unwrap_or(serde_json::Value::Null);
         Ok((status, body))
     }
 }

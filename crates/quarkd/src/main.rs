@@ -152,6 +152,39 @@ enum Command {
         #[command(subcommand)]
         source: ImportCommand,
     },
+    /// Write a Project as a bundle another Quark can import, through the
+    /// running daemon: its settings, Project repo (instructions, dispatch
+    /// rules, memory, library), Beads issues and memories, decisions and
+    /// memory proposals under review. No sign-in or key is ever in it.
+    Export {
+        /// The Project's id.
+        project: String,
+        /// Where to write the bundle [default: <project>.quark.tar.gz]
+        #[arg(long, short)]
+        out: Option<PathBuf>,
+        /// Print what the bundle would hold; write nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Split the Project as the plan in this folder says: one
+        /// `teams/<team>/` directory per new Project, with `project.yaml`,
+        /// `issues.jsonl`, `memories.jsonl`, `artifacts.txt`,
+        /// `instructions.md` and `first-sprint.md`.
+        #[arg(long, value_name = "PLAN_DIR")]
+        split: Option<PathBuf>,
+        /// With --split: one more Project, of this name, takes everything
+        /// no team takes (the program office), memories several teams
+        /// share included.
+        #[arg(long, requires = "split")]
+        rest: Option<String>,
+        /// With --split: print the split the plan makes, as JSON for
+        /// `POST /v1/projects/{id}/export`; reach no daemon.
+        #[arg(long, requires = "split")]
+        print_spec: bool,
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN",
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
+    },
     /// Run the PTY supervisor the native engine's workers live in (what
     /// `quark-ptyd` runs). quarkd starts it itself; it outlives quarkd.
     #[command(hide = true)]
@@ -271,6 +304,27 @@ enum ImportCommand {
         #[arg(long)]
         include_archive: bool,
         /// Show what would be imported; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Seconds to wait for each new Project to be set up [default: 120]
+        #[arg(long)]
+        wait_secs: Option<u64>,
+        /// The daemon's address.
+        #[arg(long, env = "QUARKD_LISTEN",
+              default_value_t = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), config::DEFAULT_PORT))]
+        daemon: SocketAddr,
+        /// Print the daemon's report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// A Project bundle, as `quarkd export` writes it: each Project in it
+    /// with its Project repo, issues, memories, decisions and memory
+    /// proposals. A one-Project bundle keeps its id. Importing again
+    /// finishes what an earlier import left pending.
+    Project {
+        /// The bundle (`.quark.tar.gz`).
+        bundle: PathBuf,
+        /// Check the bundle and show what would be imported; change nothing.
         #[arg(long)]
         dry_run: bool,
         /// Seconds to wait for each new Project to be set up [default: 120]
@@ -590,6 +644,47 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
             Ok(())
         }
         Command::Import { source } => import(source).await,
+        Command::Export {
+            project,
+            out,
+            dry_run,
+            split,
+            rest,
+            print_spec,
+            daemon,
+        } => {
+            let spec = match &split {
+                Some(dir) => {
+                    let (spec, notes) = quarkd::split_plan::read(dir, rest.as_deref())?;
+                    for name in &notes.lenient {
+                        eprintln!("{name}: project.yaml is not valid YAML; read it line by line");
+                    }
+                    if !notes.shared_memories.is_empty() {
+                        eprintln!(
+                            "{} memories more than one team lists go to {}",
+                            notes.shared_memories.len(),
+                            rest.as_deref()
+                                .unwrap_or("no team: they stay in this Project")
+                        );
+                    }
+                    if !notes.shared_artifacts.is_empty() {
+                        eprintln!(
+                            "{} library files more than one team lists go to {}",
+                            notes.shared_artifacts.len(),
+                            rest.as_deref()
+                                .unwrap_or("no team: they stay in this Project")
+                        );
+                    }
+                    if print_spec {
+                        println!("{}", serde_json::to_string_pretty(&spec)?);
+                        return Ok(());
+                    }
+                    Some(spec)
+                }
+                None => None,
+            };
+            export(&project, out, dry_run, spec, daemon).await
+        }
         Command::Connections { action } => quarkd::connections_cli::run(action).await,
         Command::Telemetry { home, limit, json } => {
             let home = home.unwrap_or_else(config::default_home);
@@ -836,18 +931,95 @@ async fn quota(home: &std::path::Path, provider: QuotaCommand) -> anyhow::Result
     Ok(())
 }
 
+async fn export(
+    project: &str,
+    out: Option<PathBuf>,
+    dry_run: bool,
+    split: Option<quark_systems::SplitSpec>,
+    daemon: SocketAddr,
+) -> anyhow::Result<()> {
+    use quark_systems::BundleManifest;
+    if project.is_empty()
+        || !project
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!("{project:?} is not a Project id");
+    }
+    let path = format!(
+        "/v1/projects/{project}/export{}",
+        if dry_run { "?dry_run=true" } else { "" }
+    );
+    let (method, sent) = match &split {
+        Some(spec) => ("POST", serde_json::to_vec(spec)?),
+        None => ("GET", Vec::new()),
+    };
+    let (status, body) = request(daemon, method, &path, &sent)
+        .await
+        .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        anyhow::bail!("{message}");
+    }
+    if dry_run {
+        let manifest: BundleManifest = serde_json::from_slice(&body)?;
+        for t in &manifest.targets {
+            let c = &t.counts;
+            println!(
+                "{}: {} issues ({} open), {} memories, {} decisions ({} open), \
+                 {} memory proposals, {} artifacts, {} LFS objects",
+                t.name,
+                c.issues,
+                c.open_issues,
+                c.memories,
+                c.decisions,
+                c.open_decisions,
+                c.memory_proposals,
+                c.artifacts,
+                c.lfs_objects
+            );
+        }
+        return Ok(());
+    }
+    let out = out.unwrap_or_else(|| PathBuf::from(format!("{project}.quark.tar.gz")));
+    std::fs::write(&out, &body)?;
+    println!("Wrote {} ({} bytes)", out.display(), body.len());
+    Ok(())
+}
+
 async fn import(source: ImportCommand) -> anyhow::Result<()> {
     use quark_systems::{FirstmateImportReport, ImportFirstmate, ImportOutcome};
-    let ImportCommand::Firstmate {
-        path,
-        projects,
-        routes,
-        include_archive,
-        dry_run,
-        wait_secs,
-        daemon,
-        json,
-    } = source;
+    let (path, projects, routes, include_archive, dry_run, wait_secs, daemon, json) = match source {
+        ImportCommand::Firstmate {
+            path,
+            projects,
+            routes,
+            include_archive,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        } => (
+            path,
+            projects,
+            routes,
+            include_archive,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        ),
+        ImportCommand::Project {
+            bundle,
+            dry_run,
+            wait_secs,
+            daemon,
+            json,
+        } => return import_project(&bundle, dry_run, wait_secs, daemon, json).await,
+    };
     let input = ImportFirstmate {
         home: std::path::absolute(&path)?.to_string_lossy().into_owned(),
         dry_run,
@@ -930,13 +1102,87 @@ async fn import(source: ImportCommand) -> anyhow::Result<()> {
     Ok(())
 }
 
+async fn import_project(
+    bundle: &std::path::Path,
+    dry_run: bool,
+    wait_secs: Option<u64>,
+    daemon: SocketAddr,
+    json: bool,
+) -> anyhow::Result<()> {
+    use quark_systems::{ImportOutcome, ProjectImportReport};
+    let bytes =
+        std::fs::read(bundle).map_err(|e| anyhow::anyhow!("reading {}: {e}", bundle.display()))?;
+    let mut path = format!("/v1/imports/project?dry_run={dry_run}");
+    if let Some(w) = wait_secs {
+        path.push_str(&format!("&wait_secs={w}"));
+    }
+    let (status, body) = post(daemon, &path, &bytes)
+        .await
+        .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
+    if !(200..300).contains(&status) {
+        let message = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+        anyhow::bail!("{message}");
+    }
+    if json {
+        println!("{}", String::from_utf8_lossy(&body));
+        return Ok(());
+    }
+    let report: ProjectImportReport = serde_json::from_slice(&body)?;
+    let outcome = |o: ImportOutcome| match o {
+        ImportOutcome::Imported if report.dry_run => "would import",
+        ImportOutcome::Imported => "imported",
+        ImportOutcome::Present => "already there",
+        ImportOutcome::Pending => "pending",
+        ImportOutcome::NotImported => "not imported",
+    };
+    for t in &report.targets {
+        println!(
+            "{} ({}, {}, {}): {} issues, {} memories, {} decisions, {} memory proposals{}",
+            t.name,
+            t.project_id,
+            t.project,
+            outcome(t.outcome),
+            t.issues.imported,
+            t.memories.imported,
+            t.decisions.imported,
+            t.memory_proposals.imported,
+            t.detail
+                .as_deref()
+                .map(|d| format!(": {d}"))
+                .unwrap_or_default()
+        );
+    }
+    if report.dry_run {
+        println!("\nDry run: nothing was written.");
+    } else if report
+        .targets
+        .iter()
+        .any(|t| t.outcome == ImportOutcome::Pending)
+    {
+        println!("\nSome Projects are still being set up; run the import again to finish them.");
+    }
+    Ok(())
+}
+
 /// One JSON POST to the daemon over loopback HTTP/1.1. Returns the status
 /// and body.
 async fn post(addr: SocketAddr, path: &str, body: &[u8]) -> std::io::Result<(u16, Vec<u8>)> {
+    request(addr, "POST", path, body).await
+}
+
+async fn request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> std::io::Result<(u16, Vec<u8>)> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(addr).await?;
     let head = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );

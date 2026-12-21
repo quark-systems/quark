@@ -14,13 +14,14 @@ It replaces firstmate's coordinator contract (`AGENTS.md`, the watcher's wake qu
 
 ## Layered prompt
 
-`LayeredPrompt::build` assembles five layers, in order:
+`LayeredPrompt::build` assembles six layers, in order:
 
 1. **Built-in**: `crates/quark-coordinator/prompts/coordinator.md`, versioned with quarkd (`BUILTIN_REVISION`). It says what the coordinator is for, that the engine owns the lifecycle, that it never acknowledges status, and which tools it acts through. It uses neutral names only.
 2. **Persona**: the pack's coordinator fragment, voice and flavor words (`quark-persona`). Switching a Project's pack changes this layer and nothing else.
 3. **Instructions**: the Project repo's `instructions.md`, then each code repo's `AGENTS.md` (or a `CLAUDE.md` that is more than a pointer to it), each cut at 48 KiB.
-4. **Memory**: the Project's memory entries, then the user's, front matter stripped, 24 KiB in all.
-5. **Skills**: each skill's name and description from `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md` (a symlinked directory is listed once). The body is loaded on demand with `load_skill`.
+4. **Group**: for a team Project, its program office, the office's charter (its `instructions.md`, 16 KiB), the group's pinned plan and the tools that reach the office; for a program office, its teams. quarkd writes it to `.quark/group.md` each pass (`group_brief`); see [project-groups.md](project-groups.md).
+5. **Memory**: the Project's memory entries, then the user's, front matter stripped, 24 KiB in all.
+6. **Skills**: each skill's name and description from `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md` (a symlinked directory is listed once). The body is loaded on demand with `load_skill`.
 
 The log keeps a `PromptRecord` (each layer's source, size and digest, never the text) whenever a Project's prompt changes, so a persona switch or an edited `AGENTS.md` shows up there.
 
@@ -73,6 +74,8 @@ Each call is recorded as `coordinator.tool` before it runs and `coordinator.tool
 | `relaunch`, `cancel` | replace a worker in the same worktree; stop a task (its worktree and unlanded work are kept) |
 | `ask_user` | ask the user anything that needs their answer, as a decision (one call per question) with context, at least two options and a recommendation, or it is refused; with `answers` (a worker's task and key) the decision replaces that worker's question. Outcomes go in the coordinator's reply, which the chat already shows; the old `tell_user` tool posted a second copy of it and is refused |
 | `withdraw_decision` | close one of the coordinator's own open decisions that no longer needs the user, with a reason |
+| `group`, `report_status` | read the Project's group (parent, teams, the parent's open decisions and library); tell the parent's coordinator how this team stands. `ask_user` with `parent` asks in the parent, and the answer wakes both coordinators (`docs/engine/project-groups.md`) |
+| `group_memory`, `send_to_team`, `handoff` | read the group's memory (the parent's); for a program office, message a team's coordinator, or file an issue in a team's tracker and tell its coordinator |
 | `remember`, `ack_message` | propose a memory entry; mark an inbound message handled |
 | `fleet`, `task`, `screen`, `load_skill` | read the work in progress and a worker's terminal screen; load a skill |
 

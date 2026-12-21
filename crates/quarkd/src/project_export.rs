@@ -1,0 +1,897 @@
+//! Exporting a Project as a `quark.project.v1` bundle (quark#614): the
+//! layout is in [`quark_systems::BundleManifest`]'s module.
+//!
+//! [`export`] writes one target directory per Project plus `manifest.json`
+//! into a fresh directory; [`pack`] turns that into the gzipped tar the API
+//! serves. Nothing in the Project changes, and no sign-in, key or token is
+//! read: only the Project row, its Project repo, its Beads database and its
+//! decisions and pending memory proposals.
+
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use quark_systems::{
+    BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget,
+    CheckLevel, PreflightCheck, Project, RepoSource, SplitSpec, SplitTarget, TaskState,
+    BUNDLE_FORMAT,
+};
+use sha2::{Digest, Sha256};
+
+use crate::beads::{Beads, BeadsError};
+use crate::store::{Store, StoreError};
+
+/// Directory under the bundle root that holds the targets.
+pub const TARGETS_DIR: &str = "targets";
+/// The bundle's manifest, at its root.
+pub const MANIFEST: &str = "manifest.json";
+
+#[derive(Debug, thiserror::Error)]
+pub enum ExportError {
+    #[error(transparent)]
+    Store(#[from] StoreError),
+    #[error("reading the Project's issues and memories: {0}")]
+    Beads(#[from] BeadsError),
+    #[error("git {args}: {stderr}")]
+    Git { args: String, stderr: String },
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("unreadable line in the Beads export: {0}")]
+    Jsonl(String),
+    #[error("{0}")]
+    Invalid(String),
+}
+
+fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ExportError + '_ {
+    move |source| ExportError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// What [`export`] reads from.
+pub struct Sources<'a> {
+    pub store: &'a Store,
+    pub beads: &'a Beads,
+    /// Quark's home, where each Project's Beads database lives.
+    pub home: &'a Path,
+}
+
+/// Writes `project` as a one-target bundle into `root`, which must be an
+/// empty directory, and returns its manifest (also written to
+/// `root/manifest.json`).
+pub async fn export(
+    src: &Sources<'_>,
+    project: &Project,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    export_split(src, project, &whole(project), root).await
+}
+
+/// The split that takes the whole Project as one target.
+pub fn whole(project: &Project) -> SplitSpec {
+    SplitSpec {
+        targets: vec![SplitTarget {
+            name: project.name.clone(),
+            rest: true,
+            ..Default::default()
+        }],
+        parent: None,
+    }
+}
+
+/// One line of the Beads export: its text as `bd` wrote it, and parsed.
+struct Line {
+    raw: String,
+    value: serde_json::Value,
+}
+
+impl Line {
+    fn str_field(&self, key: &str) -> Option<&str> {
+        self.value.get(key).and_then(|v| v.as_str())
+    }
+}
+
+/// Writes `project` split as `spec` says into `root`, an empty directory:
+/// one target directory per [`SplitTarget`], and `manifest.json`.
+pub async fn export_split(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    let dirs = check_spec(project, spec)?;
+    let bare = project
+        .project_repo_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|b| b.is_dir());
+    let head = match bare {
+        Some(b) => rev_parse(b)?,
+        None => None,
+    };
+    let library = match (bare, &head) {
+        (Some(b), Some(_)) => artifacts_of(b, &project.id)?,
+        _ => Vec::new(),
+    };
+    let artifacts: Vec<String> = library.iter().map(|(id, _)| id.clone()).collect();
+    let (issues, memories) = beads_lines(src, &project.id).await?;
+    let decisions = src.store.list_project_decisions(Some(&project.id), None)?;
+    let proposals: Vec<_> = src
+        .store
+        .list_memory_proposals(&project.id, None)?
+        .into_iter()
+        .filter(|p| p.state.is_open())
+        .collect();
+
+    // Which target takes each item: `None` leaves it in the source.
+    let rest = spec.targets.iter().position(|t| t.rest);
+    let issue_ids: Vec<String> = issues
+        .iter()
+        .map(|l| l.str_field("id").unwrap_or_default().to_string())
+        .collect();
+    let issue_to = assign(
+        "issue",
+        &issue_ids,
+        spec,
+        rest,
+        |t, i| {
+            t.issues.contains(&issue_ids[i])
+                || issues[i]
+                    .value
+                    .get("labels")
+                    .and_then(|l| l.as_array())
+                    .is_some_and(|ls| {
+                        ls.iter()
+                            .filter_map(|l| l.as_str())
+                            .any(|l| t.labels.iter().any(|x| x == l))
+                    })
+        },
+        |t| &t.issues,
+    )?;
+    let memory_keys: Vec<String> = memories
+        .iter()
+        .map(|l| l.str_field("key").unwrap_or_default().to_string())
+        .collect();
+    let mut memory_to = assign(
+        "memory",
+        &memory_keys,
+        spec,
+        rest,
+        |t, i| t.memories.contains(&memory_keys[i]),
+        |t| &t.memories,
+    )?;
+    let mut checks = Vec::new();
+    // A memory about this machine stays here unless a target names it.
+    for (i, line) in memories.iter().enumerate() {
+        let Some(why) = host_bound(&line.raw) else {
+            continue;
+        };
+        let named = spec
+            .targets
+            .iter()
+            .any(|t| t.memories.contains(&memory_keys[i]));
+        if !named {
+            memory_to[i] = None;
+        }
+        checks.push(PreflightCheck {
+            level: CheckLevel::Warn,
+            code: "memory_host_bound".into(),
+            target: None,
+            message: format!(
+                "memory {:?} mentions {why}, which only holds on this machine; {}",
+                memory_keys[i],
+                if named {
+                    "it moves because a target names it"
+                } else {
+                    "it stays here"
+                }
+            ),
+        });
+    }
+    let repos = resolve_repos(&project.repos, &mut checks);
+    let busy: Vec<String> = src
+        .store
+        .list_tasks(&project.id)?
+        .into_iter()
+        .filter(|t| {
+            matches!(
+                t.state,
+                TaskState::Queued
+                    | TaskState::Running
+                    | TaskState::NeedsDecision
+                    | TaskState::Blocked
+                    | TaskState::Paused
+            )
+        })
+        .map(|t| t.title)
+        .collect();
+    if !busy.is_empty() {
+        checks.push(PreflightCheck {
+            level: CheckLevel::Warn,
+            code: "workers_running".into(),
+            target: None,
+            message: format!(
+                "{} workers are still at work ({}); a move waits for them to reach review or be cancelled",
+                busy.len(),
+                busy.join(", ")
+            ),
+        });
+    }
+    let decision_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
+    let decision_to = assign(
+        "decision",
+        &decision_ids,
+        spec,
+        rest,
+        |t, i| t.decisions.contains(&decision_ids[i]),
+        |t| &t.decisions,
+    )?;
+    let proposal_ids: Vec<String> = proposals.iter().map(|p| p.id.clone()).collect();
+    let proposal_to = assign(
+        "memory proposal",
+        &proposal_ids,
+        spec,
+        rest,
+        |t, i| t.memory_proposals.contains(&proposal_ids[i]),
+        |t| &t.memory_proposals,
+    )?;
+    // An artifact is named by its id or its slug.
+    let named_artifact = |t: &SplitTarget, i: usize| {
+        let (id, slug) = &library[i];
+        t.artifacts.iter().any(|a| a == id || a == slug)
+    };
+    for t in &spec.targets {
+        if let Some(missing) = t
+            .artifacts
+            .iter()
+            .find(|a| !library.iter().any(|(id, slug)| id == *a || slug == *a))
+        {
+            return Err(ExportError::Invalid(format!(
+                "{}: no artifact {missing:?} in the Project",
+                t.name
+            )));
+        }
+    }
+    let artifact_to = assign("artifact", &artifacts, spec, rest, named_artifact, |_| {
+        &NONE
+    })?;
+    let target_of_issue: BTreeMap<&str, Option<usize>> = issue_ids
+        .iter()
+        .map(String::as_str)
+        .zip(issue_to.iter().copied())
+        .collect();
+
+    let mut links = Vec::new();
+    let mut targets = Vec::new();
+    for (ti, t) in spec.targets.iter().enumerate() {
+        let dir = &dirs[ti];
+        let target_root = root.join(TARGETS_DIR).join(dir);
+        std::fs::create_dir_all(&target_root).map_err(io(&target_root))?;
+        let mut counts = BundleCounts::default();
+
+        let mut settings = bundle_project(project);
+        settings.repos = repos.clone();
+        settings.name = t.name.trim().to_string();
+        if let Some(goal) = &t.goal {
+            settings.goal = Some(goal.clone());
+        }
+        if let Some(keep) = &t.repos {
+            settings
+                .repos
+                .retain(|r| r.name.as_ref().is_some_and(|n| keep.contains(n)));
+        }
+        write_json(&target_root.join("project.json"), &settings)?;
+
+        // The Project repo, without the artifacts other targets take.
+        let mut target_head = None;
+        if let (Some(b), Some(h)) = (bare, &head) {
+            let drop: Vec<&str> = library
+                .iter()
+                .zip(&artifact_to)
+                .filter(|(_, to)| **to != Some(ti))
+                .map(|((_, slug), _)| slug.as_str())
+                .collect();
+            let bundle = target_root.join("project.git");
+            target_head = Some(if drop.is_empty() && t.instructions.is_none() {
+                git(b, &["bundle", "create", &bundle.to_string_lossy(), "--all"])?;
+                h.clone()
+            } else {
+                pruned_bundle(b, &drop, t.instructions.as_deref(), &t.name, &bundle)?
+            });
+            counts.artifacts = artifact_to.iter().filter(|to| **to == Some(ti)).count();
+            counts.lfs_objects = copy_lfs(b, &target_root.join("lfs"))?;
+        } else if let Some(b) = bare {
+            counts.lfs_objects = copy_lfs(b, &target_root.join("lfs"))?;
+        }
+
+        // Issues, with dependencies on another Project's issues as links.
+        let mut text = String::new();
+        for (i, line) in issues.iter().enumerate() {
+            if issue_to[i] != Some(ti) {
+                continue;
+            }
+            counts.issues += 1;
+            if line.str_field("status") != Some("closed") {
+                counts.open_issues += 1;
+            }
+            let mut value = line.value.clone();
+            let mut moved = false;
+            if let Some(deps) = value.get_mut("dependencies").and_then(|d| d.as_array_mut()) {
+                deps.retain(|d| {
+                    let on = d
+                        .get("depends_on_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or_default();
+                    match target_of_issue.get(on) {
+                        Some(to) if *to != Some(ti) => {
+                            links.push(BundleLink {
+                                target: dir.clone(),
+                                issue: issue_ids[i].clone(),
+                                depends_on_target: to.map(|x| dirs[x].clone()),
+                                depends_on: on.to_string(),
+                                kind: d
+                                    .get("type")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("blocks")
+                                    .to_string(),
+                            });
+                            moved = true;
+                            false
+                        }
+                        _ => true,
+                    }
+                });
+            }
+            if moved {
+                text.push_str(&serde_json::to_string(&value).expect("serializable"));
+            } else {
+                text.push_str(&line.raw);
+            }
+            text.push('\n');
+        }
+        let path = target_root.join("issues.jsonl");
+        std::fs::write(&path, text).map_err(io(&path))?;
+
+        let mut text = String::new();
+        for (i, line) in memories.iter().enumerate() {
+            if memory_to[i] == Some(ti) {
+                counts.memories += 1;
+                text.push_str(&line.raw);
+                text.push('\n');
+            }
+        }
+        let path = target_root.join("memories.jsonl");
+        std::fs::write(&path, text).map_err(io(&path))?;
+
+        let mine: Vec<_> = decisions
+            .iter()
+            .zip(&decision_to)
+            .filter(|(_, to)| **to == Some(ti))
+            .map(|(d, _)| d)
+            .collect();
+        counts.decisions = mine.len();
+        counts.open_decisions = mine
+            .iter()
+            .filter(|d| d.state == quark_systems::DecisionState::Open)
+            .count();
+        write_jsonl(&target_root.join("decisions.jsonl"), &mine)?;
+
+        let mine: Vec<_> = proposals
+            .iter()
+            .zip(&proposal_to)
+            .filter(|(_, to)| **to == Some(ti))
+            .map(|(p, _)| p)
+            .collect();
+        counts.memory_proposals = mine.len();
+        write_jsonl(&target_root.join("memory-proposals.jsonl"), &mine)?;
+
+        targets.push(BundleTarget {
+            name: settings.name,
+            dir: dir.clone(),
+            project_repo_head: target_head,
+            counts,
+            files: hash_tree(&target_root)?,
+        });
+    }
+
+    let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
+    let manifest = BundleManifest {
+        format: BUNDLE_FORMAT.into(),
+        exported_at: crate::now_rfc3339(),
+        source: BundleSource {
+            project_id: project.id.clone(),
+            project_name: project.name.clone(),
+            quarkd_version: env!("CARGO_PKG_VERSION").into(),
+        },
+        targets,
+        links,
+        left_behind: BundleCounts {
+            issues: left(&issue_to),
+            open_issues: issues
+                .iter()
+                .zip(&issue_to)
+                .filter(|(l, to)| to.is_none() && l.str_field("status") != Some("closed"))
+                .count(),
+            memories: left(&memory_to),
+            decisions: left(&decision_to),
+            open_decisions: decisions
+                .iter()
+                .zip(&decision_to)
+                .filter(|(d, to)| to.is_none() && d.state == quark_systems::DecisionState::Open)
+                .count(),
+            memory_proposals: left(&proposal_to),
+            artifacts: left(&artifact_to),
+            lfs_objects: 0,
+        },
+        checks,
+        parent: spec
+            .parent
+            .as_ref()
+            .map(|p| crate::project_export::target_dir_name(p)),
+    };
+    write_json(&root.join(MANIFEST), &manifest)?;
+    Ok(manifest)
+}
+
+static NONE: Vec<String> = Vec::new();
+
+/// What in a memory ties it to the machine it was written on, if anything:
+/// a home folder path, the local host, a local secret store or a cache.
+pub fn host_bound(text: &str) -> Option<&'static str> {
+    const MARKERS: &[(&str, &str)] = &[
+        ("/Users/", "a home folder path"),
+        ("/home/", "a home folder path"),
+        ("~/", "a home folder path"),
+        ("localhost", "the local host"),
+        ("127.0.0.1", "the local host"),
+        ("Keychain", "the Keychain"),
+        ("keychain", "the Keychain"),
+        ("1Password", "1Password"),
+        ("passkey", "a passkey sign-in"),
+        (".cache/", "a local cache"),
+    ];
+    MARKERS
+        .iter()
+        .find(|(m, _)| text.contains(m))
+        .map(|(_, why)| *why)
+}
+
+/// The Project's repos with each local checkout replaced by its `origin`,
+/// which another machine can clone. One without an origin is kept and
+/// blocks the move.
+fn resolve_repos(repos: &[RepoSource], checks: &mut Vec<PreflightCheck>) -> Vec<RepoSource> {
+    repos
+        .iter()
+        .map(|r| {
+            let Some(path) = local_path(&r.url) else {
+                return r.clone();
+            };
+            let origin = Command::new("git")
+                .arg("-C")
+                .arg(&path)
+                .args(["remote", "get-url", "origin"])
+                .output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .filter(|u| !u.is_empty() && local_path(u).is_none());
+            let name = r.name.clone().unwrap_or_else(|| r.url.clone());
+            match origin {
+                Some(url) => {
+                    checks.push(PreflightCheck {
+                        level: CheckLevel::Warn,
+                        code: "repo_resolved".into(),
+                        target: None,
+                        message: format!("repo {name} is a local folder; its origin {url} is used"),
+                    });
+                    RepoSource {
+                        url,
+                        name: r.name.clone(),
+                    }
+                }
+                None => {
+                    checks.push(PreflightCheck {
+                        level: CheckLevel::Block,
+                        code: "repo_local".into(),
+                        target: None,
+                        message: format!(
+                            "repo {name} is a local folder with no origin to clone; push it somewhere first"
+                        ),
+                    });
+                    r.clone()
+                }
+            }
+        })
+        .collect()
+}
+
+/// The folder a repo URL names when it is a local path, not a clone URL.
+pub fn local_path(url: &str) -> Option<PathBuf> {
+    let url = url.trim();
+    if let Some(p) = url.strip_prefix("file://") {
+        return Some(PathBuf::from(p));
+    }
+    if let Some(rest) = url.strip_prefix("~/") {
+        return std::env::var_os("HOME").map(|h| PathBuf::from(h).join(rest));
+    }
+    (url.starts_with('/') || url.starts_with("./") || url.starts_with("../"))
+        .then(|| PathBuf::from(url))
+}
+
+/// Checks `spec` against the Project and returns each target's directory.
+fn check_spec(project: &Project, spec: &SplitSpec) -> Result<Vec<String>, ExportError> {
+    if spec.targets.is_empty() {
+        return Err(ExportError::Invalid(
+            "a split needs at least one target".into(),
+        ));
+    }
+    if spec.targets.iter().filter(|t| t.rest).count() > 1 {
+        return Err(ExportError::Invalid(
+            "only one target may take the rest".into(),
+        ));
+    }
+    let mut dirs = Vec::new();
+    for t in &spec.targets {
+        if t.name.trim().is_empty() {
+            return Err(ExportError::Invalid("every target needs a name".into()));
+        }
+        let dir = target_dir_name(&t.name);
+        if dirs.contains(&dir) {
+            return Err(ExportError::Invalid(format!(
+                "two targets are both named like {:?}",
+                t.name
+            )));
+        }
+        if let Some(repos) = &t.repos {
+            for r in repos {
+                if !project.repos.iter().any(|x| x.name.as_ref() == Some(r)) {
+                    return Err(ExportError::Invalid(format!(
+                        "{}: the Project has no repo {r:?}",
+                        t.name
+                    )));
+                }
+            }
+        }
+        dirs.push(dir);
+    }
+    if let Some(p) = &spec.parent {
+        if !spec.targets.iter().any(|t| &t.name == p) {
+            return Err(ExportError::Invalid(format!(
+                "the parent {p:?} is not one of the targets"
+            )));
+        }
+    }
+    Ok(dirs)
+}
+
+/// Which target takes each of `ids`: the one that `takes` it, else the
+/// `rest` target, else none. Refuses an id named that does not exist, and
+/// one two targets take.
+fn assign(
+    kind: &str,
+    ids: &[String],
+    spec: &SplitSpec,
+    rest: Option<usize>,
+    takes: impl Fn(&SplitTarget, usize) -> bool,
+    named: impl Fn(&SplitTarget) -> &Vec<String>,
+) -> Result<Vec<Option<usize>>, ExportError> {
+    for t in &spec.targets {
+        if let Some(missing) = named(t).iter().find(|id| !ids.contains(id)) {
+            return Err(ExportError::Invalid(format!(
+                "{}: no {kind} {missing:?} in the Project",
+                t.name
+            )));
+        }
+    }
+    ids.iter()
+        .enumerate()
+        .map(|(i, id)| {
+            let mut takers = spec
+                .targets
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| takes(t, i))
+                .map(|(ti, _)| ti);
+            match (takers.next(), takers.next()) {
+                (Some(a), Some(b)) => Err(ExportError::Invalid(format!(
+                    "{kind} {id} would go to both {} and {}",
+                    spec.targets[a].name, spec.targets[b].name
+                ))),
+                (Some(a), None) => Ok(Some(a)),
+                (None, _) => Ok(rest),
+            }
+        })
+        .collect()
+}
+
+/// A git bundle at `out` of `main` with the artifacts `drop` taken out of
+/// the library in one more commit. Returns that commit.
+fn pruned_bundle(
+    bare: &Path,
+    drop: &[&str],
+    instructions: Option<&str>,
+    target: &str,
+    out: &Path,
+) -> Result<String, ExportError> {
+    let work = tempfile::tempdir().map_err(io(bare))?;
+    let clone = work.path().join("repo");
+    let clone_s = clone.to_string_lossy().into_owned();
+    git(
+        bare,
+        &["clone", "--quiet", "--branch", "main", ".", &clone_s],
+    )?;
+    if !drop.is_empty() {
+        let mut rm = vec!["rm", "-r", "--quiet", "--"];
+        let paths: Vec<String> = drop.iter().map(|a| format!("library/{a}")).collect();
+        rm.extend(paths.iter().map(String::as_str));
+        git(&clone, &rm)?;
+    }
+    if let Some(text) = instructions {
+        let file = clone.join("instructions.md");
+        std::fs::write(&file, text).map_err(io(&file))?;
+        git(&clone, &["add", "instructions.md"])?;
+    }
+    let what = match (drop.len(), instructions.is_some()) {
+        (0, _) => "its own instructions".to_string(),
+        (n, false) => format!("leave {n} artifacts to other Projects"),
+        (n, true) => format!("its own instructions; leave {n} artifacts to other Projects"),
+    };
+    git(
+        &clone,
+        &[
+            "-c",
+            "user.name=Quark",
+            "-c",
+            "user.email=quark@localhost",
+            "commit",
+            "--quiet",
+            "--no-verify",
+            "--allow-empty",
+            "-m",
+            &format!("Split into {target}: {what}"),
+        ],
+    )?;
+    git(
+        &clone,
+        &["bundle", "create", &out.to_string_lossy(), "main"],
+    )?;
+    Ok(git(&clone, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+/// Packs the bundle at `root` as a gzipped tar at `out`, manifest first.
+pub fn pack(root: &Path, out: &Path) -> Result<(), ExportError> {
+    let file = std::fs::File::create(out).map_err(io(out))?;
+    let gz = flate2::write::GzEncoder::new(file, flate2::Compression::default());
+    let mut tar = tar::Builder::new(gz);
+    tar.follow_symlinks(false);
+    tar.append_path_with_name(root.join(MANIFEST), MANIFEST)
+        .map_err(io(root))?;
+    tar.append_dir_all(TARGETS_DIR, root.join(TARGETS_DIR))
+        .map_err(io(root))?;
+    tar.into_inner()
+        .and_then(|gz| gz.finish())
+        .and_then(|mut f| f.flush())
+        .map_err(io(out))
+}
+
+/// The Project's settings as `project.json` holds them.
+pub fn bundle_project(p: &Project) -> BundleProject {
+    BundleProject {
+        name: p.name.clone(),
+        goal: p.goal.clone(),
+        repos: p.repos.clone(),
+        agent_config: p.agent_config.clone(),
+        dispatch_preset: p.dispatch_preset,
+        delivery: p.delivery,
+        standing_approval: p.standing_approval,
+        merge_targets: p.merge_targets.clone(),
+        icon: p.icon.clone(),
+        icon_color: p.icon_color.clone(),
+    }
+}
+
+/// A directory name for a target: the name in lower case, with every run of
+/// other characters as one `-`.
+pub fn target_dir_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-');
+    if out.is_empty() {
+        "project".into()
+    } else {
+        out.chars().take(64).collect()
+    }
+}
+
+/// The Project's Beads issues and memories, as `bd export` writes them.
+/// A Project with no Beads database yet has none.
+async fn beads_lines(
+    src: &Sources<'_>,
+    project_id: &str,
+) -> Result<(Vec<Line>, Vec<Line>), ExportError> {
+    let raw = tempfile::NamedTempFile::new().map_err(io(src.home))?;
+    let text = match src
+        .beads
+        .export_jsonl(src.home, project_id, raw.path())
+        .await
+    {
+        Ok(()) => std::fs::read_to_string(raw.path()).map_err(io(raw.path()))?,
+        Err(BeadsError::Missing) => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let (mut issues, mut memories) = (Vec::new(), Vec::new());
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| ExportError::Jsonl(e.to_string()))?;
+        let line = Line {
+            raw: line.to_string(),
+            value,
+        };
+        if line.str_field("_type") == Some("memory") {
+            memories.push(line);
+        } else {
+            issues.push(line);
+        }
+    }
+    Ok((issues, memories))
+}
+
+fn git(repo: &Path, args: &[&str]) -> Result<String, ExportError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(args)
+        .output()
+        .map_err(io(repo))?;
+    if !out.status.success() {
+        return Err(ExportError::Git {
+            args: args.join(" "),
+            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        });
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// `main`'s commit, or `None` for a repo with no commits yet.
+fn rev_parse(bare: &Path) -> Result<Option<String>, ExportError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(bare)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "refs/heads/main^{commit}",
+        ])
+        .output()
+        .map_err(io(bare))?;
+    Ok(out
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()))
+}
+
+/// The library's artifacts as (id, slug): `library/<slug>/` on `main`.
+fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, ExportError> {
+    let found = crate::artifacts::scan(bare, project_id).map_err(|e| ExportError::Git {
+        args: "reading the library".into(),
+        stderr: e.to_string(),
+    })?;
+    Ok(found.into_iter().map(|(a, _)| (a.id, a.slug)).collect())
+}
+
+/// Copies the bare repo's `lfs/objects` tree to `to`, keeping its
+/// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied.
+fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
+    let from = bare.join("lfs").join("objects");
+    if !from.is_dir() {
+        return Ok(0);
+    }
+    let mut n = 0;
+    for path in files_under(&from)? {
+        let rel = path.strip_prefix(&from).expect("under lfs/objects");
+        let dest = to.join(rel);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent).map_err(io(parent))?;
+        }
+        std::fs::copy(&path, &dest).map_err(io(&path))?;
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// Every regular file under `dir`, sorted, symlinks skipped.
+fn files_under(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
+    let mut out = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).map_err(io(&d))? {
+            let entry = entry.map_err(io(&d))?;
+            let kind = entry.file_type().map_err(io(&entry.path()))?;
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if kind.is_file() {
+                out.push(entry.path());
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// SHA-256 of every file under `root`, by path relative to it with `/`.
+pub(crate) fn hash_tree(root: &Path) -> Result<BTreeMap<String, String>, ExportError> {
+    let mut out = BTreeMap::new();
+    for path in files_under(root)? {
+        let mut file = std::fs::File::open(&path).map_err(io(&path))?;
+        let mut hasher = Sha256::new();
+        std::io::copy(&mut file, &mut hasher).map_err(io(&path))?;
+        let rel = path
+            .strip_prefix(root)
+            .expect("under root")
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        out.insert(rel, hex(&hasher.finalize()));
+    }
+    Ok(out)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> Result<(), ExportError> {
+    let mut text = serde_json::to_string_pretty(value).expect("serializable");
+    text.push('\n');
+    std::fs::write(path, text).map_err(io(path))
+}
+
+fn write_jsonl<T: serde::Serialize>(path: &Path, rows: &[T]) -> Result<(), ExportError> {
+    let mut text = String::new();
+    for row in rows {
+        text.push_str(&serde_json::to_string(row).expect("serializable"));
+        text.push('\n');
+    }
+    std::fs::write(path, text).map_err(io(path))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn target_dir_names_are_plain() {
+        assert_eq!(target_dir_name("Tempo: Agent Access"), "tempo-agent-access");
+        assert_eq!(target_dir_name("  "), "project");
+        assert_eq!(target_dir_name("Lake/Writes 2"), "lake-writes-2");
+        assert_eq!(target_dir_name(&"x".repeat(100)).len(), 64);
+    }
+
+    #[test]
+    fn local_folders_and_host_bound_memories_are_spotted() {
+        assert!(local_path("/Users/me/src/api").is_some());
+        assert!(local_path("file:///srv/api").is_some());
+        assert!(local_path("git@github.com:acme/api.git").is_none());
+        assert!(local_path("https://github.com/acme/api.git").is_none());
+        assert_eq!(
+            host_bound("run ~/.cache/dev3/deploy"),
+            Some("a home folder path")
+        );
+        assert_eq!(host_bound("the key is in 1Password"), Some("1Password"));
+        assert_eq!(host_bound("branches are team/<name>/<topic>"), None);
+    }
+}

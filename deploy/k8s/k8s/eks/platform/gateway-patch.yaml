@@ -27,8 +27,6 @@ spec:
               value: EKS_PUBLIC_URL
             - name: GITHUB_APP_SECRET_ID
               $patch: delete
-            - name: PROMETHEUS_URL
-              $patch: delete
             - name: USERS_TABLE
               value: EKS_USERS_TABLE
             - name: REQUESTS_TABLE

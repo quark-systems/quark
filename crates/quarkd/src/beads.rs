@@ -171,9 +171,13 @@ pub async fn prime_memories(bd: &Path, home: &Path, project_id: &str) -> Option<
 /// The Project's Beads memories (key to text) for its workers, read from
 /// the Project's database whatever repo the worker is in: workers run with no
 /// `BEADS_DIR`, so a repo's own Beads database stays the repo's.
+///
+/// With a store, a team Project's memories also hold its program office's
+/// (the group's memory); the team's own win where both have a key.
 pub struct WorkerMemory {
     bd: PathBuf,
     home: PathBuf,
+    store: Option<std::sync::Arc<crate::store::Store>>,
 }
 
 impl WorkerMemory {
@@ -182,7 +186,24 @@ impl WorkerMemory {
         Self {
             bd: bd.unwrap_or_else(|| PathBuf::from("bd")),
             home,
+            store: None,
         }
+    }
+
+    /// Read the group's memory too, finding a Project's parent in `store`.
+    pub fn with_store(mut self, store: std::sync::Arc<crate::store::Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// The parent of `project`, when it has one and the store is known.
+    async fn parent(&self, project: &str) -> Option<String> {
+        let store = self.store.clone()?;
+        let id = project.to_string();
+        tokio::task::spawn_blocking(move || store.get_project(&id).ok()?.parent_id)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -192,11 +213,31 @@ impl quark_worker::ProjectMemory for WorkerMemory {
         &self,
         project: &quark_core::ProjectId,
     ) -> quark_core::Result<BTreeMap<String, String>> {
-        let dir = dir_of(&self.home, project.as_str());
+        let mut own = self.read(project.as_str()).await?;
+        if let Some(parent) = self.parent(project.as_str()).await {
+            match self.read(&parent).await {
+                Ok(group) => {
+                    for (k, v) in group {
+                        own.entry(k).or_insert(v);
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(project = %project, parent = %parent, error = %e, "the group's memories were not read")
+                }
+            }
+        }
+        Ok(own)
+    }
+}
+
+impl WorkerMemory {
+    /// One Project's own memories.
+    async fn read(&self, project: &str) -> quark_core::Result<BTreeMap<String, String>> {
+        let dir = dir_of(&self.home, project);
         if !dir.join(".beads").join("metadata.json").is_file() {
             return Ok(BTreeMap::new());
         }
-        let (key, value) = agent_env(&self.home, project.as_str());
+        let (key, value) = agent_env(&self.home, project);
         let mut cmd = Command::new(&self.bd);
         cmd.args(["memories", "--json"])
             .current_dir(&dir)
@@ -742,7 +783,8 @@ impl Beads {
     }
 
     async fn raw_issues(&self, dir: &Path) -> Result<Vec<BdIssue>, BeadsError> {
-        self.json(dir, &["list", "--all", "--limit", "0"]).await
+        self.json(dir, &["list", "--all", "--include-gates", "--limit", "0"])
+            .await
     }
 
     /// Every bead in the Project's database, highest priority first.
@@ -830,6 +872,37 @@ impl Beads {
                 }
             })
             .collect())
+    }
+
+    /// Every issue (with its labels, dependencies and comments) and every
+    /// memory, as `bd export --include-memories` writes them to `out`: one
+    /// JSON object per line, memories marked `"_type":"memory"`.
+    pub async fn export_jsonl(
+        &self,
+        home: &Path,
+        project_id: &str,
+        out: &Path,
+    ) -> Result<(), BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        let path = out.to_string_lossy();
+        self.bd(&dir, &["export", "--include-memories", "-o", &path], &[])
+            .await?;
+        Ok(())
+    }
+
+    /// Upserts the issues and memories in `file`, JSONL as
+    /// [`Beads::export_jsonl`] writes it, keeping their ids: what
+    /// `bd import` does.
+    pub async fn import_jsonl(
+        &self,
+        home: &Path,
+        project_id: &str,
+        file: &Path,
+    ) -> Result<(), BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        let path = file.to_string_lossy();
+        self.bd(&dir, &["import", &path], &[]).await?;
+        Ok(())
     }
 
     /// Stores `text` as a new memory and returns its key, unique among the
@@ -1010,6 +1083,55 @@ impl Beads {
         let dir = Self::ready_dir(home, project_id)?;
         self.bd(&dir, &["dep", "remove", id, to], &[]).await?;
         changed(store, project_id, Some(id.to_string()), "dep_remove");
+        Ok(())
+    }
+
+    /// Holds `blocks` out of the ready list with a gate titled `title`,
+    /// until [`Self::resolve_gate`]. Returns the gate's id.
+    pub async fn gate(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        blocks: &str,
+        title: &str,
+        reason: &str,
+    ) -> Result<String, BeadsError> {
+        valid_id(blocks)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        let (title, reason) = (format!("--title={title}"), format!("--reason={reason}"));
+        let out = self
+            .bd(
+                &dir,
+                &[
+                    "gate", "create", "--blocks", blocks, &title, &reason, "--json",
+                ],
+                &[],
+            )
+            .await?;
+        let id = serde_json::from_str::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| v.get("id").and_then(|i| i.as_str()).map(str::to_string))
+            .ok_or_else(|| BeadsError::Bd {
+                args: "gate create".into(),
+                message: "no gate id in its answer".into(),
+            })?;
+        changed(store, project_id, Some(blocks.to_string()), "dep_add");
+        Ok(id)
+    }
+
+    /// Resolves (closes) gate `id`, freeing the issue it held.
+    pub async fn resolve_gate(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["gate", "resolve", id], &[]).await?;
+        changed(store, project_id, Some(id.to_string()), "close");
         Ok(())
     }
 
@@ -1763,6 +1885,63 @@ mod tests {
         assert_eq!(m.len(), 1);
         assert_eq!(m["gates"], "Run the gates.");
         assert!(parse_memories(b"  \n").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_teams_workers_also_read_the_groups_memories() {
+        use quark_worker::ProjectMemory;
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::store::Store::open_in_memory().unwrap());
+        let project = |name: &str| {
+            store
+                .create_project(quark_systems::CreateProject {
+                    name: name.into(),
+                    goal: None,
+                    workspace_path: None,
+                    repos: vec![],
+                    agent_config: None,
+                    dispatch_preset: None,
+                    delivery: None,
+                })
+                .unwrap()
+                .id
+        };
+        let (office, team) = (project("Tempo"), project("Engine"));
+        store.set_project_parent(&team, Some(&office)).unwrap();
+        let bd = home.path().join("bd");
+        std::fs::write(
+            &bd,
+            format!(
+                "#!/bin/sh\ncase \"$BEADS_DIR\" in\n\
+                 */{team}/.beads) echo '{{\"gates\": \"Team gates.\", \"engine\": \"Ours.\"}}';;\n\
+                 */{office}/.beads) echo '{{\"gates\": \"Office gates.\", \"push\": \"SSH only.\"}}';;\n\
+                 *) exit 2;;\nesac\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for id in [&office, &team] {
+            let b = beads_dir(home.path(), id);
+            std::fs::create_dir_all(&b).unwrap();
+            std::fs::write(b.join("metadata.json"), "{}").unwrap();
+        }
+        let memory = WorkerMemory::new(Some(bd), home.path().to_path_buf()).with_store(store);
+        let m = memory
+            .memories(&quark_core::ProjectId::from(team.as_str()))
+            .await
+            .unwrap();
+        // The team's own win; the group's fill in the rest.
+        assert_eq!(m["gates"], "Team gates.");
+        assert_eq!(m["engine"], "Ours.");
+        assert_eq!(m["push"], "SSH only.");
+        // The office reads only its own.
+        let o = memory
+            .memories(&quark_core::ProjectId::from(office.as_str()))
+            .await
+            .unwrap();
+        assert_eq!(o.len(), 2);
+        assert_eq!(o["gates"], "Office gates.");
     }
 
     #[tokio::test]

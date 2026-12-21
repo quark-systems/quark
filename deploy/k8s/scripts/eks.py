@@ -104,6 +104,8 @@ _spec.loader.exec_module(kind)  # shared helpers: source hashes, Quark source st
 KARPENTER_VERSION = "1.15.3"  # supports Kubernetes 1.37 (karpenter.sh compatibility matrix)
 LBC_VERSION = "3.6.3"  # = edge.just
 ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
+KPS_CHART_VERSION = "93.6.0"  # kube-prometheus-stack, = monitoring.just
+MONITORING = ROOT / "k8s/platform/monitoring"
 POLICY_CONTROLLER_CHART = "0.10.8"  # sigstore/helm-charts policy-controller (app 0.13.1)
 ACTORS_PER_WORKER = 7  # 112 GiB over 6 GiB cores and 24 GiB worker hosts, about 15 GiB each (workerpool.yaml)
 CLUSTER_TEMPLATES = (
@@ -293,6 +295,23 @@ def karpenter(inst: Instance) -> None:
         },
     )
     apply_docs(inst, [d for d in yaml.safe_load_all(text) if d])
+
+
+def monitoring(inst: Instance) -> None:
+    """Prometheus, kube-state-metrics and node-exporter (kube-prometheus-stack, k8s/platform/monitoring), as
+    `just monitoring` installs them: the numbers behind Quark Cloud's fleet view (nodes' CPU, memory and disk) and
+    the gateway's resources page. In-cluster only; its NetworkPolicy lets only Grafana and the gateway query it."""
+    kc = inst.kc
+    run(kc("apply", "-f", str(MONITORING / "storageclass.yaml")))
+    run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "kube-prometheus-stack",
+         "kube-prometheus-stack", "--repo", "https://prometheus-community.github.io/helm-charts",
+         "--version", KPS_CHART_VERSION, "-n", "monitoring", "--create-namespace",
+         "-f", str(MONITORING / "values.yaml"), "--wait", "--timeout", "10m"])  # fmt: skip
+    run(kc("apply", "-f", str(MONITORING / "podmonitors.yaml")))
+    # Scrape targets are anywhere in this deployment's VPC, not quark8s's.
+    policy = (ROOT / "k8s/platform/network-policy/monitoring.yaml").read_text()
+    policy = policy.replace("cidr: 10.42.0.0/16", f"cidr: {inst.out()['vpc_cidr']}")
+    apply_docs(inst, [d for d in yaml.safe_load_all(policy) if d])
 
 
 def edge(inst: Instance) -> None:
@@ -593,6 +612,9 @@ def image_policy(inst: Instance) -> None:
     run(["helm", "--kube-context", inst.cluster, "upgrade", "--install", "policy-controller", "policy-controller",
          "--repo", "https://sigstore.github.io/helm-charts", "--version", POLICY_CONTROLLER_CHART,
          "-n", "cosign-system", "--create-namespace", "--wait",
+         # The controller adds its own term to its webhooks' namespaceSelector, which then belongs to it: without this
+         # every upgrade after the first install stops on that conflict. It puts the term back by itself.
+         "--force-conflicts",
          # Pods whose images no policy names (other platform pods in the labelled namespaces) are only warned about.
          "--set-string", "webhook.configData.no-match-policy=warn"])  # fmt: skip
     registry = inst.out()["ecr_registry"]
@@ -780,6 +802,7 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     sidecar = agent_sidecar_settings(inst)
     pinned = images(inst, hotfix)
     image_policy(inst)
+    monitoring(inst)  # the gateway's PROMETHEUS_URL
     rel = release(inst, pinned, hotfix)
     app = json.loads(sm_get(inst, f"{inst.cluster}/quark-cloud/github-app") or "null") or sys.exit(
         "no GitHub App yet: run `github-app` first"
@@ -989,7 +1012,7 @@ def main() -> int:
     )
     sub = p.add_subparsers(dest="cmd", required=True)
     for name in ("state-bucket", "init", "plan", "apply", "kubeconfig", "karpenter", "edge", "substrate", "cloud-db",
-                 "images", "image-policy", "deploy", "up"):  # fmt: skip
+                 "images", "image-policy", "monitoring", "deploy", "up"):  # fmt: skip
         sp = sub.add_parser(name)
         if name in ("images", "deploy", "up"):
             sp.add_argument("--hotfix", action="store_true", help="deploy a commit that isn't on origin/main")
@@ -1004,7 +1027,7 @@ def main() -> int:
     commands = {
         "state-bucket": state_bucket, "init": tf_init, "plan": tf_plan, "apply": tf_apply, "kubeconfig": kubeconfig,
         "karpenter": karpenter, "edge": edge, "substrate": substrate, "cloud-db": cloud_db,
-        "images": lambda i: console.print(images(i, a.hotfix)), "image-policy": image_policy,
+        "images": lambda i: console.print(images(i, a.hotfix)), "image-policy": image_policy, "monitoring": monitoring,
         "deploy": lambda i: deploy(i, a.hotfix), "up": lambda i: up(i, a.hotfix),
     }  # fmt: skip
     if a.cmd == "github-app":

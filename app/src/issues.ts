@@ -13,11 +13,12 @@ export const CHIPS: { id: IssueChip; label: string }[] = [
 
 /** A decision waits on a person, not a worker, so it is never ready work. */
 export const isDecision = (i: { issue_type: string }) => i.issue_type === "decision";
-/** A gate holds a decision until a person answers it; it is never work either. */
+/** A gate holds an issue until a person answers a decision or another project's issue closes; it is never work, and no chip lists it. */
 export const isGate = (i: { issue_type: string }) => i.issue_type === "gate";
 
 /** Whether `i` belongs under a chip. Closed issues are only under Closed. */
 export function inChip(i: Issue, chip: IssueChip): boolean {
+  if (isGate(i)) return false;
   if (chip === "closed") return i.status === "closed";
   if (i.status === "closed") return false;
   if (chip === "in_progress") return i.status === "in_progress";
@@ -52,7 +53,9 @@ export function statusLabel(s: string): string {
 /** The row's second line: type, where it stands, who works on it, the GitHub issue it mirrors. */
 export function issueMeta(i: Issue, known: Record<string, Issue>): string {
   const waiting = i.blocked_by.filter((b) => known[b]?.status !== "closed");
-  const where = i.status === "closed" ? "closed" : i.blocked ? `blocked by ${waiting.map((b) => beadLabel(b, known)).join(", ")}`
+  // A gate stands for an issue in another Project: name that issue (its title is "Waits for <Project>: <id> <title>").
+  const label = (b: string) => (known[b] && isGate(known[b]) ? known[b].title.replace(/^Waits for /, "") : beadLabel(b, known));
+  const where = i.status === "closed" ? "closed" : i.blocked ? `blocked by ${waiting.map(label).join(", ")}`
     : i.ready && i.status === "open" ? (isDecision(i) ? "waiting on you" : "ready") : statusLabel(i.status);
   const gh = githubNumber(i.external_ref);
   return [i.issue_type, where, i.assignee, gh && `GitHub ${gh}`].filter(Boolean).join(" · ");

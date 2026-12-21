@@ -38,6 +38,11 @@ Images come from CI, not from the machine running `eks.py`: it deploys the signe
 `.github/workflows/images.yml` published for the checked-out commit, and the cluster refuses unsigned Quark pods
 (docs/images-supply-chain.md). The machine needs `cosign` 3.x and `crane`, not a Docker build.
 
+`eks.py deploy` also installs monitoring (kube-prometheus-stack from `k8s/platform/monitoring`, in namespace
+`monitoring`, a 50 GiB gp3 volume on the system nodes): the gateway reads it for the instance admin's fleet view
+(nodes' CPU, memory and disk). `eks.py monitoring` runs that step alone. In-cluster only; reach Grafana with a
+port-forward.
+
 After the first apply, delegate `platform_hostname` from the parent domain by adding the
 `route53_name_servers` output as NS records at your DNS provider; the ACM certificates
 validate once that resolves.
@@ -85,5 +90,6 @@ Settings › Connections. `scripts/eks.py deploy` passes both to Quark Cloud; no
 
 Who may sign in: `quark_cloud_sign_in = "open"` (the default) lets any GitHub account in. `"allowlist"` lets in only
 the deployment admins in `quark_cloud_admins` (comma-separated numeric GitHub user ids), the people they add on the
-console's Sign-in page, and anyone with a pending org invitation. Removing someone ends their sign-ins. Changing either
-needs only `scripts/eks.py deploy`.
+console's Access page, and anyone with a pending org invitation. Removing someone ends their sign-ins. The rule only
+seeds the first start: after that an instance admin switches it on the Access page, with no deploy. Changing the
+admins needs only `scripts/eks.py deploy`.

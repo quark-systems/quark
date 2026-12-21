@@ -54,6 +54,11 @@ pub struct Project {
     /// Absent means the app's default.
     #[serde(default)]
     pub icon_color: Option<String>,
+    /// The Project this one belongs to, such as a program office over team
+    /// Projects. A child reads its parent's plan, decisions and group
+    /// memory, and raises cross-team decisions there. One level only.
+    #[serde(default)]
+    pub parent_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
 }

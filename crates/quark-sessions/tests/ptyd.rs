@@ -3,7 +3,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{read_exit, read_until, short_dir, spec};
@@ -178,14 +178,31 @@ async fn a_new_build_gets_a_fresh_supervisor_and_the_old_one_drains() {
     let new_bin = dir.path().join("new-ptyd");
     std::fs::copy(PTYD, &old_bin).unwrap();
     std::fs::copy(PTYD, &new_bin).unwrap();
+    // Another test's spawn can fork while a copy is still open for writing;
+    // until that child execs it holds the copy's write descriptor, and
+    // starting the copy meanwhile fails with ETXTBSY ("Text file busy").
+    let start = |bin: PathBuf| {
+        let run = run.clone();
+        async move {
+            for _ in 0..50 {
+                match PtyPool::start(&run, &bin, &[]).await {
+                    Err(e) if e.to_string().contains("Text file busy") => {
+                        tokio::time::sleep(std::time::Duration::from_millis(20)).await
+                    }
+                    r => return r.unwrap(),
+                }
+            }
+            panic!("{} stayed busy", bin.display())
+        }
+    };
 
-    let before = PtyPool::start(&run, &old_bin, &[]).await.unwrap();
+    let before = start(old_bin.clone()).await;
     let old_pid = before.current().pid().await.unwrap();
     let worker = before.create(&spec("w", &["/bin/sh"])).await.unwrap();
     drop(before);
 
     // The same build again: reused, nothing moved aside.
-    let same = PtyPool::start(&run, &old_bin, &[]).await.unwrap();
+    let same = start(old_bin.clone()).await;
     assert_eq!(same.current().pid().await.unwrap(), old_pid);
     assert!(same.old_pids().is_empty());
     drop(same);
@@ -251,7 +268,7 @@ async fn a_new_build_gets_a_fresh_supervisor_and_the_old_one_drains() {
     assert!(after.list().await.unwrap().iter().any(|s| s.id == fresh.id));
 
     // A later quarkd of the new build finds nothing to move aside.
-    let later = PtyPool::start(&run, &new_bin, &[]).await.unwrap();
+    let later = start(new_bin.clone()).await;
     assert_eq!(later.current().pid().await.unwrap(), new_pid);
     assert!(later.old_pids().is_empty());
 }

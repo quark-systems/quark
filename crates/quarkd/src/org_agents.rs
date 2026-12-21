@@ -16,7 +16,9 @@ use quark_systems::CreateAccount;
 
 use crate::accounts::Accounts;
 
-/// The label of an account this module keeps; others are never touched.
+/// The label an account this module keeps is stored under; others are never
+/// touched. It is listed by its agent ("IBM Bob · your org") instead, and
+/// its `source` is `org`.
 pub const LABEL: &str = "Provided by your org";
 
 /// What the harness sends in place of the key. The Quark Cluster's edge
@@ -25,7 +27,7 @@ pub const PLACEHOLDER: &str = "quark-org-agent-key-added-at-egress";
 
 /// Whether `a` is an account this module keeps for the org's agent.
 pub fn provided(a: &quark_systems::Account) -> bool {
-    a.label == LABEL && a.api_key && !a.default
+    a.source == Some(quark_systems::AccountSource::Org) && a.api_key && !a.default
 }
 
 /// The harness that uses an org agent of `kind`, for the kinds Quark Cloud

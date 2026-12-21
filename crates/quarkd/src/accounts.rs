@@ -34,9 +34,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use quark_dispatch::local::LocalReading;
 use quark_systems::{
-    Account, AccountAvailability, AccountChange, AccountChanged, AccountQuota, AccountSource,
-    AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState, QuotaWindow,
-    UpdateAccount,
+    Account, AccountAvailability, AccountChange, AccountChanged, AccountOwner, AccountQuota,
+    AccountSource, AgentConfig, AuthState, CreateAccount, EventType, ProviderQuota, QuotaState,
+    QuotaWindow, UpdateAccount,
 };
 use serde::Deserialize;
 use time::format_description::well_known::Rfc3339;
@@ -291,6 +291,9 @@ pub struct Accounts {
     /// A data plane's core: no one logs in here, so harnesses' own logins
     /// are not accounts (only a kept key makes one).
     on_core: bool,
+    /// quarkd's home, where placeholder logins are written
+    /// ([`crate::person_agents`]); `$QUARK_HOME` or `~/.quark` when unset.
+    home: Option<PathBuf>,
 }
 
 impl Accounts {
@@ -310,7 +313,21 @@ impl Accounts {
             forwarded,
             lease_lock: tokio::sync::Mutex::new(()),
             on_core: false,
+            home: None,
         }
+    }
+
+    /// quarkd's home directory.
+    pub fn with_home(mut self, home: &Path) -> Self {
+        self.home = Some(home.to_path_buf());
+        self
+    }
+
+    /// quarkd's home directory.
+    pub fn home(&self) -> PathBuf {
+        self.home
+            .clone()
+            .unwrap_or_else(crate::config::default_home)
     }
 
     /// Keep key accounts' keys in `secrets` instead of the Keychain.
@@ -520,6 +537,19 @@ impl Accounts {
                     id: default_id,
                     harness: h.id().into(),
                     label: "Default".into(),
+                    identity: (!keyed)
+                        .then(|| h.default_config_dir(env))
+                        .flatten()
+                        .and_then(|d| {
+                            // Without a moved directory, Claude Code keeps its
+                            // settings beside it, in the home folder.
+                            let home = d.parent().zip(d.file_name()).map(|(p, n)| {
+                                let mut n = n.to_os_string();
+                                n.push(".json");
+                                p.join(n)
+                            });
+                            crate::login_identity::of_login(h.id(), &d, home.as_deref())
+                        }),
                     config_dir: h.default_config_dir(env).map(|d| d.display().to_string()),
                     api_key: keyed,
                     team_id: None,
@@ -551,6 +581,16 @@ impl Accounts {
                             .iter()
                             .all(|(v, _)| self.forwarded.contains(&v.as_str())),
                     )
+                } else if crate::person_agents::is_kiro_sso_dir(Path::new(&r.config_dir)) {
+                    (
+                        Some(r.config_dir.clone()),
+                        quark_systems::HarnessAuth {
+                            state: AuthState::Configured,
+                            detail: "signs in with its owner's Builder ID".into(),
+                        },
+                        self.forwarded
+                            .contains(&crate::person_agents::KIRO_LOGIN_ENV),
+                    )
                 } else {
                     let account = harness::Account {
                         config_dir: Some(PathBuf::from(&r.config_dir)),
@@ -562,13 +602,21 @@ impl Accounts {
                     )
                 };
                 let (enabled, availability, removing) = standing(&states, &leases, &r.id);
+                let owner = owners.get(&r.id).cloned();
+                let identity = config_dir
+                    .as_deref()
+                    .and_then(|d| crate::login_identity::of_login(h.id(), Path::new(d), None));
+                let kept_by = kept_by(&r.label);
                 out.push(Account {
                     enabled,
                     availability,
                     removing,
                     id: r.id.clone(),
                     harness: r.harness.clone(),
-                    label: r.label.clone(),
+                    label: kept_by.map_or_else(
+                        || r.label.clone(),
+                        |by| kept_label(by, h.name(), owner.as_ref()),
+                    ),
                     config_dir,
                     api_key: keyed,
                     team_id: r.team_id.clone(),
@@ -581,13 +629,10 @@ impl Accounts {
                     created_at: Some(r.created_at.clone()),
                     host_token: host_token(&r.id),
                     token: r.is_token(),
-                    owner: owners.get(&r.id).cloned(),
-                    source: (self.on_core && (keyed || r.is_token())).then(|| {
-                        if r.label == crate::person_agents::LABEL {
-                            AccountSource::Account
-                        } else {
-                            AccountSource::Runtime
-                        }
+                    identity,
+                    owner,
+                    source: kept_by.or_else(|| {
+                        (self.on_core && (keyed || r.is_token())).then_some(AccountSource::Runtime)
                     }),
                 });
             }
@@ -638,7 +683,12 @@ impl Accounts {
         if let Some(token) = input.token.as_deref() {
             return self.create_token(h.as_ref(), token, &input).await;
         }
-        if h.account_env().is_none() {
+        // Kiro's placeholder Builder ID login has a directory of its own,
+        // though Kiro reads its one login from the home folder
+        // ([`crate::person_agents::KIRO_LOGIN_ENV`]).
+        let kiro_login = h.id() == "kiro"
+            && crate::person_agents::is_kiro_sso_dir(Path::new(input.config_dir.trim()));
+        if h.account_env().is_none() && !kiro_login {
             return Err(AccountError::Invalid(match h.key_env() {
                 Some(_) => format!(
                     "{} accounts beyond the default are API keys: give api_key, not config_dir",
@@ -877,6 +927,11 @@ impl Accounts {
             Some(_) if account.default => {
                 return Err(AccountError::Invalid(
                     "a default account's label cannot change".into(),
+                ))
+            }
+            Some(_) if account.source.is_some_and(|s| s != AccountSource::Runtime) => {
+                return Err(AccountError::Invalid(
+                    "a sign-in kept with your Quark Cloud account or your org is named for its agent and owner; its label cannot change".into(),
                 ))
             }
             Some(l) => Some(label(l.trim())?),
@@ -1249,6 +1304,18 @@ impl Accounts {
             .collect())
     }
 
+    /// The environment a launch under account `id` starts with, as a lease
+    /// of it gives.
+    pub async fn env_for(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let a = self.get(id).await?;
+        let h = self
+            .harnesses
+            .get(&a.harness)
+            .ok_or(AccountError::NotFound)?
+            .clone();
+        Ok(env_of(h.as_ref(), &a))
+    }
+
     /// The account a task's worker moves to after its own reported a rate
     /// limit: the least busy ready account of `harness` in `pool`, or, with
     /// no pool named, in any pool the task's account is in. The task's own
@@ -1352,10 +1419,17 @@ impl Accounts {
             (dir, _) => dir.clone(),
         };
         let quota = if account.token {
-            AccountQuota::empty(
-                QuotaState::Unsupported,
-                Some("a token account's quota is not read yet".into()),
-            )
+            match self.kept_secret(&account).await {
+                Ok(Some(token)) => match self.quota.read_key(provider, &token).await {
+                    Ok(json) => parse_quota(provider, &json),
+                    Err(detail) => AccountQuota::empty(QuotaState::Unsupported, Some(detail)),
+                },
+                Ok(None) => AccountQuota::empty(
+                    QuotaState::Error,
+                    Some("no token is kept for the account".into()),
+                ),
+                Err(e) => AccountQuota::empty(QuotaState::Error, Some(e.to_string())),
+            }
         } else if account.api_key {
             match self.secrets.get(&key_service(&account.id)).await {
                 Ok(key) => match self.quota.read_key(provider, &key).await {
@@ -1438,6 +1512,35 @@ fn env_of(h: &dyn Harness, a: &Account) -> Vec<(String, String)> {
     .into_iter()
     .filter(|_| !a.default || a.api_key)
     .collect();
+    // Codex's placeholder ChatGPT login goes along for a worker host, whose
+    // own directory the launch doesn't use.
+    if let Some(login) = a
+        .config_dir
+        .as_deref()
+        .map(Path::new)
+        .filter(|d| !a.default && crate::person_agents::is_chatgpt_dir(d))
+        .and_then(|d| std::fs::read(d.join("auth.json")).ok())
+    {
+        use base64::Engine as _;
+        env.push((
+            crate::person_agents::CODEX_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login),
+        ));
+    }
+    // So does Kiro's, which every launch writes into Kiro's store.
+    if let Some(login) = a
+        .config_dir
+        .as_deref()
+        .map(Path::new)
+        .filter(|d| !a.default && crate::person_agents::is_kiro_sso_dir(d))
+        .and_then(|d| std::fs::read(d.join("login.json")).ok())
+    {
+        use base64::Engine as _;
+        env.push((
+            crate::person_agents::KIRO_LOGIN_ENV.to_string(),
+            base64::engine::general_purpose::STANDARD.encode(login),
+        ));
+    }
     if let (Some(var), Some(_)) = (h.host_token_env(), &a.host_token) {
         let service = credentials::service(credentials::ACCOUNT, &a.id, credentials::HOST_TOKEN);
         // A token account signs in with it here too: it has no directory.
@@ -1651,6 +1754,48 @@ fn config_dir(raw: &str) -> Result<String> {
         ));
     }
     Ok(dir.to_string())
+}
+
+/// Where a sign-in Quark keeps on a Quark Cluster for someone else is
+/// kept, told by the label it was stored under: the person's account
+/// ([`crate::person_agents`]) or the org ([`crate::org_agents`]). `None`
+/// for any other account.
+fn kept_by(stored: &str) -> Option<AccountSource> {
+    if stored == crate::person_agents::LABEL {
+        Some(AccountSource::Account)
+    } else if stored == crate::org_agents::LABEL {
+        Some(AccountSource::Org)
+    } else {
+        None
+    }
+}
+
+/// How a message names `a`: the agent and who it signs in as for a
+/// harness's own login ("Claude Code · dana@example.com"), an added
+/// account's label with its login's identity, or the label alone.
+pub fn display_name(a: &Account) -> String {
+    let agent = quark_harness::builtin()
+        .iter()
+        .find(|m| m.id == a.harness)
+        .map_or(a.harness.as_str(), |m| m.name.as_str());
+    match (a.default, a.identity.as_deref()) {
+        (true, Some(who)) => format!("{agent} · {who}"),
+        (true, None) => format!("{agent}'s own sign-in"),
+        (false, Some(who)) if !a.label.contains(who) => format!("{} ({who})", a.label),
+        (false, _) => a.label.clone(),
+    }
+}
+
+/// The name such a sign-in is shown by: its agent and whose it is, e.g.
+/// "Claude Code · Dana" or "IBM Bob · your org", so a quota or health
+/// message names the sign-in it is about.
+pub fn kept_label(by: AccountSource, agent: &str, owner: Option<&AccountOwner>) -> String {
+    let whose = match (by, owner) {
+        (AccountSource::Org, _) => "your org".to_string(),
+        (_, Some(o)) if !o.name.trim().is_empty() => o.name.trim().to_string(),
+        _ => "your Quark Cloud account".to_string(),
+    };
+    format!("{agent} · {whose}")
 }
 
 fn label(l: &str) -> Result<String> {
@@ -1922,6 +2067,34 @@ fn provider_quota(provider: &str, p: ProviderReport) -> AccountQuota {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named(harness: &str, label: &str, default: bool, identity: Option<&str>) -> String {
+        let a: Account = serde_json::from_value(serde_json::json!({
+            "id": "acc_1", "harness": harness, "label": label, "config_dir": null,
+            "default": default, "pools": [], "health": {"state": "configured", "detail": ""},
+            "quota": {"state": "pending", "remaining_percent": null, "plan": null, "windows": [], "detail": null, "checked_at": null}, "active_tasks": 0, "launchable": true,
+            "created_at": null, "identity": identity,
+        }))
+        .unwrap();
+        display_name(&a)
+    }
+
+    #[test]
+    fn messages_name_the_agent_and_who_it_signs_in_as() {
+        assert_eq!(
+            named("claude-code", "Default", true, Some("dana@example.com")),
+            "Claude Code · dana@example.com"
+        );
+        assert_eq!(
+            named("claude-code", "Default", true, None),
+            "Claude Code's own sign-in"
+        );
+        assert_eq!(
+            named("codex", "Work", false, Some("dev@example.com")),
+            "Work (dev@example.com)"
+        );
+        assert_eq!(named("kiro", "Kiro · Dana", false, None), "Kiro · Dana");
+    }
 
     const CODEX: &str = r#"{"schemaVersion":5,"providers":[{"provider":"codex","plan":"plus",
         "windows":[{"id":"five_hour","label":"session","kind":"session","resetsAt":"2026-10-03T02:22:10.000Z","percentRemaining":80},

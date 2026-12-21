@@ -2,6 +2,7 @@
 
 import { enc, req } from "./client";
 import { AgentConfig, DeliveryPolicy } from "./projects";
+import type { NewSecret, ProjectSecret, ProjectSecrets } from "../secrets";
 
 export interface GateCheck { name: string; run: string; timeout_s?: number | null }
 export interface GateJourneys { start: string; url: string; dir?: string | null }
@@ -42,6 +43,13 @@ export const settingsApi = {
     req<ProjectSettings>("PATCH", `/v1/projects/${enc(projectId)}/settings`, u),
   /** Only on Quark Cloud: elsewhere the route is missing. */
   projectCloudAccount: (projectId: string) => req<ProjectCloudAccount>("GET", `/v1/projects/${enc(projectId)}/cloud-account`),
+  /** The project's custom secrets and its org's rules for them. */
+  projectSecrets: (projectId: string) => req<ProjectSecrets>("GET", `/v1/projects/${enc(projectId)}/secrets`),
+  /** Refused with `clash`, `not_allowed`, `value_mode_not_allowed` or `host_not_allowed` (422). Without `value` on a PUT, the saved value stays. */
+  setProjectSecret: (projectId: string, s: NewSecret, id?: string) =>
+    id ? req<ProjectSecret>("PUT", `/v1/projects/${enc(projectId)}/secrets/${enc(id)}`, s)
+      : req<ProjectSecret>("POST", `/v1/projects/${enc(projectId)}/secrets`, s),
+  removeProjectSecret: (projectId: string, id: string) => req<void>("DELETE", `/v1/projects/${enc(projectId)}/secrets/${enc(id)}`),
   /** Refused with `not_allowed` (422) for an account the project's owner may not use. */
   setProjectCloudAccount: (projectId: string, account: string | null, region: string | null = null) =>
     req<ProjectCloudAccount>("PUT", `/v1/projects/${enc(projectId)}/cloud-account`, { account, region }),

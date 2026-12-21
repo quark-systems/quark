@@ -63,9 +63,18 @@ pub fn router(app: Arc<App>) -> Router {
         // A signed-in person (session token).
         .route("/v1/me", get(me))
         .route("/v1/sign-in", get(sign_in_list))
+        .route("/v1/sign-in/rule", put(sign_in_rule))
         .route("/v1/sign-in/people", post(sign_in_add))
         .route("/v1/sign-in/people/{github_id}", delete(sign_in_remove))
         .route("/v1/releases", get(crate::releases::list))
+        // The instance admin's fleet view (deployment admins).
+        .route("/v1/instance/fleet", get(crate::instance::fleet))
+        .route("/v1/instance/alarms", get(crate::instance::alarms_now))
+        .route("/v1/instance/history", get(crate::instance::history))
+        .route(
+            "/v1/instance/alarms/{id}/snooze",
+            put(crate::instance::snooze).delete(crate::instance::snooze),
+        )
         .route("/v1/me/identities", get(my_identities))
         .route("/v1/me/sessions", get(my_sessions))
         .route("/v1/me/sessions/{id}", delete(end_my_session))
@@ -73,6 +82,13 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/me/agents/{kind}",
             put(set_my_agent).delete(remove_my_agent),
+        )
+        .route("/v1/me/agents/kiro/sso", post(start_my_kiro_sso))
+        .route("/v1/me/agents/kiro/sso/finish", post(finish_my_kiro_sso))
+        .route("/v1/me/agents/codex/chatgpt", post(start_my_chatgpt))
+        .route(
+            "/v1/me/agents/codex/chatgpt/finish",
+            post(finish_my_chatgpt),
         )
         .route("/v1/orgs", post(create_org))
         .route("/v1/invitations/accept", post(accept_invitation))
@@ -158,6 +174,18 @@ pub fn router(app: Arc<App>) -> Router {
         .route(
             "/v1/orgs/{org}/cloud-accounts/{id}/check",
             post(crate::cloud_accounts::check),
+        )
+        .route(
+            "/v1/orgs/{org}/secret-policy",
+            get(crate::secrets::get_policy).put(crate::secrets::set_policy),
+        )
+        .route(
+            "/v1/data-planes/{dp}/secret-policy",
+            get(crate::secrets::core_policy),
+        )
+        .route(
+            "/v1/data-planes/{dp}/projects/{project}/secrets/{id}",
+            put(crate::secrets::core_put_secret).delete(crate::secrets::core_remove_secret),
         )
         .route("/v1/me/cloud-accounts", get(crate::cloud_accounts::mine))
         .route(
@@ -361,7 +389,14 @@ async fn jwks(State(app): St) -> Json<Jwks> {
 
 #[derive(Deserialize)]
 struct StartQuery {
-    redirect_uri: String,
+    #[serde(default)]
+    redirect_uri: Option<String>,
+    /// Instead of `redirect_uri`: the app's loopback port, for
+    /// `http://127.0.0.1:<port>/signed-in`. A URL with a loopback address in
+    /// the query trips AWS WAF's common rule set (403) in front of a Quark
+    /// Cloud deployed behind it, so the desktop app sends only the port.
+    #[serde(default)]
+    redirect_port: Option<u16>,
     code_challenge: String,
     #[serde(default)]
     code_challenge_method: Option<String>,
@@ -414,7 +449,16 @@ async fn auth_start(
             "sign-in is not set up on this control plane yet",
         ));
     }
-    if !redirect_allowed(&q.redirect_uri) {
+    let redirect_uri = match (q.redirect_port, q.redirect_uri) {
+        (Some(port), None) if port != 0 => format!("http://127.0.0.1:{port}/signed-in"),
+        (None, Some(uri)) => uri,
+        _ => {
+            return Err(ApiError::bad(
+                "give either redirect_uri or a non-zero redirect_port",
+            ))
+        }
+    };
+    if !redirect_allowed(&redirect_uri) {
         return Err(ApiError::bad("redirect_uri must be loopback or quark://"));
     }
     if q.code_challenge_method.as_deref().unwrap_or("S256") != "S256"
@@ -425,7 +469,7 @@ async fn auth_start(
     Ok(Redirect::to(
         &begin_login(
             &app,
-            &q.redirect_uri,
+            &redirect_uri,
             q.state,
             &q.code_challenge,
             q.device.as_deref().unwrap_or("unknown device"),
@@ -791,13 +835,13 @@ async fn me(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Va
     let orgs = app.db.orgs_of(&who.sub).await?;
     let deployment_admin = crate::sign_in::is_admin(&app, &who.sub).await?;
     Ok(Json(
-        json!({"user": user, "orgs": orgs, "deployment_admin": deployment_admin, "sign_in": app.sign_in.mode()}),
+        json!({"user": user, "orgs": orgs, "deployment_admin": deployment_admin, "sign_in": crate::sign_in::mode(&app).await?}),
     ))
 }
 
 // ---- who may sign in (deployment admins) ----------------------------------
 
-async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
+pub(crate) async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<Claims> {
     let who = session(app, headers)?;
     if !crate::sign_in::is_admin(app, &who.sub).await? {
         return Err(ApiError::forbidden());
@@ -809,10 +853,34 @@ async fn require_deployment_admin(app: &App, headers: &HeaderMap) -> ApiResult<C
 async fn sign_in_list(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_json::Value>> {
     require_deployment_admin(&app, &headers).await?;
     Ok(Json(json!({
-        "mode": app.sign_in.mode(),
+        "mode": crate::sign_in::mode(&app).await?,
         "admins": app.sign_in.admins,
         "people": app.db.sign_in_allowlist().await?,
     })))
+}
+
+#[derive(Deserialize)]
+struct SignInRule {
+    mode: String,
+}
+
+/// Changes who may sign in, at once and with no redeploy: `open` (anyone
+/// with a GitHub account) or `allowlist`. People already signed in keep
+/// their access only while the rule lets them in.
+async fn sign_in_rule(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<SignInRule>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let mode = match r.mode.as_str() {
+        "open" | "allowlist" => r.mode.as_str(),
+        _ => return Err(ApiError::bad("mode is open or allowlist")),
+    };
+    app.db
+        .set_instance_setting(crate::sign_in::RULE, mode, &who.sub)
+        .await?;
+    Ok(Json(json!({ "mode": mode })))
 }
 
 #[derive(Deserialize)]
@@ -1872,6 +1940,19 @@ async fn heartbeat(
             ));
         }
     }
+    if let Some(qs) = &b.sign_in_quota {
+        if qs.len() > 10
+            || !qs.iter().all(|q| {
+                PERSON_AGENT_KINDS.contains(&q.kind.as_str())
+                    && q.quota.is_object()
+                    && q.quota.to_string().len() <= 8 * 1024
+            })
+        {
+            return Err(ApiError::bad(
+                "sign_in_quota: each a sign-in kind and a quota reading of at most 8 KB",
+            ));
+        }
+    }
     if let Some(ps) = &b.projects {
         let fits = |v: &str, n: usize| !v.is_empty() && v.len() <= n;
         if ps.len() > 1000
@@ -2068,6 +2149,9 @@ async fn agent_policies(
     for (kind, user, at) in app.db.org_person_agents(&org).await? {
         let (harness, method) = match kind.as_str() {
             "claude" => ("claude-code", "subscription"),
+            "claude:api_key" => ("claude-code", "api_key"),
+            "codex:chatgpt" => ("codex", "subscription"),
+            "kiro:sso" => ("kiro", "subscription"),
             other => (other, "api_key"),
         };
         let entry = connections
@@ -2255,6 +2339,10 @@ async fn org_agents(
 #[derive(Deserialize)]
 struct OrgAgentRequest {
     key: String,
+    /// A person's Claude sign-in only: `api_key` for an Anthropic API key,
+    /// `subscription` (the default) for a `claude setup-token` token.
+    #[serde(default)]
+    method: Option<String>,
 }
 
 /// The org's Clusters on the Quark Cluster, which use its agents at their edge.
@@ -2358,8 +2446,9 @@ async fn core_org_agents(
 
 /// The sign-ins a person keeps for themselves (keep in step with
 /// workspace-gateway's personAgentKinds and quarkd's person agents): a Claude
-/// token from `claude setup-token`, a Kiro or an IBM Bob API key.
-pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "kiro"];
+/// token from `claude setup-token` or an Anthropic API key, a Kiro or an IBM
+/// Bob API key, an OpenAI API key or a ChatGPT sign-in for Codex.
+pub const PERSON_AGENT_KINDS: &[&str] = &["bob", "claude", "codex", "kiro"];
 
 fn person_agent_kind(kind: &str) -> ApiResult<()> {
     if PERSON_AGENT_KINDS.contains(&kind) {
@@ -2377,9 +2466,25 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
     // A sign-in an agent refused since it was saved is broken; the runtimes
     // say so in their heartbeats.
     let refused = app.db.refused_sign_ins(&who.sub).await?;
+    // The latest reading of each, from the runtime that read it last.
+    let mut quota = app.db.sign_in_quota(&who.sub).await?;
+    let chatgpt = app.db.person_chatgpt(&who.sub).await?;
+    let claude_key = app
+        .db
+        .person_agent_method(&who.sub, "claude")
+        .await?
+        .as_deref()
+        == Some(CLAUDE_API_KEY);
+    let kiro_sso = app.db.person_kiro_sso(&who.sub).await?.is_some();
     for (kind, hint, since) in app.db.person_agents(&who.sub).await? {
         let (harness, method) = match kind.as_str() {
+            // Claude Code with the person's Anthropic API key.
+            "claude" if claude_key => ("claude-code", "api_key"),
             "claude" => ("claude-code", "subscription"),
+            // Codex signed in with the person's ChatGPT plan.
+            "codex" if chatgpt.is_some() => ("codex", "subscription"),
+            // Kiro signed in with the person's Builder ID.
+            "kiro" if kiro_sso => ("kiro", "subscription"),
             other => (other, "api_key"),
         };
         let projects = app.db.projects_using(&who.sub, harness).await?;
@@ -2390,6 +2495,8 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
             "hint": hint,
             "since": since.format(rfc).ok(),
             "projects": projects,
+            "quota": quota.remove(&kind),
+            "plan": if harness == "codex" { chatgpt.as_ref().and_then(|(_, p)| p.clone()) } else { None },
             // Only Claude Code's refusals are noticed on a runtime (its
             // transcript says `authentication_failed`); other agents' state
             // is unknown.
@@ -2412,12 +2519,24 @@ async fn my_agents(State(app): St, headers: HeaderMap) -> ApiResult<Json<serde_j
 /// Quark Cloud keeps its last four characters.
 /// A person may keep a sign-in of an agent only when one of their orgs
 /// allows that agent and that way of signing in (a Claude token is a
-/// subscription; Bob and Kiro keys are API keys). Someone in no org yet may.
-async fn person_agent_allowed(app: &App, user: &str, kind: &str) -> ApiResult<()> {
+/// subscription; an Anthropic, Bob, Kiro or OpenAI key is an API key).
+/// Someone in no org yet may.
+async fn person_agent_allowed(app: &App, user: &str, kind: &str, api_key: bool) -> ApiResult<()> {
     let (harness, subscription) = match kind {
-        "claude" => ("claude-code", true),
+        "claude" => ("claude-code", !api_key),
         other => (other, false),
     };
+    person_agent_allowed_as(app, user, harness, subscription).await
+}
+
+/// Whether one of `user`'s orgs (or none) allows `harness`, signed in with
+/// a subscription or with a key.
+async fn person_agent_allowed_as(
+    app: &App,
+    user: &str,
+    harness: &str,
+    subscription: bool,
+) -> ApiResult<()> {
     let orgs = app.db.orgs_of(user).await?;
     if orgs.is_empty() {
         return Ok(());
@@ -2454,14 +2573,66 @@ async fn set_my_agent(
 ) -> ApiResult<StatusCode> {
     let who = session(&app, &headers)?;
     person_agent_kind(&kind)?;
-    keep_person_agent(&app, &who.sub, &kind, &r.key).await?;
+    let api_key = match (kind.as_str(), r.method.as_deref()) {
+        (_, None) => claude_api_key(&kind, &r.key),
+        ("claude", Some("api_key")) => true,
+        ("claude", Some("subscription")) => false,
+        (_, Some("api_key")) if kind != "claude" => false,
+        _ => {
+            return Err(ApiError::bad(
+                "method is `subscription` or `api_key`, and only Claude takes both",
+            ))
+        }
+    };
+    keep_person_agent(&app, &who.sub, &kind, &r.key, api_key).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// How a person's Claude sign-in is kept when they signed in with an
+/// Anthropic API key (person_agents.method), not a subscription's token.
+const CLAUDE_API_KEY: &str = "api_key";
+
+/// The edge's name for a person's Anthropic API key for Claude Code
+/// (workspace-gateway egress-rules-person-agent-anthropic.yaml): it goes in
+/// `x-api-key`, where a Claude token (`claude`) goes in `Authorization`.
+const ANTHROPIC: &str = "anthropic";
+
+/// Whether a Claude sign-in given without a method is an Anthropic API key,
+/// by its shape (`sk-ant-api…`; `claude setup-token` makes `sk-ant-oat…`).
+fn claude_api_key(kind: &str, key: &str) -> bool {
+    kind == "claude" && key.trim().starts_with("sk-ant-api")
+}
+
+/// The edge's kind for `user`'s sign-in of `kind`, kept by `method`.
+fn edge_kind(kind: &str, method: Option<&str>) -> &'static str {
+    match (kind, method) {
+        ("claude", Some(CLAUDE_API_KEY)) => ANTHROPIC,
+        ("codex", Some("chatgpt")) => CHATGPT,
+        ("kiro", Some(KIRO_SSO_METHOD)) => KIRO_SSO,
+        ("claude", _) => "claude",
+        ("codex", _) => "codex",
+        ("bob", _) => "bob",
+        ("kiro", _) => "kiro",
+        _ => "",
+    }
 }
 
 /// Keeps `key` as `user`'s sign-in of `kind`: the key at the Quark Cluster's
 /// edge, its last four characters here.
-async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiResult<()> {
-    person_agent_allowed(app, user, kind).await?;
+async fn keep_person_agent(
+    app: &App,
+    user: &str,
+    kind: &str,
+    key: &str,
+    api_key: bool,
+) -> ApiResult<()> {
+    person_agent_allowed(app, user, kind, api_key).await?;
+    let before = app.db.person_agent_method(user, kind).await?;
+    let method = if kind == "claude" && api_key {
+        CLAUDE_API_KEY
+    } else {
+        "key"
+    };
     let key = key.trim();
     if key.len() < 8 || key.len() > 4096 || key.contains(char::is_whitespace) {
         return Err(ApiError::bad(
@@ -2472,13 +2643,23 @@ async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiR
         .clusters
         .as_ref()
         .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let runtimes = app.db.runtimes_of(user, None).await?;
+    let edge = edge_kind(kind, Some(method));
     clusters
-        .set_person_agent(user, kind, Some(key), &app.db.runtimes_of(user, None).await?)
+        .set_person_agent(user, edge, Some(key), &runtimes)
         .await
         .map_err(|e| {
             tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's sign-in");
             ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; try again")
         })?;
+    // One sign-in per agent: a key replaces Codex's ChatGPT sign-in, and a
+    // Claude token and an Anthropic key replace each other.
+    let old = before.as_deref().map(|m| edge_kind(kind, Some(m)));
+    if let Some(old) = old.filter(|o| *o != edge) {
+        if let Err(e) = clusters.set_person_agent(user, old, None, &runtimes).await {
+            tracing::warn!(kind = %old, error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's other sign-in");
+        }
+    }
     let hint: String = key
         .chars()
         .rev()
@@ -2487,7 +2668,9 @@ async fn keep_person_agent(app: &App, user: &str, kind: &str, key: &str) -> ApiR
         .into_iter()
         .rev()
         .collect();
-    app.db.set_person_agent(user, kind, &hint).await?;
+    app.db
+        .set_person_agent_as(user, kind, &hint, method)
+        .await?;
     Ok(())
 }
 
@@ -2532,7 +2715,7 @@ async fn core_move_owner_agent(
             "the owner already keeps a sign-in of this kind",
         ));
     }
-    keep_person_agent(&app, owner, &kind, &r.key).await?;
+    keep_person_agent(&app, owner, &kind, &r.key, claude_api_key(&kind, &r.key)).await?;
     tracing::info!(data_plane = %d.id, kind = %kind, "a runtime's sign-in moved to its owner's account");
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2547,10 +2730,14 @@ async fn remove_my_agent(
     person_agent_kind(&kind)?;
     // Forgotten here first, so runtimes stop offering it even if the Quark
     // Cluster can't be reached; its key then goes on the retry.
+    let method = app.db.person_agent_method(&who.sub, &kind).await?;
     app.db.delete_person_agent(&who.sub, &kind).await?;
     if let Some(clusters) = &app.clusters {
+        // Codex's ChatGPT sign-in is the edge's `chatgpt`, Claude's
+        // Anthropic key its `anthropic`.
+        let edge = edge_kind(&kind, method.as_deref());
         clusters
-            .set_person_agent(&who.sub, &kind, None, &app.db.runtimes_of(&who.sub, None).await?)
+            .set_person_agent(&who.sub, edge, None, &app.db.runtimes_of(&who.sub, None).await?)
             .await
             .map_err(|e| {
                 tracing::warn!(kind = %kind, error = %format!("{e:#}"), "the Quark Cluster didn't remove the person's sign-in");
@@ -2558,6 +2745,214 @@ async fn remove_my_agent(
             })?;
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The edge's name for Codex signed in with a person's ChatGPT plan
+/// (workspace-gateway person_chatgpt.go).
+const CHATGPT: &str = "chatgpt";
+
+/// The edge's name for Kiro signed in with a person's Builder ID
+/// (workspace-gateway person_kiro_sso.go), and how person_agents records it.
+const KIRO_SSO: &str = "kiro-sso";
+const KIRO_SSO_METHOD: &str = "sso";
+
+/// Starts the signed-in person's Builder ID sign-in for Kiro: AWS's device
+/// sign-in, whose code they approve at AWS. Then the page calls
+/// [`finish_my_kiro_sso`] every `interval` seconds with `pending`.
+async fn start_my_kiro_sso(
+    State(app): St,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::kiro_sso::DeviceCode>> {
+    let who = session(&app, &headers)?;
+    person_agent_allowed_as(&app, &who.sub, "kiro", true).await?;
+    if app.clusters.is_none() {
+        return Err(ApiError::bad(
+            "this Quark Cloud has no Quark Cluster to keep sign-ins",
+        ));
+    }
+    let code = app.kiro.start().await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "AWS didn't start a Builder ID sign-in");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "AWS didn't start the sign-in; try again",
+        )
+    })?;
+    Ok(Json(code))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FinishKiroSso {
+    pending: String,
+}
+
+/// Finishes the signed-in person's Builder ID sign-in for Kiro once they
+/// have approved it at AWS: `{"state": "pending"}` until then. The tokens
+/// and the client that refreshes them go to the Quark Cluster's edge and
+/// are forgotten here; the sign-in replaces a Kiro key the person kept.
+async fn finish_my_kiro_sso(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<FinishKiroSso>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let pending = crate::kiro_sso::Pending::decode(&r.pending)
+        .ok_or_else(|| ApiError::bad("expected the sign-in's pending value"))?;
+    person_agent_allowed_as(&app, &who.sub, "kiro", true).await?;
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let tokens = match app.kiro.finish(&pending).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(Json(json!({"state": "pending"}))),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "AWS didn't finish a Builder ID sign-in");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "AWS didn't finish the sign-in; start again",
+            ));
+        }
+    };
+    let before = app.db.person_agent_method(&who.sub, "kiro").await?;
+    let runtimes = app.db.runtimes_of(&who.sub, None).await?;
+    let key = crate::kiro_sso::edge_key(&tokens, &pending);
+    clusters
+        .set_person_agent(&who.sub, KIRO_SSO, Some(&key), &runtimes)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's Builder ID sign-in");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; start again")
+        })?;
+    // One sign-in per agent: it replaces a Kiro key.
+    let old = before
+        .as_deref()
+        .map(|m| edge_kind("kiro", Some(m)))
+        .filter(|o| *o != KIRO_SSO);
+    if let Some(old) = old {
+        if let Err(e) = clusters
+            .set_person_agent(&who.sub, old, None, &runtimes)
+            .await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's Kiro key");
+        }
+    }
+    app.db
+        .set_person_kiro_sso(&who.sub, "Builder ID", &pending.start_url, &pending.region)
+        .await?;
+    tracing::info!("a person signed Kiro in with a Builder ID");
+    Ok(Json(json!({"state": "done"})))
+}
+
+/// Starts the signed-in person's ChatGPT sign-in for Codex: OpenAI's device
+/// sign-in, whose code they enter at OpenAI. Then the page calls
+/// [`finish_my_chatgpt`] every `interval` seconds.
+async fn start_my_chatgpt(
+    State(app): St,
+    headers: HeaderMap,
+) -> ApiResult<Json<crate::chatgpt::DeviceCode>> {
+    let who = session(&app, &headers)?;
+    person_agent_allowed_as(&app, &who.sub, "codex", true).await?;
+    if app.clusters.is_none() {
+        return Err(ApiError::bad(
+            "this Quark Cloud has no Quark Cluster to keep sign-ins",
+        ));
+    }
+    let code = app.openai.start().await.map_err(|e| {
+        tracing::warn!(error = %format!("{e:#}"), "OpenAI didn't start a ChatGPT sign-in");
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "unavailable",
+            "OpenAI didn't start the sign-in; try again",
+        )
+    })?;
+    Ok(Json(code))
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct FinishChatGpt {
+    device_auth_id: String,
+    user_code: String,
+}
+
+/// Finishes the signed-in person's ChatGPT sign-in for Codex once they have
+/// entered the code at OpenAI: `{"state": "pending"}` until then. The tokens
+/// go to the Quark Cluster's edge and are forgotten here; the sign-in
+/// replaces a Codex key the person kept.
+async fn finish_my_chatgpt(
+    State(app): St,
+    headers: HeaderMap,
+    Json(r): Json<FinishChatGpt>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let who = session(&app, &headers)?;
+    let ok = |s: &str| !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_graphic());
+    if !ok(&r.device_auth_id) || !ok(&r.user_code) {
+        return Err(ApiError::bad(
+            "expected the sign-in's device_auth_id and user_code",
+        ));
+    }
+    person_agent_allowed_as(&app, &who.sub, "codex", true).await?;
+    let clusters = app
+        .clusters
+        .as_ref()
+        .ok_or_else(|| ApiError::bad("this Quark Cloud has no Quark Cluster to keep sign-ins"))?;
+    let tokens = match app.openai.finish(&r.device_auth_id, &r.user_code).await {
+        Ok(Some(t)) => t,
+        Ok(None) => return Ok(Json(json!({"state": "pending"}))),
+        Err(e) => {
+            tracing::warn!(error = %format!("{e:#}"), "OpenAI didn't finish a ChatGPT sign-in");
+            return Err(ApiError::new(
+                StatusCode::BAD_GATEWAY,
+                "unavailable",
+                "OpenAI didn't finish the sign-in; start again",
+            ));
+        }
+    };
+    let account = crate::chatgpt::account_of(&tokens.id_token).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "not_chatgpt",
+            "OpenAI's answer names no ChatGPT account; sign in with a ChatGPT plan",
+        )
+    })?;
+    let runtimes = app.db.runtimes_of(&who.sub, None).await?;
+    clusters
+        .set_person_agent(&who.sub, CHATGPT, Some(&crate::chatgpt::edge_key(&tokens)), &runtimes)
+        .await
+        .map_err(|e| {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't keep the person's ChatGPT sign-in");
+            ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", "the Quark Cluster didn't keep it; start again")
+        })?;
+    // One sign-in per agent: it replaces a Codex key.
+    let had_key = app.db.person_chatgpt(&who.sub).await?.is_none()
+        && app
+            .db
+            .person_agents(&who.sub)
+            .await?
+            .iter()
+            .any(|(k, _, _)| k == "codex");
+    if had_key {
+        if let Err(e) = clusters
+            .set_person_agent(&who.sub, "codex", None, &runtimes)
+            .await
+        {
+            tracing::warn!(error = %format!("{e:#}"), "the Quark Cluster didn't drop the person's Codex key");
+        }
+    }
+    let hint = account.email.clone().unwrap_or_else(|| "ChatGPT".into());
+    app.db
+        .set_person_chatgpt(
+            &who.sub,
+            &hint,
+            &account.account_id,
+            account.plan.as_deref(),
+        )
+        .await?;
+    tracing::info!(plan = ?account.plan, "a person signed Codex in with ChatGPT");
+    Ok(Json(
+        json!({"state": "done", "email": account.email, "plan": account.plan}),
+    ))
 }
 
 /// The sign-ins of the person who owns a runtime, for its core: it keeps an
@@ -2570,7 +2965,11 @@ async fn core_owner_agents(
     Path(dp): Path<String>,
 ) -> ApiResult<Json<serde_json::Value>> {
     let d = core_caller(&app, &headers, &dp).await?;
-    let none = || Json(json!({"owner": null, "agents": [], "trackers": [], "cloud_accounts": []}));
+    let none = || {
+        Json(
+            json!({"owner": null, "agents": [], "codex_chatgpt": null, "claude_api_key": false, "kiro_sso": null, "trackers": [], "cloud_accounts": []}),
+        )
+    };
     let Some(owner) = d.created_by.as_deref() else {
         return Ok(none());
     };
@@ -2592,9 +2991,31 @@ async fn core_owner_agents(
         .collect();
     let trackers = crate::trackers::owner_trackers(&app, &d.org_id, owner).await?;
     let cloud_accounts = crate::cloud_accounts::owner_accounts(&app, &d.org_id, owner).await?;
+    // Codex signed in with ChatGPT: the account its placeholder login names.
+    let codex_chatgpt = app
+        .db
+        .person_chatgpt(owner)
+        .await?
+        .map(|(account_id, plan)| json!({"account_id": account_id, "plan": plan}));
+    // Claude signs in with an Anthropic API key, not a subscription's token.
+    let claude_api_key = app
+        .db
+        .person_agent_method(owner, "claude")
+        .await?
+        .as_deref()
+        == Some(CLAUDE_API_KEY);
+    let kiro_sso = app
+        .db
+        .person_kiro_sso(owner)
+        .await?
+        .map(|(start_url, region)| json!({"start_url": start_url, "region": region}));
     Ok(Json(json!({
         "owner": {"id": user.id, "name": user.name},
         "agents": kinds,
+        "codex_chatgpt": codex_chatgpt,
+        "claude_api_key": claude_api_key,
+        // Kiro signed in with a Builder ID: where its placeholder login signs in.
+        "kiro_sso": kiro_sso,
         "trackers": trackers,
         "cloud_accounts": cloud_accounts,
     })))
@@ -2688,22 +3109,41 @@ async fn core_machines(
     pass_machines(&app, &headers, &dp, "GET", "", None).await
 }
 
+#[derive(serde::Deserialize)]
+struct MachineRequest {
+    /// The project a new worker host runs only, so its egress can carry that project's secrets (src/secrets.rs).
+    project: Option<String>,
+}
+
 async fn core_machine(
     State(app): St,
     method: axum::http::Method,
     headers: HeaderMap,
     Path((dp, name)): Path<(String, String)>,
+    body: Option<Json<MachineRequest>>,
 ) -> ApiResult<Response> {
     if !machine_name_ok(&name) {
         return Err(ApiError::bad("not a worker host name"));
     }
+    let body = match body.and_then(|Json(b)| b.project) {
+        Some(p) if method != axum::http::Method::PUT => {
+            return Err(ApiError::bad(format!(
+                "a project goes only with PUT, not {p}"
+            )))
+        }
+        Some(p) if !crate::secrets::project_ok(&p) => {
+            return Err(ApiError::bad("not a project id"))
+        }
+        Some(p) => Some(json!({ "project": p })),
+        None => None,
+    };
     pass_machines(
         &app,
         &headers,
         &dp,
         method.as_str(),
         &format!("/{name}"),
-        None,
+        body,
     )
     .await
 }

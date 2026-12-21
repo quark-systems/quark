@@ -28,5 +28,5 @@ Quarks never exist alone: gluons bind them into hadrons. Quark borrows that pict
 
 ## Local today, cloud later
 
-Quark runs in Local mode: everything on your machine, workers as native processes or sandboxed with Seatbelt (macOS) or bubblewrap (Linux), and optionally on SSH hosts through sub-coordinators.
+Quark runs in Local mode: everything on your machine, workers as native processes or sandboxed with Seatbelt (macOS) or bubblewrap (Linux), and optionally with workers on SSH hosts.
 Cloud mode (a microVM sandbox per Project, container isolation) is planned and not built yet.

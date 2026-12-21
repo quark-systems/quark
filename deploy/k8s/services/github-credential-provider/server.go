@@ -48,11 +48,17 @@ type server struct {
 	clusters clusterTokens // a Quark Cluster's actors (cluster.go)
 	agents   orgAgents     // their org-provided agents (cluster.go); nil serves none
 	people   orgAgents     // their owners' own agents (cluster.go); nil serves none
+	// secrets: projects' custom secrets, for worker hosts pinned to their project (cluster.go). nil serves none.
+	secrets projectSecrets
 	// owners and ownerTokens: a runtime's GitHub requests act as its owner, with the GitHub App user token they gave
 	// Quark Cloud by signing in (workspace-gateway person_github.go), refreshed with Quark Cloud's App. A runtime whose
 	// owner has none falls back to its org's installation token (clusters). nil serves no owner tokens.
 	owners      clusterOwners
 	ownerTokens accessTokens
+	// chatgpt: an owner's ChatGPT sign-in for Codex (chatgpt.go), refreshed with OpenAI. nil serves none.
+	chatgpt accessTokens
+	// kiroSSO: an owner's Builder ID sign-in for Kiro (kiro_sso.go), refreshed at AWS SSO OIDC. nil serves none.
+	kiroSSO accessTokens
 }
 
 type apiKeys interface {
@@ -82,23 +88,32 @@ func userFromActorSPIFFEID(id string) (string, error) {
 
 // clusterFromActorSPIFFEID maps a Quark Cluster's actor to its data plane: atespace dp-<hex> -> dp_<hex>.
 func clusterFromActorSPIFFEID(id string) (string, bool) {
+	dp, _, ok := clusterActorFromSPIFFEID(id)
+	return dp, ok
+}
+
+// clusterActorFromSPIFFEID is clusterFromActorSPIFFEID with the actor's name too.
+func clusterActorFromSPIFFEID(id string) (string, string, bool) {
 	u, err := url.Parse(id)
 	if err != nil || u.Scheme != "spiffe" || u.Host != actorTrustDomain {
-		return "", false
+		return "", "", false
 	}
 	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
 	if len(parts) != 3 || parts[0] != "actor" || parts[2] == "" {
-		return "", false
+		return "", "", false
 	}
 	m := clusterAtespace.FindStringSubmatch(parts[1])
 	if m == nil {
-		return "", false
+		return "", "", false
 	}
-	return "dp_" + m[1], true
+	return "dp_" + m[1], parts[2], true
 }
 
 func (s *server) FetchSecret(ctx context.Context, req *credprovider.FetchSecretRequest) (*credprovider.FetchSecretResponse, error) {
-	if dp, ok := clusterFromActorSPIFFEID(req.GetActorSpiffeId()); ok {
+	if dp, actor, ok := clusterActorFromSPIFFEID(req.GetActorSpiffeId()); ok {
+		if id, ok := strings.CutPrefix(req.GetUri(), projectSecretURIPrefix); ok {
+			return s.fetchProjectSecret(ctx, dp, actor, id)
+		}
 		return s.fetchForCluster(ctx, dp, req.GetUri())
 	}
 	user, err := userFromActorSPIFFEID(req.GetActorSpiffeId())
@@ -133,6 +148,12 @@ func (s *server) FetchSecret(ctx context.Context, req *credprovider.FetchSecretR
 func (s *server) fetchForCluster(ctx context.Context, dp, uri string) (*credprovider.FetchSecretResponse, error) {
 	if kind, ok := strings.CutPrefix(uri, orgAgentURIPrefix); ok && slices.Contains(orgAgentKinds, kind) {
 		return s.fetchOrgAgent(ctx, dp, kind)
+	}
+	if uri == chatgptURI {
+		return s.fetchOwnerRefreshed(ctx, dp, "chatgpt", s.chatgpt)
+	}
+	if uri == kiroSSOURI {
+		return s.fetchOwnerRefreshed(ctx, dp, "kiro-sso", s.kiroSSO)
 	}
 	if kind, ok := strings.CutPrefix(uri, personAgentURIPrefix); ok && slices.Contains(personAgentKinds, kind) {
 		return s.fetchPersonAgent(ctx, dp, kind)
@@ -222,10 +243,67 @@ func (s *server) fetchPersonAgent(ctx context.Context, dp, kind string) (*credpr
 	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(key)}, nil
 }
 
+// fetchOwnerRefreshed serves a runtime's actor its owner's access token of a sign-in the provider refreshes (kind
+// "chatgpt" or "kiro-sso"), refreshed when it is about to expire. A runtime is its owner's alone, so it is never added
+// to anyone else's requests.
+func (s *server) fetchOwnerRefreshed(ctx context.Context, dp, kind string, toks accessTokens) (*credprovider.FetchSecretResponse, error) {
+	if toks == nil || s.owners == nil {
+		return nil, status.Error(codes.NotFound, "no one's "+kind+" sign-in here")
+	}
+	owner, err := s.owners.Owner(ctx, dp)
+	if err != nil {
+		slog.Error("fetch failed", "dp", dp, "person_agent", kind, "err", err)
+		return nil, status.Error(codes.Unavailable, "owner unavailable")
+	}
+	if owner == "" {
+		return nil, status.Error(codes.NotFound, "the runtime has no owner")
+	}
+	tok, err := toks.Access(ctx, owner)
+	switch {
+	case errors.Is(err, errNotConnected):
+		slog.Info("fetch denied", "dp", dp, "person_agent", kind, "reason", "the owner keeps none")
+		return nil, status.Error(codes.NotFound, "the runtime's owner keeps no "+kind+" sign-in")
+	case errors.Is(err, errReauth):
+		slog.Info("fetch denied", "dp", dp, "person_agent", kind, "reason", "the refresh was refused: sign in again")
+		return nil, status.Error(codes.NotFound, "the owner's "+kind+" sign-in has expired; they sign in again")
+	case err != nil:
+		slog.Error("fetch failed", "dp", dp, "person_agent", kind, "err", err)
+		return nil, status.Error(codes.Unavailable, "token unavailable")
+	}
+	slog.Debug("fetch", "dp", dp, "person_agent", kind)
+	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(tok)}, nil
+}
+
 func githubSecret(uri, tok string) *credprovider.FetchSecretResponse {
 	if uri == uriGitBasic {
 		// git sends HTTP Basic; GitHub takes the token as the password with any username.
 		tok = base64.StdEncoding.EncodeToString([]byte("x-access-token:" + tok))
 	}
 	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(tok)}
+}
+
+// fetchProjectSecret serves a project's custom secret to a worker host pinned to that project, and to nothing else: not
+// the core (it runs every project), not a host for any project, not another project's host.
+func (s *server) fetchProjectSecret(ctx context.Context, dp, actor, id string) (*credprovider.FetchSecretResponse, error) {
+	machine, isWorker := strings.CutPrefix(actor, workerActorPrefix)
+	switch {
+	case s.secrets == nil:
+		return nil, status.Error(codes.NotFound, "no project secrets here")
+	case !isWorker || machine == "":
+		slog.Warn("fetch denied: project secret for an actor that is no worker host", "dp", dp, "actor", actor)
+		return nil, status.Error(codes.PermissionDenied, "only a project's worker hosts get its secrets")
+	case !projectSecretID.MatchString(id):
+		return nil, status.Error(codes.NotFound, "not a secret id")
+	}
+	v, err := s.secrets.Value(ctx, dp, machine, id)
+	switch {
+	case errors.Is(err, errNoProjectSecret):
+		slog.Info("fetch denied", "dp", dp, "machine", machine, "secret", id, "reason", err.Error())
+		return nil, status.Error(codes.NotFound, err.Error())
+	case err != nil:
+		slog.Error("fetch failed", "dp", dp, "machine", machine, "secret", id, "err", err)
+		return nil, status.Error(codes.Unavailable, "secret unavailable")
+	}
+	slog.Debug("fetch", "dp", dp, "machine", machine, "secret", id)
+	return &credprovider.FetchSecretResponse{OpaqueBytes: []byte(v)}, nil
 }

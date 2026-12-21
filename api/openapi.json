@@ -2679,6 +2679,94 @@
         }
       }
     },
+    "/v1/imports/project": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import a Project bundle.",
+        "description": "The body is a `quark.project.v1` bundle (`application/gzip`), as\n`GET /v1/projects/{id}/export` serves it. A one-target bundle keeps the\nsource Project's id; each target of a split gets a new id. The caller\nowns what is created. No sign-in, key or token comes with a bundle: the\nProject runs on this Quark's agents. With `dry_run` the bundle is checked\nand nothing is written.",
+        "operationId": "import",
+        "parameters": [
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Check the bundle and report what would be imported; change nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "wait_secs",
+            "in": "query",
+            "description": "Seconds to wait for each Project to be provisioned and its Beads\ndatabase set up; default 120. A Project not ready by then is\nreported `pending`, and importing the same bundle again finishes it.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a bundle, or one that does not match its manifest",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A Project with the bundle's id belongs to someone else",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/issue-drafts/{id}": {
       "put": {
         "tags": [
@@ -4689,6 +4777,49 @@
         }
       }
     },
+    "/v1/projects/{id}/children": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Projects whose parent this is, oldest first.",
+        "operationId": "children",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Project"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/cloud-account": {
       "get": {
         "tags": [
@@ -5081,6 +5212,125 @@
         }
       }
     },
+    "/v1/projects/{id}/export": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Export a Project as a bundle: a gzipped tar with `manifest.json` and\none directory under `targets/` holding the Project's settings, its\nProject repo as a git bundle with its Git LFS objects, its Beads issues\nand memories, its decisions and its memory proposals still under\nreview. No sign-in, key or token is ever in it. With `dry_run`, answers\nwith the manifest alone.",
+        "operationId": "export",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The bundle (application/gzip), or the manifest as JSON with dry_run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleManifest"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Export a Project split into several (quark#614).",
+        "description": "What `GET /v1/projects/{id}/export` does, with one target per entry of\nthe split: each takes the issues (by id or label), memories, decisions,\nmemory proposals and library artifacts it names, and the target with\n`rest` takes everything no other target names. A dependency between\nissues that end up in different Projects is cut from the issue and\nlisted in the manifest's `links`; importing records it as a link between\nthe Projects. Each target's Project repo leaves out the artifacts other\ntargets take. What no target takes is counted in `left_behind` and stays\nin this Project.",
+        "operationId": "export_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SplitSpec"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "The bundle (application/gzip), or the manifest as JSON with dry_run",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleManifest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A target names something the Project does not have, or two targets take the same item",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/github-token": {
       "put": {
         "tags": [
@@ -5219,6 +5469,103 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/import": {
+      "post": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Import a one-target bundle as Project `id`.",
+        "description": "What `POST /v1/imports/project` does, for a bundle of Project `id`\nitself; refused for a split or another Project's bundle. A Quark\nCluster's gateway routes this path to the runtime that will hold `id`.",
+        "operationId": "import_into",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "Check the bundle and report what would be imported; change nothing.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "wait_secs",
+            "in": "query",
+            "description": "Seconds to wait for each Project to be provisioned and its Beads\ndatabase set up; default 120. A Project not ready by then is\nreported `pending`, and importing the same bundle again finishes it.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/gzip": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectImportReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Not a bundle of this Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Project belongs to someone else",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Larger than 4 GiB",
             "content": {
               "application/json": {
                 "schema": {
@@ -6423,6 +6770,164 @@
         }
       }
     },
+    "/v1/projects/{id}/links": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Dependencies between this Project's issues and another Project's: those\nwhose issue is here and those whose blocker is here, resolved ones\nincluded, with each issue's title where its tracker answers.",
+        "operationId": "links",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectLink"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Make an issue in this Project wait for an open issue in another Project\non this Quark. When this Project keeps its issues in Beads, a gate holds\nthe issue out of the ready list until the other closes; Quark then\nresolves the link and tells this Project's coordinator.",
+        "operationId": "add_link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewProjectLink"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectLink"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The same Project, or the other issue is closed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such Project or issue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Stop an issue in this Project waiting for one in another, resolving\nthe gate that held it.",
+        "operationId": "remove_link",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "issue_id",
+            "in": "query",
+            "description": "The waiting issue, in this Project.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depends_on_project",
+            "in": "query",
+            "description": "The other Project's id.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "depends_on_issue",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory": {
       "get": {
         "tags": [
@@ -7020,6 +7525,47 @@
         }
       }
     },
+    "/v1/projects/{id}/move": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's latest move.",
+        "operationId": "get_move",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMove"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "It never moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/overview": {
       "get": {
         "tags": [
@@ -7137,6 +7683,87 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/parent": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Set or clear a Project's parent.",
+        "description": "A parent may not have a parent of its own, and a Project with children\nmay not get one. On a Quark Cluster the caller must own both Projects,\nor be an admin.",
+        "operationId": "set_parent",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetParent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Project"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No such parent Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not the owner of both Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Deeper than one level, or the Project itself",
             "content": {
               "application/json": {
                 "schema": {
@@ -7378,6 +8005,248 @@
           },
           "409": {
             "description": "Work in the clone is on no remote (`unlanded_work`), the Project is archived or provisioning (`project_busy`), or `project.yaml` has an uncommitted edit (`uncommitted_changes`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/secrets": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's custom secrets.",
+        "operationId": "get_secrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecrets"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Add a secret to the Project.",
+        "operationId": "add_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecret"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`policy`: the org's policy doesn't allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`exists`: the variable is taken; `clash`: same header and host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/secrets/{secret}": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Change one of the Project's secrets; no value keeps the one it has.",
+        "operationId": "change_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "secret",
+            "in": "path",
+            "description": "Secret id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecret"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Remove one of the Project's secrets, and its value. Always allowed.",
+        "operationId": "remove_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "secret",
+            "in": "path",
+            "description": "Secret id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -7743,6 +8612,67 @@
         }
       }
     },
+    "/v1/projects/{id}/split-plan": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's split plan, as the split a move takes.",
+        "description": "Reads `export/teams/<team>/` in the Project's workspace (see `quarkd\nexport --split`). 404 when there is no plan.",
+        "operationId": "split_plan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "rest",
+            "in": "query",
+            "description": "The program office: one more Project, of this name, that takes\neverything no team takes and that the teams belong to. Default\n`Program office`; empty for none.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan is there but cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/tasks": {
       "get": {
         "tags": [
@@ -8089,6 +9019,87 @@
         }
       }
     },
+    "/v1/projects/{id}:move": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Move a Project to another Quark.",
+        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
+        "operationId": "move_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MoveProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MoveReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "`to` is not an http(s) URL",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`moved` already, `workers_running`, `preflight` blocked, or still provisioning",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target refused or could not be reached; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:provision": {
       "post": {
         "tags": [
@@ -8140,6 +9151,77 @@
         }
       }
     },
+    "/v1/projects/{id}:return": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Move back.",
+        "description": "Archives the Project's copy at the target with `token`, so it stops\nacting, exports it from there and imports it here over the frozen copy:\nits Project repo, issues, memories, decision answers and memory\nproposals come back. Then the Project here runs again. Refused while\nworkers are at work there. When anything fails after the copy there was\narchived, it is unarchived again and nothing here changes.",
+        "operationId": "return_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReturnProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReturnReport"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_moved`, `split_move` (it moved as several Projects), or `workers_running` at the target",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target refused or could not be reached, or its copy did not import here; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:unarchive": {
       "post": {
         "tags": [
@@ -8169,6 +9251,77 @@
             }
           },
           "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:unmove": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo a move.",
+        "description": "Archives the Project's copy at the target with `token` (so the two copies\nnever both act), then unfreezes the Project here: it is unarchived and\nits coordinator starts again in its latest conversation. Work done at\nthe target since the move is not brought back; Move back does that.",
+        "operationId": "unmove_project",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UnmoveProject"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectMove"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The Project has not moved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The target's copy could not be archived; nothing here changed",
             "content": {
               "application/json": {
                 "schema": {
@@ -10898,6 +12051,13 @@
             "type": "string",
             "description": "`acc_...`, or `default-<harness>` for a harness's default account."
           },
+          "identity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who the agent's own sign-in says this is, e.g. the email of a\nClaude or Codex login, when Quark can read it from the login."
+          },
           "label": {
             "type": "string"
           },
@@ -11409,7 +12569,8 @@
         "description": "Where a sign-in on a Quark Cluster keeps its token or key.",
         "enum": [
           "account",
-          "runtime"
+          "runtime",
+          "org"
         ]
       },
       "AccountUse": {
@@ -12507,6 +13668,203 @@
           "withdrawn"
         ]
       },
+      "BundleCounts": {
+        "type": "object",
+        "description": "How much of each kind a target holds.",
+        "required": [
+          "issues",
+          "open_issues",
+          "memories",
+          "decisions",
+          "open_decisions",
+          "memory_proposals",
+          "artifacts",
+          "lfs_objects"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "integer",
+            "description": "Library artifacts in the Project repo.",
+            "minimum": 0
+          },
+          "decisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "issues": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "lfs_objects": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memories": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memory_proposals": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_decisions": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "open_issues": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "BundleLink": {
+        "type": "object",
+        "description": "A dependency between two issues that a split put in different Projects:\n`issue` (in target `target`) depends on `depends_on`.",
+        "required": [
+          "target",
+          "issue",
+          "depends_on",
+          "kind"
+        ],
+        "properties": {
+          "depends_on": {
+            "type": "string"
+          },
+          "depends_on_target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target directory holding `depends_on`; absent when it stays in\nthe source Project."
+          },
+          "issue": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "The Beads dependency type, such as `blocks`."
+          },
+          "target": {
+            "type": "string",
+            "description": "The target directory holding `issue`."
+          }
+        }
+      },
+      "BundleManifest": {
+        "type": "object",
+        "description": "`manifest.json`: what a bundle holds and where it came from.",
+        "required": [
+          "format",
+          "exported_at",
+          "source",
+          "targets"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightCheck"
+            },
+            "description": "What the export found that a move should know about."
+          },
+          "exported_at": {
+            "type": "string",
+            "description": "When the bundle was written (RFC 3339 UTC)."
+          },
+          "format": {
+            "type": "string",
+            "description": "Always [`BUNDLE_FORMAT`] for this version."
+          },
+          "left_behind": {
+            "$ref": "#/components/schemas/BundleCounts",
+            "description": "What a split assigned to no target: it stays in the source Project."
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleLink"
+            },
+            "description": "Dependencies between issues that a split put in different Projects.\nImporting records each as a link between the two Projects."
+          },
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of the target the others belong to; importing makes\nit their parent Project."
+          },
+          "source": {
+            "$ref": "#/components/schemas/BundleSource"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BundleTarget"
+            },
+            "description": "One entry per Project the bundle makes. An export of a whole Project\nhas one."
+          }
+        }
+      },
+      "BundleSource": {
+        "type": "object",
+        "description": "The Project a bundle was taken from.",
+        "required": [
+          "project_id",
+          "project_name",
+          "quarkd_version"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "project_name": {
+            "type": "string"
+          },
+          "quarkd_version": {
+            "type": "string",
+            "description": "The quarkd version that wrote the bundle."
+          }
+        }
+      },
+      "BundleTarget": {
+        "type": "object",
+        "description": "One Project the bundle makes.",
+        "required": [
+          "name",
+          "dir",
+          "counts"
+        ],
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/BundleCounts"
+          },
+          "dir": {
+            "type": "string",
+            "description": "Its directory under `targets/`."
+          },
+          "files": {
+            "type": "object",
+            "description": "SHA-256 (hex) of each file under the target's directory, by path\nrelative to it. Empty in a dry run.",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "name": {
+            "type": "string",
+            "description": "The new Project's name."
+          },
+          "project_repo_head": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project repo's `main` at export time; absent when the Project has\nno Project repo yet."
+          }
+        }
+      },
       "Capabilities": {
         "type": "object",
         "description": "Which optional features and UI surfaces are enabled on this daemon.\n\nDesktop installs default to everything on (except OS-gated features like the\nmacOS Keychain). Hosted deployments turn off local-only surfaces via\n`QUARKD_HOSTED_LISTEN` or individual `QUARKD_DISABLE_*` environment\nvariables, and the web app reads these flags to hide unavailable controls.",
@@ -12660,6 +14018,13 @@
             "$ref": "#/components/schemas/CheckStatus"
           }
         }
+      },
+      "CheckLevel": {
+        "type": "string",
+        "enum": [
+          "warn",
+          "block"
+        ]
       },
       "CheckStatus": {
         "type": "string",
@@ -13699,6 +15064,13 @@
               "null"
             ],
             "description": "Why the asker recommends it."
+          },
+          "team": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The team Project whose coordinator asked this in its program office\n(quark#614); the answer goes back to that team too."
           }
         }
       },
@@ -16517,6 +17889,76 @@
           }
         }
       },
+      "ImportedTarget": {
+        "type": "object",
+        "description": "One target of a bundle and what became of it.",
+        "required": [
+          "name",
+          "project_id",
+          "project",
+          "outcome",
+          "project_repo",
+          "issues",
+          "memories",
+          "decisions",
+          "memory_proposals",
+          "lfs_objects"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/PreflightCheck"
+            },
+            "description": "What preflight found for this target."
+          },
+          "decisions": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why, when `pending` or `not_imported`."
+          },
+          "dispatch": {
+            "$ref": "#/components/schemas/ImportOutcome",
+            "description": "Whether `dispatch.yaml` was rebuilt for the agents here."
+          },
+          "issues": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "lfs_objects": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "memories": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "memory_proposals": {
+            "$ref": "#/components/schemas/ImportCount"
+          },
+          "name": {
+            "type": "string"
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/ImportOutcome"
+          },
+          "project": {
+            "type": "string",
+            "description": "`created`, or `existing` when an earlier import made it."
+          },
+          "project_id": {
+            "type": "string",
+            "description": "The Project it made. A one-target bundle keeps the source Project's\nid; each target of a split gets a new one."
+          },
+          "project_repo": {
+            "$ref": "#/components/schemas/ImportOutcome",
+            "description": "Whether the Project repo (instructions, dispatch rules, memory,\nlibrary) came from the bundle."
+          }
+        }
+      },
       "InboxMessage": {
         "type": "object",
         "description": "A message from any channel, waiting until the coordinator handles it.",
@@ -17816,6 +19258,68 @@
           }
         }
       },
+      "MoveProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:move`: move the Project to another Quark.",
+        "required": [
+          "to",
+          "token"
+        ],
+        "properties": {
+          "split": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SplitSpec",
+                "description": "Move as these Projects instead of as one, such as teams and the\nprogram office they belong to: the bundle goes to the target's\n`/v1/imports/project`, and this Project is frozen once every one of\nthem is imported."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "to": {
+            "type": "string",
+            "description": "The target Quark's base URL, such as a Cluster's gateway\n(`https://…/dp/<id>`). The bundle goes to its\n`/v1/projects/{id}/import`."
+          },
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, sent as a bearer token. Used for\nthis move only and never stored."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds the target may take to set the Project up; default 300.",
+            "minimum": 0
+          }
+        }
+      },
+      "MoveReport": {
+        "type": "object",
+        "description": "What a move did.",
+        "required": [
+          "import"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "The target's import report."
+          },
+          "moved": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProjectMove",
+                "description": "The move, once the Project is frozen here; absent while the target\nis still setting it up (move again to finish)."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      },
       "MovedIssue": {
         "type": "object",
         "description": "One issue a migration moves.",
@@ -17842,6 +19346,22 @@
               "null"
             ],
             "description": "Its id where it went; absent in a dry run for one still to create."
+          }
+        }
+      },
+      "MovedTarget": {
+        "type": "object",
+        "description": "A Project a split move made at the target.",
+        "required": [
+          "project_id",
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
           }
         }
       },
@@ -17972,6 +19492,27 @@
         ],
         "properties": {
           "text": {
+            "type": "string"
+          }
+        }
+      },
+      "NewProjectLink": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}/links`: make an issue in this Project wait for\nan issue in another.",
+        "required": [
+          "issue_id",
+          "depends_on_project",
+          "depends_on_issue"
+        ],
+        "properties": {
+          "depends_on_issue": {
+            "type": "string"
+          },
+          "depends_on_project": {
+            "type": "string",
+            "description": "The other Project's id."
+          },
+          "issue_id": {
             "type": "string"
           }
         }
@@ -18313,6 +19854,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "pass_roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The roles agents may pass to AWS services with it. Credentials kept\nfrom before a change are asked for again ([`crate::cloud_credentials`])."
           },
           "provider": {
             "type": "string"
@@ -18716,6 +20264,34 @@
           }
         }
       },
+      "PreflightCheck": {
+        "type": "object",
+        "description": "Something a move or import should know about before it goes ahead.",
+        "required": [
+          "level",
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `coordinator_switched`,\n`dispatch_rebuilt` or `no_agent`."
+          },
+          "level": {
+            "$ref": "#/components/schemas/CheckLevel"
+          },
+          "message": {
+            "type": "string"
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The target directory it is about, when it is about one."
+          }
+        }
+      },
       "Project": {
         "type": "object",
         "description": "A Project: a goal-driven workspace that owns tasks, decisions and PRs.",
@@ -18803,6 +20379,13 @@
           },
           "name": {
             "type": "string"
+          },
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Project this one belongs to, such as a program office over team\nProjects. A child reads its parent's plan, decisions and group\nmemory, and raises cross-team decisions there. One level only."
           },
           "project_repo_path": {
             "type": [
@@ -19060,6 +20643,94 @@
           }
         }
       },
+      "ProjectImportReport": {
+        "type": "object",
+        "description": "What importing a bundle did, or with `dry_run` would do, per target.",
+        "required": [
+          "source",
+          "dry_run",
+          "targets"
+        ],
+        "properties": {
+          "dry_run": {
+            "type": "boolean"
+          },
+          "links": {
+            "$ref": "#/components/schemas/ImportCount",
+            "description": "Dependencies between the targets' issues (or on issues left in the\nsource Project), recorded as links between Projects."
+          },
+          "source": {
+            "$ref": "#/components/schemas/BundleSource"
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ImportedTarget"
+            }
+          }
+        }
+      },
+      "ProjectLink": {
+        "type": "object",
+        "description": "A dependency between issues in two Projects: `issue_id` in `project_id`\ndepends on `depends_on_issue` in `depends_on_project`.",
+        "required": [
+          "project_id",
+          "issue_id",
+          "depends_on_project",
+          "depends_on_issue",
+          "kind",
+          "created_at"
+        ],
+        "properties": {
+          "created_at": {
+            "type": "string"
+          },
+          "depends_on_issue": {
+            "type": "string"
+          },
+          "depends_on_project": {
+            "type": "string"
+          },
+          "depends_on_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The blocker's title, when it could be read."
+          },
+          "gate_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The Beads gate that keeps the waiting issue out of the ready list,\nwhen its Project keeps its issues in Beads."
+          },
+          "issue_id": {
+            "type": "string"
+          },
+          "issue_title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The waiting issue's title, when `GET /v1/projects/{id}/links` could\nread it."
+          },
+          "kind": {
+            "type": "string",
+            "description": "The Beads dependency type, such as `blocks`."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "resolved_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the blocker closed and the link stopped holding the issue."
+          }
+        }
+      },
       "ProjectMetrics": {
         "type": "object",
         "description": "How a Project's work went over a window of days.\n\nTask outcomes, lead time, interventions and relaunches come from the\nevent log (`events.db`), which mirrors firstmate's status lines and\nspawns. A status line's time is when the daemon read it, so lines written\nbefore the log started all carry the log's first time: `log_started_at`\nsays how far back the numbers reach.",
@@ -19137,6 +20808,47 @@
               "$ref": "#/components/schemas/UnavailableMetric"
             },
             "description": "Metrics the daemon cannot compute yet, and why."
+          }
+        }
+      },
+      "ProjectMove": {
+        "type": "object",
+        "description": "Where a Project moved to. While `returned_at` is absent the Project is\nfrozen where it was: archived, with its coordinator stopped.",
+        "required": [
+          "project_id",
+          "moved_to",
+          "moved_at",
+          "generation"
+        ],
+        "properties": {
+          "generation": {
+            "type": "integer",
+            "format": "int64",
+            "description": "How many times this Project has moved from here."
+          },
+          "moved_at": {
+            "type": "string"
+          },
+          "moved_to": {
+            "type": "string",
+            "description": "The Quark it moved to: its base URL, such as a Cluster's gateway."
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "returned_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When the move was undone and the Project unfrozen here."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovedTarget"
+            },
+            "description": "For a move as a split: the Projects it made at the target. Empty\nwhen the whole Project moved, keeping its id."
           }
         }
       },
@@ -19242,6 +20954,87 @@
               "null"
             ],
             "description": "The Project's own choice; absent when it uses the default."
+          }
+        }
+      },
+      "ProjectSecret": {
+        "type": "object",
+        "description": "One of a Project's secrets, without its value.",
+        "required": [
+          "id",
+          "name",
+          "env",
+          "hosts",
+          "header",
+          "prefix",
+          "mode",
+          "hint",
+          "since"
+        ],
+        "properties": {
+          "env": {
+            "type": "string"
+          },
+          "header": {
+            "type": "string"
+          },
+          "hint": {
+            "type": "string",
+            "description": "The value's last 4 characters."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Not tracked yet: always null."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`edge` or `value`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string",
+            "description": "When the value was last set."
+          }
+        }
+      },
+      "ProjectSecrets": {
+        "type": "object",
+        "description": "The Project's secrets, what its org allows, and where they are kept.",
+        "required": [
+          "secrets",
+          "rules",
+          "where"
+        ],
+        "properties": {
+          "rules": {
+            "$ref": "#/components/schemas/Rules"
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSecret"
+            }
+          },
+          "where": {
+            "type": "string",
+            "description": "`cloud`: at a Quark Cluster's edge; `local`: workers get the value."
           }
         }
       },
@@ -20177,6 +21970,46 @@
           }
         }
       },
+      "ReturnProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:return`: Move back. The target's copy is\narchived, its latest state brought back here, and the Project here runs\nagain.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, to archive and export its copy."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds to wait for Beads here; default 300.",
+            "minimum": 0
+          }
+        }
+      },
+      "ReturnReport": {
+        "type": "object",
+        "description": "What Move back did.",
+        "required": [
+          "import",
+          "moved"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "This Quark's import of the target's copy."
+          },
+          "moved": {
+            "$ref": "#/components/schemas/ProjectMove",
+            "description": "The move, now returned."
+          }
+        }
+      },
       "Review": {
         "type": "object",
         "description": "One submitted review.",
@@ -20268,6 +22101,37 @@
           "answer",
           "merge_approval"
         ]
+      },
+      "Rules": {
+        "type": "object",
+        "description": "What the Project's org allows: hosts `None` is any host; a listed name\ncovers its subdomains, `*.name` only its subdomains.",
+        "required": [
+          "allowed",
+          "value_mode"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "value_mode": {
+            "type": "boolean"
+          }
+        }
       },
       "SecretsKind": {
         "type": "string",
@@ -20380,11 +22244,63 @@
           }
         }
       },
+      "SetParent": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/parent`.",
+        "properties": {
+          "parent_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The parent Project's id; null takes the Project out of its parent."
+          }
+        }
+      },
       "SetProjectPersona": {
         "type": "object",
         "description": "Choose a Project's pack. `null` clears its override so it follows the\nglobal default again.",
         "properties": {
           "persona": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SetProjectSecret": {
+        "type": "object",
+        "description": "A secret to add, or a change to one (no value keeps it).",
+        "required": [
+          "name",
+          "env",
+          "mode"
+        ],
+        "properties": {
+          "env": {
+            "type": "string"
+          },
+          "header": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "description": "`edge` (only on a Quark Cluster) or `value`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "value": {
             "type": [
               "string",
               "null"
@@ -21018,6 +22934,147 @@
           },
           "workers": {
             "$ref": "#/components/schemas/TokenSpend"
+          }
+        }
+      },
+      "SplitPlan": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.",
+        "required": [
+          "dir",
+          "spec",
+          "shared_memories",
+          "shared_artifacts",
+          "lenient"
+        ],
+        "properties": {
+          "dir": {
+            "type": "string",
+            "description": "The plan's folder."
+          },
+          "lenient": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Teams whose `project.yaml` is not valid YAML and was read line by\nline."
+          },
+          "shared_artifacts": {
+            "type": "integer",
+            "description": "Library files several teams list, which go to the program office.",
+            "minimum": 0
+          },
+          "shared_memories": {
+            "type": "integer",
+            "description": "Memories several teams list, which go to the program office.",
+            "minimum": 0
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
+          }
+        }
+      },
+      "SplitSpec": {
+        "type": "object",
+        "description": "How to split a Project into several (quark#614): what each new Project\ntakes. Each issue, memory, decision and artifact goes to at most one\ntarget. What no target takes stays in the source Project, unless a\ntarget has `rest` set and takes it.",
+        "required": [
+          "targets"
+        ],
+        "properties": {
+          "parent": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The name of the target the others belong to, such as a program\noffice: importing makes it their parent."
+          },
+          "targets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SplitTarget"
+            }
+          }
+        }
+      },
+      "SplitTarget": {
+        "type": "object",
+        "description": "One Project a split makes.",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library artifacts by id."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Decisions by id."
+          },
+          "goal": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its goal; the source Project's when absent."
+          },
+          "instructions": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Its `instructions.md`, replacing the source Project's in its Project\nrepo."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues by id."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues carrying any of these labels."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Beads memories by key."
+          },
+          "memory_proposals": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Memory proposals by id."
+          },
+          "name": {
+            "type": "string"
+          },
+          "repos": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Its repos, by name; all of the source Project's when absent."
+          },
+          "rest": {
+            "type": "boolean",
+            "description": "Also take everything no other target takes. At most one target may."
           }
         }
       },
@@ -22515,6 +24572,19 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "UnmoveProject": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:unmove`: undo a move while nothing has happened\nat the target. The target's copy is archived first.",
+        "required": [
+          "token"
+        ],
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "A short-lived token for the target, to archive its copy."
           }
         }
       },
