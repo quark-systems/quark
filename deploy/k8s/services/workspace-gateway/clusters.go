@@ -687,7 +687,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	token := requestToken(r)
-	if token == "" {
+	// The desktop app always sends its bearer token; from its origins the session cookie counts for nothing, so the
+	// core can let those origins in without letting in an ambient credential.
+	if token == "" && appOrigin(r) == "" {
 		if ck, err := r.Cookie(sessionCookie); err == nil && ck.Value != "" {
 			token, _ = c.sessions.token(r.Context(), ck.Value, dp)
 		}
