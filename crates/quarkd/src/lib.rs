@@ -75,6 +75,7 @@ pub mod product_events;
 pub mod project_export;
 pub mod project_import;
 pub mod project_repo;
+pub mod project_secrets;
 pub mod project_sources;
 pub mod projector;
 pub mod provision;
@@ -209,6 +210,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         store.clone(),
         Arc::new(secret_store),
     ));
+    // Projects' custom secrets go into their workers' environment.
+    project_secrets::serve(store.clone());
     // Move legacy Keychain items to their owners before they are used.
     if config.remote.is_none() && capabilities.keychain && cfg!(target_os = "macos") {
         let projects: Vec<String> = store
@@ -741,6 +744,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
             )
         };
         remote_tasks.push(core.clone().spawn_heartbeats(state.store.clone()));
+        // Quark Cloud checks Projects' custom secrets and passes those at the
+        // edge on to the Quark Cluster.
+        project_secrets::set_cloud(core.clone());
         if let Some(c) = &cloud {
             match cloud_credentials::serve(c.clone()).await {
                 Ok(t) => remote_tasks.push(t),

@@ -1,0 +1,45 @@
+import { describe, expect, it } from "vitest";
+import { clashWith, envProblem, hostMatches, hostProblem, sentAsOf, usedLine, workerSees, type ProjectSecret } from "./secrets";
+
+const hf: ProjectSecret = {
+  id: "sec_hf0001", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"],
+  header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "x9Qa", since: "2026-12-21T00:00:00Z",
+};
+
+describe("project secrets", () => {
+  it("takes only a variable Quark doesn't set itself", () => {
+    expect(envProblem("HF_TOKEN")).toBeNull();
+    for (const bad of ["", "hf_token", "1X", "GH_TOKEN", "QUARK_X", "AWS_SECRET_ACCESS_KEY", "PATH"]) expect(envProblem(bad)).not.toBeNull();
+  });
+
+  it("takes only a service's own host", () => {
+    expect(hostProblem("huggingface.co")).toBeNull();
+    expect(hostProblem("*.huggingface.co")).toBeNull();
+    for (const bad of ["*", "*.co", "https://x.com/a", "github.com", "api.github.com", "acme.atlassian.net", "api.linear.app"]) {
+      expect(hostProblem(bad), bad).not.toBeNull();
+    }
+  });
+
+  it("matches a host to a pattern", () => {
+    expect(hostMatches("api.huggingface.co", ["*.huggingface.co"])).toBe(true);
+    expect(hostMatches("huggingface.co", ["*.huggingface.co"])).toBe(true);
+    expect(hostMatches("evilhuggingface.co", ["*.huggingface.co"])).toBe(false);
+  });
+
+  it("finds a secret that goes the same way at the edge", () => {
+    const other = { hosts: ["huggingface.co"], header: "authorization", mode: "edge" as const };
+    expect(clashWith(other, [hf])?.id).toBe("sec_hf0001");
+    expect(clashWith({ ...other, id: "sec_hf0001" }, [hf])).toBeNull();
+    expect(clashWith({ ...other, mode: "value" }, [hf])).toBeNull();
+    expect(clashWith({ ...other, header: "X-API-Key" }, [hf])).toBeNull();
+  });
+
+  it("says what a worker holds and how a secret travels", () => {
+    expect(workerSees("HF_TOKEN", "edge", "hf_abcdef")).toBe("HF_TOKEN=quark-edge-secret-…");
+    expect(workerSees("HF_TOKEN", "value", "hf_abcdef")).toBe("HF_TOKEN=hf_••••••••cdef");
+    expect(usedLine(hf)).toBe("huggingface.co, *.huggingface.co · Authorization: Bearer");
+    expect(usedLine({ ...hf, mode: "value" })).toBe("In the worker's environment");
+    expect(sentAsOf("Authorization", "Bearer ")).toBe("bearer");
+    expect(sentAsOf("X-Other", "")).toBe("other");
+  });
+});

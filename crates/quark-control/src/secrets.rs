@@ -319,8 +319,9 @@ pub async fn core_put_secret(
     if b.mode != "edge" && b.mode != "value" {
         return Err(ApiError::bad("mode must be edge or value"));
     }
-    if b.hosts.is_empty() || b.hosts.len() > 16 {
-        return Err(ApiError::bad("a secret needs 1 to 16 hosts"));
+    // At the edge a secret goes only to its hosts; a real value goes wherever the tool sends it, so hosts are optional.
+    if (b.mode == "edge" && b.hosts.is_empty()) || b.hosts.len() > 16 {
+        return Err(ApiError::bad("a secret at the edge needs 1 to 16 hosts"));
     }
     let hosts = clean(b.hosts)?;
     let (p, _) = policy_of(&app, &d.org_id).await?;

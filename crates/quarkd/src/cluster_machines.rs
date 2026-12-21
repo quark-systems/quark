@@ -44,8 +44,10 @@ pub trait ClusterApi: Send + Sync {
     async fn machines(&self) -> anyhow::Result<Vec<MachineInfo>>;
     /// `None`: no such worker host.
     async fn machine(&self, name: &str) -> anyhow::Result<Option<MachineInfo>>;
-    /// Make the worker host, or wake it; returns once it runs.
-    async fn put_machine(&self, name: &str) -> anyhow::Result<MachineInfo>;
+    /// Make the worker host, or wake it; returns once it runs. A host made
+    /// for `project` runs that Project's workers alone, and its egress
+    /// carries the Project's secrets ([`crate::project_secrets`]).
+    async fn put_machine(&self, name: &str, project: Option<&str>) -> anyhow::Result<MachineInfo>;
     async fn suspend_machine(&self, name: &str) -> anyhow::Result<()>;
     /// Back to its last saved snapshot, asleep. An error when the Quark
     /// Cluster can't revert it in its state.
@@ -61,6 +63,8 @@ pub struct ClusterMachines {
     api: Arc<dyn ClusterApi>,
     enrolments: Arc<Enrolments>,
     data_plane: String,
+    /// Worker hosts made for one Project's workers alone, by machine name.
+    pins: std::sync::RwLock<std::collections::HashMap<String, String>>,
 }
 
 impl ClusterMachines {
@@ -69,7 +73,24 @@ impl ClusterMachines {
             api,
             enrolments,
             data_plane: data_plane.to_string(),
+            pins: Default::default(),
         }
+    }
+
+    /// `machine` runs `project`'s workers alone: making or waking it says so.
+    pub fn pin(&self, machine: &str, project: &str) {
+        self.pins
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(machine.to_string(), project.to_string());
+    }
+
+    fn project_of(&self, machine: &str) -> Option<String> {
+        self.pins
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(machine)
+            .cloned()
     }
 }
 
@@ -134,7 +155,7 @@ impl Backend for ClusterMachines {
     async fn create(&self, spec: &MachineSpec) -> Result<Machine> {
         let m = self
             .api
-            .put_machine(&spec.name)
+            .put_machine(&spec.name, self.project_of(&spec.name).as_deref())
             .await
             .map_err(|e| backend_err("making the worker host", e))?;
         Ok(machine(m))
@@ -162,7 +183,7 @@ impl Backend for ClusterMachines {
 
     async fn wake(&self, name: &str) -> Result<()> {
         self.api
-            .put_machine(name)
+            .put_machine(name, self.project_of(name).as_deref())
             .await
             .map(|_| ())
             .map_err(|e| backend_err("waking the worker host", e))
@@ -269,8 +290,16 @@ mod tests {
                 state: "suspended".into(),
             }))
         }
-        async fn put_machine(&self, name: &str) -> anyhow::Result<MachineInfo> {
-            self.calls.lock().unwrap().push(format!("put {name}"));
+        async fn put_machine(
+            &self,
+            name: &str,
+            project: Option<&str>,
+        ) -> anyhow::Result<MachineInfo> {
+            let for_project = project.map(|p| format!(" for {p}")).unwrap_or_default();
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("put {name}{for_project}"));
             Ok(MachineInfo {
                 name: name.into(),
                 id: "uid-1".into(),
@@ -336,6 +365,22 @@ mod tests {
                 "link w1",
                 "get w1"
             ]
+        );
+        // A worker host made for one Project says so every time it is made or woken.
+        b.pin("p1", "prj_1");
+        b.create(&MachineSpec {
+            name: "p1".into(),
+            image: None,
+            cpus: None,
+            labels: Default::default(),
+        })
+        .await
+        .unwrap();
+        b.wake("p1").await.unwrap();
+        let calls = api.calls.lock().unwrap();
+        assert_eq!(
+            calls[calls.len() - 2..],
+            ["put p1 for prj_1", "put p1 for prj_1"]
         );
     }
 }

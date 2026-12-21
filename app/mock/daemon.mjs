@@ -58,8 +58,8 @@ const projects = new Map();
 /** Custom secrets per project id (src/secrets.ts); values are never kept, only the last 4 characters. */
 const projectSecrets = new Map();
 const demoSecrets = () => [
-  { id: "sec_hf", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "x9Qa", since: "2026-12-18T15:00:00Z", last_used: new Date(Date.now() - 40 * 60000).toISOString() },
-  { id: "sec_groq", name: "Groq", env: "GROQ_API_KEY", hosts: ["api.groq.com"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "7d2k", since: "2026-12-17T15:00:00Z", last_used: "2026-12-18T20:00:00Z" },
+  { id: "sec_hf0001", name: "Hugging Face", env: "HF_TOKEN", hosts: ["huggingface.co", "*.huggingface.co"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "x9Qa", since: "2026-12-18T15:00:00Z", last_used: new Date(Date.now() - 40 * 60000).toISOString() },
+  { id: "sec_groq01", name: "Groq", env: "GROQ_API_KEY", hosts: ["api.groq.com"], header: "Authorization", prefix: "Bearer ", mode: "edge", hint: "7d2k", since: "2026-12-17T15:00:00Z", last_used: "2026-12-18T20:00:00Z" },
   { id: "sec_cosign", name: "Release signing", env: "COSIGN_PASSWORD", hosts: [], header: "", prefix: "", mode: "value", hint: "pa55", since: "2026-12-19T15:00:00Z", last_used: null },
 ];
 const tasks = new Map();

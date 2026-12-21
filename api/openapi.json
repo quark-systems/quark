@@ -8016,6 +8016,248 @@
         }
       }
     },
+    "/v1/projects/{id}/secrets": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The Project's custom secrets.",
+        "operationId": "get_secrets",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecrets"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Add a secret to the Project.",
+        "operationId": "add_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecret"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "`policy`: the org's policy doesn't allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`exists`: the variable is taken; `clash`: same header and host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/secrets/{secret}": {
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Change one of the Project's secrets; no value keeps the one it has.",
+        "operationId": "change_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "secret",
+            "in": "path",
+            "description": "Secret id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetProjectSecret"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSecret"
+                }
+              }
+            }
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Remove one of the Project's secrets, and its value. Always allowed.",
+        "operationId": "remove_secret",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "secret",
+            "in": "path",
+            "description": "Secret id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/settings": {
       "get": {
         "tags": [
@@ -20715,6 +20957,87 @@
           }
         }
       },
+      "ProjectSecret": {
+        "type": "object",
+        "description": "One of a Project's secrets, without its value.",
+        "required": [
+          "id",
+          "name",
+          "env",
+          "hosts",
+          "header",
+          "prefix",
+          "mode",
+          "hint",
+          "since"
+        ],
+        "properties": {
+          "env": {
+            "type": "string"
+          },
+          "header": {
+            "type": "string"
+          },
+          "hint": {
+            "type": "string",
+            "description": "The value's last 4 characters."
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "id": {
+            "type": "string"
+          },
+          "last_used": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Not tracked yet: always null."
+          },
+          "mode": {
+            "type": "string",
+            "description": "`edge` or `value`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string",
+            "description": "When the value was last set."
+          }
+        }
+      },
+      "ProjectSecrets": {
+        "type": "object",
+        "description": "The Project's secrets, what its org allows, and where they are kept.",
+        "required": [
+          "secrets",
+          "rules",
+          "where"
+        ],
+        "properties": {
+          "rules": {
+            "$ref": "#/components/schemas/Rules"
+          },
+          "secrets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectSecret"
+            }
+          },
+          "where": {
+            "type": "string",
+            "description": "`cloud`: at a Quark Cluster's edge; `local`: workers get the value."
+          }
+        }
+      },
       "ProjectSettings": {
         "type": "object",
         "description": "Every per-Project switch, read in one call.\n\nStanding approval and holdout tests change through\n`PATCH /v1/projects/{id}/settings`; dispatch rules and memory have their\nown endpoints, summarized here.",
@@ -21779,6 +22102,37 @@
           "merge_approval"
         ]
       },
+      "Rules": {
+        "type": "object",
+        "description": "What the Project's org allows: hosts `None` is any host; a listed name\ncovers its subdomains, `*.name` only its subdomains.",
+        "required": [
+          "allowed",
+          "value_mode"
+        ],
+        "properties": {
+          "allowed": {
+            "type": "boolean"
+          },
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hosts": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "value_mode": {
+            "type": "boolean"
+          }
+        }
+      },
       "SecretsKind": {
         "type": "string",
         "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
@@ -21908,6 +22262,45 @@
         "description": "Choose a Project's pack. `null` clears its override so it follows the\nglobal default again.",
         "properties": {
           "persona": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SetProjectSecret": {
+        "type": "object",
+        "description": "A secret to add, or a change to one (no value keeps it).",
+        "required": [
+          "name",
+          "env",
+          "mode"
+        ],
+        "properties": {
+          "env": {
+            "type": "string"
+          },
+          "header": {
+            "type": "string"
+          },
+          "hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mode": {
+            "type": "string",
+            "description": "`edge` (only on a Quark Cluster) or `value`."
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          },
+          "value": {
             "type": [
               "string",
               "null"

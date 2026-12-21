@@ -2342,3 +2342,124 @@ async fn the_owners_builder_id_is_a_placeholder_login_for_kiro() {
     reconcile(&accounts, &of(true), &keys_only).await.unwrap();
     assert!(kept().await.is_empty(), "{:?}", kept().await);
 }
+
+/// Off a Quark Cluster, a Project's custom secrets are its own and kept in
+/// the Keychain: two Projects can give the same variable different values.
+#[tokio::test]
+async fn projects_keep_their_own_custom_secrets() {
+    let s = setup();
+    let a = project(&s, "alpha").await;
+    let b = project(&s, "beta").await;
+    let (status, v) = call(&s.app, "GET", &format!("/v1/projects/{a}/secrets"), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["where"], "local");
+    assert_eq!(v["secrets"], json!([]));
+    assert_eq!(v["rules"]["value_mode"], true);
+
+    let hf = |value: &str| {
+        json!({"name": "Hugging Face", "env": "HF_TOKEN", "hosts": ["huggingface.co"],
+            "header": "Authorization", "prefix": "Bearer ", "mode": "value", "value": value})
+    };
+    let (status, sa) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/projects/{a}/secrets"),
+        Some(hf("hf_alpha1111")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sa}");
+    assert_eq!(
+        (sa["hint"].as_str(), sa["mode"].as_str()),
+        (Some("1111"), Some("value"))
+    );
+    assert!(!sa.to_string().contains("hf_alpha"));
+    let (status, sb) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/projects/{b}/secrets"),
+        Some(hf("hf_beta2222")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{sb}");
+    let (ida, idb) = (sa["id"].as_str().unwrap(), sb["id"].as_str().unwrap());
+    let mut services = s.secrets.services();
+    services.sort();
+    let mut want = vec![
+        format!("quark/projects/{a}/secrets/{ida}"),
+        format!("quark/projects/{b}/secrets/{idb}"),
+    ];
+    want.sort();
+    assert_eq!(services, want);
+
+    // Once per variable; no edge here; Quark's own variables are taken.
+    let (status, _) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/projects/{a}/secrets"),
+        Some(hf("hf_again")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let mut edge = hf("hf_x");
+    edge["mode"] = json!("edge");
+    edge["env"] = json!("HF_TOKEN_2");
+    let (status, _) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/projects/{a}/secrets"),
+        Some(edge),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let mut gh = hf("ghp_x");
+    gh["env"] = json!("GH_TOKEN");
+    let (status, _) = call(
+        &s.app,
+        "POST",
+        &format!("/v1/projects/{a}/secrets"),
+        Some(gh),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A change without a value keeps it.
+    let mut renamed = hf("");
+    renamed["name"] = json!("HF");
+    renamed.as_object_mut().unwrap().remove("value");
+    let (status, v) = call(
+        &s.app,
+        "PUT",
+        &format!("/v1/projects/{a}/secrets/{ida}"),
+        Some(renamed),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (v["name"].as_str(), v["hint"].as_str()),
+        (Some("HF"), Some("1111"))
+    );
+    let (_, v) = call(&s.app, "GET", &format!("/v1/projects/{a}/secrets"), None).await;
+    assert_eq!(v["secrets"].as_array().unwrap().len(), 1);
+
+    // Removing forgets the value; the other Project keeps its own.
+    let (status, _) = call(
+        &s.app,
+        "DELETE",
+        &format!("/v1/projects/{a}/secrets/{ida}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        s.secrets.services(),
+        vec![format!("quark/projects/{b}/secrets/{idb}")]
+    );
+    let (status, _) = call(
+        &s.app,
+        "DELETE",
+        &format!("/v1/projects/{a}/secrets/{ida}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

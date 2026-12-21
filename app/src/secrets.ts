@@ -79,17 +79,16 @@ export function clashWith(s: { id?: string; hosts: string[]; header: string; mod
     && o.hosts.some((h) => s.hosts.map((x) => x.toLowerCase()).includes(h.toLowerCase()))) ?? null;
 }
 
-/** The value's own leading prefix (hf_, sk-, r8_), kept on the stand-in for tools that check a key's shape. */
+/** The value's own leading prefix (hf_, sk-, r8_), shown on a masked value. */
 export function keyPrefix(value: string): string {
   return /^([A-Za-z0-9]{1,8}[_-])/.exec(value.trim())?.[1] ?? "";
 }
 
-/** What a worker's environment holds, shown in the form: the stand-in, or a masked real value. */
+/** What a worker's environment holds, shown in the form: the stand-in quarkd gives it, or a masked real value. */
 export function workerSees(env: string, mode: "edge" | "value", value: string, hint?: string): string {
   const name = env || "MY_SECRET";
-  const pre = keyPrefix(value);
-  if (mode === "value") return `${name}=${pre}••••••••${value ? value.trim().slice(-4) : hint ?? "••••"}`;
-  return `${name}=${pre}quark-secret-…`;
+  if (mode === "value") return `${name}=${keyPrefix(value)}••••••••${value ? value.trim().slice(-4) : hint ?? "••••"}`;
+  return `${name}=quark-edge-secret-…`;
 }
 
 /** How the secret travels, in words: "Swapped into Authorization: Bearer on 2 hosts". */
