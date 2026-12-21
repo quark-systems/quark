@@ -668,6 +668,16 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
 		return
 	}
+	// The desktop app calls a Cluster from its own origin (tauri://localhost and the like). Its CORS preflight carries
+	// no token, so it is answered here, and so are this gateway's own errors (401, asleep, waking), which the app must
+	// read. The core's answers carry quarkd's own CORS headers.
+	if origin := appOrigin(r); origin != "" {
+		if r.Method == http.MethodOptions && r.Header.Get("Access-Control-Request-Method") != "" {
+			appPreflight(w, origin)
+			return
+		}
+		appCORS(w, origin)
+	}
 	if rest == "/code" || strings.HasPrefix(rest, "/code/") { // a core runs no editor (workspace-entrypoint)
 		clusterError(w, http.StatusNotFound, "not_found", "no such path")
 		return
@@ -728,7 +738,44 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	r2.URL.Path = rest
 	r2.URL.RawPath = ""
 	r2.Header.Set("Authorization", "Bearer "+token)
+	// quarkd sets its own CORS headers; two Access-Control-Allow-Origin values would make the browser refuse both.
+	for _, h := range appCORSHeaders {
+		w.Header().Del(h)
+	}
 	c.proxy.ServeHTTP(w, r2)
+}
+
+// appOrigins are the desktop app's origins, as quarkd allows them (crates/quarkd/src/api/mod.rs APP_ORIGINS).
+var appOrigins = map[string]bool{
+	"tauri://localhost":      true,
+	"http://tauri.localhost": true,
+	"http://localhost:1420":  true,
+	"http://127.0.0.1:1420":  true,
+}
+
+var appCORSHeaders = []string{"Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Vary"}
+
+// appOrigin is the request's Origin when it is the desktop app's, else "".
+func appOrigin(r *http.Request) string {
+	if o := r.Header.Get("Origin"); appOrigins[o] {
+		return o
+	}
+	return ""
+}
+
+func appCORS(w http.ResponseWriter, origin string) {
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", Retry-After")
+	w.Header().Set("Vary", "Origin")
+}
+
+// appPreflight answers the desktop app's CORS preflight with what quarkd allows.
+func appPreflight(w http.ResponseWriter, origin string) {
+	appCORS(w, origin)
+	w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE")
+	w.Header().Set("Access-Control-Allow-Headers", "content-type, accept, authorization, x-quark-wake")
+	w.Header().Set("Access-Control-Max-Age", "600")
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // seen answers activePath: it records the time (throttled) and never touches the actor.
