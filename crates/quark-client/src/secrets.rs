@@ -1,12 +1,18 @@
 //! One secret per account: a Quark Cloud refresh token (`cloud:<control>`)
 //! or a hosted workspace's device token (the connection id).
 //!
-//! Release builds keep them in the login Keychain, generic-password items
-//! with service [`SERVICE`] and no access group, which both the app and
-//! QuarkBar can read when signed by the same team. A build run from source
-//! gets a new signature on every rebuild, so macOS would ask again each
-//! time; with `QUARK_DEV_SECRETS=file` a development build keeps them in
-//! `dev-secrets.json` (0600) beside the connection list instead.
+//! Builds signed by a team keep them in the login Keychain, generic-password
+//! items with service [`SERVICE`] and no access group, which both the app and
+//! QuarkBar can read when signed by the same team.
+//!
+//! On macOS a build without a team (one from source, ad-hoc signed) keeps them
+//! in `dev-secrets.json` (0600) beside the connection list instead. macOS ties
+//! a Keychain item to whichever such build wrote it last, and a Quark Cloud
+//! refresh token is rewritten every few minutes, so the app and QuarkBar would
+//! take turns locking each other out and macOS would ask for the login
+//! password each time, "Always Allow" or not.
+//!
+//! `QUARK_DEV_SECRETS` overrides that for development: `keychain` or `file`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -126,11 +132,67 @@ impl Secrets for FileSecrets {
     }
 }
 
-/// The Keychain, or the dev file when `dev_build` and `QUARK_DEV_SECRETS=file`.
-/// Pass `cfg!(debug_assertions)` so release builds ignore the variable.
+/// Whether to use the dev file: a build without a team's signature does unless
+/// told `keychain`; a team-signed one only when it is a dev build told `file`.
+fn use_file(wanted: Option<&str>, dev_build: bool, team_signed: bool) -> bool {
+    match wanted {
+        Some("keychain") => false,
+        Some("file") => dev_build || !team_signed,
+        _ => !team_signed,
+    }
+}
+
+/// Whether a team signed this build. True when macOS cannot say, so a failed
+/// check never moves a release build's secrets out of the Keychain.
+#[cfg(target_os = "macos")]
+fn team_signed() -> bool {
+    use core_foundation::base::{CFRelease, CFTypeRef, OSStatus, TCFType};
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::CFStringRef;
+
+    const SIGNING_INFORMATION: u32 = 1 << 1; // kSecCSSigningInformation
+
+    #[link(name = "Security", kind = "framework")]
+    extern "C" {
+        static kSecCodeInfoTeamIdentifier: CFStringRef;
+        fn SecCodeCopySelf(flags: u32, code: *mut CFTypeRef) -> OSStatus;
+        fn SecCodeCopySigningInformation(
+            code: CFTypeRef,
+            flags: u32,
+            info: *mut CFDictionaryRef,
+        ) -> OSStatus;
+    }
+
+    // SAFETY: both calls follow the Create rule, so each non-null result is
+    // released exactly once: `code` here, `info` by the CFDictionary.
+    unsafe {
+        let mut code: CFTypeRef = std::ptr::null();
+        if SecCodeCopySelf(0, &mut code) != 0 || code.is_null() {
+            return true;
+        }
+        let mut info: CFDictionaryRef = std::ptr::null();
+        let status = SecCodeCopySigningInformation(code, SIGNING_INFORMATION, &mut info);
+        CFRelease(code);
+        if status != 0 || info.is_null() {
+            return true;
+        }
+        let info: CFDictionary = CFDictionary::wrap_under_create_rule(info);
+        info.contains_key(&kSecCodeInfoTeamIdentifier.cast())
+    }
+}
+
+/// Only macOS ties a stored secret to the signature of the build that wrote it.
+#[cfg(not(target_os = "macos"))]
+fn team_signed() -> bool {
+    true
+}
+
+/// The Keychain, or the dev file for a macOS build no team signed (see the
+/// module's notes). Pass `cfg!(debug_assertions)` as `dev_build`, so signed
+/// release builds ignore `QUARK_DEV_SECRETS=file`.
 pub fn default_secrets(store_dir: impl Into<PathBuf>, dev_build: bool) -> Box<dyn Secrets> {
-    let wants_file = std::env::var("QUARK_DEV_SECRETS").is_ok_and(|v| v == "file");
-    if dev_build && wants_file {
+    let wanted = std::env::var("QUARK_DEV_SECRETS").ok();
+    if use_file(wanted.as_deref(), dev_build, team_signed()) {
         Box::new(FileSecrets::new(store_dir))
     } else {
         Box::new(KeychainSecrets)
@@ -163,12 +225,29 @@ mod tests {
         }
     }
 
+    // These never open the real Keychain: a test binary is a new signature
+    // each time, so macOS would ask for the login password.
     #[test]
-    fn release_builds_ignore_the_dev_switch() {
-        // Only the type is observable; a release build never picks the file.
-        let d = tempfile::tempdir().unwrap();
-        let s = default_secrets(d.path(), false);
-        s.set("x", "y").ok();
-        assert!(!d.path().join(DEV_FILE).exists());
+    fn signed_release_builds_ignore_the_file_switch() {
+        assert!(!use_file(None, false, true));
+        assert!(!use_file(Some("file"), false, true));
+        assert!(use_file(Some("file"), true, true));
+        assert!(!use_file(None, true, true));
+    }
+
+    #[test]
+    fn builds_without_a_team_use_the_file_unless_told_keychain() {
+        for dev_build in [true, false] {
+            assert!(use_file(None, dev_build, false));
+            assert!(use_file(Some("file"), dev_build, false));
+            assert!(!use_file(Some("keychain"), dev_build, false));
+        }
+    }
+
+    /// Cargo's test binaries are ad-hoc signed by the linker.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_test_binary_has_no_team() {
+        assert!(!team_signed());
     }
 }

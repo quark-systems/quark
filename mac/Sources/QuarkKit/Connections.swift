@@ -23,8 +23,11 @@ import Security
 //   Fields this version does not know are kept.
 // - Secrets: login Keychain generic passwords, service "Quark connection",
 //   account `cloud:<Quark Cloud URL>` for a Quark Cloud sign-in (it covers
-//   all its Clusters) or the connection id. A development build may use
-//   `dev-secrets.json` with QUARK_DEV_SECRETS=file.
+//   all its Clusters) or the connection id. A build no team signed (one from
+//   source) uses `dev-secrets.json` instead: macOS ties an item to whichever
+//   such build wrote it last, and the sign-in is rewritten every few minutes,
+//   so the app and QuarkBar would keep setting off the Keychain prompt.
+//   QUARK_DEV_SECRETS=keychain or =file overrides that for development.
 
 public enum ConnectionKind: String, Codable, Sendable {
     case local, hosted, cloud, unknown
@@ -381,12 +384,43 @@ public struct FileSecrets: ConnectionSecrets {
     }
 }
 
-/// The Keychain, or the dev file for a debug build run with QUARK_DEV_SECRETS=file.
+/// Whether to use the dev file, as `use_file` in crates/quark-client: a build without a team's
+/// signature does unless told `keychain`; a team-signed one only when a debug build told `file`.
+func useFileSecrets(wanted: String?, devBuild: Bool, teamSigned: Bool) -> Bool {
+    switch wanted {
+    case "keychain": return false
+    case "file": return devBuild || !teamSigned
+    default: return !teamSigned
+    }
+}
+
+#if os(macOS)
+/// Whether a team signed this build. True when macOS cannot say, so a failed check never
+/// moves a release build's secrets out of the Keychain.
+func isTeamSigned() -> Bool {
+    var code: SecCode?
+    guard SecCodeCopySelf([], &code) == errSecSuccess, let code else { return true }
+    var onDisk: SecStaticCode?
+    guard SecCodeCopyStaticCode(code, [], &onDisk) == errSecSuccess, let onDisk else { return true }
+    var info: CFDictionary?
+    let flags = SecCSFlags(rawValue: kSecCSSigningInformation)
+    guard SecCodeCopySigningInformation(onDisk, flags, &info) == errSecSuccess,
+          let info = info as? [String: Any] else { return true }
+    return info[kSecCodeInfoTeamIdentifier as String] != nil
+}
+#endif
+
+/// The Keychain, or the dev file for a macOS build no team signed.
 public func defaultSecrets(store: ConnectionStore, env: [String: String] = ProcessInfo.processInfo.environment) -> ConnectionSecrets {
+    #if os(macOS)
     #if DEBUG
-    if env["QUARK_DEV_SECRETS"] == "file" { return FileSecrets(dir: store.dir) }
+    let devBuild = true
+    #else
+    let devBuild = false
     #endif
-    #if canImport(Security)
+    if useFileSecrets(wanted: env["QUARK_DEV_SECRETS"], devBuild: devBuild, teamSigned: isTeamSigned()) {
+        return FileSecrets(dir: store.dir)
+    }
     return KeychainSecrets()
     #else
     return FileSecrets(dir: store.dir)
