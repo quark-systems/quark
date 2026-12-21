@@ -301,6 +301,15 @@ func TestClusterBrowserSessionIsTradedForAToken(t *testing.T) {
 	if w := get("/dp/dp_abc/v1/projects", "rt_bad", "application/json"); w.Code != 401 {
 		t.Fatalf("bad session, api: %d", w.Code)
 	}
+	// From the desktop app's origin the session cookie counts for nothing: the app sends its bearer token.
+	r := httptest.NewRequest("GET", "/dp/dp_abc/v1/projects", nil)
+	r.Header.Set("Origin", "tauri://localhost")
+	r.AddCookie(&http.Cookie{Name: "quark_cloud_session", Value: "rt_good"})
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Fatalf("good session from the app's origin: %d", w.Code)
+	}
 }
 
 func TestFrontDoorSendsOtherPathsToQuarkCloud(t *testing.T) {

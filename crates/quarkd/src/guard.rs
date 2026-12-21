@@ -198,7 +198,7 @@ async fn hosted_origin_check(req: Request, next: Next) -> Response {
         let ok = origin_hv
             .to_str()
             .ok()
-            .is_some_and(|origin| origin_matches_host(origin, host));
+            .is_some_and(|origin| origin_matches_host(origin, host) || is_app_origin(origin));
         if !ok {
             tracing::warn!(origin = ?origin_hv, %host, path = %req.uri().path(), "rejected cross-origin request on hosted listener");
             return forbidden(
@@ -208,6 +208,13 @@ async fn hosted_origin_check(req: Request, next: Next) -> Response {
         }
     }
     next.run(req).await
+}
+
+/// The desktop app reaches a Quark Cluster's core from its own origin (`tauri://localhost`,
+/// or the Vite dev server), always with a bearer token: Quark Cloud's gateway refuses its
+/// session cookie from those origins, so allowing them here lets in no ambient credential.
+fn is_app_origin(origin: &str) -> bool {
+    crate::api::APP_ORIGINS.contains(&origin.trim())
 }
 
 /// True when `origin` parses as an `http`/`https` URI whose host (and effective
@@ -310,6 +317,41 @@ mod tests {
             "127.0.0.1:8080"
         ));
         assert!(!origin_matches_host("null", "ws.quark.example"));
+    }
+
+    #[tokio::test]
+    async fn hosted_listener_lets_the_desktop_app_in() {
+        use tower::ServiceExt;
+        let app = hosted_router(
+            axum::Router::new().route("/v1/health", axum::routing::get(|| async { "ok" })),
+            None,
+        );
+        let call = |origin: &'static str| {
+            let app = app.clone();
+            async move {
+                app.oneshot(
+                    axum::http::Request::get("/v1/health")
+                        .header(header::HOST, "apptio.quark-systems.cloud")
+                        .header(header::ORIGIN, origin)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status()
+            }
+        };
+        for origin in crate::api::APP_ORIGINS {
+            assert_eq!(call(origin).await, axum::http::StatusCode::OK, "{origin}");
+        }
+        assert_eq!(
+            call("https://apptio.quark-systems.cloud").await,
+            axum::http::StatusCode::OK
+        );
+        assert_eq!(
+            call("https://evil.example").await,
+            axum::http::StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
