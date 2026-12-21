@@ -18,10 +18,16 @@ repo, say). DIR holds:
   backend.hcl       where Terraform keeps state (backend.hcl.example)
   telemetry.env     optional: POSTHOG_KEY=<PostHog project key> and POSTHOG_HOST=<host> (default PostHog's US
                     cloud). Without a key, Quark Cloud and its runtimes collect no telemetry and show none of it.
-  agent-sidecar.env optional: an agent sidecar binary to add to the workspace image (images/README.md, "Agent
-                    sidecar"): AGENT_SIDECAR_URL_ARM64 and AGENT_SIDECAR_SHA256_ARM64 (the cluster's architecture), and
-                    the same two with _AMD64. images() appends it as one more layer on the published image, in ECR
-                    only. Without them no sidecar is installed.
+  agent-sidecar.env optional: a daemon of the deployment's own beside the agents in every Cluster actor
+                    (docs/configuration/agent-sidecar.md). AGENT_SIDECAR_URL_ARM64 and AGENT_SIDECAR_SHA256_ARM64 (the
+                    cluster's architecture; the same two with _AMD64) add it to the workspace image: images() appends
+                    it as one more layer on the published image, in ECR only (images/README.md, "Agent sidecar").
+                    Every other AGENT_SIDECAR_<KEY>=<value> line is one of its settings, written to
+                    /tmp/quark-agent-sidecar/config.env in each actor (AGENT_SIDECAR_SETUP_COMMAND: a command line run
+                    once before its first start; Quark adds AGENT_SIDECAR_USER_ID, _ORG_ID and _RUNTIME_ID, each
+                    actor's own id, stable across cold boots); AGENT_ENV_<NAME>=<value> gives every agent <NAME>.
+                    Secrets go in Secrets Manager instead (`agent-sidecar-secrets`). With none of it there is no
+                    sidecar.
 
 Commands, in the order `up` runs them:
   state-bucket  create the versioned, encrypted, private S3 bucket backend.hcl names (once)
@@ -34,6 +40,8 @@ Commands, in the order `up` runs them:
   substrate     mirror the pinned Substrate images and gVisor assets, bootstrap its database, install it
   cloud-db      Quark Cloud's database and login on the shared RDS
   github-app    store Quark Cloud's GitHub App (sign-in and cores' repo tokens) in Secrets Manager, from files
+  agent-sidecar-secrets
+                store the agent sidecar's secrets (agent-sidecar.env's keys, from a file) in Secrets Manager
   images        check and mirror into ECR the images CI published and signed for HEAD (workspace-gateway,
                 github-credential-provider, quark-control and the workspace image the Cluster templates run); see
                 "Images" below. Waits while CI is still building them.
@@ -671,9 +679,9 @@ def signing_key(inst: Instance, image: str) -> str:
     return key
 
 
-def instance_env(inst: Instance, name: str) -> dict[str, str]:
-    """The instance's <name> file (KEY=VALUE lines, # comments), or {} when it is absent."""
-    f = inst.dir / name
+def env_file(f: Path) -> dict[str, str]:
+    """KEY=VALUE lines (# comments, blank lines); an absent file is empty. One pair of matching quotes around a value
+    is removed, and nothing else: `CMD=run --id "$ID"` keeps its closing quote."""
     if not f.is_file():
         return {}
     out = {}
@@ -681,8 +689,16 @@ def instance_env(inst: Instance, name: str) -> dict[str, str]:
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             k, v = line.split("=", 1)
-            out[k.strip()] = v.strip().strip('"').strip("'")
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "'\"":
+                v = v[1:-1]
+            out[k.strip()] = v
     return out
+
+
+def instance_env(inst: Instance, name: str) -> dict[str, str]:
+    """The instance's <name> file (KEY=VALUE lines, # comments), or {} when it is absent."""
+    return env_file(inst.dir / name)
 
 
 def telemetry_env(inst: Instance) -> dict[str, str]:
@@ -691,7 +707,32 @@ def telemetry_env(inst: Instance) -> dict[str, str]:
     return instance_env(inst, "telemetry.env")
 
 
+# The install keys: the binary images() adds to the workspace image (images/README.md, "Agent sidecar").
 SIDECAR_KEYS = tuple(f"AGENT_SIDECAR_{k}_{a}" for a in ("ARM64", "AMD64") for k in ("URL", "SHA256"))
+# The rest of agent-sidecar.env: the sidecar's settings, and the variables every agent gets (the prefix taken off).
+SIDECAR_SETTING, SIDECAR_AGENT_ENV = "AGENT_SIDECAR_", "AGENT_ENV_"
+# Settings Quark writes itself: the runtime owner's ids and each actor's own id.
+SIDECAR_QUARK_KEYS = ("AGENT_SIDECAR_USER_ID", "AGENT_SIDECAR_ORG_ID", "AGENT_SIDECAR_RUNTIME_ID")
+
+
+def agent_sidecar_split(values: dict[str, str], where: str) -> tuple[dict[str, str], dict[str, str]]:
+    """values' sidecar settings and agent variables, without the install keys. Any other key is a mistake;
+    quark-control checks the rest when it starts (docs/configuration/agent-sidecar.md)."""
+    settings, agent_env = {}, {}
+    for k, v in values.items():
+        if k in SIDECAR_KEYS:
+            sys.exit(f"{where}: {k}: an install key, which goes in the instance's agent-sidecar.env")
+        if k in SIDECAR_QUARK_KEYS:
+            sys.exit(f"{where}: {k}: Quark writes this one itself")
+        if k.startswith(SIDECAR_SETTING) and k != SIDECAR_SETTING:
+            settings[k] = v
+        elif k.startswith(SIDECAR_AGENT_ENV) and k != SIDECAR_AGENT_ENV:
+            agent_env[k.removeprefix(SIDECAR_AGENT_ENV)] = v
+        else:
+            sys.exit(
+                f"{where}: {k}: start each key with {SIDECAR_SETTING} (a setting) or {SIDECAR_AGENT_ENV} (an agent variable)"
+            )
+    return settings, agent_env
 
 
 def agent_sidecar(inst: Instance) -> dict[str, str]:
@@ -699,21 +740,49 @@ def agent_sidecar(inst: Instance) -> dict[str, str]:
     (no sidecar in the image) when the file is absent or sets nothing; each architecture needs both. images() adds
     the ARCH one to the workspace image as a layer of its own."""
     found = instance_env(inst, "agent-sidecar.env")
-    if unknown := sorted(set(found) - set(SIDECAR_KEYS)):
-        sys.exit(
-            f"{inst.dir / 'agent-sidecar.env'}: unknown keys {', '.join(unknown)} (known: {', '.join(SIDECAR_KEYS)})"
-        )
-    found = {k: v for k, v in found.items() if v}
+    where = str(inst.dir / "agent-sidecar.env")
+    agent_sidecar_split({k: v for k, v in found.items() if k not in SIDECAR_KEYS}, where)
+    found = {k: v for k, v in found.items() if k in SIDECAR_KEYS and v}
     for arch in ("ARM64", "AMD64"):
         if (f"AGENT_SIDECAR_URL_{arch}" in found) != (f"AGENT_SIDECAR_SHA256_{arch}" in found):
             sys.exit(
-                f"{inst.dir / 'agent-sidecar.env'}: set both AGENT_SIDECAR_URL_{arch} and AGENT_SIDECAR_SHA256_{arch}, or neither"
+                f"{where}: set both AGENT_SIDECAR_URL_{arch} and AGENT_SIDECAR_SHA256_{arch}, or neither"
             )
     if found and f"AGENT_SIDECAR_URL_{ARCH.upper()}" not in found:
         sys.exit(
             f"{inst.dir / 'agent-sidecar.env'}: the cluster runs linux/{ARCH}; set AGENT_SIDECAR_URL_{ARCH.upper()}"
         )
     return found
+
+
+def agent_sidecar_secret_name(inst: Instance) -> str:
+    return f"{inst.cluster}/quark-cloud/agent-sidecar"
+
+
+def agent_sidecar_settings(inst: Instance) -> tuple[dict[str, str], dict[str, str]] | None:
+    """The agent sidecar every Cluster actor runs: its settings and every agent's variables, from the instance's
+    agent-sidecar.env and the secrets stored by `agent-sidecar-secrets`. None: no sidecar (nothing installed or
+    set). An installed sidecar with no settings of its own is on: it waits for the settings file, which then holds
+    Quark's."""
+    plain = {k: v for k, v in instance_env(inst, "agent-sidecar.env").items() if k not in SIDECAR_KEYS}
+    secret_values = json.loads(sm_get(inst, agent_sidecar_secret_name(inst)) or "{}")
+    if both := sorted(plain.keys() & secret_values.keys()):
+        sys.exit(
+            f"agent sidecar: {', '.join(both)} set in agent-sidecar.env and in Secrets Manager; keep one"
+        )
+    settings, agent_env = agent_sidecar_split(plain | secret_values, "agent sidecar")
+    installed = bool(agent_sidecar(inst))
+    if not (installed or settings or agent_env):
+        return None
+    return settings, agent_env
+
+
+def agent_sidecar_secrets(inst: Instance, a: argparse.Namespace) -> None:
+    """The agent sidecar's secrets (KEY=VALUE lines in --file, settings and agent variables as in agent-sidecar.env)
+    into Secrets Manager. Values only travel through the file; an empty file removes them all."""
+    value = env_file(Path(a.file).expanduser())
+    agent_sidecar_split(value, a.file)
+    sm_put(inst, agent_sidecar_secret_name(inst), json.dumps(value), "Quark Cloud's agent sidecar secrets")
 
 
 def secret(name: str, namespace: str, data: dict[str, str]) -> dict:
@@ -732,6 +801,8 @@ def verified_namespaces(docs: list[dict]) -> list[dict]:
 def deploy(inst: Instance, hotfix: bool = False) -> None:
     hotfix = release_guard(hotfix)
     o = inst.out()
+    # Before anything is mirrored or changed, so a mistake in it stops the deploy here.
+    sidecar = agent_sidecar_settings(inst)
     pinned = images(inst, hotfix)
     image_policy(inst)
     monitoring(inst)  # the gateway's PROMETHEUS_URL
@@ -799,6 +870,8 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     console.print(
         "PostHog key set: telemetry on" if tele.get("POSTHOG_KEY") else "no PostHog key: telemetry off"
     )
+    console.print(f"agent sidecar on: {len(sidecar[0])} settings, {len(sidecar[1])} agent variables"
+                  if sidecar else "no agent sidecar")  # fmt: skip
     text = fill((MANIFESTS / "cloud/quark-cloud.yaml").read_text(), {
         "EKS_QUARK_CONTROL_IMAGE": pinned["quark-cloud/quark-control"],
         "EKS_PUBLIC_URL": inst.url,
@@ -822,7 +895,10 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
             "database-password": db["password"],
             "github-client-id": app["client-id"], "github-client-secret": app["client-secret"],
             "github-app-id": app["app-id"], "github-app-key": app["app-key"],
-            "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", "")}),
+            "posthog-key": tele.get("POSTHOG_KEY", ""), "posthog-host": tele.get("POSTHOG_HOST", ""),
+            # JSON objects for quark-control; an empty config means no sidecar, while {} is one with no settings.
+            "agent-sidecar-config": json.dumps(sidecar[0]) if sidecar else "",
+            "agent-sidecar-agent-env": json.dumps(sidecar[1]) if sidecar and sidecar[1] else ""}),
         secret("quark-cluster-api", "quark-cloud", {"token": token}),
         {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "rds-ca", "namespace": "quark-cloud"},
          "data": {"ca.pem": ca}},
@@ -947,6 +1023,8 @@ def main() -> int:
     gh.add_argument("--app-file", help="the JSON github_app_setup.py create --secret-file F --keep-key wrote")
     for f in ("client-id-file", "client-secret-file", "app-id-file", "app-key-file"):
         gh.add_argument(f"--{f}")
+    sc = sub.add_parser("agent-sidecar-secrets", help="store the agent sidecar's secrets, from a file")
+    sc.add_argument("--file", required=True, help="KEY=VALUE lines: AGENT_SIDECAR_<KEY> or AGENT_ENV_<NAME>")
     a = p.parse_args()
     inst = Instance(a.instance)
     commands = {
@@ -957,6 +1035,8 @@ def main() -> int:
     }  # fmt: skip
     if a.cmd == "github-app":
         github_app(inst, a)
+    elif a.cmd == "agent-sidecar-secrets":
+        agent_sidecar_secrets(inst, a)
     else:
         commands[a.cmd](inst)
     return 0

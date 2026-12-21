@@ -1,7 +1,9 @@
 # Quark Cloud (quark-control) on EKS, in namespace quark-cloud, on the shared RDS (rds.tf; database and login made by
 # `scripts/eks.py cloud-db`). scripts/eks.py fills in the EKS_* values and creates before applying:
 #   Secret quark-cloud: signing-key, database-password, github-client-id/-secret, github-app-id/-key
-#     (from Secrets Manager: <cluster>/quark-cloud/postgres, /signing-key, /github-app)
+#     (from Secrets Manager: <cluster>/quark-cloud/postgres, /signing-key, /github-app), and optional keys:
+#     posthog-key/-host (the instance's telemetry.env), agent-sidecar-config/-agent-env (its agent-sidecar.env and
+#     <cluster>/quark-cloud/agent-sidecar)
 #   Secret quark-cluster-api: the token Quark Cloud and workspace-gateway share (also in agent-system)
 #   ConfigMap rds-ca: the RDS CA bundle (verify-full)
 # People reach it through the gateway's cluster listener (k8s/eks/edge.yaml), which forwards every path but /dp/.
@@ -175,6 +177,16 @@ spec:
             - name: POSTHOG_HOST
               valueFrom:
                 secretKeyRef: {name: quark-cloud, key: posthog-host, optional: true}
+            # A daemon of the deployment's own beside the agents in every Cluster actor
+            # (docs/configuration/agent-sidecar.md): its settings and the variables every agent gets, as JSON
+            # objects, from the instance's agent-sidecar.env and <cluster>/quark-cloud/agent-sidecar (scripts/eks.py).
+            # Unset: no sidecar, and Clusters are told none.
+            - name: QUARK_CONTROL_AGENT_SIDECAR_CONFIG
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: agent-sidecar-config, optional: true}
+            - name: QUARK_CONTROL_AGENT_SIDECAR_AGENT_ENV
+              valueFrom:
+                secretKeyRef: {name: quark-cloud, key: agent-sidecar-agent-env, optional: true}
           ports:
             - containerPort: 8080
           readinessProbe:

@@ -42,6 +42,7 @@ while IFS= read -r line; do
     resume*) echo "working: back at it" >> "$QUARK_STATUS_FILE" ;;
     ship*) echo "done: PR https://github.com/o/r/pull/7 checks green" >> "$QUARK_STATUS_FILE" ;;
     commit*) echo x > file.txt && git add file.txt && git commit -qm x ;;
+    printenv*) printf 'SIDECAR_URL=%s\n' "${SIDECAR_URL:-}" >> "$dir/received" ;;
   esac
 done
 "#;
