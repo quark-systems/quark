@@ -267,11 +267,20 @@ impl ClaudeUsage {
         let scopeless = self.memory.lock().unwrap().scopeless.contains(&digest);
         if !scopeless {
             let v = self.fetch(token, false, None, now).await;
-            if v["providers"][0]["state"]["error"] != json!(SCOPE_ERROR) {
+            let state = &v["providers"][0]["state"];
+            if state["error"] == json!(SCOPE_ERROR) {
+                self.memory.lock().unwrap().scopeless.insert(digest);
+            } else if state["status"] != json!("rate_limited") {
                 return v;
             }
-            self.memory.lock().unwrap().scopeless.insert(digest.clone());
         }
+        self.read_headers(token, now).await
+    }
+
+    /// The reading from the rate-limit headers, probed at most every
+    /// `probe_every` per token.
+    async fn read_headers(&self, token: &str, now: OffsetDateTime) -> Value {
+        let digest = token_digest(token);
         if let Some((at, v)) = self.memory.lock().unwrap().probed.get(&digest) {
             if at.elapsed() < self.probe_every {
                 return v.clone();
@@ -729,11 +738,16 @@ impl super::LocalReading for ClaudeUsage {
         self.reading_for(self.default_dir.as_deref(), false).await
     }
 
-    /// A token account's reading (`claude setup-token`): the usage API with
-    /// the token. On a Quark Cluster the runtime holds a placeholder that
-    /// the edge replaces on api.anthropic.com, as for the agent itself.
+    /// A token account's reading (`claude setup-token`). Such a token can't
+    /// read the usage endpoint (it refuses the scope, or rate-limits it), so
+    /// the reading comes straight from the rate-limit headers. On a Quark
+    /// Cluster the runtime holds a placeholder that the edge replaces on
+    /// api.anthropic.com, as for the agent itself.
     async fn read_with_key(&self, key: &str) -> Option<Value> {
-        Some(self.read_token(key.trim()).await)
+        Some(
+            self.read_headers(key.trim(), OffsetDateTime::now_utc())
+                .await,
+        )
     }
 
     async fn read_account(&self, config_dir: Option<&Path>, grant: bool) -> Option<Value> {
@@ -872,7 +886,7 @@ mod tests {
             ),
         );
         r.messages_url = "https://example.test/v1/messages".into();
-        let v = r.read_with_key("sk-ant-oat01-x").await.unwrap();
+        let v = r.read_token("sk-ant-oat01-x").await;
         let p = &v["providers"][0];
         assert_eq!(p["state"]["status"], "fresh", "{v}");
         assert_eq!(
@@ -881,9 +895,15 @@ mod tests {
             "{v}"
         );
         // The next read reuses the probe and skips the usage endpoint.
-        let again = r.read_with_key("sk-ant-oat01-x").await.unwrap();
+        let again = r.read_token("sk-ant-oat01-x").await;
         assert_eq!(again["providers"][0]["state"]["status"], "fresh");
         assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
+
+        // A token account (`claude setup-token`) never asks the usage
+        // endpoint, which rate-limits or refuses such tokens.
+        let v = r.read_with_key("sk-ant-oat01-y").await.unwrap();
+        assert_eq!(v["providers"][0]["state"]["status"], "fresh", "{v}");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 3);
     }
 
     #[tokio::test]
