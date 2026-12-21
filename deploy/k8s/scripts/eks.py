@@ -607,6 +607,9 @@ def image_policy(inst: Instance) -> None:
          # The controller adds its own term to its webhooks' namespaceSelector, which then belongs to it: without this
          # every upgrade after the first install stops on that conflict. It puts the term back by itself.
          "--force-conflicts",
+         # Two webhooks, spread across nodes: with one, its PodDisruptionBudget (minAvailable 1) stops every node
+         # drain, such as a node group update, and a refused pod while it restarts (failurePolicy Fail).
+         "--set", "webhook.replicaCount=2",
          # Pods whose images no policy names (other platform pods in the labelled namespaces) are only warned about.
          "--set-string", "webhook.configData.no-match-policy=warn"])  # fmt: skip
     registry = inst.out()["ecr_registry"]
