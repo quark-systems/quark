@@ -96,13 +96,16 @@ fn id_segment(id: &str) -> Result<&str, String> {
     }
 }
 
-/// A console path: `/v1/me`, or `/v1/orgs/` followed by id segments.
+/// A console path: `/v1/me`, or `/v1/me/` or `/v1/orgs/` followed by id
+/// segments (the person's own sign-ins, such as `/v1/me/agents/claude`,
+/// and their orgs).
 fn console_path(path: &str) -> Result<(), String> {
     if path == "/v1/me" {
         return Ok(());
     }
     let rest = path
         .strip_prefix("/v1/orgs/")
+        .or_else(|| path.strip_prefix("/v1/me/"))
         .ok_or_else(|| format!("{path} is not a console path"))?;
     rest.split('/')
         .try_for_each(|seg| id_segment(seg).map(|_| ()))
@@ -698,10 +701,15 @@ pub fn device_name(app: &str) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn console_paths_are_the_org_api_only() {
+    fn console_paths_are_the_org_and_me_api_only() {
         assert!(super::console_path("/v1/me").is_ok());
         assert!(super::console_path("/v1/orgs/org_1/members").is_ok());
         assert!(super::console_path("/v1/orgs/org_1/invitations/inv_2").is_ok());
+        assert!(super::console_path("/v1/me/agents").is_ok());
+        assert!(super::console_path("/v1/me/agents/codex/chatgpt/finish").is_ok());
+        assert!(super::console_path("/v1/me/sessions/ses_1").is_ok());
+        assert!(super::console_path("/v1/me/../tokens").is_err());
+        assert!(super::console_path("/v1/me/").is_err());
         assert!(super::console_path("/v1/orgs/org_1/../tokens").is_err());
         assert!(super::console_path("/v1/tokens").is_err());
         assert!(super::console_path("/v1/orgs/").is_err());
