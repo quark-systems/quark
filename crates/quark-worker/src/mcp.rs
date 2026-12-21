@@ -372,8 +372,7 @@ pub fn tools() -> Value {
                     "kind": { "type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"], "description": "Defaults from the extension: .md doc, .html page (self-contained, no network), .svg/.mmd diagram, images, .csv data" },
                     "slug": { "type": "string", "description": "The artifact to add a version to, as an earlier answer named it" },
                     "note": { "type": "string", "description": "For a new version: what changed, in one line" }
-                },
-                "required": ["path"]
+                }
             }
         },
         {
@@ -529,6 +528,20 @@ mod tests {
                 "done"
             ]
         );
+    }
+
+    #[test]
+    fn an_artifact_may_be_text_with_no_path() {
+        // A client that checks calls against the schema would otherwise refuse
+        // `content` with `name`.
+        let tools = tools();
+        let artifact = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "artifact")
+            .unwrap();
+        assert!(artifact["inputSchema"].get("required").is_none());
     }
 
     #[tokio::test]
