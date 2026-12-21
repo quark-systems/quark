@@ -220,7 +220,8 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          When your result is easier to look at than to read (a plan, a report, a comparison, \
          a page, a screenshot), publish the file to the Project's library with \
          `artifact [path=<file in this worktree>]: <title>`; the same title again adds a \
-         version. Never put secrets in one.\n",
+         version. The file is copied when the line is read, and you get a message if it could \
+         not be published. Never put secrets in one.\n",
         status.display()
     ));
     out

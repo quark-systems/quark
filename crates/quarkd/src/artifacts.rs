@@ -17,11 +17,13 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use quark_core::{CoreError, HostId};
 use quark_systems::{Artifact, ArtifactChanged, ArtifactVersion, LibraryKind};
 use sha2::{Digest, Sha256};
 
 use crate::project_repo::{self, FileChange, RepoError};
-use crate::store::{Store, StoreError};
+use crate::store::{PendingArtifact, Store, StoreError};
+use crate::worker_files::WorkerFiles;
 
 /// The Project repo directory that holds the library.
 pub const LIBRARY_DIR: &str = "library";
@@ -912,10 +914,12 @@ pub fn published_line(c: &ArtifactChanged) -> String {
     )
 }
 
-/// Workers' `artifact` tool: reads the file from the worker's worktree at
-/// call time (worktrees are reused and swept) and publishes it.
+/// Workers' `artifact` tool: reads the file from the worker's worktree, on
+/// this machine or its worker host, at call time (worktrees are reused and
+/// swept) and publishes it.
 pub struct WorkerArtifacts {
     pub store: Arc<Store>,
+    pub files: WorkerFiles,
 }
 
 #[async_trait::async_trait]
@@ -931,12 +935,13 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
             project.as_str().to_string(),
             task.as_str().to_string(),
         );
-        let (task_id, tree) = tokio::task::spawn_blocking(move || {
+        let (task_id, tree, host) = tokio::task::spawn_blocking(move || {
             let id = store
                 .task_id_for_engine(&pid, &engine_id)?
                 .ok_or(StoreError::NotFound)?;
             let tree = store.task_worktree(&id)?;
-            Ok::<_, StoreError>((id, tree))
+            let host = store.task_host(&id)?.map(HostId::from);
+            Ok::<_, StoreError>((id, tree, host))
         })
         .await
         .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
@@ -946,7 +951,10 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
                 "your task has no working tree on record yet; try again in a moment".into(),
             )
         })?;
-        let (name, body) = read_inside(Path::new(&tree), &req.path)?;
+        let (name, body) = self
+            .files
+            .read(host.as_ref(), Path::new(&tree), &req.path)
+            .await?;
         let changed = publish(
             &self.store,
             project.as_str(),
@@ -972,6 +980,19 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
         )
         .await?;
         Ok(published_line(&changed))
+    }
+
+    async fn keep(
+        &self,
+        project: &quark_core::ProjectId,
+        task: &quark_core::TaskId,
+        host: Option<&HostId>,
+        worktree: &Path,
+        path: &str,
+    ) -> quark_core::Result<()> {
+        self.files
+            .keep(project.as_str(), task.as_str(), host, worktree, path)
+            .await
     }
 
     async fn resolve_comment(
@@ -1010,37 +1031,50 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
 
 /// Publishes the `artifact [path=...]: <title>` status lines of a Project's
 /// workers that have no version yet: how a worker without MCP publishes.
-pub async fn publish_pending_lines(store: &Arc<Store>, project_id: &str) {
+/// A line that cannot be published is refused, with the reason in the task's
+/// activity log; those are returned, to tell the workers. One whose worker
+/// host is out of reach waits for it, up to [`HOST_WAIT`].
+pub async fn publish_pending_lines(
+    store: &Arc<Store>,
+    files: &WorkerFiles,
+    project_id: &str,
+) -> Vec<Refused> {
+    let mut refused = Vec::new();
     let pending = {
         let (s, p) = (store.clone(), project_id.to_string());
         match tokio::task::spawn_blocking(move || s.pending_artifacts(&p)).await {
             Ok(Ok(p)) => p,
-            _ => return,
+            _ => return refused,
         }
     };
     for line in pending {
-        let refuse = |reason: String| {
-            let s = store.clone();
-            let id = line.task_event_id;
-            tracing::info!(task = %line.task_id, %reason, "artifact line not published");
-            async move {
-                let _ =
-                    tokio::task::spawn_blocking(move || s.refuse_artifact_line(id, &reason)).await;
-            }
-        };
         let Some(path) = tag(&line.raw, "path") else {
-            refuse("the line names no [path=...]".into()).await;
+            refused.extend(refuse(store, &line, "the line names no [path=...]".into()).await);
             continue;
         };
-        let Some(tree) = line.worktree.as_deref() else {
-            refuse("the task has no working tree".into()).await;
-            continue;
+        // The worktree first: it has the newest content. The copy kept when
+        // the line was read stands in once the worktree or its host is gone.
+        let host = line.host.clone().map(HostId::from);
+        let read = match line.worktree.as_deref() {
+            Some(tree) => files.read(host.as_ref(), Path::new(tree), path).await,
+            None => Err(CoreError::Invalid("the task has no working tree".into())),
         };
-        let read = read_inside(Path::new(tree), path);
-        let (name, body) = match read {
-            Ok(r) => r,
-            Err(e) => {
-                refuse(e.to_string()).await;
+        let kept = match (&read, line.engine_id.as_deref()) {
+            (Err(_), Some(task)) => files.kept(project_id, task, path).await,
+            _ => None,
+        };
+        let (name, body) = match (read, kept) {
+            (Ok(file), _) | (Err(_), Some(file)) => file,
+            (Err(CoreError::Backend(e)), None) if !waited_out(&line.ts) => {
+                tracing::debug!(task = %line.task_id, error = %e, "artifact line waits for its worker host");
+                continue;
+            }
+            (Err(CoreError::Invalid(e) | CoreError::Backend(e)), None) => {
+                refused.extend(refuse(store, &line, e).await);
+                continue;
+            }
+            (Err(e), None) => {
+                refused.extend(refuse(store, &line, e.to_string()).await);
                 continue;
             }
         };
@@ -1068,9 +1102,57 @@ pub async fn publish_pending_lines(store: &Arc<Store>, project_id: &str) {
                 // Possibly passing (a busy checkout): try again next pass.
                 tracing::warn!(project = project_id, error = %e, "publishing an artifact line failed");
             }
-            Err(e) => refuse(e.to_string()).await,
+            Err(e) => refused.extend(refuse(store, &line, e.to_string()).await),
         }
     }
+    refused
+}
+
+/// Records that `line` was not published; `None` when that failed, so it is
+/// tried again next pass and its worker is told once.
+async fn refuse(store: &Arc<Store>, line: &PendingArtifact, reason: String) -> Option<Refused> {
+    tracing::info!(task = %line.task_id, %reason, "artifact line not published");
+    let refused = Refused {
+        line: line.clone(),
+        reason,
+    };
+    let s = store.clone();
+    let recorded = tokio::task::spawn_blocking(move || {
+        s.refuse_artifact_line(&refused.line, &refused.reason)
+            .map(|()| refused)
+    });
+    match recorded.await {
+        Ok(Ok(r)) => return Some(r),
+        Ok(Err(e)) => tracing::warn!(error = %e, "recording a refused artifact line"),
+        Err(e) => tracing::warn!(error = %e, "recording a refused artifact line"),
+    }
+    None
+}
+
+/// How long an `artifact` line waits for a worker host out of reach.
+const HOST_WAIT: time::Duration = time::Duration::hours(24);
+
+/// An `artifact` status line that was not published.
+pub struct Refused {
+    pub line: PendingArtifact,
+    pub reason: String,
+}
+
+impl Refused {
+    /// What its worker is told.
+    pub fn message(&self) -> String {
+        format!(
+            "Your status line `{}` was not published to the Project's library: {}. Put the file \
+             inside your worktree if it is elsewhere, then write the line again.",
+            self.line.raw.trim(),
+            self.reason
+        )
+    }
+}
+
+fn waited_out(ts: &str) -> bool {
+    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+        .map_or(true, |at| time::OffsetDateTime::now_utc() - at > HOST_WAIT)
 }
 
 #[cfg(test)]

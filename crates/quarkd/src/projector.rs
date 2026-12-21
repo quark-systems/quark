@@ -66,6 +66,8 @@ pub struct Projector {
     watch_poll: Option<Duration>,
     /// Connected worker hosts, where a host worker's session log is read.
     places: Option<crate::worker_hosts::Places>,
+    /// Reads the files workers publish.
+    files: crate::worker_files::WorkerFiles,
 }
 
 impl Projector {
@@ -86,6 +88,7 @@ impl Projector {
             defaults: None,
             watch_poll: None,
             places: None,
+            files: Default::default(),
         }
     }
 
@@ -139,13 +142,19 @@ impl Projector {
         self
     }
 
-    /// Also fails workers over to another pool account on rate limits.
     /// Reads the session logs of workers on worker hosts through `places`.
     pub fn with_places(mut self, places: crate::worker_hosts::Places) -> Self {
         self.places = Some(places);
         self
     }
 
+    /// Reads the files workers publish through `files`.
+    pub fn with_worker_files(mut self, files: crate::worker_files::WorkerFiles) -> Self {
+        self.files = files;
+        self
+    }
+
+    /// Also fails workers over to another pool account on rate limits.
     pub fn with_failover(mut self, failover: Arc<Failover>) -> Self {
         self.failover = Some(failover);
         self
@@ -228,7 +237,7 @@ impl Projector {
 
         self.tail_statuses(ws).await;
         self.propose_learnings(ws).await;
-        crate::artifacts::publish_pending_lines(&self.store, &ws.project_id).await;
+        self.publish_artifacts(ws).await;
 
         let started = Instant::now();
         // Taken before the read, so the store can tell this read from one
@@ -852,6 +861,24 @@ impl Projector {
             }
         }
         self.record(ws, "status", started, first_err.as_ref()).await;
+    }
+
+    /// Publishes workers' `artifact` lines, and tells a worker still on its
+    /// task when one could not be: it believes the file was published.
+    async fn publish_artifacts(&self, ws: &WorkspaceRef) {
+        let refused =
+            crate::artifacts::publish_pending_lines(&self.store, &self.files, &ws.project_id).await;
+        for r in refused {
+            let Some(task) = r.line.engine_id.as_deref() else {
+                continue;
+            };
+            if r.line.state.is_finished() {
+                continue;
+            }
+            if let Err(e) = self.engine.send_message(ws, task, &r.message()).await {
+                tracing::warn!(%task, error = %e, "could not tell the worker its artifact was not published");
+            }
+        }
     }
 
     /// Turns `learned` lines of finished tasks into memory proposals. Files
