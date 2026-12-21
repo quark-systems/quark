@@ -1,4 +1,4 @@
-// The left list: All projects, then each project with its coordinator pinned on top and its
+// The left list: which connection the window shows, All projects, then each project with its coordinator pinned on top and its
 // workers under it, then Accounts and Hosts in the footer (plans/ui-shell-design.md). The app menu
 // (Appearance, Updates, Setup) is the gear in its head.
 import React, { useMemo, useState } from "react";
@@ -15,6 +15,9 @@ import { useGroupByCollection } from "./grouping";
 import { NextAttention } from "./NextAttention";
 import "./shell.css";
 import { BeadText } from "../ui/BeadText";
+import { ConnectionSwitcher } from "./ConnectionSwitcher";
+import { useDown } from "./connectionStatus";
+import { canSwitch } from "../connections";
 import { AppMenu } from "./AppMenu";
 import { cloudControl, consoleUrl } from "../cloud";
 import { openExternal } from "../links";
@@ -29,6 +32,9 @@ export function LeftList({ mod }: { mod: string }) {
   const openPrs = useStore((s) => Object.values(s.pullRequests).filter((p) => p.state === "open" || p.state === "draft").length);
   const collections = useStore((s) => s.collections);
   const caps = useCapabilities();
+  // Nothing answered yet, or this connection is down: having no projects to list is not having none.
+  const loaded = useStore((s) => !!s.health);
+  const down = useDown();
   const byCollection = useGroupByCollection();
   const grouped = byCollection && collections.length > 0;
   const sections = useMemo(() => collectionSections(collections, groups), [collections, groups]);
@@ -54,7 +60,8 @@ export function LeftList({ mod }: { mod: string }) {
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round"><path d="M12 5v14M5 12h14" /></svg>
         </a>
       </div>
-      <NextAttention mod={mod} />
+      {canSwitch() && <ConnectionSwitcher mod={mod} />}
+      {!down && <NextAttention mod={mod} />}
       <div className="ll-top">
         <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || (route.name === "inbox" && !route.id)} title="All projects"
           trail={openPrs ? <span className="ll-trail" data-testid="ll-open-prs">{openPrs} PR{openPrs === 1 ? "" : "s"}</span> : undefined}
@@ -69,7 +76,7 @@ export function LeftList({ mod }: { mod: string }) {
                 reorder={{ move: moveCollection, count: collections.length }} />
             ))
           : groups.map((g) => <ProjectSection key={g.project.id} g={g} route={route} />)}
-        {!groups.length && <div className="ll-empty">No projects yet. <a href={href({ name: "new" })}>Create one</a>.</div>}
+        {!groups.length && loaded && <div className="ll-empty">No projects yet. <a href={href({ name: "new" })}>Create one</a>.</div>}
       </div>
       <div className="ll-foot">
         <Row href={href({ name: "accounts" })} current={route.name === "accounts"} testid="nav-accounts" title={cloudControl() ? "Your agents" : "Accounts"}

@@ -20,7 +20,10 @@ subscribe(() => {
   const signIn = connectionKind() !== "local";
   if (s.authExpired) reportConnectionState({ signed_in: false });
   else if (s.asleep) reportConnectionState({ asleep: true });
-  else if (s.connected) reportConnectionState({ asleep: false, last_error: null, ...(signIn ? { signed_in: true } : {}) });
+  else if (s.connected) {
+    const projects = Object.values(s.projects).filter((p) => !p.archived_at).length;
+    reportConnectionState({ asleep: false, last_error: null, projects, ...(signIn ? { signed_in: true } : {}) });
+  } else if (s.error && !s.health) reportConnectionState({ last_error: s.error });
 });
 void start();
 startActivityPings();

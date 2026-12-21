@@ -66,7 +66,7 @@ npm run dev             # or the web build on http://127.0.0.1:1420
 npx tauri build         # release bundle for this platform
 ```
 
-The app finds the daemon at `http://127.0.0.1:7380`. Change it with `?daemon=<url>` in the web build, `QUARK_DAEMON` for the desktop app, or by clicking the address in the status bar.
+The app finds the daemon at `http://127.0.0.1:7380`. Change it with `?daemon=<url>` in the web build, `QUARK_DAEMON` for the desktop app, or in the app under Connections (Add connection, Another address).
 
 `npm run mock` serves demo data on port 7380 instead of quarkd, which is handy for UI work with no agents running.
 

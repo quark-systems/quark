@@ -1,6 +1,7 @@
 import { onCluster } from "./cloud";
 import React, { useEffect } from "react";
 import { Command } from "cmdk";
+import { canSwitch } from "./connections";
 import { go, useRoute } from "./nav";
 import { runCommand } from "./components/CoordinatorCommand";
 import { COMMANDS, commandLabel, HINTS } from "./commands";
@@ -57,6 +58,7 @@ export function Palette({ onClose }: { onClose: () => void }) {
               </Command.Item>
               <Command.Item value="pull requests pr center" onSelect={() => pick(() => go({ name: "prs" }))}>Pull requests</Command.Item>
               <Command.Item value="accounts agents logins pools quota" onSelect={() => pick(() => go({ name: "accounts" }))}>{onCluster() ? "Your agents" : "Accounts"}</Command.Item>
+              {canSwitch() && <Command.Item value="connections switch cloud sign in address this computer" onSelect={() => pick(() => go({ name: "connections" }))}>Connections</Command.Item>}
               <Command.Item value="dispatch app-wide rules tiers agents defaults" onSelect={() => pick(() => go({ name: "defaults" }))}>Dispatch</Command.Item>
               <Command.Item value="about quark version build commit what changed" onSelect={() => pick(() => go({ name: "about" }))}>About Quark</Command.Item>
               <Command.Item value="component catalogue design system ui parts" onSelect={() => pick(() => go({ name: "catalogue" }))}>Component catalogue</Command.Item>

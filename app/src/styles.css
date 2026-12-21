@@ -397,8 +397,6 @@ a.side-item { text-decoration: none; }
 .header .crumb { text-decoration: none; }
 .header h1 { min-width: 0; }
 .screen.scroll { overflow-y: auto; }
-.daemon-form { display: flex; gap: 6px; align-items: center; }
-.daemon-form input { background: var(--bg-2); color: var(--fg); border: 1px solid var(--line-2); border-radius: 4px; font: 11px var(--mono); padding: 1px 6px; width: 220px; }
 
 /* ---------- projects ---------- */
 .project-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; padding: 16px; }

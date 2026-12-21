@@ -24,13 +24,17 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: onboarding, wizard, doctor (in copy).
 - **System health**: whether Quark can do work right now: the light in the status bar (Healthy, a count of problems, or Workers can't start), the list of problems it opens, and a banner over the screen while something stops new workers, waits on you, or is being repaired. Each problem says what it means for your workers first; host names are only in its detail. The coordinator reads the same list.
   _Avoid_: status page, incidents, outage, doctor (in copy), disconnected (for a worker host being repaired).
-- **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Updates and Setup.
+- **App menu**: the gear in the left list's head, for what belongs to the whole app rather than one project: Appearance, Group by collection, Show hidden projects, Connections, Updates and Setup.
   _Avoid_: preferences, app settings (Settings is a project's).
 - **Appearance**: System, Light or Dark. System follows the computer's setting and is the default.
   _Avoid_: theme, color scheme, dark mode (as a setting's name).
+- **Connection**: one Quark this app can show: This computer (always there), one through Quark Cloud, or another address. A window shows one connection at a time; the button at the top of the left list says which and switches it.
+  _Avoid_: remote, server, daemon (in copy), This Mac.
+- **Connections**: the screen that adds, renames, checks, signs in or out of, and removes connections, and picks which one Quark opens on.
+  _Avoid_: connection manager, remote panel.
 - **Quark Cloud**: the shared service you sign in to (by its address) to reach your team's Quark Cluster. It holds sign-in, orgs and roles, never a team's code or secrets. Desktop app only.
   _Avoid_: control plane, remote server, backend.
-- **Quark Cluster**: one team's own Quark on its servers instead of this computer: a coordinator host and its worker hosts, with the team's projects and secrets. The status bar shows its name while you are connected.
+- **Quark Cluster**: one team's own Quark on its servers instead of this computer: a coordinator host and its worker hosts, with the team's projects and secrets. The top of the left list shows its connection's name while the window is on it.
   _Avoid_: data plane, remote, backend.
 - **Coordinator host**: the Quark Cluster's always-on host. It runs the coordinators and hands each worker to a worker host. Listed under Hosts.
   _Avoid_: core, server, hub.

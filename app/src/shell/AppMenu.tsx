@@ -1,10 +1,11 @@
 // The app menu: the gear in the left list's head. It holds what belongs to the whole app rather
 // than one project: Appearance (System, Light, Dark), how projects are listed, the dispatch rules
-// every project follows until it has its own, Updates, Setup, Privacy and About.
+// every project follows until it has its own, Connections, Updates, Setup, Privacy and About.
 import React from "react";
 import { go } from "../nav";
 import { useCapabilities } from "../store";
-import { Menu } from "../ui";
+import { Icon, Menu } from "../ui";
+import { canSwitch } from "../connections";
 import { setThemePreference, useThemePreference, type ThemePreference } from "../theme";
 import { useUpdateStatus } from "../appUpdate";
 import { useTelemetryShown } from "../telemetry";
@@ -34,6 +35,9 @@ export function AppMenu() {
   const update = useUpdateStatus();
   const ready = caps.updates && update?.state === "ready" ? update.offer?.version : undefined;
   const tailActions = [
+    ...(canSwitch() ? [{
+      label: "Connections", testid: "nav-connections", onSelect: () => go({ name: "connections" }), icon: <Icon name="cloud" size={15} />,
+    }] : []),
     ...(caps.updates ? [{
       label: "Updates", testid: "nav-updates", detail: ready, onSelect: () => go({ name: "updates" }),
       icon: svg(<><path d="M12 4v11M7 10l5 5 5-5" /><path d="M5 20h14" /></>),
@@ -64,7 +68,7 @@ export function AppMenu() {
       { actions: tailActions },
     ]} trigger={
       <button type="button" className="ll-new ll-menu" aria-label={ready ? `App menu: update ${ready} ready` : "App menu"}
-        title={caps.updates ? "Appearance, projects, dispatch, updates, setup, privacy and about" : "Appearance, projects, dispatch, setup, privacy and about"} data-testid="app-menu">
+        title={caps.updates ? "Appearance, projects, dispatch, connections, updates, setup, privacy and about" : "Appearance, projects, dispatch, connections, setup, privacy and about"} data-testid="app-menu">
         {GEAR}
         {ready && <span className="ll-menu-dot" data-testid="ll-update-ready" />}
       </button>

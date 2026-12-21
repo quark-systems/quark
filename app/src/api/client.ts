@@ -43,6 +43,7 @@ export function apiMismatch(apiVersion: number | undefined, apiMin: number | und
     : `The daemon (Quark ${daemonVersion}) is older than this app. Update or restart quarkd.`;
 }
 const STORAGE_KEY = "quark.daemon";
+const REMOTE_KEY = "quark.remote";
 
 /**
  * One connection per window: a window opened with `?connection=<id>` (the switcher's New
@@ -58,7 +59,12 @@ function windowConnection(): WindowConnection | null {
     if (saved) return JSON.parse(saved) as WindowConnection;
   } catch { /* no session storage */ }
   const id = new URLSearchParams(location.search).get("connection");
-  if (!id) return null;
+  return id ? resolveConnection(id) : null;
+}
+
+/** Where a connection id leads: its listed address, or what the id itself says. */
+function resolveConnection(id: string): WindowConnection | null {
+  if (id === "local") return { daemon: DEFAULT_DAEMON, remote: null };
   try {
     const list = JSON.parse(localStorage.getItem("quark.connections") ?? "[]") as
       { id: string; kind: string; address: string; control?: string; cluster?: string; name?: string }[];
@@ -70,15 +76,43 @@ function windowConnection(): WindowConnection | null {
       };
     }
   } catch { /* unreadable list */ }
-  if (id === "local") return { daemon: DEFAULT_DAEMON, remote: null };
   // A Cluster not in this page's copy yet: its first token names its address.
   const cloud = /^cloud:(.+)\|([^|]+)$/.exec(id);
   if (cloud) return { daemon: DEFAULT_DAEMON, remote: { control: cloud[1], dataPlane: cloud[2] } };
   if (id.startsWith("daemon:")) return { daemon: id.slice("daemon:".length), remote: null };
   return null;
 }
+
+/** The connection the main window opens on when Quark starts: an id, or unset for the last one used. */
+export const LAUNCH_KEY = "quark.launch";
+const LAUNCHED_KEY = "quark.launched";
+/** The desktop app's first window; the shell opens the others as `window-<n>`. */
+function isMainWindow(): boolean {
+  if (typeof window === "undefined") return false;
+  const t = (window as unknown as { __TAURI_INTERNALS__?: { metadata?: { currentWindow?: { label?: string } } } }).__TAURI_INTERNALS__;
+  return t?.metadata?.currentWindow?.label === "main";
+}
+/**
+ * Puts the main window on the connection chosen for when Quark starts, once per launch: a
+ * reload, or a window opened on a connection or a `?daemon=` address, keeps where it is.
+ */
+function applyLaunchChoice() {
+  if (!isMainWindow() || isHostedPage()) return;
+  try {
+    if (sessionStorage.getItem(LAUNCHED_KEY)) return;
+    sessionStorage.setItem(LAUNCHED_KEY, "1");
+    const id = localStorage.getItem(LAUNCH_KEY);
+    if (!id || new URLSearchParams(location.search).has("daemon")) return;
+    const c = resolveConnection(id);
+    if (!c) return;
+    localStorage.setItem(STORAGE_KEY, c.daemon);
+    if (c.remote) localStorage.setItem(REMOTE_KEY, JSON.stringify(c.remote));
+    else localStorage.removeItem(REMOTE_KEY);
+  } catch { /* storage unavailable: the last one used */ }
+}
 const fromWindow = windowConnection();
 const windowScoped = !!fromWindow;
+if (!windowScoped) applyLaunchChoice();
 function saveWindow() {
   try { sessionStorage.setItem(WINDOW_KEY, JSON.stringify({ daemon, remote })); } catch { /* not kept */ }
 }
@@ -142,7 +176,6 @@ export interface RemoteConnection { control: string; dataPlane: string; name?: s
 export interface DataPlaneToken { token: string; address: string | null; role: string | null; expires_in: number }
 type TokenSource = (conn: RemoteConnection, fresh: boolean) => Promise<DataPlaneToken>;
 
-const REMOTE_KEY = "quark.remote";
 function loadRemote(): RemoteConnection | null {
   try {
     const v = JSON.parse(localStorage.getItem(REMOTE_KEY) ?? "null");
@@ -200,6 +233,12 @@ function switching(change: () => void) {
   if (next !== prev) connectionListeners.forEach((l) => l(prev, next));
 }
 
+/** A token for `conn`, whichever connection the window shows: checking one never moves the window. */
+export async function tokenFor(conn: RemoteConnection): Promise<DataPlaneToken> {
+  if (!tokenSource) throw new Error("Only the desktop app can sign in to Quark Cloud");
+  return tokenSource(conn, false);
+}
+
 /** How tokens are minted (the desktop shell's `remote_token`; tests pass their own). */
 export function setTokenSource(f: TokenSource | null) { tokenSource = f; }
 /** Use a remote data plane at `address` from now on, or go back to a local daemon (null). */
@@ -216,7 +255,8 @@ export function setRemoteConnection(conn: RemoteConnection | null, address?: str
   });
 }
 
-const SIGNED_OUT = /not signed in|signed out|sign in again/i;
+/** What Quark Cloud's refusals of a sign-in say. */
+export const SIGNED_OUT = /not signed in|signed out|sign in again/i;
 function signedOut(message: string): ApiError {
   onAuthExpired?.();
   return new ApiError(401, "not_signed_in", message);

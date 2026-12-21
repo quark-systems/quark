@@ -8,7 +8,11 @@ import { cx } from "./cx";
 export interface MenuOption { value: string; label: string; icon?: React.ReactNode; description?: string }
 export interface MenuAction { label: string; icon?: React.ReactNode; onSelect: () => void; detail?: React.ReactNode; testid?: string; muted?: boolean;
   /** Removes or deletes something. Put it last in its own group and end the label with … when a Dialog follows. */
-  danger?: boolean; description?: string; disabled?: boolean }
+  danger?: boolean; description?: React.ReactNode; disabled?: boolean;
+  /** Whether this is the one in use, among actions that switch between things: shown with a tick, and read out. */
+  current?: boolean;
+  /** A second thing to do with the same row, as an icon button at its end (open it in a new window). */
+  aside?: { icon: React.ReactNode; label: string; onSelect: () => void; testid?: string } }
 /** A switch that stays in the menu: checked shows a tick, and picking it does not close the menu. */
 export interface MenuCheckbox { label: string; checked: boolean; onCheckedChange: (checked: boolean) => void; icon?: React.ReactNode; detail?: React.ReactNode; testid?: string }
 /** One group of the menu: a choice from a set (shown with a check), a switch with any actions under it, several switches, or a list of actions. */
@@ -21,7 +25,7 @@ export type MenuGroup = { label?: string } & (
 
 const ITEM = "flex min-h-8 cursor-pointer select-none items-center gap-2.5 rounded-s px-2 text-control text-fg outline-none data-[highlighted]:bg-selection";
 /** A label with an optional second line. */
-function text(label: string, description?: string) {
+function text(label: string, description?: React.ReactNode) {
   return (
     <span className="flex min-w-0 flex-1 flex-col py-1 wrap-anywhere">
       <span>{label}</span>
@@ -48,29 +52,46 @@ function checkboxItem(c: MenuCheckbox) {
 }
 
 function item(a: MenuAction) {
-  return (
-    <DropdownMenu.Item key={a.label} className={cx(ITEM, a.muted && "text-dim", a.danger && "text-danger-fg", "data-[disabled]:cursor-default data-[disabled]:text-faint")}
-      onSelect={a.onSelect} disabled={a.disabled} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}>
+  const key = a.testid ?? a.label;
+  const main = (
+    <DropdownMenu.Item key={key} className={cx(ITEM, a.aside && "flex-1 min-w-0", a.muted && "text-dim", a.danger && "text-danger-fg", "data-[disabled]:cursor-default data-[disabled]:text-faint")}
+      onSelect={a.onSelect} disabled={a.disabled} data-testid={a.testid} data-muted={a.muted ? "true" : undefined}
+      {...(a.current === undefined ? {} : { role: "menuitemradio", "aria-checked": a.current })}>
       <span className={cx(ICON, a.danger && "text-danger-fg")}>{a.icon}</span>
       {text(a.label, a.description)}
+      {a.current && <span className="inline-flex shrink-0 text-accent"><Check /></span>}
       {a.detail && <span className="shrink-0 text-s text-dim">{a.detail}</span>}
     </DropdownMenu.Item>
+  );
+  if (!a.aside) return main;
+  return (
+    <div key={key} role="none" className="flex items-center gap-0.5">
+      {main}
+      <DropdownMenu.Item aria-label={a.aside.label} title={a.aside.label} onSelect={a.aside.onSelect} data-testid={a.aside.testid}
+        className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-s text-dim outline-none data-[highlighted]:bg-selection data-[highlighted]:text-fg">
+        {a.aside.icon}
+      </DropdownMenu.Item>
+    </div>
   );
 }
 
 /** A menu under `trigger` (a button element, given its own aria-label). */
-export function Menu({ trigger, groups, align = "start", label }: {
+export function Menu({ trigger, groups, align = "start", label, onOpen, width }: {
   trigger: React.ReactElement;
   groups: MenuGroup[];
   align?: "start" | "end";
   /** The menu's accessible name. */
   label: string;
+  /** Called as it opens, to refresh what it lists. */
+  onOpen?: () => void;
+  /** A fixed width, for rows whose names and second lines vary. */
+  width?: number;
 }) {
   return (
-    <DropdownMenu.Root>
+    <DropdownMenu.Root onOpenChange={(o) => { if (o) onOpen?.(); }}>
       <DropdownMenu.Trigger asChild>{trigger}</DropdownMenu.Trigger>
       <DropdownMenu.Portal>
-        <DropdownMenu.Content align={align} sideOffset={6} aria-label={label} data-testid="ui-menu"
+        <DropdownMenu.Content align={align} sideOffset={6} aria-label={label} data-testid="ui-menu" style={{ width }}
           className="z-50 min-w-56 max-w-[min(420px,var(--radix-dropdown-menu-content-available-width))] rounded-l bg-popover p-1.5 font-sans shadow-popover [animation:popover-open_var(--motion-panel-duration)_var(--motion-pop-ease)]">
           {groups.map((g, i) => (
             <React.Fragment key={i}>
