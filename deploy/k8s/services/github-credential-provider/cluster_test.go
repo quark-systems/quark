@@ -336,3 +336,106 @@ func TestClusterOwner(t *testing.T) {
 		}
 	}
 }
+
+// A project's secret opens only for a worker host pinned to that project, sealed for that runtime, project and secret.
+func TestProjectSecretValues(t *testing.T) {
+	k := newFakeKMS()
+	seal := func(dp, project, id, v string) []byte {
+		out, _ := k.Encrypt(context.Background(), &kms.EncryptInput{Plaintext: []byte(v),
+			EncryptionContext: projectSecretContext(dp, project, id)})
+		return out.CiphertextBlob
+	}
+	s := func(v string) types.AttributeValue { return &types.AttributeValueMemberS{Value: v} }
+	db := &itemDDB{items: map[string]map[string]types.AttributeValue{
+		"CLUSTER#dp_a": {"machine_p1": s("prj_1"), "machine_p2": s("prj_2"), "machine_w1": s("")},
+		"PSECRETS#dp_a#prj_1": {
+			"ct_sec_hf0001": &types.AttributeValueMemberB{Value: seal("dp_a", "prj_1", "sec_hf0001", "hf_one")},
+			// Copied from project 2's item: its context doesn't match, so it doesn't open.
+			"ct_sec_hf0002": &types.AttributeValueMemberB{Value: seal("dp_a", "prj_2", "sec_hf0002", "hf_two")},
+		},
+		"PSECRETS#dp_a#prj_2": {
+			"ct_sec_hf0002": &types.AttributeValueMemberB{Value: seal("dp_a", "prj_2", "sec_hf0002", "hf_two")},
+		},
+	}}
+	now := time.Now()
+	p := &ddbProjectSecrets{ddb: db, kms: k, table: "t", keyID: "k", now: func() time.Time { return now }}
+	ctx := context.Background()
+	if v, err := p.Value(ctx, "dp_a", "p1", "sec_hf0001"); err != nil || v != "hf_one" {
+		t.Fatalf("p1: %q %v", v, err)
+	}
+	if v, err := p.Value(ctx, "dp_a", "p2", "sec_hf0002"); err != nil || v != "hf_two" {
+		t.Fatalf("p2: %q %v", v, err)
+	}
+	if _, err := p.Value(ctx, "dp_a", "p1", "sec_hf0002"); err == nil || errors.Is(err, errNoProjectSecret) {
+		t.Fatalf("another project's ciphertext: %v", err)
+	}
+	for _, c := range [][2]string{
+		{"p2", "sec_hf0001"}, // another project's secret
+		{"w1", "sec_hf0001"}, // a host for any project
+		{"zz", "sec_hf0001"}, // no such host
+	} {
+		if _, err := p.Value(ctx, "dp_a", c[0], c[1]); !errors.Is(err, errNoProjectSecret) {
+			t.Errorf("%v: %v", c, err)
+		}
+	}
+	if _, err := p.Value(ctx, "dp_b", "p1", "sec_hf0001"); !errors.Is(err, errNoProjectSecret) {
+		t.Errorf("another runtime: %v", err)
+	}
+	// Cached for a minute: a removal reaches the egress after that.
+	delete(db.items["PSECRETS#dp_a#prj_1"], "ct_sec_hf0001")
+	if v, _ := p.Value(ctx, "dp_a", "p1", "sec_hf0001"); v != "hf_one" {
+		t.Fatalf("cached: %q", v)
+	}
+	now = now.Add(orgAgentTTL)
+	if _, err := p.Value(ctx, "dp_a", "p1", "sec_hf0001"); !errors.Is(err, errNoProjectSecret) {
+		t.Fatalf("after the TTL: %v", err)
+	}
+}
+
+type fakeProjectSecrets map[string]string // dp/machine/id -> value
+
+func (f fakeProjectSecrets) Value(_ context.Context, dp, machine, id string) (string, error) {
+	if v, ok := f[dp+"/"+machine+"/"+id]; ok {
+		return v, nil
+	}
+	if machine == "broken" {
+		return "", errors.New("ddb down")
+	}
+	return "", errNoProjectSecret
+}
+
+func TestFetchSecretProjectSecret(t *testing.T) {
+	dp := "dp_" + dpHex
+	s := &server{tokens: fakeTokens{}, keys: fakeKeys{}, clusters: fakeClusters{},
+		secrets: fakeProjectSecrets{dp + "/p1/sec_hf0001": "hf_one"}}
+	fetch := func(actor, uri string) (string, codes.Code) {
+		r, err := s.FetchSecret(context.Background(), &credprovider.FetchSecretRequest{Uri: uri, ActorSpiffeId: actor})
+		return string(r.GetOpaqueBytes()), status.Code(err)
+	}
+	actor := func(name string) string { return "spiffe://substrate-actor.local/actor/dp-" + dpHex + "/" + name }
+	if got, c := fetch(actor("w-p1"), projectSecretURIPrefix+"sec_hf0001"); c != codes.OK || got != "hf_one" {
+		t.Fatalf("pinned host: %q %v", got, c)
+	}
+	for _, tc := range []struct {
+		actor, uri string
+		want       codes.Code
+	}{
+		// The core runs every project: never a project's secret.
+		{actor("core"), projectSecretURIPrefix + "sec_hf0001", codes.PermissionDenied},
+		{actor("w-"), projectSecretURIPrefix + "sec_hf0001", codes.PermissionDenied},
+		{actor("w-w1"), projectSecretURIPrefix + "sec_hf0001", codes.NotFound},
+		{actor("w-p1"), projectSecretURIPrefix + "sec_nope00", codes.NotFound},
+		{actor("w-p1"), projectSecretURIPrefix + "../sec_hf0001", codes.NotFound},
+		{actor("w-broken"), projectSecretURIPrefix + "sec_hf0001", codes.Unavailable},
+		// A workspace user never gets a project's secret.
+		{"spiffe://substrate-actor.local/actor/u-jesse/workspace", projectSecretURIPrefix + "sec_hf0001", codes.NotFound},
+	} {
+		if got, c := fetch(tc.actor, tc.uri); c != tc.want || got != "" {
+			t.Errorf("%s %s: %q %v, want %v", tc.actor, tc.uri, got, c, tc.want)
+		}
+	}
+	s.secrets = nil
+	if _, c := fetch(actor("w-p1"), projectSecretURIPrefix+"sec_hf0001"); c != codes.NotFound {
+		t.Fatalf("no store: %v", c)
+	}
+}

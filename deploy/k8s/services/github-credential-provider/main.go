@@ -179,6 +179,7 @@ func main() {
 		s.agents = &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
 		people := &ddbOrgAgents{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now, person: true}
 		s.people, s.owners = people, people
+		s.secrets = &ddbProjectSecrets{ddb: st.ddb, kms: st.seal.kms, table: st.table, keyID: st.seal.keyID, now: time.Now}
 		// Owners' ChatGPT sign-ins for Codex, refreshed with Codex's own OAuth client at auth.openai.com.
 		openai := &openaiOAuth{tokenURL: env("OPENAI_TOKEN_URL", "https://auth.openai.com/oauth/token"),
 			clientID: chatgptClientID, client: &http.Client{Timeout: 20 * time.Second}}
