@@ -4,7 +4,7 @@
 //! instructions it reads can be tested without starting anything.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use quark_core::harness::HarnessManifest;
 use quark_core::{CoreError, ProjectId, Result, TaskId};
@@ -16,6 +16,9 @@ use crate::fleet::Steer;
 pub const BRIEF_FILE: &str = "brief.md";
 /// The worker's status file (the file-protocol fallback).
 pub const STATUS_FILE: &str = "status";
+/// The folder beside the brief for the files that carry Quark's tools to
+/// the harness ([`quark_harness::launch::worker_files`]).
+pub const WORKER_DIR: &str = "tools";
 
 /// Environment every worker gets, so it can find its way back to Quark
 /// whatever transport its harness supports.
@@ -73,8 +76,10 @@ pub struct Plan {
     /// takes them on its command line, typed in once it is ready.
     pub brief: String,
     /// Whether the brief must be typed in after start (`paste` and `stdin`
-    /// harnesses).
+    /// harnesses, and one that starts on its `warm_up` message).
     pub type_brief: bool,
+    /// Files the command line names, to write before the agent starts.
+    pub files: Vec<(PathBuf, String)>,
 }
 
 /// What a generation is launched with.
@@ -144,12 +149,17 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         env.insert(env::HOOK_URL.into(), urls.hooks(i.task, i.generation));
         env.insert(env::MEMORY_URL.into(), urls.memory(i.task, i.generation));
     }
+    let worker_dir = i.dir.join(WORKER_DIR);
+    // Only a worker with Quark's tools has something to warm up for.
+    let warm_up = m.launch.warm_up.clone().filter(|_| i.urls.is_some());
+    let type_brief = !on_argv || warm_up.is_some();
     let vars = LaunchVars {
         model,
         effort: i.effort.map(str::to_string),
-        prompt: on_argv.then(|| brief.clone()),
+        prompt: on_argv.then(|| warm_up.unwrap_or_else(|| brief.clone())),
         prompt_file: on_argv.then(|| path_str(&brief_path)),
         cwd: Some(path_str(i.worktree)),
+        worker_dir: i.urls.map(|_| path_str(&worker_dir)),
         env: env.clone(),
     };
     let argv = match i.resume {
@@ -157,6 +167,11 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
             CoreError::Invalid(format!("harness {} cannot resume a conversation", m.id))
         })?,
         false => quark_harness::argv(m, &vars),
+    };
+
+    let files = match env.get(env::MCP_URL) {
+        Some(mcp) => quark_harness::launch::worker_files(&argv, &worker_dir, mcp),
+        None => Vec::new(),
     };
 
     env.insert(env::PROJECT.into(), i.project.to_string());
@@ -167,7 +182,8 @@ pub fn plan(i: &Inputs<'_>) -> Result<Plan> {
         argv,
         env,
         brief,
-        type_brief: !on_argv,
+        type_brief,
+        files,
     })
 }
 
@@ -208,6 +224,13 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          that asks the user for access to their private folders. If you cannot find a file, \
          ask for its path.\n",
     );
+    if i.urls.is_some() {
+        out.push_str(
+            "\nIf you have Quark's own tools (`report`, `ask`, `learned`, `pull_request`, \
+             `artifact`, `done`, from the MCP server `quark`), report with them and leave the \
+             status file below alone. Without them, use the file.\n",
+        );
+    }
     out.push_str(&format!(
         "\nReport progress by appending one line per event to {}, such as \
          `working: <note>`, `blocked: <reason>`, `needs-decision [key=<slug>]: <question>`, \
@@ -346,6 +369,82 @@ mod tests {
         // Without worker routes there is no server to name.
         let p = plan(&inputs(&ids, m, &[], &env, None)).unwrap();
         assert!(!p.argv.iter().any(|a| a == "--mcp-config"));
+    }
+
+    #[test]
+    fn harnesses_with_no_mcp_flag_are_handed_a_file() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let env = BTreeMap::new();
+        let urls = WorkerUrls {
+            base: "http://127.0.0.1:7777/v1/worker".into(),
+        };
+        let mcp = "http://127.0.0.1:7777/v1/worker/mcp/t1/g1";
+
+        let pi = reg.get("pi").unwrap();
+        let p = plan(&inputs(&ids, pi, &[], &env, Some(&urls))).unwrap();
+        let file = "/state/p/t1/g1/tools/quark-worker.ts";
+        assert!(p.argv.windows(2).any(|w| w == ["-e", file]), "{:?}", p.argv);
+        assert_eq!(p.files.len(), 1);
+        assert_eq!(p.files[0].0, Path::new(file));
+        assert!(p.brief.contains("If you have Quark's own tools"));
+
+        // agy lists MCP tools from its second turn, so its brief waits for
+        // one short turn, on a resume too.
+        let agy = reg.get("antigravity").unwrap();
+        let mut i = inputs(&ids, agy, &[], &env, Some(&urls));
+        for resume in [false, true] {
+            i.resume = resume;
+            let p = plan(&i).unwrap();
+            assert!(p.type_brief);
+            let first = p
+                .argv
+                .iter()
+                .find(|a| a.starts_with("--prompt-interactive="))
+                .unwrap();
+            assert!(first.ends_with("reply only: ready"), "{first}");
+            let dir = "/state/p/t1/g1/tools";
+            assert!(p.argv.windows(2).any(|w| w == ["--add-dir", dir]));
+            assert_eq!(p.files[0].0, Path::new(dir).join(".agents/mcp_config.json"));
+            assert!(p.files[0].1.contains(mcp));
+        }
+
+        // With no worker routes there is nothing to hand over or wait for.
+        for m in [pi, agy] {
+            let p = plan(&inputs(&ids, m, &[], &env, None)).unwrap();
+            assert!(p.files.is_empty() && !p.type_brief, "{}", m.id);
+            assert!(!p.brief.contains("If you have Quark's own tools"));
+        }
+    }
+
+    #[test]
+    fn codex_and_kiro_workers_are_pointed_at_quark() {
+        let reg = ManifestRegistry::builtin();
+        let ids = (ProjectId::from("p"), TaskId::from("t1"));
+        let env = BTreeMap::new();
+        let urls = WorkerUrls {
+            base: "http://q".into(),
+        };
+        let codex = reg.get("codex").unwrap();
+        let mut i = inputs(&ids, codex, &[], &env, Some(&urls));
+        for resume in [false, true] {
+            i.resume = resume;
+            let p = plan(&i).unwrap();
+            let server = r#"mcp_servers.quark={ url = "http://q/mcp/t1/g1" }"#;
+            assert!(p.argv.iter().any(|a| a == server), "{:?}", p.argv);
+            let notify = p.argv.iter().find(|a| a.starts_with("notify=")).unwrap();
+            let program: Vec<String> =
+                serde_json::from_str(notify.trim_start_matches("notify=")).unwrap();
+            assert!(program[2].contains("\"$QUARK_HOOK_URL/notify\""));
+        }
+
+        let kiro = reg.get("kiro").unwrap();
+        let mut p = plan(&inputs(&ids, kiro, &[], &env, Some(&urls))).unwrap();
+        assert!(p.argv.windows(2).any(|w| w == ["--agent", "quark-worker"]));
+        let len = p.argv.len();
+        quark_harness::launch::drop_kiro_agent(&mut p.argv);
+        assert_eq!(p.argv.len(), len - 2);
+        assert!(!p.argv.contains(&"--agent".to_string()));
     }
 
     #[test]

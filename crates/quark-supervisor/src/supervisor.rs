@@ -806,22 +806,24 @@ impl Supervisor {
         if let Some(p) = &place {
             crate::hosts::host_env(&mut plan.env, &manifest, p.env(project));
         }
-        let brief_path = dir.join(launch::BRIEF_FILE);
-        match &place {
-            Some(p) => p.write_private(&brief_path, plan.brief.as_bytes()).await?,
-            None => std::fs::write(&brief_path, &plan.brief).map_err(|e| io(&brief_path, e))?,
+        let brief = (dir.join(launch::BRIEF_FILE), plan.brief.clone());
+        for (path, text) in std::iter::once(&brief).chain(&plan.files) {
+            match &place {
+                Some(p) => p.write_private(path, text.as_bytes()).await?,
+                None => write_file(path, text).map_err(|e| io(path, e))?,
+            }
         }
 
         // Claude Code opens a new worktree on its trust question, where the
         // brief's Enter means "No, exit". A brief is confirmed by the busy
         // hook only when that hook can reach quarkd; otherwise waiting for
         // it always times out.
-        let hooks_live = match &place {
+        let reach = match &place {
             Some(p) => match p.prepare(&manifest, &worktree.path, &plan.env).await {
-                Ok(reach) => reach != Some(false),
+                Ok(reach) => reach,
                 Err(e) => {
                     tracing::warn!(%project, %task, error = %e, "could not prepare the worker's harness on its host");
-                    false
+                    Some(false)
                 }
             },
             None => {
@@ -842,9 +844,16 @@ impl Supervisor {
                     &manifest,
                     &plan.env,
                     self.config.agent_home.as_deref(),
-                ) != Some(false)
+                )
             }
         };
+        let hooks_live = reach != Some(false);
+        if reach != Some(true) {
+            // Kiro exits on an agent it does not have: without Quark's (an
+            // older relay does not write it), the worker runs as Kiro's
+            // default one, with the status file.
+            quark_harness::launch::drop_kiro_agent(&mut plan.argv);
+        }
         let mut policy = a.policy.clone();
         for p in [&worktree.path, &dir] {
             if !policy.writable.contains(p) {
@@ -1011,6 +1020,24 @@ impl Supervisor {
                 .await?
             {
                 tracing::warn!(%task, %generation, harness = %manifest.id, "no ready signal from the agent; going by its screen");
+            }
+        }
+        if manifest.launch.warm_up.is_some() {
+            // The agent is on its warm-up message: once its start-up
+            // questions are answered, that turn has to end before the brief,
+            // or the brief would join it.
+            self.wait_ready(session, manifest, self.config.ready_timeout)
+                .await;
+            if let Some(mut from) = hooks_since.filter(|_| hooked) {
+                let wait = self.config.ready_timeout;
+                if !self
+                    .heard(task, generation, &mut from, wait, |m| {
+                        is_signal(m, "turn_end")
+                    })
+                    .await?
+                {
+                    tracing::warn!(%task, %generation, harness = %manifest.id, "the warm-up turn did not end; going by the agent's screen");
+                }
             }
         }
         let mut after = if confirm {
@@ -2983,6 +3010,13 @@ fn visible(text: &str) -> bool {
         }
     }
     false
+}
+
+fn write_file(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, text)
 }
 
 fn io(path: &Path, e: std::io::Error) -> CoreError {

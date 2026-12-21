@@ -9,13 +9,15 @@
 //! `quark-relay accept [--listen ADDR] [--listen-port N]`: a Quark Cluster's
 //! worker host serves the relay over each connection its gateway makes to
 //! ADDR on loopback (see `quark_relay::accept`).
+//! `quark-relay bob`: what IBM Bob wrote for a worker's folder (JSON on
+//! stdin, see `quark_relay::bob`).
 //! `quark-relay version`: print the version.
 
 const USAGE: &str =
     "usage: quark-relay serve [--listen-port N] | quark-relay dial [--core HOST:PORT] \
                      [--listen-port N] [--token-file PATH] | quark-relay accept [--listen ADDR] \
                      [--listen-port N] | quark-relay prepare | \
-                     quark-relay conversation | quark-relay version";
+                     quark-relay conversation | quark-relay bob | quark-relay version";
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
@@ -45,6 +47,21 @@ async fn main() {
                     }
                 };
             let answer = quark_relay::conversation::run(&req);
+            println!("{}", serde_json::to_string(&answer).unwrap_or_default());
+        }
+        Some("bob") => {
+            let req: quark_relay::bob::Request =
+                match serde_json::from_reader(std::io::stdin().lock()) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        eprintln!("quark-relay bob: {e}");
+                        std::process::exit(2);
+                    }
+                };
+            let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+            let answer = home
+                .map(|h| quark_relay::bob::run(&req, &h))
+                .unwrap_or_default();
             println!("{}", serde_json::to_string(&answer).unwrap_or_default());
         }
         Some("serve") => {

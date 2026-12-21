@@ -1967,6 +1967,7 @@ dependencies = [
  "quark-hosts",
  "quark-supervisor",
  "quark-systems",
+ "quark-transcript",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2057,6 +2058,7 @@ dependencies = [
  "quark-harness",
  "quark-runtime",
  "quark-transcript",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -2147,6 +2149,7 @@ name = "quark-transcript"
 version = "0.5.0-beta.2"
 dependencies = [
  "quark-systems",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

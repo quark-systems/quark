@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use quark_dispatch::local::bob::BobCursor;
+use quark_dispatch::local::bob::{BobCursor, TaskMessage};
 use quark_transcript::{locate_since, read_from, ApiError, RateLimit, SessionFormat, SessionRoots};
 
 use crate::store::{Store, TranscriptSource};
@@ -117,10 +117,22 @@ impl TranscriptTap {
         let rows =
             quark_dispatch::local::bob::task_messages(&self.bob_db, cwd, since, &cursor, BOB_BATCH)
                 .map_err(|e| anyhow::anyhow!("reading {db}: {e}"))?;
+        self.apply_bob(project_id, &source, cwd, &cursor, &rows)
+    }
+
+    /// Appends the messages `rows` read after `cursor` from Bob's database.
+    fn apply_bob(
+        &self,
+        project_id: &str,
+        source: &TranscriptSource,
+        cwd: &Path,
+        cursor: &BobCursor,
+        rows: &[TaskMessage],
+    ) -> anyhow::Result<Polled> {
         if rows.is_empty() {
             return Ok(Polled::default());
         }
-        let next = cursor.after(&rows);
+        let next = cursor.after(rows);
         let workspace = cwd.to_string_lossy();
         let entries: Vec<_> = rows
             .iter()
@@ -131,16 +143,53 @@ impl TranscriptTap {
             .collect();
         self.store.apply_transcript(
             project_id,
-            &source,
+            source,
             &bob_cursor_path(&self.bob_db, &next),
             next.position.max(0) as u64,
             &entries,
         )?;
-        crate::ai_spans::report(project_id, &source, &entries);
+        crate::ai_spans::report(project_id, source, &entries);
         Ok(Polled {
             moved: true,
             ..Polled::default()
         })
+    }
+
+    /// [`TranscriptTap::poll_bob`] for a worker on a worker host, whose Bob
+    /// database is read there, through `places`. Nothing happens while the
+    /// host is not connected.
+    pub async fn poll_bob_host(
+        &self,
+        project_id: &str,
+        source: TranscriptSource,
+        places: &crate::worker_hosts::Places,
+        host: &quark_core::HostId,
+        cwd: &Path,
+        since: Option<SystemTime>,
+    ) -> anyhow::Result<Polled> {
+        let before = self.store.transcript_cursor(&source)?;
+        let cursor = before
+            .as_ref()
+            .and_then(|(path, position)| parse_bob_cursor(&self.bob_db, path, *position))
+            .unwrap_or_default();
+        let req = quark_relay::bob::Request {
+            cwd: cwd.to_path_buf(),
+            since_ms: since.map(quark_relay::conversation::epoch_ms),
+            cursor: cursor.clone(),
+            limit: BOB_BATCH,
+        };
+        let Some(answer) = places.read_bob(host, &req).await? else {
+            return Ok(Polled::default());
+        };
+        if let Some(e) = answer.error {
+            anyhow::bail!("reading Bob's database on {host}: {e}");
+        }
+        let _polling = self.polling.lock().unwrap_or_else(|e| e.into_inner());
+        // Read again under the lock: a poll that raced this one moved it.
+        if self.store.transcript_cursor(&source)? != before {
+            return Ok(Polled::default());
+        }
+        self.apply_bob(project_id, &source, cwd, &cursor, &answer.messages)
     }
 
     /// Appends what the Project's coordinator said since the last call: from

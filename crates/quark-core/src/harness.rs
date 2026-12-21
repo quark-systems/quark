@@ -159,6 +159,13 @@ pub struct Launch {
     /// typing anything in.
     #[serde(default)]
     pub dialogs: Vec<Dialog>,
+    /// A short first message for a worker of a harness that takes its brief
+    /// on the command line but only offers a model its MCP tools from the
+    /// second turn on (the Antigravity CLI). A worker that gets Quark's
+    /// tools starts on this message instead, and the brief is typed in once
+    /// that turn is over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_up: Option<String>,
     /// Press Enter once more this many milliseconds after typing the
     /// brief or a steering message, for a harness that can leave a pasted
     /// message unsent. Enter on an empty composer does nothing.

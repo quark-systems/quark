@@ -22,10 +22,11 @@
 //!   the folder's newest conversation named in `cache/last_conversations.json`.
 //!
 //! IBM Bob keeps no log file: its conversation is rows of its database,
-//! read by the daemon and parsed one row at a time ([`parse_bob_message`]).
+//! read through [`bob_db`] and parsed one row at a time ([`parse_bob_message`]).
 
 pub mod antigravity;
 mod bob;
+pub mod bob_db;
 mod claude;
 mod codex;
 mod kiro;

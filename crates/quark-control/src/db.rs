@@ -1932,11 +1932,16 @@ impl Db {
         let base = slug_from(name);
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
-        let taken = tx
-            .query_opt("SELECT 1 FROM orgs WHERE slug = $1", &[&base])
-            .await?
-            .is_some();
-        let slug = if taken {
+        // Asking first whether the slug is free would let two orgs made at once
+        // both pick it, so the insert itself decides.
+        let insert = "INSERT INTO orgs (id, name, slug) VALUES ($1, $2, $3)";
+        let made = tx
+            .execute(
+                &format!("{insert} ON CONFLICT (slug) DO NOTHING"),
+                &[&id, &name, &base],
+            )
+            .await?;
+        let slug = if made == 0 {
             let tail: String = id
                 .chars()
                 .rev()
@@ -1945,15 +1950,12 @@ impl Db {
                 .into_iter()
                 .rev()
                 .collect();
-            format!("{}-{tail}", base.chars().take(32).collect::<String>())
+            let slug = format!("{}-{tail}", base.chars().take(32).collect::<String>());
+            tx.execute(insert, &[&id, &name, &slug]).await?;
+            slug
         } else {
             base
         };
-        tx.execute(
-            "INSERT INTO orgs (id, name, slug) VALUES ($1, $2, $3)",
-            &[&id, &name, &slug],
-        )
-        .await?;
         tx.execute(
             "INSERT INTO memberships (org_id, user_id, role, owner) VALUES ($1, $2, 'admin', true)",
             &[&id, &owner],

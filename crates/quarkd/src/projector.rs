@@ -606,7 +606,7 @@ impl Projector {
                     }
                 };
                 // A worker host's log is read there, below.
-                if let (Some(host), Some(format)) = (&t.host, format) {
+                if let Some(host) = &t.host {
                     on_hosts.push(HostLog {
                         task_id,
                         engine_id: t.id.clone(),
@@ -653,18 +653,17 @@ impl Projector {
                 let source = TranscriptSource::Task {
                     task_id: l.task_id.clone(),
                 };
-                let polled = self
-                    .transcripts
-                    .poll_host(
-                        &ws.project_id,
-                        source,
-                        places,
-                        &l.host,
-                        &l.worktree,
-                        l.format,
-                        l.since,
-                    )
-                    .await;
+                let (tap, pid) = (&self.transcripts, &ws.project_id);
+                let polled = match l.format {
+                    Some(format) => {
+                        tap.poll_host(pid, source, places, &l.host, &l.worktree, format, l.since)
+                            .await
+                    }
+                    None => {
+                        tap.poll_bob_host(pid, source, places, &l.host, &l.worktree, l.since)
+                            .await
+                    }
+                };
                 Self::polled_worker(
                     &ws.project_id,
                     &l.task_id,
@@ -1144,6 +1143,7 @@ struct HostLog {
     engine_id: String,
     host: quark_core::HostId,
     worktree: PathBuf,
-    format: SessionFormat,
+    /// `None` for IBM Bob, which keeps a database instead of a log.
+    format: Option<SessionFormat>,
     since: Option<std::time::SystemTime>,
 }

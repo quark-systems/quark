@@ -922,6 +922,27 @@ pub struct WorkerArtifacts {
     pub files: WorkerFiles,
 }
 
+impl WorkerArtifacts {
+    /// How the library names `task`'s worker ([`by_task`]).
+    async fn author(
+        &self,
+        project: &quark_core::ProjectId,
+        task: &quark_core::TaskId,
+    ) -> quark_core::Result<String> {
+        let (store, pid, engine_id) = (
+            self.store.clone(),
+            project.as_str().to_string(),
+            task.as_str().to_string(),
+        );
+        let id = tokio::task::spawn_blocking(move || store.task_id_for_engine(&pid, &engine_id))
+            .await
+            .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
+            .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
+            .ok_or_else(|| quark_core::CoreError::NotFound(format!("no task {task}")))?;
+        Ok(by_task(&id))
+    }
+}
+
 #[async_trait::async_trait]
 impl quark_worker::ArtifactSink for WorkerArtifacts {
     async fn publish(
@@ -946,15 +967,19 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
         .await
         .map_err(|e| quark_core::CoreError::Backend(e.to_string()))?
         .map_err(|e| quark_core::CoreError::NotFound(format!("task {task}: {e}")))?;
-        let tree = tree.ok_or_else(|| {
-            quark_core::CoreError::Invalid(
-                "your task has no working tree on record yet; try again in a moment".into(),
-            )
-        })?;
-        let (name, body) = self
-            .files
-            .read(host.as_ref(), Path::new(&tree), &req.path)
-            .await?;
+        let (name, body) = match req.source {
+            quark_worker::ArtifactSource::Text { name, content } => (name, content.into_bytes()),
+            quark_worker::ArtifactSource::Path(path) => {
+                let tree = tree.ok_or_else(|| {
+                    quark_core::CoreError::Invalid(
+                        "your task has no working tree on record yet; try again in a moment".into(),
+                    )
+                })?;
+                self.files
+                    .read(host.as_ref(), Path::new(&tree), &path)
+                    .await?
+            }
+        };
         let changed = publish(
             &self.store,
             project.as_str(),
@@ -980,6 +1005,36 @@ impl quark_worker::ArtifactSink for WorkerArtifacts {
         )
         .await?;
         Ok(published_line(&changed))
+    }
+
+    async fn list(
+        &self,
+        project: &quark_core::ProjectId,
+        task: &quark_core::TaskId,
+        q: Option<String>,
+        kind: Option<String>,
+    ) -> quark_core::Result<String> {
+        let me = self.author(project, task).await?;
+        crate::coordinator_hands::library_list(
+            &self.store,
+            project.as_str(),
+            q,
+            kind.as_deref(),
+            &me,
+        )
+        .await
+    }
+
+    async fn read(
+        &self,
+        project: &quark_core::ProjectId,
+        task: &quark_core::TaskId,
+        id: &str,
+        version: Option<i64>,
+    ) -> quark_core::Result<String> {
+        let me = self.author(project, task).await?;
+        crate::coordinator_hands::library_read(&self.store, project.as_str(), id, version, &me)
+            .await
     }
 
     async fn keep(

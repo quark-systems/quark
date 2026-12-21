@@ -860,6 +860,68 @@ exit = "/exit"
     .await;
 }
 
+/// Notes its first message, then takes more as they are typed.
+const WARM_UP_AGENT: &str = r#"#!/bin/sh
+dir=$(dirname "$QUARK_STATUS_FILE")
+echo "$1" >> "$dir/received"
+echo "ready for work"
+while IFS= read -r line; do
+  printf '%s\n' "$line" | tr -d '\033\r' | sed 's/\[20[01]~//g' >> "$dir/received"
+done
+"#;
+
+/// An agent that has Quark's tools only from its second turn (agy) gets its
+/// brief once the first is over.
+#[tokio::test]
+async fn a_warm_up_turn_ends_before_the_brief_is_typed() {
+    let mut env = Env::new();
+    paste_agent(&mut env, WARM_UP_AGENT, "none");
+    let mut m = (**env.manifests.get("fake").unwrap()).clone();
+    m.launch.argv.push("{prompt}".into());
+    m.launch.prompt_via = "argv".into();
+    m.launch.warm_up = Some("say ready".into());
+    env.manifests = Arc::new(quark_harness::ManifestRegistry::with([m]));
+    let mut config = env.config();
+    config.worker_urls = Some(quark_supervisor::WorkerUrls {
+        base: "http://127.0.0.1:9/worker".into(),
+    });
+    config.ready_timeout = std::time::Duration::from_secs(20);
+    let sup = Arc::new(
+        env.supervisor_with(Arc::new(PtySupervisor::new()), config)
+            .await,
+    );
+    let spawned = tokio::spawn({
+        let (sup, req) = (sup.clone(), env.request("t1"));
+        async move { sup.spawn(req).await }
+    });
+    let (p, t) = ids("t1");
+    let generation = || Some(sup.task(&p, &t)?.1.current?.id);
+    eventually("the warm-up message", async || {
+        generation().is_some_and(|g| received(&env, "t1", &g) == ["say ready"])
+    })
+    .await;
+    let g = generation().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    assert_eq!(received(&env, "t1", &g), ["say ready"]);
+
+    let turn_end = quark_core::worker::WorkerEnvelope {
+        task: t.clone(),
+        generation: g.clone(),
+        via: quark_core::worker::Transport::Hook,
+        message: quark_core::WorkerMessage::Signal {
+            signal: "turn_end".into(),
+        },
+    };
+    sup.recorder().receive(turn_end).await.unwrap();
+    eventually("the brief", async || {
+        received(&env, "t1", &g)
+            .iter()
+            .any(|l| l == "Fix the parser.")
+    })
+    .await;
+    spawned.await.unwrap().unwrap();
+}
+
 #[tokio::test]
 async fn a_model_the_catalog_does_not_list_is_refused() {
     let mut env = Env::new();

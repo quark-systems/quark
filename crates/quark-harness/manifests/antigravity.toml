@@ -23,8 +23,14 @@ catalog_format = "lines"
 
 [launch]
 argv = ["agy", "--dangerously-skip-permissions", "--prompt-interactive={prompt}"]
-optional = [["--model", "{model}"], ["--effort", "{effort}"]]
+# A worker is given a folder of its own whose `.agents/` names Quark's MCP
+# server: agy has no flag for one, and the worktree's `.agents/` is the
+# repository's.
+optional = [["--model", "{model}"], ["--effort", "{effort}"], ["--add-dir", "{worker_dir}"]]
 prompt_via = "argv"
+# agy lists MCP tools to the model only from the second turn after a start or
+# a resume (1.6.1), so a worker's brief waits for one short turn.
+warm_up = "Quark is starting you on a task. Do nothing yet and reply only: ready"
 # The newest conversation agy holds for the folder.
 resume = ["--continue"]
 
@@ -55,6 +61,14 @@ busy = "hooks"
 turn_end = "hooks"
 summary = "Antigravity hooks (PreInvocation, Stop)"
 idle_patterns = ["? for shortcuts"]
+# What agy prints when a turn dies on something that passes by itself
+# (1.6.1). Its generic "terminated due to error" also covers used-up
+# credits, so it is left out.
+stall_patterns = [
+  "There was a network issue connecting to the server",
+  "Our servers are experiencing high traffic right now",
+  "The model API is currently overloaded",
+]
 
 [keys]
 interrupt = ["Escape"]

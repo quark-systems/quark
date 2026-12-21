@@ -17,7 +17,11 @@ list = ["kiro-cli", "chat", "--list-models", "--format", "json"]
 
 [launch]
 argv = ["kiro-cli", "chat", "--v3", "--trust-all-tools"]
-optional = [["--model", "{model}"], ["--effort", "{effort}"]]
+# A worker runs as Quark's own agent in `~/.kiro/agents`, which is Kiro's
+# default (or the person's, if they chose one) plus Quark's tools and hooks:
+# Kiro takes an MCP server only from its config, and `--agent` only by name.
+# Nothing else uses that agent (`quark_harness::prepare_folder` writes it).
+optional = [["--model", "{model}"], ["--effort", "{effort}"], ["--agent", "quark-worker{if:env:QUARK_MCP_URL}"]]
 prompt_via = "paste"
 # The newest local session started in the worktree (`~/.kiro/sessions`).
 resume = ["--resume"]
