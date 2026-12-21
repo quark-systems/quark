@@ -173,6 +173,15 @@ resource "aws_wafv2_web_acl" "edge" {
             count {}
           }
         }
+        # Browsers can't set headers on a WebSocket, so the desktop app sends its Cluster token as
+        # ?access_token= on /dp/<id>/v1/events; a user token makes the query string longer than this
+        # rule's 2 KB, and CloudFront answered every such upgrade 403.
+        rule_action_override {
+          name = "SizeRestrictions_QUERYSTRING"
+          action_to_use {
+            count {}
+          }
+        }
       }
     }
     visibility_config {
