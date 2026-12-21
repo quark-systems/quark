@@ -7,7 +7,7 @@ use super::{Result, Store};
 use crate::now_rfc3339;
 
 const SELECT: &str =
-    "SELECT project_id, moved_to, moved_at, generation, returned_at, targets FROM project_moves";
+    "SELECT project_id, moved_to, moved_at, generation, returned_at, targets, group_id FROM project_moves";
 
 fn from_row(r: &rusqlite::Row) -> rusqlite::Result<ProjectMove> {
     Ok(ProjectMove {
@@ -20,6 +20,7 @@ fn from_row(r: &rusqlite::Row) -> rusqlite::Result<ProjectMove> {
             .get::<_, Option<String>>(5)?
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or_default(),
+        group: r.get(6)?,
     })
 }
 
@@ -64,7 +65,8 @@ impl Store {
                 "INSERT INTO project_moves (project_id, moved_to, moved_at, generation, targets)
                  VALUES (?1, ?2, ?3, 1, ?4)
                  ON CONFLICT (project_id) DO UPDATE SET moved_to = ?2, moved_at = ?3,
-                     generation = generation + 1, returned_at = NULL, targets = ?4",
+                     generation = generation + 1, returned_at = NULL, targets = ?4,
+                     group_id = NULL, was_archived = 0",
                 params![project_id, to, now_rfc3339(), targets],
             )?;
             Ok(tx.query_row(
@@ -72,6 +74,44 @@ impl Store {
                 [project_id],
                 from_row,
             )?)
+        })
+    }
+
+    /// Records that `members` (each with whether it was archived before)
+    /// moved to `to` together, under the program office `group`.
+    pub fn record_group_move(
+        &self,
+        group: &str,
+        members: &[(String, bool)],
+        to: &str,
+    ) -> Result<()> {
+        for (id, was_archived) in members {
+            self.record_move(id, to, &[])?;
+            self.write(|tx, _events| {
+                tx.execute(
+                    "UPDATE project_moves SET group_id = ?2, was_archived = ?3
+                     WHERE project_id = ?1",
+                    params![id, group, was_archived],
+                )?;
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The Projects frozen here that moved with the group `group`, and
+    /// whether each was archived before.
+    pub fn group_moved(&self, group: &str) -> Result<Vec<(String, bool)>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT project_id, was_archived FROM project_moves
+                 WHERE group_id = ?1 AND returned_at IS NULL
+                 ORDER BY project_id <> ?1, project_id",
+            )?;
+            let rows = stmt
+                .query_map([group], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows)
         })
     }
 

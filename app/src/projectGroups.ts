@@ -25,14 +25,10 @@ export function officeChoices(projects: Record<string, Project>, pid: string): P
   return Object.values(projects).filter((p) => p.id !== pid && !p.parent_id && live(p)).sort(byName);
 }
 
-/**
- * Why `pid` cannot move to Quark Cloud on its own: it is a team, or a program office with teams.
- * Null when it is in no group. A string, so it is safe as a store selector.
- */
-export function inGroup(projects: Record<string, Project>, pid: string): string | null {
-  const office = officeOf(projects, pid);
-  if (office) return `Runs on Local as a team in ${office.name}, so it can't move alone. Take it out of its program office in General first.`;
-  const teams = teamsOf(projects, pid);
-  if (teams.length) return `Runs on Local as the program office of ${teams.map((t) => t.name).join(", ")}, so it can't move without them.`;
-  return null;
+/** The program office `pid` is or belongs to, with its live teams; null when it is in no group. */
+export function groupOf(projects: Record<string, Project>, pid: string): { office: Project; teams: Project[] } | null {
+  const office = officeOf(projects, pid) ?? projects[pid];
+  if (!office) return null;
+  const teams = teamsOf(projects, office.id);
+  return teams.length ? { office, teams } : null;
 }

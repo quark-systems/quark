@@ -17,7 +17,7 @@ export interface MoveCounts {
 }
 /** A move's preview: what goes, what stays, and what preflight found. */
 export interface MovePreview {
-  targets: { name: string; counts: MoveCounts }[];
+  targets: { name: string; project_id?: string; archived?: boolean; counts: MoveCounts }[];
   left_behind?: MoveCounts;
   checks?: PreflightCheck[];
 }
@@ -26,20 +26,13 @@ export interface ProjectMove {
   project_id: string; moved_to: string; moved_at: string; generation: number; returned_at?: string | null;
   /** For a move as several projects (teams and their program office): the projects it made there. */
   targets?: { project_id: string; name: string }[];
+  /** The program office's id, when it moved with its whole group. */
+  group?: string | null;
 }
 export interface MoveReport {
   import: { targets: { name?: string; outcome: "imported" | "present" | "pending" | "not_imported"; detail?: string | null; checks?: PreflightCheck[] }[] };
   moved?: ProjectMove | null;
 }
-/** One project a split makes: its name, goal and what it takes (by id, label, key or path). */
-export interface SplitTarget {
-  name: string; goal?: string | null; repos?: string[] | null; issues?: string[]; labels?: string[];
-  memories?: string[]; artifacts?: string[]; instructions?: string | null;
-}
-/** How a project splits: its targets, and the one the others belong to (the program office). */
-export interface SplitSpec { targets: SplitTarget[]; parent?: string | null }
-/** The split a project's plan makes (its workspace's export/teams/), as a move takes it. */
-export interface SplitPlan { dir: string; spec: SplitSpec; shared_memories: number; shared_artifacts: number; lenient: string[] }
 export type DispatchPreset = "defaults" | "single" | "light_trivial";
 export type DeliveryPolicy = "gated" | "direct";
 export type ProjectStatus = "provisioning" | "ready" | "failed";
@@ -143,18 +136,14 @@ export const projectsApi = {
   /** Sets a failed project up again. Answers the project, now `provisioning`. */
   provision: (id: string) => req<Project>("POST", `/v1/projects/${enc(id)}:provision`),
   /** What moving the project would take, and what preflight found; writes nothing. */
-  movePreview: (id: string, split?: SplitSpec | null) => split
-    ? req<MovePreview>("POST", `/v1/projects/${enc(id)}/export?dry_run=true`, split)
-    : req<MovePreview>("GET", `/v1/projects/${enc(id)}/export?dry_run=true`),
-  /** The split the project's plan makes; null when it has no plan. */
-  splitPlan: (id: string) => req<SplitPlan>("GET", `/v1/projects/${enc(id)}/split-plan`)
-    .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
+  movePreview: (id: string) =>
+    req<MovePreview>("GET", `/v1/projects/${enc(id)}/export?dry_run=true&group=true`),
   /** The project's latest move; null when it never moved. */
   projectMove: (id: string) => req<ProjectMove>("GET", `/v1/projects/${enc(id)}/move`)
     .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
-  /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. */
-  moveProject: (id: string, to: string, token: string, split?: SplitSpec | null) =>
-    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, split ? { to, token, split } : { to, token }),
+  /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. A project in a group moves with its program office and all its teams. */
+  moveProject: (id: string, to: string, token: string) =>
+    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, { to, token, group: true }),
   /** Undoes a move: archives the copy there and brings the project back here. */
   unmoveProject: (id: string, token: string) =>
     req<ProjectMove>("POST", `/v1/projects/${enc(id)}:unmove`, { token }),

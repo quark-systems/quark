@@ -16,13 +16,14 @@ use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
     CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, MovedTarget, Project,
-    ProjectImportReport, ProjectMove, ReturnProject, ReturnReport, SplitPlan, Task, TaskState,
-    UnmoveProject,
+    ProjectImportReport, ProjectMove, ProjectStatus, ReturnProject, ReturnReport, SplitPlan, Task,
+    TaskState, UnmoveProject,
 };
 use utoipa::OpenApi;
 
 use super::{db, ApiError, AppState};
 use crate::project_export::{self, Sources};
+use crate::store::StoreError;
 
 const DEFAULT_WAIT: u64 = 300;
 
@@ -138,8 +139,9 @@ pub async fn get_move(
 ///
 /// Refused for a Project in a group (a team, or a program office with teams):
 /// what a group shares only works inside one Quark, so none of it moves
-/// alone. Refused while workers are still at work (they must reach review or be
-/// cancelled first) or when preflight blocks the export. Sends the bundle
+/// alone. With `group` the office and all its teams move together, each
+/// keeping its id, and freeze here once every one is imported. Refused while
+/// workers are still at work (they must reach review or be cancelled first) or when preflight blocks the export. Sends the bundle
 /// to `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.
 /// With `split` the Project moves as several (teams and their program
 /// office, say): the split bundle goes to `to`'s `/v1/imports/project`.
@@ -171,6 +173,9 @@ pub async fn move_project(
         let id = id.clone();
         db(&state, move |s| s.get_project(&id)).await?
     };
+    if input.group && input.split.is_some() {
+        return Err(ApiError::invalid("a split takes one Project, not a group"));
+    }
     if db(&state, {
         let id = id.clone();
         move |s| s.is_moved(&id)
@@ -183,15 +188,44 @@ pub async fn move_project(
             "the Project has already moved; undo that move first",
         ));
     }
-    not_in_group(&state, &project).await?;
+    // The office and its teams, when the Project moves with its group.
+    let group = if input.group {
+        Some(group_of(&state, &project).await?).filter(|(_, teams)| !teams.is_empty())
+    } else {
+        not_in_group(&state, &project).await?;
+        None
+    };
+    let members: Vec<Project> = match &group {
+        Some((office, teams)) => std::iter::once(office).chain(teams).cloned().collect(),
+        None => vec![project.clone()],
+    };
+    if let Some(p) = members
+        .iter()
+        .find(|p| p.status == ProjectStatus::Provisioning)
+    {
+        return Err(ApiError::new(
+            StatusCode::CONFLICT,
+            "provisioning",
+            format!(
+                "{} is still being set up; try again once it is ready",
+                p.name
+            ),
+        ));
+    }
     let busy: Vec<String> = {
-        let id = id.clone();
-        db(&state, move |s| s.list_tasks(&id))
-            .await?
-            .into_iter()
-            .filter(at_work)
-            .map(|t| t.title)
-            .collect()
+        let ids: Vec<String> = members.iter().map(|p| p.id.clone()).collect();
+        db(&state, move |s| {
+            let mut all = Vec::new();
+            for id in &ids {
+                all.extend(s.list_tasks(id)?);
+            }
+            Ok(all)
+        })
+        .await?
+        .into_iter()
+        .filter(at_work)
+        .map(|t| t.title)
+        .collect()
     };
     if !busy.is_empty() {
         return Err(workers_running(&busy));
@@ -203,9 +237,14 @@ pub async fn move_project(
         beads: &state.beads,
         home: &state.layout.home,
     };
-    let manifest = match &input.split {
-        Some(spec) => project_export::export_split(&src, &project, spec, root.path()).await?,
-        None => project_export::export(&src, &project, root.path()).await?,
+    let manifest = match (&input.split, &group) {
+        (_, Some((office, teams))) => {
+            project_export::export_group(&src, office, teams, root.path()).await?
+        }
+        (Some(spec), None) => {
+            project_export::export_split(&src, &project, spec, root.path()).await?
+        }
+        (None, None) => project_export::export(&src, &project, root.path()).await?,
     };
     if let Some(block) = manifest
         .checks
@@ -229,12 +268,11 @@ pub async fn move_project(
     .map_err(internal)??;
 
     let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
-    // A split makes new Projects there, so it goes to the import of
-    // bundles; a whole Project keeps its id and goes to its own import.
-    let url = if input.split.is_some() {
-        format!("{to}/v1/imports/project?wait_secs={wait}")
+    // Several Projects go to the import of bundles; a whole Project keeps its id and goes to its own import.
+    let url = if input.split.is_some() || group.is_some() {
+        format!("{to}/v1/imports/project?moved=true&wait_secs={wait}")
     } else {
-        format!("{to}/v1/projects/{id}/import?wait_secs={wait}")
+        format!("{to}/v1/projects/{id}/import?moved=true&wait_secs={wait}")
     };
     let file = tokio::fs::File::open(packed.path())
         .await
@@ -287,11 +325,24 @@ pub async fn move_project(
     };
 
     // Freeze: archived, coordinator stopped, the move recorded.
-    super::lifecycle::archive(&state, &id).await?;
-    if let Err(e) = super::lifecycle::stop_coordinator(&state, &id).await {
-        tracing::warn!(project = %id, error = %e, "the moved Project's coordinator did not stop");
+    for p in &members {
+        super::lifecycle::archive(&state, &p.id).await?;
+        if let Err(e) = super::lifecycle::stop_coordinator(&state, &p.id).await {
+            tracing::warn!(project = %p.id, error = %e, "the moved Project's coordinator did not stop");
+        }
     }
-    let moved = {
+    let moved = if let Some((office, _)) = group {
+        let (id, to) = (id.clone(), to.clone());
+        let ids: Vec<(String, bool)> = members
+            .iter()
+            .map(|p| (p.id.clone(), p.archived_at.is_some()))
+            .collect();
+        db(&state, move |s| {
+            s.record_group_move(&office.id, &ids, &to)?;
+            s.project_move(&id)?.ok_or(StoreError::NotFound)
+        })
+        .await?
+    } else {
         let (id, to) = (id.clone(), to.clone());
         db(&state, move |s| s.record_move(&id, &to, &made)).await?
     };
@@ -338,8 +389,18 @@ pub async fn unmove_project(
             "the Project has not moved",
         ));
     };
-    // A split's Projects there, or the Project's own copy.
-    let there: Vec<String> = if m.targets.is_empty() {
+    let group = moved_group(&state, &m).await?;
+    // A group's Projects there (a team may have joined it since), a
+    // split's, or the Project's own copy.
+    let there: Vec<String> = if let Some((office, members)) = &group {
+        let mut ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
+        for p in teams_there(&m.moved_to, office, &input.token).await? {
+            if !ids.contains(&p.id) {
+                ids.push(p.id);
+            }
+        }
+        ids
+    } else if m.targets.is_empty() {
         vec![id.clone()]
     } else {
         m.targets.iter().map(|t| t.project_id.clone()).collect()
@@ -365,18 +426,8 @@ pub async fn unmove_project(
             )));
         }
     }
-    let returned = {
-        let id = id.clone();
-        db(&state, move |s| {
-            let r = s.record_return(&id)?;
-            s.set_project_archived(&id, false)?;
-            Ok(r)
-        })
-        .await?
-    };
-    state
-        .beads
-        .watch_project(state.store.clone(), state.layout.home.clone(), &id);
+    let back = group.map_or_else(|| vec![(id.clone(), false)], |(_, members)| members);
+    let returned = unfreeze(&state, &id, back).await?;
     tracing::info!(project = %id, "move undone");
     Ok(Json(returned))
 }
@@ -426,67 +477,97 @@ pub async fn return_project(
             "the Project moved as several Projects, so there is no one copy to bring back; undo the move instead, or move each one back on its own",
         ));
     }
+    let group = moved_group(&state, &m).await?;
     let there = m.moved_to.clone();
+    // What comes back, and whether it was archived there: the group as it
+    // is there now, or this Project's own copy.
+    let mut copies = vec![(id.clone(), false)];
+    let whole = group.as_ref().map(|(office, _)| office.clone());
+    if let Some(office) = &whole {
+        copies = vec![(office.clone(), false)];
+        copies.extend(
+            teams_there(&there, office, &input.token)
+                .await?
+                .into_iter()
+                .map(|p| (p.id, p.archived_at.is_some())),
+        );
+    }
     let client = quark_client::http_builder().build().map_err(internal)?;
     let reach = |e: reqwest::Error| bad_gateway(format!("reaching {there}: {e}"));
 
     // Nothing may be at work there.
-    let res = client
-        .get(format!("{there}/v1/projects/{id}/tasks"))
-        .bearer_auth(&input.token)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-        .map_err(reach)?;
-    let res = refused(res, &there, "listed no tasks").await?;
-    let tasks: Vec<Task> = res
-        .json()
-        .await
-        .map_err(|e| bad_gateway(format!("{there} listed no tasks: {e}")))?;
-    let busy: Vec<String> = tasks.into_iter().filter(at_work).map(|t| t.title).collect();
+    let mut busy: Vec<String> = Vec::new();
+    for (pid, _) in &copies {
+        let res = client
+            .get(format!("{there}/v1/projects/{pid}/tasks"))
+            .bearer_auth(&input.token)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(reach)?;
+        let res = refused(res, &there, "listed no tasks").await?;
+        let tasks: Vec<Task> = res
+            .json()
+            .await
+            .map_err(|e| bad_gateway(format!("{there} listed no tasks: {e}")))?;
+        busy.extend(tasks.into_iter().filter(at_work).map(|t| t.title));
+    }
     if !busy.is_empty() {
         return Err(workers_running(&busy));
     }
 
-    // Fence: the copy there stops before it is copied.
-    let res = client
-        .post(format!("{there}/v1/projects/{id}:archive"))
-        .bearer_auth(&input.token)
-        .timeout(Duration::from_secs(120))
-        .send()
-        .await
-        .map_err(reach)?;
-    refused(res, &there, "did not archive its copy").await?;
-
-    let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
-    let brought = bring_back(&state, &client, &there, &id, &input.token, wait).await;
-    let import = match brought {
-        Ok(import) => import,
-        Err(e) => {
-            let undo = client
-                .post(format!("{there}/v1/projects/{id}:unarchive"))
+    // Fence: the copies there stop before they are copied.
+    let live: Vec<&String> = copies.iter().filter(|(_, a)| !a).map(|(p, _)| p).collect();
+    let fence = async {
+        for pid in &live {
+            let res = client
+                .post(format!("{there}/v1/projects/{pid}:archive"))
                 .bearer_auth(&input.token)
                 .timeout(Duration::from_secs(120))
                 .send()
-                .await;
-            if !undo.as_ref().is_ok_and(|r| r.status().is_success()) {
-                tracing::warn!(project = %id, to = %there, "the copy there stays archived after a failed Move back");
+                .await
+                .map_err(reach)?;
+            refused(res, &there, "did not archive its copy").await?;
+        }
+        Ok::<_, ApiError>(())
+    }
+    .await;
+
+    let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
+    let from = whole.as_deref().unwrap_or(&id);
+    let brought = match fence {
+        Ok(()) => {
+            bring_back(
+                &state,
+                &client,
+                &there,
+                from,
+                whole.is_some(),
+                &input.token,
+                wait,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    let import = match brought {
+        Ok(import) => import,
+        Err(e) => {
+            for pid in &live {
+                let undo = client
+                    .post(format!("{there}/v1/projects/{pid}:unarchive"))
+                    .bearer_auth(&input.token)
+                    .timeout(Duration::from_secs(120))
+                    .send()
+                    .await;
+                if !undo.as_ref().is_ok_and(|r| r.status().is_success()) {
+                    tracing::warn!(project = %pid, to = %there, "the copy there stays archived after a failed Move back");
+                }
             }
             return Err(e);
         }
     };
-    let returned = {
-        let id = id.clone();
-        db(&state, move |s| {
-            let r = s.record_return(&id)?;
-            s.set_project_archived(&id, false)?;
-            Ok(r)
-        })
-        .await?
-    };
-    state
-        .beads
-        .watch_project(state.store.clone(), state.layout.home.clone(), &id);
+    let returned = unfreeze(&state, &id, copies).await?;
     tracing::info!(project = %id, from = %there, "Project moved back");
     Ok(Json(ReturnReport {
         import,
@@ -494,20 +575,112 @@ pub async fn return_project(
     }))
 }
 
-/// Exports the Project from `there` and imports it here over the frozen
+/// The program office `project` is or belongs to, and its teams still here.
+pub(super) async fn group_of(
+    state: &AppState,
+    project: &Project,
+) -> Result<(Project, Vec<Project>), ApiError> {
+    let office = project
+        .parent_id
+        .clone()
+        .unwrap_or_else(|| project.id.clone());
+    db(state, move |s| {
+        let mut teams = Vec::new();
+        for t in s.project_children(&office)? {
+            if !s.is_moved(&t.id)? {
+                teams.push(t);
+            }
+        }
+        Ok((s.get_project(&office)?, teams))
+    })
+    .await
+}
+
+/// For a Project that moved with its group: the office's id, and every
+/// member still frozen here with whether it was archived before. None once
+/// the office is back, so a team left behind there is handled on its own.
+async fn moved_group(
+    state: &AppState,
+    m: &ProjectMove,
+) -> Result<Option<(String, Vec<(String, bool)>)>, ApiError> {
+    let Some(office) = m.group.clone() else {
+        return Ok(None);
+    };
+    let pid = office.clone();
+    let members = db(state, move |s| s.group_moved(&pid)).await?;
+    Ok(members
+        .iter()
+        .any(|(id, _)| *id == office)
+        .then_some((office, members)))
+}
+
+/// The teams under `office` at `there`; none when the office is gone.
+async fn teams_there(there: &str, office: &str, token: &str) -> Result<Vec<Project>, ApiError> {
+    let res = quark_client::http_builder()
+        .build()
+        .map_err(internal)?
+        .get(format!("{there}/v1/projects/{office}/children"))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| bad_gateway(format!("reaching {there}: {e}")))?;
+    if res.status() == StatusCode::NOT_FOUND {
+        return Ok(Vec::new());
+    }
+    refused(res, there, "listed no teams")
+        .await?
+        .json()
+        .await
+        .map_err(|e| bad_gateway(format!("{there} listed no teams: {e}")))
+}
+
+/// Ends the move of each of `back`, which run here again unless they are
+/// (`true`) archived. Answers `id`'s move.
+async fn unfreeze(
+    state: &AppState,
+    id: &str,
+    back: Vec<(String, bool)>,
+) -> Result<ProjectMove, ApiError> {
+    for (pid, archived) in back {
+        let p = pid.clone();
+        db(state, move |s| {
+            // A team made there has no move to end.
+            if s.is_moved(&p)? {
+                s.record_return(&p)?;
+            }
+            s.set_project_archived(&p, archived)
+        })
+        .await?;
+        if !archived {
+            state
+                .beads
+                .watch_project(state.store.clone(), state.layout.home.clone(), &pid);
+        }
+    }
+    let id = id.to_string();
+    db(state, move |s| {
+        s.project_move(&id)?.ok_or(StoreError::NotFound)
+    })
+    .await
+}
+
+/// Exports the Project, or with `group` the program office and its teams,
+/// from `there` and imports it here over the frozen
 /// copy; an error when it did not fully import.
 async fn bring_back(
     state: &AppState,
     client: &reqwest::Client,
     there: &str,
     id: &str,
+    group: bool,
     token: &str,
     wait: u64,
 ) -> Result<ProjectImportReport, ApiError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let res = client
-        .get(format!("{there}/v1/projects/{id}/export"))
+        .get(format!("{there}/v1/projects/{id}/export?group={group}"))
         .bearer_auth(token)
         .timeout(Duration::from_secs(wait + 600))
         .send()
@@ -527,12 +700,13 @@ async fn bring_back(
     let q = super::project_import::ImportQuery {
         dry_run: false,
         wait_secs: Some(wait),
+        moved: false,
     };
     let import = super::project_import::import_bundle(
         state,
         &None,
         &q,
-        Some(id.to_string()),
+        (!group).then(|| id.to_string()),
         true,
         work.path(),
         &bundle,
@@ -544,9 +718,13 @@ async fn bring_back(
             e.message()
         ))
     })?;
-    let t = import.targets.first();
-    if !t.is_some_and(|t| t.outcome == ImportOutcome::Imported) {
-        let why = t.and_then(|t| t.detail.clone()).unwrap_or_default();
+    if !imported(&import, 1) {
+        let why = import
+            .targets
+            .iter()
+            .find(|t| t.outcome != ImportOutcome::Imported)
+            .and_then(|t| t.detail.clone())
+            .unwrap_or_default();
         return Err(bad_gateway(format!(
             "{there}'s copy did not import here: {why}"
         )));
@@ -571,12 +749,12 @@ async fn not_in_group(state: &AppState, project: &Project) -> Result<(), ApiErro
     .await?;
     let why = if let Some(office) = office {
         format!(
-            "{} is a team in {}, so it cannot move alone; take it out of {} first",
+            "{} is a team in {}, so it cannot move alone; move the whole group, or take it out of {} first",
             project.name, office.name, office.name
         )
     } else if !teams.is_empty() {
         format!(
-            "{} is the program office of {}, so it cannot move without them; take them out of it first",
+            "{} is the program office of {}, so it cannot move without them; move the whole group",
             project.name,
             teams.join(", ")
         )

@@ -89,7 +89,7 @@ On import (also in a preview):
 
 `POST /v1/projects/{id}:move` with `{"to": "<target base URL>", "token": "<short-lived token>"}` moves the whole Project to another Quark, such as the person's Cluster through its gateway (`crates/quarkd/src/api/project_move.rs`). The desktop app gets the token from Quark Cloud and hands it over; quarkd uses it for this request only and never stores it.
 
-1. Refused with 409 `in_group` for a team, or a program office with teams: a group's memory, handoffs and issue links only work inside one Quark, so none of it moves alone. Take the team out of its office first (`PUT /v1/projects/{id}/parent`). Refused with 409 `workers_running` while any worker is still at work (queued, running, waiting on a decision, blocked or paused): it must reach review or be cancelled first. Refused with 409 `preflight` when the export has a blocking check.
+1. Refused with 409 `in_group` for a team, or a program office with teams: a group's memory, handoffs and issue links only work inside one Quark, so none of it moves alone. Move the whole group with `group`, below, or take the team out of its office first (`PUT /v1/projects/{id}/parent`). Refused with 409 `workers_running` while any worker is still at work (queued, running, waiting on a decision, blocked or paused): it must reach review or be cancelled first. Refused with 409 `preflight` when the export has a blocking check.
 2. The Project is exported and streamed to the target's `POST /v1/projects/{id}/import`, keeping its id.
 3. When the target reports it imported, the Project here is frozen: archived, its coordinator stopped, and the move recorded in `project_moves` with a generation that counts moves. `:unarchive` is refused while it is moved. When the target is still setting the Project up, nothing here changes and moving again finishes it.
 
@@ -97,11 +97,22 @@ On import (also in a preview):
 
 `POST /v1/projects/{id}:return` with a token is Move back, which brings that work too. It is refused with 409 `workers_running` while workers are at work at the target (read from its `GET /v1/projects/{id}/tasks`). Otherwise the target's copy is archived first, so it stops acting, then exported from its `GET /v1/projects/{id}/export` and imported here over the frozen copy: the Project repo's branches take the target's, decisions answered there are answered here, and Beads issues, memories and memory proposals are added or updated. Then the move is recorded as returned and the Project here runs again. If the export or import fails, the target's copy is unarchived and nothing here changes.
 
+#### Moving a group
+
+With `"group": true` on `:move`, naming any Project of a group, the program office and all its teams move together, archived teams included.
+
+- The bundle's format is `quark.group.v1`: one target per Project, each with the `project_id` it keeps, `archived` when it was, and `links` between their issues. `GET /v1/projects/{id}/export?group=true` serves the same bundle, and `dry_run=true` previews it. A Quark that predates this format refuses the bundle and changes nothing.
+- It goes to the target's `POST /v1/imports/project`. The Projects here freeze only once every one is imported. Moving again finishes a move the target reported `pending`.
+- Beads gates are not exported. The target makes a new gate for each open link within 30 seconds.
+- A link to a Project outside the group does not move. Preflight warns with `linked_outside`.
+- `:unmove` and `:return` on any member take the whole group, teams added there since included. An archived team stays archived.
+- `moved=true` on an import says the bundle is a move, so copies an earlier undo left archived there take the new state and run again.
+
 #### Moving as teams
 
 With `split` (a `SplitSpec`, as `POST /v1/projects/{id}/export` takes) the Project moves as several Projects, such as teams and the program office they belong to. The split bundle goes to the target's `POST /v1/imports/project`, each Project there gets its new id, and the teams are put under the spec's `parent`. The Project here is frozen once every one of them is imported, and the move records them (`targets` on `GET /v1/projects/{id}/move`). `:unmove` archives every one of them there. `:return` is refused with 409 `split_move`: there is no one copy to bring back.
 
-`GET /v1/projects/{id}/split-plan[?rest=<name>]` reads the plan a coordinator keeps in its workspace's `export/teams/<team>/` (the layout `quarkd export --split` reads) and answers the spec, with a last target of `rest` (default `Program office`, empty for none) taking what no team takes. A memory or library file several teams list goes to that target. 404 when there is no plan. The desktop app's Move to Quark Cloud offers "As N teams and the Program office" when there is one.
+`GET /v1/projects/{id}/split-plan[?rest=<name>]` reads the plan a coordinator keeps in its workspace's `export/teams/<team>/` (the layout `quarkd export --split` reads) and answers the spec, with a last target of `rest` (default `Program office`, empty for none) taking what no team takes. A memory or library file several teams list goes to that target. 404 when there is no plan. The desktop app does not offer this: restructuring a Project is separate from moving it.
 
 On a Quark Cluster, `:move`, `:unmove`, `:return`, `:archive` and `:unarchive` need the member role, and quarkd lets only the Project's owner or an admin take them. A Project on a Cluster moves to another Cluster the same way, with `:move` on the Cluster it runs on.
 

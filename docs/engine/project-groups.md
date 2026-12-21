@@ -17,7 +17,8 @@ are team Projects, each with its own repos, coordinator and workers.
 - A parent and its children run on the same Quark. On Quark Cloud that is
   the owner's runtime, which holds all their Projects. Hybrid groups, with
   some Projects on Local and some on a Cluster, are out of scope, so
-  `:move` refuses a team or its office alone (409 `in_group`).
+  `:move` refuses a team or its office alone (409 `in_group`) and moves the
+  whole group with `group: true` ([imports.md](../api/imports.md#moving-a-group)).
 - On a Cluster, setting a parent needs the member role. quarkd lets only
   the owner of both Projects, or an admin, set it.
 

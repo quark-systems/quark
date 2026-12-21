@@ -29,10 +29,14 @@ use crate::{
 /// The `format` of every bundle this version writes.
 pub const BUNDLE_FORMAT: &str = "quark.project.v1";
 
+/// The `format` of a bundle that holds a group of Projects, each keeping its
+/// id. A separate format, so a Quark that would give them new ids refuses it.
+pub const GROUP_FORMAT: &str = "quark.group.v1";
+
 /// `manifest.json`: what a bundle holds and where it came from.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
 pub struct BundleManifest {
-    /// Always [`BUNDLE_FORMAT`] for this version.
+    /// [`BUNDLE_FORMAT`], or [`GROUP_FORMAT`] for a group of Projects.
     pub format: String,
     /// When the bundle was written (RFC 3339 UTC).
     pub exported_at: String,
@@ -92,6 +96,9 @@ pub struct BundleLink {
     pub depends_on: String,
     /// The Beads dependency type, such as `blocks`.
     pub kind: String,
+    /// The blocker had closed when the bundle was written.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub resolved: bool,
 }
 
 /// How to split a Project into several (quark#614): what each new Project
@@ -160,6 +167,13 @@ pub struct BundleTarget {
     pub name: String,
     /// Its directory under `targets/`.
     pub dir: String,
+    /// In a group's bundle, the id the Project keeps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    /// In a group's bundle, whether the Project was archived; it arrives
+    /// archived too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub archived: bool,
     /// The Project repo's `main` at export time; absent when the Project has
     /// no Project repo yet.
     pub project_repo_head: Option<String>,
@@ -301,6 +315,10 @@ pub struct ProjectMove {
     /// when the whole Project moved, keeping its id.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub targets: Vec<MovedTarget>,
+    /// The program office's id, when the Project moved with its group.
+    /// Undoing the move or moving back takes the whole group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
 }
 
 /// `GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.
@@ -344,6 +362,10 @@ pub struct MoveProject {
     /// them is imported.
     #[serde(default)]
     pub split: Option<SplitSpec>,
+    /// Move the program office this Project is or belongs to, with all its
+    /// teams. Without it a Project in a group is refused.
+    #[serde(default)]
+    pub group: bool,
 }
 
 /// `POST /v1/projects/{id}:unmove`: undo a move while nothing has happened
