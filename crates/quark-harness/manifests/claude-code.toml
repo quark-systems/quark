@@ -20,9 +20,14 @@ known = ["opus", "sonnet", "haiku", "opusplan"]
 [launch]
 argv = ["claude", "--dangerously-skip-permissions"]
 # A worker also gets Quark's worker tools (report, ask, learned,
-# pull_request, done, ...) as the `quark` MCP server; the coordinator and
-# anything else launched without QUARK_MCP_URL does not.
-optional = [["--model", "{model}"], ["--effort", "{effort}"], ["--mcp-config", '{"mcpServers":{"quark":{"type":"http","url":"{env:QUARK_MCP_URL}"}}}']]
+# pull_request, done, ...) as the `quark` MCP server, and hooks that tell
+# Quark when a turn starts and ends; the coordinator and anything else
+# launched without QUARK_MCP_URL and QUARK_HOOK_URL does not. Both are for
+# this run only: the person's settings are left alone, and their own hooks
+# and servers still load.
+optional = [["--model", "{model}"], ["--effort", "{effort}"],
+  ["--mcp-config", '{"mcpServers":{"quark":{"type":"http","url":"{env:QUARK_MCP_URL}"}}}'],
+  ["--settings", '''{"hooks": {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/UserPromptSubmit\" >/dev/null 2>&1 </dev/null; exit 0 # QUARK WORKER HOOK", "timeout": 10}]}], "Stop": [{"hooks": [{"type": "command", "command": "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/Stop\" >/dev/null 2>&1 </dev/null; exit 0 # QUARK WORKER HOOK", "timeout": 10}]}]}}{if:env:QUARK_HOOK_URL}''']]
 prompt_via = "paste"
 resume = ["--continue"]
 

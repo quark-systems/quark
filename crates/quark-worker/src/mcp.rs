@@ -11,6 +11,7 @@ use quark_core::worker::{Transport, WorkerMessage, WorkerProtocol};
 use quark_core::CoreError;
 use serde_json::{json, Value};
 
+use crate::artifacts::{ArtifactRequest, ArtifactSource};
 use crate::recorder::{Recorder, WorkerIdentity};
 
 /// Protocol versions this server speaks, newest first.
@@ -35,9 +36,10 @@ every one in `done`'s `pull_requests`, the bottom one first. Work you leave undo
 cleanup) is not a `learned` fact: list it under `Follow-ups:` in your `done` \
 summary and the coordinator files it as an issue. `recall` reads what the Project has learned (its memory); \
 it is separate from any Beads database the repo keeps, which you use as the \
-repo's own instructions say. `artifact` publishes a file to the Project's library when the \
+repo's own instructions say. `artifact` publishes a file or text to the Project's library when the \
 output is easier to look at than to read (a plan, a review, a comparison, a report, a page, a \
-screenshot); publish again with the same slug to update it. If a call says this worker was \
+screenshot); publish again with the same slug to update it; `artifacts` and \
+`read_artifact` list and read what is there. If a call says this worker was \
 replaced, stop.";
 
 /// Serves the worker tools over JSON-RPC.
@@ -90,11 +92,8 @@ impl McpServer {
         if name == "recall" {
             return self.recall(who, &args).await;
         }
-        if name == "artifact" {
-            return self.artifact(who, &args).await;
-        }
-        if name == "resolve_comment" {
-            return self.resolve_comment(who, &args).await;
+        if ["artifact", "artifacts", "read_artifact", "resolve_comment"].contains(&name) {
+            return self.library(name, who, &args).await;
         }
         let message = match tool_message(name, &args) {
             Ok(m) => m,
@@ -144,43 +143,11 @@ impl McpServer {
 }
 
 impl McpServer {
-    /// Publishes a file to the Project's library. Nothing is recorded as a
-    /// worker message: the library emits its own event.
-    async fn artifact(&self, who: &WorkerIdentity, args: &Value) -> Result<Value, (i64, String)> {
-        let arg = |field: &str| {
-            args.get(field)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        };
-        let Some(path) = arg("path") else {
-            return Ok(tool_result(
-                true,
-                "`path` is required: the file to publish, relative to your working directory",
-            ));
-        };
-        let req = crate::artifacts::ArtifactRequest {
-            path,
-            title: arg("title"),
-            kind: arg("kind"),
-            slug: arg("slug"),
-            note: arg("note"),
-            summary: arg("summary"),
-        };
-        match self.recorder.artifact(who, req).await {
-            Ok(text) => Ok(tool_result(false, &text)),
-            Err(CoreError::Backend(msg)) => Err((
-                codes::INTERNAL_ERROR,
-                format!("not published, try again: {msg}"),
-            )),
-            Err(e) => Ok(tool_result(true, &e.to_string())),
-        }
-    }
-
-    /// Marks a comment the user sent about an artifact addressed.
-    async fn resolve_comment(
+    /// The library tools. Nothing is recorded as a worker message: the
+    /// library emits its own events.
+    async fn library(
         &self,
+        name: &str,
         who: &WorkerIdentity,
         args: &Value,
     ) -> Result<Value, (i64, String)> {
@@ -191,17 +158,58 @@ impl McpServer {
                 .filter(|s| !s.is_empty())
                 .map(str::to_string)
         };
-        let Some(id) = arg("id") else {
-            return Ok(tool_result(
-                true,
-                "`id` is required: the comment id (cmt_…) from the message",
-            ));
+        let missing = |what: &str| Ok(tool_result(true, what));
+        let answer = match name {
+            "artifact" => {
+                let source =
+                    match (arg("path"), args.get("content").and_then(Value::as_str)) {
+                        (Some(path), _) => ArtifactSource::Path(path),
+                        (None, Some(content)) => match arg("name") {
+                            Some(name) => ArtifactSource::Text {
+                                name,
+                                content: content.to_string(),
+                            },
+                            None => return missing(
+                                "`name` is required with `content`: its file name, such as plan.md",
+                            ),
+                        },
+                        (None, None) => {
+                            return missing(
+                                "give `path`, a file relative to your working directory, or \
+                             `content` with `name`",
+                            )
+                        }
+                    };
+                let req = ArtifactRequest {
+                    source,
+                    title: arg("title"),
+                    kind: arg("kind"),
+                    slug: arg("slug"),
+                    note: arg("note"),
+                    summary: arg("summary"),
+                };
+                self.recorder.artifact(who, req).await
+            }
+            "artifacts" => self.recorder.artifacts(who, arg("q"), arg("kind")).await,
+            "read_artifact" => {
+                let Some(id) = arg("id") else {
+                    return missing("`id` is required: the artifact's slug or id");
+                };
+                let version = args.get("version").and_then(Value::as_i64);
+                self.recorder.read_artifact(who, &id, version).await
+            }
+            _ => {
+                let Some(id) = arg("id") else {
+                    return missing("`id` is required: the comment id (cmt_…) from the message");
+                };
+                self.recorder.resolve_comment(who, &id, arg("note")).await
+            }
         };
-        match self.recorder.resolve_comment(who, &id, arg("note")).await {
+        match answer {
             Ok(text) => Ok(tool_result(false, &text)),
             Err(CoreError::Backend(msg)) => Err((
                 codes::INTERNAL_ERROR,
-                format!("not resolved, try again: {msg}"),
+                format!("{name} failed, try again: {msg}"),
             )),
             Err(e) => Ok(tool_result(true, &e.to_string())),
         }
@@ -352,11 +360,13 @@ pub fn tools() -> Value {
         },
         {
             "name": "artifact",
-            "description": "Publish a file to the Project's library, where the user opens it beside the conversation: a plan, a review of a change, a comparison, a report, a dashboard page, a diagram, a screenshot or a recording. Use it when the output is easier to look at than to read in chat. To update one, publish again with the same `slug` (or title): it becomes a new version (within two minutes and with no `note`, it replaces your newest version instead). Never put secrets in one.",
+            "description": "Publish to the Project's library, where the user opens it beside the conversation: a plan, a review of a change, a comparison, a report, a dashboard page, a diagram, a screenshot or a recording. Use it when the output is easier to look at than to read in chat. Give a file as `path`, or the text itself as `content` with `name`. To update one, publish again with the same `slug` (or title): it becomes a new version (within two minutes and with no `note`, it replaces your newest version instead). Never put secrets in one.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "The file, relative to your working directory. It is copied now; later edits need another call." },
+                    "content": { "type": "string", "description": "The text itself, when there is no file" },
+                    "name": { "type": "string", "description": "With `content`: its file name, such as plan.md, compare.html, flow.mmd or rows.csv; the extension picks the kind" },
                     "title": { "type": "string", "description": "A few words naming it; defaults to its first heading or file name" },
                     "summary": { "type": "string", "description": "What it is, in one line" },
                     "kind": { "type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"], "description": "Defaults from the extension: .md doc, .html page (self-contained, no network), .svg/.mmd diagram, images, .csv data" },
@@ -364,6 +374,29 @@ pub fn tools() -> Value {
                     "note": { "type": "string", "description": "For a new version: what changed, in one line" }
                 },
                 "required": ["path"]
+            }
+        },
+        {
+            "name": "artifacts",
+            "description": "The Project's library: each artifact's slug, title, kind, version, who made it and when. Read it before publishing, so an update goes to the same slug, and to find the plan or report your task builds on.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "q": { "type": "string", "description": "Words in the title, slug or summary" },
+                    "kind": { "type": "string", "enum": ["doc", "page", "diagram", "image", "data", "file"] }
+                }
+            }
+        },
+        {
+            "name": "read_artifact",
+            "description": "One artifact's content as text, at its current version or an earlier one, with its versions' notes and open comments. Binary files (images, archives) show only their details.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The artifact's slug or id" },
+                    "version": { "type": "integer", "description": "A version number; the current one when absent" }
+                },
+                "required": ["id"]
             }
         },
         {
@@ -489,6 +522,8 @@ mod tests {
                 "learned",
                 "pull_request",
                 "artifact",
+                "artifacts",
+                "read_artifact",
                 "resolve_comment",
                 "recall",
                 "done"
@@ -617,7 +652,7 @@ mod tests {
             task: &quark_core::TaskId,
             req: crate::ArtifactRequest,
         ) -> quark_core::Result<String> {
-            if req.path == "missing.md" {
+            if req.source == ArtifactSource::Path("missing.md".into()) {
                 return Err(quark_core::CoreError::Invalid(
                     "missing.md: not found".into(),
                 ));
@@ -628,6 +663,26 @@ mod tests {
                 req,
             ));
             Ok("Published doc \"Plan\" as plan version 1.".into())
+        }
+
+        async fn list(
+            &self,
+            _: &quark_core::ProjectId,
+            _: &quark_core::TaskId,
+            q: Option<String>,
+            _: Option<String>,
+        ) -> quark_core::Result<String> {
+            Ok(format!("- plan, for {q:?}"))
+        }
+
+        async fn read(
+            &self,
+            _: &quark_core::ProjectId,
+            _: &quark_core::TaskId,
+            id: &str,
+            version: Option<i64>,
+        ) -> quark_core::Result<String> {
+            Ok(format!("{id} at {version:?}"))
         }
     }
 
@@ -673,9 +728,41 @@ mod tests {
         assert_eq!((got[0].0.as_str(), got[0].1.as_str()), ("p", "t1"));
         assert_eq!(got[0].2.title.as_deref(), Some("Plan"));
         assert_eq!(got[0].2.note, None);
+        // Text needs no file, only a name for it.
+        let r = call("g2", json!({ "content": " # Notes\n", "name": "notes.md" })).await;
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        assert_eq!(
+            library.0.lock().unwrap().pop().unwrap().2.source,
+            ArtifactSource::Text {
+                name: "notes.md".into(),
+                content: " # Notes\n".into()
+            }
+        );
+        for (name, args, want) in [
+            (
+                "artifacts",
+                json!({ "q": "plan" }),
+                "- plan, for Some(\"plan\")",
+            ),
+            (
+                "read_artifact",
+                json!({ "id": "plan", "version": 2 }),
+                "plan at Some(2)",
+            ),
+        ] {
+            let r = mcp
+                .handle(
+                    &WorkerIdentity::new("t1", "g2"),
+                    req("tools/call", json!({ "name": name, "arguments": args })),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r["result"]["content"][0]["text"], want, "{r}");
+        }
         // No path, a refused file, and a replaced worker are tool errors.
         for (who, args) in [
             ("g2", json!({})),
+            ("g2", json!({ "content": "nameless" })),
             ("g2", json!({ "path": "missing.md" })),
             ("g1", json!({ "path": "docs/plan.md" })),
         ] {

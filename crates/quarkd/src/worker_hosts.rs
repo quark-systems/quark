@@ -502,6 +502,19 @@ impl Places {
         Ok(answer.path)
     }
 
+    /// What Bob's database on `host` holds for `req`. `None` when the host
+    /// is not connected, or its relay is too old to say.
+    pub async fn read_bob(
+        &self,
+        host: &HostId,
+        req: &quark_relay::bob::Request,
+    ) -> quark_core::Result<Option<quark_relay::bob::Answer>> {
+        match self.get(host) {
+            Some(place) => place.read_bob(req).await,
+            None => Ok(None),
+        }
+    }
+
     /// Up to `limit` bytes of `path` on `host` from byte `offset` (from the
     /// start when the file is now shorter), with the offset read from.
     /// `None` when the host is not connected.
@@ -635,6 +648,27 @@ pub struct Place {
     credentials: Arc<crate::credentials::Credentials>,
 }
 
+impl Place {
+    /// See [`Places::read_bob`].
+    async fn read_bob(
+        &self,
+        req: &quark_relay::bob::Request,
+    ) -> quark_core::Result<Option<quark_relay::bob::Answer>> {
+        let body = serde_json::to_vec(req).map_err(|e| CoreError::Invalid(e.to_string()))?;
+        let out = self
+            .exec
+            .run(&Cmd::new([self.relay.as_str(), "bob"]).stdin(body))
+            .await?;
+        if !out.success() && out.stderr_str().starts_with("usage: quark-relay") {
+            return Ok(None);
+        }
+        let out = out.check("quark-relay bob")?;
+        serde_json::from_slice(&out.stdout)
+            .map(Some)
+            .map_err(|e| CoreError::Backend(format!("quark-relay bob: {e}")))
+    }
+}
+
 #[async_trait::async_trait]
 impl quark_supervisor::HostPlace for Place {
     /// `GH_TOKEN` for `gh`, from the Project's GitHub token (on a core, the
@@ -717,6 +751,14 @@ impl quark_supervisor::HostPlace for Place {
         cwd: &Path,
         since: Option<std::time::SystemTime>,
     ) -> quark_core::Result<bool> {
+        if quark_harness::engine_name(manifest) == "bob" {
+            let req = quark_relay::bob::Request {
+                cwd: cwd.to_path_buf(),
+                since_ms: since.map(quark_relay::conversation::epoch_ms),
+                ..Default::default()
+            };
+            return Ok(self.read_bob(&req).await?.is_some_and(|a| a.found));
+        }
         let Some(format) = crate::native::manifest_format(manifest) else {
             return Ok(false);
         };

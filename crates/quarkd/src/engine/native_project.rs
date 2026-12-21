@@ -460,6 +460,7 @@ fn launch_argv(
         prompt: None,
         prompt_file: None,
         cwd: Some(root.to_string_lossy().into_owned()),
+        worker_dir: None,
         env: env.iter().cloned().collect(),
     };
     if wiring == Wiring::Bob {

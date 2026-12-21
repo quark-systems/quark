@@ -17,8 +17,12 @@ catalog_format = "table"
 
 [launch]
 argv = ["pi-signed", "{prompt}"]
-optional = [["--model", "{model}"], ["--thinking", "{effort}"]]
+# A worker loads Quark's extension: Pi has no MCP client, so it registers
+# Quark's tools itself, and it says when a turn starts and ends.
+optional = [["--model", "{model}"], ["--thinking", "{effort}"], ["-e", "{worker_dir}/quark-worker.ts"]]
 prompt_via = "argv"
+# The newest session Pi holds for the folder.
+resume = ["--continue"]
 
 # Pi also reads provider API keys from many variables.
 [account]
@@ -29,7 +33,9 @@ auth_files = ["auth.json"]
 [turn_signals]
 busy = "extension"
 turn_end = "extension"
-summary = "engine extension (agent_start, agent_settled)"
+summary = "Quark's Pi extension (agent_start, agent_end)"
+# Pi retries a failed call itself, then prints this and waits.
+stall_patterns = ["Error: Retry failed after"]
 
 [transcript]
 format = "pi-session"

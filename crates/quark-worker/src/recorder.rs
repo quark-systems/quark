@@ -121,13 +121,10 @@ impl Recorder {
         self
     }
 
-    /// Publishes a file from `who`'s worktree to the Project's library and
-    /// says what it became. Only the task's current worker may.
-    pub async fn artifact(&self, who: &WorkerIdentity, req: ArtifactRequest) -> Result<String> {
+    /// The library, for `who`: only the task's current worker may use it.
+    async fn library(&self, who: &WorkerIdentity) -> Result<(&dyn ArtifactSink, ProjectId)> {
         let Some(sink) = &self.artifacts else {
-            return Err(CoreError::Unsupported(
-                "this Quark has no library to publish to".into(),
-            ));
+            return Err(CoreError::Unsupported("this Quark has no library".into()));
         };
         let binding = self.binding_of(&who.task, &who.generation).await?;
         if binding.generation != who.generation {
@@ -136,31 +133,47 @@ impl Recorder {
                 who.generation, who.task
             )));
         }
-        sink.publish(&binding.project, &who.task, req).await
+        Ok((sink.as_ref(), binding.project))
     }
 
-    /// Resolves a comment on an artifact for the worker, if it is still
-    /// the task's current generation.
+    /// Publishes a file from `who`'s worktree, or text, to the Project's
+    /// library and says what it became.
+    pub async fn artifact(&self, who: &WorkerIdentity, req: ArtifactRequest) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.publish(&project, &who.task, req).await
+    }
+
+    /// Lists the Project's library for the worker.
+    pub async fn artifacts(
+        &self,
+        who: &WorkerIdentity,
+        q: Option<String>,
+        kind: Option<String>,
+    ) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.list(&project, &who.task, q, kind).await
+    }
+
+    /// Reads one artifact for the worker.
+    pub async fn read_artifact(
+        &self,
+        who: &WorkerIdentity,
+        id: &str,
+        version: Option<i64>,
+    ) -> Result<String> {
+        let (sink, project) = self.library(who).await?;
+        sink.read(&project, &who.task, id, version).await
+    }
+
+    /// Resolves a comment on an artifact for the worker.
     pub async fn resolve_comment(
         &self,
         who: &WorkerIdentity,
         id: &str,
         note: Option<String>,
     ) -> Result<String> {
-        let Some(sink) = &self.artifacts else {
-            return Err(CoreError::Unsupported(
-                "this Quark has no library to comment on".into(),
-            ));
-        };
-        let binding = self.binding_of(&who.task, &who.generation).await?;
-        if binding.generation != who.generation {
-            return Err(CoreError::Refused(format!(
-                "worker generation {} on task {} was replaced; stop working on it",
-                who.generation, who.task
-            )));
-        }
-        sink.resolve_comment(&binding.project, &who.task, id, note)
-            .await
+        let (sink, project) = self.library(who).await?;
+        sink.resolve_comment(&project, &who.task, id, note).await
     }
 
     /// Where the MCP `recall` tool reads the Project's memories.

@@ -503,11 +503,82 @@ const MAX_ARTIFACT_LINES: usize = 60;
 /// Most bytes of an artifact `read_artifact` shows.
 const MAX_ARTIFACT_TEXT: usize = 64 * 1024;
 
-/// Who made an artifact or version, as the coordinator reads it.
-fn maker(by: &str) -> String {
+/// The coordinator, as artifacts name it.
+const COORDINATOR: &str = "coordinator";
+
+/// Project `pid`'s library, one line per artifact, for `me` (see [`maker`]).
+pub(crate) async fn library_list(
+    store: &Arc<Store>,
+    pid: &str,
+    q: Option<String>,
+    kind: Option<&str>,
+    me: &str,
+) -> Result<String> {
+    let filter = crate::store::ArtifactFilter {
+        kind: kind.and_then(quark_systems::LibraryKind::parse),
+        q,
+        ..Default::default()
+    };
+    let (store, pid) = (store.clone(), pid.to_string());
+    let list = blocking(move || store.list_artifacts(&pid, &filter)).await?;
+    Ok(artifact_lines(&list, me))
+}
+
+/// One artifact of Project `pid`, or of its parent (read-only), as text for
+/// `me`: the current version, or `version`.
+pub(crate) async fn library_read(
+    store: &Arc<Store>,
+    pid: &str,
+    id: &str,
+    version: Option<i64>,
+    me: &str,
+) -> Result<String> {
+    let (store, pid, id) = (store.clone(), pid.to_string(), id.trim().to_string());
+    let (project, artifact, versions, comments) =
+        blocking_refused(format!("there is no artifact {id}"), move || {
+            let (owner, a) = match store.get_artifact(&pid, &id) {
+                Ok(a) => (pid, a),
+                Err(StoreError::NotFound) => {
+                    let parent = store
+                        .get_project(&pid)?
+                        .parent_id
+                        .ok_or(StoreError::NotFound)?;
+                    let a = store.get_artifact(&parent, &id)?;
+                    (parent, a)
+                }
+                Err(e) => return Err(e),
+            };
+            let v = store.artifact_versions(&a.id)?;
+            let c = store.artifact_comments(&a.id)?;
+            Ok((store.get_project(&owner)?, a, v, c))
+        })
+        .await?;
+    let n = version.unwrap_or(artifact.current_version);
+    let v = versions
+        .iter()
+        .find(|v| v.n == n)
+        .cloned()
+        .ok_or_else(|| CoreError::NotFound(format!("{} has no version {n}", artifact.slug)))?;
+    let read = {
+        let v = v.clone();
+        tokio::task::spawn_blocking(move || crate::artifacts::read_version(&project, &v))
+            .await
+            .map_err(|e| CoreError::Backend(e.to_string()))??
+    };
+    Ok(artifact_text(
+        &artifact, &versions, &v, &read, &comments, me,
+    ))
+}
+
+/// Who made an artifact or version, as `me` reads it: `coordinator`, or a
+/// worker's `task:<id>`.
+fn maker(by: &str, me: &str) -> String {
+    if by == me {
+        return "you".into();
+    }
     match by.strip_prefix("task:") {
         Some(t) => format!("task {t}'s worker"),
-        None if by == "coordinator" => "you".into(),
+        None if by == "coordinator" => "the coordinator".into(),
         None if by == "user" => "the user".into(),
         None => by.to_string(),
     }
@@ -566,7 +637,7 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         let library = store.list_artifacts(parent_id, &Default::default())?;
         out.push_str(&format!(
             "\nThe parent's library (read one with read_artifact):\n{}\n",
-            artifact_lines(&library)
+            artifact_lines(&library, COORDINATOR)
         ));
     }
     let mut teams = Vec::new();
@@ -608,7 +679,7 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
     Ok(out.trim_end().to_string())
 }
 
-fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
+fn artifact_lines(list: &[quark_systems::Artifact], me: &str) -> String {
     if list.is_empty() {
         return "The library has no artifacts.".into();
     }
@@ -622,7 +693,7 @@ fn artifact_lines(list: &[quark_systems::Artifact]) -> String {
             a.current_version,
             if a.pinned { ", pinned" } else { "" },
             a.title,
-            maker(&a.created_by)
+            maker(&a.created_by, me)
         ));
         if let Some(s) = &a.summary {
             out.push_str(&format!(": {s}"));
@@ -645,6 +716,7 @@ fn artifact_text(
     v: &quark_systems::ArtifactVersion,
     body: &[u8],
     comments: &[quark_systems::ArtifactComment],
+    me: &str,
 ) -> String {
     let mut out = format!(
         "{} \"{}\" ({}, {}), version {} of {}, file library/{}/{}.\nVersions:\n",
@@ -661,7 +733,7 @@ fn artifact_text(
         out.push_str(&format!(
             "- v{} by {}, {}{}\n",
             x.n,
-            maker(&x.created_by),
+            maker(&x.created_by, me),
             x.created_at.get(..10).unwrap_or(&x.created_at),
             x.note
                 .as_deref()
@@ -669,7 +741,7 @@ fn artifact_text(
                 .unwrap_or_default()
         ));
     }
-    out.push_str(&comment_lines(comments));
+    out.push_str(&comment_lines(comments, me));
     match std::str::from_utf8(body) {
         Ok(text) if body.len() <= MAX_ARTIFACT_TEXT => {
             out.push_str(&format!("\n--- {} ---\n{text}", v.path));
@@ -698,7 +770,7 @@ fn artifact_text(
 
 /// An artifact's unresolved comments, for whoever revises it. Comment
 /// threads are left out: Quark answers those itself.
-pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> String {
+fn comment_lines(comments: &[quark_systems::ArtifactComment], me: &str) -> String {
     let open: Vec<_> = comments
         .iter()
         .filter(|c| c.state != quark_systems::CommentState::Resolved && !c.is_thread())
@@ -716,7 +788,7 @@ pub(crate) fn comment_lines(comments: &[quark_systems::ArtifactComment]) -> Stri
         out.push_str(&format!(
             "- {} by {}, v{}{on}: {}\n",
             c.id,
-            maker(&c.author),
+            maker(&c.author, me),
             c.version,
             c.body.replace('\n', " ")
         ));
@@ -1305,55 +1377,17 @@ impl Hands for EngineHands {
                 Ok(crate::artifacts::published_line(&changed))
             }
             ToolCall::Artifacts { q, kind } => {
-                let filter = crate::store::ArtifactFilter {
-                    kind: kind.as_deref().and_then(quark_systems::LibraryKind::parse),
-                    q: q.clone(),
-                    ..Default::default()
-                };
-                let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                let list = blocking(move || store.list_artifacts(&pid, &filter)).await?;
-                Ok(artifact_lines(&list))
+                library_list(
+                    &self.store,
+                    &ws.project_id,
+                    q.clone(),
+                    kind.as_deref(),
+                    COORDINATOR,
+                )
+                .await
             }
             ToolCall::ReadArtifact { id, version } => {
-                let (store, pid, id, version) = (
-                    self.store.clone(),
-                    ws.project_id.clone(),
-                    id.trim().to_string(),
-                    *version,
-                );
-                let (project, artifact, versions, comments) =
-                    blocking_refused(format!("there is no artifact {id}"), move || {
-                        // This Project's own, else its parent's (read-only).
-                        let (owner, a) = match store.get_artifact(&pid, &id) {
-                            Ok(a) => (pid, a),
-                            Err(StoreError::NotFound) => {
-                                let parent = store
-                                    .get_project(&pid)?
-                                    .parent_id
-                                    .ok_or(StoreError::NotFound)?;
-                                let a = store.get_artifact(&parent, &id)?;
-                                (parent, a)
-                            }
-                            Err(e) => return Err(e),
-                        };
-                        let v = store.artifact_versions(&a.id)?;
-                        let c = store.artifact_comments(&a.id)?;
-                        Ok((store.get_project(&owner)?, a, v, c))
-                    })
-                    .await?;
-                let n = version.unwrap_or(artifact.current_version);
-                let v = versions.iter().find(|v| v.n == n).cloned().ok_or_else(|| {
-                    CoreError::NotFound(format!("{} has no version {n}", artifact.slug))
-                })?;
-                let read = {
-                    let v = v.clone();
-                    tokio::task::spawn_blocking(move || {
-                        crate::artifacts::read_version(&project, &v)
-                    })
-                    .await
-                    .map_err(|e| CoreError::Backend(e.to_string()))??
-                };
-                Ok(artifact_text(&artifact, &versions, &v, &read, &comments))
+                library_read(&self.store, &ws.project_id, id, *version, COORDINATOR).await
             }
             ToolCall::Group {} => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());

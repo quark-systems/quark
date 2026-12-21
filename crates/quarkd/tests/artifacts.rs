@@ -485,7 +485,7 @@ impl quark_runtime::Exec for There {
 #[tokio::test]
 async fn a_worker_on_a_worker_host_publishes_and_hears_of_failures() {
     use quark_core::{ProjectId, TaskId};
-    use quark_worker::{ArtifactRequest, ArtifactSink};
+    use quark_worker::{ArtifactRequest, ArtifactSink, ArtifactSource};
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut h = harness();
@@ -558,7 +558,7 @@ async fn a_worker_on_a_worker_host_publishes_and_hears_of_failures() {
     };
     let (project, id) = (ProjectId::from(pid.as_str()), TaskId::from("fix-42"));
     let req = |path: &str| ArtifactRequest {
-        path: path.into(),
+        source: ArtifactSource::Path(path.into()),
         ..Default::default()
     };
     let said = sink.publish(&project, &id, req("tmp/estimate.md")).await;
@@ -566,6 +566,16 @@ async fn a_worker_on_a_worker_host_publishes_and_hears_of_failures() {
     let err = sink.publish(&project, &id, req("nope.md")).await;
     assert!(err.unwrap_err().to_string().contains("no such file"));
     assert_eq!(titles(), ["Estimate", "The plan"]);
+
+    // It lists and reads the library, naming its own work as its own.
+    let list = sink.list(&project, &id, None, None).await.unwrap();
+    assert!(
+        list.contains("- estimate [doc v1] \"Estimate\" by you"),
+        "{list}"
+    );
+    let read = sink.read(&project, &id, "estimate", None).await.unwrap();
+    assert!(read.ends_with("# Estimate\n"), "{read}");
+    assert!(sink.read(&project, &id, "nope", None).await.is_err());
 
     // A line that cannot be published is told to the worker, once, and is
     // in the task's activity log.

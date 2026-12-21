@@ -14,6 +14,7 @@
 //! the machine live in tmux and outlast any link.
 
 pub mod accept;
+pub mod bob;
 pub mod client;
 pub mod conversation;
 pub mod dial;

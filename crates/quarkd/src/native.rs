@@ -305,6 +305,101 @@ mod tests {
         assert!(!t.exists(&none, &worktree, &env, None));
     }
 
+    /// The agents Quark is built around: whichever one a worker runs on, it
+    /// gets the same from Quark. A new one goes here once it has all of it.
+    const MAIN_AGENTS: [&str; 6] = ["claude-code", "codex", "kiro", "bob", "antigravity", "pi"];
+
+    /// Everything a worker of `id` is started with: its command line, the
+    /// files written for it, and its harness's config under `home`.
+    fn wiring_of(id: &str, home: &std::path::Path, worktree: &std::path::Path) -> String {
+        let reg = quark_harness::ManifestRegistry::builtin();
+        let m = reg.get(id).unwrap();
+        let (project, task) = ("p".into(), "t1".into());
+        let urls = quark_supervisor::WorkerUrls {
+            base: "http://127.0.0.1:1/v1/worker".into(),
+        };
+        let none = BTreeMap::new();
+        let plan = quark_supervisor::launch::plan(&quark_supervisor::launch::Inputs {
+            manifest: m,
+            project: &project,
+            task: &task,
+            generation: "g1",
+            dir: std::path::Path::new("/state/g1"),
+            worktree,
+            brief: "Do it.",
+            memory: None,
+            model: None,
+            effort: None,
+            note: None,
+            steers: &[],
+            extra_env: &none,
+            urls: Some(&urls),
+            resume: false,
+        })
+        .unwrap();
+        quark_harness::prepare_folder(m, worktree, &plan.env, Some(home)).unwrap();
+        let mut out = plan.argv.join("\n");
+        for (_, text) in &plan.files {
+            out.push_str(text);
+        }
+        let mut dirs = vec![home.to_path_buf(), worktree.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let path = e.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    out.push_str(&std::fs::read_to_string(path).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn every_main_agents_workers_get_the_same_from_quark() {
+        for id in MAIN_AGENTS {
+            let home = tempfile::tempdir().unwrap();
+            let worktree = tempfile::tempdir().unwrap();
+            let wiring = wiring_of(id, home.path(), worktree.path());
+            // Quark's tools: by address, or by the variable it is in.
+            assert!(
+                wiring.contains("/v1/worker/mcp/t1/g1") || wiring.contains("QUARK_MCP_URL"),
+                "{id} workers get no Quark tools"
+            );
+            assert!(
+                wiring.contains("QUARK_HOOK_URL"),
+                "{id} workers never say when a turn ends"
+            );
+            let reg = quark_harness::ManifestRegistry::builtin();
+            let m = reg.get(id).unwrap();
+            assert!(
+                manifest_format(m).is_some() || id == "bob",
+                "Quark cannot read what {id} workers say"
+            );
+            assert!(
+                m.launch.can_resume(),
+                "{id} workers lose their conversation when restarted"
+            );
+            assert!(
+                !m.turn_signals.stall_patterns.is_empty(),
+                "Quark cannot see {id} workers stuck on a passing error"
+            );
+        }
+    }
+
+    #[test]
+    fn harness_configs_name_every_worker_tool() {
+        let tools = quark_worker::mcp::tools();
+        let names: Vec<&str> = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, quark_harness::prepare::WORKER_TOOLS);
+    }
+
     #[test]
     fn finds_a_bob_task_in_the_worktree() {
         let dir = tempfile::tempdir().unwrap();

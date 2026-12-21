@@ -92,11 +92,25 @@ The supervisor holds no state the log does not have; its in-memory watch data (s
 
 The tests in `crates/quark-supervisor/tests/lifecycle.rs` drive each of these against real pseudo-terminals, real git worktrees and the SQLite log, with a shell script as the agent.
 
+## What each agent's workers get
+
+Whichever of the six main agents a worker runs on, it gets the same from Quark: Quark's tools (the `quark` MCP server at `QUARK_MCP_URL`), a signal when each turn ends, its conversation in the app, a resumed conversation after a restart, and a nudge when it stops on an error that passes by itself. `every_main_agents_workers_get_the_same_from_quark` (`quarkd/src/native.rs`) fails when one of them lacks any of these.
+
+| Agent | Quark's tools | Turn signals |
+|---|---|---|
+| Claude Code | `--mcp-config` | `--settings`, beside the person's own hooks |
+| Codex | `-c mcp_servers.quark` | `-c notify`: turn end only, as Codex's hooks ask for trust first |
+| Kiro CLI | the agent `~/.kiro/agents/quark-worker.json`, started with `--agent`; it copies the person's default agent when they chose one | hooks in that agent |
+| IBM Bob | the plugin folder `.bob/plugins/quark-worker/` in the worktree, which ignores itself in git | `~/.bob/settings/settings.json`, a no-op outside a worker |
+| Antigravity CLI | `--add-dir` with a folder of the worker's own | `~/.gemini/config/hooks.json`, a no-op outside a worker |
+| Pi | an extension loaded with `-e`, since Pi has no MCP client | the same extension |
+
+The Antigravity CLI offers a model its MCP tools only from the second turn after a start or resume, so `launch.warm_up` starts it on a one-line message and the brief is typed in once that turn ends. Every worker still gets the status file: other agents report with it, and so does one whose tools did not load.
+
 ## In quarkd
 
 quarkd starts the PTY supervisor (itself as `quarkd ptyd`, or the `quark-ptyd` binary `QUARK_PTYD` names) on `<home>/run/ptyd.sock`, build the supervisor over `events.db`, the worktree pool ([worktrees.md](worktrees.md)), `<home>/harnesses` and the host sandbox, recover, supervise, and serve the worker protocol under `/v1/worker`.
 
 ## Not yet
 
-- Installing harness hooks for harnesses other than IBM Bob, and MCP config per task (`hooks.install`); those workers use the status file until then.
 - Relaunching from an open decision keeps the task in `NeedsDecision`: the reference machine has no `Started` from there, so the ledger keeps the older generation id while the fleet has the current one. A small `quark-core` amendment could allow it.

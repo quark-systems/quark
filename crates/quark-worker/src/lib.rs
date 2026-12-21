@@ -31,7 +31,7 @@ pub mod mcp;
 pub mod memory;
 pub mod recorder;
 
-pub use artifacts::{ArtifactRequest, ArtifactSink};
+pub use artifacts::{ArtifactRequest, ArtifactSink, ArtifactSource};
 pub use file::{
     parse_status_line, parse_status_line_in, pull_requests_named, repo_web_url, StatusFile,
 };

@@ -1,6 +1,53 @@
 //! Building a harness's launch command from its manifest.
 
+use std::path::{Path, PathBuf};
+
 use quark_core::harness::HarnessManifest;
+use serde_json::json;
+
+/// Quark's worker extension for Pi: the worker tools, and a signal at the
+/// start and end of each turn. It reads its URLs from the environment.
+const PI_WORKER: &str = include_str!("pi_worker.ts");
+const PI_WORKER_FILE: &str = "quark-worker.ts";
+
+/// The files `argv` names under `dir` (the launch's `{worker_dir}`), to
+/// write before the agent starts: they carry Quark's worker tools (the MCP
+/// server at `mcp`) to a harness that takes no MCP server on its command
+/// line. Pi gets an extension; the Antigravity CLI, which expands no
+/// variables in its config, a folder to add whose `.agents/` names the
+/// server.
+pub fn worker_files(argv: &[String], dir: &Path, mcp: &str) -> Vec<(PathBuf, String)> {
+    let extension = dir.join(PI_WORKER_FILE);
+    let mut files = Vec::new();
+    if argv.iter().any(|a| Path::new(a) == extension) {
+        files.push((extension, PI_WORKER.to_string()));
+    }
+    if argv.iter().any(|a| Path::new(a) == dir) {
+        // Each tool eager: agy then declares it to the model as a tool of
+        // its own instead of only listing its name.
+        let tools: serde_json::Map<_, _> = crate::prepare::WORKER_TOOLS
+            .iter()
+            .map(|t| (t.to_string(), json!({ "eager": true })))
+            .collect();
+        let config = json!({"mcpServers": {"quark": {"url": mcp, "tools": tools}}});
+        files.push((
+            dir.join(".agents").join("mcp_config.json"),
+            format!("{config:#}\n"),
+        ));
+    }
+    files
+}
+
+/// Take `--agent quark-worker` off a Kiro command line, for a machine whose
+/// Kiro has no such agent.
+pub fn drop_kiro_agent(argv: &mut Vec<String>) {
+    if let Some(i) = argv
+        .windows(2)
+        .position(|w| w[0] == "--agent" && w[1] == crate::prepare::KIRO_AGENT)
+    {
+        argv.drain(i..i + 2);
+    }
+}
 
 /// Values for the launch placeholders. An unset value drops every argument
 /// and optional flag that names it.
@@ -11,6 +58,9 @@ pub struct LaunchVars {
     pub prompt: Option<String>,
     pub prompt_file: Option<String>,
     pub cwd: Option<String>,
+    /// The folder [`worker_files`] go in for this launch, set for a worker
+    /// that gets Quark's tools.
+    pub worker_dir: Option<String>,
     /// The launch environment, for `{env:NAME}`.
     pub env: std::collections::BTreeMap<String, String>,
 }
@@ -23,6 +73,7 @@ impl LaunchVars {
             "prompt" => self.prompt.as_deref(),
             "prompt_file" => self.prompt_file.as_deref(),
             "cwd" => self.cwd.as_deref(),
+            "worker_dir" => self.worker_dir.as_deref(),
             _ => self
                 .env
                 .get(name.strip_prefix("env:")?)
@@ -134,6 +185,7 @@ mod tests {
             prompt: Some("do it".into()),
             prompt_file: None,
             cwd: Some("/w/t1".into()),
+            worker_dir: None,
             env: Default::default(),
         }
     }

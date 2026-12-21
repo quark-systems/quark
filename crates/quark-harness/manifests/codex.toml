@@ -27,7 +27,12 @@ argv = ["codex", "--dangerously-bypass-approvals-and-sandbox", "-c", "projects={
 # whose `env_key` is the variable Quark sets the key in.
 optional = [["--model", "{model}"], ["-c", "model_reasoning_effort=\"{effort}\""],
   ["-c", "model_provider=\"quark-openai-key\"{if:env:QUARK_SECRET_OPENAI_API_KEY}"],
-  ["-c", "model_providers.quark-openai-key={ name = \"OpenAI\", base_url = \"https://api.openai.com/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }{if:env:QUARK_SECRET_OPENAI_API_KEY}"]]
+  ["-c", "model_providers.quark-openai-key={ name = \"OpenAI\", base_url = \"https://api.openai.com/v1\", env_key = \"OPENAI_API_KEY\", wire_api = \"responses\" }{if:env:QUARK_SECRET_OPENAI_API_KEY}"],
+  # A worker's own: Quark's tools (report, ask, done, ...) as an MCP server,
+  # and the turn end. For this run only, so `config.toml` is left alone.
+  # Codex's hooks would also say when a turn starts, but ask for trust first.
+  ["-c", "mcp_servers.quark={ url = \"{env:QUARK_MCP_URL}\" }"],
+  ["-c", '''notify=["/bin/sh", "-c", "[ -n \"$QUARK_HOOK_URL\" ] && curl -fsS -m 5 -X POST -d '' \"$QUARK_HOOK_URL/notify\" >/dev/null 2>&1 </dev/null; exit 0 # QUARK WORKER HOOK", "quark-notify"]{if:env:QUARK_HOOK_URL}''']]
 prompt_via = "argv"
 # `codex resume --last` continues the newest conversation logged in the
 # working directory; the prompt comes after the subcommand.
