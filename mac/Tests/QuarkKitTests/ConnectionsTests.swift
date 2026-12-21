@@ -100,6 +100,17 @@ final class ConnectionsTests: XCTestCase {
         XCTAssertNil(try s.get("cloud:https://cp"))
     }
 
+    /// The same rule as crates/quark-client, so the app and QuarkBar look in the same place.
+    func testOnlyTeamSignedBuildsUseTheKeychain() {
+        XCTAssertFalse(useFileSecrets(wanted: nil, devBuild: false, teamSigned: true))
+        XCTAssertFalse(useFileSecrets(wanted: "file", devBuild: false, teamSigned: true))
+        XCTAssertTrue(useFileSecrets(wanted: "file", devBuild: true, teamSigned: true))
+        for devBuild in [true, false] {
+            XCTAssertTrue(useFileSecrets(wanted: nil, devBuild: devBuild, teamSigned: false))
+            XCTAssertFalse(useFileSecrets(wanted: "keychain", devBuild: devBuild, teamSigned: false))
+        }
+    }
+
     /// QuarkBar and the app share one rotating sign-in: refreshes take turns and re-read it.
     func testTwoClientsShareARotatingSignInWithoutRevokingIt() async throws {
         let control = "https://cp.test"

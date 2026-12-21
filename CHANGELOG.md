@@ -391,6 +391,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Quark Desktop and QuarkBar built from source no longer ask for the macOS login password every few minutes. Builds
+  without a team's signature keep the Quark Cloud sign-in in `dev-secrets.json` (0600) beside the connection list
+  instead of the Keychain; sign in to Quark Cloud once more after updating. Signed releases still use the Keychain.
 - Dispatch selection no longer waits on the coordinator. A quota-balanced tie goes to the candidate listed first,
   candidates whose quota can't be read are taken in listed order, an ordered rule passes over a candidate with
   unverifiable quota for the next one that reads, and a rule floor that can't be verified falls through to the default.

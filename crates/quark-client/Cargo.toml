@@ -25,6 +25,10 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+# Reads this build's own code signature (secrets.rs).
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+
 [dev-dependencies]
 regex = "1"
 tempfile = "3"

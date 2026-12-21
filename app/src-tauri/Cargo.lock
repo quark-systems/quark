@@ -2886,6 +2886,7 @@ name = "quark-client"
 version = "0.5.0-beta.2"
 dependencies = [
  "base64 0.22.1",
+ "core-foundation 0.10.1",
  "keyring",
  "libc",
  "rand 0.8.8",
