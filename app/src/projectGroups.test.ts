@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Project } from "./api";
-import { officeChoices, officeOf, teamsOf } from "./projectGroups";
+import { inGroup, officeChoices, officeOf, teamsOf } from "./projectGroups";
 
 const p = (id: string, name: string, extra: Partial<Project> = {}) => ({ id, name, ...extra }) as Project;
 
@@ -27,5 +27,11 @@ describe("project groups", () => {
     expect(officeChoices(projects, "solo").map((x) => x.id)).toEqual(["office"]);
     expect(officeChoices(projects, "a").map((x) => x.id)).toEqual(["solo", "office"]);
     expect(officeChoices(projects, "office")).toEqual([]);
+  });
+
+  it("says why a team or its office can't move alone", () => {
+    expect(inGroup(projects, "a")).toContain("a team in Tempo");
+    expect(inGroup(projects, "office")).toContain("the program office of Agent access, Engine");
+    expect(inGroup(projects, "solo")).toBeNull();
   });
 });
