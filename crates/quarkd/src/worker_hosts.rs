@@ -999,8 +999,9 @@ impl Connection {
         let mut wake = self.wake.clone();
         let mut failures = 0usize;
         let mut doctor = Doctor::default();
-        // When this quarkd last put the host to sleep; never, after a restart.
-        let mut slept_at: Option<Instant> = None;
+        // Since when the host has been going to sleep: when this quarkd put it
+        // to sleep, or first saw it going (after a restart, an upgrade's sleep).
+        let mut sleeping_since: Option<Instant> = None;
         // A machine found asleep stays so until a worker is placed there.
         if self.idle_after.is_some() && self.machine_asleep().await {
             tracing::info!(host = %id, "worker host is asleep");
@@ -1012,6 +1013,7 @@ impl Connection {
             match self.connect().await {
                 Ok((link, rt, home)) => {
                     failures = 0;
+                    sleeping_since = None;
                     if doctor.step > 0 {
                         tracing::info!(host = %id, steps = doctor.step, "worker host repaired");
                     }
@@ -1057,7 +1059,7 @@ impl Connection {
                     self.wiring.worktrees.unset_host(&id);
                     if idle {
                         self.sleep().await;
-                        slept_at = Some(Instant::now());
+                        sleeping_since = Some(Instant::now());
                         let _ = wake.changed().await;
                         tracing::info!(host = %id, "waking worker host for a worker");
                         continue;
@@ -1072,10 +1074,21 @@ impl Connection {
                     let reason = format!("{e:#}");
                     tracing::warn!(host = %id, error = %reason, "worker host not connected");
                     let now = Instant::now();
-                    let step = if self.stuck_asleep(slept_at).await {
-                        doctor.stuck_asleep(now)
-                    } else {
-                        doctor.due(now)
+                    let step = match self.going_to_sleep().await {
+                        // Still going to sleep (a big host's snapshot takes minutes, such as the
+                        // one an upgrade starts before this quarkd does): wait for it, counted
+                        // from when this quarkd put it to sleep or first saw it going.
+                        true => {
+                            let since = *sleeping_since.get_or_insert(now);
+                            match since.elapsed() >= SLEEP_MAX {
+                                true => doctor.stuck_asleep(now),
+                                false => None,
+                            }
+                        }
+                        false => {
+                            sleeping_since = None;
+                            doctor.due(now)
+                        }
                     };
                     match step {
                         Some(step) => {
@@ -1269,16 +1282,12 @@ impl Connection {
         }
     }
 
-    /// Whether the host's machine has been going to sleep for longer than a
-    /// sleep takes ([`SLEEP_MAX`]), counted from when this quarkd put it to
-    /// sleep (`slept_at`; a sleep from before it started is long over).
-    async fn stuck_asleep(&self, slept_at: Option<Instant>) -> bool {
+    /// Whether the host's machine is going to sleep: stuck only once that
+    /// takes longer than a sleep does ([`SLEEP_MAX`]).
+    async fn going_to_sleep(&self) -> bool {
         let (Reach::Machine { machine, .. }, Some(b)) = (&self.reach, &self.backend) else {
             return false;
         };
-        if slept_at.is_some_and(|t| t.elapsed() < SLEEP_MAX) {
-            return false;
-        }
         matches!(b.get(machine).await, Ok(Some(m))
             if m.labels.get(crate::cluster_machines::SUBSTRATE_STATE).map(String::as_str) == Some("suspending"))
     }
