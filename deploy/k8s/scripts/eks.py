@@ -503,15 +503,18 @@ def image_runs(commit: str) -> list[dict]:
 
 
 def wait_for_published(commit: str) -> dict[str, str]:
-    """name -> ghcr.io digest ref of every image CI published for commit, waiting while its run is still going."""
+    """name -> ghcr.io digest ref of every image CI published for commit, waiting while its run is still going: an
+    image is pushed before it is scanned and signed, so a published image is ready only once its run is over."""
     deadline = time.monotonic() + IMAGES_WAIT
     told = False
     while True:
         found = {n: published_digest(n, commit) for n in PUBLISHED.values()}
-        if all(found.values()):
-            return {n: f"{GHCR}/{n}@{d}" for n, d in found.items()}
-        missing = ", ".join(n for n, d in found.items() if not d)
         runs = image_runs(commit)
+        # A run whose state GitHub didn't say (its API unreachable) holds nothing up: the signature check decides.
+        running = [r for r in runs if r.get("status") not in ("completed", "unknown")]
+        if all(found.values()) and not running:
+            return {n: f"{GHCR}/{n}@{d}" for n, d in found.items()}
+        missing = ", ".join(n for n, d in found.items() if not d) or "signatures"
         page = f"https://github.com/{IMAGE_REPO}/actions/workflows/images.yml"
         if not runs:
             sys.exit(f"no published images for {commit[:12]} ({missing}) and no images run for it: run the Images "
