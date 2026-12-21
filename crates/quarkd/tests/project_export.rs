@@ -1732,3 +1732,116 @@ async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
         assert!(p.archived_at.is_some(), "{} is still live there", p.name);
     }
 }
+
+#[tokio::test]
+async fn a_split_plan_is_refused_where_it_cannot_work() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/split");
+    let (status, _) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refused = |spec: Value, why: &'static str| {
+        let (app, uri) = (h.app.clone(), uri.clone());
+        async move {
+            let (status, body) = call(&app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.to_string().contains(why), "{body}");
+        }
+    };
+    refused(json!({"targets": []}), "at least one").await;
+    refused(
+        json!({"targets": [{"name": "Lake", "rest": true}]}),
+        "keeps the rest",
+    )
+    .await;
+    refused(
+        json!({"targets": [{"name": "Lake", "decisions": ["d-1"]}]}),
+        "decisions and memory proposals stay",
+    )
+    .await;
+    refused(
+        json!({"targets": [{"name": "Lake", "repos": ["nope"]}]}),
+        "no repo",
+    )
+    .await;
+    let office = ready_named(&h, "Tempo").await;
+    h.store.set_project_parent(&pid, Some(&office)).unwrap();
+    refused(json!({"targets": [{"name": "Lake"}]}), "is a team already").await;
+}
+
+#[tokio::test]
+async fn a_split_plan_is_shared_and_previewed_where_the_project_lives() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    beads_ready(&h, &pid).await;
+    let dir = quarkd::beads::dir_of(h.home.path(), &pid);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(bd())
+            .args(args)
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let engine = run(&[
+        "create",
+        "Ship the engine",
+        "--labels",
+        "engine",
+        "--silent",
+    ]);
+    let stays = run(&["create", "Plan the quarter", "--silent"]);
+    run(&["dep", "add", &engine, &stays]);
+    // About this machine, which the team stays on.
+    run(&["remember", "--key", "cache", "--", "The cache is in ~/lake"]);
+
+    let uri = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [
+        {"name": "Engine", "labels": ["engine"], "memories": ["cache"]}
+    ]});
+    let (status, saved) = call(&h.app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 1, "{saved}");
+    assert_eq!(saved["state"], "proposed", "{saved}");
+
+    let preview = format!("{uri}/preview");
+    let (status, m) = call(&h.app, "GET", &preview, None).await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    assert_eq!(m["targets"][0]["counts"]["issues"], 1, "{m}");
+    assert_eq!(m["targets"][0]["counts"]["memories"], 1, "{m}");
+    assert_eq!(m["left_behind"]["issues"], 1, "{m}");
+    assert_eq!(m["links"][0]["depends_on"], stays.as_str(), "{m}");
+    assert!(m.get("checks").is_none(), "{m}");
+
+    // A worker on an issue holds it here.
+    h.store.link_task_issue(&pid, "fm-1", &engine).unwrap();
+    let (_, m) = call(&h.app, "GET", &preview, None).await;
+    assert_eq!(m["checks"][0]["code"], "issue_in_work", "{m}");
+    assert_eq!(m["checks"][0]["level"], "block", "{m}");
+
+    // An edit against the plan as it was is refused; one against the plan
+    // as it is goes through.
+    let (status, _) = call(&h.app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let spec = json!({"targets": [{"name": "Engine", "issues": [engine]}]});
+    let edit = json!({"spec": spec, "revision": 1});
+    let (status, saved) = call(&h.app, "PUT", &uri, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, read) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(read, saved);
+
+    let (status, _) = raw(&h.app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}

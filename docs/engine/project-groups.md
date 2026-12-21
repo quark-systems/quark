@@ -31,6 +31,27 @@ target imported, unless a target already has a parent.
 target, the program office, as the parent. That target also takes the
 memories that more than one team lists: group memory lives in the parent.
 
+## Splitting where the Project lives
+
+Splitting a Project is separate from moving it: split it on the Quark it
+runs on, then move the group if you want to
+(`crates/quarkd/src/api/project_split.rs`).
+
+- `PUT /v1/projects/{id}/split` with `{"spec": SplitSpec, "revision": n}`
+  writes the plan. `revision` is the plan it changes (0 for a first one);
+  a plan changed since is refused with 409. `GET` reads it and `DELETE`
+  discards it.
+- Each target becomes a team. The Project itself becomes the program
+  office and keeps what no team takes, so a plan has no `rest` and no
+  `parent`. Decisions and memory proposals stay with the office.
+- `GET /v1/projects/{id}/split/preview` works the plan out and changes
+  nothing: counts per team, dependencies that become links, what stays
+  (`left_behind`) and `checks`. An issue with a worker on it, or whose pull
+  request is not landed, cannot change Projects (`issue_in_work`, blocking).
+- Refused with 400: a team (split its office), an archived Project, and one
+  whose issues live in another tracker.
+- Nothing is applied yet: this is the plan and its preview.
+
 ## Coordinator tools
 
 - `group` shows the parent, the teams beside this one (or the teams under

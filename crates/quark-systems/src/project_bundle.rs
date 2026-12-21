@@ -65,8 +65,9 @@ pub struct BundleManifest {
 pub struct PreflightCheck {
     pub level: CheckLevel,
     /// What kind of finding: `repo_resolved`, `repo_local`,
-    /// `memory_host_bound`, `workers_running`, `coordinator_switched`,
-    /// `dispatch_rebuilt` or `no_agent`.
+    /// `memory_host_bound`, `workers_running`, `issue_in_work`,
+    /// `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or
+    /// `no_agent`.
     pub code: String,
     /// The target directory it is about, when it is about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -149,6 +150,46 @@ pub struct SplitTarget {
     /// repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
+}
+
+/// Where a split plan stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitState {
+    /// Written, and still open to changes.
+    Proposed,
+}
+
+impl SplitState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Proposed => "proposed",
+        }
+    }
+}
+
+/// `GET /v1/projects/{id}/split`: the plan to split a Project into teams
+/// where it lives. The Project itself becomes the program office and keeps
+/// what no team takes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectSplit {
+    pub project_id: String,
+    /// Goes up on every change.
+    pub revision: i64,
+    pub state: SplitState,
+    pub spec: SplitSpec,
+    /// Who changed it last: `coordinator`, or a person.
+    pub updated_by: String,
+    pub updated_at: String,
+}
+
+/// `PUT /v1/projects/{id}/split`: write the plan, or change it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SaveProjectSplit {
+    pub spec: SplitSpec,
+    /// The revision this changes; 0, the default, for a first plan.
+    #[serde(default)]
+    pub revision: i64,
 }
 
 /// The Project a bundle was taken from.

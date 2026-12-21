@@ -8691,6 +8691,146 @@
         }
       }
     },
+    "/v1/projects/{id}/split": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The plan to split the Project into teams.",
+        "operationId": "get_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Write the plan to split the Project, or change it.",
+        "description": "Each target becomes a team with the repos, issues (by id or label),\nmemories and library artifacts it names; the Project keeps the rest and\nbecomes their program office. `revision` is the plan this changes, 0 for\na first one. The plan is checked against the Project before it is saved.",
+        "operationId": "save_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProjectSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A team names something the Project does not have, two teams take the same item, or this Project cannot be split",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Discard the plan to split the Project.",
+        "operationId": "discard_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/split-plan": {
       "get": {
         "tags": [
@@ -8731,6 +8871,57 @@
           },
           "400": {
             "description": "The plan is there but cannot be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/split/preview": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What the plan would do now: each team's counts, the dependencies that\nbecome links between Projects, what the Project keeps (`left_behind`),\nand what stands in the way (`checks`).",
+        "operationId": "preview_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BundleManifest"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Project",
             "content": {
               "application/json": {
                 "schema": {
@@ -20373,7 +20564,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `coordinator_switched`,\n`dispatch_rebuilt` or `no_agent`."
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`."
           },
           "level": {
             "$ref": "#/components/schemas/CheckLevel"
@@ -21190,6 +21381,41 @@
           },
           "verification": {
             "$ref": "#/components/schemas/VerificationSettings"
+          }
+        }
+      },
+      "ProjectSplit": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split`: the plan to split a Project into teams\nwhere it lives. The Project itself becomes the program office and keeps\nwhat no team takes.",
+        "required": [
+          "project_id",
+          "revision",
+          "state",
+          "spec",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Goes up on every change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SplitState"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Who changed it last: `coordinator`, or a person."
           }
         }
       },
@@ -22238,6 +22464,23 @@
           }
         }
       },
+      "SaveProjectSplit": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/split`: write the plan, or change it.",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision this changes; 0, the default, for a first plan."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/SplitSpec"
+          }
+        }
+      },
       "SecretsKind": {
         "type": "string",
         "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
@@ -23100,6 +23343,13 @@
             }
           }
         }
+      },
+      "SplitState": {
+        "type": "string",
+        "description": "Where a split plan stands.",
+        "enum": [
+          "proposed"
+        ]
       },
       "SplitTarget": {
         "type": "object",

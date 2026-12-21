@@ -10,6 +10,10 @@ page lists every merged pull request.
 
 ### Added
 
+- Plan a split where the project lives: `/v1/projects/{id}/split` keeps a plan to divide a project into teams, with a
+  revision so the coordinator and people can both change it, and `/split/preview` shows what each team would take, what
+  stays and what stands in the way. The project itself becomes the program office. Applying a plan comes next
+  (quark#614).
 - Move a group: a program office and all its teams move to a Quark Cluster together, keeping their ids, office and issue
   links, and Undo move and Move back take the whole group (`group` on `POST /v1/projects/{id}:move` and
   `GET /v1/projects/{id}/export`). Open issue links with a

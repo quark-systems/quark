@@ -233,6 +233,58 @@ pub async fn export_split(
     spec: &SplitSpec,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
+    split_into(src, project, spec, root, false).await
+}
+
+/// Writes the teams a split makes where the Project lives into `root`, an
+/// empty directory. The Project stays as their program office, so no target
+/// takes the rest; repos in local folders and memories about this machine
+/// go to the teams as they are.
+pub async fn export_teams(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    check_teams(src.store, project, spec)?;
+    split_into(src, project, spec, root, true).await
+}
+
+/// Refuses what a split where the Project lives does not do.
+fn check_teams(store: &Store, project: &Project, spec: &SplitSpec) -> Result<(), ExportError> {
+    let refuse = |why: &str| Err(ExportError::Invalid(why.to_string()));
+    if project.parent_id.is_some() {
+        return refuse("this Project is a team already; split its program office instead");
+    }
+    if project.archived_at.is_some() {
+        return refuse("an archived Project cannot be split");
+    }
+    if !store.issue_tracking(&project.id)?.is_builtin() {
+        return refuse("a Project whose issues live in another tracker cannot be split yet");
+    }
+    if spec.parent.is_some() || spec.targets.iter().any(|t| t.rest) {
+        return refuse("the Project itself keeps the rest and becomes the program office; leave out `rest` and `parent`");
+    }
+    if let Some(t) = spec
+        .targets
+        .iter()
+        .find(|t| !t.decisions.is_empty() || !t.memory_proposals.is_empty())
+    {
+        return refuse(&format!(
+            "{}: decisions and memory proposals stay with the program office",
+            t.name
+        ));
+    }
+    Ok(())
+}
+
+async fn split_into(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+    in_place: bool,
+) -> Result<BundleManifest, ExportError> {
     let dirs = check_spec(project, spec)?;
     let bare = project
         .project_repo_path
@@ -297,6 +349,9 @@ pub async fn export_split(
     let mut checks = Vec::new();
     // A memory about this machine stays here unless a target names it.
     for (i, line) in memories.iter().enumerate() {
+        if in_place {
+            break;
+        }
         let Some(why) = host_bound(&line.raw) else {
             continue;
         };
@@ -322,7 +377,38 @@ pub async fn export_split(
             ),
         });
     }
-    let repos = resolve_repos(&project.repos, &mut checks);
+    let repos = if in_place {
+        project.repos.clone()
+    } else {
+        resolve_repos(&project.repos, &mut checks)
+    };
+    if in_place {
+        // The worker and its pull request stay in this Project, and so
+        // must the issue they are for.
+        for l in src.store.open_task_issues(&project.id)? {
+            let Some(ti) = issue_ids
+                .iter()
+                .position(|i| *i == l.issue_id)
+                .and_then(|i| issue_to[i])
+            else {
+                continue;
+            };
+            let at = match (&l.pull_request_url, &l.task_title) {
+                (Some(url), _) => format!("has a pull request open ({url})"),
+                (None, Some(title)) => format!("has a worker on it ({title})"),
+                (None, None) => "has a worker on it".into(),
+            };
+            checks.push(PreflightCheck {
+                level: CheckLevel::Block,
+                code: "issue_in_work".into(),
+                target: Some(dirs[ti].clone()),
+                message: format!(
+                    "{} {at}; finish or cancel it before {} takes the issue",
+                    l.issue_id, spec.targets[ti].name
+                ),
+            });
+        }
+    }
     let busy: Vec<String> = src
         .store
         .list_tasks(&project.id)?
@@ -339,7 +425,7 @@ pub async fn export_split(
         })
         .map(|t| t.title)
         .collect();
-    if !busy.is_empty() {
+    if !in_place && !busy.is_empty() {
         checks.push(PreflightCheck {
             level: CheckLevel::Warn,
             code: "workers_running".into(),

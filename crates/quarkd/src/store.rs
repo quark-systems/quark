@@ -42,6 +42,7 @@ mod project_links;
 pub use project_links::LinkKey;
 mod project_moves;
 mod project_secrets;
+mod project_splits;
 mod pull_requests;
 mod screen_prompts;
 mod side_chats;
