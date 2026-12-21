@@ -15,7 +15,7 @@ use std::process::Command;
 use quark_systems::{
     BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget,
     CheckLevel, PreflightCheck, Project, RepoSource, SplitSpec, SplitTarget, TaskState,
-    BUNDLE_FORMAT,
+    BUNDLE_FORMAT, GROUP_FORMAT,
 };
 use sha2::{Digest, Sha256};
 
@@ -70,7 +70,135 @@ pub async fn export(
     project: &Project,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
-    export_split(src, project, &whole(project), root).await
+    let mut manifest = export_split(src, project, &whole(project), root).await?;
+    manifest
+        .checks
+        .extend(links_outside(src.store, std::slice::from_ref(project))?);
+    write_json(&root.join(MANIFEST), &manifest)?;
+    Ok(manifest)
+}
+
+/// Writes the program office `office` and its `teams` as one bundle into
+/// `root`, an empty directory: one target per Project, each whole and
+/// keeping its id, with the links between their issues.
+pub async fn export_group(
+    src: &Sources<'_>,
+    office: &Project,
+    teams: &[Project],
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    let members: Vec<Project> = std::iter::once(office).chain(teams).cloned().collect();
+    let mut dirs: BTreeMap<String, String> = BTreeMap::new();
+    let mut group = BundleManifest {
+        format: GROUP_FORMAT.into(),
+        exported_at: crate::now_rfc3339(),
+        source: BundleSource {
+            project_id: office.id.clone(),
+            project_name: office.name.clone(),
+            quarkd_version: env!("CARGO_PKG_VERSION").into(),
+        },
+        targets: Vec::new(),
+        links: Vec::new(),
+        left_behind: BundleCounts::default(),
+        checks: Vec::new(),
+        parent: None,
+    };
+    let targets = root.join(TARGETS_DIR);
+    std::fs::create_dir_all(&targets).map_err(io(&targets))?;
+    for (i, p) in members.iter().enumerate() {
+        // Two Projects may share a name; the number keeps their
+        // directories apart.
+        let dir = format!("p{}", i + 1);
+        let part = root.join("part");
+        std::fs::create_dir(&part).map_err(io(&part))?;
+        let one = export_split(src, p, &whole(p), &part).await?;
+        let mut t = one.targets.into_iter().next().expect("one target");
+        let from = part.join(TARGETS_DIR).join(&t.dir);
+        std::fs::rename(&from, targets.join(&dir)).map_err(io(&from))?;
+        std::fs::remove_dir_all(&part).map_err(io(&part))?;
+        t.dir = dir.clone();
+        t.project_id = Some(p.id.clone());
+        t.archived = p.archived_at.is_some();
+        group.targets.push(t);
+        group.left_behind.memories += one.left_behind.memories;
+        group
+            .checks
+            .extend(one.checks.into_iter().map(|c| PreflightCheck {
+                target: Some(dir.clone()),
+                message: format!("{}: {}", p.name, c.message),
+                ..c
+            }));
+        dirs.insert(p.id.clone(), dir);
+    }
+    group.parent = dirs.get(&office.id).cloned();
+    for p in &members {
+        for l in src.store.list_project_links(&p.id)? {
+            // Each link is listed by both its Projects; take it once.
+            if l.project_id != p.id {
+                continue;
+            }
+            if let Some(on) = dirs.get(&l.depends_on_project) {
+                group.links.push(BundleLink {
+                    target: dirs[&p.id].clone(),
+                    issue: l.issue_id,
+                    depends_on_target: Some(on.clone()),
+                    depends_on: l.depends_on_issue,
+                    kind: l.kind,
+                    resolved: l.resolved_at.is_some(),
+                });
+            }
+        }
+    }
+    group.checks.extend(links_outside(src.store, &members)?);
+    write_json(&root.join(MANIFEST), &group)?;
+    Ok(group)
+}
+
+/// The open links between one of `members` and a Project that is not.
+pub fn outside_links(
+    store: &Store,
+    members: &[Project],
+) -> Result<Vec<quark_systems::ProjectLink>, StoreError> {
+    let inside = |id: &str| members.iter().any(|m| m.id == id);
+    let mut out = Vec::new();
+    for m in members {
+        // Only one end is a member, so no link is listed twice.
+        out.extend(store.list_project_links(&m.id)?.into_iter().filter(|l| {
+            l.resolved_at.is_none() && inside(&l.project_id) != inside(&l.depends_on_project)
+        }));
+    }
+    Ok(out)
+}
+
+/// A blocking check for each Project outside `members` that shares open
+/// issue links with one of them: they cannot follow a move.
+fn links_outside(store: &Store, members: &[Project]) -> Result<Vec<PreflightCheck>, ExportError> {
+    let inside = |id: &str| members.iter().any(|m| m.id == id);
+    let mut outside: BTreeMap<String, usize> = BTreeMap::new();
+    for l in outside_links(store, members)? {
+        let other = if inside(&l.project_id) {
+            l.depends_on_project
+        } else {
+            l.project_id
+        };
+        *outside.entry(other).or_default() += 1;
+    }
+    Ok(outside
+        .into_iter()
+        .map(|(id, n)| {
+            let name = store.get_project(&id).map_or(id, |p| p.name);
+            PreflightCheck {
+                level: CheckLevel::Block,
+                code: "linked_outside".into(),
+                target: None,
+                message: format!(
+                    "{n} issue {} with {name}, which stays here; finish or remove {} before moving",
+                    if n == 1 { "link" } else { "links" },
+                    if n == 1 { "it" } else { "them" }
+                ),
+            }
+        })
+        .collect())
 }
 
 /// The split that takes the whole Project as one target.
@@ -261,6 +389,15 @@ pub async fn export_split(
     let artifact_to = assign("artifact", &artifacts, spec, rest, named_artifact, |_| {
         &NONE
     })?;
+    // Gates that hold an issue for another Project's: Beads does not export
+    // them, and the Quark that imports the link makes its own.
+    let gates: Vec<String> = src
+        .store
+        .list_project_links(&project.id)?
+        .into_iter()
+        .filter(|l| l.project_id == project.id)
+        .filter_map(|l| l.gate_id)
+        .collect();
     let target_of_issue: BTreeMap<&str, Option<usize>> = issue_ids
         .iter()
         .map(String::as_str)
@@ -328,6 +465,10 @@ pub async fn export_split(
                         .get("depends_on_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default();
+                    if gates.iter().any(|g| g == on) {
+                        moved = true;
+                        return false;
+                    }
                     match target_of_issue.get(on) {
                         Some(to) if *to != Some(ti) => {
                             links.push(BundleLink {
@@ -340,6 +481,7 @@ pub async fn export_split(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("blocks")
                                     .to_string(),
+                                resolved: false,
                             });
                             moved = true;
                             false
@@ -394,6 +536,8 @@ pub async fn export_split(
         targets.push(BundleTarget {
             name: settings.name,
             dir: dir.clone(),
+            project_id: None,
+            archived: false,
             project_repo_head: target_head,
             counts,
             files: hash_tree(&target_root)?,

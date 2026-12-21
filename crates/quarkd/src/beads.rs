@@ -892,16 +892,22 @@ impl Beads {
 
     /// Upserts the issues and memories in `file`, JSONL as
     /// [`Beads::export_jsonl`] writes it, keeping their ids: what
-    /// `bd import` does.
+    /// `bd import` does. An issue changed here since keeps this copy, unless
+    /// `replace` takes the file's.
     pub async fn import_jsonl(
         &self,
         home: &Path,
         project_id: &str,
         file: &Path,
+        replace: bool,
     ) -> Result<(), BeadsError> {
         let dir = Self::ready_dir(home, project_id)?;
         let path = file.to_string_lossy();
-        self.bd(&dir, &["import", &path], &[]).await?;
+        let mut args = vec!["import", &path];
+        if replace {
+            args.push("--allow-stale");
+        }
+        self.bd(&dir, &args, &[]).await?;
         Ok(())
     }
 

@@ -2707,6 +2707,15 @@
               "format": "int64",
               "minimum": 0
             }
+          },
+          {
+            "name": "moved",
+            "in": "query",
+            "description": "The bundle is a move: a Project already here but archived (an earlier\nmove here was undone) takes the bundle's state and runs again.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "requestBody": {
@@ -5237,6 +5246,15 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "Export the program office this Project is or belongs to, with all its\nteams, each keeping its id.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
           }
         ],
         "responses": {
@@ -5282,6 +5300,15 @@
             "name": "dry_run",
             "in": "query",
             "description": "Answer with the manifest only (counts, no file hashes) and send no\nbundle.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
+            "name": "group",
+            "in": "query",
+            "description": "Export the program office this Project is or belongs to, with all its\nteams, each keeping its id.",
             "required": false,
             "schema": {
               "type": "boolean"
@@ -5516,6 +5543,15 @@
               "type": "integer",
               "format": "int64",
               "minimum": 0
+            }
+          },
+          {
+            "name": "moved",
+            "in": "query",
+            "description": "The bundle is a move: a Project already here but archived (an earlier\nmove here was undone) takes the bundle's state and runs again.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
             }
           }
         ],
@@ -6916,6 +6952,49 @@
         ],
         "responses": {
           "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/links/outside": {
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Remove the open links that stop a move: those between this Project, or\nits program office and all its teams, and any other Project. Each issue\nthat was waiting gets a comment naming what it waited for. Answers the\nlinks it removed.",
+        "operationId": "remove_outside",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ProjectLink"
+                  }
+                }
+              }
+            }
+          },
           "404": {
             "content": {
               "application/json": {
@@ -9025,7 +9104,7 @@
           "projects"
         ],
         "summary": "Move a Project to another Quark.",
-        "description": "Refused for a Project in a group (a team, or a program office with teams):\nwhat a group shares only works inside one Quark, so none of it moves\nalone. Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
+        "description": "Refused for a Project in a group (a team, or a program office with teams):\nwhat a group shares only works inside one Quark, so none of it moves\nalone. With `group` the office and all its teams move together, each\nkeeping its id, and freeze here once every one is imported. Refused while\nworkers are still at work (they must reach review or be cancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
         "operationId": "move_project",
         "parameters": [
           {
@@ -13744,6 +13823,10 @@
             "type": "string",
             "description": "The Beads dependency type, such as `blocks`."
           },
+          "resolved": {
+            "type": "boolean",
+            "description": "The blocker had closed when the bundle was written."
+          },
           "target": {
             "type": "string",
             "description": "The target directory holding `issue`."
@@ -13773,7 +13856,7 @@
           },
           "format": {
             "type": "string",
-            "description": "Always [`BUNDLE_FORMAT`] for this version."
+            "description": "[`BUNDLE_FORMAT`], or [`GROUP_FORMAT`] for a group of Projects."
           },
           "left_behind": {
             "$ref": "#/components/schemas/BundleCounts",
@@ -13835,6 +13918,10 @@
           "counts"
         ],
         "properties": {
+          "archived": {
+            "type": "boolean",
+            "description": "In a group's bundle, whether the Project was archived; it arrives\narchived too."
+          },
           "counts": {
             "$ref": "#/components/schemas/BundleCounts"
           },
@@ -13855,6 +13942,13 @@
           "name": {
             "type": "string",
             "description": "The new Project's name."
+          },
+          "project_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In a group's bundle, the id the Project keeps."
           },
           "project_repo_head": {
             "type": [
@@ -19266,6 +19360,10 @@
           "token"
         ],
         "properties": {
+          "group": {
+            "type": "boolean",
+            "description": "Move the program office this Project is or belongs to, with all its\nteams. Without it a Project in a group is refused."
+          },
           "split": {
             "oneOf": [
               {
@@ -20825,6 +20923,13 @@
             "type": "integer",
             "format": "int64",
             "description": "How many times this Project has moved from here."
+          },
+          "group": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The program office's id, when the Project moved with its group.\nUndoing the move or moving back takes the whole group."
           },
           "moved_at": {
             "type": "string"

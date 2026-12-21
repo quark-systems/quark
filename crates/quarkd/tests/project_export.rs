@@ -1313,6 +1313,191 @@ async fn a_team_or_its_office_does_not_move_alone() {
     assert!(body["moved"].is_object(), "{body}");
 }
 
+#[tokio::test]
+async fn a_group_moves_and_comes_back_whole() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not installed");
+        return;
+    }
+    let from = harness();
+    let to = harness();
+    let (office, lake, engine, old) = tokio::join!(
+        ready_named(&from, "Tempo"),
+        ready_named(&from, "Lake writes"),
+        ready_named(&from, "Engine"),
+        ready_named(&from, "Old team"),
+    );
+    let solo = ready_named(&from, "Selah").await;
+    for team in [&lake, &engine, &old] {
+        from.store.set_project_parent(team, Some(&office)).unwrap();
+    }
+    from.store.set_project_archived(&old, true).unwrap();
+    let url = serve(to.app.clone()).await;
+    let file = |app: Router, pid: String, title: &'static str| async move {
+        let uri = format!("/v1/projects/{pid}/issues");
+        let (status, i) = call(&app, "POST", &uri, Some(json!({"title": title}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{i}");
+        i["id"].as_str().unwrap().to_string()
+    };
+    let ready = |app: Router, pid: String, issue: String| async move {
+        let (_, list) = call(&app, "GET", &format!("/v1/projects/{pid}/issues"), None).await;
+        let i = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["id"] == issue.as_str());
+        i.unwrap_or_else(|| panic!("no {issue} in {list}"))["ready"] == true
+    };
+    let reconcile = |h: &Harness| {
+        let beads = Beads::new(Some(bd().into()), "http://127.0.0.1:7380".into());
+        let issues = quarkd::issues::Issues::new(
+            Arc::new(beads),
+            h.store.clone(),
+            h.home.path().to_path_buf(),
+        );
+        let store = h.store.clone();
+        async move { quarkd::cross_links::reconcile(&issues, &store, None).await }
+    };
+    let waiting = file(from.app.clone(), lake.clone(), "Write through the engine").await;
+    let blocker = file(from.app.clone(), engine.clone(), "Ship the engine API").await;
+    let outside = file(from.app.clone(), solo.clone(), "Elsewhere").await;
+    for (on, issue) in [(&engine, &blocker), (&solo, &outside)] {
+        let (status, l) = call(
+            &from.app,
+            "POST",
+            &format!("/v1/projects/{lake}/links"),
+            Some(json!({"issue_id": waiting, "depends_on_project": on, "depends_on_issue": issue})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{l}");
+    }
+
+    // The preview, asked of a team, covers the whole group and says which
+    // links stay behind.
+    let uri = format!("/v1/projects/{lake}/export?group=true&dry_run=true");
+    let (status, preview) = call(&from.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{preview}");
+    assert_eq!(preview["targets"].as_array().unwrap().len(), 4, "{preview}");
+    assert_eq!(preview["links"].as_array().unwrap().len(), 1, "{preview}");
+    let checks = preview["checks"].as_array().unwrap();
+    let left = checks
+        .iter()
+        .find(|c| c["code"] == "linked_outside")
+        .unwrap();
+    assert!(
+        left["message"].as_str().unwrap().contains("Selah"),
+        "{left}"
+    );
+
+    let go = |action: &'static str, pid: String| {
+        let (app, url) = (from.app.clone(), url.clone());
+        async move {
+            call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{pid}:{action}"),
+                Some(json!({"to": url, "token": "t", "wait_secs": 60, "group": true})),
+            )
+            .await
+        }
+    };
+    let archived = |h: &Harness, id: &str| h.store.get_project(id).unwrap().archived_at.is_some();
+    // They stop the move until they are removed, which leaves a note.
+    let (status, body) = go("move", lake.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "preflight", "{body}");
+    let uri = format!("/v1/projects/{office}/links/outside");
+    let (status, removed) = call(&from.app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{removed}");
+    assert_eq!(removed.as_array().unwrap().len(), 1, "{removed}");
+    let uri = format!("/v1/projects/{lake}/issues/{waiting}");
+    let (_, issue) = call(&from.app, "GET", &uri, None).await;
+    assert!(
+        issue
+            .to_string()
+            .contains(&format!("waited for {outside} in Selah")),
+        "{issue}"
+    );
+    let (status, report) = go("move", lake.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["moved"]["group"], office.as_str(), "{report}");
+    for id in [&office, &lake, &engine, &old] {
+        assert!(archived(&from, id));
+        assert_eq!(archived(&to, id), *id == old, "{id}");
+    }
+    assert!(!archived(&from, &solo));
+    for team in [&lake, &engine, &old] {
+        let t = to.store.get_project(team).unwrap();
+        assert_eq!(t.parent_id.as_deref(), Some(office.as_str()));
+    }
+
+    // There, the issue is held again once the links are checked.
+    assert_eq!(to.store.open_project_links().unwrap().len(), 1);
+    assert_eq!(reconcile(&to).await, 0);
+    assert!(!ready(to.app.clone(), lake.clone(), waiting.clone()).await);
+
+    // The blocker closes and a team joins there; all of it comes back.
+    let (status, _) = call(
+        &to.app,
+        "PATCH",
+        &format!("/v1/projects/{engine}/issues/{blocker}"),
+        Some(json!({"close": "Shipped"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reconcile(&to).await, 1);
+    let new = ready_named(&to, "New team").await;
+    to.store.set_project_parent(&new, Some(&office)).unwrap();
+    let (status, report) = go("return", engine.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    for id in [&office, &lake, &engine, &new, &old] {
+        assert_eq!(archived(&from, id), *id == old, "{id}");
+        assert!(archived(&to, id));
+    }
+    let n = from.store.get_project(&new).unwrap();
+    assert_eq!(n.parent_id.as_deref(), Some(office.as_str()));
+    assert_eq!(reconcile(&from).await, 1);
+    assert!(ready(from.app.clone(), lake.clone(), waiting.clone()).await);
+
+    // A blocker that closes there is open again after an undo, and still
+    // holds the issue when the group moves once more.
+    let second = file(from.app.clone(), engine.clone(), "Tune the engine").await;
+    let (status, l) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{lake}/links"),
+        Some(
+            json!({"issue_id": waiting, "depends_on_project": engine, "depends_on_issue": second}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{l}");
+    let (status, report) = go("move", office.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let uri = format!("/v1/projects/{engine}/issues/{second}");
+    let (status, _) = call(&to.app, "PATCH", &uri, Some(json!({"close": "Tuned"}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reconcile(&to).await, 1);
+    assert!(ready(to.app.clone(), lake.clone(), waiting.clone()).await);
+    let (status, m) = go("unmove", office.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+
+    // Moving again wakes the copies there, and undo leaves them archived.
+    let (status, report) = go("move", office.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(report["moved"].is_object(), "{report}");
+    assert!(!archived(&to, &lake) && archived(&to, &old));
+    assert_eq!(reconcile(&to).await, 0);
+    assert!(!ready(to.app.clone(), lake.clone(), waiting.clone()).await);
+    let (status, m) = go("unmove", lake.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    assert!(m["returned_at"].is_string(), "{m}");
+    for id in [&office, &lake, &engine, &new, &old] {
+        assert_eq!(archived(&from, id), *id == old, "{id}");
+        assert!(archived(&to, id));
+    }
+}
+
 /// A Project with a Beads database, named `name`.
 async fn ready_named(h: &Harness, name: &str) -> String {
     let (status, created) = call(

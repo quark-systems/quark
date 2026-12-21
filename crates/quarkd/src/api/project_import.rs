@@ -31,6 +31,7 @@ use utoipa::{IntoParams, OpenApi};
 
 use super::{db, ApiError, AppState};
 use crate::project_import::{self, ImportError, Loaded};
+use crate::store::LinkKey;
 
 /// The largest bundle accepted: 4 GiB.
 pub const MAX_BUNDLE_BYTES: u64 = 4 << 30;
@@ -60,6 +61,10 @@ pub struct ImportQuery {
     /// reported `pending`, and importing the same bundle again finishes it.
     #[serde(default)]
     pub wait_secs: Option<u64>,
+    /// The bundle is a move: a Project already here but archived (an earlier
+    /// move here was undone) takes the bundle's state and runs again.
+    #[serde(default)]
+    pub moved: bool,
 }
 
 impl From<ImportError> for ApiError {
@@ -180,6 +185,25 @@ pub(crate) async fn import_bundle(
             ));
         }
     }
+    if refresh {
+        // Only a Project frozen here may be overwritten.
+        for id in manifest.targets.iter().map(|t| target_id(&manifest, t)) {
+            let pid = id.clone();
+            let free = db(state, move |s| match s.get_project(&pid) {
+                Ok(_) => s.is_moved(&pid),
+                Err(crate::store::StoreError::NotFound) => Ok(true),
+                Err(e) => Err(e),
+            })
+            .await?;
+            if !free {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "project_exists",
+                    format!("Project {id} is running here"),
+                ));
+            }
+        }
+    }
     let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
     let mut targets = Vec::new();
     let mut ids = std::collections::BTreeMap::new();
@@ -189,7 +213,18 @@ pub(crate) async fn import_bundle(
         ids.insert(t.dir.clone(), id.clone());
         targets.push(target(state, q, owner, t, &loaded, id, wait, refresh).await?);
     }
-    let links = record_links(state, &manifest, &ids, &targets, q.dry_run).await?;
+    if refresh || (q.moved && !q.dry_run) {
+        drop_links(state, &manifest, &ids).await?;
+    }
+    let links = record_links(
+        state,
+        &manifest,
+        &ids,
+        &targets,
+        q.dry_run,
+        refresh || q.moved,
+    )
+    .await?;
     if !q.dry_run {
         set_parents(state, &manifest, &ids, &targets).await?;
     }
@@ -201,6 +236,42 @@ pub(crate) async fn import_bundle(
     })
 }
 
+/// Removes the links between the manifest's Projects that it does not list:
+/// someone removed them where the group was.
+async fn drop_links(
+    state: &AppState,
+    m: &BundleManifest,
+    ids: &std::collections::BTreeMap<String, String>,
+) -> Result<(), ApiError> {
+    let listed: Vec<LinkKey> = m
+        .links
+        .iter()
+        .filter_map(|l| {
+            Some(LinkKey {
+                project_id: ids.get(&l.target)?.clone(),
+                issue_id: l.issue.clone(),
+                depends_on_project: ids.get(l.depends_on_target.as_ref()?)?.clone(),
+                depends_on_issue: l.depends_on.clone(),
+            })
+        })
+        .collect();
+    let issues = super::beads::issues(state);
+    for id in ids.values() {
+        let pid = id.clone();
+        for l in db(state, move |s| s.list_project_links(&pid)).await? {
+            let key = LinkKey::from(&l);
+            if &l.project_id != id
+                || !ids.values().any(|x| x == &l.depends_on_project)
+                || listed.contains(&key)
+            {
+                continue;
+            }
+            crate::cross_links::unlink(&issues, &state.store, &key).await?;
+        }
+    }
+    Ok(())
+}
+
 /// Records the manifest's links between Projects, by the ids the targets
 /// became; a link whose blocker stays behind points at the source Project.
 /// Links of a target that was not created are left for the next import.
@@ -210,6 +281,7 @@ async fn record_links(
     ids: &std::collections::BTreeMap<String, String>,
     targets: &[ImportedTarget],
     dry_run: bool,
+    moved: bool,
 ) -> Result<ImportCount, ApiError> {
     let mut out = ImportCount::default();
     let created = |dir: &str| {
@@ -234,7 +306,33 @@ async fn record_links(
         };
         let l = l.clone();
         if db(state, move |s| {
-            s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)
+            let new = s.add_project_link(&project, &l.issue, &on, &l.depends_on, &l.kind)?;
+            let key = LinkKey {
+                project_id: project,
+                issue_id: l.issue,
+                depends_on_project: on,
+                depends_on_issue: l.depends_on,
+            };
+            if new && l.resolved {
+                s.resolve_project_link(&key)?;
+            } else if !new && moved && !l.resolved {
+                // Its blocker closed here after an earlier move, but is open
+                // again in what arrives now: hold the issue anew.
+                let done = s
+                    .get_project_link(&key)?
+                    .is_some_and(|have| have.resolved_at.is_some());
+                if done {
+                    s.remove_project_link(&key)?;
+                    s.add_project_link(
+                        &key.project_id,
+                        &key.issue_id,
+                        &key.depends_on_project,
+                        &key.depends_on_issue,
+                        &l.kind,
+                    )?;
+                }
+            }
+            Ok(new)
         })
         .await?
         {
@@ -279,9 +377,12 @@ async fn set_parents(
 }
 
 /// The id target `t` becomes: the source Project's for a one-target bundle
-/// (the Project moves), a new one for each target of a split.
+/// (the Project moves), its own in a group, a new one for each target of a
+/// split.
 fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
-    if m.targets.len() == 1 {
+    if let Some(id) = &t.project_id {
+        id.clone()
+    } else if m.targets.len() == 1 {
         m.source.project_id.clone()
     } else {
         // Stable across imports of the same bundle, so importing again
@@ -367,6 +468,12 @@ async fn target(
             ));
         }
     }
+    // An earlier move here that was undone left this copy archived.
+    let again = q.moved
+        && existing
+            .as_ref()
+            .is_some_and(|(p, _)| p.archived_at.is_some());
+    let refresh = refresh || again;
     let seeded = loaded.project_git().is_some();
     // Preflight: what this Quark needs before the Project can run here.
     let agent = if existing.is_none() {
@@ -513,13 +620,25 @@ async fn target(
                 &format!("{why}; import again once Beads is set up"),
             ));
         }
-        match beads(state, &id, loaded).await {
+        match beads(state, &id, loaded, again).await {
             Ok((issues, memories)) => {
                 out.issues = issues;
                 out.memories = memories;
             }
             Err(e) => return Ok(pending(out, &format!("issues and memories: {e}"))),
         }
+    }
+    if t.archived && q.moved {
+        super::lifecycle::archive(state, &id).await?;
+        if let Err(e) = super::lifecycle::stop_coordinator(state, &id).await {
+            tracing::warn!(project = %id, error = %e, "the archived Project's coordinator did not stop");
+        }
+    } else if again {
+        let pid = id.clone();
+        db(state, move |s| s.set_project_archived(&pid, false)).await?;
+        state
+            .beads
+            .watch_project(state.store.clone(), state.layout.home.clone(), &id);
     }
     Ok(out)
 }
@@ -713,6 +832,7 @@ async fn beads(
     state: &AppState,
     id: &str,
     loaded: &Loaded,
+    replace: bool,
 ) -> Result<(ImportCount, ImportCount), String> {
     let home = &state.layout.home;
     let before = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
@@ -732,7 +852,7 @@ async fn beads(
         let present = keys.iter().filter(|k| have.contains(*k)).count();
         state
             .beads
-            .import_jsonl(home, id, &file)
+            .import_jsonl(home, id, &file, replace)
             .await
             .map_err(|e| e.to_string())?;
         counts.push(ImportCount {

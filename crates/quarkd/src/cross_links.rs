@@ -106,23 +106,42 @@ pub async fn link(
         .map_err(failed)?;
     let current = store.get_project_link(&key).map_err(failed)?;
     if current.as_ref().is_some_and(|l| l.gate_id.is_none()) {
-        let title = format!(
-            "Waits for {}: {blocker_issue} {}",
-            blocker.name,
-            other.issue.title.trim()
-        );
-        let reason = format!(
-            "Quark closes this gate when {blocker_issue} in {} closes.",
-            blocker.name
-        );
-        if let Some(gate) = issues.gate(waiting, issue, &title, &reason).await? {
-            store.set_project_link_gate(&key, &gate).map_err(failed)?;
-        }
+        hold(issues, store, &key, blocker, &other.issue.title).await?;
     }
     store
         .get_project_link(&key)
         .map_err(failed)?
         .ok_or_else(|| IssueError::Failed("the link was not kept".into()))
+}
+
+/// Holds `key`'s issue with a gate named after its blocker, when its
+/// Project keeps its issues in Beads.
+async fn hold(
+    issues: &Issues,
+    store: &Store,
+    key: &LinkKey,
+    blocker: &Project,
+    blocker_title: &str,
+) -> Result<(), IssueError> {
+    let blocker_issue = &key.depends_on_issue;
+    let title = format!(
+        "Waits for {}: {blocker_issue} {}",
+        blocker.name,
+        blocker_title.trim()
+    );
+    let reason = format!(
+        "Quark closes this gate when {blocker_issue} in {} closes.",
+        blocker.name
+    );
+    if let Some(gate) = issues
+        .gate(&key.project_id, &key.issue_id, &title, &reason)
+        .await?
+    {
+        store
+            .set_project_link_gate(key, &gate)
+            .map_err(|e| IssueError::Failed(e.to_string()))?;
+    }
+    Ok(())
 }
 
 /// Forgets the link from `issue` in `waiting` to `blocker_issue` in
@@ -139,7 +158,8 @@ pub async fn unlink(issues: &Issues, store: &Store, key: &LinkKey) -> Result<boo
     store.remove_project_link(key).map_err(failed)
 }
 
-/// Resolves every open link whose blocker has closed, and tells each
+/// Holds the issue of each open link that has no gate yet, resolves every
+/// open link whose blocker has closed, and tells each
 /// waiting Project's coordinator through `channels`. Returns how many it
 /// resolved. A blocker that cannot be read now is tried on the next pass.
 pub async fn reconcile(
@@ -170,6 +190,21 @@ pub async fn reconcile(
             continue;
         };
         if status != "closed" {
+            // A link that came with an import has no gate yet.
+            if link.gate_id.is_none() && link.kind == KIND && waiting.archived_at.is_none() {
+                let held = async {
+                    let title = issues
+                        .provider(&blocker.id)
+                        .get(&link.depends_on_issue)
+                        .await?
+                        .issue
+                        .title;
+                    hold(issues, store, &LinkKey::from(&link), &blocker, &title).await
+                };
+                if let Err(e) = held.await {
+                    tracing::warn!(project = %waiting.id, issue = %link.issue_id, error = %e, "issue not held for its blocker; trying again");
+                }
+            }
             continue;
         }
         if let Some(gate) = &link.gate_id {

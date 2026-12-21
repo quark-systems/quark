@@ -232,6 +232,7 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/issue-drafts", Action::Steer),
     // An issue waiting on another Project's (quark#614).
     rule(W, "/v1/projects/{id}/links", Action::Steer),
+    rule(W, "/v1/projects/{id}/links/outside", Action::Steer),
     rule(W, "/v1/issue-drafts/*", Action::Steer),
     rule(W, "/v1/projects/{id}/beads:sync", Action::Steer),
     rule(W, "/v1/projects/{id}/beads/memories/{key}", Action::Steer),
@@ -1876,6 +1877,7 @@ mod tests {
             ("POST", "/v1/projects/p1/issue-drafts", Steer),
             ("POST", "/v1/projects/p1/links", Steer),
             ("DELETE", "/v1/projects/p1/links", Steer),
+            ("DELETE", "/v1/projects/p1/links/outside", Steer),
             ("PUT", "/v1/issue-drafts/i1", Steer),
             ("POST", "/v1/projects/p1/beads:sync", Steer),
             ("DELETE", "/v1/projects/p1/beads/memories/k", Steer),

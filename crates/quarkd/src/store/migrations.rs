@@ -108,6 +108,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0060_project_link_gates", additive),
     migration!("0061_project_move_targets", additive),
     migration!("0062_project_secrets", additive),
+    migration!("0063_project_move_groups", additive),
 ];
 
 /// The schema version a fully migrated database has.
