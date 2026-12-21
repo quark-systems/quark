@@ -169,6 +169,18 @@ test("a connection's details rename it, check it, sign it out and in, and remove
   await expect(details.getByTestId("connection-remove")).toHaveCount(0);
 });
 
+test("a connection is removed from its row, and the window goes to this computer when it showed it", async ({ page }) => {
+  await desktop(page, { connections: [local, acme] });
+  await open(page, "#/connections");
+  const demo = page.getByTestId(`connections-row-daemon:${HERE}`);
+  await demo.getByRole("button", { name: "Remove 127.0.0.1:7392" }).click();
+  await page.getByTestId("remove-connection-action").click();
+  await expect(demo).toHaveCount(0);
+  await expect(page.getByTestId("connections-row-local")).toContainText("In this window");
+  await expect(page.getByTestId("connections-row-local").getByRole("button", { name: /^Remove/ })).toHaveCount(0);
+  await expect(page.getByTestId(`connections-row-${ACME}`).getByRole("button", { name: "Remove Acme" })).toBeVisible();
+});
+
 test("a device sign-in link opens its approve step", async ({ page }) => {
   await desktop(page, { connections: [local, acme] });
   await open(page);
