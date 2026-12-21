@@ -36,6 +36,7 @@ export function Connections({ id }: { id?: string }) {
   const adding = id === "add";
   const open = adding ? undefined : list.find((x) => x.c.id === id);
   const close = () => go({ name: "connections" });
+  const [removing, setRemoving] = useState<ShownConnection | null>(null);
 
   if (!canSwitch()) {
     return (
@@ -63,22 +64,29 @@ export function Connections({ id }: { id?: string }) {
             <p className={LINE}>Where Quark runs, and which one this window shows.</p>
             {groups.map(([title, question, shown]) => shown.length > 0 && (
               <SettingGroup key={title} title={title} question={question}>
-                {shown.map((x) => <ConnectionRow key={x.c.id} x={x} open={open?.c.id === x.c.id} narrow={!!open} />)}
+                {shown.map((x) => <ConnectionRow key={x.c.id} x={x} open={open?.c.id === x.c.id} narrow={!!open} onRemove={() => setRemoving(x)} />)}
               </SettingGroup>
             ))}
             {current.c.kind !== "cloud" && list.some((x) => x.c.kind === "cloud" && x.c.state?.signed_in !== false) && <MoveOffer />}
             {remoteAvailable() && <LaunchChoice list={list} />}
           </div>
         </div>
-        {open && <Details key={open.c.id} x={open} onClose={close} />}
+        {open && <Details key={open.c.id} x={open} onClose={close} onRemove={() => setRemoving(open)} />}
       </div>
+      {removing && (
+        <Dialog open onOpenChange={(o) => { if (!o) setRemoving(null); }} danger testid="remove-connection"
+          title={`Remove ${removing.c.name} from this computer?`} keep="Keep it" action="Remove from this computer" running="Removing…"
+          onAction={async () => { await remove(removing.c, removing.current); if (open?.c.id === removing.c.id) close(); }}>
+          Its projects stay where they are, and you can add it again.
+        </Dialog>
+      )}
       <AddDialog open={adding} onClose={close} showing={current.c.name} />
       {code && <ApproveDevice key={code.code} control={code.control} initial={code.code} onClose={() => setDeviceCode(null)} />}
     </>
   );
 }
 
-function ConnectionRow({ x: { c, status, current }, open, narrow }: { x: ShownConnection; open: boolean; narrow: boolean }) {
+function ConnectionRow({ x: { c, status, current }, open, narrow, onRemove }: { x: ShownConnection; open: boolean; narrow: boolean; onRemove: () => void }) {
   return (
     <div className={cx("flex min-w-0 items-center gap-2 pr-3", open && "bg-selection")} data-testid={`connections-row-${c.id}`}>
       <a href={href({ name: "connections", id: c.id })} aria-current={open || undefined}
@@ -95,6 +103,8 @@ function ConnectionRow({ x: { c, status, current }, open, narrow }: { x: ShownCo
       {current ? <span className="w-28 shrink-0 text-center text-s text-dim" data-testid="connections-current">In this window</span>
         : <span className="flex w-28 shrink-0 justify-center"><Button aria-label={`Switch to ${c.name}`} onClick={() => stayAndSwitch(c)}>Switch</Button></span>}
       {canOpenWindows() && <IconButton label={`Open ${c.name} in a new window`} onClick={() => openWindow(c)}><Icon name="window" /></IconButton>}
+      {c.id === "local" ? <span className="size-[30px] shrink-0" aria-hidden="true" />
+        : <IconButton label={`Remove ${c.name}`} data-testid={`connections-remove-${c.id}`} onClick={onRemove}><Icon name="trash" /></IconButton>}
     </div>
   );
 }
@@ -107,9 +117,8 @@ function stayAndSwitch(c: Connection) {
 
 // ---- one connection ----------------------------------------------------------
 
-function Details({ x, onClose }: { x: ShownConnection; onClose: () => void }) {
+function Details({ x, onClose, onRemove }: { x: ShownConnection; onClose: () => void; onRemove: () => void }) {
   const { c, current } = x;
-  const [removing, setRemoving] = useState(false);
   return (
     <aside aria-label={`${c.name} details`} data-testid="connection-details"
       className="box-border flex w-[380px] max-w-[50%] shrink-0 flex-col gap-4 overflow-y-auto border-l border-line bg-surface-1 px-4.5 py-4">
@@ -124,15 +133,10 @@ function Details({ x, onClose }: { x: ShownConnection; onClose: () => void }) {
       <div className={SECTION}>
         <div className="flex flex-wrap gap-2">
           {!current && <Button data-testid="connection-switch" onClick={() => showConnection(c)}>Switch to it</Button>}
-          {c.id !== "local" && <Button kind="danger" data-testid="connection-remove" onClick={() => setRemoving(true)}>Remove…</Button>}
+          {c.id !== "local" && <Button kind="danger" data-testid="connection-remove" onClick={onRemove}>Remove…</Button>}
         </div>
         {c.id === "local" && <p className={LINE}>Always here. It needs no sign-in and can't be removed.</p>}
       </div>
-      <Dialog open={removing} onOpenChange={setRemoving} danger testid="remove-connection"
-        title={`Remove ${c.name} from this computer?`} keep="Keep it" action="Remove from this computer" running="Removing…"
-        onAction={async () => { await remove(c, current); onClose(); }}>
-        Its projects stay where they are, and you can add it again.
-      </Dialog>
     </aside>
   );
 }
