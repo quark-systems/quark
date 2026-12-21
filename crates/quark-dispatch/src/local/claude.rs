@@ -20,6 +20,14 @@
 //! Claude Code renew its own session (`claude doctor`, at most every ten
 //! minutes per login) and reads again.
 //!
+//! A `claude setup-token` token holds only the `user:inference` scope, and
+//! the usage endpoint answers it 403 (it wants `user:profile`). For such a
+//! token the reading comes from the unified rate-limit headers Anthropic
+//! sends on every Messages answer (`anthropic-ratelimit-unified-5h-*` and
+//! `-7d-*`): a one-token request to the smallest model, at most every
+//! [`PROBE_EVERY`] per token. That request counts, very slightly, against
+//! the plan it reads.
+//!
 //! The account windows (session and week) bound `all_models`; a model's
 //! window adds a bound for that model's scope.
 
@@ -34,13 +42,19 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use super::windows::{failure, reading, Window};
-use super::{curl_get, parse_time, run_with};
+use super::{curl_get, curl_post_headers, parse_time, run_with};
 
 pub const PROVIDER: &str = "claude";
 /// Claude Code's Keychain service for the default config directory.
 pub const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 const SOURCE: &str = "quarkd: Claude Code OAuth usage";
 const USAGE_URL: &str = "https://api.anthropic.com/api/oauth/usage";
+const MESSAGES_URL: &str = "https://api.anthropic.com/v1/messages";
+/// The model a rate-limit probe asks, for one output token.
+const PROBE_MODEL: &str = "claude-haiku-5-5";
+/// How long a probe's reading is reused for one token.
+pub const PROBE_EVERY: Duration = Duration::from_secs(300);
+const SOURCE_HEADERS: &str = "quarkd: Claude rate-limit headers";
 const OAUTH_BETA: &str = "oauth-2025-04-20";
 const USER_AGENT: &str = "claude-code/2.1.202";
 /// `security`'s exit status for an item that is not there.
@@ -72,6 +86,11 @@ struct Memory {
     cache: HashMap<String, (Instant, Value)>,
     /// Last `claude doctor` per login.
     renewed: HashMap<String, Instant>,
+    /// Tokens (by digest) the usage endpoint refused for their scope: read
+    /// from rate-limit headers instead.
+    scopeless: HashSet<String>,
+    /// Last probe reading per token digest.
+    probed: HashMap<String, (Instant, Value)>,
 }
 
 /// Reads Claude Code's plan usage for any of its logins.
@@ -88,6 +107,9 @@ pub struct ClaudeUsage {
     /// Claude Code, run to renew an expired session.
     pub claude: String,
     pub url: String,
+    /// Anthropic's Messages endpoint, for rate-limit probes.
+    pub messages_url: String,
+    pub probe_every: Duration,
     pub api_timeout: Duration,
     /// How long a background Keychain read may take before it counts as a
     /// prompt nobody will answer.
@@ -157,6 +179,8 @@ impl ClaudeUsage {
             curl: "curl".into(),
             claude: "claude".into(),
             url: USAGE_URL.into(),
+            messages_url: MESSAGES_URL.into(),
+            probe_every: PROBE_EVERY,
             api_timeout: Duration::from_secs(20),
             keychain_timeout: Duration::from_secs(10),
             grant_timeout: Duration::from_secs(90),
@@ -234,10 +258,75 @@ impl ClaudeUsage {
     }
 
     /// The reading for an OAuth access token from another tool's login
-    /// (Pi's or OpenCode's `anthropic` entry).
+    /// (Pi's or OpenCode's `anthropic` entry), or a `claude setup-token`
+    /// token, which the usage endpoint refuses: that one is read from the
+    /// rate-limit headers of a one-token request.
     pub async fn read_token(&self, token: &str) -> Value {
-        self.fetch(token, false, None, OffsetDateTime::now_utc())
-            .await
+        let now = OffsetDateTime::now_utc();
+        let digest = token_digest(token);
+        let scopeless = self.memory.lock().unwrap().scopeless.contains(&digest);
+        if !scopeless {
+            let v = self.fetch(token, false, None, now).await;
+            if v["providers"][0]["state"]["error"] != json!(SCOPE_ERROR) {
+                return v;
+            }
+            self.memory.lock().unwrap().scopeless.insert(digest.clone());
+        }
+        if let Some((at, v)) = self.memory.lock().unwrap().probed.get(&digest) {
+            if at.elapsed() < self.probe_every {
+                return v.clone();
+            }
+        }
+        let v = self.probe(token, now).await;
+        self.memory
+            .lock()
+            .unwrap()
+            .probed
+            .insert(digest, (Instant::now(), v.clone()));
+        v
+    }
+
+    /// A one-token Messages request, for the unified rate-limit headers.
+    async fn probe(&self, token: &str, now: OffsetDateTime) -> Value {
+        let fail =
+            |status: &str, error: &str| failure(PROVIDER, SOURCE_HEADERS, now, status, error, None);
+        let body = json!({
+            "model": PROBE_MODEL,
+            "max_tokens": 1,
+            "system": "You are Claude Code, Anthropic's official CLI for Claude.",
+            "messages": [{"role": "user", "content": "quota"}],
+        })
+        .to_string();
+        let (code, headers) = match curl_post_headers(
+            &self.curl,
+            &self.messages_url,
+            token,
+            &[
+                ("anthropic-beta", OAUTH_BETA),
+                ("anthropic-version", "2023-06-01"),
+                ("User-Agent", USER_AGENT),
+            ],
+            &body,
+            self.api_timeout,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(e) => return fail("unavailable", &format!("Claude quota unavailable: {e}")),
+        };
+        match code {
+            // A plan that has run out answers 429 with the same headers.
+            200..=299 | 429 => {}
+            401 => return fail("auth_required", "Claude sign-in required"),
+            c => {
+                return fail(
+                    "unavailable",
+                    &format!("Claude quota unavailable (HTTP {c})"),
+                )
+            }
+        }
+        headers_reading(&headers, now)
+            .unwrap_or_else(|| fail("unavailable", "Claude sent no rate-limit headers"))
     }
 
     async fn fetch(
@@ -274,6 +363,7 @@ impl ClaudeUsage {
         };
         match code {
             200..=299 => {}
+            403 if body.contains("scope") => return fail("unavailable", SCOPE_ERROR, None),
             401 if expired => {
                 return fail(
                     "auth_required",
@@ -545,6 +635,61 @@ fn usage_windows(v: &Value) -> Vec<Window> {
 }
 
 /// A schema-5 reading from Anthropic's usage answer.
+/// The usage endpoint's refusal of a token without `user:profile`.
+const SCOPE_ERROR: &str = "Claude quota unavailable: this sign-in can't read usage";
+
+fn token_digest(token: &str) -> String {
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// The session and week windows from Anthropic's unified rate-limit
+/// headers: utilization is a fraction (0 to 1), reset is epoch seconds.
+/// A window whose status is `rejected` is spent, whatever its utilization.
+fn headers_reading(h: &HashMap<String, String>, now: OffsetDateTime) -> Option<Value> {
+    let window = |key: &str, id: &str, label: &str, kind: &str, secs: f64| {
+        let at = |s: &str| h.get(&format!("anthropic-ratelimit-unified-{key}-{s}"));
+        let used = at("utilization").and_then(|u| u.parse::<f64>().ok());
+        let spent = at("status").is_some_and(|s| s == "rejected");
+        if used.is_none() && !spent {
+            return None;
+        }
+        let percent = if spent {
+            100.0
+        } else {
+            used.unwrap_or(0.0) * 100.0
+        };
+        let reset = at("reset").and_then(|r| parse_time(&json!(r)));
+        Some(
+            Window::new(id, label, kind, percent)
+                .lasting(Some(secs))
+                .resets(reset),
+        )
+    };
+    let windows: Vec<Window> = [
+        window("5h", "five_hour", "session", "session", FIVE_HOURS),
+        window("7d", "seven_day", "week", "weekly", SEVEN_DAYS),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if windows.is_empty() {
+        return None;
+    }
+    let all: Vec<&Window> = windows.iter().collect();
+    let scopes = vec![("all_models".to_string(), all)];
+    Some(reading(
+        PROVIDER,
+        SOURCE_HEADERS,
+        now,
+        &windows,
+        &scopes,
+        Map::new(),
+    ))
+}
+
 fn usage_reading(v: &Value, plan: Option<&str>, now: OffsetDateTime) -> Value {
     let windows = usage_windows(v);
     let account: Vec<&Window> = windows
@@ -679,6 +824,65 @@ mod tests {
              else printf 'no\\n401'; fi",
         );
         r
+    }
+
+    #[test]
+    fn reads_the_unified_rate_limit_headers() {
+        let now = OffsetDateTime::from_unix_timestamp(1_800_000_000).unwrap();
+        let h: HashMap<String, String> = [
+            ("anthropic-ratelimit-unified-5h-utilization", "0.25"),
+            ("anthropic-ratelimit-unified-5h-reset", "1800003600"),
+            ("anthropic-ratelimit-unified-7d-utilization", "0.5"),
+            ("anthropic-ratelimit-unified-7d-status", "rejected"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let r = headers_reading(&h, now).unwrap();
+        assert!(crate::quota::valid(&r), "{r}");
+        let p = &r["providers"][0];
+        assert_eq!(p["state"]["status"], "fresh", "{r}");
+        // A rejected week is spent, so nothing remains overall.
+        assert_eq!(
+            p["quotaSemantics"]["effectiveAvailability"][0]["effectivePercentRemaining"],
+            json!(0),
+            "{r}"
+        );
+        assert!(headers_reading(&HashMap::new(), now).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_setup_token_is_read_from_rate_limit_headers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let mut r = reader(dir);
+        let calls = dir.join("calls");
+        // The usage endpoint refuses the scope; Messages answers headers.
+        r.curl = stub(
+            dir,
+            "curl",
+            &format!(
+                "echo x >> '{c}'\n\
+                 case \"$*\" in\n\
+                 *v1/messages*) printf 'HTTP/2 200\\r\\nanthropic-ratelimit-unified-5h-utilization: 0.4\\r\\nanthropic-ratelimit-unified-7d-utilization: 0.1\\r\\n\\r\\n\\n200' ;;\n\
+                 *) printf '{{\"type\":\"error\",\"error\":{{\"type\":\"permission_error\",\"message\":\"OAuth token does not meet scope requirement user:profile\"}}}}\\n403' ;;\n\
+                 esac",
+                c = calls.display()
+            ),
+        );
+        r.messages_url = "https://example.test/v1/messages".into();
+        let v = r.read_with_key("sk-ant-oat01-x").await.unwrap();
+        let p = &v["providers"][0];
+        assert_eq!(p["state"]["status"], "fresh", "{v}");
+        assert_eq!(
+            p["quotaSemantics"]["effectiveAvailability"][0]["effectivePercentRemaining"],
+            json!(60),
+            "{v}"
+        );
+        // The next read reuses the probe and skips the usage endpoint.
+        let again = r.read_with_key("sk-ant-oat01-x").await.unwrap();
+        assert_eq!(again["providers"][0]["state"]["status"], "fresh");
+        assert_eq!(std::fs::read_to_string(&calls).unwrap().lines().count(), 2);
     }
 
     #[tokio::test]
