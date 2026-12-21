@@ -89,7 +89,7 @@ On import (also in a preview):
 
 `POST /v1/projects/{id}:move` with `{"to": "<target base URL>", "token": "<short-lived token>"}` moves the whole Project to another Quark, such as the person's Cluster through its gateway (`crates/quarkd/src/api/project_move.rs`). The desktop app gets the token from Quark Cloud and hands it over; quarkd uses it for this request only and never stores it.
 
-1. Refused with 409 `workers_running` while any worker is still at work (queued, running, waiting on a decision, blocked or paused): it must reach review or be cancelled first. Refused with 409 `preflight` when the export has a blocking check.
+1. Refused with 409 `in_group` for a team, or a program office with teams: a group's memory, handoffs and issue links only work inside one Quark, so none of it moves alone. Take the team out of its office first (`PUT /v1/projects/{id}/parent`). Refused with 409 `workers_running` while any worker is still at work (queued, running, waiting on a decision, blocked or paused): it must reach review or be cancelled first. Refused with 409 `preflight` when the export has a blocking check.
 2. The Project is exported and streamed to the target's `POST /v1/projects/{id}/import`, keeping its id.
 3. When the target reports it imported, the Project here is frozen: archived, its coordinator stopped, and the move recorded in `project_moves` with a generation that counts moves. `:unarchive` is refused while it is moved. When the target is still setting the Project up, nothing here changes and moving again finishes it.
 

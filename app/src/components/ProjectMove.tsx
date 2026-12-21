@@ -7,7 +7,8 @@ import React, { useEffect, useState } from "react";
 import { api, connectionKind, type MovePreview, type Project, type ProjectMove, type SplitPlan } from "../api";
 import { switchTo } from "../connections";
 import { canMove, moveBack, movedAsSplit, moveTargets, moveTo, targetOf, undoMove, unfinished } from "../projectMove";
-import { addProject } from "../store";
+import { inGroup } from "../projectGroups";
+import { addProject, useStore } from "../store";
 import { errText } from "../util";
 import { Banner, Button, FieldHint, Select } from "../ui";
 
@@ -120,6 +121,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
   const go = useAction();
   const [note, setNote] = useState<string | null>(null);
   const split = plan && asTeams ? plan.spec : null;
+  const group = useStore((s) => inGroup(s.projects, project.id));
 
   useEffect(() => {
     if (!open) return;
@@ -133,6 +135,7 @@ function MoveOffer({ project, onMoved }: { project: Project; onMoved: (m: Projec
   }, [open, project.id, asTeams]);
 
   if (!canMove()) return <FieldHint>Runs on Local. Moving it to Quark Cloud is done from the desktop app.</FieldHint>;
+  if (group) return <FieldHint>{group}</FieldHint>;
   if (!open) {
     return (
       <div className="set-row">

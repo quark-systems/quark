@@ -10,6 +10,8 @@ page lists every merged pull request.
 
 ### Added
 
+- A team, or a program office with teams, no longer moves to a Quark Cluster alone, which dropped its office and its links
+  to other teams' issues: `:move` answers 409 `in_group`, and Settings says to take the team out first (quark#614).
 - Workers on Codex, Kiro, IBM Bob, Antigravity and Pi get Quark's own tools (`report`, `ask`, `artifact`, `done` and the
   rest), as Claude Code's already did, and Claude Code, Codex, Kiro and Pi workers tell Quark when a turn ends. Pi
   workers resume their conversation after a restart, a Bob worker's conversation on a worker host shows in the app, and

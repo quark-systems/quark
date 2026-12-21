@@ -15,7 +15,7 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, MovedTarget,
+    CheckLevel, ErrorBody, ImportOutcome, MoveProject, MoveReport, MovedTarget, Project,
     ProjectImportReport, ProjectMove, ReturnProject, ReturnReport, SplitPlan, Task, TaskState,
     UnmoveProject,
 };
@@ -136,7 +136,9 @@ pub async fn get_move(
 
 /// Move a Project to another Quark.
 ///
-/// Refused while workers are still at work (they must reach review or be
+/// Refused for a Project in a group (a team, or a program office with teams):
+/// what a group shares only works inside one Quark, so none of it moves
+/// alone. Refused while workers are still at work (they must reach review or be
 /// cancelled first) or when preflight blocks the export. Sends the bundle
 /// to `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.
 /// With `split` the Project moves as several (teams and their program
@@ -154,7 +156,7 @@ pub async fn get_move(
         (status = 200, body = MoveReport),
         (status = 400, body = ErrorBody, description = "`to` is not an http(s) URL"),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`moved` already, `workers_running`, `preflight` blocked, or still provisioning"),
+        (status = 409, body = ErrorBody, description = "`moved` already, `in_group` (it has a program office or teams), `workers_running`, `preflight` blocked, or still provisioning"),
         (status = 502, body = ErrorBody, description = "The target refused or could not be reached; nothing here changed")
     )
 )]
@@ -181,6 +183,7 @@ pub async fn move_project(
             "the Project has already moved; undo that move first",
         ));
     }
+    not_in_group(&state, &project).await?;
     let busy: Vec<String> = {
         let id = id.clone();
         db(&state, move |s| s.list_tasks(&id))
@@ -551,8 +554,38 @@ async fn bring_back(
     Ok(import)
 }
 
-/// A worker still at work: it must reach review or be cancelled before
-/// its Project moves.
+/// Refuses a team, or a program office with teams still here: moved alone it
+/// would lose its office, and issues across the group would wait forever.
+async fn not_in_group(state: &AppState, project: &Project) -> Result<(), ApiError> {
+    let (id, parent) = (project.id.clone(), project.parent_id.clone());
+    let (office, teams) = db(state, move |s| {
+        let office = parent.map(|p| s.get_project(&p)).transpose()?;
+        let mut teams = Vec::new();
+        for t in s.project_children(&id)? {
+            if !s.is_moved(&t.id)? {
+                teams.push(t.name);
+            }
+        }
+        Ok((office, teams))
+    })
+    .await?;
+    let why = if let Some(office) = office {
+        format!(
+            "{} is a team in {}, so it cannot move alone; take it out of {} first",
+            project.name, office.name, office.name
+        )
+    } else if !teams.is_empty() {
+        format!(
+            "{} is the program office of {}, so it cannot move without them; take them out of it first",
+            project.name,
+            teams.join(", ")
+        )
+    } else {
+        return Ok(());
+    };
+    Err(ApiError::new(StatusCode::CONFLICT, "in_group", why))
+}
+
 /// Whether the target imported every one of the `expected` Projects.
 fn imported(r: &ProjectImportReport, expected: usize) -> bool {
     r.targets.len() >= expected.max(1)
@@ -561,6 +594,8 @@ fn imported(r: &ProjectImportReport, expected: usize) -> bool {
             .all(|t| t.outcome == ImportOutcome::Imported)
 }
 
+/// A worker still at work: it must reach review or be cancelled before
+/// its Project moves.
 fn at_work(t: &Task) -> bool {
     matches!(
         t.state,

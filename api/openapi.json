@@ -9025,7 +9025,7 @@
           "projects"
         ],
         "summary": "Move a Project to another Quark.",
-        "description": "Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
+        "description": "Refused for a Project in a group (a team, or a program office with teams):\nwhat a group shares only works inside one Quark, so none of it moves\nalone. Refused while workers are still at work (they must reach review or be\ncancelled first) or when preflight blocks the export. Sends the bundle\nto `to`'s `/v1/projects/{id}/import` with `token` as a bearer token.\nWith `split` the Project moves as several (teams and their program\noffice, say): the split bundle goes to `to`'s `/v1/imports/project`.\nWhen the target reports every Project imported, the Project here is\nfrozen and the move recorded; when the target is still setting one up,\nnothing here changes and moving again finishes it.",
         "operationId": "move_project",
         "parameters": [
           {
@@ -9078,7 +9078,7 @@
             }
           },
           "409": {
-            "description": "`moved` already, `workers_running`, `preflight` blocked, or still provisioning",
+            "description": "`moved` already, `in_group` (it has a program office or teams), `workers_running`, `preflight` blocked, or still provisioning",
             "content": {
               "application/json": {
                 "schema": {

@@ -1268,6 +1268,51 @@ async fn a_program_office_holds_team_projects() {
     assert!(h.store.get_project(&engine).unwrap().parent_id.is_none());
 }
 
+#[tokio::test]
+async fn a_team_or_its_office_does_not_move_alone() {
+    let from = harness();
+    let office = ready_project(&from).await;
+    let team = ready_project(&from).await;
+    let named = |id: &str| from.store.get_project(id).unwrap().name;
+    let (office_name, team_name) = (named(&office), named(&team));
+    from.store.set_project_parent(&team, Some(&office)).unwrap();
+    let to = harness();
+    let url = serve(to.app.clone()).await;
+    let go = |id: String| {
+        let (app, url) = (from.app.clone(), url.clone());
+        async move {
+            call(
+                &app,
+                "POST",
+                &format!("/v1/projects/{id}:move"),
+                Some(json!({"to": url, "token": "t", "wait_secs": 60})),
+            )
+            .await
+        }
+    };
+    for (id, says) in [
+        (&team, format!("{team_name} is a team in {office_name}")),
+        (
+            &office,
+            format!("{office_name} is the program office of {team_name}"),
+        ),
+    ] {
+        let (status, body) = go(id.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["error"]["code"], "in_group", "{body}");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&says), "{message}");
+        assert!(from.store.get_project(id).unwrap().archived_at.is_none());
+        assert!(to.store.get_project(id).is_err());
+    }
+
+    // Out of the group, the team moves as any Project does.
+    from.store.set_project_parent(&team, None).unwrap();
+    let (status, body) = go(team.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["moved"].is_object(), "{body}");
+}
+
 /// A Project with a Beads database, named `name`.
 async fn ready_named(h: &Harness, name: &str) -> String {
     let (status, created) = call(
