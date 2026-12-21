@@ -467,6 +467,7 @@ page lists every merged pull request.
 
 ### Changed
 
+- The README and getting-started docs no longer describe the 0.1.0-alpha.1 Mac-only build: Install covers the signed and notarized, self-updating releases (stable vs beta), Linux and WSL, QuarkBar and the Agents tab, and the current coordinator harnesses, and Concepts describes moving a Project to a Quark Cluster on Quark Cloud.
 - A runtime on a Quark Cluster keeps no agent sign-in of its own any more. A token or key its owner kept in it for
   Claude Code, Kiro CLI or IBM Bob moves to their Quark Cloud account by itself, within five minutes of the runtime
   starting: the core hands it to Quark Cloud (`POST /v1/data-planes/{dp}/owner-agents/{kind}`, never replacing one
