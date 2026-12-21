@@ -862,7 +862,8 @@ mod tests {
             dir,
             "curl",
             &format!(
-                "echo x >> '{c}'\n\
+                "cat >/dev/null\n\
+                 echo x >> '{c}'\n\
                  case \"$*\" in\n\
                  *v1/messages*) printf 'HTTP/2 200\\r\\nanthropic-ratelimit-unified-5h-utilization: 0.4\\r\\nanthropic-ratelimit-unified-7d-utilization: 0.1\\r\\n\\r\\n\\n200' ;;\n\
                  *) printf '{{\"type\":\"error\",\"error\":{{\"type\":\"permission_error\",\"message\":\"OAuth token does not meet scope requirement user:profile\"}}}}\\n403' ;;\n\
