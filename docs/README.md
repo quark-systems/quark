@@ -34,6 +34,7 @@ The daemon's `/v1` HTTP API and event stream. The [OpenAPI document](../api/open
 - [Verification gates](configuration/verification-gates.md): checks, journeys and holdout tests in `project.yaml`.
 - [Dispatch rules](configuration/dispatch-rules.md): `dispatch.yaml`, the classifier and `~/.quark/config.yaml`.
 - [Importing from firstmate](configuration/firstmate-import.md): what an existing firstmate home becomes in Quark.
+- [Agent sidecar](configuration/agent-sidecar.md): a deployment's own daemon beside the agents in every Quark Cluster actor.
 
 ## Engine internals
 

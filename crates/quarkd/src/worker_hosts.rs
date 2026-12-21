@@ -414,6 +414,8 @@ pub struct Wiring {
     pub worktrees_on: WorktreesOn,
     /// Set when this quarkd is a data plane's core: what EC2 nodes dial.
     pub nodes: Option<NodeWiring>,
+    /// A core's agent sidecar, whose files each host gets when it connects.
+    pub agent_sidecar: Option<Arc<crate::agent_sidecar::AgentSidecar>>,
 }
 
 /// A core's side of dial-in nodes.
@@ -561,6 +563,16 @@ impl Places {
 
     fn disconnect(&self, host: &HostId) {
         self.connected.write().unwrap().remove(host);
+    }
+
+    /// Each connected host, and how to run commands there.
+    pub(crate) fn execs(&self) -> Vec<(HostId, Arc<dyn Exec>)> {
+        self.connected
+            .read()
+            .unwrap()
+            .iter()
+            .map(|(h, p)| (h.clone(), p.exec.clone()))
+            .collect()
     }
 }
 
@@ -1199,6 +1211,13 @@ impl Connection {
                     // A first sample before any placement, so admission knows the host's memory
                     // and doesn't fill a just-woken host by worker count alone.
                     self.sample_once(rt.as_ref()).await;
+                    // The agent sidecar's settings, before a worker is placed here: its tmpfs
+                    // lost them if the host cold-booted.
+                    if let Some(s) = &self.wiring.agent_sidecar {
+                        if let Err(e) = s.push(rt.as_ref()).await {
+                            tracing::warn!(host = %id, error = %e, "could not write the agent sidecar's settings on the worker host");
+                        }
+                    }
                     self.health(Health::Healthy).await;
                     // Places last: the host is ready when a placement sees it.
                     self.wiring.places.connect(
