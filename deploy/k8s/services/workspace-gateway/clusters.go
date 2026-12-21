@@ -267,6 +267,10 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		clusterError(w, http.StatusBadRequest, "bad_request", "not a data plane id")
 		return
 	}
+	if sub == "secret-policy" {
+		c.serveSecretPolicy(w, r, dp)
+		return
+	}
 	if strings.HasPrefix(sub, "projects/") {
 		c.serveProjectSecrets(w, r, dp, strings.TrimPrefix(sub, "projects/"))
 		return

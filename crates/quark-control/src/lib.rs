@@ -18,6 +18,7 @@ pub mod kiro_sso;
 pub mod pages;
 pub mod releases;
 pub mod secret;
+pub mod secrets;
 pub mod sign_in;
 pub mod telemetry;
 pub mod trackers;

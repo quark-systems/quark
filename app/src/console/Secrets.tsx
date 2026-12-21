@@ -29,7 +29,7 @@ export function OrgSecretPolicy({ org }: { org: CloudOrg }) {
     const v = await api.setSecretPolicy(org.id, { allowed: p.allowed, value_mode: p.value_mode, hosts: p.hosts, blocked: p.blocked, ...next });
     setP({ ...p, ...v }); toast(said);
   };
-  const counts = typeof p.secrets === "number" ? `${p.secrets} ${p.secrets === 1 ? "secret" : "secrets"} in ${p.people ?? 0} ${p.people === 1 ? "project" : "projects"}${p.value_secrets ? ` · ${p.value_secrets} with the real value` : ""}` : null;
+  const counts = typeof p.secrets === "number" ? `${p.secrets} ${p.secrets === 1 ? "secret" : "secrets"} in ${p.projects ?? 0} ${p.projects === 1 ? "project" : "projects"}${p.value_secrets ? ` · ${p.value_secrets} with the real value` : ""}` : null;
 
   return (
     <section className="flex flex-col gap-2.5" aria-labelledby="conn-secrets">

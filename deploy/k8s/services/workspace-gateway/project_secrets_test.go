@@ -15,6 +15,7 @@ type memProjectSecrets struct {
 	meta   map[string]map[string]projectSecretMeta // dp#project -> id -> meta
 	values map[string]string                       // dp#project#id -> value
 	pins   map[string]string                       // dp#machine -> project
+	policy map[string]secretPolicy                 // dp -> policy
 }
 
 func newMemProjectSecrets() *memProjectSecrets {
@@ -55,6 +56,19 @@ func (m *memProjectSecrets) PinMachine(_ context.Context, dp, machine, project s
 	} else {
 		m.pins[dp+"#"+machine] = project
 	}
+	return nil
+}
+func (m *memProjectSecrets) Policy(_ context.Context, dp string) (secretPolicy, error) {
+	if p, ok := m.policy[dp]; ok {
+		return p, nil
+	}
+	return defaultSecretPolicy, nil
+}
+func (m *memProjectSecrets) SetPolicy(_ context.Context, dp string, p secretPolicy) error {
+	if m.policy == nil {
+		m.policy = map[string]secretPolicy{}
+	}
+	m.policy[dp] = p
 	return nil
 }
 func (m *memProjectSecrets) MachineProject(_ context.Context, dp, machine string) (string, error) {
@@ -251,10 +265,63 @@ func TestProjectSecretRoutes(t *testing.T) {
 		t.Fatalf("bad project: %d", w.Code)
 	}
 
+	// The org turns custom secrets off: the pinned host's next egress carries none.
+	if w := f.do("PUT", "/_clusters/dp_abc/secret-policy", "svc-token", `{"allowed":false,"hosts":null,"blocked":[]}`); w.Code != 204 {
+		t.Fatalf("policy: %d %s", w.Code, w.Body)
+	}
+	if w := f.do("PUT", "/_clusters/dp_abc/secret-policy", "svc-token", `{"allowed":true,"hosts":["*"]}`); w.Code != 422 {
+		t.Fatalf("bad policy: %d", w.Code)
+	}
+	if w := f.do("GET", "/_clusters/dp_abc/secret-policy", "svc-token", ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"allowed":false`) {
+		t.Fatalf("policy read: %d %s", w.Code, w.Body)
+	}
+	if o, err := f.c.workerEgress(context.Background(), "dp_abc", "p1", egressOptions{}); err != nil || len(o.ProjectSecrets) != 0 {
+		t.Fatalf("secrets off: %+v %v", o.ProjectSecrets, err)
+	}
+
 	if w := f.do("DELETE", "/_clusters/dp_abc/projects/prj_1/secrets/sec_hf0001", "svc-token", ""); w.Code != 204 {
 		t.Fatalf("delete: %d", w.Code)
 	}
 	if len(store.values) != 0 {
 		t.Fatalf("left %v", store.values)
+	}
+}
+
+// The org's policy: off serves none, a host it doesn't allow or blocks is left out, a secret left with none is dropped.
+func TestSecretPolicyApply(t *testing.T) {
+	hf := projectSecretMeta{ID: "sec_hf0001", Hosts: []string{"huggingface.co", "*.huggingface.co"}, Header: "Authorization", Prefix: "Bearer "}
+	groq := projectSecretMeta{ID: "sec_gq0001", Hosts: []string{"api.groq.com"}, Header: "Authorization", Prefix: "Bearer "}
+	all := []projectSecretMeta{hf, groq}
+	hosts := func(ss []projectSecretMeta) []string {
+		var out []string
+		for _, s := range ss {
+			out = append(out, s.ID+":"+strings.Join(s.Hosts, ","))
+		}
+		return out
+	}
+	for name, tc := range map[string]struct {
+		p    secretPolicy
+		want []string
+	}{
+		"default":        {defaultSecretPolicy, []string{"sec_hf0001:huggingface.co,*.huggingface.co", "sec_gq0001:api.groq.com"}},
+		"off":            {secretPolicy{Allowed: false}, nil},
+		"no hosts":       {secretPolicy{Allowed: true, Hosts: []string{}}, nil},
+		"listed domain":  {secretPolicy{Allowed: true, Hosts: []string{"huggingface.co"}}, []string{"sec_hf0001:huggingface.co,*.huggingface.co"}},
+		"listed sub":     {secretPolicy{Allowed: true, Hosts: []string{"*.huggingface.co"}}, []string{"sec_hf0001:*.huggingface.co"}},
+		"blocked domain": {secretPolicy{Allowed: true, Blocked: []string{"groq.com"}}, []string{"sec_hf0001:huggingface.co,*.huggingface.co"}},
+		"blocked sub":    {secretPolicy{Allowed: true, Blocked: []string{"cdn.huggingface.co"}}, []string{"sec_hf0001:huggingface.co,*.huggingface.co", "sec_gq0001:api.groq.com"}},
+		"lookalike":      {secretPolicy{Allowed: true, Hosts: []string{"face.co"}}, nil},
+	} {
+		if got := hosts(tc.p.apply(all)); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", name, got, tc.want)
+		}
+	}
+	if hf.Hosts[0] != "huggingface.co" || len(hf.Hosts) != 2 {
+		t.Fatalf("apply changed its input: %v", hf.Hosts)
+	}
+	for _, bad := range []secretPolicy{{Allowed: true, Hosts: []string{"*"}}, {Allowed: true, Blocked: []string{"Bad Host"}}} {
+		if bad.problem() == "" {
+			t.Errorf("%+v passed", bad)
+		}
 	}
 }

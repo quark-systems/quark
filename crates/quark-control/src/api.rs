@@ -175,6 +175,18 @@ pub fn router(app: Arc<App>) -> Router {
             "/v1/orgs/{org}/cloud-accounts/{id}/check",
             post(crate::cloud_accounts::check),
         )
+        .route(
+            "/v1/orgs/{org}/secret-policy",
+            get(crate::secrets::get_policy).put(crate::secrets::set_policy),
+        )
+        .route(
+            "/v1/data-planes/{dp}/secret-policy",
+            get(crate::secrets::core_policy),
+        )
+        .route(
+            "/v1/data-planes/{dp}/projects/{project}/secrets/{id}",
+            put(crate::secrets::core_put_secret).delete(crate::secrets::core_remove_secret),
+        )
         .route("/v1/me/cloud-accounts", get(crate::cloud_accounts::mine))
         .route(
             "/v1/data-planes/{dp}/cloud-accounts/{id}/credentials",
@@ -3093,22 +3105,41 @@ async fn core_machines(
     pass_machines(&app, &headers, &dp, "GET", "", None).await
 }
 
+#[derive(serde::Deserialize)]
+struct MachineRequest {
+    /// The project a new worker host runs only, so its egress can carry that project's secrets (src/secrets.rs).
+    project: Option<String>,
+}
+
 async fn core_machine(
     State(app): St,
     method: axum::http::Method,
     headers: HeaderMap,
     Path((dp, name)): Path<(String, String)>,
+    body: Option<Json<MachineRequest>>,
 ) -> ApiResult<Response> {
     if !machine_name_ok(&name) {
         return Err(ApiError::bad("not a worker host name"));
     }
+    let body = match body.and_then(|Json(b)| b.project) {
+        Some(p) if method != axum::http::Method::PUT => {
+            return Err(ApiError::bad(format!(
+                "a project goes only with PUT, not {p}"
+            )))
+        }
+        Some(p) if !crate::secrets::project_ok(&p) => {
+            return Err(ApiError::bad("not a project id"))
+        }
+        Some(p) => Some(json!({ "project": p })),
+        None => None,
+    };
     pass_machines(
         &app,
         &headers,
         &dp,
         method.as_str(),
         &format!("/{name}"),
-        None,
+        body,
     )
     .await
 }

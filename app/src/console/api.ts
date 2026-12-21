@@ -250,8 +250,8 @@ export interface Me { user: CloudUser; orgs: CloudOrg[]; deployment_admin?: bool
 /** An org's rules for its members' custom secrets (admins). `hosts` null: any host. */
 export interface SecretPolicy {
   allowed: boolean; value_mode: boolean; hosts: string[] | null; blocked: string[];
-  /** How many projects keep secrets (people, for older servers), how many secrets, and how many use the real value. */
-  people?: number; secrets?: number; value_secrets?: number;
+  /** How many projects keep secrets, how many secrets, and how many use the real value. */
+  projects?: number; secrets?: number; value_secrets?: number;
 }
 
 export const api = {
@@ -293,7 +293,7 @@ export const api = {
   checkCloudAccount: (o: string, id: string) => call<CloudAccount>("POST", `${org(o)}/cloud-accounts/${encodeURIComponent(id)}/check`),
   myCloudAccounts: () => call<{ accounts: MyCloudAccount[] }>("GET", "/v1/me/cloud-accounts").then((r) => r.accounts),
   secretPolicy: (o: string) => call<SecretPolicy>("GET", `${org(o)}/secret-policy`),
-  setSecretPolicy: (o: string, p: Omit<SecretPolicy, "people" | "secrets" | "value_secrets">) => call<SecretPolicy>("PUT", `${org(o)}/secret-policy`, p),
+  setSecretPolicy: (o: string, p: Omit<SecretPolicy, "projects" | "secrets" | "value_secrets">) => call<SecretPolicy>("PUT", `${org(o)}/secret-policy`, p),
   myAgents: () => call<{ agents: MyAgent[]; ready: boolean }>("GET", "/v1/me/agents"),
   setMyAgent: (kind: string, key: string, method?: "subscription" | "api_key") =>
     call<null>("PUT", `/v1/me/agents/${encodeURIComponent(kind)}`, method ? { key, method } : { key }),

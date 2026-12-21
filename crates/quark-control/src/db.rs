@@ -118,6 +118,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "028_person_agent_method",
         include_str!("../migrations/028_person_agent_method.sql"),
     ),
+    (
+        "029_project_secrets",
+        include_str!("../migrations/029_project_secrets.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -291,6 +295,107 @@ impl Db {
             )
             .await?;
         Ok(())
+    }
+
+    /// The org's stored custom secrets policy (src/secrets.rs), if one was set.
+    pub async fn secret_policy(&self, org_id: &str) -> anyhow::Result<Option<SecretPolicyRow>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT p.allowed, p.value_mode, p.hosts, p.blocked, u.name, p.set_at
+                 FROM org_secret_policy p LEFT JOIN users u ON u.id = p.set_by
+                 WHERE p.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok(row.map(|r| SecretPolicyRow {
+            allowed: r.get(0),
+            value_mode: r.get(1),
+            hosts: r.get(2),
+            blocked: r.get(3),
+            set_by_name: r.get(4),
+            set_at: r.get(5),
+        }))
+    }
+
+    pub async fn set_secret_policy(
+        &self,
+        org_id: &str,
+        allowed: bool,
+        value_mode: bool,
+        hosts: Option<&[String]>,
+        blocked: &[String],
+        by: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO org_secret_policy (org_id, allowed, value_mode, hosts, blocked, set_by)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (org_id) DO UPDATE
+                    SET allowed = EXCLUDED.allowed, value_mode = EXCLUDED.value_mode,
+                        hosts = EXCLUDED.hosts, blocked = EXCLUDED.blocked,
+                        set_by = EXCLUDED.set_by, set_at = now()",
+                &[&org_id, &allowed, &value_mode, &hosts, &blocked, &by],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Records what a runtime's project keeps for a secret: its mode and hosts, never its value.
+    pub async fn put_project_secret(
+        &self,
+        data_plane: &str,
+        project: &str,
+        secret: &str,
+        mode: &str,
+        hosts: &[String],
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "INSERT INTO project_secrets (data_plane_id, project_id, secret_id, mode, hosts)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (data_plane_id, project_id, secret_id) DO UPDATE
+                    SET mode = EXCLUDED.mode, hosts = EXCLUDED.hosts, set_at = now()",
+                &[&data_plane, &project, &secret, &mode, &hosts],
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_project_secret(
+        &self,
+        data_plane: &str,
+        project: &str,
+        secret: &str,
+    ) -> anyhow::Result<()> {
+        self.conn()
+            .await?
+            .execute(
+                "DELETE FROM project_secrets
+                 WHERE data_plane_id = $1 AND project_id = $2 AND secret_id = $3",
+                &[&data_plane, &project, &secret],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// The org's projects' secrets: how many, in how many projects, and how many keep the real value.
+    pub async fn project_secret_counts(&self, org_id: &str) -> anyhow::Result<(i64, i64, i64)> {
+        let r = self
+            .conn()
+            .await?
+            .query_one(
+                "SELECT count(*), count(DISTINCT (s.data_plane_id, s.project_id)),
+                        count(*) FILTER (WHERE s.mode = 'value')
+                 FROM project_secrets s JOIN data_planes d ON d.id = s.data_plane_id
+                 WHERE d.org_id = $1",
+                &[&org_id],
+            )
+            .await?;
+        Ok((r.get(0), r.get(1), r.get(2)))
     }
 
     /// Every org whose runtimes Quark Cloud upgrades on its own.
@@ -3295,6 +3400,17 @@ pub struct AgentConsent {
     pub by_name: String,
     #[serde(with = "time::serde::rfc3339")]
     pub at: OffsetDateTime,
+}
+
+/// An org's stored custom secrets policy (src/secrets.rs).
+#[derive(Debug, Clone)]
+pub struct SecretPolicyRow {
+    pub allowed: bool,
+    pub value_mode: bool,
+    pub hosts: Option<Vec<String>>,
+    pub blocked: Vec<String>,
+    pub set_by_name: Option<String>,
+    pub set_at: OffsetDateTime,
 }
 
 /// An org's stored update policy (src/updates.rs).

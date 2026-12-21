@@ -17,6 +17,10 @@ package main
 //	GET    /_clusters/<dp>/projects/<project>/secrets          {"secrets": [{"id", "hosts", "header", "prefix"}]}
 //	PUT    /_clusters/<dp>/projects/<project>/secrets/<id>     {"value"?, "hosts", "header", "prefix"}: no value keeps it
 //	DELETE /_clusters/<dp>/projects/<project>/secrets/<id>
+//	GET|PUT /_clusters/<dp>/secret-policy                      {"allowed", "hosts" (null: any), "blocked"}
+//
+// The org's policy (Quark Cloud's console, Connections > Custom secrets) is kept here too and applied at the edge: with
+// secrets off no worker host's egress carries any, and a host the policy doesn't allow is left out of every secret.
 
 import (
 	"context"
@@ -122,6 +126,64 @@ type projectSecretStore interface {
 	PinMachine(ctx context.Context, dp, machine, project string) error
 	// MachineProject is the project machine is pinned to; "" for none.
 	MachineProject(ctx context.Context, dp, machine string) (string, error)
+	// Policy is the org's custom secrets policy for dp; defaultSecretPolicy when none was set.
+	Policy(ctx context.Context, dp string) (secretPolicy, error)
+	SetPolicy(ctx context.Context, dp string, p secretPolicy) error
+}
+
+// secretPolicy is an org's rule for custom secrets, as Quark Cloud's console sets it. Hosts nil allows any host; a
+// listed domain covers its subdomains, and so does a blocked one.
+type secretPolicy struct {
+	Allowed bool     `json:"allowed"`
+	Hosts   []string `json:"hosts"`
+	Blocked []string `json:"blocked"`
+}
+
+// defaultSecretPolicy is Quark Cloud's default: secrets allowed, to any host Quark doesn't already sign in to.
+var defaultSecretPolicy = secretPolicy{Allowed: true}
+
+func (p secretPolicy) problem() string {
+	if len(p.Hosts) > 256 || len(p.Blocked) > 256 {
+		return "at most 256 hosts"
+	}
+	for _, h := range slices.Concat(p.Hosts, p.Blocked) {
+		if !hostPattern.MatchString(h) {
+			return h + " is not a host name"
+		}
+	}
+	return ""
+}
+
+// coversHost is whether policy entry d covers host pattern h: a name covers itself and its subdomains, *.name only
+// its subdomains.
+func coversHost(d, h string) bool {
+	bare := strings.TrimPrefix(h, "*.")
+	if sub, ok := strings.CutPrefix(d, "*."); ok {
+		return h == d || strings.HasSuffix(bare, "."+sub)
+	}
+	return bare == d || strings.HasSuffix(bare, "."+d)
+}
+
+// allows is whether a secret may go to host under the policy.
+func (p secretPolicy) allows(host string) bool {
+	if !p.Allowed || slices.ContainsFunc(p.Blocked, func(b string) bool { return coversHost(b, host) }) {
+		return false
+	}
+	return p.Hosts == nil || slices.ContainsFunc(p.Hosts, func(d string) bool { return coversHost(d, host) })
+}
+
+// apply leaves out of secrets every host the policy doesn't allow, and every secret left with none.
+func (p secretPolicy) apply(secrets []projectSecretMeta) []projectSecretMeta {
+	var out []projectSecretMeta
+	for _, s := range secrets {
+		hosts := slices.DeleteFunc(slices.Clone(s.Hosts), func(h string) bool { return !p.allows(h) })
+		if len(hosts) == 0 {
+			continue
+		}
+		s.Hosts = hosts
+		out = append(out, s)
+	}
+	return out
 }
 
 var errNoSecretValue = errors.New("a new secret needs its value")
@@ -229,7 +291,36 @@ func (a *awsProjectSecrets) MachineProject(ctx context.Context, dp, machine stri
 	return "", nil
 }
 
-// workerEgress is a worker host's egress: its core's, plus its project's secrets when it is pinned to one.
+func (a *awsProjectSecrets) Policy(ctx context.Context, dp string) (secretPolicy, error) {
+	out, err := a.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp), ConsistentRead: aws.Bool(true),
+		ProjectionExpression: aws.String("secret_policy")})
+	if err != nil {
+		return secretPolicy{}, err
+	}
+	v, ok := out.Item["secret_policy"].(*types.AttributeValueMemberS)
+	if !ok {
+		return defaultSecretPolicy, nil
+	}
+	var p secretPolicy
+	if err := json.Unmarshal([]byte(v.Value), &p); err != nil {
+		return secretPolicy{}, err // fail closed: an unreadable policy serves no secrets
+	}
+	return p, nil
+}
+
+func (a *awsProjectSecrets) SetPolicy(ctx context.Context, dp string, p secretPolicy) error {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return err
+	}
+	_, err = a.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &a.table, Key: pkValue("CLUSTER#" + dp),
+		ConditionExpression: aws.String("attribute_exists(pk)"), UpdateExpression: aws.String("SET secret_policy = :p"),
+		ExpressionAttributeValues: map[string]types.AttributeValue{":p": &types.AttributeValueMemberS{Value: string(b)}}})
+	return err
+}
+
+// workerEgress is a worker host's egress: its core's, plus its project's secrets when it is pinned to one, as far as
+// the org's policy allows them.
 func (c *clusters) workerEgress(ctx context.Context, dp, machine string, core egressOptions) (egressOptions, error) {
 	if c.secrets == nil {
 		return core, nil
@@ -242,8 +333,52 @@ func (c *clusters) workerEgress(ctx context.Context, dp, machine string, core eg
 	if err != nil {
 		return core, err
 	}
-	core.ProjectSecrets = secrets
+	pol, err := c.secrets.Policy(ctx, dp)
+	if err != nil {
+		return core, err
+	}
+	core.ProjectSecrets = pol.apply(secrets)
 	return core, nil
+}
+
+// serveSecretPolicy is /_clusters/<dp>/secret-policy, already authorized.
+func (c *clusters) serveSecretPolicy(w http.ResponseWriter, r *http.Request, dp string) {
+	if c.secrets == nil {
+		clusterError(w, http.StatusNotFound, "not_found", "this Quark Cluster keeps no project secrets")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		p, err := c.secrets.Policy(r.Context(), dp)
+		if err != nil {
+			slog.Error("secret policy", "dp", dp, "err", err)
+			clusterError(w, http.StatusBadGateway, "store", "the policy couldn't be read")
+			return
+		}
+		writeJSON(w, p)
+	case http.MethodPut:
+		var p secretPolicy
+		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&p); err != nil {
+			clusterError(w, http.StatusBadRequest, "bad_request", "expected {\"allowed\", \"hosts\", \"blocked\"}")
+			return
+		}
+		if msg := p.problem(); msg != "" {
+			clusterError(w, http.StatusUnprocessableEntity, "invalid", msg)
+			return
+		}
+		if err := c.secrets.SetPolicy(r.Context(), dp, p); err != nil {
+			slog.Error("secret policy", "dp", dp, "err", err)
+			clusterError(w, http.StatusBadGateway, "store", "the policy couldn't be saved")
+			return
+		}
+		slog.Info("secret policy", "dp", dp, "allowed", p.Allowed, "hosts", p.Hosts, "blocked", p.Blocked)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 30*time.Second)
+		defer cancel()
+		c.resyncCore(ctx, dp)
+		w.WriteHeader(http.StatusNoContent)
+	default:
+		clusterError(w, http.StatusMethodNotAllowed, "method", "GET or PUT")
+	}
 }
 
 // serveProjectSecrets is /_clusters/<dp>/projects/<project>/secrets[/<id>], already authorized; rest follows /projects/.
