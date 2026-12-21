@@ -64,6 +64,15 @@ describe("connections", () => {
     expect(s.getItem(scopedKey("draft.x", id))).toBeNull();
   });
 
+  it("in the desktop app, always lists this computer, even when only a Cluster was used", async () => {
+    stubStorage({ "quark.connections": JSON.stringify([
+      { id: "cloud:https://cp|dp1", kind: "cloud", name: "pilot", address: "https://dp1", control: "https://cp", cluster: "dp1", last_used: "2026-12-10T00:00:00Z" },
+    ]) });
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: { invoke: async () => null } });
+    const { listConnections } = await import("./connections");
+    expect(listConnections().map((c) => c.id)).toEqual(["cloud:https://cp|dp1", "local"]);
+  });
+
   it("in the desktop app, shares the list with QuarkBar through the shell", async () => {
     stubStorage();
     const shared = [{ id: "cloud:https://cp|dp1", kind: "cloud", name: "pilot", address: "https://pilot", control: "https://cp", cluster: "dp1",

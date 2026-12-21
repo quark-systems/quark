@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketUrl } from "./client";
+import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, req, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketUrl } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
@@ -44,6 +44,47 @@ describe("remote data plane requests", () => {
     setTokenSource(async () => { throw new Error("error sending request"); });
     await expect(daemonFetch(daemonUrl() + "/v1/health")).rejects.toThrow(/sending request/);
     expect(expired).toBe(1);
+  });
+
+  it("leaves Local alone when the Cluster's token or refusal arrives after the switch", async () => {
+    let expired = 0;
+    setAuthExpiredHandler(() => { expired++; });
+    const f = vi.fn(async () => new Response("{}"));
+    vi.stubGlobal("fetch", f);
+    let settle!: { give: (t: DataPlaneToken) => void; refuse: (e: unknown) => void };
+    setTokenSource(() => new Promise((give, refuse) => { settle = { give, refuse }; }));
+
+    setRemoteConnection(conn, "https://dp.example.com");
+    const late = daemonFetch(daemonUrl() + "/v1/health").catch((x) => x);
+    setRemoteConnection(null);
+    settle.give({ token: "t", address: "https://dp-moved.example.com", role: null, expires_in: 900 });
+    expect(await late).toBeInstanceOf(ConnectionMovedError);
+    expect([connectionId(), daemonUrl()]).toEqual(["local", DEFAULT_DAEMON]);
+
+    setRemoteConnection(conn, "https://dp.example.com");
+    const refused = daemonFetch(daemonUrl() + "/v1/health").catch((x) => x);
+    setRemoteConnection(null);
+    settle.refuse("not signed in");
+    expect(await refused).toBeInstanceOf(ConnectionMovedError);
+    expect([connectionId(), expired]).toEqual(["local", 0]);
+    expect(f).not.toHaveBeenCalled();
+  });
+
+  it("does not mark Local signed out when the Cluster's 401 arrives after the switch", async () => {
+    let expired = 0;
+    setAuthExpiredHandler(() => { expired++; });
+    setTokenSource(async () => ({ token: "t", address: null, role: null, expires_in: 900 }));
+    let answer!: (r: Response) => void;
+    const f = vi.fn(() => new Promise<Response>((r) => { answer = r; }));
+    vi.stubGlobal("fetch", f);
+    setRemoteConnection(conn, "https://dp.example.com");
+    const call = req("GET", "/v1/projects").catch((x) => x);
+    await vi.waitFor(() => expect(f).toHaveBeenCalledTimes(1));
+    setRemoteConnection(null);
+    answer(new Response("{}", { status: 401 }));
+    expect(((await call) as ApiError).status).toBe(401);
+    expect(f).toHaveBeenCalledTimes(1);
+    expect(expired).toBe(0);
   });
 
   it("never sends the token to another host", async () => {

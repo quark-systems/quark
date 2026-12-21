@@ -121,9 +121,17 @@ function hostName(url: string): string {
   try { return new URL(url).host; } catch { return url; }
 }
 
-/** Every connection used from this app, most recent first. */
+/** This computer's quarkd, for a list that has not recorded it (an app first used signed in to Quark Cloud). */
+const LOCAL: Connection = { id: "local", kind: "local", name: "This Mac", address: DEFAULT_DAEMON, last_used: "" };
+
+/**
+ * Every connection used from this app, most recent first. In the desktop app this computer
+ * is always one of them, so there is always a way back to it.
+ */
 export function listConnections(): Connection[] {
-  return read().sort((a, b) => b.last_used.localeCompare(a.last_used));
+  const list = read();
+  if (shell() && !list.some((c) => c.id === LOCAL.id)) list.push(LOCAL);
+  return list.sort((a, b) => b.last_used.localeCompare(a.last_used));
 }
 
 /** Records the current connection as used now. */

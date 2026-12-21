@@ -174,6 +174,14 @@ export function connectionId(): string {
   return daemon === DEFAULT_DAEMON ? "local" : `daemon:${daemon}`;
 }
 
+/** Thrown to a call whose window moved to another connection while it waited; it says nothing about the new one. */
+export class ConnectionMovedError extends Error {
+  constructor() {
+    super("The window moved to another connection");
+    this.name = "ConnectionMovedError";
+  }
+}
+
 type ConnectionListener = (prev: string, next: string) => void;
 const connectionListeners = new Set<ConnectionListener>();
 /** Called after the window moves to another connection, with the old and new ids. */
@@ -218,16 +226,21 @@ function signedOut(message: string): ApiError {
 export async function remoteToken(fresh = false): Promise<string | null> {
   if (!remote) return null;
   if (!tokenSource) throw signedOut("Sign in again to reach this data plane");
+  // A token or a refusal that arrives after the window switched belongs to the connection it
+  // left: acting on it would pull the new one to the old address, or mark it signed out.
+  const asked = connectionId();
   let t: DataPlaneToken;
   try {
     t = await tokenSource(remote, fresh);
   } catch (e) {
+    if (connectionId() !== asked) throw new ConnectionMovedError();
     // Quark Cloud refused the sign-in (revoked or expired refresh token): the connection's
     // credential is gone, not the app's. Anything else (Quark Cloud unreachable) is passed on.
     const msg = String((e as Error)?.message ?? e);
     if (SIGNED_OUT.test(msg)) throw signedOut(msg);
     throw e;
   }
+  if (connectionId() !== asked) throw new ConnectionMovedError();
   if (t.address && t.address.replace(/\/$/, "") !== daemon) setDaemonUrl(t.address);
   return t.token;
 }
@@ -238,6 +251,7 @@ export async function remoteToken(fresh = false): Promise<string | null> {
  */
 export async function daemonFetch(url: string, init: RequestInit = {}): Promise<Response> {
   // The token goes only to the data plane itself, never to another host.
+  const asked = connectionId();
   const own = url === daemon || url.startsWith(daemon + "/");
   const send = async (fresh: boolean) => {
     const token = own ? await remoteToken(fresh) : null;
@@ -246,7 +260,7 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
     return fetch(url, { ...init, headers });
   };
   const r = await send(false);
-  return r.status === 401 && remote && own ? send(true) : r;
+  return r.status === 401 && remote && own && connectionId() === asked ? send(true) : r;
 }
 
 /** The WebSocket URL for `path`, with a fresh token when remote (a webview can't set headers). */
@@ -294,6 +308,7 @@ async function reqAt<T>(
   accepted = false,
   headers?: Record<string, string>,
 ): Promise<T> {
+  const asked = connectionId();
   const raw = body instanceof Blob;
   const r = await daemonFetch(base + path, {
     method,
@@ -306,13 +321,14 @@ async function reqAt<T>(
     body: raw ? body : body !== undefined ? JSON.stringify(body) : undefined,
   });
   actionObserver?.(method, path, r.ok);
-  if (r.status === 401) {
+  const here = connectionId() === asked;
+  if (r.status === 401 && here) {
     onAuthExpired?.();
   }
   if (r.status === 503) {
     const asleepHdr = r.headers.get(ASLEEP_HEADER)?.trim();
     if (asleepHdr && asleepHdr !== "0" && asleepHdr.toLowerCase() !== "false") {
-      onWorkspaceAsleep?.();
+      if (here) onWorkspaceAsleep?.();
       throw new WorkspaceAsleepError();
     }
   }
