@@ -1873,3 +1873,44 @@ async fn opening_a_parked_workers_terminal_wakes_it_to_wait() {
     })
     .await;
 }
+
+/// A forge slow enough that the task is cancelled while it is asked.
+#[derive(Default)]
+struct CancelsMeanwhile(std::sync::OnceLock<std::sync::Weak<quark_supervisor::Supervisor>>);
+
+#[async_trait::async_trait]
+impl quark_supervisor::PullRequestLookup for CancelsMeanwhile {
+    async fn claimed(
+        &self,
+        _: &quark_supervisor::TaskWork,
+        _: &str,
+    ) -> quark_core::Result<quark_supervisor::Claimed> {
+        let (p, t) = ids("t1");
+        let sup = self.0.get().unwrap().upgrade().unwrap();
+        sup.cancel(&p, &t).await?;
+        Ok(quark_supervisor::Claimed::Missing)
+    }
+
+    async fn by_branch(&self, _: &quark_supervisor::TaskWork) -> quark_core::Result<Vec<String>> {
+        Ok(Vec::new())
+    }
+}
+
+#[tokio::test]
+async fn a_task_cancelled_while_its_pull_request_is_looked_up_stays_cancelled() {
+    let env = Env::new();
+    let origin = "https://github.com/o/r";
+    git(&env.repo, &["remote", "add", "origin", origin]);
+    let lookup = Arc::new(CancelsMeanwhile::default());
+    let sup = Arc::new(
+        env.supervisor(Arc::new(PtySupervisor::new()))
+            .await
+            .with_pull_request_lookup(lookup.clone()),
+    );
+    lookup.0.set(Arc::downgrade(&sup)).unwrap();
+    let (p, t) = ids("t1");
+    let g = sup.spawn(env.request("t1")).await.unwrap().current.unwrap();
+    std::fs::write(g.dir.join("status"), "done: PR #100\n").unwrap();
+    sup.tick().await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Cancelled);
+}

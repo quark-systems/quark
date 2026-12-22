@@ -147,6 +147,16 @@ pub trait Forge: Send + Sync {
     /// The pull request at `url` as it is now.
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError>;
 
+    /// Where the pull request at `url` comes from. Cheaper than
+    /// [`Forge::pull_request`] where the forge can answer it alone.
+    async fn pull_request_head(&self, url: &str) -> Result<PrHead, ForgeError> {
+        let pr = self.pull_request(url).await?;
+        Ok(PrHead {
+            branch: pr.head_ref,
+            sha: pr.head_sha,
+        })
+    }
+
     /// The default branch of the repository the pull request at `url`
     /// belongs to; `None` when the forge cannot say.
     async fn default_branch(&self, _url: &str) -> Result<Option<String>, ForgeError> {
@@ -191,6 +201,15 @@ pub trait Forge: Send + Sync {
     ) -> Result<Vec<String>, ForgeError> {
         Ok(Vec::new())
     }
+}
+
+/// A pull request's head.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PrHead {
+    #[serde(rename = "headRefName")]
+    pub branch: Option<String>,
+    #[serde(rename = "headRefOid")]
+    pub sha: Option<String>,
 }
 
 /// `https://host/owner/name` as its host, owner and name.
@@ -571,6 +590,16 @@ impl Forge for GhForge {
             Err(e) => tracing::debug!(pr = url, error = %e, "pull request comments not read"),
         }
         Ok(pr)
+    }
+
+    async fn pull_request_head(&self, url: &str) -> Result<PrHead, ForgeError> {
+        Self::github(url)?;
+        let args = ["pr", "view", url, "--json", "headRefName,headRefOid"];
+        let (out, _) = self
+            .run(&args, 64 * 1024)
+            .await
+            .map_err(|e| no_such_pull_request(url, e))?;
+        serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))
     }
 
     async fn default_branch(&self, url: &str) -> Result<Option<String>, ForgeError> {

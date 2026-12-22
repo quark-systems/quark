@@ -2,7 +2,18 @@
 
 The PR center (`crates/quarkd/src/pr_center.rs`) lists every pull request a task reports at `GET /v1/pull-requests`, with checks and reviews read from GitHub through the `gh` CLI every 30 seconds (`--pr-refresh-secs`).
 
-A task's pull requests are the ones whose full URL its worker writes in a status line or gives to a tool, and those Quark finds on the branches its worktree had checked out. A bare number (`#226`, `PR #226`, `repo#226`) in a status line is prose, not a pull request; only a `pr: PR #12` line may use one, for the task's own repository.
+A task's pull requests are the ones whose full URL its worker writes in a status line or gives to a tool, those it gives by number that GitHub confirms, and those Quark finds on the branches its worktree had checked out.
+
+A number (`#226`, `PR #226`, `PR226`, `repo#226`) may be another repository's, an issue, or a pull request the worker only refers to. Quark looks it up in the task's repository when the worker reports it:
+
+| GitHub says | Recorded |
+|---|---|
+| its head is the task's branch, or a commit made in its worktree | yes, unless another task has it |
+| it exists, from other work | only when a `done` opens with it (`done: PR 226 ready`) or gives it as the tool's `pull_request` |
+| no such pull request | no |
+| nothing (no answer in 15 seconds, `gh` not signed in) | only for such a `done` |
+
+When none of a `done`'s numbers holds up and the task has no pull request, Quark asks GitHub for pull requests on the task's branches before finishing it. A `pr: PR #12` line needs no lookup: it says the pull request is the task's. A number beside a full URL is only a mention.
 
 When GitHub says twice in a row that a repository has no pull request with a number, the entry is marked `missing` and `closed`, so it no longer holds its task in review. If the number is given to a pull request later, the entry picks it up.
 

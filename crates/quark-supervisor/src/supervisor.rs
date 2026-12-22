@@ -26,6 +26,7 @@ use crate::events::{Assignment, Cause, SupervisorEvent};
 use crate::fleet::{is_worker_message, Fleet, Generation, Worker};
 use crate::launch::{self, WorkerUrls};
 use crate::prompt::{self, Prompt};
+use crate::pull_requests::{self, Claimed, PullRequestLookup, TaskWork};
 use crate::ready;
 use crate::stall;
 
@@ -326,6 +327,7 @@ pub struct Supervisor {
     memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     artifacts: Option<Arc<dyn quark_worker::ArtifactSink>>,
     hosts: Option<Arc<dyn crate::hosts::WorkerHosts>>,
+    lookup: Option<Arc<dyn PullRequestLookup>>,
     locks: Mutex<HashMap<Key, Arc<tokio::sync::Mutex<()>>>>,
     watches: Mutex<HashMap<Key, Watch>>,
     clock: Mutex<Clock>,
@@ -375,6 +377,7 @@ impl Supervisor {
             memory: None,
             artifacts: None,
             hosts: None,
+            lookup: None,
             locks: Mutex::default(),
             watches: Mutex::default(),
             clock: Mutex::default(),
@@ -396,6 +399,13 @@ impl Supervisor {
 
     pub fn with_hosts(mut self, hosts: Arc<dyn crate::hosts::WorkerHosts>) -> Self {
         self.hosts = Some(hosts);
+        self
+    }
+
+    /// Where pull requests workers give by number are looked up. Without it
+    /// a number records nothing.
+    pub fn with_pull_request_lookup(mut self, lookup: Arc<dyn PullRequestLookup>) -> Self {
+        self.lookup = Some(lookup);
         self
     }
 
@@ -2152,6 +2162,99 @@ impl Supervisor {
         tracing::warn!(task = %w.task, %path, error = %err, "artifact file not kept");
     }
 
+    /// `message` with the pull requests it gives by number added, once the
+    /// forge confirms them: one from the task's own branch or commits, or
+    /// any that exists when a `done` presents it as its result
+    /// ([`pull_requests::claims_in`]). When none of a `done`'s holds up and
+    /// the task has no pull request yet, its branches are asked about
+    /// instead, so it does not finish with its pull request untracked.
+    async fn confirm_pull_requests(
+        &self,
+        w: &Worker,
+        record: &TaskRecord,
+        message: &WorkerMessage,
+    ) -> WorkerMessage {
+        let (Some(lookup), Some(wt)) = (&self.lookup, &w.worktree) else {
+            return message.clone();
+        };
+        let has_claim = |repo: &str| !pull_requests::claims_in(message, repo).1.is_empty();
+        // git is only asked about the repo when there may be a number.
+        let text = match message {
+            WorkerMessage::Report { note, .. } => note.contains(|c: char| c.is_ascii_digit()),
+            WorkerMessage::Done { .. } => true,
+            _ => false,
+        };
+        if !text || record.state.is_finished() {
+            return message.clone();
+        }
+        let Some(repo) = origin_web_url(&wt.repo).filter(|r| has_claim(r)) else {
+            return message.clone();
+        };
+        let (mut message, mut claims) = pull_requests::claims_in(message, &repo);
+        let done = matches!(message, WorkerMessage::Done { .. });
+        // Already the task's, or taken off it: nothing to look up.
+        let settled = |url: &String| {
+            record.pull_requests.contains(url) || record.removed_pull_requests.contains(url)
+        };
+        let all_new = !claims.iter().any(|c| settled(&c.url));
+        claims.retain(|c| !settled(&c.url));
+        claims.truncate(pull_requests::MAX_CLAIMS);
+        let taken: HashSet<String> = self
+            .ledger
+            .states()
+            .all()
+            .into_iter()
+            .filter(|r| r.project != w.project || r.task != w.task)
+            .flat_map(|r| r.pull_requests)
+            .collect();
+        let work = TaskWork {
+            repo,
+            branch: wt.branch.clone(),
+            worktree: w.assignment.host.is_none().then(|| wt.path.clone()),
+            since: w.worktree_at,
+        };
+        let until = tokio::time::Instant::now() + pull_requests::LOOKUP_WAIT;
+        let timed_out = || CoreError::Backend("timed out".into());
+        let mut found = Vec::new();
+        for c in &claims {
+            let said = tokio::time::timeout_at(until, lookup.claimed(&work, &c.url))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()));
+            let ours = match said {
+                Ok(Claimed::Own) => c.leads || !taken.contains(&c.url),
+                Ok(Claimed::Other) => c.leads,
+                Ok(Claimed::Missing) => false,
+                Err(e) => {
+                    // The PR center closes it if it turns out not to exist;
+                    // dropped, the task would finish without it.
+                    tracing::warn!(task = %w.task, pr = %c.url, error = %e, "a pull request given by number was not looked up");
+                    c.leads
+                }
+            };
+            if ours {
+                found.push(c.url.clone());
+            }
+        }
+        if done
+            && all_new
+            && found.is_empty()
+            && record.pull_requests.is_empty()
+            && message.pull_requests().is_empty()
+        {
+            match tokio::time::timeout_at(until, lookup.by_branch(&work))
+                .await
+                .unwrap_or_else(|_| Err(timed_out()))
+            {
+                Ok(urls) => found.extend(urls.into_iter().filter(|u| !taken.contains(u))),
+                Err(e) => {
+                    tracing::warn!(task = %w.task, error = %e, "the task's branches were not looked up")
+                }
+            }
+        }
+        pull_requests::with_pull_requests(&mut message, found);
+        message
+    }
+
     /// One worker message to transitions; returns how many were recorded.
     /// A message from a replaced generation changes nothing. A transition
     /// the machine refuses (a replayed message after a crash, a `done`
@@ -2172,19 +2275,29 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
+        let message = self.confirm_pull_requests(&w, &record, &env.message).await;
+        // The forge may take seconds: the task may have been cancelled or
+        // relaunched meanwhile, and a stale `done` would undo that.
+        let current = self.fleet.get(project, &env.task).and_then(|w| w.current);
+        if current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
+            return 0;
+        }
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
         let events = crate::rules::message_transitions(
             record.state,
             &record.open_decisions,
             &record.pull_requests,
             &record.removed_pull_requests,
-            &env.message,
+            &message,
         );
         let mut n = 0;
         for e in events {
             match self.transition(project, &env.task, e).await {
                 Ok(()) => n += 1,
                 Err(err) => {
-                    let prs = env.message.mentioned_pull_requests();
+                    let prs = message.mentioned_pull_requests();
                     if !prs.is_empty() {
                         let pr = prs.join(", ");
                         tracing::warn!(task = %env.task, %pr, error = %err, "a pull request the worker reported was not recorded");

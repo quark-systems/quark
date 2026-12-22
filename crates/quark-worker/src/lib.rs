@@ -33,7 +33,8 @@ pub mod recorder;
 
 pub use artifacts::{ArtifactRequest, ArtifactSink, ArtifactSource};
 pub use file::{
-    parse_status_line, parse_status_line_in, pull_requests_named, repo_web_url, StatusFile,
+    parse_status_line, parse_status_line_in, pull_request_claims, pull_requests_named,
+    repo_web_url, PullRequestClaim, StatusFile,
 };
 pub use hook::hook_message;
 pub use http::router;
