@@ -304,6 +304,24 @@ impl EngineHands {
         }
     }
 
+    /// Works out what splitting `project` as `spec` says would do.
+    async fn preview_split(
+        &self,
+        project: &quark_systems::Project,
+        spec: &quark_systems::SplitSpec,
+    ) -> Result<quark_systems::BundleManifest> {
+        let issues = self
+            .issues
+            .as_ref()
+            .ok_or_else(|| CoreError::Invalid("issues are not available in this daemon".into()))?;
+        crate::project_export::preview_teams(&issues.sources(), project, spec)
+            .await
+            .map_err(|e| match e {
+                crate::project_export::ExportError::Invalid(why) => CoreError::Invalid(why),
+                e => CoreError::Backend(e.to_string()),
+            })
+    }
+
     /// Answer `system_health`, and note trouble on `start_task`, through
     /// `probe`.
     pub fn with_health(mut self, probe: crate::system_health::Probe) -> Self {
@@ -605,6 +623,20 @@ fn team_of(store: &Store, pid: &str, team: &str) -> crate::store::Result<quark_s
 
 /// What `group` shows: the parent and the teams beside this Project, or
 /// the teams under it, with the parent's open decisions and library.
+fn split_target(t: &quark_coordinator::tools::PlannedTeam) -> quark_systems::SplitTarget {
+    quark_systems::SplitTarget {
+        name: t.name.trim().to_string(),
+        goal: t.goal.clone(),
+        repos: t.repos.clone(),
+        issues: t.issues.clone(),
+        labels: t.labels.clone(),
+        memories: t.memories.clone(),
+        artifacts: t.artifacts.clone(),
+        instructions: t.instructions.clone(),
+        ..Default::default()
+    }
+}
+
 fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
     let me = store.get_project(pid)?;
     let line = |p: &quark_systems::Project| match &p.goal {
@@ -1489,6 +1521,44 @@ impl Hands for EngineHands {
                 channels.receive(&ProjectId::new(team.id.clone()), note).await?;
                 Ok(format!("Sent to {}'s coordinator.", team.name))
             }
+            ToolCall::SplitPlan {} => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, split) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_split(&pid)?)))
+                        .await?;
+                let Some(split) = split else {
+                    return Ok(
+                        "There is no plan to split this Project. Write one with `propose_split` when the user asks."
+                            .into(),
+                    );
+                };
+                if let Some(done) = crate::split_brief::done(&split) {
+                    return Ok(done);
+                }
+                let preview = self.preview_split(&project, &split.spec).await?;
+                Ok(crate::split_brief::text(&split, &preview))
+            }
+            ToolCall::ProposeSplit { teams, revision } => {
+                let spec = quark_systems::SplitSpec {
+                    targets: teams.iter().map(split_target).collect(),
+                    parent: None,
+                };
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, now) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_split(&pid)?)))
+                        .await?;
+                if let Some(done) = now.as_ref().and_then(crate::split_brief::done) {
+                    return Err(CoreError::Refused(done));
+                }
+                let preview = self.preview_split(&project, &spec).await?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let base = revision.unwrap_or(0);
+                let split = blocking_refused("this Project is gone".into(), move || {
+                    store.save_project_split(&pid, base, &spec, COORDINATOR)
+                })
+                .await?;
+                Ok(crate::split_brief::text(&split, &preview))
+            }
             ToolCall::Handoff {
                 team,
                 title,
@@ -1860,6 +1930,46 @@ mod tests {
         assert_eq!(proposals.len(), 1);
         assert_eq!(proposals[0].source, MemorySource::Coordinator);
         assert!(engine.writes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_plans_a_split_it_cannot_apply() {
+        let (store, engine, p) = setup();
+        let home = tempfile::tempdir().unwrap();
+        // Without bd there are no issues, and the rest of a plan still works.
+        let beads = crate::beads::Beads::new(Some("/nowhere/bd".into()), String::new());
+        let hands = EngineHands::new(store.clone(), engine.clone()).with_issues(
+            crate::issues::Issues::new(Arc::new(beads), store.clone(), home.path().into()),
+        );
+        let run = |name: &str, args: serde_json::Value| {
+            let call = ToolCall::parse(name, &args).unwrap();
+            let (hands, p) = (&hands, &p);
+            async move { hands.run(p, &call).await }
+        };
+        let none = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(none.contains("no plan"), "{none}");
+        let plan = serde_json::json!({"teams": [{"name": "Engine"}, {"name": "Lake"}]});
+        let said = run("propose_split", plan.clone()).await.unwrap();
+        assert!(said.contains("revision 1"), "{said}");
+        assert!(said.contains("Only the user can apply"), "{said}");
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert_eq!(read, said);
+        // Naming what is not there, and writing over a plan unread.
+        let bad =
+            serde_json::json!({"revision": 1, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
+        let err = run("propose_split", bad).await.unwrap_err();
+        assert!(err.to_string().contains("x-1"), "{err}");
+        let err = run("propose_split", plan).await.unwrap_err();
+        assert!(err.to_string().contains("read it again"), "{err}");
+
+        store
+            .start_split(p.as_str(), 1, &Default::default())
+            .unwrap();
+        store.finish_split(p.as_str()).unwrap();
+        let edit = serde_json::json!({"revision": 1, "teams": [{"name": "Lake"}]});
+        assert!(run("propose_split", edit).await.is_err());
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("was split"), "{read}");
     }
 
     #[tokio::test]

@@ -91,6 +91,7 @@ pub mod setup;
 pub mod shells;
 pub mod side_chats;
 pub mod spend;
+mod split_brief;
 pub mod split_plan;
 pub mod status;
 pub mod store;

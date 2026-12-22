@@ -75,6 +75,7 @@ Each call is recorded as `coordinator.tool` before it runs and `coordinator.tool
 | `ask_user` | ask the user anything that needs their answer, as a decision (one call per question) with context, at least two options and a recommendation, or it is refused; with `answers` (a worker's task and key) the decision replaces that worker's question. Outcomes go in the coordinator's reply, which the chat already shows; the old `tell_user` tool posted a second copy of it and is refused |
 | `withdraw_decision` | close one of the coordinator's own open decisions that no longer needs the user, with a reason |
 | `group`, `report_status` | read the Project's group (parent, teams, the parent's open decisions and library); tell the parent's coordinator how this team stands. `ask_user` with `parent` asks in the parent, and the answer wakes both coordinators (`docs/engine/project-groups.md`) |
+| `split_plan`, `propose_split` | read, or write and revise, the plan to split the Project into teams where it lives; only a person applies it ([project-groups.md](project-groups.md)) |
 | `group_memory`, `send_to_team`, `handoff` | read the group's memory (the parent's); for a program office, message a team's coordinator, or file an issue in a team's tracker and tell its coordinator |
 | `remember`, `ack_message` | propose a memory entry; mark an inbound message handled |
 | `fleet`, `task`, `screen`, `load_skill` | read the work in progress and a worker's terminal screen; load a skill |

@@ -41,6 +41,28 @@ impl WorkerQuestion {
     }
 }
 
+/// A team in a split plan, and what it takes from the Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTeam {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    /// Repos by name; all of the Project's when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repos: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+}
+
 /// One tool call, as recorded in the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
@@ -326,6 +348,15 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         labels: Vec<String>,
     },
+    /// The plan to split this Project into teams, and what it would do.
+    SplitPlan {},
+    /// Write or change that plan. Only a person applies it.
+    ProposeSplit {
+        teams: Vec<PlannedTeam>,
+        /// The revision this changes; none for a first plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
 }
 
 impl ToolCall {
@@ -368,6 +399,8 @@ impl ToolCall {
             ToolCall::GroupMemory { .. } => "group_memory",
             ToolCall::SendToTeam { .. } => "send_to_team",
             ToolCall::Handoff { .. } => "handoff",
+            ToolCall::SplitPlan {} => "split_plan",
+            ToolCall::ProposeSplit { .. } => "propose_split",
         }
     }
 
@@ -389,6 +422,7 @@ impl ToolCall {
                 | ToolCall::Issue { .. }
                 | ToolCall::Group {}
                 | ToolCall::GroupMemory { .. }
+                | ToolCall::SplitPlan {}
         )
     }
 
@@ -732,6 +766,13 @@ impl ToolCall {
                 blank("team", team)?;
                 blank("title", title)?;
                 priority_ok(*priority)
+            }
+            ToolCall::SplitPlan {} => Ok(()),
+            ToolCall::ProposeSplit { teams, .. } => {
+                if teams.is_empty() {
+                    return Err("`teams` must name at least one team".into());
+                }
+                teams.iter().try_for_each(|t| blank("name", &t.name))
             }
         }
     }
@@ -1212,6 +1253,37 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "split_plan",
+            description: "The plan to split this Project into teams, when there is one: what each team takes, what stays, the dependencies that become links between Projects, and what stands in the way. The user can change the plan too, so read it before you revise it.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "propose_split",
+            description: "Write or revise the plan to split this Project into team Projects, when the user asks for one. This Project becomes their program office and keeps whatever no team takes, its decisions included. The plan replaces the last one whole, and is checked: each issue, memory and library file goes to one team at most. Nothing changes until the user applies it, which you cannot do. Leave memories that every team needs here: teams read the program office's memory.",
+            input_schema: object(
+                json!({
+                    "teams": {
+                        "type": "array",
+                        "items": object(
+                            json!({
+                                "name": text("The team Project's name."),
+                                "goal": text("What the team is for; this Project's goal when left out."),
+                                "repos": {"type": "array", "items": text("A repo's name."), "description": "The repos it works in; all of them when left out."},
+                                "issues": {"type": "array", "items": text("An issue id."), "description": "Issues it takes, by id."},
+                                "labels": {"type": "array", "items": text("A label."), "description": "It also takes every issue with one of these labels."},
+                                "memories": {"type": "array", "items": text("A memory's key.")},
+                                "artifacts": {"type": "array", "items": text("A library file's id or slug.")},
+                                "instructions": text("Its instructions.md, in place of this Project's.")
+                            }),
+                            &["name"],
+                        )
+                    },
+                    "revision": {"type": "integer", "description": "The revision you are changing, from `split_plan`. Leave it out for a first plan."}
+                }),
+                &["teams"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -1310,6 +1382,11 @@ mod tests {
             "handoff" => {
                 json!({"team": "prj_1", "title": "Own the gateway routes", "description": "Per D-3.", "type": "task", "priority": 1, "labels": ["gateway"]})
             }
+            "split_plan" => json!({}),
+            "propose_split" => json!({
+                "teams": [{"name": "Engine", "repos": ["engine"], "labels": ["engine"], "memories": ["port"]}],
+                "revision": 1
+            }),
             "issues" => json!({"filter": "blocked", "q": "login"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
@@ -1336,6 +1413,8 @@ mod tests {
         let bad = |name: &str, args: Value| ToolCall::parse(name, &args).unwrap_err();
         assert!(bad("issues", json!({"filter": "mine"})).contains("filter"));
         assert!(bad("issue", json!({"id": "e1c"})).contains("issue id"));
+        assert!(bad("propose_split", json!({"teams": []})).contains("at least one"));
+        assert!(bad("propose_split", json!({"teams": [{"name": " "}]})).contains("name"));
         assert!(bad("create_issue", json!({"title": " "})).contains("title"));
         assert!(bad("create_issue", json!({"title": "t", "priority": 7})).contains("priority"));
         assert!(bad("update_issue", json!({"id": "qk-1"})).contains("what to change"));
