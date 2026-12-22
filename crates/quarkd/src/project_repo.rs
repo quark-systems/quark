@@ -254,6 +254,76 @@ pub fn commit_files(
     Ok(Some(sha))
 }
 
+/// Removes `paths` (files or folders) in one commit on `main`, through the
+/// checkout. Paths `main` does not have are passed over; one the checkout
+/// has uncommitted edits to is refused. Returns the commit id, or `None`
+/// when nothing changed.
+pub fn remove_paths(
+    bare: &Path,
+    checkout: &Path,
+    paths: &[String],
+    message: &str,
+) -> Result<Option<String>, RepoError> {
+    change_paths(bare, checkout, paths, message, |path| {
+        let mut rm = vec!["rm", "-r", "--quiet", "--ignore-unmatch", "--"];
+        rm.push(path);
+        git(Some(checkout), &rm).map(drop)
+    })
+}
+
+/// Puts `paths` back as commit `from` had them, in one commit on `main`, as
+/// [`remove_paths`] takes them out.
+pub fn restore_paths(
+    bare: &Path,
+    checkout: &Path,
+    from: &str,
+    paths: &[String],
+    message: &str,
+) -> Result<Option<String>, RepoError> {
+    change_paths(bare, checkout, paths, message, |path| {
+        git(Some(checkout), &["checkout", "--quiet", from, "--", path]).map(drop)
+    })
+}
+
+fn change_paths(
+    bare: &Path,
+    checkout: &Path,
+    paths: &[String],
+    message: &str,
+    change: impl Fn(&str) -> Result<(), RepoError>,
+) -> Result<Option<String>, RepoError> {
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    update_checkout(bare, checkout)?;
+    let scoped = |args: &[&str]| {
+        let mut all = args.to_vec();
+        all.push("--");
+        all.extend(paths.iter().map(String::as_str));
+        git(Some(checkout), &all)
+    };
+    if let Some(line) = scoped(&["status", "--porcelain"])?.lines().next() {
+        return Err(RepoError::Uncommitted(
+            line.get(3..).unwrap_or(line).to_string(),
+        ));
+    }
+    for path in paths {
+        change(path)?;
+    }
+    // Commit what is staged under the paths, by the files it touches: a
+    // path that is gone from both sides would not match.
+    let staged = scoped(&["diff", "--cached", "--name-only", "--no-renames"])?;
+    if staged.is_empty() {
+        return Ok(None);
+    }
+    let mut rest = vec!["--"];
+    rest.extend(staged.lines());
+    commit(checkout, message, &rest)?;
+    let sha = git(Some(checkout), &["rev-parse", "HEAD"])?;
+    git(Some(checkout), &["push", "--quiet", "origin", "HEAD:main"])?;
+    Ok(Some(sha))
+}
+
 /// Whether `git lfs` runs on this machine.
 pub fn lfs_available() -> bool {
     static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();

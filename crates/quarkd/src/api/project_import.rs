@@ -65,6 +65,11 @@ pub struct ImportQuery {
     /// move here was undone) takes the bundle's state and runs again.
     #[serde(default)]
     pub moved: bool,
+    /// Set by a split where the Project lives: repos in local folders work
+    /// for the teams too.
+    #[serde(skip)]
+    #[param(ignore)]
+    pub in_place: bool,
 }
 
 impl From<ImportError> for ApiError {
@@ -379,7 +384,7 @@ async fn set_parents(
 /// The id target `t` becomes: the source Project's for a one-target bundle
 /// (the Project moves), its own in a group, a new one for each target of a
 /// split.
-fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
+pub(super) fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
     if let Some(id) = &t.project_id {
         id.clone()
     } else if m.targets.len() == 1 {
@@ -477,7 +482,7 @@ async fn target(
     let seeded = loaded.project_git().is_some();
     // Preflight: what this Quark needs before the Project can run here.
     let agent = if existing.is_none() {
-        let agent = preflight(state, t, loaded, &mut out.checks).await?;
+        let agent = preflight(state, t, loaded, q.in_place, &mut out.checks).await?;
         if let Some(block) = out.checks.iter().find(|c| c.level == CheckLevel::Block) {
             let why = block.message.clone();
             return Ok(fail(out, &why));
@@ -669,6 +674,7 @@ async fn preflight(
     state: &AppState,
     t: &BundleTarget,
     loaded: &Loaded,
+    in_place: bool,
     checks: &mut Vec<PreflightCheck>,
 ) -> Result<Option<AgentConfig>, ApiError> {
     let check = |level, code: &str, message: String| PreflightCheck {
@@ -678,7 +684,7 @@ async fn preflight(
         message,
     };
     for r in &loaded.project.repos {
-        if crate::project_export::local_path(&r.url).is_some() {
+        if !in_place && crate::project_export::local_path(&r.url).is_some() {
             checks.push(check(
                 CheckLevel::Block,
                 "repo_local",

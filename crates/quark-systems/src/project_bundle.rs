@@ -66,7 +66,7 @@ pub struct PreflightCheck {
     pub level: CheckLevel,
     /// What kind of finding: `repo_resolved`, `repo_local`,
     /// `memory_host_bound`, `workers_running`, `issue_in_work`,
-    /// `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or
+    /// `access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or
     /// `no_agent`.
     pub code: String,
     /// The target directory it is about, when it is about one.
@@ -88,7 +88,8 @@ pub enum CheckLevel {
 /// `issue` (in target `target`) depends on `depends_on`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct BundleLink {
-    /// The target directory holding `issue`.
+    /// The target directory holding `issue`; empty when it stays in the
+    /// Project, which only a split where it lives lists.
     pub target: String,
     pub issue: String,
     /// The target directory holding `depends_on`; absent when it stays in
@@ -158,12 +159,19 @@ pub struct SplitTarget {
 pub enum SplitState {
     /// Written, and still open to changes.
     Proposed,
+    /// Being applied, or stopped part way; apply it again to finish, or
+    /// undo it.
+    Applying,
+    /// The teams are made and the Project is their program office.
+    Applied,
 }
 
 impl SplitState {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Proposed => "proposed",
+            Self::Applying => "applying",
+            Self::Applied => "applied",
         }
     }
 }
@@ -181,6 +189,38 @@ pub struct ProjectSplit {
     /// Who changed it last: `coordinator`, or a person.
     pub updated_by: String,
     pub updated_at: String,
+    /// The teams it made, once it is being applied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<MovedTarget>,
+}
+
+/// `POST /v1/projects/{id}:split`: apply the plan.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ApplySplit {
+    /// The plan's revision, as reviewed.
+    pub revision: i64,
+    /// Seconds each team may take to be set up; default 120.
+    #[serde(default)]
+    pub wait_secs: Option<u64>,
+}
+
+/// `POST /v1/projects/{id}:unsplit`: undo an applied split.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+pub struct UndoSplit {
+    /// Undo it although teams have done work since, which stays in the
+    /// archived teams.
+    #[serde(default)]
+    pub discard_work: bool,
+}
+
+/// What applying a split did.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitReport {
+    /// `applied`, or `applying` while a team is still being set up (apply
+    /// again to finish).
+    pub split: ProjectSplit,
+    /// How each team was made.
+    pub import: ProjectImportReport,
 }
 
 /// `PUT /v1/projects/{id}/split`: write the plan, or change it.

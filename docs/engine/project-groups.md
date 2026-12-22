@@ -50,7 +50,23 @@ runs on, then move the group if you want to
   request is not landed, cannot change Projects (`issue_in_work`, blocking).
 - Refused with 400: a team (split its office), an archived Project, and one
   whose issues live in another tracker.
-- Nothing is applied yet: this is the plan and its preview.
+- `POST /v1/projects/{id}:split` with the reviewed `revision` applies it.
+  The teams are made from a bundle, as a move makes them, and become teams
+  of the Project. Then the Project gives up what they took: open issues are
+  closed as "Moved to <team>" (never deleted, so references hold), memories
+  forgotten and library files removed in one commit. Dependencies between
+  Projects become links, and links from other Projects follow the issue.
+- A team not set up in time leaves the split `applying`; apply again to
+  finish it. The bundle waits in `<home>/splits/` until then, and
+  `start_task` refuses an issue that is on its way to a team.
+- `POST /v1/projects/{id}:unsplit` undoes it: the teams are archived and
+  what they took is back as it was. Work in a team since stops the undo
+  (`work_since`) unless `discard_work` is set; that work stays in the
+  archived team.
+- `DELETE .../split` on an applied split forgets how to undo it, so the
+  office can plan another.
+- A team does not get the Project's secrets or cloud account
+  (`access_stays`, a warning).
 
 ## Coordinator tools
 

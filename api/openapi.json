@@ -8789,7 +8789,7 @@
             }
           },
           "409": {
-            "description": "The plan changed since `revision`",
+            "description": "The plan changed since `revision`, or is applied (`already_split`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -8805,6 +8805,7 @@
           "projects"
         ],
         "summary": "Discard the plan to split the Project.",
+        "description": "For an applied split this keeps the teams and forgets how to undo it, so\na new plan can be written. One being applied stays.",
         "operationId": "discard_split",
         "parameters": [
           {
@@ -9492,6 +9493,78 @@
         }
       }
     },
+    "/v1/projects/{id}:split": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Apply the plan: make its teams, and make the Project their program\noffice.",
+        "description": "Each team gets what the plan gives it and becomes a team of this\nProject. Here, the issues it took are closed as moved, its memories\nforgotten and its library files removed; dependencies across Projects\nbecome links. Answers with state `applying` when a team is not set up in\ntime or this Quark could not make it; apply again to finish.",
+        "operationId": "apply_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SplitReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Project",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:unarchive": {
       "post": {
         "tags": [
@@ -9592,6 +9665,67 @@
           },
           "502": {
             "description": "The target's copy could not be archived; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:unsplit": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo an applied split, or one that stopped part way.",
+        "description": "The teams are archived, never deleted, and what they took is back in\nthis Project as it was. Work done in a team since stays there, so undoing\nis refused when there is any, unless `discard_work` is set. The plan\nstays, open to changes.",
+        "operationId": "undo_split",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UndoSplit"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectSplit"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_split`, `work_since`, `workers_running`, `moved` or `split_running`",
             "content": {
               "application/json": {
                 "schema": {
@@ -13278,6 +13412,29 @@
           }
         }
       },
+      "ApplySplit": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:split`: apply the plan.",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The plan's revision, as reviewed."
+          },
+          "wait_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Seconds each team may take to be set up; default 120.",
+            "minimum": 0
+          }
+        }
+      },
       "Artifact": {
         "type": "object",
         "description": "An artifact in a Project's library, at its current version.",
@@ -14020,7 +14177,7 @@
           },
           "target": {
             "type": "string",
-            "description": "The target directory holding `issue`."
+            "description": "The target directory holding `issue`; empty when it stays in the\nProject, which only a split where it lives lists."
           }
         }
       },
@@ -20564,7 +20721,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`."
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`."
           },
           "level": {
             "$ref": "#/components/schemas/CheckLevel"
@@ -21409,6 +21566,13 @@
           },
           "state": {
             "$ref": "#/components/schemas/SplitState"
+          },
+          "teams": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MovedTarget"
+            },
+            "description": "The teams it made, once it is being applied."
           },
           "updated_at": {
             "type": "string"
@@ -23322,6 +23486,24 @@
           }
         }
       },
+      "SplitReport": {
+        "type": "object",
+        "description": "What applying a split did.",
+        "required": [
+          "split",
+          "import"
+        ],
+        "properties": {
+          "import": {
+            "$ref": "#/components/schemas/ProjectImportReport",
+            "description": "How each team was made."
+          },
+          "split": {
+            "$ref": "#/components/schemas/ProjectSplit",
+            "description": "`applied`, or `applying` while a team is still being set up (apply\nagain to finish)."
+          }
+        }
+      },
       "SplitSpec": {
         "type": "object",
         "description": "How to split a Project into several (quark#614): what each new Project\ntakes. Each issue, memory, decision and artifact goes to at most one\ntarget. What no target takes stays in the source Project, unless a\ntarget has `rest` set and takes it.",
@@ -23348,7 +23530,9 @@
         "type": "string",
         "description": "Where a split plan stands.",
         "enum": [
-          "proposed"
+          "proposed",
+          "applying",
+          "applied"
         ]
       },
       "SplitTarget": {
@@ -24927,6 +25111,16 @@
           },
           "reason": {
             "type": "string"
+          }
+        }
+      },
+      "UndoSplit": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:unsplit`: undo an applied split.",
+        "properties": {
+          "discard_work": {
+            "type": "boolean",
+            "description": "Undo it although teams have done work since, which stays in the\narchived teams."
           }
         }
       },

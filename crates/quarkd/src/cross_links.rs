@@ -25,7 +25,7 @@ use crate::store::{LinkKey, Store};
 pub const INTERVAL: Duration = Duration::from_secs(30);
 
 /// The dependency type a cross-Project link records.
-const KIND: &str = "blocks";
+pub const KIND: &str = "blocks";
 
 /// Whether `r` names an issue in another Project (`<project>:<issue>`).
 pub fn is_cross(r: &str) -> bool {
@@ -156,6 +156,35 @@ pub async fn unlink(issues: &Issues, store: &Store, key: &LinkKey) -> Result<boo
         issues.resolve_gate(&link.project_id, gate).await?;
     }
     store.remove_project_link(key).map_err(failed)
+}
+
+/// Moves the link `from` to `to`, when its issues went to other Projects:
+/// its gate is resolved and [`reconcile`] makes the new one. A link that
+/// would now be inside one Project is dropped.
+pub async fn repoint(
+    issues: &Issues,
+    store: &Store,
+    from: &ProjectLink,
+    to: &LinkKey,
+) -> Result<(), IssueError> {
+    let failed = |e: crate::store::StoreError| IssueError::Failed(e.to_string());
+    if to.project_id != to.depends_on_project {
+        // The new link first, so the dependency is never lost.
+        let new = store
+            .add_project_link(
+                &to.project_id,
+                &to.issue_id,
+                &to.depends_on_project,
+                &to.depends_on_issue,
+                &from.kind,
+            )
+            .map_err(failed)?;
+        if new && from.resolved_at.is_some() {
+            store.resolve_project_link(to).map_err(failed)?;
+        }
+    }
+    unlink(issues, store, &LinkKey::from(from)).await?;
+    Ok(())
 }
 
 /// Holds the issue of each open link that has no gate yet, resolves every
