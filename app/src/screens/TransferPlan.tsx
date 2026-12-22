@@ -1,7 +1,7 @@
 // The plan to hand work to another project, or to merge this one into it (quark#614): what goes,
 // what is in the way and what changes for it. Only this screen applies the plan. Then it shows how
 // it went, and Undo.
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, type Project } from "../api";
 import type { SplitItem } from "../api/splits";
 import type { ProjectTransfer, TransferPreview, TransferSpec } from "../api/transfers";
@@ -90,9 +90,18 @@ function Review({ project, plan: latest, to, failed, onPlan, onApply }: {
   const [saving, setSaving] = useState(false);
   const [discarding, setDiscarding] = useState(false);
 
+  // An answer for a plan that has changed since is dropped: the newer plan has its own on the way.
+  const current = useRef(latest);
+  current.current = latest;
   const load = useCallback(async () => {
-    try { const next = await api.transferPreview(pid); setView({ plan: latest, preview: next }); setUnfit(null); }
-    catch (e) { setView(null); setUnfit(errText(e)); }
+    try {
+      const next = await api.transferPreview(pid);
+      if (current.current !== latest) return;
+      setView({ plan: latest, preview: next }); setUnfit(null);
+    } catch (e) {
+      if (current.current !== latest) return;
+      setView(null); setUnfit(errText(e));
+    }
     setSaving(false);
   }, [pid, latest]);
   useEffect(() => { void load(); }, [load]);

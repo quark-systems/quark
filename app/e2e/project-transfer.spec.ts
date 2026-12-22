@@ -18,7 +18,7 @@ async function quark(page: Page) {
     { kind: "artifact", id: "art_1", title: "Lake design" },
     { kind: "decision", id: "dec_3", title: "D-3 Which table format do we use?", closed: true },
   ];
-  const s = { plans: {} as Record<string, any>, saved: [] as any[], undone: [] as string[], asked: [] as string[], stale: false };
+  const s = { plans: {} as Record<string, any>, saved: [] as any[], undone: [] as string[], asked: [] as string[], stale: false, hold: null as Promise<void> | null };
   const preview = (t: any) => {
     const takes = (i: any) => t.spec.merge || (i.kind === "issue" ? t.spec.issues?.includes(i.id) || i.labels?.some((l: string) => t.spec.labels?.includes(l))
       : i.kind === "memory" ? t.spec.memories?.includes(i.id) : i.kind === "artifact" ? t.spec.artifacts?.includes(i.id) : t.spec.decisions?.includes(i.id));
@@ -59,7 +59,7 @@ async function quark(page: Page) {
     }
     if (m[2] === "/transfer" && method === "DELETE") { delete s.plans[p.id]; return r.fulfill({ status: 204, headers: { "access-control-allow-origin": "*" } }); }
     if (m[2] === "/transfer") return plan ? json(plan) : json({ error: { code: "not_found", message: "no plan" } }, 404);
-    if (m[2] === "/transfer/preview") return json(preview(plan));
+    if (m[2] === "/transfer/preview") { const answer = preview(plan), hold = s.hold; s.hold = null; await hold; return json(answer); }
     if (m[2] === ":transfer") {
       s.plans[p.id] = { ...plan, state: "applying", running: true };
       await new Promise((done) => setTimeout(done, 1000));
@@ -138,6 +138,24 @@ test("a plan someone changed since is shown again, and can be discarded", async 
   await page.getByTestId("transfer-discard").click();
   await page.getByTestId("discard-transfer-action").click();
   await expect(page.getByTestId("no-transfer")).toBeVisible();
+});
+
+test("a slow answer for an older plan does not replace a newer one", async ({ page }) => {
+  const s = await quark(page);
+  let answer = () => {};
+  s.hold = new Promise<void>((done) => { answer = done; });
+  s.plans.prj_t = written;
+  const first = page.waitForRequest((r) => r.url().endsWith("/transfer/preview") && r.method() === "GET");
+  await page.goto(`/?daemon=${HERE}#/p/prj_t/transfer`);
+  const held = await first;
+  await expect.poll(() => s.hold === null).toBe(true); // answered with the older plan, and held
+  s.plans.prj_t = { ...written, revision: 2, spec: { to: "prj_h", issues: ["t-60"] } };
+  await expect(page.getByTestId("transfer-item")).toHaveCount(1);
+  answer();
+  await (await held.response())!.finished();
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 200)));
+  await expect(page.getByTestId("transfer-item")).toHaveCount(1);
+  await expect(page.getByRole("button", { name: "Hand over 1 thing" })).toBeEnabled();
 });
 
 test("a team is renamed from its program office, then dropped by merging it back", async ({ page }) => {

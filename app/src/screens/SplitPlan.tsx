@@ -95,9 +95,18 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
   const [saving, setSaving] = useState(false);
   const [discarding, setDiscarding] = useState(false);
 
+  // An answer for a plan that has changed since is dropped: the newer plan has its own on the way.
+  const current = useRef(latest);
+  current.current = latest;
   const load = useCallback(async () => {
-    try { const next = await api.splitPreview(pid); setView({ split: latest, preview: next }); setUnfit(null); }
-    catch (e) { setView(null); setUnfit(errText(e)); }
+    try {
+      const next = await api.splitPreview(pid);
+      if (current.current !== latest) return;
+      setView({ split: latest, preview: next }); setUnfit(null);
+    } catch (e) {
+      if (current.current !== latest) return;
+      setView(null); setUnfit(errText(e));
+    }
     setSaving(false);
   }, [pid, latest]);
   useEffect(() => { void load(); }, [load]);
