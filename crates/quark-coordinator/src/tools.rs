@@ -1254,7 +1254,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "split_plan",
-            description: "The plan to split this Project into teams, when there is one: what each team takes, what stays, the dependencies that become links between Projects, and what stands in the way. The user can change the plan too, so read it before you revise it.",
+            description: "The plan to split this Project into teams, when there is one: what each team takes, what stays, the dependencies that become links between Projects, what stands in the way, and the whole plan as `propose_split` takes it. The user can change the plan too, so read it before you revise it.",
             input_schema: object(json!({}), &[]),
         },
         ToolSpec {

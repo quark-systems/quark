@@ -621,8 +621,6 @@ fn team_of(store: &Store, pid: &str, team: &str) -> crate::store::Result<quark_s
         })
 }
 
-/// What `group` shows: the parent and the teams beside this Project, or
-/// the teams under it, with the parent's open decisions and library.
 fn split_target(t: &quark_coordinator::tools::PlannedTeam) -> quark_systems::SplitTarget {
     quark_systems::SplitTarget {
         name: t.name.trim().to_string(),
@@ -637,6 +635,23 @@ fn split_target(t: &quark_coordinator::tools::PlannedTeam) -> quark_systems::Spl
     }
 }
 
+/// The team as `propose_split` takes it, so a plan can be read, changed and
+/// written back whole.
+fn planned_team(t: &quark_systems::SplitTarget) -> quark_coordinator::tools::PlannedTeam {
+    quark_coordinator::tools::PlannedTeam {
+        name: t.name.clone(),
+        goal: t.goal.clone(),
+        repos: t.repos.clone(),
+        issues: t.issues.clone(),
+        labels: t.labels.clone(),
+        memories: t.memories.clone(),
+        artifacts: t.artifacts.clone(),
+        instructions: t.instructions.clone(),
+    }
+}
+
+/// What `group` shows: the parent and the teams beside this Project, or
+/// the teams under it, with the parent's open decisions and library.
 fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
     let me = store.get_project(pid)?;
     let line = |p: &quark_systems::Project| match &p.goal {
@@ -1536,7 +1551,14 @@ impl Hands for EngineHands {
                     return Ok(done);
                 }
                 let preview = self.preview_split(&project, &split.spec).await?;
-                Ok(crate::split_brief::text(&split, &preview))
+                let teams: Vec<_> = split.spec.targets.iter().map(planned_team).collect();
+                let teams = serde_json::to_string(&teams)
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                Ok(format!(
+                    "{}\n\nThe whole plan, as `propose_split` takes it. To revise it, send all of `teams` with your changes and revision {}; what you leave out is dropped:\n{teams}",
+                    crate::split_brief::text(&split, &preview),
+                    split.revision
+                ))
             }
             ToolCall::ProposeSplit { teams, revision } => {
                 let spec = quark_systems::SplitSpec {
@@ -1953,20 +1975,38 @@ mod tests {
         assert!(said.contains("revision 1"), "{said}");
         assert!(said.contains("Only the user can apply"), "{said}");
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
-        assert_eq!(read, said);
+        assert!(read.starts_with(&said), "{read}");
+        // A person's change comes back whole, ready to revise.
+        let spec: quark_systems::SplitSpec = serde_json::from_value(serde_json::json!({
+            "targets": [
+                {"name": "Engine", "goal": "Serve reads.", "labels": ["engine"], "repos": [],
+                 "instructions": "Keep it fast."},
+                {"name": "Lake"}
+            ]
+        }))
+        .unwrap();
+        store
+            .save_project_split(p.as_str(), 1, &spec, "Dana")
+            .unwrap();
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        let teams: serde_json::Value = serde_json::from_str(read.lines().last().unwrap()).unwrap();
+        let again = serde_json::json!({"revision": 2, "teams": teams});
+        run("propose_split", again).await.unwrap();
+        let kept = store.project_split(p.as_str()).unwrap().unwrap();
+        assert_eq!((kept.revision, kept.spec), (3, spec));
         // Naming what is not there, and writing over a plan unread.
         let bad =
-            serde_json::json!({"revision": 1, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
+            serde_json::json!({"revision": 3, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
         let err = run("propose_split", bad).await.unwrap_err();
         assert!(err.to_string().contains("x-1"), "{err}");
         let err = run("propose_split", plan).await.unwrap_err();
         assert!(err.to_string().contains("read it again"), "{err}");
 
         store
-            .start_split(p.as_str(), 1, &Default::default())
+            .start_split(p.as_str(), 3, &Default::default())
             .unwrap();
         store.finish_split(p.as_str()).unwrap();
-        let edit = serde_json::json!({"revision": 1, "teams": [{"name": "Lake"}]});
+        let edit = serde_json::json!({"revision": 3, "teams": [{"name": "Lake"}]});
         assert!(run("propose_split", edit).await.is_err());
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
         assert!(read.contains("was split"), "{read}");
