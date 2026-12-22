@@ -201,9 +201,13 @@ const RULES: &[Rule] = &[
     rule(POST, "/v1/projects/{id}:move", Action::Steer),
     rule(POST, "/v1/projects/{id}:unmove", Action::Steer),
     rule(POST, "/v1/projects/{id}:return", Action::Steer),
+    rule(POST, "/v1/projects/{id}:split", Action::Steer),
+    rule(POST, "/v1/projects/{id}:unsplit", Action::Steer),
     rule(POST, "/v1/projects/{id}:archive", Action::Steer),
     rule(POST, "/v1/projects/{id}:unarchive", Action::Steer),
     rule(W, "/v1/projects/{id}/parent", Action::Steer),
+    // The plan to split a Project; changes nothing until a person applies it.
+    rule(W, "/v1/projects/{id}/split", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.

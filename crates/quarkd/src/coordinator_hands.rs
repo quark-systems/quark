@@ -1264,6 +1264,19 @@ impl Hands for EngineHands {
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
                 };
+                if let Some(issue) = issue {
+                    let (store, pid, i) =
+                        (self.store.clone(), ws.project_id.clone(), issue.clone());
+                    blocking_refused(format!("there is no issue {issue}"), move || {
+                        match store.issue_leaving(&pid, &i)? {
+                            Some(team) => Err(StoreError::Conflict(format!(
+                                "{i} is moving to the team {team} in the split under way; its coordinator starts the work."
+                            ))),
+                            None => Ok(()),
+                        }
+                    })
+                    .await?;
+                }
                 let start = match self.engine.start_task(&ws, &task).await {
                     Ok(s) => s,
                     Err(e) => {

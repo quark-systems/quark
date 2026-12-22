@@ -701,6 +701,7 @@ async fn bring_back(
         dry_run: false,
         wait_secs: Some(wait),
         moved: false,
+        ..Default::default()
     };
     let import = super::project_import::import_bundle(
         state,
@@ -774,7 +775,7 @@ fn imported(r: &ProjectImportReport, expected: usize) -> bool {
 
 /// A worker still at work: it must reach review or be cancelled before
 /// its Project moves.
-fn at_work(t: &Task) -> bool {
+pub(super) fn at_work(t: &Task) -> bool {
     matches!(
         t.state,
         TaskState::Queued
@@ -785,7 +786,7 @@ fn at_work(t: &Task) -> bool {
     )
 }
 
-fn workers_running(busy: &[String]) -> ApiError {
+pub(super) fn workers_running(busy: &[String]) -> ApiError {
     ApiError::new(
         StatusCode::CONFLICT,
         "workers_running",

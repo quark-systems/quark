@@ -1732,3 +1732,424 @@ async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
         assert!(p.archived_at.is_some(), "{} is still live there", p.name);
     }
 }
+
+#[tokio::test]
+async fn a_split_plan_is_refused_where_it_cannot_work() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/split");
+    let (status, _) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refused = |spec: Value, why: &'static str| {
+        let (app, uri) = (h.app.clone(), uri.clone());
+        async move {
+            let (status, body) = call(&app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.to_string().contains(why), "{body}");
+        }
+    };
+    refused(json!({"targets": []}), "at least one").await;
+    refused(
+        json!({"targets": [{"name": "Lake", "rest": true}]}),
+        "keeps the rest",
+    )
+    .await;
+    refused(
+        json!({"targets": [{"name": "Lake", "decisions": ["d-1"]}]}),
+        "decisions and memory proposals stay",
+    )
+    .await;
+    refused(
+        json!({"targets": [{"name": "Lake", "repos": ["nope"]}]}),
+        "no repo",
+    )
+    .await;
+    let office = ready_project(&h).await;
+    h.store.set_project_parent(&pid, Some(&office)).unwrap();
+    refused(json!({"targets": [{"name": "Lake"}]}), "is a team already").await;
+}
+
+#[tokio::test]
+async fn a_split_plan_is_shared_and_previewed_where_the_project_lives() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    beads_ready(&h, &pid).await;
+    let dir = quarkd::beads::dir_of(h.home.path(), &pid);
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new(bd())
+            .args(args)
+            .current_dir(&dir)
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let engine = run(&[
+        "create",
+        "Ship the engine",
+        "--labels",
+        "engine",
+        "--silent",
+    ]);
+    let stays = run(&["create", "Plan the quarter", "--silent"]);
+    let later = run(&["create", "Review the quarter", "--silent"]);
+    run(&["dep", "add", &engine, &stays]);
+    run(&["dep", "add", &later, &engine]);
+    // About this machine, which the team stays on.
+    run(&["remember", "--key", "cache", "--", "The cache is in ~/lake"]);
+
+    let uri = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [
+        {"name": "Engine", "labels": ["engine"], "memories": ["cache"]}
+    ]});
+    let (status, saved) = call(&h.app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["revision"], 1, "{saved}");
+    assert_eq!(saved["state"], "proposed", "{saved}");
+
+    let preview = format!("{uri}/preview");
+    let (status, m) = call(&h.app, "GET", &preview, None).await;
+    assert_eq!(status, StatusCode::OK, "{m}");
+    assert_eq!(m["targets"][0]["counts"]["issues"], 1, "{m}");
+    assert_eq!(m["targets"][0]["counts"]["memories"], 1, "{m}");
+    assert_eq!(m["left_behind"]["issues"], 2, "{m}");
+    // Dependencies cut both ways: Engine's on the office, the office's on it.
+    let links = m["links"].as_array().unwrap();
+    let cut = |issue: &String, on: &String| {
+        links
+            .iter()
+            .find(|l| l["issue"] == issue.as_str() && l["depends_on"] == on.as_str())
+            .unwrap_or_else(|| panic!("no {issue} -> {on} in {m}"))
+    };
+    assert_eq!(links.len(), 2, "{m}");
+    assert_eq!(
+        cut(&engine, &stays)["depends_on_target"],
+        Value::Null,
+        "{m}"
+    );
+    assert_eq!(cut(&later, &engine)["target"], "", "{m}");
+    assert_eq!(cut(&later, &engine)["depends_on_target"], "engine", "{m}");
+    assert!(m.get("checks").is_none(), "{m}");
+
+    // A worker on an issue holds it here.
+    h.store.link_task_issue(&pid, "fm-1", &engine).unwrap();
+    let (_, m) = call(&h.app, "GET", &preview, None).await;
+    assert_eq!(m["checks"][0]["code"], "issue_in_work", "{m}");
+    assert_eq!(m["checks"][0]["level"], "block", "{m}");
+
+    // An edit against the plan as it was is refused; one against the plan
+    // as it is goes through.
+    let (status, _) = call(&h.app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let spec = json!({"targets": [{"name": "Engine", "issues": [engine]}]});
+    let edit = json!({"spec": spec, "revision": 1});
+    let (status, saved) = call(&h.app, "PUT", &uri, Some(edit)).await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (_, read) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(read, saved);
+
+    let (status, _) = raw(&h.app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn a_project_splits_where_it_lives_and_the_split_can_be_undone() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let (pid, solo) = tokio::join!(ready_project(&h), ready_named(&h, "Selah"));
+    let design = add_artifact(&h.app, &pid, "design.md").await;
+    let plan = add_artifact(&h.app, &pid, "plan.md").await;
+    beads_ready(&h, &pid).await;
+    beads_ready(&h, &solo).await;
+    let run_in = |p: &str, args: &[&str]| {
+        let out = std::process::Command::new(bd())
+            .args(args)
+            .current_dir(quarkd::beads::dir_of(h.home.path(), p))
+            .env("BD_NON_INTERACTIVE", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let run = |args: &[&str]| run_in(&pid, args);
+    // Engine takes an epic and its child, Lake an issue that waits for the
+    // child; one that stays waits for the child too, and so does another
+    // Project's.
+    let epic = run(&[
+        "create", "Engine", "--type", "epic", "-l", "engine", "--silent",
+    ]);
+    let api = run(&[
+        "create",
+        "Ship the API",
+        "--parent",
+        &epic,
+        "-l",
+        "engine",
+        "--silent",
+    ]);
+    let lake = run(&["create", "Write through it", "-l", "lake", "--silent"]);
+    let stays = run(&["create", "Announce it", "--silent"]);
+    let done = run(&["create", "Pick a name", "-l", "engine", "--silent"]);
+    run(&["close", &done]);
+    run(&["update", &lake, "--status", "in_progress"]);
+    run(&["dep", "add", &lake, &api]);
+    run(&["dep", "add", &stays, &api]);
+    run(&[
+        "remember",
+        "--key",
+        "engine-port",
+        "--",
+        "It is on localhost",
+    ]);
+    run(&["remember", "--key", "tone", "--", "Write plainly"]);
+    let other = run_in(&solo, &["create", "Use the API", "--silent"]);
+    let (status, l) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{solo}/links"),
+        Some(json!({"issue_id": other, "depends_on_project": pid, "depends_on_issue": api})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{l}");
+
+    // The issues that are not gates, by id: status and whether it is ready.
+    let board = |p: String| {
+        let app = h.app.clone();
+        async move {
+            let (_, list) = call(&app, "GET", &format!("/v1/projects/{p}/issues"), None).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["issue_type"] != "gate")
+                .map(|i| {
+                    (
+                        i["id"].as_str().unwrap().to_string(),
+                        (
+                            i["status"].as_str().unwrap().to_string(),
+                            i["ready"] == true,
+                        ),
+                    )
+                })
+                .collect::<BTreeMap<_, _>>()
+        }
+    };
+    let library = |p: String| {
+        let app = h.app.clone();
+        async move {
+            let (_, l) = call(&app, "GET", &format!("/v1/projects/{p}/artifacts"), None).await;
+            let l = l.as_array().or(l["artifacts"].as_array()).unwrap().clone();
+            l.iter()
+                .map(|a| a["id"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    let before = board(pid.clone()).await;
+
+    let uri = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [
+        {"name": "Engine", "labels": ["engine"], "memories": ["engine-port"], "artifacts": [design]},
+        {"name": "Lake", "issues": [lake], "instructions": "# Lake\n"}
+    ]});
+    let (status, body) = call(&h.app, "PUT", &uri, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let split = format!("/v1/projects/{pid}:split");
+    let undo = format!("/v1/projects/{pid}:unsplit");
+    let (status, _) = call(&h.app, "POST", &undo, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call(&h.app, "POST", &split, Some(json!({"revision": 9}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let (status, r) = call(&h.app, "POST", &split, Some(json!({"revision": 1}))).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applied", "{r}");
+    let team = |r: &Value, i: usize| {
+        r["split"]["teams"][i]["project_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    let (engine, lakes) = (team(&r, 0), team(&r, 1));
+    for t in [&engine, &lakes] {
+        let p = h.store.get_project(t).unwrap();
+        assert_eq!(p.parent_id.as_deref(), Some(pid.as_str()));
+    }
+
+    // Each issue is open in one Project, and waits as it did before.
+    let office = board(pid.clone()).await;
+    for i in [&epic, &api, &lake] {
+        assert_eq!(office[i].0, "closed", "{office:?}");
+    }
+    assert_eq!(office[&stays], ("open".to_string(), false));
+    let shown = run(&["show", &api, "--json"]);
+    assert!(shown.contains("Moved to Engine"), "{shown}");
+    let there = board(engine.clone()).await;
+    assert_eq!(there.len(), 3, "{there:?}");
+    assert_eq!(there[&api], ("open".to_string(), true), "{there:?}");
+    let there = board(lakes.clone()).await;
+    assert_eq!(there[&lake], ("in_progress".to_string(), false));
+    assert_eq!(
+        board(solo.clone()).await[&other],
+        ("open".to_string(), false)
+    );
+    let mut waits: Vec<_> = h
+        .store
+        .list_project_links(&engine)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.kind == "blocks")
+        .map(|l| {
+            (
+                l.project_id,
+                l.issue_id,
+                l.depends_on_issue,
+                l.gate_id.is_some(),
+            )
+        })
+        .collect();
+    waits.sort();
+    let mut want = vec![
+        (pid.clone(), stays.clone(), api.clone(), true),
+        (lakes.clone(), lake.clone(), api.clone(), true),
+        (solo.clone(), other.clone(), api.clone(), true),
+    ];
+    want.sort();
+    assert_eq!(waits, want);
+    // So do its memories and library files.
+    assert!(!run(&["memories", "--json"]).contains("engine-port"));
+    assert!(run(&["memories", "--json"]).contains("tone"));
+    assert!(run_in(&engine, &["memories", "--json"]).contains("engine-port"));
+    assert_eq!(library(pid.clone()).await, vec![plan.clone()]);
+    assert_eq!(library(engine.clone()).await, vec![design.clone()]);
+    let bare = h
+        .store
+        .get_project(&pid)
+        .unwrap()
+        .project_repo_path
+        .unwrap();
+    let files = || {
+        git_out(
+            bare.as_ref(),
+            &["ls-tree", "-r", "--name-only", "main", "library/"],
+        )
+    };
+    assert!(!files().contains("design"), "{}", files());
+
+    // It is applied once, and its plan is closed to edits.
+    let (status, _) = call(&h.app, "POST", &split, Some(json!({"revision": 1}))).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let edit = json!({"spec": spec, "revision": 1});
+    let (status, _) = call(&h.app, "PUT", &uri, Some(edit)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // Work in a team since stops the undo until it is let go.
+    run_in(&engine, &["create", "Version the API", "--silent"]);
+    let (status, body) = call(&h.app, "POST", &undo, Some(json!({}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("work_since"), "{body}");
+    assert!(body.to_string().contains("1 issues"), "{body}");
+    let (status, body) = call(&h.app, "POST", &undo, Some(json!({"discard_work": true}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "proposed", "{body}");
+    assert_eq!(body["revision"], 2, "{body}");
+    assert_eq!(board(pid.clone()).await, before);
+    assert!(run(&["memories", "--json"]).contains("engine-port"));
+    let mut back = library(pid.clone()).await;
+    back.sort();
+    let mut both = vec![design.clone(), plan.clone()];
+    both.sort();
+    assert_eq!(back, both);
+    assert!(files().contains("design"), "{}", files());
+    for t in [&engine, &lakes] {
+        let p = h.store.get_project(t).unwrap();
+        assert!(p.archived_at.is_some() && p.parent_id.is_none(), "{p:?}");
+    }
+    // The other Project waits for this one's issue again.
+    let links = h.store.list_project_links(&solo).unwrap();
+    assert_eq!(links.len(), 1, "{links:?}");
+    assert_eq!(links[0].depends_on_project, pid);
+    assert_eq!(
+        board(solo.clone()).await[&other],
+        ("open".to_string(), false)
+    );
+
+    // Applied again, it makes new teams.
+    let (status, r) = call(&h.app, "POST", &split, Some(json!({"revision": 2}))).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applied", "{r}");
+    assert_ne!(team(&r, 0), engine);
+    assert_eq!(library(team(&r, 0)).await, vec![design]);
+}
+
+#[tokio::test]
+async fn a_split_that_stops_part_way_goes_on() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    beads_ready(&h, &pid).await;
+    let uri = format!("/v1/projects/{pid}/issues");
+    let new = json!({"title": "Ship the engine", "labels": ["engine"]});
+    let (status, i) = call(&h.app, "POST", &uri, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{i}");
+    let issue = i["id"].as_str().unwrap().to_string();
+    let plan = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [{"name": "Engine", "labels": ["engine"]}]});
+    let (status, body) = call(&h.app, "PUT", &plan, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The team is not set up in no time, so the Project keeps everything.
+    let split = format!("/v1/projects/{pid}:split");
+    let go = |wait: u64| {
+        let body = json!({"revision": 1, "wait_secs": wait});
+        call(&h.app, "POST", &split, Some(body))
+    };
+    let (status, r) = go(0).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applying", "{r}");
+    let team = r["split"]["teams"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = |i: String| {
+        let (app, uri) = (h.app.clone(), format!("{uri}/{i}"));
+        async move { call(&app, "GET", &uri, None).await.1["status"].clone() }
+    };
+    assert_eq!(state(issue.clone()).await, "open");
+    assert_eq!(
+        h.store.issue_leaving(&pid, &issue).unwrap().as_deref(),
+        Some("Engine")
+    );
+    let (status, _) = raw(&h.app, "DELETE", &plan, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Applying it again finishes the same team.
+    let (status, r) = go(120).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applied", "{r}");
+    assert_eq!(r["split"]["teams"][0]["project_id"], team.as_str(), "{r}");
+    assert_eq!(state(issue.clone()).await, "closed");
+    let there = format!("/v1/projects/{team}/issues/{issue}");
+    let (_, moved) = call(&h.app, "GET", &there, None).await;
+    assert_eq!(moved["status"], "open", "{moved}");
+    assert_eq!(h.store.issue_leaving(&pid, &issue).unwrap(), None);
+}

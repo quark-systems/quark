@@ -233,6 +233,83 @@ pub async fn export_split(
     spec: &SplitSpec,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
+    split_into(src, project, spec, root, Make::Bundle).await
+}
+
+/// Writes the teams a split makes where the Project lives into `root`, an
+/// empty directory. The Project stays as their program office, so no target
+/// takes the rest; repos in local folders and memories about this machine
+/// go to the teams as they are.
+pub async fn export_teams(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+) -> Result<BundleManifest, ExportError> {
+    check_teams(src.store, project, spec)?;
+    split_into(src, project, spec, root, Make::Teams).await
+}
+
+/// The manifest [`export_teams`] would write, without copying the Project
+/// repo or its LFS objects for each team: no target has a head or hashes.
+pub async fn preview_teams(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+) -> Result<BundleManifest, ExportError> {
+    check_teams(src.store, project, spec)?;
+    let root = tempfile::tempdir().map_err(io(src.home))?;
+    split_into(src, project, spec, root.path(), Make::TeamsPreview).await
+}
+
+/// What [`split_into`] makes.
+#[derive(Clone, Copy, PartialEq)]
+enum Make {
+    /// Bundles for another Quark.
+    Bundle,
+    /// Teams where the Project lives, which stays as their program office.
+    Teams,
+    /// Only the manifest of those teams.
+    TeamsPreview,
+}
+
+/// Refuses what a split where the Project lives does not do.
+fn check_teams(store: &Store, project: &Project, spec: &SplitSpec) -> Result<(), ExportError> {
+    let refuse = |why: &str| Err(ExportError::Invalid(why.to_string()));
+    if project.parent_id.is_some() {
+        return refuse("this Project is a team already; split its program office instead");
+    }
+    if project.archived_at.is_some() {
+        return refuse("an archived Project cannot be split");
+    }
+    if !store.issue_tracking(&project.id)?.is_builtin() {
+        return refuse("a Project whose issues live in another tracker cannot be split yet");
+    }
+    if spec.parent.is_some() || spec.targets.iter().any(|t| t.rest) {
+        return refuse("the Project itself keeps the rest and becomes the program office; leave out `rest` and `parent`");
+    }
+    if let Some(t) = spec
+        .targets
+        .iter()
+        .find(|t| !t.decisions.is_empty() || !t.memory_proposals.is_empty())
+    {
+        return refuse(&format!(
+            "{}: decisions and memory proposals stay with the program office",
+            t.name
+        ));
+    }
+    Ok(())
+}
+
+async fn split_into(
+    src: &Sources<'_>,
+    project: &Project,
+    spec: &SplitSpec,
+    root: &Path,
+    make: Make,
+) -> Result<BundleManifest, ExportError> {
+    let in_place = make != Make::Bundle;
+    let preview = make == Make::TeamsPreview;
     let dirs = check_spec(project, spec)?;
     let bare = project
         .project_repo_path
@@ -297,6 +374,9 @@ pub async fn export_split(
     let mut checks = Vec::new();
     // A memory about this machine stays here unless a target names it.
     for (i, line) in memories.iter().enumerate() {
+        if in_place {
+            break;
+        }
         let Some(why) = host_bound(&line.raw) else {
             continue;
         };
@@ -322,7 +402,56 @@ pub async fn export_split(
             ),
         });
     }
-    let repos = resolve_repos(&project.repos, &mut checks);
+    let repos = if in_place {
+        project.repos.clone()
+    } else {
+        resolve_repos(&project.repos, &mut checks)
+    };
+    if in_place {
+        let secrets = src.store.project_secrets(&project.id)?.len();
+        let cloud = src.store.project_cloud_account(&project.id)?.is_some();
+        let kept = match (secrets, cloud) {
+            (0, false) => None,
+            (0, true) => Some("the cloud account".to_string()),
+            (n, false) => Some(format!("secrets ({n})")),
+            (n, true) => Some(format!("secrets ({n}) and the cloud account")),
+        };
+        if let Some(kept) = kept {
+            checks.push(PreflightCheck {
+                level: CheckLevel::Warn,
+                code: "access_stays".into(),
+                target: None,
+                message: format!(
+                    "{kept} set for this Project stay with it; set up what each team needs in its Settings"
+                ),
+            });
+        }
+        // The worker and its pull request stay in this Project, and so
+        // must the issue they are for.
+        for l in src.store.open_task_issues(&project.id)? {
+            let Some(ti) = issue_ids
+                .iter()
+                .position(|i| *i == l.issue_id)
+                .and_then(|i| issue_to[i])
+            else {
+                continue;
+            };
+            let at = match (&l.pull_request_url, &l.task_title) {
+                (Some(url), _) => format!("has a pull request open ({url})"),
+                (None, Some(title)) => format!("has a worker on it ({title})"),
+                (None, None) => "has a worker on it".into(),
+            };
+            checks.push(PreflightCheck {
+                level: CheckLevel::Block,
+                code: "issue_in_work".into(),
+                target: Some(dirs[ti].clone()),
+                message: format!(
+                    "{} {at}; finish or cancel it before {} takes the issue",
+                    l.issue_id, spec.targets[ti].name
+                ),
+            });
+        }
+    }
     let busy: Vec<String> = src
         .store
         .list_tasks(&project.id)?
@@ -339,7 +468,7 @@ pub async fn export_split(
         })
         .map(|t| t.title)
         .collect();
-    if !busy.is_empty() {
+    if !in_place && !busy.is_empty() {
         checks.push(PreflightCheck {
             level: CheckLevel::Warn,
             code: "workers_running".into(),
@@ -427,7 +556,12 @@ pub async fn export_split(
 
         // The Project repo, without the artifacts other targets take.
         let mut target_head = None;
-        if let (Some(b), Some(h)) = (bare, &head) {
+        if preview {
+            counts.artifacts = artifact_to.iter().filter(|to| **to == Some(ti)).count();
+            if let Some(b) = bare {
+                counts.lfs_objects = lfs_objects(b)?.len();
+            }
+        } else if let (Some(b), Some(h)) = (bare, &head) {
             let drop: Vec<&str> = library
                 .iter()
                 .zip(&artifact_to)
@@ -536,17 +670,49 @@ pub async fn export_split(
         targets.push(BundleTarget {
             name: settings.name,
             dir: dir.clone(),
-            project_id: None,
+            // Teams get their ids here: a bundle with one target would
+            // otherwise become the Project it was taken from.
+            project_id: (make == Make::Teams)
+                .then(|| format!("prj_{}", uuid::Uuid::now_v7().simple())),
             archived: false,
             project_repo_head: target_head,
             counts,
-            files: hash_tree(&target_root)?,
+            files: if preview {
+                BTreeMap::new()
+            } else {
+                hash_tree(&target_root)?
+            },
         });
+    }
+
+    if in_place {
+        // The Project stays, so what it keeps may wait for what went.
+        for (i, line) in issues.iter().enumerate() {
+            let deps = line.value.get("dependencies").and_then(|d| d.as_array());
+            for d in deps.into_iter().flatten() {
+                let on = d["depends_on_id"].as_str().unwrap_or_default();
+                if let (None, Some(Some(to))) = (issue_to[i], target_of_issue.get(on)) {
+                    links.push(BundleLink {
+                        target: String::new(),
+                        issue: issue_ids[i].clone(),
+                        depends_on_target: Some(dirs[*to].clone()),
+                        depends_on: on.to_string(),
+                        kind: d["type"].as_str().unwrap_or("blocks").to_string(),
+                        resolved: false,
+                    });
+                }
+            }
+        }
     }
 
     let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
     let manifest = BundleManifest {
-        format: BUNDLE_FORMAT.into(),
+        format: if make == Make::Teams {
+            GROUP_FORMAT
+        } else {
+            BUNDLE_FORMAT
+        }
+        .into(),
         exported_at: crate::now_rfc3339(),
         source: BundleSource {
             project_id: project.id.clone(),
@@ -928,7 +1094,10 @@ fn rev_parse(bare: &Path) -> Result<Option<String>, ExportError> {
 }
 
 /// The library's artifacts as (id, slug): `library/<slug>/` on `main`.
-fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, ExportError> {
+pub(crate) fn artifacts_of(
+    bare: &Path,
+    project_id: &str,
+) -> Result<Vec<(String, String)>, ExportError> {
     let found = crate::artifacts::scan(bare, project_id).map_err(|e| ExportError::Git {
         args: "reading the library".into(),
         stderr: e.to_string(),
@@ -940,11 +1109,8 @@ fn artifacts_of(bare: &Path, project_id: &str) -> Result<Vec<(String, String)>, 
 /// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied.
 fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
     let from = bare.join("lfs").join("objects");
-    if !from.is_dir() {
-        return Ok(0);
-    }
     let mut n = 0;
-    for path in files_under(&from)? {
+    for path in lfs_objects(bare)? {
         let rel = path.strip_prefix(&from).expect("under lfs/objects");
         let dest = to.join(rel);
         if let Some(parent) = dest.parent() {
@@ -957,6 +1123,14 @@ fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
 }
 
 /// Every regular file under `dir`, sorted, symlinks skipped.
+fn lfs_objects(bare: &Path) -> Result<Vec<PathBuf>, ExportError> {
+    let dir = bare.join("lfs").join("objects");
+    if !dir.is_dir() {
+        return Ok(Vec::new());
+    }
+    files_under(&dir)
+}
+
 fn files_under(dir: &Path) -> Result<Vec<PathBuf>, ExportError> {
     let mut out = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
