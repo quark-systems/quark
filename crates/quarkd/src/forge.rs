@@ -333,7 +333,8 @@ impl GhForge {
             let mut out = Vec::new();
             let mut err = Vec::new();
             let read_out = async {
-                let mut buf = [0u8; 64 * 1024];
+                // On the heap, so it isn't part of every future that awaits this.
+                let mut buf = vec![0u8; 64 * 1024];
                 loop {
                     let n = stdout.read(&mut buf).await?;
                     if n == 0 || out.len() > max {

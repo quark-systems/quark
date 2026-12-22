@@ -425,6 +425,9 @@ page lists every merged pull request.
 
 ### Fixed
 
+- quarkd built from source no longer overflows its stack and aborts, on every start, when a finished task has a learning
+  that names no files. Reading a task's changed files (and running `gh`) kept a 64 KB buffer on the stack, copied at
+  every level of an unoptimized build; it is now on the heap.
 - Two orgs made on Quark Cloud at the same moment with the same name both succeed; one used to fail with an internal
   error.
 - Quark Desktop and QuarkBar built from source no longer ask for the macOS login password every few minutes. Builds
