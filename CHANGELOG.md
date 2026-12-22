@@ -425,6 +425,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Take over leaves when the terminal is gone: a 404 on terminal input now shows that the terminal has ended and turns
+  typing off, instead of keeping the Take over highlight and sending every further key into the dead route (quark#548).
 - A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
   repository by itself. Quark looks it up on GitHub first and records it when it comes from the task's own branch or
   commits, or when a `done` opens with it (`done: PR 100`) and it exists; otherwise it looks for one on the task's
