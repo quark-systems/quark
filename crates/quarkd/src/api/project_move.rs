@@ -775,7 +775,7 @@ fn imported(r: &ProjectImportReport, expected: usize) -> bool {
 
 /// A worker still at work: it must reach review or be cancelled before
 /// its Project moves.
-pub(super) fn at_work(t: &Task) -> bool {
+pub(crate) fn at_work(t: &Task) -> bool {
     matches!(
         t.state,
         TaskState::Queued

@@ -32,6 +32,27 @@ pub fn is_cross(r: &str) -> bool {
     r.trim().contains(':')
 }
 
+/// The live Project `who` names, by id, else by name (ignoring case).
+pub fn find(store: &Store, who: &str) -> Result<Project, IssueError> {
+    let projects = store
+        .list_projects()
+        .map_err(|e| IssueError::Failed(e.to_string()))?;
+    let live = projects.into_iter().filter(|p| p.archived_at.is_none());
+    let found: Vec<Project> = match live.clone().find(|p| p.id == who) {
+        Some(p) => vec![p],
+        None => live.filter(|p| p.name.eq_ignore_ascii_case(who)).collect(),
+    };
+    match found.as_slice() {
+        [p] => Ok(p.clone()),
+        [] => Err(IssueError::NotFound(format!(
+            "no Project here is called {who:?}"
+        ))),
+        _ => Err(IssueError::Invalid(format!(
+            "more than one Project is called {who:?}; name it by its id"
+        ))),
+    }
+}
+
 /// The Project and issue `r` (`<project>:<issue>`) names, finding the
 /// Project by id, else by name (ignoring case). It must be live and not
 /// `me`.
@@ -46,27 +67,7 @@ pub fn resolve(store: &Store, me: &str, r: &str) -> Result<(Project, String), Is
                 "{r:?} is not <project>:<issue>, such as Engine:eng-12"
             ))
         })?;
-    let projects = store
-        .list_projects()
-        .map_err(|e| IssueError::Failed(e.to_string()))?;
-    let live = projects.into_iter().filter(|p| p.archived_at.is_none());
-    let found: Vec<Project> = match live.clone().find(|p| p.id == who) {
-        Some(p) => vec![p],
-        None => live.filter(|p| p.name.eq_ignore_ascii_case(who)).collect(),
-    };
-    let project = match found.as_slice() {
-        [p] => p.clone(),
-        [] => {
-            return Err(IssueError::NotFound(format!(
-                "no Project here is called {who:?}"
-            )))
-        }
-        _ => {
-            return Err(IssueError::Invalid(format!(
-                "more than one Project is called {who:?}; name it by its id"
-            )))
-        }
-    };
+    let project = find(store, who)?;
     if project.id == me {
         return Err(IssueError::Invalid(format!(
             "{r:?} is in this Project; name the issue alone"

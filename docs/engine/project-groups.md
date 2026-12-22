@@ -88,6 +88,9 @@ split's is. The Projects need not be in one group.
   `artifacts`, or `merge` alone to hand over everything and archive this
   Project. `GET` reads it, `DELETE` discards it. A Project has one plan; a
   new one written over an applied transfer gives up undoing that one.
+- The coordinator reads the plan with `transfer_plan` and writes it with
+  `propose_transfer`, naming the other Project by id or name. It has no tool
+  to apply one.
 - `GET .../transfer/preview` changes nothing: `items` with where each goes,
   `links` (dependencies that will cross the two Projects), `joined` (links
   between them that become ordinary dependencies) and `checks`.

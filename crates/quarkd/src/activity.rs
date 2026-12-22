@@ -513,6 +513,8 @@ impl Fold {
                     "handoff" => "Handed work to a team".to_string(),
                     "split_plan" => "Read the split plan".to_string(),
                     "propose_split" => "Changed the split plan".to_string(),
+                    "transfer_plan" => "Read the transfer plan".to_string(),
+                    "propose_transfer" => "Changed the transfer plan".to_string(),
                     _ => return vec![],
                 };
                 vec![(

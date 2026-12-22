@@ -285,6 +285,13 @@ pub fn restore_paths(
     })
 }
 
+/// The Project repo and its checkout.
+pub(crate) fn paths_of(p: &Project) -> Option<(PathBuf, PathBuf)> {
+    let bare = PathBuf::from(p.project_repo_path.as_ref()?);
+    let checkout = Path::new(p.workspace_path.as_ref()?).join("project");
+    bare.is_dir().then_some((bare, checkout))
+}
+
 /// A library folder [`graft_library`] brings over: its slug in the repo it
 /// comes from, and here.
 pub type Graft = (String, String);
