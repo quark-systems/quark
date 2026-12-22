@@ -323,6 +323,26 @@ impl EngineHands {
             })
     }
 
+    /// Works out what handing over `spec` from `project` would do, and the
+    /// name of the Project that takes it.
+    async fn preview_transfer(
+        &self,
+        project: &quark_systems::Project,
+        spec: &quark_systems::TransferSpec,
+    ) -> Result<quark_systems::TransferPreview> {
+        let issues = self
+            .issues
+            .as_ref()
+            .ok_or_else(|| CoreError::Invalid("issues are not available in this daemon".into()))?;
+        crate::project_transfer::work_out(&issues.sources(), project, spec)
+            .await
+            .map(|out| out.preview)
+            .map_err(|e| match e {
+                crate::project_export::ExportError::Invalid(why) => CoreError::Invalid(why),
+                e => CoreError::Backend(e.to_string()),
+            })
+    }
+
     /// Answer `system_health`, and note trouble on `start_task`, through
     /// `probe`.
     pub fn with_health(mut self, probe: crate::system_health::Probe) -> Self {
@@ -648,6 +668,52 @@ fn planned_team(t: &quark_systems::SplitTarget) -> quark_coordinator::tools::Pla
         memories: t.memories.clone(),
         artifacts: t.artifacts.clone(),
         instructions: t.instructions.clone(),
+    }
+}
+
+/// The plan as Quark keeps it: the Project by id, decisions by id.
+fn transfer_spec(
+    store: &Store,
+    pid: &str,
+    plan: &quark_coordinator::tools::PlannedTransfer,
+) -> Result<quark_systems::TransferSpec> {
+    let to = crate::cross_links::find(store, plan.to.trim())
+        .map_err(|e| CoreError::Invalid(e.to_string()))?;
+    let log = store
+        .list_project_decisions(Some(pid), None)
+        .map_err(|e| CoreError::Backend(e.to_string()))?;
+    let decisions = plan.decisions.iter().map(|d| {
+        let n = d
+            .trim()
+            .trim_start_matches(['D', 'd'])
+            .trim_start_matches('-');
+        log.iter()
+            .find(|x| x.id == *d || (x.number > 0 && n.parse() == Ok(x.number)))
+            .map(|x| x.id.clone())
+            .ok_or_else(|| CoreError::Invalid(format!("no decision {d:?} in the Project")))
+    });
+    Ok(quark_systems::TransferSpec {
+        to: to.id,
+        merge: plan.merge,
+        issues: plan.issues.clone(),
+        labels: plan.labels.clone(),
+        memories: plan.memories.clone(),
+        decisions: decisions.collect::<Result<_>>()?,
+        artifacts: plan.artifacts.clone(),
+    })
+}
+
+/// The plan as `propose_transfer` takes it, so it can be read, changed and
+/// written back whole.
+fn planned_transfer(s: &quark_systems::TransferSpec) -> quark_coordinator::tools::PlannedTransfer {
+    quark_coordinator::tools::PlannedTransfer {
+        to: s.to.clone(),
+        merge: s.merge,
+        issues: s.issues.clone(),
+        labels: s.labels.clone(),
+        memories: s.memories.clone(),
+        decisions: s.decisions.clone(),
+        artifacts: s.artifacts.clone(),
     }
 }
 
@@ -1594,6 +1660,65 @@ impl Hands for EngineHands {
                 .await?;
                 Ok(crate::split_brief::text(&split, &preview))
             }
+            ToolCall::TransferPlan {} => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let (project, plan, to) = blocking(move || {
+                    let plan = store.project_transfer(&pid)?;
+                    let to = plan.as_ref().map(|t| {
+                        store
+                            .get_project(&t.spec.to)
+                            .map_or_else(|_| t.spec.to.clone(), |p| p.name)
+                    });
+                    Ok((store.get_project(&pid)?, plan, to.unwrap_or_default()))
+                })
+                .await?;
+                let Some(plan) = plan else {
+                    return Ok(
+                        "There is no plan to hand work to another Project. Write one with `propose_transfer` when the user asks."
+                            .into(),
+                    );
+                };
+                if let Some(done) = crate::transfer_brief::done(&plan, &to) {
+                    return Ok(done);
+                }
+                // Readable even when it no longer fits, or it could not be mended.
+                let what = match self.preview_transfer(&project, &plan.spec).await {
+                    Ok(preview) => crate::transfer_brief::text(&plan, &preview),
+                    Err(CoreError::Invalid(why)) => format!(
+                        "Transfer plan, revision {} (last changed by {}). It no longer fits and cannot be applied until you revise it: {why}",
+                        plan.revision, plan.updated_by
+                    ),
+                    Err(e) => return Err(e),
+                };
+                let whole = serde_json::to_string(&planned_transfer(&plan.spec))
+                    .map_err(|e| CoreError::Invalid(e.to_string()))?;
+                Ok(format!(
+                    "{what}\n\nThe whole plan, as `propose_transfer` takes it. To revise it, send all of `plan` with your changes and revision {}; what you leave out is dropped:\n{whole}",
+                    plan.revision
+                ))
+            }
+            ToolCall::ProposeTransfer { plan, revision } => {
+                let (store, pid, plan) =
+                    (self.store.clone(), ws.project_id.clone(), plan.clone());
+                let (project, now) =
+                    blocking(move || Ok((store.get_project(&pid)?, store.project_transfer(&pid)?)))
+                        .await?;
+                if now.is_some_and(|t| t.state == quark_systems::SplitState::Applying) {
+                    return Err(CoreError::Refused(
+                        "The last transfer is being applied. The user finishes or undoes it first."
+                            .into(),
+                    ));
+                }
+                let spec = transfer_spec(&self.store, &ws.project_id, &plan)?;
+                let preview = self.preview_transfer(&project, &spec).await?;
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let base = revision.unwrap_or(0);
+                let plan = blocking_refused("this Project is gone".into(), move || {
+                    store.save_project_transfer(&pid, base, &spec, COORDINATOR)
+                })
+                .await?;
+                Ok(crate::transfer_brief::text(&plan, &preview))
+            }
             ToolCall::Handoff {
                 team,
                 title,
@@ -2038,6 +2163,61 @@ mod tests {
         assert!(run("propose_split", edit).await.is_err());
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
         assert!(read.contains("was split"), "{read}");
+    }
+
+    #[tokio::test]
+    async fn the_coordinator_plans_a_transfer_it_cannot_apply() {
+        let (store, engine, p) = setup();
+        let home = tempfile::tempdir().unwrap();
+        let beads = crate::beads::Beads::new(Some("/nowhere/bd".into()), String::new());
+        let hands = EngineHands::new(store.clone(), engine.clone()).with_issues(
+            crate::issues::Issues::new(Arc::new(beads), store.clone(), home.path().into()),
+        );
+        let run = |name: &str, args: serde_json::Value| {
+            let call = ToolCall::parse(name, &args).unwrap();
+            let (hands, p) = (&hands, &p);
+            async move { hands.run(p, &call).await }
+        };
+        let none = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(none.contains("no plan"), "{none}");
+        let input = serde_json::from_value(serde_json::json!({"name": "Lake"})).unwrap();
+        let lake = store.create_project(input).unwrap().id;
+        let merge = serde_json::json!({"plan": {"to": "lake", "merge": true}});
+        let said = run("propose_transfer", merge.clone()).await.unwrap();
+        assert!(said.contains("Merge into Lake, revision 1"), "{said}");
+        assert!(said.contains("Only the user can apply"), "{said}");
+        let kept = store.project_transfer(p.as_str()).unwrap().unwrap();
+        assert_eq!((kept.spec.to, kept.spec.merge), (lake.clone(), true));
+
+        // It reads back whole, and an unread change is refused.
+        let read = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.starts_with(&said), "{read}");
+        let plan: serde_json::Value = serde_json::from_str(read.lines().last().unwrap()).unwrap();
+        let again = serde_json::json!({"revision": 1, "plan": plan});
+        run("propose_transfer", again).await.unwrap();
+        let err = run("propose_transfer", merge).await.unwrap_err();
+        assert!(err.to_string().contains("read it again"), "{err}");
+        for (plan, why) in [
+            (serde_json::json!({"to": "Nobody", "merge": true}), "Nobody"),
+            (
+                serde_json::json!({"to": "Lake", "decisions": ["D-9"]}),
+                "D-9",
+            ),
+            (serde_json::json!({"to": "Lake", "issues": ["x-1"]}), "x-1"),
+            (serde_json::json!({"to": "Lake"}), "hand over"),
+        ] {
+            let edit = serde_json::json!({"revision": 2, "plan": plan});
+            let err = run("propose_transfer", edit).await.unwrap_err();
+            assert!(err.to_string().contains(why), "{why}: {err}");
+        }
+
+        store
+            .start_transfer(p.as_str(), 2, &Default::default())
+            .unwrap();
+        let read = run("transfer_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("being applied"), "{read}");
+        let edit = serde_json::json!({"revision": 2, "plan": {"to": lake, "merge": true}});
+        assert!(run("propose_transfer", edit).await.is_err());
     }
 
     #[tokio::test]

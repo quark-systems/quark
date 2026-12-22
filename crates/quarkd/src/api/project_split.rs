@@ -32,6 +32,7 @@ use super::project_import::{import_bundle, target_id, ImportQuery};
 use super::{db, ApiError, AppState};
 use crate::beads::BeadsError;
 use crate::project_export::{self, Sources};
+use crate::project_repo::paths_of as repo;
 use crate::store::project_splits::{SplitRecord, TakenTeam};
 use crate::store::LinkKey;
 
@@ -861,13 +862,6 @@ pub(super) fn moved_to(team: &str) -> String {
 
 fn library_paths(t: &TakenTeam) -> impl Iterator<Item = String> + '_ {
     t.artifacts.values().map(|slug| format!("library/{slug}"))
-}
-
-/// The Project repo and its checkout.
-pub(super) fn repo(p: &Project) -> Option<(PathBuf, PathBuf)> {
-    let bare = PathBuf::from(p.project_repo_path.as_ref()?);
-    let checkout = FsPath::new(p.workspace_path.as_ref()?).join("project");
-    bare.is_dir().then_some((bare, checkout))
 }
 
 /// Where the teams' bundle waits while a split is applied.

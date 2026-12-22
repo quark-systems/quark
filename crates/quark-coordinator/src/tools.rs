@@ -63,6 +63,28 @@ pub struct PlannedTeam {
     pub instructions: Option<String>,
 }
 
+/// What a transfer plan hands to another Project.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlannedTransfer {
+    /// The Project that takes it, by id or name.
+    pub to: String,
+    /// Everything, and archive this Project; the lists stay empty.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub merge: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issues: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<String>,
+    /// By number, such as `D-3`, or by id.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub artifacts: Vec<String>,
+}
+
 /// One tool call, as recorded in the log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tool", rename_all = "snake_case", deny_unknown_fields)]
@@ -357,6 +379,15 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<i64>,
     },
+    /// The plan to hand work to another Project, and what it would do.
+    TransferPlan {},
+    /// Write or change that plan. Only a person applies it.
+    ProposeTransfer {
+        plan: PlannedTransfer,
+        /// The revision this changes; none for a first plan.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<i64>,
+    },
 }
 
 impl ToolCall {
@@ -401,6 +432,8 @@ impl ToolCall {
             ToolCall::Handoff { .. } => "handoff",
             ToolCall::SplitPlan {} => "split_plan",
             ToolCall::ProposeSplit { .. } => "propose_split",
+            ToolCall::TransferPlan {} => "transfer_plan",
+            ToolCall::ProposeTransfer { .. } => "propose_transfer",
         }
     }
 
@@ -423,6 +456,7 @@ impl ToolCall {
                 | ToolCall::Group {}
                 | ToolCall::GroupMemory { .. }
                 | ToolCall::SplitPlan {}
+                | ToolCall::TransferPlan {}
         )
     }
 
@@ -767,7 +801,8 @@ impl ToolCall {
                 blank("title", title)?;
                 priority_ok(*priority)
             }
-            ToolCall::SplitPlan {} => Ok(()),
+            ToolCall::SplitPlan {} | ToolCall::TransferPlan {} => Ok(()),
+            ToolCall::ProposeTransfer { plan, .. } => blank("to", &plan.to),
             ToolCall::ProposeSplit { teams, .. } => {
                 if teams.is_empty() {
                     return Err("`teams` must name at least one team".into());
@@ -1284,6 +1319,33 @@ pub fn catalog() -> Vec<ToolSpec> {
             ),
         },
         ToolSpec {
+            name: "transfer_plan",
+            description: "The plan to hand work from this Project to another one, or to merge this Project into it, when there is one: what goes, what stands in the way, and the whole plan as `propose_transfer` takes it. The user can change the plan too, so read it before you revise it.",
+            input_schema: object(json!({}), &[]),
+        },
+        ToolSpec {
+            name: "propose_transfer",
+            description: "Write or revise the plan to hand chosen issues, memories, answered decisions or library files from this Project to another that exists, or with `merge` to fold this whole Project into it, when the user asks. To file one new issue with a team use `handoff` instead. Issues keep their ids, history and dependencies. The plan replaces the last one whole. Nothing changes until the user applies it, which you cannot do.",
+            input_schema: object(
+                json!({
+                    "plan": object(
+                        json!({
+                            "to": text("The Project that takes it, by id or name."),
+                            "merge": {"type": "boolean", "description": "Hand over everything and archive this Project. Leave out the lists."},
+                            "issues": {"type": "array", "items": text("An issue id.")},
+                            "labels": {"type": "array", "items": text("A label."), "description": "Also every issue with one of these labels."},
+                            "memories": {"type": "array", "items": text("A memory's key.")},
+                            "decisions": {"type": "array", "items": text("A decision's number, such as D-3."), "description": "Answered decisions to copy; this Project's log stays whole."},
+                            "artifacts": {"type": "array", "items": text("A library file's id or slug.")}
+                        }),
+                        &["to"],
+                    ),
+                    "revision": {"type": "integer", "description": "The revision you are changing, from `transfer_plan`. Leave it out for a first plan."}
+                }),
+                &["plan"],
+            ),
+        },
+        ToolSpec {
             name: "ack_message",
             description: "Mark an inbound message handled.",
             input_schema: object(
@@ -1387,6 +1449,11 @@ mod tests {
                 "teams": [{"name": "Engine", "repos": ["engine"], "labels": ["engine"], "memories": ["port"]}],
                 "revision": 1
             }),
+            "transfer_plan" => json!({}),
+            "propose_transfer" => json!({
+                "plan": {"to": "Lake", "issues": ["quark-e1c"], "labels": ["lake"], "decisions": ["D-3"]},
+                "revision": 1
+            }),
             "issues" => json!({"filter": "blocked", "q": "login"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
@@ -1415,6 +1482,7 @@ mod tests {
         assert!(bad("issue", json!({"id": "e1c"})).contains("issue id"));
         assert!(bad("propose_split", json!({"teams": []})).contains("at least one"));
         assert!(bad("propose_split", json!({"teams": [{"name": " "}]})).contains("name"));
+        assert!(bad("propose_transfer", json!({"plan": {"to": " "}})).contains("to"));
         assert!(bad("create_issue", json!({"title": " "})).contains("title"));
         assert!(bad("create_issue", json!({"title": "t", "priority": 7})).contains("priority"));
         assert!(bad("update_issue", json!({"id": "qk-1"})).contains("what to change"));

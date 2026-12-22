@@ -24,20 +24,23 @@ use axum::http::StatusCode;
 use axum::{Extension, Json};
 use quark_auth::Claims;
 use quark_systems::{
-    ApplyTransfer, BundleLink, CheckLevel, DecisionState, ErrorBody, Issue, IssueLinkKind,
-    PreflightCheck, Project, ProjectLink, ProjectStatus, ProjectTransfer, SaveProjectTransfer,
-    SplitItemKind, SplitState, SplitTarget, TransferPreview, TransferSpec, UndoTransferPreview,
+    ApplyTransfer, CheckLevel, ErrorBody, IssueLinkKind, Project, ProjectLink, ProjectTransfer,
+    SaveProjectTransfer, SplitItemKind, SplitState, SplitTarget, TransferPreview, TransferSpec,
+    UndoTransferPreview,
 };
-use serde::{Deserialize, Serialize};
 use utoipa::OpenApi;
 
 use super::beads::issues;
 use super::project_split::{
-    close_all, conflict, get, internal, library, moved_to, not_moved, note, repo, repoint, Working,
+    close_all, conflict, get, internal, library, moved_to, not_moved, note, repoint, Working,
 };
 use super::{db, ApiError, AppState};
 use crate::beads::BeadsError;
 use crate::project_export::{self, target_dir_name, Sources};
+use crate::project_repo::paths_of as repo;
+use crate::project_transfer::{
+    copies, count, free, gather, issue_list, library_of, work_out, Load,
+};
 use crate::store::project_transfers::{TakenArtifact, TakenMemory, TransferRecord};
 use crate::store::ArtifactFilter;
 use crate::store::StoreError;
@@ -132,7 +135,7 @@ pub async fn save_transfer(
 ) -> Result<Json<ProjectTransfer>, ApiError> {
     let by = super::owners::caller_as_owner(claims.as_deref()).map_or("you".into(), |o| o.name);
     let project = get(&state, &id).await?;
-    work_out(&state, &project, &input.spec).await?;
+    work_out(&sources(&state), &project, &input.spec).await?;
     super::routes::owner_or_admin(&state, claims.as_deref(), &input.spec.to).await?;
     db(&state, move |s| {
         s.save_project_transfer(&id, input.revision, &input.spec, &by)
@@ -182,7 +185,7 @@ pub async fn preview_transfer(
 ) -> Result<Json<TransferPreview>, ApiError> {
     let plan = plan(&state, &id).await?;
     let project = get(&state, &id).await?;
-    let out = work_out(&state, &project, &plan.spec).await?;
+    let out = work_out(&sources(&state), &project, &plan.spec).await?;
     Ok(Json(out.preview))
 }
 
@@ -299,447 +302,11 @@ async fn finished(state: &AppState, id: &str) -> Result<ProjectTransfer, ApiErro
     Ok(t)
 }
 
-/// What [`carry`] takes from one Project to another, as it was when it was
-/// written down.
-#[derive(Default, Serialize, Deserialize)]
-struct Load {
-    /// The commit of the Project repo library files come from.
-    head: Option<String>,
-    /// The issues as Beads exports them, without the dependencies that end
-    /// outside them.
-    issues: String,
-    /// Each issue's status, by id.
-    statuses: BTreeMap<String, String>,
-    /// Issues the Project they go to has a closed copy of, from an earlier
-    /// split or transfer, with when each was last updated there.
-    had: BTreeMap<String, String>,
-    /// Dependencies cut by the move, between issues still open.
-    links: Vec<BundleLink>,
-    memories: Vec<TakenMemory>,
-    /// Keys of memories the Project they come from keeps as well.
-    keep: BTreeSet<String>,
-    artifacts: Vec<TakenArtifact>,
-}
-
-/// A plan worked out against both Projects as they are now.
-struct WorkedOut {
-    to: Project,
-    preview: TransferPreview,
-    load: Load,
-    repos: Vec<(String, String)>,
-    /// Open memory proposals, which only a merge takes.
-    proposals: Vec<String>,
-}
-
 fn sources(state: &AppState) -> Sources<'_> {
     Sources {
         store: &state.store,
         beads: &state.beads,
         home: &state.layout.home,
-    }
-}
-
-fn check(level: CheckLevel, code: &str, message: String) -> PreflightCheck {
-    PreflightCheck {
-        level,
-        code: code.into(),
-        target: None,
-        message,
-    }
-}
-
-/// `n` of `what`, in words.
-fn count(n: usize, what: &str) -> String {
-    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
-}
-
-/// Works out what `spec` takes from `from`, changing nothing. Refuses a
-/// plan these Projects cannot carry out at all; what stands in its way for
-/// now is a blocking check.
-async fn work_out(
-    state: &AppState,
-    from: &Project,
-    spec: &TransferSpec,
-) -> Result<WorkedOut, ApiError> {
-    let to = both(state, from, spec).await?;
-    let (mut preview, mut load) = gather(state, from, &to, target(&to, spec)).await?;
-    let checks = &mut preview.manifest.checks;
-    let block = |code: &str, why: String| check(CheckLevel::Block, code, why);
-    let warn = |code: &str, why: String| check(CheckLevel::Warn, code, why);
-
-    // Beads keeps an issue's id, so two issues cannot share one.
-    let there = issue_list(state, &to.id).await?;
-    let here = issue_list(state, &from.id).await?;
-    for i in here.iter().filter(|i| load.statuses.contains_key(&i.id)) {
-        let Some(copy) = there.iter().find(|t| t.id == i.id) else {
-            continue;
-        };
-        if copy.created_at != i.created_at {
-            checks.push(block(
-                "issue_id_taken",
-                format!("{} has another issue called {}", to.name, i.id),
-            ));
-        } else if copy.status != "closed" {
-            checks.push(block(
-                "issue_id_taken",
-                format!(
-                    "{} is open in {} too; close one of them first",
-                    i.id, to.name
-                ),
-            ));
-        }
-    }
-
-    for m in load.memories.iter().filter(|m| !m.had && m.key != m.to_key) {
-        checks.push(warn(
-            "memory_renamed",
-            format!(
-                "{} has another memory called {}, so this one arrives as {}",
-                to.name, m.key, m.to_key
-            ),
-        ));
-    }
-    for a in load.artifacts.iter().filter(|a| a.slug != a.to_slug) {
-        checks.push(warn(
-            "file_renamed",
-            format!(
-                "{} has another library file called {}, so this one arrives as {}, without its earlier versions",
-                to.name, a.slug, a.to_slug
-            ),
-        ));
-    }
-
-    let (pid, merge) = (from.id.clone(), spec.merge);
-    let (tasks, decisions, proposals, rules, teams) = db(state, move |s| {
-        let teams: Vec<String> = s
-            .list_projects()?
-            .into_iter()
-            .filter(|p| p.parent_id.as_deref() == Some(&pid) && p.archived_at.is_none())
-            .map(|p| p.name)
-            .collect();
-        Ok((
-            s.list_tasks(&pid)?,
-            s.list_project_decisions(Some(&pid), None)?,
-            s.list_memory_proposals(&pid, None)?,
-            s.list_rules(Some(&pid), false)?.len(),
-            teams,
-        ))
-    })
-    .await?;
-    let open: Vec<String> = decisions
-        .iter()
-        .filter(|d| d.state != DecisionState::Answered && (merge || spec.decisions.contains(&d.id)))
-        .map(|d| format!("“{}”", d.question))
-        .collect();
-    if !open.is_empty() {
-        checks.push(block(
-            "decision_open",
-            format!("answer first: {}", open.join(", ")),
-        ));
-    }
-    let mut repos = Vec::new();
-    let mut proposal_ids = Vec::new();
-    if merge {
-        if !teams.is_empty() {
-            checks.push(block(
-                "has_teams",
-                format!(
-                    "{} is the program office of {}; merge those or take them out first",
-                    from.name,
-                    teams.join(", ")
-                ),
-            ));
-        }
-        let busy: Vec<&str> = tasks
-            .iter()
-            .filter(|t| super::project_move::at_work(t))
-            .map(|t| t.title.as_str())
-            .collect();
-        if !busy.is_empty() {
-            checks.push(block(
-                "workers_running",
-                format!(
-                    "{} at work ({}); let them finish or cancel them",
-                    count(busy.len(), "worker"),
-                    busy.join(", ")
-                ),
-            ));
-        }
-        repos = new_repos(from, &to);
-        if !repos.is_empty() {
-            let names: Vec<&str> = repos.iter().map(|(n, _)| n.as_str()).collect();
-            checks.push(warn(
-                "repos_added",
-                format!("{} gets the repos {}", to.name, names.join(", ")),
-            ));
-        }
-        checks.push(warn(
-            "settings_stay",
-            format!(
-                "instructions, dispatch rules and settings{} stay in {}, archived; {} keeps its own",
-                if rules > 0 {
-                    format!(", with {},", count(rules, "standing rule"))
-                } else {
-                    String::new()
-                },
-                from.name,
-                to.name
-            ),
-        ));
-        proposal_ids = proposals
-            .into_iter()
-            .filter(|p| p.state.is_open())
-            .map(|p| p.id)
-            .collect();
-    }
-
-    load.had = copies(&there, &load.statuses);
-    let joined = {
-        let pid = from.id.clone();
-        db(state, move |s| s.list_project_links(&pid)).await?
-    }
-    .into_iter()
-    .filter(|l| l.resolved_at.is_none())
-    .filter(|l| {
-        (l.depends_on_project == to.id && load.statuses.contains_key(&l.issue_id))
-            || (l.project_id == to.id && load.statuses.contains_key(&l.depends_on_issue))
-    })
-    .collect();
-    Ok(WorkedOut {
-        to,
-        preview: TransferPreview {
-            plan: preview,
-            joined,
-        },
-        load,
-        repos,
-        proposals: proposal_ids,
-    })
-}
-
-/// Checks that both Projects can take part, and returns the one that takes
-/// the work.
-async fn both(state: &AppState, from: &Project, spec: &TransferSpec) -> Result<Project, ApiError> {
-    let refuse = |why: &str| Err(ApiError::invalid(why));
-    let lists = [
-        &spec.issues,
-        &spec.labels,
-        &spec.memories,
-        &spec.decisions,
-        &spec.artifacts,
-    ];
-    let empty = lists.iter().all(|l| l.is_empty());
-    if spec.to == from.id {
-        return refuse("choose another Project to take the work");
-    }
-    if spec.merge && !empty {
-        return refuse("a merge takes everything; leave out what to take");
-    }
-    if !spec.merge && empty {
-        return refuse("choose something to hand over");
-    }
-    let to = match get(state, &spec.to).await {
-        Err(e) if e.code() == "not_found" => return refuse("there is no Project to take the work"),
-        r => r?,
-    };
-    for p in [from, &to] {
-        if p.archived_at.is_some() {
-            return refuse(&format!("{} is archived", p.name));
-        }
-        if p.status != ProjectStatus::Ready {
-            return refuse(&format!("{} is not set up yet", p.name));
-        }
-        let (id, name) = (p.id.clone(), p.name.clone());
-        let (builtin, splitting) = db(state, move |s| {
-            let splitting = s
-                .project_split(&id)?
-                .is_some_and(|x| x.state == SplitState::Applying);
-            Ok((s.issue_tracking(&id)?.is_builtin(), splitting))
-        })
-        .await?;
-        if !builtin {
-            return refuse(&format!(
-                "the issues of {name} live in another tracker, so it cannot take part yet"
-            ));
-        }
-        if splitting {
-            return refuse(&format!("the split of {name} is not finished"));
-        }
-    }
-    Ok(to)
-}
-
-fn target(to: &Project, spec: &TransferSpec) -> SplitTarget {
-    SplitTarget {
-        name: to.name.clone(),
-        issues: spec.issues.clone(),
-        labels: spec.labels.clone(),
-        memories: spec.memories.clone(),
-        decisions: spec.decisions.clone(),
-        artifacts: spec.artifacts.clone(),
-        rest: spec.merge,
-        ..Default::default()
-    }
-}
-
-/// Repos of `from` that `to` lacks, under names free there.
-fn new_repos(from: &Project, to: &Project) -> Vec<(String, String)> {
-    let mut taken: Vec<String> = to.repos.iter().filter_map(|r| r.name.clone()).collect();
-    let mut out = Vec::new();
-    for r in &from.repos {
-        if to.repos.iter().any(|t| t.url == r.url) {
-            continue;
-        }
-        let name = r.name.clone().unwrap_or_else(|| "repo".into());
-        let name = free(&name, &target_dir_name(&from.name), 64, |n| {
-            taken.iter().any(|t| t == n)
-        });
-        taken.push(name.clone());
-        out.push((name, r.url.clone()));
-    }
-    out
-}
-
-/// `name`, or a name like it that is not `taken`.
-fn free(name: &str, from: &str, most: usize, taken: impl Fn(&str) -> bool) -> String {
-    if !taken(name) {
-        return name.to_string();
-    }
-    let fit = |suffix: &str| {
-        let keep: String = name
-            .chars()
-            .take(most.saturating_sub(suffix.len()))
-            .collect();
-        format!("{}{suffix}", keep.trim_end_matches('-'))
-    };
-    let from: String = from.chars().take(24).collect();
-    let first = fit(&format!("-from-{}", from.trim_end_matches('-')));
-    if !taken(&first) {
-        return first;
-    }
-    (2..)
-        .map(|n| fit(&format!("-{n}")))
-        .find(|n| !taken(n))
-        .expect("some number is free")
-}
-
-/// The Project's issues; none while it has no Beads database.
-async fn issue_list(state: &AppState, id: &str) -> Result<Vec<Issue>, ApiError> {
-    match state.beads.issues(&state.layout.home, id).await {
-        Ok(l) => Ok(l),
-        Err(BeadsError::Missing) => Ok(Vec::new()),
-        Err(e) => Err(e.into()),
-    }
-}
-
-/// Which of `taken` are in `list`, with when each was last updated.
-fn copies(list: &[Issue], taken: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    list.iter()
-        .filter(|i| taken.contains_key(&i.id))
-        .map(|i| (i.id.clone(), i.updated_at.clone()))
-        .collect()
-}
-
-/// Reads what `target` takes from `from`, with names free in `to`.
-async fn gather(
-    state: &AppState,
-    from: &Project,
-    to: &Project,
-    target: SplitTarget,
-) -> Result<(quark_systems::SplitPreview, Load), ApiError> {
-    let root = tempfile::tempdir().map_err(internal)?;
-    let preview =
-        project_export::export_transfer(&sources(state), from, target, root.path()).await?;
-    let dir = &preview.manifest.targets[0].dir;
-    let read = |file: &str| {
-        let path = root.path().join(project_export::TARGETS_DIR).join(dir);
-        std::fs::read_to_string(path.join(file)).map_err(internal)
-    };
-    let mut load = Load {
-        issues: read("issues.jsonl")?,
-        ..Default::default()
-    };
-    for line in load.issues.lines().filter(|l| !l.trim().is_empty()) {
-        let v: serde_json::Value = serde_json::from_str(line).map_err(internal)?;
-        let field = |k: &str| v[k].as_str().unwrap_or_default().to_string();
-        load.statuses.insert(field("id"), field("status"));
-    }
-    let open: BTreeSet<&str> = preview
-        .items
-        .iter()
-        .filter(|i| i.kind == SplitItemKind::Issue && !i.closed)
-        .map(|i| i.id.as_str())
-        .collect();
-    load.links = preview
-        .manifest
-        .links
-        .iter()
-        .filter(|l| open.contains(l.issue.as_str()) && open.contains(l.depends_on.as_str()))
-        .cloned()
-        .collect();
-
-    let slug = target_dir_name(&from.name);
-    let known: BTreeMap<String, String> = match state
-        .beads
-        .memories(&state.store, &state.layout.home, &to.id)
-        .await
-    {
-        Ok(m) => m.into_iter().map(|m| (m.key, m.value)).collect(),
-        Err(BeadsError::Missing) => BTreeMap::new(),
-        Err(e) => return Err(e.into()),
-    };
-    for line in read("memories.jsonl")?
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-    {
-        let v: serde_json::Value = serde_json::from_str(line).map_err(internal)?;
-        let key = v["key"].as_str().unwrap_or_default().to_string();
-        let had = known.get(&key).map(String::as_str) == v["value"].as_str();
-        let to_key = if had {
-            key.clone()
-        } else {
-            free(&key, &slug, 200, |k| {
-                known.contains_key(k) || load.memories.iter().any(|m| m.to_key == k)
-            })
-        };
-        load.memories.push(TakenMemory {
-            key,
-            to_key,
-            had,
-            line: line.to_string(),
-        });
-    }
-
-    let there = library_of(to)?;
-    if let Some((bare, _)) = repo(from) {
-        load.head = crate::project_repo::git(Some(&bare), &["rev-parse", "main"]).ok();
-    }
-    let mine = library_of(from)?;
-    for i in &preview.items {
-        if i.kind != SplitItemKind::Artifact || i.target.is_none() {
-            continue;
-        }
-        let Some((id, from_slug)) = mine.iter().find(|(id, _)| *id == i.id) else {
-            continue;
-        };
-        let to_slug = free(from_slug, &slug, crate::artifacts::MAX_SLUG, |s| {
-            there.iter().any(|(other, t)| t == s && other != id)
-                || load.artifacts.iter().any(|a| a.to_slug == s)
-        });
-        load.artifacts.push(TakenArtifact {
-            id: id.clone(),
-            slug: from_slug.clone(),
-            to_slug,
-        });
-    }
-    Ok((preview, load))
-}
-
-/// The library artifacts of `p`, id and slug.
-fn library_of(p: &Project) -> Result<Vec<(String, String)>, ApiError> {
-    match repo(p) {
-        Some((bare, _)) => Ok(project_export::artifacts_of(&bare, &p.id)?),
-        None => Ok(Vec::new()),
     }
 }
 
@@ -766,7 +333,7 @@ async fn carry(
     if !load.statuses.is_empty() {
         relink(state, from, to, load).await?;
         crate::cross_links::reconcile(&issues(state), store, None).await;
-        let open = issue_list(state, &from.id)
+        let open = issue_list(&sources(state), &from.id)
             .await?
             .into_iter()
             .filter(|i| i.status != "closed" && load.statuses.contains_key(&i.id))
@@ -818,7 +385,7 @@ async fn arrive(state: &AppState, to: &Project, load: &Load) -> Result<(), ApiEr
             .await
             .map_err(ApiError::from)
     };
-    let there = copies(&issue_list(state, &to.id).await?, &load.statuses);
+    let there = copies(&issue_list(&sources(state), &to.id).await?, &load.statuses);
     let (mut text, mut new) = (String::new(), Vec::new());
     for line in load.issues.lines().filter(|l| !l.trim().is_empty()) {
         let v: serde_json::Value = serde_json::from_str(line).map_err(internal)?;
@@ -833,7 +400,7 @@ async fn arrive(state: &AppState, to: &Project, load: &Load) -> Result<(), ApiEr
     if !new.is_empty() {
         import(text).await?;
         // An import over a closed copy may leave it closed.
-        let now = issue_list(state, &to.id).await?;
+        let now = issue_list(&sources(state), &to.id).await?;
         let mut close = Vec::new();
         for i in now.iter().filter(|i| new.contains(&i.id)) {
             match load.statuses.get(&i.id) {
@@ -938,7 +505,7 @@ async fn relink(
     };
     let pid = from.id.clone();
     let links: Vec<ProjectLink> = db(state, move |s| s.list_project_links(&pid)).await?;
-    let there = issue_list(state, &to.id).await?;
+    let there = issue_list(&sources(state), &to.id).await?;
     for l in &links {
         let inside = new_home(&l.project_id, &l.issue_id) == to.id
             && new_home(&l.depends_on_project, &l.depends_on_issue) == to.id;
@@ -1050,7 +617,7 @@ async fn apply(state: &AppState, id: &str, revision: i64) -> Result<ProjectTrans
             tracing::warn!(project = %from.id, error = %e, "the merged Project's coordinator did not stop");
         }
     }
-    record.arrived = copies(&issue_list(state, &to.id).await?, &record.issues);
+    record.arrived = copies(&issue_list(&sources(state), &to.id).await?, &record.issues);
     let (pid, r) = (from.id.clone(), record.clone());
     db(state, move |s| s.finish_transfer(&pid, &r)).await?;
     let _ = std::fs::remove_dir_all(dir(state, id));
@@ -1091,7 +658,7 @@ async fn apply(state: &AppState, id: &str, revision: i64) -> Result<ProjectTrans
 /// Writes down what the transfer takes, from the Projects as they are now,
 /// and marks it as being applied.
 async fn start(state: &AppState, from: &Project, t: &ProjectTransfer) -> Result<(), ApiError> {
-    let out = work_out(state, from, &t.spec).await?;
+    let out = work_out(&sources(state), from, &t.spec).await?;
     let blocks: Vec<&str> = out
         .preview
         .plan
@@ -1269,7 +836,7 @@ async fn left_by_undo(
     })
     .await?;
     if !record.arrived.is_empty() {
-        left.changed = issue_list(state, &to.id)
+        left.changed = issue_list(&sources(state), &to.id)
             .await?
             .into_iter()
             .filter(|i| {
@@ -1388,7 +955,7 @@ async fn back(
     record: &TransferRecord,
 ) -> Result<Load, ApiError> {
     // One that had not arrived is still here.
-    let issues: Vec<String> = copies(&issue_list(state, &to.id).await?, &record.issues)
+    let issues: Vec<String> = copies(&issue_list(&sources(state), &to.id).await?, &record.issues)
         .into_iter()
         .filter(|(id, at)| record.had.get(id) != Some(at))
         .map(|(id, _)| id)
@@ -1412,8 +979,11 @@ async fn back(
             .collect(),
         ..Default::default()
     };
-    let (_, mut load) = gather(state, to, home, target).await?;
-    load.had = copies(&issue_list(state, &home.id).await?, &load.statuses);
+    let (_, mut load) = gather(&sources(state), to, home, target).await?;
+    load.had = copies(
+        &issue_list(&sources(state), &home.id).await?,
+        &load.statuses,
+    );
     // Each memory takes its own key again. One the other Project forgot, or
     // had before, comes back as it was.
     let now: BTreeMap<String, TakenMemory> = std::mem::take(&mut load.memories)

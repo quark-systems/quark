@@ -75,6 +75,7 @@ pub use issue_hooks::spawn_poller as spawn_issue_poller;
 pub use issue_hooks::HOOK_PATH as ISSUE_HOOK_PATH;
 pub use memory_triage::spawn as spawn_memory_triage;
 pub use openapi::ApiDoc;
+pub(crate) use project_move::at_work;
 pub use task_issues::spawn as spawn_task_issues;
 
 #[derive(Clone)]

@@ -76,6 +76,7 @@ Each call is recorded as `coordinator.tool` before it runs and `coordinator.tool
 | `withdraw_decision` | close one of the coordinator's own open decisions that no longer needs the user, with a reason |
 | `group`, `report_status` | read the Project's group (parent, teams, the parent's open decisions and library); tell the parent's coordinator how this team stands. `ask_user` with `parent` asks in the parent, and the answer wakes both coordinators (`docs/engine/project-groups.md`) |
 | `split_plan`, `propose_split` | read, or write and revise, the plan to split the Project into teams where it lives; only a person applies it ([project-groups.md](project-groups.md)) |
+| `transfer_plan`, `propose_transfer` | read, or write and revise, the plan to hand work to another Project or to merge this one into it; only a person applies it ([project-groups.md](project-groups.md)) |
 | `group_memory`, `send_to_team`, `handoff` | read the group's memory (the parent's); for a program office, message a team's coordinator, or file an issue in a team's tracker and tell its coordinator |
 | `remember`, `ack_message` | propose a memory entry; mark an inbound message handled |
 | `fleet`, `task`, `screen`, `load_skill` | read the work in progress and a worker's terminal screen; load a skill |
