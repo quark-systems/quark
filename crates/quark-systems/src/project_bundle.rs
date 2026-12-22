@@ -192,6 +192,74 @@ pub struct ProjectSplit {
     /// The teams it made, once it is being applied.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub teams: Vec<MovedTarget>,
+    /// It is being applied or undone right now. `applying` without it means
+    /// the split stopped part way.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub running: bool,
+}
+
+/// `GET /v1/projects/{id}/split/preview`: what the plan would do now, and
+/// where each item goes.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct SplitPreview {
+    #[serde(flatten)]
+    pub manifest: BundleManifest,
+    /// Every issue, memory and library file of the Project.
+    pub items: Vec<SplitItem>,
+}
+
+/// One thing a split gives to a team or leaves with the program office.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct SplitItem {
+    pub kind: SplitItemKind,
+    /// The issue's id, the memory's key or the artifact's id.
+    pub id: String,
+    /// The issue's or artifact's title, or how the memory starts.
+    pub title: String,
+    /// The directory of the target that takes it; absent when it stays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    /// An issue's labels, by which a target may take it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
+    /// The issue is closed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed: bool,
+    /// The issue has a worker on it, or a pull request that is not landed,
+    /// so it cannot change Projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub in_work: bool,
+    /// The task working on it, once the board shows one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitItemKind {
+    Issue,
+    Memory,
+    Artifact,
+}
+
+/// `GET /v1/projects/{id}/split/undo`: what undoing the split would leave
+/// behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct UndoSplitPreview {
+    /// Teams that have done work since; it stays in them, archived.
+    pub since: Vec<TeamWork>,
+    /// Titles of tasks whose workers must finish or be cancelled first.
+    pub at_work: Vec<String>,
+}
+
+/// What a team has done since a split made it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct TeamWork {
+    pub project_id: String,
+    pub name: String,
+    pub tasks: usize,
+    /// Issues new or changed since.
+    pub issues: usize,
 }
 
 /// `POST /v1/projects/{id}:split`: apply the plan.

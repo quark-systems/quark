@@ -17,7 +17,7 @@ export function tabOf(route: Route): ProjectTab | null {
   switch (route.name) {
     case "project": case "task": case "artifact": case "sidechat": return "conversation";
     case "overview": case "work": case "issues": case "pulls": case "decisions": case "memory": case "library": case "metrics": return route.name;
-    case "settings": case "dispatch": case "automation": return "settings";
+    case "settings": case "dispatch": case "automation": case "split": return "settings";
     default: return null;
   }
 }

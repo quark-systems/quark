@@ -14,8 +14,8 @@ use std::process::Command;
 
 use quark_systems::{
     BundleCounts, BundleLink, BundleManifest, BundleProject, BundleSource, BundleTarget,
-    CheckLevel, PreflightCheck, Project, RepoSource, SplitSpec, SplitTarget, TaskState,
-    BUNDLE_FORMAT, GROUP_FORMAT,
+    CheckLevel, PreflightCheck, Project, RepoSource, SplitItem, SplitItemKind, SplitPreview,
+    SplitSpec, SplitTarget, TaskState, BUNDLE_FORMAT, GROUP_FORMAT,
 };
 use sha2::{Digest, Sha256};
 
@@ -233,7 +233,7 @@ pub async fn export_split(
     spec: &SplitSpec,
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
-    split_into(src, project, spec, root, Make::Bundle).await
+    split_into(src, project, spec, root, Make::Bundle, None).await
 }
 
 /// Writes the teams a split makes where the Project lives into `root`, an
@@ -247,19 +247,29 @@ pub async fn export_teams(
     root: &Path,
 ) -> Result<BundleManifest, ExportError> {
     check_teams(src.store, project, spec)?;
-    split_into(src, project, spec, root, Make::Teams).await
+    split_into(src, project, spec, root, Make::Teams, None).await
 }
 
-/// The manifest [`export_teams`] would write, without copying the Project
+/// The manifest [`export_teams`] would write and where each item goes, without copying the Project
 /// repo or its LFS objects for each team: no target has a head or hashes.
 pub async fn preview_teams(
     src: &Sources<'_>,
     project: &Project,
     spec: &SplitSpec,
-) -> Result<BundleManifest, ExportError> {
+) -> Result<SplitPreview, ExportError> {
     check_teams(src.store, project, spec)?;
     let root = tempfile::tempdir().map_err(io(src.home))?;
-    split_into(src, project, spec, root.path(), Make::TeamsPreview).await
+    let mut items = Vec::new();
+    let manifest = split_into(
+        src,
+        project,
+        spec,
+        root.path(),
+        Make::TeamsPreview,
+        Some(&mut items),
+    )
+    .await?;
+    Ok(SplitPreview { manifest, items })
 }
 
 /// What [`split_into`] makes.
@@ -307,6 +317,7 @@ async fn split_into(
     spec: &SplitSpec,
     root: &Path,
     make: Make,
+    items: Option<&mut Vec<SplitItem>>,
 ) -> Result<BundleManifest, ExportError> {
     let in_place = make != Make::Bundle;
     let preview = make == Make::TeamsPreview;
@@ -518,6 +529,54 @@ async fn split_into(
     let artifact_to = assign("artifact", &artifacts, spec, rest, named_artifact, |_| {
         &NONE
     })?;
+    if let Some(items) = items {
+        let work = src.store.open_task_issues(&project.id)?;
+        let at = |to: Option<usize>| to.map(|ti| dirs[ti].clone());
+        for (i, line) in issues.iter().enumerate() {
+            let on_it = work.iter().find(|l| l.issue_id == issue_ids[i]);
+            items.push(SplitItem {
+                kind: SplitItemKind::Issue,
+                id: issue_ids[i].clone(),
+                title: line.str_field("title").unwrap_or_default().to_string(),
+                target: at(issue_to[i]),
+                labels: line.value["labels"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|l| l.as_str().map(str::to_string))
+                    .collect(),
+                closed: line.str_field("status") == Some("closed"),
+                in_work: on_it.is_some(),
+                task_id: on_it.and_then(|l| l.task_id.clone()),
+            });
+        }
+        let plain = |kind, id: &str, title: String, to| SplitItem {
+            kind,
+            id: id.to_string(),
+            title,
+            target: at(to),
+            labels: Vec::new(),
+            closed: false,
+            in_work: false,
+            task_id: None,
+        };
+        for (i, line) in memories.iter().enumerate() {
+            let text = line.str_field("value").unwrap_or_default();
+            items.push(plain(
+                SplitItemKind::Memory,
+                &memory_keys[i],
+                opening(text),
+                memory_to[i],
+            ));
+        }
+        for (i, (id, slug)) in library.iter().enumerate() {
+            let title = src
+                .store
+                .get_artifact(&project.id, id)
+                .map_or_else(|_| slug.clone(), |a| a.title);
+            items.push(plain(SplitItemKind::Artifact, id, title, artifact_to[i]));
+        }
+    }
     // Gates that hold an issue for another Project's: Beads does not export
     // them, and the Quark that imports the link makes its own.
     let gates: Vec<String> = src
@@ -750,6 +809,16 @@ async fn split_into(
 }
 
 static NONE: Vec<String> = Vec::new();
+
+/// How a memory starts: its first line, cut short.
+fn opening(text: &str) -> String {
+    const MOST: usize = 160;
+    let line = text.trim().lines().next().unwrap_or_default();
+    match line.char_indices().nth(MOST) {
+        Some((at, _)) => format!("{}…", line[..at].trim_end()),
+        None => line.to_string(),
+    }
+}
 
 /// What in a memory ties it to the machine it was written on, if anything:
 /// a home folder path, the local host, a local secret store or a cache.

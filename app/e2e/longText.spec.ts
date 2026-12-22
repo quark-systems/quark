@@ -27,6 +27,7 @@ const SCREENS: [string, string, string][] = [
   ["overview", "#/p/longtext/overview", "main"],
   ["settings", "#/p/longtext/settings", "main"],
   ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
+  ["split plan", "#/p/longtext/split", "[data-testid=split-items]"],
   ["PR center", "#/prs", "main"],
   ["privacy", "#/privacy", "[data-testid=privacy]"],
   ["about", "#/about", "[data-testid=about]"],

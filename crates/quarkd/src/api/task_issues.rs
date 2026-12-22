@@ -205,6 +205,7 @@ mod tests {
             issue_id: "qk-1".into(),
             state: state.into(),
             task_state: task,
+            task_id: None,
             task_title: Some("Fix it".into()),
             pull_request_url: None,
         }

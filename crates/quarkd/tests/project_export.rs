@@ -1839,12 +1839,27 @@ async fn a_split_plan_is_shared_and_previewed_where_the_project_lives() {
     assert_eq!(cut(&later, &engine)["target"], "", "{m}");
     assert_eq!(cut(&later, &engine)["depends_on_target"], "engine", "{m}");
     assert!(m.get("checks").is_none(), "{m}");
+    // Every item, and the team that takes it.
+    let item = |m: &Value, id: &str| {
+        let items = m["items"].as_array().unwrap();
+        items.iter().find(|i| i["id"] == id).unwrap().clone()
+    };
+    assert_eq!(m["items"].as_array().unwrap().len(), 4, "{m}");
+    assert_eq!(
+        item(&m, &engine),
+        json!({"kind": "issue", "id": engine, "title": "Ship the engine",
+               "target": "engine", "labels": ["engine"]})
+    );
+    assert!(item(&m, &stays).get("target").is_none(), "{m}");
+    assert_eq!(item(&m, "cache")["title"], "The cache is in ~/lake", "{m}");
+    assert_eq!(item(&m, "cache")["target"], "engine", "{m}");
 
     // A worker on an issue holds it here.
     h.store.link_task_issue(&pid, "fm-1", &engine).unwrap();
     let (_, m) = call(&h.app, "GET", &preview, None).await;
     assert_eq!(m["checks"][0]["code"], "issue_in_work", "{m}");
     assert_eq!(m["checks"][0]["level"], "block", "{m}");
+    assert_eq!(item(&m, &engine)["in_work"], true, "{m}");
 
     // An edit against the plan as it was is refused; one against the plan
     // as it is goes through.
@@ -2060,7 +2075,14 @@ async fn a_project_splits_where_it_lives_and_the_split_can_be_undone() {
     assert_eq!(status, StatusCode::CONFLICT);
 
     // Work in a team since stops the undo until it is let go.
+    let since = format!("{uri}/undo");
+    let (status, left) = call(&h.app, "GET", &since, None).await;
+    assert_eq!(status, StatusCode::OK, "{left}");
+    assert_eq!(left, json!({"since": [], "at_work": []}));
     run_in(&engine, &["create", "Version the API", "--silent"]);
+    let (_, left) = call(&h.app, "GET", &since, None).await;
+    assert_eq!(left["since"][0]["project_id"], engine.as_str(), "{left}");
+    assert_eq!(left["since"][0]["issues"], 1, "{left}");
     let (status, body) = call(&h.app, "POST", &undo, Some(json!({}))).await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.to_string().contains("work_since"), "{body}");

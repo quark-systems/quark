@@ -50,6 +50,8 @@ runs on, then move the group if you want to
   nothing: counts per team, dependencies that become links, what stays
   (`left_behind`) and `checks`. An issue with a worker on it, or whose pull
   request is not landed, cannot change Projects (`issue_in_work`, blocking).
+  `items` lists every issue, memory and library file with the `target` that
+  takes it, for the app's review screen.
 - Refused with 400: a team (split its office), an archived Project, and one
   whose issues live in another tracker.
 - `POST /v1/projects/{id}:split` with the reviewed `revision` applies it.
@@ -59,12 +61,17 @@ runs on, then move the group if you want to
   forgotten and library files removed in one commit. Dependencies between
   Projects become links, and links from other Projects follow the issue.
 - A team not set up in time leaves the split `applying`; apply again to
-  finish it. The bundle waits in `<home>/splits/` until then, and
+  finish it. `running` on the plan says whether it is still being applied or
+  stopped part way. The bundle waits in `<home>/splits/` until then, and
   `start_task` refuses an issue that is on its way to a team.
 - `POST /v1/projects/{id}:unsplit` undoes it: the teams are archived and
   what they took is back as it was. Work in a team since stops the undo
   (`work_since`) unless `discard_work` is set; that work stays in the
-  archived team.
+  archived team. `GET .../split/undo` says beforehand what that is.
+- In the app this is Settings > Lifecycle > Split into teams, and
+  `#/p/<project>/split` (`app/src/screens/SplitPlan.tsx`). Moving an issue
+  out of a team that takes it by a label replaces that label with the ids of
+  the team's issues, so issues that get the label later no longer join it.
 - `DELETE .../split` on an applied split forgets how to undo it, so the
   office can plan another.
 - A team does not get the Project's secrets or cloud account

@@ -20,6 +20,7 @@ import { Accounts } from "./screens/Accounts";
 import { Connections } from "./screens/Connections";
 import { Hosts } from "./screens/Hosts";
 import { SettingsPage } from "./screens/settings/SettingsPage";
+import { SplitPlan } from "./screens/SplitPlan";
 import { Metrics } from "./screens/dashboard/Metrics";
 import { Overview } from "./screens/dashboard/Overview";
 import { Catalogue } from "./screens/Catalogue";
@@ -49,6 +50,7 @@ export const SCREENS: Screens = {
   dispatch: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="dispatch" />),
   overview: (r) => framed(r, r.project, <Overview key={r.project} project={r.project} />),
   settings: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group={r.group} setting={r.setting} />),
+  split: (r) => framed(r, r.project, <SplitPlan key={r.project} project={r.project} />),
   metrics: (r) => framed(r, r.project, <Metrics key={r.project} project={r.project} />),
   automation: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="notifications" />),
   task: (r) => <WorkerRoute key={r.id} id={r.id}>{(pid) => framed(r, pid, <Conversation key={pid} id={pid} worker={r.id} />)}</WorkerRoute>,

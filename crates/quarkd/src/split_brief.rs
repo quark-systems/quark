@@ -122,6 +122,7 @@ mod tests {
             updated_by: "Dana".into(),
             updated_at: String::new(),
             teams: Vec::new(),
+            running: false,
         };
         let preview = BundleManifest {
             format: String::new(),
