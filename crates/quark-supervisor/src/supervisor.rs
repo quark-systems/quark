@@ -2276,6 +2276,15 @@ impl Supervisor {
             return 0;
         };
         let message = self.confirm_pull_requests(&w, &record, &env.message).await;
+        // The forge may take seconds: the task may have been cancelled or
+        // relaunched meanwhile, and a stale `done` would undo that.
+        let current = self.fleet.get(project, &env.task).and_then(|w| w.current);
+        if current.as_ref().map(|g| g.id.as_str()) != Some(env.generation.as_str()) {
+            return 0;
+        }
+        let Some(record) = self.ledger.states().get(project, &env.task) else {
+            return 0;
+        };
         let events = crate::rules::message_transitions(
             record.state,
             &record.open_decisions,
