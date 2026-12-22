@@ -23976,6 +23976,13 @@
           "title"
         ],
         "properties": {
+          "arrives_as": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "In a transfer: its key or slug in the other Project, when the one it\nhas here is taken there."
+          },
           "closed": {
             "type": "boolean",
             "description": "The issue is closed, or the decision answered."
@@ -23990,6 +23997,10 @@
           },
           "kind": {
             "$ref": "#/components/schemas/SplitItemKind"
+          },
+          "known_there": {
+            "type": "boolean",
+            "description": "In a transfer: the other Project remembers the same already."
           },
           "labels": {
             "type": "array",

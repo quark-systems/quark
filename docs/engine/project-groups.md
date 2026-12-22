@@ -91,6 +91,12 @@ split's is. The Projects need not be in one group.
 - The coordinator reads the plan with `transfer_plan` and writes it with
   `propose_transfer`, naming the other Project by id or name. It has no tool
   to apply one.
+- In the app this is Settings > Lifecycle, under Hand work to another project
+  and Merge into another project, and `#/p/<project>/transfer`
+  (`app/src/screens/TransferPlan.tsx`). A merge takes everything, so the app
+  writes its plan itself; the coordinator picks what to hand over. Dropping a
+  team from its office's Overview is a merge into the office, or
+  `PUT /v1/projects/{id}/parent` with no parent.
 - `GET .../transfer/preview` changes nothing: `items` with where each goes,
   `links` (dependencies that will cross the two Projects), `joined` (links
   between them that become ordinary dependencies) and `checks`.

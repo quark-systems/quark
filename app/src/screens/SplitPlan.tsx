@@ -3,17 +3,17 @@
 // applies the plan. Then it shows the teams being set up, the result, and Undo.
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiError, type Project } from "../api";
-import type { ProjectSplit, SplitItem, SplitPreview, SplitReport } from "../api/splits";
+import type { ProjectSplit, SplitItem, SplitPreview, SplitReport, SplitSpec } from "../api/splits";
 import { askToChange, PlanSplitButton, UndoSplitDialog } from "../components/ProjectSplit";
 import { href } from "../nav";
-import { at, itemsOf, listed, OFFICE, plural, reassign, splitRows, waits, type SplitRow } from "../splitPlan";
+import { at, dropTeam, itemsOf, listed, OFFICE, plural, reassign, renameTeam, splitRows, waits, type SplitRow } from "../splitPlan";
 import { addProject, useStore } from "../store";
 import { ago, errText } from "../util";
-import { Banner, Button, ButtonLink, cx, Dialog, EmptyState, Fit, Select } from "../ui";
+import { Banner, Button, ButtonLink, cx, Dialog, EmptyState, Field, Fit, Select, TextInput } from "../ui";
 
 const POLL_MS = 3000;
 const PAGE = 20;
-const KIND = { issue: "Issue", memory: "Memory", artifact: "Library" } as const;
+const KIND = { issue: "Issue", memory: "Memory", artifact: "Library", decision: "Decision" } as const;
 
 const panel = "min-w-0 rounded-m border border-line bg-surface-1";
 const heading = "m-0 font-sans text-m font-semibold text-fg";
@@ -95,9 +95,18 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
   const [saving, setSaving] = useState(false);
   const [discarding, setDiscarding] = useState(false);
 
+  // An answer for a plan that has changed since is dropped: the newer plan has its own on the way.
+  const current = useRef(latest);
+  current.current = latest;
   const load = useCallback(async () => {
-    try { const next = await api.splitPreview(pid); setView({ split: latest, preview: next }); setUnfit(null); }
-    catch (e) { setView(null); setUnfit(errText(e)); }
+    try {
+      const next = await api.splitPreview(pid);
+      if (current.current !== latest) return;
+      setView({ split: latest, preview: next }); setUnfit(null);
+    } catch (e) {
+      if (current.current !== latest) return;
+      setView(null); setUnfit(errText(e));
+    }
     setSaving(false);
   }, [pid, latest]);
   useEffect(() => { void load(); }, [load]);
@@ -114,9 +123,12 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
   const n = plural(teams.length, "team");
 
   const move = async (item: SplitItem, to: string) => {
-    if (!preview || saving || at(item) === to) return;
+    if (preview && at(item) !== to) await save(reassign(split.spec, preview, item, to));
+  };
+  const save = async (spec: SplitSpec) => {
+    if (saving) return;
     setSaving(true); setErr(null);
-    try { onSplit(await api.saveSplit(pid, reassign(split.spec, preview, item, to), split.revision)); }
+    try { onSplit(await api.saveSplit(pid, spec, split.revision)); }
     catch (e) {
       if (e instanceof ApiError && e.status === 409) {
         await api.projectSplit(pid).then(onSplit).catch(() => setSaving(false));
@@ -143,7 +155,7 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
       {(err ?? failed) && <Banner tone="danger" title={err ? "Your change was not saved." : "The project was not split."} testid="split-error">{err ?? failed}</Banner>}
       {unfit && <Banner tone="danger" title="This plan no longer fits the project." testid="split-unfit">{unfit}. Ask the coordinator to change it.</Banner>}
       {!preview && !unfit && <span className="text-dim">Working out what goes where…</span>}
-      {preview && <Plan project={project} split={split} preview={preview} saving={saving} onMove={move} />}
+      {preview && <Plan project={project} split={split} preview={preview} saving={saving} onMove={move} onSpec={(spec) => void save(spec)} />}
       <div className="flex flex-wrap items-center gap-2 pt-1">
         <Button kind="primary" disabled={!preview || blocked || saving} onClick={() => void onApply(split.revision)} data-testid="split-apply">{`Split into ${n}`}</Button>
         {actions}
@@ -157,12 +169,18 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
   );
 }
 
-function Plan({ project, split, preview, saving, onMove }: {
-  project: Project; split: ProjectSplit; preview: SplitPreview; saving: boolean; onMove: (i: SplitItem, to: string) => void;
+function Plan({ project, split, preview, saving, onMove, onSpec }: {
+  project: Project; split: ProjectSplit; preview: SplitPreview; saving: boolean; onMove: (i: SplitItem, to: string) => void; onSpec: (spec: SplitSpec) => void;
 }) {
   const rows = splitRows(split.spec, preview, project.name);
-  const [on, setOn] = useState(rows[0].key);
-  const picked = rows.find((r) => r.key === on) ?? rows[0];
+  // By place in the plan: a renamed team gets another key.
+  const [on, setOn] = useState(0);
+  const pickedAt = Math.min(on, rows.length - 1);
+  const picked = rows[pickedAt];
+  const [asking, setAsking] = useState<"rename" | "drop" | null>(null);
+  const [typed, setName] = useState("");
+  const newName = typed.trim();
+  const taken = rows.some((r, i) => i !== pickedAt && r.name.toLowerCase() === newName.toLowerCase());
   const [shown, setShown] = useState(PAGE);
   const items = itemsOf(preview.items, picked.key);
   const waiting = waits(preview);
@@ -204,8 +222,8 @@ function Plan({ project, split, preview, saving, onMove }: {
           <div className="grid grid-cols-[minmax(0,1fr)_58px_72px_58px] gap-2 border-b border-line px-4 py-2.5 text-dim" aria-hidden="true">
             <span>Goes to</span><span className="text-right">Issues</span><span className="text-right">Memories</span><span className="text-right">Library</span>
           </div>
-          {rows.map((r) => (
-            <button key={r.key} type="button" aria-pressed={r.key === picked.key} onClick={() => { setOn(r.key); setShown(PAGE); }} data-testid="split-team"
+          {rows.map((r, n) => (
+            <button key={r.key} type="button" aria-pressed={r.key === picked.key} onClick={() => { setOn(n); setShown(PAGE); }} data-testid="split-team"
               aria-label={`${r.name}: ${plural(r.counts.issues, "issue")}, ${plural(r.counts.memories, "memory", "memories")}, ${plural(r.counts.artifacts, "library file")}`}
               className={cx("grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_58px_72px_58px] gap-2 border-0 border-b border-solid border-line px-4 py-3 text-left font-sans text-control text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
                 r.key === picked.key ? "bg-selection" : "bg-transparent hover:bg-selection-subtle")}>
@@ -219,7 +237,14 @@ function Plan({ project, split, preview, saving, onMove }: {
         </section>
         <section className={cx(panel, "flex-[1.3_1_480px]")} aria-label={picked.name} data-testid="split-items">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-            <Fit as="h2" className={heading}>{picked.name}</Fit><Fit className="text-dim">{repoLine(picked)}</Fit>
+            <span className="flex min-w-0 flex-[1_1_200px] flex-col gap-0.5"><Fit as="h2" className={heading}>{picked.name}</Fit><Fit className="text-dim">{repoLine(picked)}</Fit></span>
+            {picked.target && (
+              <span className="flex gap-1">
+                <Button kind="quiet" disabled={saving} onClick={() => { setName(picked.name); setAsking("rename"); }} data-testid="rename-team">Rename</Button>
+                <Button kind="quiet" disabled={saving || rows.length < 3} onClick={() => setAsking("drop")} data-testid="drop-team"
+                  title={rows.length < 3 ? "It is the only team. Discard the plan instead." : undefined}>Drop this team</Button>
+              </span>
+            )}
           </div>
           <Fit as="div" lines={3} className="mx-4 my-3 text-dim">
             {picked.target ? (picked.target.goal ? `Goal: ${picked.target.goal}` : `Same goal as ${project.name}.`) : "Keeps the plan, all decisions and the memories every team reads."}
@@ -245,6 +270,16 @@ function Plan({ project, split, preview, saving, onMove }: {
           )}
         </section>
       </div>
+      <Dialog open={asking === "rename"} onOpenChange={() => setAsking(null)} title={`Rename ${picked.name}`} form keep="Cancel" action="Rename" testid="rename-team-dialog"
+        canAct={newName !== "" && newName !== picked.name && !taken} onAction={() => onSpec(renameTeam(split.spec, pickedAt, newName))}>
+        <Field label="Team name" error={taken ? "Another project in this plan has that name." : undefined}>
+          <TextInput value={typed} onChange={(e) => setName(e.target.value)} />
+        </Field>
+      </Dialog>
+      <Dialog open={asking === "drop"} onOpenChange={() => setAsking(null)} title={`Drop ${picked.name} from the plan?`} keep="Keep the team" action="Drop the team" testid="drop-team-dialog"
+        onAction={() => onSpec(dropTeam(split.spec, pickedAt))}>
+        What it was to take stays in {project.name}: {plural(picked.counts.issues, "issue")}, {plural(picked.counts.memories, "memory", "memories")} and {plural(picked.counts.artifacts, "library file")}. You can still give them to another team.
+      </Dialog>
       {waiting.length > 0 && (
         <section className={cx(panel, "flex flex-col gap-1.5 px-4 py-3")} data-testid="split-waits">
           <h2 className={heading}>{waiting.length === 1 ? "1 issue will wait on another project's" : `${waiting.length} issues will wait on another project's`}</h2>

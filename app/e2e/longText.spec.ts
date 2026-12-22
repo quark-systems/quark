@@ -28,6 +28,7 @@ const SCREENS: [string, string, string][] = [
   ["settings", "#/p/longtext/settings", "main"],
   ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
   ["split plan", "#/p/longtext/split", "[data-testid=split-items]"],
+  ["hand-over plan", "#/p/longtext/transfer", "[data-testid=transfer-items]"],
   ["PR center", "#/prs", "main"],
   ["privacy", "#/privacy", "[data-testid=privacy]"],
   ["about", "#/about", "[data-testid=about]"],
@@ -47,6 +48,20 @@ for (const width of [1400, 1024]) for (const [name, hash, ready] of SCREENS) {
     expect(found, JSON.stringify(found, null, 1)).toEqual([]);
   });
 }
+
+test("long text stays inside its box: merge plan", async ({ page }) => {
+  await page.setViewportSize({ width: 1024, height: 900 });
+  await page.route(`${DAEMON}/v1/projects/longtext/transfer`, async (r) => {
+    const answer = await r.fetch();
+    await r.fulfill({ response: answer, json: { ...await answer.json(), spec: { to: "longtext", merge: true } } });
+  });
+  await open(page, "#/p/longtext/transfer");
+  await expect(page.getByTestId("merge-totals")).toBeVisible();
+  await page.waitForTimeout(300);
+  const found = await findOverflows(page);
+  await page.screenshot({ path: "test-results/long-text-merge.png" });
+  expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+});
 
 test("long text stays inside its box: worker view", async ({ page }) => {
   await page.setViewportSize({ width: 1024, height: 900 });

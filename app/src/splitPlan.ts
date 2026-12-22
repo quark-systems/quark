@@ -1,6 +1,7 @@
 // A split plan as the review screen shows it (quark#614): which team takes what, what waits across
 // projects, and moving one item to another team.
 import type { MoveCounts } from "./api";
+import type { TransferSpec } from "./api/transfers";
 import type { SplitItem, SplitLink, SplitPreview, SplitSpec, SplitTarget } from "./api/splits";
 
 /** Where the program office's items are listed: no team takes them. */
@@ -18,7 +19,7 @@ export function splitRows(spec: SplitSpec, preview: SplitPreview, project: strin
 
 export const at = (i: SplitItem) => i.target ?? OFFICE;
 
-const LIST = { issue: "issues", memory: "memories", artifact: "artifacts" } as const;
+const LIST = { issue: "issues", memory: "memories", artifact: "artifacts", decision: "decisions" } as const;
 
 /** The items `key` takes: issues in work first, then open issues, memories, library files and closed issues. */
 export function itemsOf(items: SplitItem[], key: string): SplitItem[] {
@@ -31,6 +32,7 @@ export function itemsOf(items: SplitItem[], key: string): SplitItem[] {
  * label takes its present issues by id instead of that label, since a label can't leave one out.
  */
 export function reassign(spec: SplitSpec, preview: SplitPreview, item: SplitItem, to: string): SplitSpec {
+  if (item.kind === "decision") return spec; // a split leaves them where they are
   const list = LIST[item.kind];
   return {
     ...spec,
@@ -46,6 +48,22 @@ export function reassign(spec: SplitSpec, preview: SplitPreview, item: SplitItem
     }),
   };
 }
+
+/** The transfer plan without `item`, which stays here. As in `reassign`, what a label took is written out by id. */
+export function keepHere(spec: TransferSpec, preview: SplitPreview, item: SplitItem): TransferSpec {
+  const list = LIST[item.kind];
+  const next = { ...spec, [list]: preview.items.filter((x) => x.kind === item.kind && x.target != null && x.id !== item.id).map((x) => x.id) };
+  if (item.kind === "issue") next.labels = (spec.labels ?? []).filter((l) => !item.labels?.includes(l));
+  return next;
+}
+
+/** The plan with its `n`th team under another name. */
+export const renameTeam = (spec: SplitSpec, n: number, name: string): SplitSpec =>
+  ({ ...spec, targets: spec.targets.map((t, i) => (i === n ? { ...t, name } : t)) });
+
+/** The plan without its `n`th team: what it took stays in the project. */
+export const dropTeam = (spec: SplitSpec, n: number): SplitSpec =>
+  ({ ...spec, targets: spec.targets.filter((_, i) => i !== n) });
 
 export interface Wait { issue: SplitItem; on: SplitItem; from: string; to: string }
 
@@ -74,6 +92,23 @@ export function parseProposed(text: string | null | undefined): ProposedSplit | 
   out.blocked = block ? block[1].trim().split("\n").length : 0;
   return out.teams.length ? out : null;
 }
+
+export interface ProposedTransfer { to: string; merge: boolean; issues: number; memories: number; files: number; decisions: number; blocked: number }
+
+/** What the coordinator's `propose_transfer` answered (crates/quarkd/src/transfer_brief.rs). */
+export function parseTransfer(text: string | null | undefined): ProposedTransfer | null {
+  const head = /^(Merge into|Hand over to) (.+), revision \d+ \(last changed by .*\)\. .* takes (\d+) issues \(\d+ open\), (\d+) memories, (\d+) library files and a copy of (\d+) decisions\.$/m.exec(text?.split("\n")[0] ?? "");
+  if (!head) return null;
+  const block = /it cannot be applied yet:\n((?:- .*\n?)+)/.exec(text!);
+  return { merge: head[1] === "Merge into", to: head[2], issues: Number(head[3]), memories: Number(head[4]), files: Number(head[5]), decisions: Number(head[6]),
+    blocked: block ? block[1].trim().split("\n").length : 0 };
+}
+
+/** What a transfer hands over, in words: "3 issues, 1 memory and 1 decision". */
+export const amounts = (n: { issues: number; memories: number; files: number; decisions: number }): string => listed([
+  n.issues && plural(n.issues, "issue"), n.memories && plural(n.memories, "memory", "memories"),
+  n.files && plural(n.files, "library file"), n.decisions && plural(n.decisions, "decision"),
+].filter(Boolean) as string[]) || "nothing";
 
 /** "Engine, Lake writes and Agent access". */
 export function listed(names: string[]): string {

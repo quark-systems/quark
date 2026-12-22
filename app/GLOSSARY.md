@@ -61,6 +61,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: child, sub-project, second mate.
 - **Split**: dividing a project into teams where it runs; it stays as their program office and keeps what no team takes. The coordinator writes the plan and only a person applies it. Moving a project is separate.
   _Avoid_: refactor, restructure, export.
+- **Hand over**: giving chosen issues, memories, library files and copies of decisions to another project that exists. The coordinator writes the plan and only a person applies it.
+  _Avoid_: transfer (in the app's words), export, move (that is where a project runs).
+- **Merge** (of projects): one project gives another everything it has and is archived.
+  _Avoid_: join, combine, fold.
 - **Import**: bringing projects, their work and memory over from another tool (firstmate first). Always previewed before anything is written; the other tool's folder is only read.
   _Avoid_: migrate, convert, sync.
 - **Archived project**: a project whose coordinator and workers are stopped and which is hidden from the left list and All projects, with everything kept. Unarchive brings it back. Deleting a project removes it from Quark for good; its repositories are never touched.

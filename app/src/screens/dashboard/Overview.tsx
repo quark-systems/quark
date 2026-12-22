@@ -21,6 +21,7 @@ import { libraryList, makerOf } from "../../artifacts";
 import { openArtifact } from "../../shell/projectPanel";
 import { ProjectLabel } from "../../ui/ProjectLabel";
 import { officeOf, teamsOf } from "../../projectGroups";
+import { TeamMenu } from "../../components/TeamMenu";
 
 /** How often the tab re-reads while open; the daemon folds new log entries on each read. */
 const REFRESH_MS = 5000;
@@ -301,6 +302,7 @@ function Teams({ pid }: { pid: string }) {
             {open > 0
               ? <a className="ov-when ov-stat" href={href({ name: "decisions", project: team.id })}>{open} to decide</a>
               : <span className="ov-when ov-stat faint">nothing to decide</span>}
+            <TeamMenu team={team} office={pid} />
           </li>
         ))}
       </ul>

@@ -234,6 +234,13 @@ pub struct SplitItem {
     /// The task working on it, once the board shows one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
+    /// In a transfer: its key or slug in the other Project, when the one it
+    /// has here is taken there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arrives_as: Option<String>,
+    /// In a transfer: the other Project remembers the same already.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub known_there: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

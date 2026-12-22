@@ -2383,6 +2383,17 @@ async fn work_goes_to_another_project_and_comes_back_with_what_was_done() {
     assert_eq!(seen["joined"].as_array().unwrap().len(), 2, "{seen}");
     let codes = check_codes(&seen);
     assert_eq!(codes, vec!["memory_renamed", "file_renamed"], "{seen}");
+    let item = |id: &str| {
+        let items = seen["items"].as_array().unwrap();
+        items.iter().find(|i| i["id"] == id).unwrap().clone()
+    };
+    assert_eq!(item("port")["arrives_as"], "port-from-tempo-portability");
+    assert_eq!(item("same")["known_there"], true, "{seen}");
+    assert_eq!(item(&design)["arrives_as"], "design-from-tempo-portability");
+    assert!(item(&plan).get("arrives_as").is_none(), "{seen}");
+    let named = format!("D-{} ", answered.number);
+    let title = item(&answered.id)["title"].as_str().unwrap().to_string();
+    assert!(title.starts_with(&named), "{title}");
 
     let go = format!("/v1/projects/{pid}:transfer");
     let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 1}))).await;

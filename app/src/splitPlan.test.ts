@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { SplitItem, SplitPreview, SplitSpec } from "./api/splits";
-import { itemsOf, listed, OFFICE, parseProposed, reassign, splitRows, waits } from "./splitPlan";
+import { amounts, dropTeam, itemsOf, keepHere, listed, OFFICE, parseProposed, parseTransfer, reassign, renameTeam, splitRows, waits } from "./splitPlan";
 
 const counts = { issues: 0, open_issues: 0, memories: 0, decisions: 0, open_decisions: 0, memory_proposals: 0, artifacts: 0, lfs_objects: 0 };
 const issue = (id: string, target: string | undefined, more: Partial<SplitItem> = {}): SplitItem => ({ kind: "issue", id, title: id, target, ...more });
@@ -63,4 +63,29 @@ Nothing has changed yet. Only the user can apply the plan.`;
     expect(parseProposed("This Project was split into Engine")).toBeNull();
     expect(listed(["Engine", "Lake writes", "Access"])).toBe("Engine, Lake writes and Access");
   });
+});
+
+describe("a plan to hand work over", () => {
+  const item = (kind: SplitItem["kind"], id: string, more: Partial<SplitItem> = {}): SplitItem => ({ kind, id, title: id, target: "lake", ...more });
+  const plan = { items: [item("issue", "t-1", { labels: ["lake"] }), item("issue", "t-2", { labels: ["lake", "docs"] }), item("issue", "t-3", { target: null }), item("decision", "d1")] } as SplitPreview;
+
+  it("keeps one item here, writing out what its label took", () => {
+    const spec = { to: "p2", labels: ["lake"], decisions: ["d1"] };
+    expect(keepHere(spec, plan, plan.items[0])).toEqual({ to: "p2", labels: [], issues: ["t-2"], decisions: ["d1"] });
+    expect(keepHere(spec, plan, plan.items[3])).toEqual({ to: "p2", labels: ["lake"], decisions: [] });
+  });
+
+  it("reads the coordinator's answer", () => {
+    const text = "Hand over to Lake, west, revision 2 (last changed by coordinator). Lake, west takes 3 issues (2 open), 1 memories, 0 library files and a copy of 1 decisions.\n\nIn the way; it cannot be applied yet:\n- t-1 has a worker on it\n\nNothing has changed yet.";
+    const p = parseTransfer(text)!;
+    expect(p).toEqual({ to: "Lake, west", merge: false, issues: 3, memories: 1, files: 0, decisions: 1, blocked: 1 });
+    expect(amounts(p)).toBe("3 issues, 1 memory and 1 decision");
+    expect(parseTransfer("no plan")).toBeNull();
+  });
+});
+
+it("renames and drops a team in the plan", () => {
+  const spec: SplitSpec = { targets: [{ name: "Engine", issues: ["t-1"] }, { name: "Lake" }] };
+  expect(renameTeam(spec, 1, "Lakehouse").targets).toEqual([{ name: "Engine", issues: ["t-1"] }, { name: "Lakehouse" }]);
+  expect(dropTeam(spec, 0).targets).toEqual([{ name: "Lake" }]);
 });
