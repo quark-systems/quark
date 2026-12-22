@@ -2097,3 +2097,59 @@ async fn a_project_splits_where_it_lives_and_the_split_can_be_undone() {
     assert_ne!(team(&r, 0), engine);
     assert_eq!(library(team(&r, 0)).await, vec![design]);
 }
+
+#[tokio::test]
+async fn a_split_that_stops_part_way_goes_on() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    beads_ready(&h, &pid).await;
+    let uri = format!("/v1/projects/{pid}/issues");
+    let new = json!({"title": "Ship the engine", "labels": ["engine"]});
+    let (status, i) = call(&h.app, "POST", &uri, Some(new)).await;
+    assert_eq!(status, StatusCode::CREATED, "{i}");
+    let issue = i["id"].as_str().unwrap().to_string();
+    let plan = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [{"name": "Engine", "labels": ["engine"]}]});
+    let (status, body) = call(&h.app, "PUT", &plan, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // The team is not set up in no time, so the Project keeps everything.
+    let split = format!("/v1/projects/{pid}:split");
+    let go = |wait: u64| {
+        let body = json!({"revision": 1, "wait_secs": wait});
+        call(&h.app, "POST", &split, Some(body))
+    };
+    let (status, r) = go(0).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applying", "{r}");
+    let team = r["split"]["teams"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state = |i: String| {
+        let (app, uri) = (h.app.clone(), format!("{uri}/{i}"));
+        async move { call(&app, "GET", &uri, None).await.1["status"].clone() }
+    };
+    assert_eq!(state(issue.clone()).await, "open");
+    assert_eq!(
+        h.store.issue_leaving(&pid, &issue).unwrap().as_deref(),
+        Some("Engine")
+    );
+    let (status, _) = raw(&h.app, "DELETE", &plan, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Applying it again finishes the same team.
+    let (status, r) = go(120).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applied", "{r}");
+    assert_eq!(r["split"]["teams"][0]["project_id"], team.as_str(), "{r}");
+    assert_eq!(state(issue.clone()).await, "closed");
+    let there = format!("/v1/projects/{team}/issues/{issue}");
+    let (_, moved) = call(&h.app, "GET", &there, None).await;
+    assert_eq!(moved["status"], "open", "{moved}");
+    assert_eq!(h.store.issue_leaving(&pid, &issue).unwrap(), None);
+}

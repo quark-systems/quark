@@ -248,7 +248,8 @@ pub struct BundleTarget {
     pub name: String,
     /// Its directory under `targets/`.
     pub dir: String,
-    /// In a group's bundle, the id the Project keeps.
+    /// In a group's bundle, the id the Project keeps, or the one a split
+    /// where it lives gives the team.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
     /// In a group's bundle, whether the Project was archived; it arrives

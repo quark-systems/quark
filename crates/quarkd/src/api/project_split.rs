@@ -12,7 +12,7 @@
 //! split is applied, and each step can run again, so a split that stopped
 //! goes on where it was. `POST /v1/projects/{id}:unsplit` undoes it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path as FsPath, PathBuf};
 
 use axum::extract::{Path, State};
@@ -201,16 +201,31 @@ async fn check(
     Ok(project_export::preview_teams(&src, project, spec).await?)
 }
 
-/// One split is applied or undone at a time.
-static WORKING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// The Projects whose split is being applied or undone now.
+static WORKING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
 
-fn working() -> Result<tokio::sync::MutexGuard<'static, ()>, ApiError> {
-    WORKING.try_lock().map_err(|_| {
-        conflict(
-            "split_running",
-            "a split is being applied or undone; wait for it",
-        )
-    })
+/// Holds one Project in [`WORKING`].
+struct Working(String);
+
+impl Working {
+    fn on(id: &str) -> Result<Self, ApiError> {
+        let mut busy = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+        if busy.insert(id.to_string()) {
+            Ok(Self(id.to_string()))
+        } else {
+            Err(conflict(
+                "split_running",
+                "the split is being applied or undone; wait for it",
+            ))
+        }
+    }
+}
+
+impl Drop for Working {
+    fn drop(&mut self) {
+        let mut busy = WORKING.lock().unwrap_or_else(|e| e.into_inner());
+        busy.remove(&self.0);
+    }
 }
 
 /// Apply the plan: make its teams, and make the Project their program
@@ -241,7 +256,7 @@ pub async fn apply_split(
 ) -> Result<Json<SplitReport>, ApiError> {
     // On its own task, so it finishes when the caller goes away.
     tokio::spawn(async move {
-        let _one = working()?;
+        let _one = Working::on(&id)?;
         apply(&state, &id, &input).await
     })
     .await
@@ -273,7 +288,7 @@ pub async fn undo_split(
     Json(input): Json<UndoSplit>,
 ) -> Result<Json<ProjectSplit>, ApiError> {
     tokio::spawn(async move {
-        let _one = working()?;
+        let _one = Working::on(&id)?;
         undo(&state, &id, &input).await
     })
     .await

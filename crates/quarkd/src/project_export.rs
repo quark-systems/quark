@@ -670,7 +670,10 @@ async fn split_into(
         targets.push(BundleTarget {
             name: settings.name,
             dir: dir.clone(),
-            project_id: None,
+            // Teams get their ids here: a bundle with one target would
+            // otherwise become the Project it was taken from.
+            project_id: (make == Make::Teams)
+                .then(|| format!("prj_{}", uuid::Uuid::now_v7().simple())),
             archived: false,
             project_repo_head: target_head,
             counts,
@@ -704,7 +707,12 @@ async fn split_into(
 
     let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
     let manifest = BundleManifest {
-        format: BUNDLE_FORMAT.into(),
+        format: if make == Make::Teams {
+            GROUP_FORMAT
+        } else {
+            BUNDLE_FORMAT
+        }
+        .into(),
         exported_at: crate::now_rfc3339(),
         source: BundleSource {
             project_id: project.id.clone(),

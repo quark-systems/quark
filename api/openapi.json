@@ -14296,7 +14296,7 @@
               "string",
               "null"
             ],
-            "description": "In a group's bundle, the id the Project keeps."
+            "description": "In a group's bundle, the id the Project keeps, or the one a split\nwhere it lives gives the team."
           },
           "project_repo_head": {
             "type": [
