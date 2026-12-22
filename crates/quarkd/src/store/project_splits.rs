@@ -49,6 +49,7 @@ fn split(row: Row) -> Result<ProjectSplit> {
                 name: t.name,
             })
             .collect(),
+        running: false,
     })
 }
 

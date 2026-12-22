@@ -22,7 +22,8 @@ use quark_auth::Claims;
 use quark_core::ProjectId;
 use quark_systems::{
     ApplySplit, BundleManifest, CheckLevel, ErrorBody, ImportOutcome, Project, ProjectImportReport,
-    ProjectLink, ProjectSplit, SaveProjectSplit, SplitReport, SplitSpec, SplitState, UndoSplit,
+    ProjectLink, ProjectSplit, SaveProjectSplit, SplitItem, SplitItemKind, SplitPreview,
+    SplitReport, SplitSpec, SplitState, TeamWork, UndoSplit, UndoSplitPreview,
 };
 use utoipa::OpenApi;
 
@@ -42,6 +43,7 @@ use crate::store::LinkKey;
         discard_split,
         preview_split,
         apply_split,
+        preview_undo,
         undo_split
     ),
     components(schemas(
@@ -50,7 +52,12 @@ use crate::store::LinkKey;
         SplitState,
         ApplySplit,
         UndoSplit,
-        SplitReport
+        SplitReport,
+        SplitPreview,
+        SplitItem,
+        SplitItemKind,
+        UndoSplitPreview,
+        TeamWork
     ))
 )]
 pub struct Api;
@@ -66,6 +73,10 @@ pub fn router() -> axum::Router<AppState> {
         .route(
             "/v1/projects/{id}/split/preview",
             axum::routing::get(preview_split),
+        )
+        .route(
+            "/v1/projects/{id}/split/undo",
+            axum::routing::get(preview_undo),
         )
 }
 
@@ -156,14 +167,15 @@ pub async fn discard_split(
 
 /// What the plan would do now: each team's counts, the dependencies that
 /// become links between Projects, what the Project keeps (`left_behind`),
-/// and what stands in the way (`checks`).
+/// what stands in the way (`checks`), and where every issue, memory and
+/// library file goes (`items`).
 #[utoipa::path(
     get,
     path = "/v1/projects/{id}/split/preview",
     tag = "projects",
     params(("id" = String, Path, description = "Project id")),
     responses(
-        (status = 200, body = BundleManifest),
+        (status = 200, body = SplitPreview),
         (status = 400, body = ErrorBody, description = "The plan no longer fits the Project"),
         (status = 404, body = ErrorBody, description = "No Project, or no plan")
     )
@@ -171,20 +183,22 @@ pub async fn discard_split(
 pub async fn preview_split(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<BundleManifest>, ApiError> {
+) -> Result<Json<SplitPreview>, ApiError> {
     let plan = plan(&state, &id).await?;
     let project = db(&state, move |s| s.get_project(&id)).await?;
     check(&state, &project, &plan.spec).await.map(Json)
 }
 
 async fn plan(state: &AppState, id: &str) -> Result<ProjectSplit, ApiError> {
-    let id = id.to_string();
-    db(state, move |s| {
-        s.get_project(&id)?;
-        s.project_split(&id)
+    let pid = id.to_string();
+    let mut split = db(state, move |s| {
+        s.get_project(&pid)?;
+        s.project_split(&pid)
     })
     .await?
-    .ok_or_else(ApiError::not_found)
+    .ok_or_else(ApiError::not_found)?;
+    split.running = Working::has(id);
+    Ok(split)
 }
 
 /// Works the split out without keeping it.
@@ -192,7 +206,7 @@ async fn check(
     state: &AppState,
     project: &Project,
     spec: &SplitSpec,
-) -> Result<BundleManifest, ApiError> {
+) -> Result<SplitPreview, ApiError> {
     let src = Sources {
         store: &state.store,
         beads: &state.beads,
@@ -208,6 +222,13 @@ static WORKING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTree
 struct Working(String);
 
 impl Working {
+    fn has(id: &str) -> bool {
+        WORKING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(id)
+    }
+
     fn on(id: &str) -> Result<Self, ApiError> {
         let mut busy = WORKING.lock().unwrap_or_else(|e| e.into_inner());
         if busy.insert(id.to_string()) {
@@ -262,6 +283,31 @@ pub async fn apply_split(
     .await
     .map_err(internal)?
     .map(Json)
+}
+
+/// What undoing the split would leave behind: work the teams did since, and
+/// workers that must finish first.
+#[utoipa::path(
+    get,
+    path = "/v1/projects/{id}/split/undo",
+    tag = "projects",
+    params(("id" = String, Path, description = "Project id")),
+    responses(
+        (status = 200, body = UndoSplitPreview),
+        (status = 404, body = ErrorBody),
+        (status = 409, body = ErrorBody, description = "`not_split`, or a team `moved`")
+    )
+)]
+pub async fn preview_undo(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<UndoSplitPreview>, ApiError> {
+    if plan(&state, &id).await?.state == SplitState::Proposed {
+        return Err(conflict("not_split", "this split has not been applied"));
+    }
+    let record = record(&state, &id).await?;
+    let teams = made(&state, &record).await?;
+    left_by_undo(&state, &teams).await.map(Json)
 }
 
 /// Undo an applied split, or one that stopped part way.
@@ -326,7 +372,7 @@ async fn apply(state: &AppState, id: &str, input: &ApplySplit) -> Result<SplitRe
         tell(state, &project, &record).await;
     }
     Ok(SplitReport {
-        split: plan(state, id).await?,
+        split: finished(state, id).await?,
         import,
     })
 }
@@ -552,15 +598,11 @@ async fn give_up(
     Ok(())
 }
 
-async fn undo(state: &AppState, id: &str, input: &UndoSplit) -> Result<ProjectSplit, ApiError> {
-    let split = plan(state, id).await?;
-    if split.state == SplitState::Proposed {
-        return Err(conflict("not_split", "this split has not been applied"));
-    }
-    not_moved(state, id).await?;
-    let project = get(state, id).await?;
-    let record = record(state, id).await?;
-    // The teams that were made: one that stopped early may lack some.
+/// The teams that were made: a split that stopped early may lack some.
+async fn made<'a>(
+    state: &AppState,
+    record: &'a SplitRecord,
+) -> Result<Vec<(Project, &'a TakenTeam)>, ApiError> {
     let mut teams = Vec::new();
     for t in &record.teams {
         let tid = t.project_id.clone();
@@ -575,12 +617,19 @@ async fn undo(state: &AppState, id: &str, input: &UndoSplit) -> Result<ProjectSp
             teams.push((p, t));
         }
     }
-    let mut busy = Vec::new();
-    let mut since = Vec::new();
-    for (p, t) in &teams {
+    Ok(teams)
+}
+
+/// What the teams did since the split, and what is still at work in them.
+async fn left_by_undo(
+    state: &AppState,
+    teams: &[(Project, &TakenTeam)],
+) -> Result<UndoSplitPreview, ApiError> {
+    let mut left = UndoSplitPreview::default();
+    for (p, t) in teams {
         let tid = p.id.clone();
         let tasks = db(state, move |s| s.list_tasks(&tid)).await?;
-        busy.extend(
+        left.at_work.extend(
             tasks
                 .iter()
                 .filter(|t| super::project_move::at_work(t))
@@ -595,17 +644,41 @@ async fn undo(state: &AppState, id: &str, input: &UndoSplit) -> Result<ProjectSp
             Err(_) => 0,
         };
         if tasks.len() + changed > 0 {
-            since.push(format!(
-                "{}: {} tasks, {changed} issues new or changed",
-                p.name,
-                tasks.len()
-            ));
+            left.since.push(TeamWork {
+                project_id: p.id.clone(),
+                name: p.name.clone(),
+                tasks: tasks.len(),
+                issues: changed,
+            });
         }
     }
-    if !busy.is_empty() {
-        return Err(super::project_move::workers_running(&busy));
+    Ok(left)
+}
+
+async fn undo(state: &AppState, id: &str, input: &UndoSplit) -> Result<ProjectSplit, ApiError> {
+    let split = plan(state, id).await?;
+    if split.state == SplitState::Proposed {
+        return Err(conflict("not_split", "this split has not been applied"));
     }
-    if !since.is_empty() && !input.discard_work {
+    not_moved(state, id).await?;
+    let project = get(state, id).await?;
+    let record = record(state, id).await?;
+    let teams = made(state, &record).await?;
+    let left = left_by_undo(state, &teams).await?;
+    if !left.at_work.is_empty() {
+        return Err(super::project_move::workers_running(&left.at_work));
+    }
+    if !left.since.is_empty() && !input.discard_work {
+        let since: Vec<String> = left
+            .since
+            .iter()
+            .map(|t| {
+                format!(
+                    "{}: {} tasks, {} issues new or changed",
+                    t.name, t.tasks, t.issues
+                )
+            })
+            .collect();
         return Err(conflict(
             "work_since",
             &format!(
@@ -699,7 +772,14 @@ async fn undo(state: &AppState, id: &str, input: &UndoSplit) -> Result<ProjectSp
         "The split was undone. This Project has its issues, memories and library files back, and the teams are archived.".into(),
     )
     .await;
-    plan(state, id).await
+    finished(state, id).await
+}
+
+/// The plan as it is once the work that asks is over.
+async fn finished(state: &AppState, id: &str) -> Result<ProjectSplit, ApiError> {
+    let mut split = plan(state, id).await?;
+    split.running = false;
+    Ok(split)
 }
 
 /// Repoints every link of Project `id` whose waiting or blocking issue has

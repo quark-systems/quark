@@ -18,6 +18,7 @@ import { ProjectIconPicker } from "../../components/ProjectIconPicker";
 import { ProgramOffice } from "../../components/ProgramOffice";
 import { ProjectLifecycle } from "../../components/ProjectLifecycle";
 import { ProjectMoveSection } from "../../components/ProjectMove";
+import { ProjectSplitControl } from "../../components/ProjectSplit";
 import { ProjectRepos } from "../../components/ProjectRepos";
 import { ProjectSecrets } from "../../components/ProjectSecrets";
 import { IssueTracking } from "../dashboard/IssueTracking";
@@ -140,6 +141,7 @@ const PARTS: Record<string, (p: RowProps) => Parts> = {
 
   hide: ({ ctx }) => ({ control: <HideProject project={ctx.project} /> }),
   "where-it-runs": ({ ctx }) => ({ children: <ProjectMoveSection project={ctx.project} /> }),
+  split: ({ ctx }) => ({ control: <ProjectSplitControl project={ctx.project} /> }),
   archive: ({ ctx }) => ({ children: <ProjectLifecycle project={ctx.project} /> }),
 };
 

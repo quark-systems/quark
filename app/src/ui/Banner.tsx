@@ -5,10 +5,11 @@ import React from "react";
 import { cx } from "./cx";
 import { PillState, StateShape } from "./StatePill";
 
-export type BannerTone = "danger" | "info" | "ok" | "neutral";
+export type BannerTone = "danger" | "warn" | "info" | "ok" | "neutral";
 
 const LOOK: Record<BannerTone, { border: string; shape: PillState }> = {
   danger: { border: "border-red/50", shape: "failed" },
+  warn: { border: "border-yellow/50", shape: "warn" },
   info: { border: "border-blue/40", shape: "busy" },
   ok: { border: "border-green/40", shape: "done" },
   neutral: { border: "border-line-2", shape: "idle" },

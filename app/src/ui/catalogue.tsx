@@ -656,6 +656,7 @@ export const CATALOGUE: CatalogueEntry[] = [
     example: () => (
       <div className="flex flex-col gap-2" style={{ width: "100%", maxWidth: 560 }}>
         <Banner tone="danger" title="Leo Marsh's runtime can't wake." action={<Button>See usage</Button>}>No room on the cluster.</Banner>
+        <Banner tone="warn" title="Engine has done work since.">It stays in the archived Engine.</Banner>
         <Banner tone="info" title="IBM changed the Bob license." action={<Button>Review license</Button>}>Accept it to keep Bob on.</Banner>
         <Banner tone="ok" title="GitHub is connected.">12 repositories are available.</Banner>
       </div>

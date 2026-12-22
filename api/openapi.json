@@ -8898,7 +8898,7 @@
         "tags": [
           "projects"
         ],
-        "summary": "What the plan would do now: each team's counts, the dependencies that\nbecome links between Projects, what the Project keeps (`left_behind`),\nand what stands in the way (`checks`).",
+        "summary": "What the plan would do now: each team's counts, the dependencies that\nbecome links between Projects, what the Project keeps (`left_behind`),\nwhat stands in the way (`checks`), and where every issue, memory and\nlibrary file goes (`items`).",
         "operationId": "preview_split",
         "parameters": [
           {
@@ -8916,7 +8916,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/BundleManifest"
+                  "$ref": "#/components/schemas/SplitPreview"
                 }
               }
             }
@@ -8933,6 +8933,56 @@
           },
           "404": {
             "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/split/undo": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What undoing the split would leave behind: work the teams did since, and\nworkers that must finish first.",
+        "operationId": "preview_undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UndoSplitPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_split`, or a team `moved`",
             "content": {
               "application/json": {
                 "schema": {
@@ -21561,6 +21611,10 @@
             "format": "int64",
             "description": "Goes up on every change."
           },
+          "running": {
+            "type": "boolean",
+            "description": "It is being applied or undone right now. `applying` without it means\nthe split stopped part way."
+          },
           "spec": {
             "$ref": "#/components/schemas/SplitSpec"
           },
@@ -23449,6 +23503,65 @@
           }
         }
       },
+      "SplitItem": {
+        "type": "object",
+        "description": "One thing a split gives to a team or leaves with the program office.",
+        "required": [
+          "kind",
+          "id",
+          "title"
+        ],
+        "properties": {
+          "closed": {
+            "type": "boolean",
+            "description": "The issue is closed."
+          },
+          "id": {
+            "type": "string",
+            "description": "The issue's id, the memory's key or the artifact's id."
+          },
+          "in_work": {
+            "type": "boolean",
+            "description": "The issue has a worker on it, or a pull request that is not landed,\nso it cannot change Projects."
+          },
+          "kind": {
+            "$ref": "#/components/schemas/SplitItemKind"
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "An issue's labels, by which a target may take it."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of the target that takes it; absent when it stays."
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The task working on it, once the board shows one."
+          },
+          "title": {
+            "type": "string",
+            "description": "The issue's or artifact's title, or how the memory starts."
+          }
+        }
+      },
+      "SplitItemKind": {
+        "type": "string",
+        "enum": [
+          "issue",
+          "memory",
+          "artifact"
+        ]
+      },
       "SplitPlan": {
         "type": "object",
         "description": "`GET /v1/projects/{id}/split-plan`: the split the Project's plan makes.",
@@ -23485,6 +23598,29 @@
             "$ref": "#/components/schemas/SplitSpec"
           }
         }
+      },
+      "SplitPreview": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BundleManifest"
+          },
+          {
+            "type": "object",
+            "required": [
+              "items"
+            ],
+            "properties": {
+              "items": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SplitItem"
+                },
+                "description": "Every issue, memory and library file of the Project."
+              }
+            }
+          }
+        ],
+        "description": "`GET /v1/projects/{id}/split/preview`: what the plan would do now, and\nwhere each item goes."
       },
       "SplitReport": {
         "type": "object",
@@ -24393,6 +24529,33 @@
           "unknown"
         ]
       },
+      "TeamWork": {
+        "type": "object",
+        "description": "What a team has done since a split made it.",
+        "required": [
+          "project_id",
+          "name",
+          "tasks",
+          "issues"
+        ],
+        "properties": {
+          "issues": {
+            "type": "integer",
+            "description": "Issues new or changed since.",
+            "minimum": 0
+          },
+          "name": {
+            "type": "string"
+          },
+          "project_id": {
+            "type": "string"
+          },
+          "tasks": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
       "TelemetryEvent": {
         "type": "object",
         "description": "An event as Quark recorded it, whether or not it was sent.",
@@ -25121,6 +25284,30 @@
           "discard_work": {
             "type": "boolean",
             "description": "Undo it although teams have done work since, which stays in the\narchived teams."
+          }
+        }
+      },
+      "UndoSplitPreview": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/split/undo`: what undoing the split would leave\nbehind.",
+        "required": [
+          "since",
+          "at_work"
+        ],
+        "properties": {
+          "at_work": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Titles of tasks whose workers must finish or be cancelled first."
+          },
+          "since": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TeamWork"
+            },
+            "description": "Teams that have done work since; it stays in them, archived."
           }
         }
       },

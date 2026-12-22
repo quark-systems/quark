@@ -6,10 +6,11 @@ import { useMemo, useState } from "react";
 import type { Decision } from "../../api";
 import { href } from "../../nav";
 import { useStore } from "../../store";
-import { DecisionCard } from "../../ui";
-import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction } from "./actions";
+import { ButtonLink, DecisionCard } from "../../ui";
+import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction, SplitAction } from "./actions";
 import { artifactRef } from "../../objectRefs";
 import { artifactBySlug } from "../../artifacts";
+import { listed, plural } from "../../splitPlan";
 import { ObjectRef } from "../../ui/ObjectRef";
 import { rise, useTranscript } from "./context";
 import { DiffCard } from "./DiffCard";
@@ -124,6 +125,7 @@ function ActionCard({ id, action }: { id: number; action: CoordinatorAction }) {
     : undefined);
   if (action.kind === "ask") return <AskCard id={id} action={action} />;
   if (action.kind === "artifact") return <PublishedCard id={id} action={action} />;
+  if (action.kind === "split") return <SplitCard id={id} action={action} />;
   const decision = action.kind === "decision";
   return (
     <div className={"tx-action tx-action-" + action.kind + rise(id, freshAfter)} data-testid="coordinator-action">
@@ -136,6 +138,23 @@ function ActionCard({ id, action }: { id: number; action: CoordinatorAction }) {
         {decision && action.reason && <div className="tx-action-reason"><BeadText text={action.reason} project={project} /></div>}
         {decision && project && <a className="tx-action-link" href={href({ name: "decisions", project, id: held })}>Open decision</a>}
       </div>
+    </div>
+  );
+}
+
+/** A plan to split the project, opening its review. */
+function SplitCard({ id, action }: { id: number; action: SplitAction }) {
+  const { freshAfter, project } = useTranscript();
+  return (
+    <div className={"tx-action tx-action-split flex-wrap" + rise(id, freshAfter)} data-testid="split-proposed">
+      <div className="tx-action-body basis-60">
+        <b className="font-semibold wrap-anywhere">Split into {listed(action.teams)}</b>
+        <span className="tx-action-reason">
+          {plural(action.issues, "issue")}, {plural(action.memories, "memory", "memories")} and {plural(action.files, "library file")} go to teams.
+          {action.blocked > 0 && ` ${plural(action.blocked, "thing is", "things are")} in the way.`}
+        </span>
+      </div>
+      {project && <ButtonLink kind="primary" href={href({ name: "split", project })}>Review the plan</ButtonLink>}
     </div>
   );
 }

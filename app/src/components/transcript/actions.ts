@@ -6,6 +6,7 @@
 import type { DecisionOption } from "../../api";
 import type { Step } from "./turns";
 import { parsePublished } from "../../artifacts";
+import { parseProposed, type ProposedSplit } from "../../splitPlan";
 
 /** A question the native coordinator filed with `ask_user`, as it asked it. */
 export interface AskAction {
@@ -22,7 +23,11 @@ export interface AskAction {
 /** An artifact the coordinator published with `publish_artifact`. */
 export interface ArtifactAction { kind: "artifact"; slug: string; title: string; version: number }
 
+/** A plan to split the Project that the coordinator wrote with `propose_split`. */
+export interface SplitAction extends ProposedSplit { kind: "split" }
+
 export type CoordinatorAction =
+  | SplitAction
   | ArtifactAction
   | { kind: "spawn"; task: string; role: "worker" | "scout" | "second mate"; relaunch: boolean }
   | { kind: "decision"; task: string; reason?: string }
@@ -39,6 +44,10 @@ export function coordinatorAction(step: Step): CoordinatorAction | null {
   const name = kiro?.name ?? step.call.tool_name;
   if (isAskUser(name)) return askAction(step, kiro?.input);
   if (isTool(name, "publish_artifact")) return artifactAction(step);
+  if (isTool(name, "propose_split")) {
+    const p = parseProposed(step.result?.text);
+    return p && { kind: "split", ...p };
+  }
   const tool = step.call.tool;
   if (tool && tool.kind !== "shell") return null;
   const command = tool?.command ?? commandFromInput(step.call.text);
@@ -133,6 +142,7 @@ function commandFromInput(text: string): string | null {
 /** "Started worker", "Relaunched scout", "Asked you to decide": the card's heading, before the task name. */
 export function actionTitle(a: CoordinatorAction): string {
   if (a.kind === "decision" || a.kind === "ask") return "Asked you to decide";
+  if (a.kind === "split") return "Wrote a plan to split the project";
   if (a.kind === "artifact") return a.version > 1 ? `Published version ${a.version}` : "Added to the library";
   return `${a.relaunch ? "Relaunched" : "Started"} ${a.role}`;
 }

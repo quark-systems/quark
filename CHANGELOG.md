@@ -14,8 +14,9 @@ page lists every merged pull request.
   revision so the coordinator and people can both change it, and `/split/preview` shows what each team would take, what
   stays and what stands in the way. Applying it (`POST /v1/projects/{id}:split`) makes the teams and turns the project
   into their program office; `:unsplit` puts everything back and archives the teams. Coordinators
-  read and write the plan (`split_plan`, `propose_split`) and only a person applies it. There is no screen for it yet
-  (quark#614).
+  read and write the plan (`split_plan`, `propose_split`) and only a person applies it. In the app, Settings > Lifecycle >
+  Split into teams asks the coordinator for a plan and opens its review: who takes what, with each item movable to another
+  team, then the teams being set up, and Undo with what it would leave behind (quark#614).
 - Move a group: a program office and all its teams move to a Quark Cluster together, keeping their ids, office and issue
   links, and Undo move and Move back take the whole group (`group` on `POST /v1/projects/{id}:move` and
   `GET /v1/projects/{id}/export`). Open issue links with a

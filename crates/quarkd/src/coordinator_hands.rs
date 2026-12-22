@@ -316,6 +316,7 @@ impl EngineHands {
             .ok_or_else(|| CoreError::Invalid("issues are not available in this daemon".into()))?;
         crate::project_export::preview_teams(&issues.sources(), project, spec)
             .await
+            .map(|p| p.manifest)
             .map_err(|e| match e {
                 crate::project_export::ExportError::Invalid(why) => CoreError::Invalid(why),
                 e => CoreError::Backend(e.to_string()),
