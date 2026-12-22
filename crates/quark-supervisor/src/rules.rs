@@ -15,11 +15,14 @@ use quark_systems::TaskState;
 /// `known` is every pull request the task already has. A report naming a
 /// new one records it at once ([`TaskEvent::PullRequest`]); a `done` that
 /// names none still goes to review on the ones the task has, so a pull
-/// request reported mid-task is not marked done before it lands.
+/// request reported mid-task is not marked done before it lands. `removed`
+/// is what was taken off the task: the message naming one counts as not
+/// naming it.
 pub fn message_transitions(
     state: TaskState,
     open_decisions: &BTreeSet<String>,
     known: &[String],
+    removed: &BTreeSet<String>,
     message: &WorkerMessage,
 ) -> Vec<TaskEvent> {
     if state.is_finished() {
@@ -44,7 +47,7 @@ pub fn message_transitions(
     }
     if let WorkerMessage::Report { pull_requests, .. } = message {
         for url in pull_requests {
-            if !known.contains(url) {
+            if !known.contains(url) && !removed.contains(url) {
                 events.push(TaskEvent::PullRequest { url: url.clone() });
             }
         }
@@ -67,6 +70,7 @@ pub fn message_transitions(
                 events.push(TaskEvent::Resumed);
             }
             let mut prs = m.pull_requests();
+            prs.retain(|pr| !removed.contains(pr));
             if prs.is_empty() {
                 prs = known.to_vec();
             }
@@ -110,7 +114,13 @@ mod tests {
             pull_request: Some("https://github.com/o/r/pull/20".into()),
             more_pull_requests: vec!["https://github.com/o/r/pull/21".into()],
         };
-        let events = message_transitions(TaskState::Running, &BTreeSet::new(), &[], &done);
+        let events = message_transitions(
+            TaskState::Running,
+            &BTreeSet::new(),
+            &[],
+            &BTreeSet::new(),
+            &done,
+        );
         assert_eq!(
             events,
             vec![
@@ -128,14 +138,24 @@ mod tests {
             more_pull_requests: vec![],
         };
         assert_eq!(
-            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &plain),
+            message_transitions(
+                TaskState::Running,
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+                &plain
+            ),
             vec![TaskEvent::Completed]
         );
         // A late `done` from a cancelled or failed task's worker is not a
         // landing.
         for s in [TaskState::Cancelled, TaskState::Failed, TaskState::Done] {
-            assert!(message_transitions(s, &BTreeSet::new(), &[], &plain).is_empty());
-            assert!(message_transitions(s, &BTreeSet::new(), &[], &done).is_empty());
+            assert!(
+                message_transitions(s, &BTreeSet::new(), &[], &BTreeSet::new(), &plain).is_empty()
+            );
+            assert!(
+                message_transitions(s, &BTreeSet::new(), &[], &BTreeSet::new(), &done).is_empty()
+            );
         }
     }
 
@@ -149,7 +169,13 @@ mod tests {
         };
         let pr7 = "https://github.com/o/r/pull/7".to_string();
         assert_eq!(
-            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &opened),
+            message_transitions(
+                TaskState::Running,
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+                &opened
+            ),
             vec![TaskEvent::PullRequest { url: pr7.clone() }]
         );
         // Named again: nothing new.
@@ -157,6 +183,7 @@ mod tests {
             TaskState::Running,
             &BTreeSet::new(),
             std::slice::from_ref(&pr7),
+            &BTreeSet::new(),
             &opened
         )
         .is_empty());
@@ -168,7 +195,13 @@ mod tests {
             pull_requests: vec![pr7.clone()],
         };
         assert_eq!(
-            message_transitions(TaskState::Running, &BTreeSet::new(), &[], &blocked),
+            message_transitions(
+                TaskState::Running,
+                &BTreeSet::new(),
+                &[],
+                &BTreeSet::new(),
+                &blocked
+            ),
             vec![
                 TaskEvent::Blocked {
                     reason: "needs review".into()
@@ -187,11 +220,33 @@ mod tests {
                 TaskState::Running,
                 &BTreeSet::new(),
                 std::slice::from_ref(&pr7),
+                &BTreeSet::new(),
                 &plain
             ),
             vec![TaskEvent::InReview {
                 pull_request: Some(pr7)
             }]
         );
+    }
+
+    #[test]
+    fn a_removed_pull_request_named_again_counts_as_not_named() {
+        let stray = "https://github.com/o/r/pull/226".to_string();
+        let kept = "https://github.com/o/r/pull/7".to_string();
+        let removed = BTreeSet::from([stray.clone()]);
+        let done = |prs: Vec<String>| WorkerMessage::Done {
+            summary: "x".into(),
+            pull_request: prs.first().cloned(),
+            more_pull_requests: prs.into_iter().skip(1).collect(),
+        };
+        let run = |known: &[String], m: &WorkerMessage| {
+            message_transitions(TaskState::Running, &BTreeSet::new(), known, &removed, m)
+        };
+        let review = vec![TaskEvent::InReview {
+            pull_request: Some(kept.clone()),
+        }];
+        assert_eq!(run(&[], &done(vec![stray.clone(), kept.clone()])), review);
+        assert_eq!(run(&[kept], &done(vec![stray.clone()])), review);
+        assert_eq!(run(&[], &done(vec![stray])), vec![TaskEvent::Completed]);
     }
 }

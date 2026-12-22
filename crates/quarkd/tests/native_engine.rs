@@ -14,7 +14,7 @@ use std::time::Duration;
 use common::{eventually, received, Env};
 use quark_core::fake::MemoryHosts;
 use quark_core::host::{Capacity, Health, Host, HostRegistry, Platform, RuntimeKind};
-use quark_core::ProjectId;
+use quark_core::{ProjectId, TaskId};
 use quark_dispatch::classify::{Answer, Classification};
 use quark_dispatch::{FixedQuota, Given, ProviderFamilies, Settings};
 use quark_harness::ManifestRegistry;
@@ -509,6 +509,45 @@ async fn a_task_whose_pull_requests_all_closed_fails() {
     // Again: a no-op.
     engine.pull_requests_closed(&ws, "t1", &urls).await.unwrap();
     assert_eq!(state(&engine, &ws, "t1").await, TaskState::Failed);
+}
+
+/// A stray pull request that does not exist holds a task in review until
+/// the merge of its real one is reported (quark#687); then the task is done.
+#[tokio::test]
+async fn a_stray_pull_request_does_not_keep_a_merged_task_open() {
+    use quark_verify::{FakeForge, PullHead, PullState};
+
+    let env = Env::new();
+    let sup = Arc::new(env.supervisor(Arc::new(PtySupervisor::new())).await);
+    let forge = Arc::new(FakeForge::new());
+    let engine = NativeEngine::with_forge(env.log(), sup.clone(), forge.clone());
+    let ws = ws(&env);
+    sup.spawn(env.request("t1")).await.unwrap();
+    let stray = "https://github.com/o/r/pull/226";
+    let (p, t) = (ProjectId::from(ws.project_id.as_str()), TaskId::from("t1"));
+    assert!(sup.record_pull_request(&p, &t, stray).await.unwrap());
+    engine.send_message(&ws, "t1", "ship it").await.unwrap();
+    eventually("review", async || {
+        state(&engine, &ws, "t1").await == TaskState::InReview
+    })
+    .await;
+    forge.set_pull(
+        "o/r",
+        7,
+        PullHead {
+            sha: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "quark/t1".into(),
+            base: "main".into(),
+            state: PullState::Merged,
+        },
+    );
+    let url = "https://github.com/o/r/pull/7";
+    // The stray cannot be read: it may exist, so the task waits.
+    engine.pull_request_merged(&ws, "t1", url).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::InReview);
+    forge.set_no_pull("o/r", 226);
+    engine.pull_request_merged(&ws, "t1", url).await.unwrap();
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::Done);
 }
 
 /// A cancelled task's pull request is not stranded: a person can still

@@ -1310,6 +1310,22 @@ impl Hands for EngineHands {
                 list.reverse();
                 Ok(proposal_lines(&list, all))
             }
+            ToolCall::RemovePullRequest { url, .. } => {
+                let (store, pid) = (self.store.clone(), ws.project_id.clone());
+                let at = url.trim().to_string();
+                let pr =
+                    blocking_refused(format!("this Project tracks no pull request {at}"), {
+                        let at = at.clone();
+                        move || store.pull_request_by_url(&pid, &at)
+                    })
+                    .await?;
+                crate::pr_center::remove(&self.store, self.engine.as_ref(), &pr.id)
+                    .await
+                    .map_err(|e| CoreError::Backend(e.to_string()))?;
+                Ok(format!(
+                    "Removed {at} from the Project's pull requests and its tasks. A task in review whose other pull requests all landed is done within a minute."
+                ))
+            }
             ToolCall::WithdrawMemory { id, reason } => {
                 let reason = reason.trim();
                 if reason.len() > 1000 || reason.contains('\n') {

@@ -429,6 +429,41 @@ async fn a_pull_request_found_elsewhere_is_recorded_once_and_keeps_the_state() {
 }
 
 #[tokio::test]
+async fn a_removed_pull_request_stays_off_the_task_and_no_longer_holds_it() {
+    let env = Env::new();
+    let pty = Arc::new(PtySupervisor::new());
+    let sup = env.supervisor(pty.clone()).await;
+    let (p, t) = ids("t1");
+    let url = "https://github.com/o/r/pull/226";
+    assert!(!sup.remove_pull_request(&p, &t, url).await.unwrap());
+    sup.spawn(env.request("t1")).await.unwrap();
+    assert!(sup.record_pull_request(&p, &t, url).await.unwrap());
+
+    // Mid-task: it is dropped, and finding it again changes nothing.
+    assert!(sup.remove_pull_request(&p, &t, url).await.unwrap());
+    let (record, _) = sup.task(&p, &t).unwrap();
+    assert_eq!(record.state, TaskState::Running);
+    assert!(record.pull_requests.is_empty());
+    assert_eq!(record.pull_request, None);
+    assert!(!sup.record_pull_request(&p, &t, url).await.unwrap());
+
+    // In review on one pull request; without it there is nothing to land.
+    sup.steer(&p, &t, "ship").await.unwrap();
+    eventually("review", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::InReview
+    })
+    .await;
+    let (record, _) = sup.task(&p, &t).unwrap();
+    let shipped = record.pull_request.unwrap();
+    assert_eq!(record.pull_requests, vec![shipped.clone()]);
+    assert!(sup.remove_pull_request(&p, &t, &shipped).await.unwrap());
+    assert_eq!(sup.task(&p, &t).unwrap().0.state, TaskState::Done);
+    // Again, on a finished task: a no-op.
+    assert!(sup.remove_pull_request(&p, &t, &shipped).await.unwrap());
+}
+
+#[tokio::test]
 async fn landed_task_gives_its_worktree_back() {
     let env = Env::new();
     let pty = Arc::new(PtySupervisor::new());

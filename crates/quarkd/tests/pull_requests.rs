@@ -1781,3 +1781,135 @@ async fn a_local_folder_is_listed_by_its_remote() {
     assert_eq!(local["default_branch"], "trunk");
     assert_eq!(local["any_branch"], false);
 }
+
+/// The harness's task in review on `URL` (merged) and a stray `#226`, as a
+/// worker's bare number once left behind (quark#687).
+const STRAY: &str = "https://github.com/quark-systems/quark/pull/226";
+
+async fn with_stray() -> (Harness, FleetSnapshot) {
+    let h = harness().await;
+    let snap = FleetSnapshot {
+        tasks: vec![EngineTask {
+            id: "ship-pr-center".into(),
+            title: "PR center".into(),
+            kind: Some(TaskKind::Ship),
+            state: TaskState::InReview,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: Some(STRAY.into()),
+            pull_request_urls: vec![URL.into(), STRAY.into()],
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            parked_at: None,
+        }],
+    };
+    h.store.apply_snapshot(&h.project_id, &snap).unwrap();
+    let mut merged = forge_pr(PullRequestState::Merged, CheckStatus::Success);
+    merged.merged_at = Some("2026-10-02T17:00:00Z".into());
+    h.forge.set(URL, merged);
+    (h, snap)
+}
+
+fn told_merged(h: &Harness) -> usize {
+    h.engine
+        .writes()
+        .into_iter()
+        .filter(|w| matches!(w, StubWrite::PullRequestMerged { .. }))
+        .count()
+}
+
+#[tokio::test]
+async fn a_pull_request_that_does_not_exist_stops_holding_its_task() {
+    let (h, _) = with_stray().await;
+    let state = || h.store.list_tasks(&h.project_id).unwrap()[0].state;
+    let stray = || h.store.pull_request_by_url(&h.project_id, STRAY).unwrap();
+    h.forge.set_missing(STRAY, true);
+
+    // One read may only be the forge lagging behind a new pull request.
+    h.center.refresh().await;
+    assert_eq!(stray().state, PullRequestState::Open);
+    assert!(!stray().missing);
+    assert_eq!(state(), TaskState::InReview);
+    assert_eq!(told_merged(&h), 1);
+
+    h.center.refresh().await;
+    assert_eq!(stray().state, PullRequestState::Closed);
+    assert!(stray().missing);
+    assert!(stray().sync_error.unwrap().contains("does not exist"));
+    assert_eq!(state(), TaskState::Done);
+    // The engine hears of the merge again, to finish its task too.
+    assert_eq!(told_merged(&h), 2);
+    h.center.refresh().await;
+    assert_eq!(told_merged(&h), 2);
+
+    // The number is given to a pull request later.
+    h.forge.set_missing(STRAY, false);
+    h.forge.set(
+        STRAY,
+        forge_pr(PullRequestState::Open, CheckStatus::Success),
+    );
+    h.center.refresh().await;
+    assert_eq!(stray().state, PullRequestState::Open);
+    assert!(!stray().missing);
+}
+
+#[tokio::test]
+async fn a_failed_read_does_not_mark_a_pull_request_missing() {
+    let (h, _) = with_stray().await;
+    // The stub's answer for a URL it does not know is an ordinary failure.
+    for _ in 0..3 {
+        h.center.refresh().await;
+    }
+    let pr = h.store.pull_request_by_url(&h.project_id, STRAY).unwrap();
+    assert_eq!(pr.state, PullRequestState::Open);
+    assert!(!pr.missing);
+}
+
+#[tokio::test]
+async fn a_stray_pull_request_is_removed_from_its_task_and_stays_out() {
+    let (h, snap) = with_stray().await;
+    h.center.refresh().await;
+    let id = h
+        .store
+        .pull_request_by_url(&h.project_id, STRAY)
+        .unwrap()
+        .id;
+    let path = format!("/v1/pull-requests/{id}");
+
+    // The engine refuses: nothing is removed.
+    h.engine.fail_writes(Some("busy"));
+    let (status, _) = call(&h.app, "DELETE", &path, None).await;
+    assert!(!status.is_success());
+    assert!(h.store.get_pull_request(&id).is_ok());
+    h.engine.fail_writes(None);
+
+    let (status, _) = call(&h.app, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert!(h.engine.writes().contains(&StubWrite::RemovePullRequest {
+        task_id: "ship-pr-center".into(),
+        url: STRAY.into(),
+    }));
+    assert!(event_types(&h.store).contains(&EventType::PrRemoved));
+    let task = &h.store.list_tasks(&h.project_id).unwrap()[0];
+    assert_eq!(task.pull_request_url.as_deref(), Some(URL));
+    let (status, _) = call(&h.app, "DELETE", &path, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A snapshot read before the removal does not bring it back, and the
+    // task is done with the pull request that landed.
+    h.store.apply_snapshot(&h.project_id, &snap).unwrap();
+    let task = &h.store.list_tasks(&h.project_id).unwrap()[0];
+    assert_eq!(task.pull_request_url.as_deref(), Some(URL));
+    h.center.refresh().await;
+    let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["url"], URL);
+    let task = &h.store.list_tasks(&h.project_id).unwrap()[0];
+    assert_eq!(task.state, TaskState::Done);
+    assert_eq!(told_merged(&h), 2);
+}

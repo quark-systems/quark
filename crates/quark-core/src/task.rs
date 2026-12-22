@@ -30,6 +30,10 @@ pub enum TaskEvent {
     /// it finished, such as `working: opened https://.../pull/12`. The task
     /// keeps it and the state does not change.
     PullRequest { url: String },
+    /// Someone took a pull request off the task: it was never the task's,
+    /// or does not exist. The task drops it, ignores it from then on, and
+    /// the state does not change.
+    PullRequestRemoved { url: String },
     /// The work landed (merged, or the report was delivered). A merge
     /// lands a failed or cancelled task too: its pull request outlived it,
     /// and the forge says the work is in.
@@ -63,6 +67,7 @@ pub trait TaskMachine: Send + Sync {
 /// | `Blocked`, `Paused` | `Resumed` | `Running` |
 /// | `Running`, `NeedsDecision`, `InReview` | `InReview` | `InReview` (a later pull request) |
 /// | any but `Unknown`, `Done`, `Failed`, `Cancelled` | `PullRequest` | unchanged |
+/// | any but `Unknown` | `PullRequestRemoved` | unchanged |
 /// | `InReview` | `Completed` | `Done` |
 /// | `Running`, `NeedsDecision` | `Completed` | `Done` (reports, local-only) |
 /// | `Blocked`, `Paused`, `Failed`, `Cancelled` | `Completed` | `Done` (its pull request merged anyway) |
@@ -104,6 +109,7 @@ impl TaskMachine for ReferenceMachine {
                 Some(S::InReview)
             }
             (s, TaskEvent::PullRequest { .. }) if !ended && s != S::Unknown => Some(s),
+            (s, TaskEvent::PullRequestRemoved { .. }) if s != S::Unknown => Some(s),
             (S::InReview | S::Running | S::NeedsDecision, TaskEvent::Completed) => Some(S::Done),
             // A pull request outlives its task: merged after the task
             // failed, was cancelled or stopped, the work still landed.

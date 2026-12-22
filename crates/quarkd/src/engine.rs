@@ -521,6 +521,18 @@ pub trait EngineAdapter: Send + Sync {
         Ok(())
     }
 
+    /// Take `url` off `task_id`'s pull requests, for good: it was never the
+    /// task's, or does not exist. A task in review with none left completes.
+    /// Repeating it, or a task the engine no longer has, is a no-op.
+    async fn remove_pull_request(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _url: &str,
+    ) -> Result<(), EngineError> {
+        Ok(())
+    }
+
     /// Set whether green pull requests for the workspace's `repos` merge
     /// without asking a person (standing approval).
     async fn set_standing_approval(
@@ -891,6 +903,10 @@ pub enum StubWrite {
     PullRequestsClosed {
         task_id: String,
         urls: Vec<String>,
+    },
+    RemovePullRequest {
+        task_id: String,
+        url: String,
     },
     PullRequestBaseClosed {
         task_id: Option<String>,
@@ -1391,6 +1407,18 @@ impl EngineAdapter for StubEngine {
         self.accept(StubWrite::PullRequestsClosed {
             task_id: task_id.into(),
             urls: urls.to_vec(),
+        })
+    }
+
+    async fn remove_pull_request(
+        &self,
+        _ws: &WorkspaceRef,
+        task_id: &str,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        self.accept(StubWrite::RemovePullRequest {
+            task_id: task_id.into(),
+            url: url.into(),
         })
     }
 

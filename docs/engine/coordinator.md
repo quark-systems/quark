@@ -72,6 +72,7 @@ Each call is recorded as `coordinator.tool` before it runs and `coordinator.tool
 | `steer`, `answer` | message a worker; answer its question by key (a `screen-…` question is a prompt on its screen, answered by choice number) |
 | `choose_profile` | pick the agent when dispatch escalated |
 | `relaunch`, `cancel` | replace a worker in the same worktree; stop a task (its worktree and unlanded work are kept) |
+| `remove_pull_request` | take a stray pull request (one that does not exist, or that a worker only mentioned) off its tasks and out of the PR center |
 | `ask_user` | ask the user anything that needs their answer, as a decision (one call per question) with context, at least two options and a recommendation, or it is refused; with `answers` (a worker's task and key) the decision replaces that worker's question. Outcomes go in the coordinator's reply, which the chat already shows; the old `tell_user` tool posted a second copy of it and is refused |
 | `withdraw_decision` | close one of the coordinator's own open decisions that no longer needs the user, with a reason |
 | `group`, `report_status` | read the Project's group (parent, teams, the parent's open decisions and library); tell the parent's coordinator how this team stands. `ask_user` with `parent` asks in the parent, and the answer wakes both coordinators (`docs/engine/project-groups.md`) |

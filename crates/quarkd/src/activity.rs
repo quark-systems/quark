@@ -503,6 +503,7 @@ impl Fold {
                     "relaunch" => format!("Relaunched {who}"),
                     "cancel" => format!("Stopped {who}"),
                     "clear" => "Cleared finished workers".to_string(),
+                    "remove_pull_request" => "Removed a stray pull request".to_string(),
                     "withdraw_decision" => "Withdrew a question".to_string(),
                     "resolve_comment" => "Resolved a comment".to_string(),
                     "side_chat_status" => "Reported back to a side chat".to_string(),

@@ -112,6 +112,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0064_project_splits", additive),
     migration!("0065_project_split_applied", additive),
     migration!("0066_project_transfers", additive),
+    migration!("0067_removed_pull_requests", additive),
 ];
 
 /// The schema version a fully migrated database has.

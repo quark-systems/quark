@@ -3395,6 +3395,11 @@ const server = http.createServer(async (req, res) => {
       if (task) setState(task, "done", "Merged from the PR center");
       return send(res, 200, pr);
     }
+    if (rest === "" && req.method === "DELETE") {
+      pulls.delete(pr.id);
+      emit("pr.removed", { pull_request_id: pr.id, task_id: pr.task_id ?? null, url: pr.url }, pr.project_id);
+      return send(res, 204);
+    }
     if (rest === ":close" && req.method === "POST") {
       // Any open PR closes, whatever its task's state; a task left with nothing to land fails.
       if (pr.state === "merged" || pr.state === "closed")
@@ -3407,6 +3412,17 @@ const server = http.createServer(async (req, res) => {
     }
   }
   if (p === "/mock/long-text" && req.method === "POST") return send(res, 201, seedLongText());
+  if (p === "/mock/pull-requests/stray" && req.method === "POST") {
+    // An entry for a number its repo has no PR under.
+    const { evidence: _e, ...base } = pulls.get("pr-1");
+    const pr = { ...base, id: "pr-stray", number: 226, url: "https://github.com/quark-systems/quark/pull/226", title: null, body: null, author: null,
+      state: "closed", head_ref: null, base_ref: null, head_sha: null, mergeable: "unknown", checks_state: "none", review_decision: "none",
+      additions: null, deletions: null, changed_files: null, checks: [], reviews: [], evidence: null, opened_at: null, updated_at: null,
+      merged_at: null, closed_at: null, synced_at: null, sync_error: "https://github.com/quark-systems/quark/pull/226 does not exist", missing: true };
+    pulls.set(pr.id, pr);
+    emit("pr.updated", { ...pr }, pr.project_id);
+    return send(res, 201, pr);
+  }
   if (p === "/mock/pr-comments" && req.method === "GET") return send(res, 200, prComments);
   // Its base moves on: the next merge rebases it first, as the native engine's guarded merge does.
   if ((r = m(/^\/mock\/pull-requests\/([^/]+)\/behind$/)) && req.method === "POST") {

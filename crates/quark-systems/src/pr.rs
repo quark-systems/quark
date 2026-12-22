@@ -264,6 +264,18 @@ pub struct PullRequest {
     pub synced_at: Option<String>,
     /// Why the last forge read failed, until one succeeds.
     pub sync_error: Option<String>,
+    /// The forge says the repository has no pull request with this number.
+    /// Its `state` is `closed`, so it holds no task in review.
+    #[serde(default)]
+    pub missing: bool,
+}
+
+/// Payload of `pr.removed`: a pull request taken out of the PR center.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct PullRequestRemoved {
+    pub pull_request_id: String,
+    pub task_id: Option<String>,
+    pub url: String,
 }
 
 /// Payload of `check.updated`: one check that appeared or changed.

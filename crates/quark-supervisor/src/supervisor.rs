@@ -1596,11 +1596,52 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, task) else {
             return Ok(false);
         };
-        if record.state.is_finished() || record.pull_requests.iter().any(|p| p == url) {
+        if record.state.is_finished()
+            || record.pull_requests.iter().any(|p| p == url)
+            || record.removed_pull_requests.contains(url)
+        {
             return Ok(false);
         }
         self.transition(project, task, TaskEvent::PullRequest { url: url.into() })
             .await?;
+        Ok(true)
+    }
+
+    /// Take `url` off the task's pull requests, for good: its worker naming
+    /// it again, or the forge sweep, does not bring it back. A task in review
+    /// with none left has nothing to land, so it completes, as a `done` that
+    /// names none does. `false` when there is no such task.
+    pub async fn remove_pull_request(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        url: &str,
+    ) -> Result<bool> {
+        let empty = {
+            let key = (project.clone(), task.clone());
+            let _guard = self.lock(&key).await;
+            self.refresh().await?;
+            let Some(record) = self.ledger.states().get(project, task) else {
+                return Ok(false);
+            };
+            if !record.removed_pull_requests.contains(url) {
+                self.transition(
+                    project,
+                    task,
+                    TaskEvent::PullRequestRemoved { url: url.into() },
+                )
+                .await?;
+            }
+            // Read again, so a retry after a failed completion completes.
+            self.ledger.states().get(project, task).is_some_and(|r| {
+                r.state == TaskState::InReview
+                    && r.pull_requests.is_empty()
+                    && r.pull_request.is_none()
+            })
+        };
+        if empty {
+            self.complete(project, task).await?;
+        }
         Ok(true)
     }
 
@@ -2135,6 +2176,7 @@ impl Supervisor {
             record.state,
             &record.open_decisions,
             &record.pull_requests,
+            &record.removed_pull_requests,
             &env.message,
         );
         let mut n = 0;

@@ -559,15 +559,30 @@ impl EngineAdapter for NativeEngine {
         urls: &[String],
     ) -> Result<(), EngineError> {
         let reason = match urls {
-            [one] => format!("its pull request {one} was closed without merging"),
+            [one] => {
+                format!("its pull request {one} was closed without merging, or does not exist")
+            }
             many => format!(
-                "its pull requests {} were all closed without merging",
+                "its pull requests {} were all closed without merging, or do not exist",
                 many.join(", ")
             ),
         };
         self.supervisor
             .fail(&project(ws), &task_id(task)?, &reason)
             .await
+            .map_err(engine_error)
+    }
+
+    async fn remove_pull_request(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        url: &str,
+    ) -> Result<(), EngineError> {
+        self.supervisor
+            .remove_pull_request(&project(ws), &task_id(task)?, url)
+            .await
+            .map(drop)
             .map_err(engine_error)
     }
 

@@ -10262,6 +10262,49 @@
             }
           }
         }
+      },
+      "delete": {
+        "tags": [
+          "pull-requests"
+        ],
+        "summary": "Remove a pull request from the PR center and from its tasks.",
+        "description": "For a stray entry: one that does not exist, or that a worker only\nmentioned. Nothing changes on the forge, and the tasks it is taken off\nnever pick it up again. A task in review that has no other pull request\nis marked done; one whose others all landed is done on the next refresh.\nEmits `pr.removed`.",
+        "operationId": "remove",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Pull request id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Removed"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The engine failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/pull-requests/{id}/comments": {
@@ -17141,6 +17184,7 @@
           "decision.acted",
           "rule.updated",
           "pr.updated",
+          "pr.removed",
           "check.updated",
           "review.updated",
           "comment.updated",
@@ -22388,6 +22432,10 @@
               "null"
             ]
           },
+          "missing": {
+            "type": "boolean",
+            "description": "The forge says the repository has no pull request with this number.\nIts `state` is `closed`, so it holds no task in review."
+          },
           "number": {
             "type": "integer",
             "format": "int64",
@@ -22553,6 +22601,28 @@
           "truncated": {
             "type": "boolean",
             "description": "True when `patch` was cut at the size limit."
+          }
+        }
+      },
+      "PullRequestRemoved": {
+        "type": "object",
+        "description": "Payload of `pr.removed`: a pull request taken out of the PR center.",
+        "required": [
+          "pull_request_id",
+          "url"
+        ],
+        "properties": {
+          "pull_request_id": {
+            "type": "string"
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "type": "string"
           }
         }
       },

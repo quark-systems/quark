@@ -11,8 +11,8 @@ use base64::Engine as _;
 use quark_systems::{
     Check, CheckStatus, CheckUpdated, ChecksState, CommentUpdated, DiffSide, EventType, Evidence,
     Mergeability, PrComment, PrCommentKind, PrConversation, PrConversationEntry, PrEntryKind,
-    PrThread, PullRequest, PullRequestState, Review, ReviewDecision, ReviewState, ReviewUpdated,
-    TranscriptEntry, TranscriptRole,
+    PrThread, PullRequest, PullRequestRemoved, PullRequestState, Review, ReviewDecision,
+    ReviewState, ReviewUpdated, Task, TranscriptEntry, TranscriptRole,
 };
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::de::DeserializeOwned;
@@ -239,12 +239,13 @@ pub struct Retarget {
 const PR_COLUMNS: &str = "id, project_id, task_id, url, provider, repo, number, title, author, \
     state, head_ref, base_ref, head_sha, mergeable, checks_state, review_decision, additions, \
     deletions, changed_files, opened_at, updated_at, merged_at, closed_at, synced_at, sync_error, \
-    evidence, body";
+    evidence, body, missing";
 
 impl Store {
     /// Records a pull request row for every task that reports one, links it
     /// to its task, and returns the pull requests worth reading from the
-    /// forge: every one that is not merged or closed, or was never read.
+    /// forge: every one that is not merged or closed, was never read, or is
+    /// missing (its number may be given to a pull request later).
     pub fn ensure_pull_requests(&self) -> Result<Vec<PrSyncTarget>> {
         self.write(|tx, events| {
             let sources: Vec<(String, String, String)> = {
@@ -306,7 +307,7 @@ impl Store {
             }
             let mut stmt = tx.prepare(
                 "SELECT id, project_id, url, state, synced_at IS NULL FROM pull_requests
-                 WHERE state IN ('open', 'draft') OR synced_at IS NULL
+                 WHERE state IN ('open', 'draft') OR synced_at IS NULL OR missing = 1
                  ORDER BY created_at, id",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -335,7 +336,7 @@ impl Store {
                      base_ref = ?6, head_sha = ?7, mergeable = ?8, checks_state = ?9,
                      review_decision = ?10, additions = ?11, deletions = ?12,
                      changed_files = ?13, opened_at = ?14, updated_at = ?15, merged_at = ?16,
-                     closed_at = ?17, synced_at = ?18, sync_error = NULL, body = ?19,
+                     closed_at = ?17, synced_at = ?18, sync_error = NULL, missing = 0, body = ?19,
                      default_branch = COALESCE(?20, default_branch)
                  WHERE id = ?1",
                 params![
@@ -506,6 +507,129 @@ impl Store {
         })
     }
 
+    /// Records that the forge has no such pull request. The first time only
+    /// the reason is kept, since a forge can lag behind a pull request just
+    /// opened; when the next read says so too it is marked `missing` and
+    /// closed, so it stops holding its tasks in review. A later read that
+    /// finds it undoes this.
+    pub fn set_pr_missing(&self, id: &str, error: &str) -> Result<()> {
+        self.write(|tx, events| {
+            let changed = tx.execute(
+                "UPDATE pull_requests SET missing = 1, state = 'closed'
+                 WHERE id = ?1 AND sync_error = ?2 AND missing = 0 AND state <> 'merged'",
+                params![id, error],
+            )? + tx.execute(
+                "UPDATE pull_requests SET sync_error = ?2 WHERE id = ?1 AND sync_error IS NOT ?2",
+                params![id, error],
+            )?;
+            if changed > 0 {
+                emit_pr(tx, events, id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// A pull request with every task that names it, its owner included.
+    pub fn pull_request_tasks(&self, id: &str) -> Result<(PullRequest, Vec<TaskTarget>)> {
+        self.read(|c| {
+            let pr = get_pr(c, id)?;
+            let mut stmt = c.prepare(
+                "SELECT t.project_id, t.engine_id, p.workspace_path
+                 FROM tasks t JOIN projects p ON p.id = t.project_id
+                 WHERE t.id = ?1 OR (t.project_id = ?2 AND EXISTS (
+                     SELECT 1 FROM task_pull_requests tp WHERE tp.task_id = t.id AND tp.url = ?3))
+                 ORDER BY t.created_at, t.id",
+            )?;
+            let tasks = stmt
+                .query_map(params![pr.task_id, pr.project_id, pr.url], |r| {
+                    Ok(TaskTarget {
+                        project_id: r.get(0)?,
+                        engine_id: r.get(1)?,
+                        workspace_path: r.get(2)?,
+                    })
+                })?
+                .collect::<std::result::Result<_, _>>()?;
+            Ok((pr, tasks))
+        })
+    }
+
+    /// The Project's pull request at `url`.
+    pub fn pull_request_by_url(&self, project_id: &str, url: &str) -> Result<PullRequest> {
+        self.read(|c| {
+            let id: String = c
+                .query_row(
+                    "SELECT id FROM pull_requests WHERE project_id = ?1 AND url = ?2",
+                    params![project_id, url],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            get_pr(c, &id)
+        })
+    }
+
+    /// Takes a pull request out of the PR center and off every task that
+    /// names it, for good: those tasks naming it again does not bring it
+    /// back. Nothing changes on the forge. Emits `pr.removed`, and
+    /// `task.state_changed` for each task whose own link it was.
+    pub fn remove_pull_request(&self, id: &str) -> Result<()> {
+        self.write(|tx, events| {
+            let pr = get_pr(tx, id)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO removed_task_pull_requests (task_id, url, removed_at)
+                 SELECT t.id, ?2, ?4 FROM tasks t
+                 WHERE t.id = ?3 OR (t.project_id = ?1 AND EXISTS (
+                     SELECT 1 FROM task_pull_requests tp WHERE tp.task_id = t.id AND tp.url = ?2))",
+                params![pr.project_id, pr.url, pr.task_id, now_rfc3339()],
+            )?;
+            tx.execute(
+                "DELETE FROM task_pull_requests WHERE url = ?2
+                   AND task_id IN (SELECT id FROM tasks WHERE project_id = ?1)",
+                params![pr.project_id, pr.url],
+            )?;
+            tx.execute("DELETE FROM pull_requests WHERE id = ?1", [id])?;
+            let linked: Vec<Task> = {
+                let mut stmt = tx.prepare(&format!(
+                    "{TASK_SELECT} WHERE project_id = ?1 AND pull_request_url = ?2"
+                ))?;
+                let rows = stmt.query_map(params![pr.project_id, pr.url], task_from_row)?;
+                rows.collect::<std::result::Result<_, _>>()?
+            };
+            for mut task in linked {
+                task.pull_request_url = tx
+                    .query_row(
+                        "SELECT url FROM task_pull_requests WHERE task_id = ?1
+                         ORDER BY rowid DESC LIMIT 1",
+                        [&task.id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                tx.execute(
+                    "UPDATE tasks SET pull_request_url = ?2 WHERE id = ?1",
+                    params![task.id, task.pull_request_url],
+                )?;
+                append_event(
+                    tx,
+                    events,
+                    Some(&task.project_id),
+                    EventType::TaskStateChanged,
+                    serde_json::json!({ "task": task, "previous_state": task.state }),
+                )?;
+            }
+            append_event(
+                tx,
+                events,
+                Some(&pr.project_id),
+                EventType::PrRemoved,
+                serde_json::to_value(PullRequestRemoved {
+                    pull_request_id: pr.id.clone(),
+                    task_id: pr.task_id.clone(),
+                    url: pr.url.clone(),
+                })?,
+            )
+        })
+    }
+
     /// Records a pull request's gate evidence as the engine reports it.
     /// Artifact ids and URLs are assigned here. Emits `pr.updated` only when
     /// the evidence changed.
@@ -605,8 +729,11 @@ impl Store {
     /// the pull request and one for every other task that reported it (a
     /// review, a rebase, a retarget). The store marks all of those done
     /// when it lands, so the engine must hear of it for each, or their
-    /// workers are never stopped.
-    pub fn merged_with_task(&self) -> Result<Vec<PrOwner>> {
+    /// workers are never stopped. With each, whether everything its task
+    /// waits for has landed: when that turns true after the engine heard of
+    /// the merge (a stray pull request was removed or found missing), it
+    /// must hear again to finish the task.
+    pub fn merged_with_task(&self) -> Result<Vec<(PrOwner, bool)>> {
         let pairs: Vec<(String, String)> = self.read(|c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT id, task FROM (
@@ -628,7 +755,18 @@ impl Store {
         })?;
         pairs
             .iter()
-            .map(|(pr, task)| self.pull_request_for_task(pr, task))
+            .map(|(pr, task)| {
+                let landed = self.read(|c| {
+                    Ok(c.query_row(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM tasks WHERE id = ?1 AND {TASK_LANDED})"
+                        ),
+                        [task],
+                        |r| r.get(0),
+                    )?)
+                })?;
+                Ok((self.pull_request_for_task(pr, task)?, landed))
+            })
             .collect()
     }
 
@@ -1478,6 +1616,7 @@ fn pr_from_row(r: &Row) -> rusqlite::Result<PullRequest> {
         closed_at: r.get(22)?,
         synced_at: r.get(23)?,
         sync_error: r.get(24)?,
+        missing: r.get(27)?,
     })
     .map(|mut pr| {
         pr.evidence = r

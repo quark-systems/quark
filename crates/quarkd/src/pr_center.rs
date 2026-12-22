@@ -39,7 +39,7 @@ use tokio::time::Instant;
 use quark_systems::{ChecksState, Mergeability, PullRequest, Review, ReviewState};
 
 use crate::engine::{EngineAdapter, EngineError, WorkspaceRef};
-use crate::forge::Forge;
+use crate::forge::{Forge, ForgeError};
 use crate::store::{PrOwner, Store, StoreError};
 
 /// How long standing approval waits before it tries a head again after a
@@ -71,9 +71,9 @@ pub struct PrCenter {
     retry_after: Duration,
     /// `(pull request id, head sha, problem)` its worker was told of.
     flagged: Mutex<HashSet<(String, String, &'static str)>>,
-    /// `(pull request id, task engine id)` merges the engine has been told
-    /// of.
-    told: Mutex<HashSet<(String, String)>>,
+    /// `(pull request id, task engine id, all of the task landed)` merges
+    /// the engine has been told of.
+    told: Mutex<HashSet<(String, String, bool)>>,
 }
 
 impl PrCenter {
@@ -133,7 +133,8 @@ impl PrCenter {
 
     /// Tells the engine of each merged pull request it has not heard of
     /// from here, once for every task the merge finishes: its owner and any
-    /// task that worked on it (a review, a rebase). The engine ignores
+    /// task that worked on it (a review, a rebase); and once more when the
+    /// rest of that task's pull requests are out of the way. The engine ignores
     /// merges it made or already knows, so this only matters for merges
     /// made outside it; a failed call is retried next pass.
     async fn merged_outside(&self) {
@@ -149,12 +150,12 @@ impl PrCenter {
                 return;
             }
         };
-        for owner in merged {
+        for (owner, landed) in merged {
             let pr = &owner.pull_request;
             let Ok((ws, task)) = owner_target(&owner) else {
                 continue;
             };
-            let key = (pr.id.clone(), task.clone());
+            let key = (pr.id.clone(), task.clone(), landed);
             if self.told.lock().unwrap().contains(&key) {
                 continue;
             }
@@ -740,13 +741,49 @@ pub async fn sync(
     let res = tokio::task::spawn_blocking(move || match read {
         Ok(pr) => store.apply_forge_pr(&id, &pr).map_err(PrError::from),
         Err(e) => {
-            store.set_pr_sync_error(&id, &e.to_string())?;
+            match &e {
+                ForgeError::NotFound(_) => store.set_pr_missing(&id, &e.to_string())?,
+                _ => store.set_pr_sync_error(&id, &e.to_string())?,
+            }
             Err(PrError::from(e))
         }
     })
     .await
     .map_err(|e| PrError::Store(StoreError::Invalid(e.to_string())))?;
     res
+}
+
+/// Takes a pull request out of the PR center and off every task that names
+/// it, in the engine first so its next snapshot does not bring it back.
+/// Nothing changes on the forge. A task in review that has no other
+/// completes; one whose others all landed completes on the next refresh.
+pub async fn remove(
+    store: &Arc<Store>,
+    engine: &dyn EngineAdapter,
+    id: &str,
+) -> Result<PullRequest, PrError> {
+    let join = |e: tokio::task::JoinError| PrError::Store(StoreError::Invalid(e.to_string()));
+    let (s, pid) = (store.clone(), id.to_string());
+    let (pr, tasks) = tokio::task::spawn_blocking(move || s.pull_request_tasks(&pid))
+        .await
+        .map_err(join)??;
+    for t in tasks {
+        let Some(root) = t.workspace_path else {
+            continue;
+        };
+        let ws = WorkspaceRef {
+            project_id: t.project_id,
+            root: root.into(),
+        };
+        engine
+            .remove_pull_request(&ws, &t.engine_id, &pr.url)
+            .await?;
+    }
+    let (s, pid) = (store.clone(), id.to_string());
+    tokio::task::spawn_blocking(move || s.remove_pull_request(&pid))
+        .await
+        .map_err(join)??;
+    Ok(pr)
 }
 
 /// The engine workspace and task that own a pull request.

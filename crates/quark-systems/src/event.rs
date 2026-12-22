@@ -38,6 +38,10 @@ pub enum EventType {
     /// A pull request appeared or changed; payload is a [`PullRequest`](crate::PullRequest)(crate::PullRequest).
     #[serde(rename = "pr.updated")]
     PrUpdated,
+    /// A pull request was taken out of the PR center; payload is a
+    /// [`PullRequestRemoved`](crate::PullRequestRemoved).
+    #[serde(rename = "pr.removed")]
+    PrRemoved,
     /// A check appeared or changed; payload is a [`CheckUpdated`](crate::CheckUpdated).
     #[serde(rename = "check.updated")]
     CheckUpdated,
@@ -119,7 +123,7 @@ pub enum EventType {
 }
 
 impl EventType {
-    pub const ALL: [EventType; 34] = [
+    pub const ALL: [EventType; 35] = [
         EventType::ProjectUpdated,
         EventType::ProjectDeleted,
         EventType::TaskCreated,
@@ -133,6 +137,7 @@ impl EventType {
         EventType::DecisionActed,
         EventType::RuleUpdated,
         EventType::PrUpdated,
+        EventType::PrRemoved,
         EventType::CheckUpdated,
         EventType::ReviewUpdated,
         EventType::CommentUpdated,
@@ -171,6 +176,7 @@ impl EventType {
             EventType::DecisionActed => "decision.acted",
             EventType::RuleUpdated => "rule.updated",
             EventType::PrUpdated => "pr.updated",
+            EventType::PrRemoved => "pr.removed",
             EventType::CheckUpdated => "check.updated",
             EventType::ReviewUpdated => "review.updated",
             EventType::CommentUpdated => "comment.updated",

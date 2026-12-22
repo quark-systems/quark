@@ -252,6 +252,19 @@ impl TaskFold {
                     closed: false,
                 };
             }
+            TaskEvent::PullRequestRemoved { url } => {
+                if self.pull_request.as_ref() == Some(url) {
+                    self.pull_request = None;
+                }
+                self.at = at;
+                return What::Status {
+                    verb: self.verb.clone(),
+                    note: self.note.clone(),
+                    url: None,
+                    opened: false,
+                    closed: false,
+                };
+            }
             TaskEvent::Queued { title } => ("queued", Some(title)),
             TaskEvent::Started { .. } | TaskEvent::Resumed => ("working", None),
             TaskEvent::DecisionNeeded { key, question } => {

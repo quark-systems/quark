@@ -3,9 +3,9 @@
 // the right; approve and merge in the header.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError, Evidence, NotAvailable, PullRequest } from "../api";
-import { href } from "../nav";
+import { go, href } from "../nav";
 import { externalLink } from "../links";
-import { closePullRequest, mergePullRequest, refreshPullRequest, useStore } from "../store";
+import { closePullRequest, mergePullRequest, refreshPullRequest, removePullRequest, useStore } from "../store";
 import { ago, errText } from "../util";
 import { DiffFile, parseUnifiedDiff } from "../components/diff/model";
 import { DiffFocus, LineComment, OnComment } from "../components/diff/DiffView";
@@ -87,11 +87,13 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
         {project && <> · <ProjectLabel project={project.id} link size="sm" /></>}
         {pr.task_id && <> · <a href={href({ name: "task", id: pr.task_id })}>worker</a></>}
         {pr.updated_at && <span className="faint"> · updated {ago(pr.updated_at)}</span>}
+        {" · "}<RemovePr pr={pr} onRemoved={() => go(scope ? { name: "pulls", project: scope } : { name: "prs" })} />
       </div>
       {mergeNote && !(mergeNote.ok && pr.state === "merged") && (
         <div className={"state-note " + (mergeNote.ok ? "ok" : "bad")} role={mergeNote.ok ? "status" : "alert"} data-testid="merge-result">{mergeNote.text}</div>
       )}
-      {pr.sync_error && <div className="state-note bad">Could not read the forge{pr.synced_at ? ` (last read ${ago(pr.synced_at)})` : ""}: {pr.sync_error}</div>}
+      {pr.missing ? <div className="state-note bad" data-testid="pr-missing">{pr.repo} has no pull request #{pr.number}. It holds no worker up; remove it if it was only mentioned.</div>
+        : pr.sync_error && <div className="state-note bad">Could not read the forge{pr.synced_at ? ` (last read ${ago(pr.synced_at)})` : ""}: {pr.sync_error}</div>}
       <div className="screen pr-detail">
         <section className="pr-diff">
           <div className="tabs" role="tablist">
@@ -157,6 +159,25 @@ function StackedNote({ pr }: { pr: PullRequest }) {
   return <> · stacked on <a href={href({ name: "pulls", project: below.project_id, id: below.id })} data-testid="pr-stacked-on">#{below.number}</a></>;
 }
 
+/** Takes a stray PR, one a worker only mentioned or that does not exist, out of Quark in two clicks. */
+function RemovePr({ pr, onRemoved }: { pr: PullRequest; onRemoved: () => void }) {
+  const busy = useStore((s) => s.merges[pr.id]?.busy ?? false);
+  const [confirming, setConfirming] = useState(false);
+  useEffect(() => {
+    if (!confirming) return;
+    const t = setTimeout(() => setConfirming(false), 4000);
+    return () => clearTimeout(t);
+  }, [confirming]);
+  const remove = () => { setConfirming(false); void removePullRequest(pr.id).then((gone) => { if (gone) onRemoved(); }); };
+  const look = "cursor-pointer border-0 bg-transparent p-0 font-sans text-[12px] underline underline-offset-2 disabled:cursor-default ";
+  return confirming ? (
+    <button type="button" className={look + "text-red"} onClick={remove} disabled={busy} data-testid="confirm-remove">Remove from Quark?</button>
+  ) : (
+    <button type="button" className={look + "text-dim hover:text-fg"} onClick={() => setConfirming(true)} disabled={busy} data-testid="remove-pr"
+      title="Take this PR out of Quark and off its worker, for one that was only mentioned. Nothing changes on the forge.">Remove</button>
+  );
+}
+
 /** The merge and close buttons. Their result shows under the header, where a long refusal has room. */
 function PrActions({ pr }: { pr: PullRequest }) {
   const busy = useStore((s) => s.merges[pr.id]?.busy ?? false);
@@ -174,7 +195,7 @@ function PrActions({ pr }: { pr: PullRequest }) {
   const close = () => { setClosing(false); void closePullRequest(pr.id); };
 
   if (pr.state === "merged") return <div className="controls"><span className="pill accent">merged {ago(pr.merged_at)}</span></div>;
-  if (pr.state === "closed") return <div className="controls"><span className="pill">closed {ago(pr.closed_at)}</span></div>;
+  if (pr.state === "closed") return <div className="controls">{!pr.missing && <span className="pill">closed {ago(pr.closed_at)}</span>}</div>;
   return (
     <div className="controls">
       {blocker && <span className="faint small-text ellipsis" data-testid="merge-blocker" title={blocker.reason}>{blocker.reason}</span>}
