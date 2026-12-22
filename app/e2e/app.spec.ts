@@ -406,6 +406,32 @@ test("worker view: terminal, steering, transcript, changes, cancel and relaunch"
   await expect.poll(termText).toContain("relaunched on");
 });
 
+test("worker view: input into a gone terminal says so and leaves Take over", async ({ page }) => {
+  await open(page, "#/p/quark/work");
+  await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();
+  await expect(page).toHaveURL(/#\/t\//);
+  const term = page.getByTestId("terminal");
+  await expect.poll(terminalText(page)).toContain("writing the failing test");
+
+  // The worker has exited: quarkd drops its route, so input answers 404.
+  let inputs = 0;
+  await page.route("**/v1/terminals/*/input", async (route) => {
+    inputs++;
+    await route.fulfill({ status: 404, contentType: "application/json", body: JSON.stringify({ error: { code: "not_found", message: "resource not found" } }) });
+  });
+  await term.locator(".xterm").click();
+  await term.getByTestId("term-takeover").click();
+  await expect(term.getByTestId("term-typing-note")).toBeVisible();
+  await page.keyboard.type("x");
+  await expect(term).toContainText("This terminal has ended, so your keys did not reach the agent.");
+  await expect(term.getByRole("button", { name: "Retry" })).toBeVisible();
+  // Take over is left: the typing note and highlight go, and further keys send nothing.
+  await expect(term.getByTestId("term-typing-note")).toHaveCount(0);
+  await expect(term).not.toHaveClass(/term-typing/);
+  await page.keyboard.type("abc");
+  expect(inputs).toBe(1);
+});
+
 test("worker view: its message box answers screen prompts and stops the worker; Ctrl+K asks the coordinator beside it", async ({ page }) => {
   await open(page, "#/p/quark/work");
   await page.getByTestId("task-card").filter({ hasText: "Terminal sessions" }).click();

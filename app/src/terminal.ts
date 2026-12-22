@@ -193,8 +193,12 @@ async function open(h: TermHandle) {
 /** Keys that did not reach the agent say so on the terminal, instead of looking taken. */
 function inputFailed(h: TermHandle, e: unknown) {
   console.warn("terminal input failed", e);
-  if (e instanceof ApiError && e.status === 404) setStatus(h, "error", "This terminal has ended, so your keys did not reach the agent.");
-  else setStatus(h, "error", `Your keys did not reach the agent: ${String((e as Error)?.message ?? e)}`);
+  if (e instanceof ApiError && e.status === 404) {
+    // The terminal is gone: leave Take over, so further keys are not swallowed
+    // by the dead route and the typing affordance clears.
+    setTyping(h, false);
+    setStatus(h, "error", "This terminal has ended, so your keys did not reach the agent.");
+  } else setStatus(h, "error", `Your keys did not reach the agent: ${String((e as Error)?.message ?? e)}`);
 }
 
 function whenAttached(el: HTMLElement): Promise<void> {

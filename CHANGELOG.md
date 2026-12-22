@@ -425,6 +425,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Take over leaves when the terminal is gone: a 404 on terminal input now shows that the terminal has ended and turns
+  typing off, instead of keeping the Take over highlight and sending every further key into the dead route (quark#548).
 - A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
   repository; only full URLs, a `pr:` line and the PRs found on the worker's branches do. An entry GitHub says does not
   exist is marked not found and closed, so it no longer holds its task in review, and any entry can be taken out of
