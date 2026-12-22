@@ -9,7 +9,7 @@ import { href } from "../nav";
 import { at, itemsOf, listed, OFFICE, plural, reassign, splitRows, waits, type SplitRow } from "../splitPlan";
 import { addProject, useStore } from "../store";
 import { ago, errText } from "../util";
-import { Banner, Button, ButtonLink, cx, Dialog, EmptyState, Select } from "../ui";
+import { Banner, Button, ButtonLink, cx, Dialog, EmptyState, Fit, Select } from "../ui";
 
 const POLL_MS = 3000;
 const PAGE = 20;
@@ -135,7 +135,7 @@ function Review({ project, split: latest, failed, onSplit, onApply }: {
     <>
       <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-1">
         <div className="flex min-w-0 flex-[1_1_520px] flex-col gap-1">
-          <h1 className="m-0 font-sans text-[20px] font-semibold wrap-anywhere">Split {project.name} into {n}</h1>
+          <Fit as="h1" lines={2} className="m-0 font-sans text-[20px] font-semibold">Split {project.name} into {n}</Fit>
           <span className="text-dim">{project.name} stays as their program office and keeps what no team takes. Nothing changes until you split it, and you can undo it after.</span>
         </div>
         <span className="text-dim">Plan by {split.updated_by === "coordinator" ? "the coordinator" : split.updated_by}, changed {ago(split.updated_at)}</span>
@@ -188,7 +188,10 @@ function Plan({ project, split, preview, saving, onMove }: {
           <b className="font-semibold text-yellow">{plural(held.length, "issue is", "issues are")} being worked on.</b>
           {held.map((i) => (
             <div key={i.id} className="flex flex-wrap items-center gap-x-3 gap-y-2">
-              <span className="min-w-0 flex-[1_1_420px] wrap-anywhere">{i.id} “{i.title}” has a worker or an open pull request. Wait for it to land, or keep the issue in {project.name}.</span>
+              <span className="flex min-w-0 flex-[1_1_420px] flex-col">
+                <Fit lines={2}>{i.id} “{i.title}”</Fit>
+                <span className="text-dim">Has a worker or an open pull request. Wait for it to land, or keep the issue here.</span>
+              </span>
               <Button disabled={saving} onClick={() => onMove(i, OFFICE)} data-testid="keep-issue">{`Keep it in ${project.name}`}</Button>
               {i.task_id && <ButtonLink kind="quiet" href={href({ name: "task", id: i.task_id })}>Open the worker</ButtonLink>}
             </div>
@@ -206,7 +209,7 @@ function Plan({ project, split, preview, saving, onMove }: {
               aria-label={`${r.name}: ${plural(r.counts.issues, "issue")}, ${plural(r.counts.memories, "memory", "memories")}, ${plural(r.counts.artifacts, "library file")}`}
               className={cx("grid w-full cursor-pointer grid-cols-[minmax(0,1fr)_58px_72px_58px] gap-2 border-0 border-b border-solid border-line px-4 py-3 text-left font-sans text-control text-fg focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
                 r.key === picked.key ? "bg-selection" : "bg-transparent hover:bg-selection-subtle")}>
-              <span className="flex min-w-0 flex-col gap-0.5"><b className="font-semibold wrap-anywhere">{r.name}</b><span className="text-dim wrap-anywhere">{repoLine(r)}</span></span>
+              <span className="flex min-w-0 flex-col gap-0.5"><Fit as="strong" className="font-semibold">{r.name}</Fit><Fit className="text-dim">{repoLine(r)}</Fit></span>
               <span className="text-right tabular-nums">{r.counts.issues}</span>
               <span className="text-right tabular-nums">{r.counts.memories}</span>
               <span className="text-right tabular-nums">{r.counts.artifacts}</span>
@@ -216,20 +219,20 @@ function Plan({ project, split, preview, saving, onMove }: {
         </section>
         <section className={cx(panel, "flex-[1.3_1_480px]")} aria-label={picked.name} data-testid="split-items">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
-            <h2 className={cx(heading, "min-w-0 wrap-anywhere")}>{picked.name}</h2><span className="min-w-0 text-dim wrap-anywhere">{repoLine(picked)}</span>
+            <Fit as="h2" className={heading}>{picked.name}</Fit><Fit className="text-dim">{repoLine(picked)}</Fit>
           </div>
-          <div className="border-b border-line px-4 py-3 text-dim wrap-anywhere">
+          <Fit as="div" lines={3} className="mx-4 my-3 text-dim">
             {picked.target ? (picked.target.goal ? `Goal: ${picked.target.goal}` : `Same goal as ${project.name}.`) : "Keeps the plan, all decisions and the memories every team reads."}
-          </div>
+          </Fit>
           {items.length === 0 && <div className="px-4 py-3 text-dim">Nothing goes here.</div>}
           {items.slice(0, shown).map((i) => {
             const why = note(i);
             return (
-              <div key={`${i.kind}:${i.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-2 last:border-b-0" data-testid="split-item">
+              <div key={`${i.kind}:${i.id}`} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-line px-4 py-2" data-testid="split-item">
                 <span className="w-[58px] text-dim">{KIND[i.kind]}</span>
-                <span className="min-w-0 flex-[1_1_200px] wrap-anywhere">
-                  {i.kind === "issue" ? `${i.id} ${i.title}` : i.title || i.id}
-                  {why && <span className="block text-dim">{why}</span>}
+                <span className="flex min-w-0 flex-[1_1_200px] flex-col">
+                  <Fit lines={2}>{i.kind === "issue" ? `${i.id} ${i.title}` : i.title || i.id}</Fit>
+                  {why && <Fit lines={2} className="text-dim">{why}</Fit>}
                 </span>
                 <Select value={at(i)} disabled={saving} onValueChange={(to) => onMove(i, to)} aria-label={`Where ${i.kind === "issue" ? i.id : i.title || i.id} goes`} className="w-44">
                   {rows.map((r) => <option key={r.key} value={r.key}>{r.key === OFFICE ? `${r.name} keeps it` : r.name}</option>)}
@@ -246,9 +249,9 @@ function Plan({ project, split, preview, saving, onMove }: {
         <section className={cx(panel, "flex flex-col gap-1.5 px-4 py-3")} data-testid="split-waits">
           <h2 className={heading}>{waiting.length === 1 ? "1 issue will wait on another project's" : `${waiting.length} issues will wait on another project's`}</h2>
           {waiting.map((w) => (
-            <div key={`${w.issue.id}>${w.on.id}`} className="wrap-anywhere">
+            <Fit as="div" lines={2} key={`${w.issue.id}>${w.on.id}`}>
               <b className="font-semibold">{w.issue.id}</b> {w.issue.title} <span className="text-dim">({name(w.from)}) waits for</span> <b className="font-semibold">{w.on.id}</b> {w.on.title} <span className="text-dim">({name(w.to)})</span>
-            </div>
+            </Fit>
           ))}
         </section>
       )}
@@ -286,13 +289,13 @@ function Applying({ project, split, running, report, failed, onApply, onUndone }
       : [p.status_detail || "Getting its repos", "text-blue"];
     return (
       <li key={name} className="flex flex-wrap justify-between gap-x-4">
-        <span className="min-w-0 wrap-anywhere">{name}</span><span className={cx("min-w-0 wrap-anywhere", tone)}>{why ?? text}</span>
+        <Fit className="flex-[1_1_200px]">{name}</Fit><span className={cx("min-w-0 wrap-anywhere", tone)}>{why ?? text}</span>
       </li>
     );
   };
   return (
     <section className={cx(panel, "flex flex-col gap-2 px-4 py-3")} data-testid="split-progress" aria-live="polite">
-      <h1 className={heading}>{running ? `Splitting ${project.name}…` : `The split of ${project.name} stopped part way`}</h1>
+      <h1 className={cx(heading, "wrap-anywhere")}>{running ? `Splitting ${project.name}…` : `The split of ${project.name} stopped part way`}</h1>
       <ul className="m-0 flex list-none flex-col gap-1.5 p-0">{split.spec.targets.map((t, i) => row(t.name, i))}</ul>
       <span className="text-dim">{project.name} keeps everything until {split.spec.targets.length === 1 ? "the team is" : "all the teams are"} ready. If one fails, finish later or undo.</span>
       {failed && <Banner tone="danger" title="The split did not finish.">{failed}</Banner>}
@@ -312,7 +315,7 @@ function Applied({ project, split, onUndone }: { project: Project; split: Projec
   const [undoing, setUndoing] = useState(false);
   return (
     <section className={cx(panel, "flex flex-col gap-2 px-4 py-3")} data-testid="split-applied">
-      <h1 className={heading}>{project.name} is now the program office of {plural(teams.length, "team")}</h1>
+      <h1 className={cx(heading, "wrap-anywhere")}>{project.name} is now the program office of {plural(teams.length, "team")}</h1>
       <span className="text-dim">Issues that went are closed here as “Moved to {teams[0]?.name ?? "the team"}”, so links to them still work. Add secrets and a cloud account to the teams that need them.</span>
       <div className="flex flex-wrap items-center gap-2 pt-1">
         {teams.map((t) => <ButtonLink key={t.project_id} href={href({ name: "project", id: t.project_id })}>{`Open ${t.name}`}</ButtonLink>)}

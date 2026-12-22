@@ -1528,6 +1528,8 @@ fetch("http://127.0.0.1:${PORT}/v1/health").then(() => { document.getElementById
 const LONG_PATH = "tempo/iris/sandbox/environments/development/gateway-with-the-agentic-presign-route/deploy-the-tagged-release.sh";
 const LONG_URL = "https://tempo-prism.gateway.example.com/arke/v1/agentic/presign?route=agentic-presign-route&release=v0.10.2-rc.1";
 const LONG_SENTENCE = "cut a formal release from main with the merged agentic presign route, then deploy that tagged build to the development cluster and verify it with a bearer token";
+// The long-text Project's split plan (project id to { split, preview }); no other demo Project has one.
+const splits = new Map();
 const long = (lead) => `${lead}: ${LONG_SENTENCE} (${LONG_PATH})`;
 function seedLongText() {
   if (projects.has("longtext")) return projects.get("longtext");
@@ -1591,6 +1593,22 @@ function seedLongText() {
     ],
     follow_ups: [long("Which cluster"), "Since when?"], suggestions: [{ action: "send_to_coordinator", text: long("Ask the coordinator") }], brief_id: null, created_at: at });
   publishArtifact(proj.id, { name: "runbook.md", title: long("Runbook"), summary: long("Summary") + " " + LONG_URL, body: `# Runbook\n\n${LONG_URL}\n\n\`${LONG_PATH}\`\n`, created_by: "coordinator", at });
+  const counts = { issues: 2, open_issues: 2, memories: 1, decisions: 0, open_decisions: 0, memory_proposals: 0, artifacts: 1, lfs_objects: 0 };
+  const teams = [long("Engine"), LONG_PATH.replace(/\//g, "-")].map((name, i) => ({ name, dir: `team-${i}`, counts }));
+  splits.set(proj.id, {
+    split: { project_id: proj.id, revision: 1, state: "proposed", updated_by: "coordinator", updated_at: at,
+      spec: { targets: teams.map((t) => ({ name: t.name, goal: long("Goal"), repos: [LONG_PATH, "prism-iris-gateway-with-a-very-long-repository-name"] })) } },
+    preview: { targets: teams, left_behind: counts,
+      items: [
+        { kind: "issue", id: "lt-1", title: long("Ship the route"), target: "team-0", in_work: true, task_id: t1.id },
+        { kind: "issue", id: "lt-2", title: LONG_URL, target: "team-1" },
+        { kind: "issue", id: "lt-3", title: long("Announce it") },
+        { kind: "memory", id: "presign", title: LONG_URL, target: "team-0" },
+        { kind: "artifact", id: "art-long", title: long("Runbook"), target: "team-0" },
+      ],
+      links: [{ target: "team-1", issue: "lt-2", depends_on_target: "team-0", depends_on: "lt-1", kind: "blocks" }],
+      checks: [{ level: "block", code: "issue_in_work", message: long("lt-1 has a worker on it") }, { level: "warn", code: "access_stays", message: long("Secrets stay") }] },
+  });
   const pr = {
     id: "pr-long", number: 154, project_id: proj.id, task_id: t1.id, provider: "github", repo: "acme-platform-engineering/prism-iris-gateway-with-a-very-long-repository-name",
     author: "quark-bot", state: "open", title: long("Agentic presign route"), head_ref: "claude/" + LONG_PATH.replace(/\//g, "-"), base_ref: "main",
@@ -2069,6 +2087,10 @@ const server = http.createServer(async (req, res) => {
     const proj = projects.get(decodeURIComponent(r[1]));
     if (!proj) return notFound(res);
     return send(res, 200, projectHostsOf(proj, Math.min(48, Math.max(1, Number(url.searchParams.get("hours")) || 6))));
+  }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/split(\/preview)?$/)) && req.method === "GET") {
+    const plan = splits.get(decodeURIComponent(r[1]));
+    return plan ? send(res, 200, r[2] ? plan.preview : plan.split) : notFound(res);
   }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/activity$/)) && req.method === "GET") {
     const proj = projects.get(decodeURIComponent(r[1]));

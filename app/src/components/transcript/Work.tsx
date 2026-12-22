@@ -6,7 +6,7 @@ import { useMemo, useState } from "react";
 import type { Decision } from "../../api";
 import { href } from "../../nav";
 import { useStore } from "../../store";
-import { ButtonLink, DecisionCard } from "../../ui";
+import { ButtonLink, DecisionCard, Fit } from "../../ui";
 import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction, SplitAction } from "./actions";
 import { artifactRef } from "../../objectRefs";
 import { artifactBySlug } from "../../artifacts";
@@ -148,7 +148,7 @@ function SplitCard({ id, action }: { id: number; action: SplitAction }) {
   return (
     <div className={"tx-action tx-action-split flex-wrap" + rise(id, freshAfter)} data-testid="split-proposed">
       <div className="tx-action-body basis-60">
-        <b className="font-semibold wrap-anywhere">Split into {listed(action.teams)}</b>
+        <Fit as="strong" lines={2} className="font-semibold">Split into {listed(action.teams)}</Fit>
         <span className="tx-action-reason">
           {plural(action.issues, "issue")}, {plural(action.memories, "memory", "memories")} and {plural(action.files, "library file")} go to teams.
           {action.blocked > 0 && ` ${plural(action.blocked, "thing is", "things are")} in the way.`}
