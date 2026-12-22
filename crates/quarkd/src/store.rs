@@ -940,6 +940,7 @@ impl Store {
                     }
                     Some(old) => {
                         record_task_pull_requests(tx, &old.id, et)?;
+                        let pull_request_url = kept_pull_request_url(tx, &old.id, et)?;
                         let (state, state_note) = if landed.contains(&old.id) {
                             merged_state(old)
                         } else {
@@ -953,7 +954,7 @@ impl Store {
                             || old.state != state
                             || old.state_note != state_note
                             || old.harness != et.harness
-                            || old.pull_request_url != et.pull_request_url
+                            || old.pull_request_url != pull_request_url
                             || old.cleared_at != cleared_at
                             || old.parked_at != parked_at;
                         // The worktree is not part of the API's task, so a
@@ -983,7 +984,7 @@ impl Store {
                             state,
                             state_note,
                             harness: et.harness.clone(),
-                            pull_request_url: et.pull_request_url.clone(),
+                            pull_request_url: pull_request_url.clone(),
                             cleared_at,
                             parked_at,
                             updated_at: now,
@@ -2140,6 +2141,35 @@ fn record_task_pull_requests(tx: &Transaction, task_id: &str, et: &EngineTask) -
         )?;
     }
     Ok(())
+}
+
+/// The task's main pull request as the engine reports it. When that one was
+/// taken off the task (a snapshot read before the removal), the newest it
+/// still has.
+fn kept_pull_request_url(
+    tx: &Transaction,
+    task_id: &str,
+    et: &EngineTask,
+) -> Result<Option<String>> {
+    let Some(url) = &et.pull_request_url else {
+        return Ok(None);
+    };
+    let removed: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM removed_task_pull_requests
+             WHERE task_id = ?1 AND url = ?2)",
+        params![task_id, url],
+        |r| r.get(0),
+    )?;
+    if !removed {
+        return Ok(Some(url.clone()));
+    }
+    Ok(tx
+        .query_row(
+            "SELECT url FROM task_pull_requests WHERE task_id = ?1 ORDER BY rowid DESC LIMIT 1",
+            [task_id],
+            |r| r.get(0),
+        )
+        .optional()?)
 }
 
 /// The state and note a task has once its pull request merged. A task that

@@ -1903,6 +1903,8 @@ async fn a_stray_pull_request_is_removed_from_its_task_and_stays_out() {
     // A snapshot read before the removal does not bring it back, and the
     // task is done with the pull request that landed.
     h.store.apply_snapshot(&h.project_id, &snap).unwrap();
+    let task = &h.store.list_tasks(&h.project_id).unwrap()[0];
+    assert_eq!(task.pull_request_url.as_deref(), Some(URL));
     h.center.refresh().await;
     let (_, list) = call(&h.app, "GET", "/v1/pull-requests", None).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
