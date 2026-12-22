@@ -114,7 +114,8 @@ split's is. The Projects need not be in one group.
 - `POST /v1/projects/{id}:untransfer` undoes it by the same steps the other
   way, so work done on the issues, memories and files since comes back with
   them. It is refused (`undo_blocked`) while a worker is on one of the
-  issues, or when some went on to a third Project. `GET .../transfer/undo`
+  issues, or when anything went on to a third Project. A memory comes back
+  under a new key when one was written here under its own since. `GET .../transfer/undo`
   says beforehand. Repos a merge added stay in both.
 - One that stops part way stays `applying`: apply it again to finish, or
   undo it. What it carries waits in `<home>/transfers/<project>/`, and

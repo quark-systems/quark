@@ -2451,6 +2451,8 @@ async fn work_goes_to_another_project_and_comes_back_with_what_was_done() {
     let (_, left) = call(&h.app, "GET", &format!("{uri}/undo"), None).await;
     assert_eq!(left["blocked"], json!([]), "{left}");
     assert_eq!(left["changed"].as_array().unwrap().len(), 2, "{left}");
+    // This Project wrote a memory under the old name meanwhile.
+    run(&["remember", "--key", "port", "--", "Ask before you bind one"]);
     let undo = format!("/v1/projects/{pid}:untransfer");
     let (code, body) = call(&h.app, "POST", &undo, None).await;
     assert_eq!(code, StatusCode::OK, "{body}");
@@ -2470,7 +2472,7 @@ async fn work_goes_to_another_project_and_comes_back_with_what_was_done() {
     assert_eq!(ids(&shelf(&h, &to).await).len(), 1);
     let left = run(&["memories", "--json"]);
     assert!(
-        left.contains("7500") && left.contains("same") && !left.contains(key),
+        left.contains("7500") && left.contains("same") && left.contains("Ask before you bind"),
         "{left}"
     );
     let memories = there(&["memories", "--json"]);
@@ -2637,11 +2639,40 @@ async fn work_handed_on_comes_back_in_turn() {
         assert_eq!(board(&h, p).await[&issue].0, "closed");
     }
 
+    // A file and a memory handed on hold it back as well.
+    let file = add_artifact(&h.app, &a, "notes.md").await;
+    bd_in(&h, &a, &["remember", "--key", "port", "--", "On 7400"]);
+    let hand = |from: String, to: String, base: i64| {
+        let (app, file) = (h.app.clone(), file.clone());
+        async move {
+            let spec = json!({"to": to, "artifacts": [file], "memories": ["port"]});
+            let body = json!({"spec": spec, "revision": base});
+            let uri = format!("/v1/projects/{from}/transfer");
+            let (code, body) = call(&app, "PUT", &uri, Some(body)).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let go = format!("/v1/projects/{from}:transfer");
+            let rev = json!({"revision": body["revision"]});
+            let (code, body) = call(&app, "POST", &go, Some(rev)).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+        }
+    };
+    hand(a.clone(), b.clone(), 2).await;
+    hand(b.clone(), c.clone(), 2).await;
+    let (code, body) = undo(&a).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    let why = "1 memory, 1 library file went on to";
+    assert!(body.to_string().contains(why), "{body}");
+    for p in [&b, &a] {
+        let (code, body) = undo(p).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+    assert!(shelf(&h, &a).await.contains_key(&file));
+    assert!(bd_in(&h, &a, &["memories", "--json"]).contains("On 7400"));
+
     // One that cannot finish keeps its place: the Project that takes the
     // file has a change of its own in the way, not committed.
-    let file = add_artifact(&h.app, &a, "notes.md").await;
     let uri = format!("/v1/projects/{a}/transfer");
-    let spec = json!({"spec": {"to": c, "issues": [issue], "artifacts": [file]}, "revision": 2});
+    let spec = json!({"spec": {"to": c, "issues": [issue], "artifacts": [file]}, "revision": 4});
     let (code, body) = call(&h.app, "PUT", &uri, Some(spec)).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     let root = h.store.get_project(&c).unwrap().workspace_path.unwrap();
@@ -2650,7 +2681,7 @@ async fn work_handed_on_comes_back_in_turn() {
     let meta = "artifact.yaml";
     std::fs::write(stray.join(meta), "mine").unwrap();
     let go = format!("/v1/projects/{a}:transfer");
-    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 3}))).await;
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 5}))).await;
     assert_ne!(code, StatusCode::OK, "{body}");
     let (_, t) = call(&h.app, "GET", &uri, None).await;
     assert_eq!(t["state"], "applying", "{t}");
@@ -2662,9 +2693,22 @@ async fn work_handed_on_comes_back_in_turn() {
         Some("Tempo: Portability")
     );
     std::fs::remove_dir_all(&stray).unwrap();
-    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 3}))).await;
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 5}))).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(board(&h, &a).await[&issue].0, "closed");
     assert_eq!(board(&h, &c).await[&issue], status("open", true));
     assert!(shelf(&h, &c).await.contains_key(&file));
+
+    // Nor does it take the file from where it went on to once that transfer
+    // is past undoing.
+    bd_in(&h, &c, &["remember", "--key", "port", "--", "On 7600"]);
+    hand(c.clone(), b.clone(), 0).await;
+    let uri = format!("/v1/projects/{c}/transfer");
+    let next = json!({"spec": {"to": b, "memories": ["port"]}, "revision": 1});
+    bd_in(&h, &c, &["remember", "--key", "port", "--", "On 7700"]);
+    let (code, body) = call(&h.app, "PUT", &uri, Some(next)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (code, body) = undo(&a).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(shelf(&h, &b).await.contains_key(&file));
 }

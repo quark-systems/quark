@@ -39,6 +39,7 @@ use super::{db, ApiError, AppState};
 use crate::beads::BeadsError;
 use crate::project_export::{self, target_dir_name, Sources};
 use crate::store::project_transfers::{TakenArtifact, TakenMemory, TransferRecord};
+use crate::store::ArtifactFilter;
 use crate::store::StoreError;
 
 /// How long a Project may take to have its Beads database or first repo.
@@ -1174,47 +1175,99 @@ async fn left_by_undo(
         repos_stay: record.repos.iter().map(|(n, _)| n.clone()).collect(),
         ..Default::default()
     };
-    let (tid, taken, home) = (to.id.clone(), record.issues.clone(), home.to_string());
-    left.blocked =
-        db(state, move |s| {
-            let mut why: Vec<String> = s
-                .open_task_issues(&tid)?
-                .into_iter()
-                .filter(|l| taken.contains_key(&l.issue_id))
-                .map(|l| match l.pull_request_url {
-                    Some(url) => format!("{} has a pull request open ({url})", l.issue_id),
-                    None => format!("{} has a worker on it", l.issue_id),
-                })
-                .collect();
-            // Handed on since: that has to come back first. A split or transfer
-            // from before this one is why the issue could come back.
-            let at = s.project_transfer(&home)?.map(|t| t.updated_at);
-            let later = |t: Option<String>| t > at;
-            let split = later(s.project_split(&tid)?.map(|x| x.updated_at))
-                .then(|| s.split_record(&tid))
-                .transpose()?
-                .flatten();
-            let transfer = later(s.project_transfer(&tid)?.map(|x| x.updated_at))
-                .then(|| s.transfer_record(&tid))
-                .transpose()?
-                .flatten();
-            let on: Vec<(String, usize)> = split
-                .into_iter()
-                .flat_map(|r| r.teams)
-                .map(|t| (t.name, t.issues))
-                .chain(transfer.map(|r| (r.to_name, r.issues)))
-                .map(|(name, went)| {
-                    let n = went.keys().filter(|i| taken.contains_key(*i)).count();
-                    (name, n)
-                })
-                .filter(|(_, n)| *n > 0)
-                .collect();
-            why.extend(on.into_iter().map(|(name, n)| {
-                format!("{} went on to {name}; undo that first", count(n, "issue"))
-            }));
-            Ok(why)
-        })
-        .await?;
+    let (tid, taken, home) = (to.id.clone(), record.clone(), home.to_string());
+    // How much of what it took is among what a later one took.
+    let went = move |issue: &dyn Fn(&str) -> bool,
+                     memory: &dyn Fn(&str) -> bool,
+                     file: &dyn Fn(&str) -> bool| {
+        [
+            taken.issues.keys().filter(|i| issue(i)).count(),
+            taken
+                .memories
+                .iter()
+                .filter(|m| !m.had && memory(&m.to_key))
+                .count(),
+            taken.artifacts.iter().filter(|a| file(&a.id)).count(),
+        ]
+    };
+    let taken = record.issues.clone();
+    let files: BTreeSet<String> = record.artifacts.iter().map(|a| a.id.clone()).collect();
+    left.blocked = db(state, move |s| {
+        let mut why: Vec<String> = s
+            .open_task_issues(&tid)?
+            .into_iter()
+            .filter(|l| taken.contains_key(&l.issue_id))
+            .map(|l| match l.pull_request_url {
+                Some(url) => format!("{} has a pull request open ({url})", l.issue_id),
+                None => format!("{} has a worker on it", l.issue_id),
+            })
+            .collect();
+        // Handed on since: that has to come back first. A split or transfer
+        // from before this one is why the issue could come back.
+        let at = s.project_transfer(&home)?.map(|t| t.updated_at);
+        let later = |t: Option<String>| t > at;
+        let split = later(s.project_split(&tid)?.map(|x| x.updated_at))
+            .then(|| s.split_record(&tid))
+            .transpose()?
+            .flatten();
+        let transfer = later(s.project_transfer(&tid)?.map(|x| x.updated_at))
+            .then(|| s.transfer_record(&tid))
+            .transpose()?
+            .flatten();
+        let mut on: Vec<(String, [usize; 3])> = Vec::new();
+        for t in split.into_iter().flat_map(|r| r.teams) {
+            let n = went(
+                &|i| t.issues.contains_key(i),
+                &|k| t.memories.contains_key(k),
+                &|a| t.artifacts.contains_key(a),
+            );
+            on.push((t.name, n));
+        }
+        if let Some(r) = transfer {
+            let n = went(
+                &|i| r.issues.contains_key(i),
+                &|k| r.memories.iter().any(|m| m.key == k),
+                &|a| r.artifacts.iter().any(|x| x.id == a),
+            );
+            on.push((r.to_name, n));
+        }
+        // A later plan forgets who took a file, but the file is still there.
+        if on.iter().all(|(_, [_, _, n])| *n == 0) {
+            for archived in [false, true] {
+                let filter = ArtifactFilter {
+                    archived,
+                    ..Default::default()
+                };
+                for x in s.list_all_artifacts(&filter)? {
+                    if files.contains(&x.id) && x.project_id != tid && x.project_id != home {
+                        on.push((s.get_project(&x.project_id)?.name, [0, 0, 1]));
+                    }
+                }
+            }
+        }
+        for (name, [issues, memories, files]) in on {
+            let what: Vec<String> = [
+                (issues, "issue"),
+                (memories, "memory"),
+                (files, "library file"),
+            ]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| match (n, what) {
+                (1, _) | (_, "issue" | "library file") => count(n, what),
+                _ => format!("{n} memories"),
+            })
+            .collect();
+            if !what.is_empty() {
+                why.push(format!(
+                    "{} went on to {name}; undo that first",
+                    what.join(", ")
+                ));
+            }
+        }
+        Ok(why)
+    })
+    .await?;
     if !record.arrived.is_empty() {
         left.changed = issue_list(state, &to.id)
             .await?
@@ -1315,6 +1368,17 @@ async fn undo(state: &AppState, id: &str) -> Result<ProjectTransfer, ApiError> {
     finished(state, id).await
 }
 
+/// What the Project remembers, by key; nothing while it has no Beads
+/// database.
+async fn remembered(state: &AppState, id: &str) -> Result<BTreeMap<String, String>, ApiError> {
+    let (store, home) = (&state.store, &state.layout.home);
+    match state.beads.memories(store, home, id).await {
+        Ok(m) => Ok(m.into_iter().map(|m| (m.key, m.value)).collect()),
+        Err(BeadsError::Missing) => Ok(BTreeMap::new()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// What goes back to `home` from `to`: everything `record` lists, as it is
 /// there now.
 async fn back(
@@ -1329,15 +1393,7 @@ async fn back(
         .filter(|(id, at)| record.had.get(id) != Some(at))
         .map(|(id, _)| id)
         .collect();
-    let known: BTreeSet<String> = match state
-        .beads
-        .memories(&state.store, &state.layout.home, &to.id)
-        .await
-    {
-        Ok(m) => m.into_iter().map(|m| m.key).collect(),
-        Err(BeadsError::Missing) => BTreeSet::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let known = remembered(state, &to.id).await?;
     let there = library_of(to)?;
     let target = SplitTarget {
         name: home.name.clone(),
@@ -1345,7 +1401,7 @@ async fn back(
         memories: record
             .memories
             .iter()
-            .filter(|m| !m.had && known.contains(&m.to_key))
+            .filter(|m| !m.had && known.contains_key(&m.to_key))
             .map(|m| m.to_key.clone())
             .collect(),
         artifacts: record
@@ -1364,15 +1420,27 @@ async fn back(
         .into_iter()
         .map(|m| (m.key.clone(), m))
         .collect();
+    // One written here under that key since keeps it.
+    let ours = remembered(state, &home.id).await?;
     for m in &record.memories {
+        let line = now
+            .get(&m.to_key)
+            .filter(|_| !m.had)
+            .map_or_else(|| m.line.clone(), |n| n.line.clone());
+        let v: serde_json::Value = serde_json::from_str(&line).map_err(internal)?;
+        let same = ours.get(&m.key).map(String::as_str) == v["value"].as_str();
+        let to_key = if same {
+            m.key.clone()
+        } else {
+            free(&m.key, &target_dir_name(&to.name), 200, |k| {
+                ours.contains_key(k) || load.memories.iter().any(|l| l.to_key == k)
+            })
+        };
         load.memories.push(TakenMemory {
             key: m.to_key.clone(),
-            to_key: m.key.clone(),
+            to_key,
             had: false,
-            line: now
-                .get(&m.to_key)
-                .filter(|_| !m.had)
-                .map_or_else(|| m.line.clone(), |n| n.line.clone()),
+            line,
         });
         if m.had {
             load.keep.insert(m.to_key.clone());
