@@ -425,6 +425,10 @@ page lists every merged pull request.
 
 ### Fixed
 
+- A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
+  repository; only full URLs, a `pr:` line and the PRs found on the worker's branches do. An entry GitHub says does not
+  exist is marked not found and closed, so it no longer holds its task in review, and any entry can be taken out of
+  Quark: Remove on its page, `DELETE /v1/pull-requests/{id}`, or the coordinator's `remove_pull_request` (quark#687).
 - quarkd built from source no longer overflows its stack and aborts, on every start, when a finished task has a learning
   that names no files. Reading a task's changed files (and running `gh`) kept a 64 KB buffer on the stack, copied at
   every level of an unoptimized build; it is now on the heap.

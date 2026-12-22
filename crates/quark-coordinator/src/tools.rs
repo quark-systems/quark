@@ -175,6 +175,10 @@ pub enum ToolCall {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         discard: bool,
     },
+    /// Take a stray pull request off its tasks and out of the PR center:
+    /// one that does not exist, or that a worker only mentioned. Nothing
+    /// changes on the forge.
+    RemovePullRequest { url: String, reason: String },
     /// Raise a decision only the user can make. Everything but `key` and
     /// `question` is the decision's brief ([`ToolCall::brief`]), the same
     /// record firstmate's coordinator attaches to a captain hold.
@@ -405,6 +409,7 @@ impl ToolCall {
             ToolCall::Relaunch { .. } => "relaunch",
             ToolCall::Cancel { .. } => "cancel",
             ToolCall::Clear { .. } => "clear",
+            ToolCall::RemovePullRequest { .. } => "remove_pull_request",
             ToolCall::AskUser { .. } => "ask_user",
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
             ToolCall::TellUser { .. } => "tell_user",
@@ -637,6 +642,10 @@ impl ToolCall {
                 None | Some("pending") | Some("all") => Ok(()),
                 Some(s) => Err(format!("`state` is pending or all, not {s:?}")),
             },
+            ToolCall::RemovePullRequest { url, reason } => {
+                blank("url", url)?;
+                blank("reason", reason)
+            }
             ToolCall::WithdrawMemory { id, reason } => {
                 blank("id", id)?;
                 blank("reason", reason)
@@ -1015,6 +1024,14 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "discard": {"type": "boolean", "description": "Throw away uncommitted changes and untracked files in its worktree; its commits stay on its branch. Only when the user said so."}
                 }),
                 &["task", "reason"],
+            ),
+        },
+        ToolSpec {
+            name: "remove_pull_request",
+            description: "Take a stray pull request off its tasks and out of the Project's pull requests: one that does not exist, or that a worker only mentioned and never worked on. Nothing changes on the forge. The tasks it is taken off never pick it up again, and a task in review that waited only on it is done. To abandon a real pull request, close it instead.",
+            input_schema: object(
+                json!({"url": text("The pull request's full URL, as the Project lists it."), "reason": text("Why it is not this Project's work.")}),
+                &["url", "reason"],
             ),
         },
         ToolSpec {
@@ -1415,6 +1432,9 @@ mod tests {
             "relaunch" => json!({"task": "t1", "note": "n"}),
             "cancel" => json!({"task": "t1", "reason": "r"}),
             "clear" => json!({"task": "t1", "reason": "r", "discard": true}),
+            "remove_pull_request" => {
+                json!({"url": "https://github.com/o/r/pull/226", "reason": "another repo's"})
+            }
             "ask_user" => json!({
                 "key": "k", "question": "q", "context": "c",
                 "options": ["a", {"label": "b", "consequence": "c"}],

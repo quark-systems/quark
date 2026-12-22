@@ -224,6 +224,8 @@ const RULES: &[Rule] = &[
     ),
     // Landing work.
     rule(POST, "/v1/pull-requests/{id}", Action::Merge),
+    // Taking a stray one off a task; nothing changes on the forge.
+    rule(&["DELETE"], "/v1/pull-requests/{id}", Action::Steer),
     // Doing the work.
     rule(W, "/v1/pull-requests/{id}/comments", Action::Steer),
     rule(W, "/v1/tasks/{id}", Action::Steer),

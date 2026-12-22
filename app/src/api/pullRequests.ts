@@ -49,7 +49,10 @@ export interface PullRequest {
   checks: Check[]; reviews: Review[]; evidence?: Evidence | null;
   opened_at?: string | null; updated_at?: string | null; merged_at?: string | null; closed_at?: string | null;
   synced_at?: string | null; sync_error?: string | null;
+  /** The forge says the repository has no pull request with this number; `state` is then `closed`. */
+  missing?: boolean;
 }
+export interface PullRequestRemoved { pull_request_id: string; task_id?: string | null; url: string }
 export interface CheckUpdated { pull_request_id: string; task_id?: string | null; head_sha?: string | null; check: Check }
 export interface ReviewUpdated { pull_request_id: string; task_id?: string | null; review: Review }
 /** Where a comment was left: on the conversation, or inline on a line of the diff (in a review). */
@@ -99,6 +102,8 @@ export const pullRequestsApi = {
     req<PullRequest>("POST", `/v1/pull-requests/${enc(id)}:merge`, method ? { method } : {}),
   /** Close without merging; works whatever its task's state. 409 `close_refused` once merged or closed. */
   closePullRequest: (id: string) => req<PullRequest>("POST", `/v1/pull-requests/${enc(id)}:close`, {}),
+  /** Take a stray entry out of the PR center and off its workers, for good; nothing changes on the forge. */
+  removePullRequest: (id: string) => req<void>("DELETE", `/v1/pull-requests/${enc(id)}`),
   /** Absolute URL of one version of a file the PR changes; images come with their content type. */
   pullRequestFileUrl: (id: string, path: string, side: "base" | "head") =>
     `${daemonUrl()}/v1/pull-requests/${enc(id)}/files?path=${enc(path)}&side=${side}`,

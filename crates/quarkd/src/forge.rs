@@ -6,7 +6,7 @@
 //! needs no token of its own. [`StubForge`] serves canned answers for tests
 //! and for running the daemon without `gh`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -135,6 +135,9 @@ pub enum ForgeError {
     Missing,
     #[error("gh failed: {0}")]
     Command(String),
+    /// The repository can be read and has no such pull request.
+    #[error("{0} does not exist")]
+    NotFound(String),
     #[error("could not parse the forge's answer: {0}")]
     Parse(String),
 }
@@ -451,6 +454,19 @@ fn rest_pages<T: serde::de::DeserializeOwned>(out: &[u8]) -> Result<Vec<T>, Forg
     Ok(items)
 }
 
+/// GitHub's answer for a number the repository has no pull request under.
+/// A repository this account cannot read answers with another error
+/// (`Could not resolve to a Repository`), which stays as it is: the pull
+/// request may well exist.
+fn no_such_pull_request(url: &str, e: ForgeError) -> ForgeError {
+    match e {
+        ForgeError::Command(m) if m.contains("Could not resolve to a PullRequest") => {
+            ForgeError::NotFound(url.to_string())
+        }
+        e => e,
+    }
+}
+
 /// Parses the REST lists of a pull request's conversation comments, inline
 /// comments and reviews (each `gh api --paginate` output) into comments.
 /// Comment ids are the forge's node ids; an inline comment's `review_id` is
@@ -543,7 +559,8 @@ impl Forge for GhForge {
         Self::github(url)?;
         let (out, cut) = self
             .run(&["pr", "view", url, "--json", GH_FIELDS], 16 * 1024 * 1024)
-            .await?;
+            .await
+            .map_err(|e| no_such_pull_request(url, e))?;
         if cut {
             return Err(ForgeError::Parse("answer too large".into()));
         }
@@ -695,6 +712,7 @@ pub struct StubForge {
     default_branches: Mutex<HashMap<String, String>>,
     closed: Mutex<Vec<String>>,
     branches: Mutex<HashMap<(String, String), Vec<String>>>,
+    missing: Mutex<HashSet<String>>,
 }
 
 impl StubForge {
@@ -741,6 +759,16 @@ impl StubForge {
         );
     }
 
+    /// Answer that the pull request at `url` does not exist, or stop.
+    pub fn set_missing(&self, url: &str, missing: bool) {
+        let mut m = self.missing.lock().unwrap();
+        if missing {
+            m.insert(url.into());
+        } else {
+            m.remove(url);
+        }
+    }
+
     /// URLs read with [`Forge::pull_request`], oldest first.
     pub fn reads(&self) -> Vec<String> {
         self.reads.lock().unwrap().clone()
@@ -768,6 +796,9 @@ impl Forge for StubForge {
 
     async fn pull_request(&self, url: &str) -> Result<ForgePr, ForgeError> {
         self.reads.lock().unwrap().push(url.into());
+        if self.missing.lock().unwrap().contains(url) {
+            return Err(ForgeError::NotFound(url.into()));
+        }
         self.prs
             .lock()
             .unwrap()
@@ -1109,6 +1140,19 @@ mod tests {
         );
         assert_eq!((c[3].line, c[3].side), (None, Some(DiffSide::Old)));
         assert!(parse_gh_comments(b"{", b"", b"").is_err());
+    }
+
+    #[test]
+    fn only_a_readable_repository_says_a_pull_request_does_not_exist() {
+        let read = |m: &str| no_such_pull_request("u", ForgeError::Command(m.into()));
+        assert!(matches!(
+            read("GraphQL: Could not resolve to a PullRequest with the number of 226. (repository.pullRequest)"),
+            ForgeError::NotFound(_)
+        ));
+        assert!(matches!(
+            read("GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)"),
+            ForgeError::Command(_)
+        ));
     }
 
     #[test]

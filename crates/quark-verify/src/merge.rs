@@ -30,7 +30,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use quark_core::verify::{Change, Verdict, VerifyPipeline};
-use quark_core::{EventId, EventLog, HostId, NewEvent, ProjectId, Result, Seq, TaskId};
+use quark_core::{CoreError, EventId, EventLog, HostId, NewEvent, ProjectId, Result, Seq, TaskId};
 use serde::{Deserialize, Serialize};
 
 use crate::forge::{parse_pull_url, Forge, MergeMethod, PullState};
@@ -477,12 +477,14 @@ impl GuardedMerge {
     }
 
     /// Whether every one of `pull_requests` is merged or closed on the
-    /// forge: none is still open.
+    /// forge: none is still open. One that does not exist is not open.
     pub async fn all_closed(&self, pull_requests: &[String]) -> Result<bool> {
         for url in pull_requests {
             let (repo, number) = parse_pull_url(url)?;
-            if self.forge.pull_request(&repo, number).await?.state == PullState::Open {
-                return Ok(false);
+            match self.forge.pull_request(&repo, number).await {
+                Ok(p) if p.state == PullState::Open => return Ok(false),
+                Ok(_) | Err(CoreError::NotFound(_)) => {}
+                Err(e) => return Err(e),
             }
         }
         Ok(true)
@@ -1157,5 +1159,11 @@ mod tests {
             .await
             .unwrap());
         assert!(r.merge.all_closed(&[]).await.unwrap());
+        // One that does not exist holds nothing up; a failed read does.
+        r.forge.set_no_pull("acme/app", 226);
+        let stray = "https://github.com/acme/app/pull/226".to_string();
+        assert!(r.merge.all_closed(&[stray]).await.unwrap());
+        let unread = "https://github.com/acme/app/pull/3".to_string();
+        assert!(r.merge.all_closed(&[unread]).await.is_err());
     }
 }

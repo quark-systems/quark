@@ -50,11 +50,12 @@ pub fn parse_status_line(line: &str) -> Result<Option<WorkerMessage>> {
 
 /// As [`parse_status_line`], for a worker whose worktree is a clone of
 /// `repo` (its web URL, such as `https://github.com/o/r`, from
-/// [`repo_web_url`]). Short references the worker writes instead of a URL
-/// (`PR #12`, `PR 12`, `r#12`, `o/r#12`) then name that repo's pull
-/// requests too. Any line, not only `done`, records the pull requests it
-/// names, so one opened mid-task is tracked at once; `pr: <url> <note>`
-/// says so explicitly.
+/// [`repo_web_url`]). Any line, not only `done`, records the pull requests
+/// whose full URLs it gives, so one opened mid-task is tracked at once;
+/// `pr: <url> <note>` says so explicitly. Only a `pr:` line with no URL may
+/// use a short reference (`PR #12`, `r#12`, `o/r#12`), which then names
+/// `repo`'s pull request. In any other line a number is prose: it is as
+/// often another repo's pull request the worker only mentions.
 pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<WorkerMessage>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -96,7 +97,7 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
     let note = note.to_string();
     Ok(Some(match verb.as_str() {
         "done" => {
-            let mut prs = pull_requests_named(&note, repo).into_iter();
+            let mut prs = pull_requests_in(&note).into_iter();
             WorkerMessage::Done {
                 pull_request: prs.next(),
                 more_pull_requests: prs.collect(),
@@ -130,24 +131,20 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
         _ => WorkerMessage::Report {
             key: if verb == "blocked" { key } else { None },
             state: verb,
-            pull_requests: pull_requests_named(&note, repo),
+            pull_requests: pull_requests_in(&note),
             note,
         },
     }))
 }
 
-/// The full pull request URLs in `note`, then the short references that
-/// resolve against `repo`, in order and each once.
+/// The full pull request URLs in `note`; when it has none, the short
+/// references that resolve against `repo`. In order and each once.
 pub fn pull_requests_named(note: &str, repo: Option<&str>) -> Vec<String> {
-    let mut out = pull_requests_in(note);
-    if let Some(repo) = repo {
-        for pr in short_refs_in(note, repo) {
-            if !out.contains(&pr) {
-                out.push(pr);
-            }
-        }
+    let urls = pull_requests_in(note);
+    match repo {
+        Some(repo) if urls.is_empty() => short_refs_in(note, repo),
+        _ => urls,
     }
-    out
 }
 
 /// A clone URL as the repo's web URL: `git@github.com:o/r.git`,
@@ -549,40 +546,55 @@ mod tests {
         );
         // A blocked report keeps its pull request too.
         assert_eq!(
-            named("blocked: PR #306 waits on a team review"),
+            named(&format!("blocked: {} waits on a team review", pr(306))),
             vec![pr(306)]
         );
         assert!(named("working: running the tests").is_empty());
     }
 
     #[test]
-    fn short_references_resolve_against_the_worktrees_repo() {
-        assert_eq!(
-            named("working: PR #107 open, waiting for checks"),
-            vec![pr(107)]
-        );
-        assert_eq!(named("done: PR 44 merged as 38cf7299"), vec![pr(44)]);
-        assert_eq!(named("done: PR#12 merged"), vec![pr(12)]);
-        assert_eq!(named("done: pull request #8 squash-merged"), vec![pr(8)]);
-        assert_eq!(
-            named("done: pushed da813a6 to tempo-api#612"),
-            vec![pr(612)]
-        );
-        assert_eq!(named("done: merged acme/tempo-api#140."), vec![pr(140)]);
+    fn a_pr_lines_short_references_resolve_against_the_worktrees_repo() {
+        assert_eq!(named("pr: PR #107 open, waiting for checks"), vec![pr(107)]);
+        assert_eq!(named("pr: PR 44 merged as 38cf7299"), vec![pr(44)]);
+        assert_eq!(named("pr: PR#12 merged"), vec![pr(12)]);
+        assert_eq!(named("pr: pull request #8 squash-merged"), vec![pr(8)]);
+        assert_eq!(named("pr: pushed da813a6 to tempo-api#612"), vec![pr(612)]);
+        assert_eq!(named("pr: merged acme/tempo-api#140."), vec![pr(140)]);
         // Another repo's, or a bare number, is not this repo's.
-        assert!(named("working: waiting on tempo-ui PR #60").is_empty());
-        assert!(named("working: rebased on acme/tempo-ui#61").is_empty());
-        assert!(named("working: step #3 of 5, PRs pending").is_empty());
-        assert!(named("working: PR review next").is_empty());
+        assert!(named("pr: waiting on tempo-ui PR #60").is_empty());
+        assert!(named("pr: rebased on acme/tempo-ui#61").is_empty());
+        assert!(named("pr: step #3 of 5, PRs pending").is_empty());
+        assert!(named("pr: PR review next").is_empty());
         // The repo's own name before `PR` is fine.
-        assert_eq!(named("working: tempo-api PR #146 green"), vec![pr(146)]);
-        // A full URL and its short form are one pull request.
+        assert_eq!(named("pr: tempo-api PR #146 green"), vec![pr(146)]);
+        // With a full URL, a number beside it is only a mention.
         assert_eq!(
-            named(&format!("done: PR #146 {} ready", pr(146))),
+            named(&format!("pr: {} based on PR #140", pr(146))),
             vec![pr(146)]
         );
         // With no repo known, short forms name nothing.
-        assert!(parse("done: PR #107 merged").pull_requests().is_empty());
+        assert!(parse("pr: PR #107 merged")
+            .mentioned_pull_requests()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_number_in_prose_names_no_pull_request() {
+        // quark#687: these meant another repo's pull requests, and each made
+        // an entry in the task's own repo that never resolved.
+        for line in [
+            "working: starting from PR #226's tooling",
+            "working: PR #107 open, waiting for checks",
+            "blocked: waiting on tempo-api#612",
+            "done: pinned in PR #230",
+            "done: merged acme/tempo-api#140",
+        ] {
+            assert!(named(line).is_empty(), "{line}");
+        }
+        assert_eq!(
+            named(&format!("done: {} follows PR #226", pr(231))),
+            vec![pr(231)]
+        );
     }
 
     #[test]

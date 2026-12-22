@@ -128,7 +128,8 @@ function PrRow({ pr, selected, to, project, onHover }: {
       <div className="pr-pills">
         {pr.state !== "open" && <span className={"pill " + st.cls}>{st.label}</span>}
         {pr.mergeable === "conflicting" && pr.state === "open" && <span className="pill red">conflicts</span>}
-        {pr.sync_error && <span className="pill yellow" title={pr.sync_error}>out of date</span>}
+        {pr.missing ? <span className="pill yellow" title={`${pr.repo} has no pull request #${pr.number}`}>not found</span>
+          : pr.sync_error && <span className="pill yellow" title={pr.sync_error}>out of date</span>}
         <span className={"pill " + ch.cls}>{ch.label}</span>
         <span className={"pill " + rv.cls}>{rv.label}</span>
         {pr.additions != null && <span className="adds">+{pr.additions}</span>}

@@ -240,6 +240,12 @@ export function applyEvent(s: AppState, e: DaemonEvent): AppState {
         prActivity: { ...s.prActivity, [p.id]: (s.prActivity[p.id] ?? 0) + 1 },
       };
     }
+    case "pr.removed": {
+      const id = p?.pull_request_id as string | undefined;
+      if (!id || !(id in s.pullRequests)) return s;
+      const { [id]: _gone, ...pullRequests } = s.pullRequests;
+      return { ...s, pullRequests };
+    }
     case "comment.updated":
     case "check.updated":
     case "review.updated": {
@@ -602,6 +608,24 @@ export async function closePullRequest(id: string) {
     const text = e instanceof NotAvailable ? "Closing is not available from this daemon yet"
       : `Not closed: ${e instanceof Error ? e.message : String(e)}`;
     mark({ busy: false, note: { ok: false, text } });
+  }
+}
+
+/** Takes a PR out of Quark, leaving the forge alone. True once it is gone; otherwise the reason is noted on the PR. */
+export async function removePullRequest(id: string): Promise<boolean> {
+  const mark = (m: MergeAttempt) => set({ merges: { ...state.merges, [id]: m } });
+  mark({ busy: true, note: null });
+  try {
+    await api.removePullRequest(id);
+    const { [id]: _gone, ...pullRequests } = state.pullRequests;
+    set({ pullRequests });
+    mark({ busy: false, note: null });
+    return true;
+  } catch (e) {
+    const text = e instanceof NotAvailable ? "Removing is not available from this daemon yet"
+      : `Not removed: ${e instanceof Error ? e.message : String(e)}`;
+    mark({ busy: false, note: { ok: false, text } });
+    return false;
   }
 }
 

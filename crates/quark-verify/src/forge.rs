@@ -6,7 +6,7 @@
 //! makes, so it uses whatever account `gh` is logged in to. [`FakeForge`]
 //! answers from memory for tests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -33,7 +33,8 @@ pub trait Forge: Send + Sync {
     /// contains `base`.
     async fn behind_by(&self, repo: &str, base: &str, head: &str) -> Result<u64>;
 
-    /// Pull request `number`'s head and state.
+    /// Pull request `number`'s head and state; [`CoreError::NotFound`] when
+    /// the repo has no pull request with that number.
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead>;
 
     /// Merge pull request `number` only if its head is still `sha`; the
@@ -294,7 +295,17 @@ impl Forge for GhForge {
 
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead> {
         check_repo(repo)?;
-        let p: PullJson = self.api(&format!("repos/{repo}/pulls/{number}")).await?;
+        let read = self.api(&format!("repos/{repo}/pulls/{number}")).await;
+        let p: PullJson = match read {
+            // GitHub also answers 404 for a repo this account cannot read;
+            // only when the repo itself reads is the pull request missing.
+            Err(e)
+                if e.to_string().contains("HTTP 404") && self.merge_methods(repo).await.is_ok() =>
+            {
+                return Err(CoreError::NotFound(format!("pull request {repo}#{number}")))
+            }
+            read => read?,
+        };
         check_sha(&p.head.sha)?;
         Ok(PullHead {
             sha: p.head.sha,
@@ -369,6 +380,8 @@ pub struct FakeForge {
     checks: Mutex<HashMap<String, Checks>>,
     behind: Mutex<HashMap<(String, String), u64>>,
     pulls: Mutex<HashMap<(String, u64), PullHead>>,
+    /// Pull requests the forge says do not exist.
+    no_pulls: Mutex<HashSet<(String, u64)>>,
     merges: Mutex<Vec<(String, u64, String, MergeMethod)>>,
     reads: Mutex<usize>,
     failing: Mutex<usize>,
@@ -409,6 +422,11 @@ impl FakeForge {
             .lock()
             .unwrap()
             .insert((repo.into(), number), pull);
+    }
+
+    /// Answer that `repo` has no pull request `number`.
+    pub fn set_no_pull(&self, repo: &str, number: u64) {
+        self.no_pulls.lock().unwrap().insert((repo.into(), number));
     }
 
     /// Allow only `methods` on `repo`.
@@ -505,6 +523,10 @@ impl Forge for FakeForge {
 
     async fn pull_request(&self, repo: &str, number: u64) -> Result<PullHead> {
         self.read()?;
+        let key = (repo.to_string(), number);
+        if self.no_pulls.lock().unwrap().contains(&key) {
+            return Err(CoreError::NotFound(format!("pull request {repo}#{number}")));
+        }
         self.pulls
             .lock()
             .unwrap()

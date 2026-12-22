@@ -33,6 +33,11 @@ describe("PR events", () => {
     expect(s.pullRequests["pr-1"].reviews.map((r) => r.id)).toEqual(["r1"]);
     expect(s.prActivity["pr-1"]).toBe(4);
   });
+  it("drops a removed PR", () => {
+    let s = applyEvent(initialState, ev(1, "pr.updated", pr()));
+    s = applyEvent(s, ev(2, "pr.removed", { pull_request_id: "pr-1", url: pr().url }));
+    expect(s.pullRequests).toEqual({});
+  });
   it("ignores events without a PR id", () => {
     expect(applyEvent(initialState, ev(1, "review.updated", {}))).toBe(initialState);
   });

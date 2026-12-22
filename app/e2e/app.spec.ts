@@ -630,6 +630,24 @@ test("PR center: list by state, checks, line comment, merge, standing approval",
   expect(proj.standing_approval).toBe(true);
 });
 
+test("a PR that does not exist says so, and leaves Quark in two clicks", async ({ page }) => {
+  await open(page, "#/prs");
+  await page.evaluate(() => fetch("http://127.0.0.1:7392/mock/pull-requests/stray", { method: "POST" }));
+  await page.getByTestId("prs-tab-closed").click();
+  const row = page.getByTestId("pr-row").filter({ hasText: "quark-systems/quark#226" });
+  await expect(row).toContainText("not found");
+  await row.click();
+  await expect(page.getByTestId("pr-missing")).toContainText("quark-systems/quark has no pull request #226");
+  await page.getByTestId("remove-pr").click();
+  await page.getByTestId("confirm-remove").click();
+  await expect(page).toHaveURL(/#\/prs$/);
+  await page.getByTestId("prs-tab-closed").click();
+  await expect(row).toHaveCount(0);
+  await page.reload();
+  await page.getByTestId("prs-tab-closed").click();
+  await expect(row).toHaveCount(0);
+});
+
 test("PR view opens on the rendered description, then comments, reviews and inline threads", async ({ page }) => {
   await open(page, "#/pr/pr-2");
   await expect(page.getByRole("tab", { name: "Overview" })).toHaveAttribute("aria-selected", "true");
