@@ -7,6 +7,7 @@
 export * from "./client";
 export * from "./projects";
 export * from "./splits";
+export * from "./transfers";
 export * from "./tasks";
 export * from "./decisions";
 export * from "./memory";
@@ -36,6 +37,7 @@ export * from "./systemHealth";
 
 import { projectsApi } from "./projects";
 import { splitsApi } from "./splits";
+import { transfersApi } from "./transfers";
 import { tasksApi } from "./tasks";
 import { decisionsApi } from "./decisions";
 import { memoryApi } from "./memory";
@@ -66,6 +68,7 @@ import { systemHealthApi } from "./systemHealth";
 export const api = {
   ...projectsApi,
   ...splitsApi,
+  ...transfersApi,
   ...tasksApi,
   ...decisionsApi,
   ...memoryApi,

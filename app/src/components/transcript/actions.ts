@@ -6,7 +6,7 @@
 import type { DecisionOption } from "../../api";
 import type { Step } from "./turns";
 import { parsePublished } from "../../artifacts";
-import { parseProposed, type ProposedSplit } from "../../splitPlan";
+import { parseProposed, parseTransfer, type ProposedSplit, type ProposedTransfer } from "../../splitPlan";
 
 /** A question the native coordinator filed with `ask_user`, as it asked it. */
 export interface AskAction {
@@ -26,8 +26,12 @@ export interface ArtifactAction { kind: "artifact"; slug: string; title: string;
 /** A plan to split the Project that the coordinator wrote with `propose_split`. */
 export interface SplitAction extends ProposedSplit { kind: "split" }
 
+/** A plan to hand work to another project, or to merge into it, written with `propose_transfer`. */
+export interface TransferAction extends ProposedTransfer { kind: "transfer" }
+
 export type CoordinatorAction =
   | SplitAction
+  | TransferAction
   | ArtifactAction
   | { kind: "spawn"; task: string; role: "worker" | "scout" | "second mate"; relaunch: boolean }
   | { kind: "decision"; task: string; reason?: string }
@@ -47,6 +51,10 @@ export function coordinatorAction(step: Step): CoordinatorAction | null {
   if (isTool(name, "propose_split")) {
     const p = parseProposed(step.result?.text);
     return p && { kind: "split", ...p };
+  }
+  if (isTool(name, "propose_transfer")) {
+    const p = parseTransfer(step.result?.text);
+    return p && { kind: "transfer", ...p };
   }
   const tool = step.call.tool;
   if (tool && tool.kind !== "shell") return null;
@@ -143,6 +151,7 @@ function commandFromInput(text: string): string | null {
 export function actionTitle(a: CoordinatorAction): string {
   if (a.kind === "decision" || a.kind === "ask") return "Asked you to decide";
   if (a.kind === "split") return "Wrote a plan to split the project";
+  if (a.kind === "transfer") return a.merge ? "Wrote a plan to merge the project" : "Wrote a plan to hand work over";
   if (a.kind === "artifact") return a.version > 1 ? `Published version ${a.version}` : "Added to the library";
   return `${a.relaunch ? "Relaunched" : "Started"} ${a.role}`;
 }

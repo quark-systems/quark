@@ -124,6 +124,25 @@ pub async fn work_out(
         ));
     }
 
+    for i in preview.items.iter_mut().filter(|i| i.target.is_some()) {
+        match i.kind {
+            SplitItemKind::Memory => {
+                if let Some(m) = load.memories.iter().find(|m| m.key == i.id) {
+                    i.known_there = m.had;
+                    i.arrives_as = (m.key != m.to_key).then(|| m.to_key.clone());
+                }
+            }
+            SplitItemKind::Artifact => {
+                i.arrives_as = load
+                    .artifacts
+                    .iter()
+                    .find(|a| a.id == i.id && a.slug != a.to_slug)
+                    .map(|a| a.to_slug.clone());
+            }
+            _ => {}
+        }
+    }
+
     let (pid, merge) = (from.id.as_str(), spec.merge);
     let (tasks, decisions, proposals, rules, teams) = {
         let s = src.store;

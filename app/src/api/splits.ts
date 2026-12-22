@@ -21,12 +21,16 @@ export interface ProjectSplit {
   /** It is being applied or undone right now. */
   running?: boolean;
 }
-/** An issue, memory or library file, and the team that takes it; no `target` stays in the project. */
+/** An issue, memory, library file or (in a transfer) decision, and what takes it; no `target` stays in the project. */
 export interface SplitItem {
-  kind: "issue" | "memory" | "artifact"; id: string; title: string; target?: string | null;
+  kind: "issue" | "memory" | "artifact" | "decision"; id: string; title: string; target?: string | null;
   labels?: string[]; closed?: boolean;
   /** A worker or an open pull request holds it in this project. */
   in_work?: boolean; task_id?: string | null;
+  /** In a transfer: its key or slug in the other project, when its own is taken there. */
+  arrives_as?: string | null;
+  /** In a transfer: the other project remembers the same already. */
+  known_there?: boolean;
 }
 export interface SplitLink {
   /** The team holding `issue`; empty when it stays. */

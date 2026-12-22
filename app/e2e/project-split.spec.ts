@@ -24,8 +24,8 @@ async function tempo(page: Page, plan = true) {
       ] } } as any : null,
     saved: [] as any[], undone: [] as any[], asked: [] as string[], stale: false,
   };
-  const dirs = ["engine", "lake-writes"];
   const preview = () => {
+    const dirs = s.split.spec.targets.map((t: any) => t.name.toLowerCase().replace(/ /g, "-"));
     const where = items.map((i: any) => {
       const n = s.split.spec.targets.findIndex((t: any) => i.kind === "issue" ? t.issues?.includes(i.id) || t.labels?.some((l: string) => i.labels?.includes(l))
         : i.kind === "memory" ? t.memories?.includes(i.id) : t.artifacts?.some((a: string) => a === i.id || a === "engine-design"));
@@ -38,7 +38,7 @@ async function tempo(page: Page, plan = true) {
     const to = (id: string) => where.find((i: any) => i.id === id)!.target;
     const links = [["t-52", "t-17"], ["t-60", "t-17"]].filter(([a, b]) => to(a) !== to(b))
       .map(([a, b]) => ({ target: to(a) ?? "", issue: a, depends_on_target: to(b), depends_on: b, kind: "blocks" }));
-    return { targets: dirs.map((dir, i) => ({ name: s.split.spec.targets[i].name, dir, counts: counts(dir) })), left_behind: counts(undefined), items: where, links,
+    return { targets: dirs.map((dir: string, i: number) => ({ name: s.split.spec.targets[i].name, dir, counts: counts(dir) })), left_behind: counts(undefined), items: where, links,
       checks: [
         ...(to("t-41") ? [{ level: "block", code: "issue_in_work", message: "t-41 has a worker on it" }] : []),
         { level: "warn", code: "access_stays", message: "secrets (2) set for this Project stay with it" },
@@ -148,6 +148,27 @@ test("a plan someone changed since is shown again, and can be discarded", async 
   await page.getByTestId("split-discard").click();
   await page.getByTestId("discard-split-action").click();
   await expect(page.getByTestId("no-split")).toBeVisible();
+});
+
+test("a team in the plan is renamed or dropped", async ({ page }) => {
+  const s = await tempo(page);
+  await page.goto(`/?daemon=${HERE}#/p/prj_t/split`);
+  await page.getByTestId("split-team").nth(1).click();
+  await page.getByTestId("rename-team").click();
+  await page.getByLabel("Team name").fill("engine");
+  await expect(page.getByTestId("rename-team-dialog-action")).toBeDisabled();
+  await page.getByLabel("Team name").fill("Lakehouse");
+  await page.getByTestId("rename-team-dialog-action").click();
+  await expect(page.getByTestId("split-items").getByRole("heading")).toHaveText("Lakehouse");
+  await shot(page, "rename-drop");
+  await page.getByTestId("drop-team").click();
+  await expect(page.getByTestId("drop-team-dialog")).toContainText("What it was to take stays in Tempo: 2 issues, 0 memories and 0 library files.");
+  await page.getByTestId("drop-team-dialog-action").click();
+  await expect(page.getByRole("heading", { name: "Split Tempo into 1 team" })).toBeVisible();
+  await expect(page.getByTestId("split-team")).toHaveText([/^Engine.*111$/, /^Tempo.*Program office300$/]);
+  expect(s.saved.map((x) => x.spec.targets.map((t: any) => t.name))).toEqual([["Engine", "Lakehouse"], ["Engine"]]);
+  await page.getByTestId("split-team").first().click();
+  await expect(page.getByTestId("drop-team")).toBeDisabled();
 });
 
 test("without a plan, Settings asks the coordinator for one", async ({ page }) => {

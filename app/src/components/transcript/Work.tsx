@@ -7,10 +7,10 @@ import type { Decision } from "../../api";
 import { href } from "../../nav";
 import { useStore } from "../../store";
 import { ButtonLink, DecisionCard, Fit } from "../../ui";
-import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction, SplitAction } from "./actions";
+import { actionTitle, ArtifactAction, AskAction, coordinatorAction, CoordinatorAction, SplitAction, type TransferAction } from "./actions";
 import { artifactRef } from "../../objectRefs";
 import { artifactBySlug } from "../../artifacts";
-import { listed, plural } from "../../splitPlan";
+import { amounts, listed, plural } from "../../splitPlan";
 import { ObjectRef } from "../../ui/ObjectRef";
 import { rise, useTranscript } from "./context";
 import { DiffCard } from "./DiffCard";
@@ -126,6 +126,7 @@ function ActionCard({ id, action }: { id: number; action: CoordinatorAction }) {
   if (action.kind === "ask") return <AskCard id={id} action={action} />;
   if (action.kind === "artifact") return <PublishedCard id={id} action={action} />;
   if (action.kind === "split") return <SplitCard id={id} action={action} />;
+  if (action.kind === "transfer") return <TransferCard id={id} action={action} />;
   const decision = action.kind === "decision";
   return (
     <div className={"tx-action tx-action-" + action.kind + rise(id, freshAfter)} data-testid="coordinator-action">
@@ -155,6 +156,22 @@ function SplitCard({ id, action }: { id: number; action: SplitAction }) {
         </span>
       </div>
       {project && <ButtonLink kind="primary" href={href({ name: "split", project })}>Review the plan</ButtonLink>}
+    </div>
+  );
+}
+
+/** A plan to hand work over or merge the project, opening its review. */
+function TransferCard({ id, action }: { id: number; action: TransferAction }) {
+  const { freshAfter, project } = useTranscript();
+  return (
+    <div className={"tx-action tx-action-split flex-wrap" + rise(id, freshAfter)} data-testid="transfer-proposed">
+      <div className="tx-action-body basis-60">
+        <Fit as="strong" lines={2} className="font-semibold">{action.merge ? "Merge into" : "Hand work to"} {action.to}</Fit>
+        <span className="tx-action-reason">
+          {amounts(action)}. {action.blocked > 0 ? `${plural(action.blocked, "thing is", "things are")} in the way.` : "Nothing is in the way."}
+        </span>
+      </div>
+      {project && <ButtonLink kind="primary" href={href({ name: "transfer", project })}>Review the plan</ButtonLink>}
     </div>
   );
 }

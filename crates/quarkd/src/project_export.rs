@@ -591,6 +591,8 @@ async fn split_into(
                 closed: line.str_field("status") == Some("closed"),
                 in_work: on_it.is_some(),
                 task_id: on_it.and_then(|l| l.task_id.clone()),
+                arrives_as: None,
+                known_there: false,
             });
         }
         let plain = |kind, id: &str, title: String, to| SplitItem {
@@ -602,6 +604,8 @@ async fn split_into(
             closed: false,
             in_work: false,
             task_id: None,
+            arrives_as: None,
+            known_there: false,
         };
         for (i, line) in memories.iter().enumerate() {
             let text = line.str_field("value").unwrap_or_default();
@@ -622,9 +626,10 @@ async fn split_into(
         if make == Make::Transfer {
             for (i, d) in decisions.iter().enumerate() {
                 let to = decision_to[i];
+                let named = format!("D-{} {}", d.number, opening(&d.question));
                 items.push(SplitItem {
                     closed: d.state == quark_systems::DecisionState::Answered,
-                    ..plain(SplitItemKind::Decision, &d.id, opening(&d.question), to)
+                    ..plain(SplitItemKind::Decision, &d.id, named, to)
                 });
             }
         }

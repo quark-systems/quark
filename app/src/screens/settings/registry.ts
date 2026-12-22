@@ -73,6 +73,8 @@ export const SETTINGS: SettingDef[] = [
   { id: "hide", group: "lifecycle", title: "Hide from lists", help: "Leaves it out of the left list, All projects, decisions, the PR center and the palette. It keeps running.", keywords: "visibility hidden" },
   { id: "where-it-runs", group: "lifecycle", title: "Where this project runs", help: "Local, or your Cluster on Quark Cloud. Moving it sends its settings, issues, memory and decisions there and freezes this copy. Sign-ins stay here.", keywords: "move migrate cloud cluster local transfer export" },
   { id: "split", group: "lifecycle", title: "Split into teams", help: "Divide this project into teams that work under it. It stays where it runs; moving it is separate.", keywords: "split divide teams program office restructure refactor" },
+  { id: "transfer", group: "lifecycle", title: "Hand work to another project", help: "Give chosen issues, memories, decisions or library files to a project that exists.", keywords: "transfer hand over give issues memories project restructure refactor" },
+  { id: "merge", group: "lifecycle", title: "Merge into another project", help: "Give another project everything here, then archive this one.", keywords: "merge combine fold join project restructure refactor" },
   { id: "archive", group: "lifecycle", title: "Archive or delete", help: "Archive stops its coordinator and workers and keeps everything. Delete removes what Quark keeps for it.", keywords: "stop pause remove destroy delete archive" },
 ];
 
