@@ -1316,9 +1316,14 @@ impl Hands for EngineHands {
                     let (store, pid, i) =
                         (self.store.clone(), ws.project_id.clone(), issue.clone());
                     blocking_refused(format!("there is no issue {issue}"), move || {
-                        match store.issue_leaving(&pid, &i)? {
-                            Some(team) => Err(StoreError::Conflict(format!(
+                        if let Some(team) = store.issue_leaving(&pid, &i)? {
+                            return Err(StoreError::Conflict(format!(
                                 "{i} is moving to the team {team} in the split under way; its coordinator starts the work."
+                            )));
+                        }
+                        match store.issue_transferring(&pid, &i)? {
+                            Some(to) => Err(StoreError::Conflict(format!(
+                                "{i} is moving to {to} in the transfer under way; its coordinator starts the work."
                             ))),
                             None => Ok(()),
                         }

@@ -43,6 +43,7 @@ pub use project_links::LinkKey;
 mod project_moves;
 mod project_secrets;
 pub(crate) mod project_splits;
+pub(crate) mod project_transfers;
 mod pull_requests;
 mod screen_prompts;
 mod side_chats;

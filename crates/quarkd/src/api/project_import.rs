@@ -815,7 +815,7 @@ async fn settings(
 }
 
 /// Indexes the library the imported Project repo brought.
-async fn reindex_library(state: &AppState, project: &Project) {
+pub(super) async fn reindex_library(state: &AppState, project: &Project) {
     let Some(bare) = project.project_repo_path.clone() else {
         return;
     };
@@ -875,7 +875,11 @@ async fn beads(
 }
 
 /// Waits for the Project to be provisioned.
-async fn ready(state: &AppState, id: &str, deadline: Instant) -> Result<Project, String> {
+pub(super) async fn ready(
+    state: &AppState,
+    id: &str,
+    deadline: Instant,
+) -> Result<Project, String> {
     loop {
         let sid = id.to_string();
         let p = db(state, move |s| s.get_project(&sid))
@@ -899,7 +903,11 @@ async fn ready(state: &AppState, id: &str, deadline: Instant) -> Result<Project,
 }
 
 /// Waits for the Project's Beads database to be set up.
-async fn beads_ready(state: &AppState, id: &str, deadline: Instant) -> Result<(), String> {
+pub(super) async fn beads_ready(
+    state: &AppState,
+    id: &str,
+    deadline: Instant,
+) -> Result<(), String> {
     loop {
         let b = state.beads.status(&state.layout.home, id).await;
         match b.state {

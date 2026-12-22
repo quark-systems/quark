@@ -201,7 +201,7 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
 }
 
 /// Dispatches `POST /v1/projects/{id}:<action>`; `:move`, `:unmove`,
-/// `:return`, `:split` and `:unsplit` take a JSON body.
+/// `:return`, `:split`, `:unsplit` and `:transfer` take a JSON body.
 pub async fn project_action(
     state: State<AppState>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
@@ -253,6 +253,21 @@ pub async fn project_action(
                     .into_response(),
             )
         }
+        Some((id, "transfer")) => Ok(super::project_transfer::apply_transfer(
+            state,
+            claims,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
+        Some((id, "untransfer")) => {
+            Ok(
+                super::project_transfer::undo_transfer(state, claims, Path(id.to_string()))
+                    .await?
+                    .into_response(),
+            )
+        }
         _ => project_lifecycle(state, target)
             .await
             .map(IntoResponse::into_response),
@@ -262,7 +277,7 @@ pub async fn project_action(
 /// Project actions a member may take on their own Project (moving it,
 /// and archiving it as a move does); remote_core lets members through and
 /// [`owner_or_admin`] checks whose it is.
-const OWNER_VERBS: [&str; 7] = [
+const OWNER_VERBS: [&str; 9] = [
     "move",
     "unmove",
     "return",
@@ -270,6 +285,8 @@ const OWNER_VERBS: [&str; 7] = [
     "unarchive",
     "split",
     "unsplit",
+    "transfer",
+    "untransfer",
 ];
 
 /// Refuses a signed-in caller who neither owns Project `id` nor is an
@@ -314,7 +331,7 @@ async fn project_lifecycle(
         None => Err(ApiError::new(
             StatusCode::METHOD_NOT_ALLOWED,
             "method_not_allowed",
-            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move, :unmove, :split or :unsplit",
+            "use POST /v1/projects/{id}:provision, :archive, :unarchive, :move, :unmove, :split, :unsplit, :transfer or :untransfer",
         )),
     }
 }

@@ -285,6 +285,97 @@ pub fn restore_paths(
     })
 }
 
+/// A library folder [`graft_library`] brings over: its slug in the repo it
+/// comes from, and here.
+pub type Graft = (String, String);
+
+/// Brings library folders from commit `commit` of another Project repo onto
+/// `main`. One that keeps its slug comes with its history, through a merge
+/// that changes nothing else; one that takes a new slug comes as it is now.
+/// A slug that is already here is passed over, so it can run again.
+pub fn graft_library(
+    bare: &Path,
+    checkout: &Path,
+    from: &Path,
+    commit: &str,
+    folders: &[Graft],
+    message: &str,
+) -> Result<(), RepoError> {
+    let here = |args: &[&str]| git(Some(bare), args);
+    here(&["fetch", "--quiet", path_str(from)?, "main"])?;
+    let (same, renamed): (Vec<&Graft>, Vec<&Graft>) = folders.iter().partition(|(a, b)| a == b);
+    for (group, with_history) in [(same, true), (renamed, false)] {
+        let head = here(&["rev-parse", "main"])?;
+        let tree = |at: &str, slug: &str| {
+            here(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{at}:library/{slug}"),
+            ])
+            .ok()
+        };
+        let mut bring = Vec::new();
+        for (slug, to) in group {
+            let Some(theirs) = tree(commit, slug) else {
+                continue;
+            };
+            if tree(&head, to).is_none() {
+                bring.push((theirs, to));
+            }
+        }
+        if bring.is_empty() {
+            continue;
+        }
+        // Through an index of its own over an empty folder (reading a tree
+        // under a prefix wants a work tree): no checkout is touched, and
+        // files in Git LFS stay the pointers they are.
+        let scratch = tempfile::tempdir().map_err(|source| RepoError::Io {
+            path: bare.to_path_buf(),
+            source,
+        })?;
+        let index = scratch.path().join("index");
+        let staged = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(scratch.path())
+                .env("GIT_DIR", bare)
+                .env("GIT_WORK_TREE", scratch.path())
+                .env("GIT_INDEX_FILE", &index)
+                .output()
+                .map_err(|source| RepoError::Io {
+                    path: PathBuf::from("git"),
+                    source,
+                })?;
+            if !out.status.success() {
+                return Err(RepoError::Git {
+                    args: args.join(" "),
+                    stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
+                });
+            }
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        staged(&["read-tree", &head])?;
+        for (theirs, to) in bring {
+            let dir = format!("library/{to}");
+            staged(&["read-tree", &format!("--prefix={dir}/"), &theirs])?;
+        }
+        let new = staged(&["write-tree"])?;
+        let mut args = Vec::new();
+        if here(&["config", "user.email"]).is_err() {
+            args.extend(["-c", "user.name=Quark", "-c", "user.email=quark@localhost"]);
+        }
+        args.extend(["commit-tree", &new, "-p", &head]);
+        if with_history {
+            args.extend(["-p", commit]);
+        }
+        args.extend(["-m", message]);
+        let made = here(&args)?;
+        here(&["update-ref", "refs/heads/main", &made, &head])?;
+    }
+    update_checkout(bare, checkout)
+}
+
 fn change_paths(
     bare: &Path,
     checkout: &Path,

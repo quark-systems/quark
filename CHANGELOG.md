@@ -17,6 +17,11 @@ page lists every merged pull request.
   read and write the plan (`split_plan`, `propose_split`) and only a person applies it. In the app, Settings > Lifecycle >
   Split into teams asks the coordinator for a plan and opens its review: who takes what, with each item movable to another
   team, then the teams being set up, and Undo with what it would leave behind (quark#614).
+- Hand work to another project, or merge a project into one: `/v1/projects/{id}/transfer` keeps a plan of the issues,
+  memories, answered decisions and library files to give, or `merge` for everything, and `/transfer/preview` shows what
+  goes, what stays and what stands in the way. `POST /v1/projects/{id}:transfer` applies it: issues keep their ids,
+  history and dependencies, and a merged project is archived. `:untransfer` brings everything back with the work done on
+  it since (quark#614).
 - Move a group: a program office and all its teams move to a Quark Cluster together, keeping their ids, office and issue
   links, and Undo move and Move back take the whole group (`group` on `POST /v1/projects/{id}:move` and
   `GET /v1/projects/{id}/export`). Open issue links with a

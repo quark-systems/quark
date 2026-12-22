@@ -77,6 +77,51 @@ runs on, then move the group if you want to
 - A team does not get the Project's secrets or cloud account
   (`access_stays`, a warning).
 
+## Handing work to another Project, and merging
+
+Work goes from one Project to another that exists with a plan of its own
+(`crates/quarkd/src/api/project_transfer.rs`), kept and reviewed as a
+split's is. The Projects need not be in one group.
+
+- `PUT /v1/projects/{id}/transfer` with `{"spec": TransferSpec, "revision": n}`
+  writes the plan: `to`, and `issues`, `labels`, `memories`, `decisions` and
+  `artifacts`, or `merge` alone to hand over everything and archive this
+  Project. `GET` reads it, `DELETE` discards it. A Project has one plan; a
+  new one written over an applied transfer gives up undoing that one.
+- `GET .../transfer/preview` changes nothing: `items` with where each goes,
+  `links` (dependencies that will cross the two Projects), `joined` (links
+  between them that become ordinary dependencies) and `checks`.
+- Blocking checks: an issue with a worker or an open pull request
+  (`issue_in_work`), an issue id the other Project uses for something else
+  or has open (`issue_id_taken`), and an unanswered decision
+  (`decision_open`). A merge also waits for every worker (`workers_running`)
+  and refuses a program office that still has teams (`has_teams`).
+- `POST /v1/projects/{id}:transfer` with the reviewed `revision` applies it.
+  Everything arrives before anything leaves: issues with their ids, history
+  and status, memories, and library files with their versions. Then the
+  issues here are closed as "Moved to <project>", the memories forgotten and
+  the files removed. Links with any Project follow their issue. A team that
+  merges back into its office reopens the copies the split closed.
+- A memory key or library file name the other Project uses for something
+  else gets "-from-<project>" (`memory_renamed`, `file_renamed`); a renamed
+  file arrives without its earlier versions, which stay in this Project
+  repo's history.
+- An answered decision is copied: the log of the Project that made it stays
+  whole. A merge copies them all, takes the open memory proposals and adds
+  the repos the other Project lacks. Instructions, dispatch rules, standing
+  rules, settings, secrets and the cloud account stay with the archived
+  Project (`settings_stay`, `access_stays`).
+- `POST /v1/projects/{id}:untransfer` undoes it by the same steps the other
+  way, so work done on the issues, memories and files since comes back with
+  them. It is refused (`undo_blocked`) while a worker is on one of the
+  issues, or when anything went on to a third Project. A memory comes back
+  under a new key when one was written here under its own since. `GET .../transfer/undo`
+  says beforehand. Repos a merge added stay in both.
+- One that stops part way stays `applying`: apply it again to finish, or
+  undo it. What it carries waits in `<home>/transfers/<project>/`, and
+  `start_task` refuses an issue on its way.
+- On a Quark Cluster the caller must own both Projects, or be an admin.
+
 ## Coordinator tools
 
 - `group` shows the parent, the teams beside this one (or the teams under

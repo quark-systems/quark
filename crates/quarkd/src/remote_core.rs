@@ -208,6 +208,11 @@ const RULES: &[Rule] = &[
     rule(W, "/v1/projects/{id}/parent", Action::Steer),
     // The plan to split a Project; changes nothing until a person applies it.
     rule(W, "/v1/projects/{id}/split", Action::Steer),
+    // Likewise the plan to hand work to another Project; applying it also
+    // checks the caller owns that one (api/project_transfer.rs).
+    rule(W, "/v1/projects/{id}/transfer", Action::Steer),
+    rule(POST, "/v1/projects/{id}:transfer", Action::Steer),
+    rule(POST, "/v1/projects/{id}:untransfer", Action::Steer),
     rule(W, "/v1/projects", Action::Admin),
     rule(W, "/v1/projects/{id}", Action::Admin),
     // Answering for the team.
@@ -1839,6 +1844,9 @@ mod tests {
             ("POST", "/v1/projects/p1/import", Steer),
             ("POST", "/v1/projects/p1:move", Steer),
             ("POST", "/v1/projects/p1:return", Steer),
+            ("PUT", "/v1/projects/p1/transfer", Steer),
+            ("POST", "/v1/projects/p1:transfer", Steer),
+            ("POST", "/v1/projects/p1:untransfer", Steer),
             ("POST", "/v1/projects/p1:archive", Steer),
             ("DELETE", "/v1/projects/p1", Admin),
             ("POST", "/v1/projects/p1/export", View),
