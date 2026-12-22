@@ -6,10 +6,28 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.5.0-beta.3
 
 ### Added
 
+- Codex on Quark Cloud signs in with the person's ChatGPT plan (Codex's own device sign-in) or their OpenAI API key, and
+  Claude Code with their Anthropic API key as well as a subscription token. The Quark Cluster's edge seals and
+  refreshes them; runtimes hold only a placeholder (quark#636, quark#637, quark#645).
+- Custom project secrets on Quark Cloud (Settings > Connections > Secrets): a project keeps its own values, sealed and
+  added at the Quark Cluster's edge, within the policy its org sets in the console (quark#652).
+- Quota for Quark Cloud sign-ins: each sign-in on Your agents shows how much is left, and a Claude subscription token's
+  is read from its rate-limit headers (quark#634, quark#661, quark#666).
+- Quark Cloud Platform in the console, for the people who run a Quark Cloud: every org, runtime and node with alarms, and
+  a Sign-in page for a Quark Cloud that only lets in people on its list (quark#587, quark#621).
+- Worker hosts keep checkpoints of unfinished work, so a clone lost in a crash comes back with its commits and
+  uncommitted files. Placement counts memory, and a host that crashes or sticks while going to sleep is repaired or
+  replaced (quark#589, quark#591, quark#599, quark#603, quark#606).
+- Runtimes on Quark Cloud act on GitHub as their owner, reaching every repository the owner can where the Quark GitHub
+  App is installed (quark#578).
+- A Project's cloud account has an AWS region, and its credentials reach workers on worker hosts too (quark#584,
+  quark#585).
+- Background job notices from Kiro and Claude Code show as job cards in the transcript, with the command, result and
+  output, instead of as a message from you (quark#547).
 - Split a project where it lives: `/v1/projects/{id}/split` keeps a plan to divide a project into teams, with a
   revision so the coordinator and people can both change it, and `/split/preview` shows what each team would take, what
   stays and what stands in the way. Applying it (`POST /v1/projects/{id}:split`) makes the teams and turns the project
@@ -425,6 +443,12 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Switching to Local sticks while Quark Cloud is still answering; a late answer used to move the window back or mark
+  Local as signed out (quark#669).
+- Side chats can search the workspace with grep, rg and find, which were refused before (quark#615).
+- The worker panel's Changes and Transcript work for workers on worker hosts; both were empty (quark#607).
+- After deleting a runtime on Quark Cloud you can start a new one, and one whose core restarted before it registered can
+  be started again (quark#570, quark#576).
 - A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
   repository by itself. Quark looks it up on GitHub first and records it when it comes from the task's own branch or
   commits, or when a `done` opens with it (`done: PR 100`) and it exists; otherwise it looks for one on the task's
@@ -519,6 +543,11 @@ page lists every merged pull request.
 
 ### Changed
 
+- Accounts and the messages about them are named by who is signed in, such as "Claude Code · dana@example.com", and Quark
+  Cloud sign-ins by agent and owner (quark#623, quark#628).
+- Project Settings has a Connections group for issue tracking and the cloud account, and one-word section names. The
+  retired issue sync rules and the GitHub token for worker hosts are gone from it (quark#583).
+- Upgrading a runtime on Quark Cloud runs in the background, its core first (quark#602).
 - The README and getting-started docs no longer describe the 0.1.0-alpha.1 Mac-only build: Install covers the signed and notarized, self-updating releases (stable vs beta), Linux and WSL, QuarkBar and the Agents tab, and the current coordinator harnesses, and Concepts describes moving a Project to a Quark Cluster on Quark Cloud.
 - A runtime on a Quark Cluster keeps no agent sign-in of its own any more. A token or key its owner kept in it for
   Claude Code, Kiro CLI or IBM Bob moves to their Quark Cloud account by itself, within five minutes of the runtime
