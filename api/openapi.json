@@ -9149,6 +9149,257 @@
         }
       }
     },
+    "/v1/projects/{id}/transfer": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "The plan to hand work from the Project to another, or the last one\napplied.",
+        "operationId": "get_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Write the plan to hand work from the Project to another, or to merge it\ninto one, or change it.",
+        "description": "`revision` is the plan this changes, 0 for a first one. The plan is\nchecked against both Projects before it is saved. One written over an\napplied transfer gives up undoing that one.",
+        "operationId": "save_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveProjectTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "It names something the Project does not have, or one of the Projects cannot take part",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "The other Project is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision`, or is being applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Discard the plan, or forget how to undo an applied one. One being\napplied stays.",
+        "operationId": "discard_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/transfer/preview": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What the plan would do now: what goes and what stays (`items`), the\ndependencies that become links between the Projects (`links`), the links\nthat become ordinary dependencies (`joined`), and what stands in the way\nor changes on the way (`checks`).",
+        "operationId": "preview_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TransferPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/transfer/undo": {
+      "get": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "What undoing the transfer finds: what must finish first, and what has\nchanged since and comes back as it is now.",
+        "operationId": "preview_undo",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UndoTransferPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_transferred`, or a Project `moved`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/triggers/{rule}": {
       "put": {
         "tags": [
@@ -9615,6 +9866,88 @@
         }
       }
     },
+    "/v1/projects/{id}:transfer": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Apply the plan: hand the work over, or merge the Project.",
+        "description": "Issues are closed here as moved, never deleted, and open there with\ntheir history; memories and library files leave; answered decisions are\ncopied. A merge also archives this Project. One that stopped part way\nstays `applying`; apply it again to finish.",
+        "operationId": "apply_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyTransfer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The plan no longer fits the Projects",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "One of the Projects is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No Project, or no plan",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The plan changed since `revision` or is applied, `transfer_blocked`, `undo_stopped`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}:unarchive": {
       "post": {
         "tags": [
@@ -9776,6 +10109,67 @@
           },
           "409": {
             "description": "`not_split`, `work_since`, `workers_running`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}:untransfer": {
+      "post": {
+        "tags": [
+          "projects"
+        ],
+        "summary": "Undo an applied transfer, or one that stopped part way.",
+        "description": "What was handed over comes back as it is now, with the work done on it\nsince. Refused while a worker is on one of its issues. A merged Project\nis unarchived; the repos it brought stay with the other Project too. The\nplan stays, open to changes.",
+        "operationId": "undo_transfer",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProjectTransfer"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "One of the Projects is someone else's",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`not_transferred`, `undo_blocked`, `moved` or `split_running`",
             "content": {
               "application/json": {
                 "schema": {
@@ -13482,6 +13876,20 @@
             "format": "int64",
             "description": "Seconds each team may take to be set up; default 120.",
             "minimum": 0
+          }
+        }
+      },
+      "ApplyTransfer": {
+        "type": "object",
+        "description": "`POST /v1/projects/{id}:transfer`: apply the plan.",
+        "required": [
+          "revision"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The plan's revision, as reviewed."
           }
         }
       },
@@ -20771,7 +21179,7 @@
         "properties": {
           "code": {
             "type": "string",
-            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`."
+            "description": "What kind of finding: `repo_resolved`, `repo_local`,\n`memory_host_bound`, `workers_running`, `issue_in_work`,\n`access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or\n`no_agent`. For a transfer also `issue_id_taken`, `decision_open`,\n`has_teams`, `memory_renamed`, `file_renamed`, `repos_added` and\n`settings_stay`."
           },
           "level": {
             "$ref": "#/components/schemas/CheckLevel"
@@ -21718,6 +22126,45 @@
               "$ref": "#/components/schemas/WorkerSummary"
             },
             "description": "Listed workers: unfinished ones, and failed ones from the last three\ndays, most recent activity first."
+          }
+        }
+      },
+      "ProjectTransfer": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/transfer`: the plan to hand work from this\nProject to another, or the last one applied.",
+        "required": [
+          "project_id",
+          "revision",
+          "state",
+          "spec",
+          "updated_by",
+          "updated_at"
+        ],
+        "properties": {
+          "project_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Goes up on every change."
+          },
+          "running": {
+            "type": "boolean",
+            "description": "It is being applied or undone right now. `applying` without it means\nthe transfer stopped part way."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TransferSpec"
+          },
+          "state": {
+            "$ref": "#/components/schemas/SplitState"
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string",
+            "description": "Who changed it last: `coordinator`, or a person."
           }
         }
       },
@@ -22699,6 +23146,23 @@
           }
         }
       },
+      "SaveProjectTransfer": {
+        "type": "object",
+        "description": "`PUT /v1/projects/{id}/transfer`: write the plan, or change it.",
+        "required": [
+          "spec"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The revision this changes; 0, the default, for a first plan."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/TransferSpec"
+          }
+        }
+      },
       "SecretsKind": {
         "type": "string",
         "description": "Where a daemon keeps API keys and tokens ([`Capabilities::secrets`]).",
@@ -23505,7 +23969,7 @@
       },
       "SplitItem": {
         "type": "object",
-        "description": "One thing a split gives to a team or leaves with the program office.",
+        "description": "One thing a split or transfer hands over, or leaves where it is.",
         "required": [
           "kind",
           "id",
@@ -23514,7 +23978,7 @@
         "properties": {
           "closed": {
             "type": "boolean",
-            "description": "The issue is closed."
+            "description": "The issue is closed, or the decision answered."
           },
           "id": {
             "type": "string",
@@ -23559,7 +24023,8 @@
         "enum": [
           "issue",
           "memory",
-          "artifact"
+          "artifact",
+          "decision"
         ]
       },
       "SplitPlan": {
@@ -23664,7 +24129,7 @@
       },
       "SplitState": {
         "type": "string",
-        "description": "Where a split plan stands.",
+        "description": "Where a split or transfer plan stands.",
         "enum": [
           "proposed",
           "applying",
@@ -25215,6 +25680,78 @@
           "compaction_summary"
         ]
       },
+      "TransferPreview": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/SplitPreview"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "joined": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ProjectLink"
+                },
+                "description": "Links between the two Projects that become ordinary dependencies."
+              }
+            }
+          }
+        ],
+        "description": "`GET /v1/projects/{id}/transfer/preview`: what the plan would do now.\n`targets` has one entry, the Project that takes the work."
+      },
+      "TransferSpec": {
+        "type": "object",
+        "description": "What a transfer hands to another Project. Nothing named goes to more\nthan one place: what is not chosen stays.",
+        "required": [
+          "to"
+        ],
+        "properties": {
+          "artifacts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Library artifacts by id or slug."
+          },
+          "decisions": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Answered decisions by id. The other Project gets a copy; the log\nhere stays as it is."
+          },
+          "issues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues by id."
+          },
+          "labels": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues carrying any of these labels."
+          },
+          "memories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Memories by key."
+          },
+          "merge": {
+            "type": "boolean",
+            "description": "Merge: hand over everything, with the repos the other Project does\nnot have, and archive this Project. The lists below stay empty."
+          },
+          "to": {
+            "type": "string",
+            "description": "The id of the Project that takes it."
+          }
+        }
+      },
       "TriggerRule": {
         "type": "object",
         "description": "A condition-to-action rule as defined.\n\n`when` is one of `{\"source\": \"event\", \"kind\", \"task\"?, \"fields\"?}`,\n`{\"source\": \"every\", \"secs\"}`, `{\"source\": \"at\", \"at\"}` or\n`{\"source\": \"command\", \"argv\", \"interval_secs\"?, \"stable\"?,\n\"timeout_secs\"?, \"expect\"?, \"error_budget\"?, \"until\"?}`. `then` is one of\n`{\"do\": \"wake\", \"note\"}`, `{\"do\": \"inbox\", \"body\"}`,\n`{\"do\": \"steer\", \"task\", \"text\"}` or\n`{\"do\": \"command\", \"argv\", \"timeout_secs\"?}`.",
@@ -25308,6 +25845,38 @@
               "$ref": "#/components/schemas/TeamWork"
             },
             "description": "Teams that have done work since; it stays in them, archived."
+          }
+        }
+      },
+      "UndoTransferPreview": {
+        "type": "object",
+        "description": "`GET /v1/projects/{id}/transfer/undo`: what undoing the transfer finds.\nWork done on it since comes back with it.",
+        "required": [
+          "blocked",
+          "changed",
+          "repos_stay"
+        ],
+        "properties": {
+          "blocked": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why it cannot be undone yet, such as an issue with a worker on it."
+          },
+          "changed": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Issues changed since, which come back as they are now."
+          },
+          "repos_stay": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Repos a merge gave the other Project, which keeps them."
           }
         }
       },

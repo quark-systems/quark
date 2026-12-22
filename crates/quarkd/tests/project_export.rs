@@ -2175,3 +2175,496 @@ async fn a_split_that_stops_part_way_goes_on() {
     assert_eq!(moved["status"], "open", "{moved}");
     assert_eq!(h.store.issue_leaving(&pid, &issue).unwrap(), None);
 }
+
+/// Runs `bd` in the Beads database of Project `p`.
+fn bd_in(h: &Harness, p: &str, args: &[&str]) -> String {
+    let out = std::process::Command::new(bd())
+        .args(args)
+        .current_dir(quarkd::beads::dir_of(h.home.path(), p))
+        .env("BD_NON_INTERACTIVE", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The Project's issues that are not gates or decisions, by id: status and
+/// whether it is ready.
+async fn board(h: &Harness, p: &str) -> BTreeMap<String, (String, bool)> {
+    let (_, list) = call(&h.app, "GET", &format!("/v1/projects/{p}/issues"), None).await;
+    list.as_array()
+        .unwrap()
+        .iter()
+        .filter(|i| i["issue_type"] != "gate" && i["issue_type"] != "decision")
+        .map(|i| {
+            (
+                i["id"].as_str().unwrap().to_string(),
+                (
+                    i["status"].as_str().unwrap().to_string(),
+                    i["ready"] == true,
+                ),
+            )
+        })
+        .collect()
+}
+
+/// The Project's library: slug and version of each file, by id.
+async fn shelf(h: &Harness, p: &str) -> BTreeMap<String, (String, i64)> {
+    let (_, l) = call(&h.app, "GET", &format!("/v1/projects/{p}/artifacts"), None).await;
+    let l = l.as_array().or(l["artifacts"].as_array()).unwrap().clone();
+    l.iter()
+        .map(|a| {
+            (
+                a["id"].as_str().unwrap().to_string(),
+                (
+                    a["slug"].as_str().unwrap().to_string(),
+                    a["current_version"].as_i64().unwrap(),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Open links that hold an issue: waiting Project and issue, blocking
+/// Project and issue.
+fn waits(h: &Harness, p: &str) -> Vec<(String, String, String, String)> {
+    let mut all: Vec<_> = h
+        .store
+        .list_project_links(p)
+        .unwrap()
+        .into_iter()
+        .filter(|l| l.kind == "blocks" && l.resolved_at.is_none())
+        .map(|l| {
+            assert!(l.gate_id.is_some(), "{l:?}");
+            (
+                l.project_id,
+                l.issue_id,
+                l.depends_on_project,
+                l.depends_on_issue,
+            )
+        })
+        .collect();
+    all.sort();
+    all
+}
+
+fn status(s: &str, ready: bool) -> (String, bool) {
+    (s.to_string(), ready)
+}
+
+fn check_codes(v: &Value) -> Vec<&str> {
+    v["checks"]
+        .as_array()
+        .map(|c| c.iter().map(|c| c["code"].as_str().unwrap()).collect())
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_transfer_plan_is_refused_where_it_cannot_work() {
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let to = ready_project(&h).await;
+    let uri = format!("/v1/projects/{pid}/transfer");
+    let (status, _) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for (spec, why) in [
+        (json!({"to": pid, "merge": true}), "another Project"),
+        (json!({"to": "prj_none", "merge": true}), "no Project"),
+        (json!({"to": to}), "something to hand over"),
+        (
+            json!({"to": to, "merge": true, "issues": ["t-1"]}),
+            "takes everything",
+        ),
+        (json!({"to": to, "issues": ["t-1"]}), "t-1"),
+        (json!({"to": to, "artifacts": ["nothing"]}), "nothing"),
+    ] {
+        let body = json!({ "spec": spec });
+        let (status, body) = call(&h.app, "PUT", &uri, Some(body)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.to_string().contains(why), "{why}: {body}");
+    }
+
+    // A program office cannot be merged away from its teams, nor a Project
+    // with an open question.
+    let team = ready_project(&h).await;
+    h.store.set_project_parent(&team, Some(&pid)).unwrap();
+    seed_decisions_and_proposals(&h, &pid);
+    let merge = json!({"spec": {"to": to, "merge": true}});
+    let (status, body) = call(&h.app, "PUT", &uri, Some(merge)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, seen) = call(&h.app, "GET", &format!("{uri}/preview"), None).await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    let codes = check_codes(&seen);
+    assert!(codes.contains(&"has_teams"), "{seen}");
+    assert!(codes.contains(&"decision_open"), "{seen}");
+    let go = format!("/v1/projects/{pid}:transfer");
+    let (status, body) = call(&h.app, "POST", &go, Some(json!({"revision": 1}))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("transfer_blocked"), "{body}");
+    let undo = format!("/v1/projects/{pid}:untransfer");
+    let (status, body) = call(&h.app, "POST", &undo, None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    let (status, _) = raw(&h.app, "DELETE", &uri, None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn work_goes_to_another_project_and_comes_back_with_what_was_done() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let (pid, to) = tokio::join!(ready_project(&h), ready_project(&h));
+    let design = add_artifact(&h.app, &pid, "design.md").await;
+    let plan = add_artifact(&h.app, &pid, "plan.md").await;
+    let theirs = add_artifact(&h.app, &to, "design.md").await;
+    seed_decisions_and_proposals(&h, &pid);
+    beads_ready(&h, &pid).await;
+    beads_ready(&h, &to).await;
+    let run = |args: &[&str]| bd_in(&h, &pid, args);
+    let there = |args: &[&str]| bd_in(&h, &to, args);
+    // The epic and its child go; one that goes waits for one that stays,
+    // one that stays waits for one that goes.
+    let epic = run(&["create", "Lake", "--type", "epic", "-l", "lake", "--silent"]);
+    let child = run(&[
+        "create", "Write", "--parent", &epic, "-l", "lake", "--silent",
+    ]);
+    let done = run(&["create", "Pick a name", "-l", "lake", "--silent"]);
+    run(&["close", &done]);
+    let schema = run(&["create", "Fix the schema", "--silent"]);
+    let announce = run(&["create", "Announce it", "--silent"]);
+    run(&["dep", "add", &child, &schema]);
+    run(&["dep", "add", &announce, &child]);
+    // And one in each waits for the other's already.
+    let read = there(&["create", "Read", "--silent"]);
+    let after = run(&["create", "Compact", "-l", "lake", "--silent"]);
+    for (p, issue, on, blocker) in [(&to, &read, &pid, &child), (&pid, &after, &to, &read)] {
+        let (status, l) = call(
+            &h.app,
+            "POST",
+            &format!("/v1/projects/{p}/links"),
+            Some(json!({"issue_id": issue, "depends_on_project": on, "depends_on_issue": blocker})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{l}");
+    }
+    run(&["remember", "--key", "port", "--", "Lake is on 7400"]);
+    run(&["remember", "--key", "tone", "--", "Write plainly"]);
+    run(&["remember", "--key", "same", "--", "Both know this"]);
+    there(&["remember", "--key", "port", "--", "Ours is on 9000"]);
+    there(&["remember", "--key", "same", "--", "Both know this"]);
+    let before = (
+        board(&h, &pid).await,
+        shelf(&h, &pid).await,
+        waits(&h, &pid),
+    );
+    let answered = h
+        .store
+        .list_project_decisions(Some(&pid), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.answer.is_some())
+        .unwrap();
+
+    let uri = format!("/v1/projects/{pid}/transfer");
+    let spec = json!({"spec": {
+        "to": to, "labels": ["lake"], "memories": ["port", "same"],
+        "artifacts": ["design", plan], "decisions": [answered.id]
+    }});
+    let (code, body) = call(&h.app, "PUT", &uri, Some(spec)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (_, seen) = call(&h.app, "GET", &format!("{uri}/preview"), None).await;
+    assert_eq!(seen["targets"][0]["counts"]["issues"], 4, "{seen}");
+    assert_eq!(seen["joined"].as_array().unwrap().len(), 2, "{seen}");
+    let codes = check_codes(&seen);
+    assert_eq!(codes, vec!["memory_renamed", "file_renamed"], "{seen}");
+
+    let go = format!("/v1/projects/{pid}:transfer");
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 1}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "applied", "{body}");
+
+    // Each issue is open in one Project and waits as it did.
+    let here = board(&h, &pid).await;
+    for i in [&epic, &child, &after] {
+        assert_eq!(here[i].0, "closed", "{here:?}");
+    }
+    assert_eq!(here[&announce], status("open", false));
+    assert_eq!(here[&schema], status("open", true));
+    assert!(run(&["show", &child, "--json"]).contains("Moved to Tempo"));
+    let now = board(&h, &to).await;
+    assert_eq!(now[&child], status("open", false), "{now:?}");
+    assert_eq!(now[&done].0, "closed");
+    assert_eq!(now[&read], status("open", false));
+    assert_eq!(now[&after], status("open", false));
+    let mut want = vec![
+        (pid.clone(), announce.clone(), to.clone(), child.clone()),
+        (to.clone(), child.clone(), pid.clone(), schema.clone()),
+    ];
+    want.sort();
+    assert_eq!(waits(&h, &pid), want);
+    assert!(there(&["show", &read, "--json"]).contains(&child));
+
+    // Memories: the same one is not doubled, the other gets its own key.
+    let memories = there(&["memories", "--json"]);
+    assert!(memories.contains("Ours is on 9000"), "{memories}");
+    assert!(
+        memories.contains("port-from-tempo-portability"),
+        "{memories}"
+    );
+    let left = run(&["memories", "--json"]);
+    assert!(
+        !left.contains("7400") && !left.contains("same") && left.contains("tone"),
+        "{left}"
+    );
+    // Library files: the one whose name is taken has a new one.
+    let files = shelf(&h, &to).await;
+    assert_eq!(files[&plan], ("plan".to_string(), 1), "{files:?}");
+    assert_eq!(files[&theirs].0, "design");
+    assert_eq!(files[&design].0, "design-from-tempo-portability");
+    assert!(shelf(&h, &pid).await.is_empty());
+    let read_plan = format!("/v1/projects/{to}/artifacts/{plan}");
+    let (code, body) = call(&h.app, "GET", &read_plan, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    // The decision is in both logs.
+    let copy = |p: &str| {
+        h.store
+            .list_project_decisions(Some(p), None)
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.question == answered.question)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(copy(&pid).len(), 1);
+    assert_eq!(copy(&to)[0].answer, answered.answer);
+
+    // Work done there since comes back too.
+    there(&["close", &epic, "--force"]);
+    there(&["update", &child, "--title", "Write in batches"]);
+    let key = "port-from-tempo-portability";
+    there(&["remember", "--key", key, "--", "Lake is on 7500"]);
+    let (_, left) = call(&h.app, "GET", &format!("{uri}/undo"), None).await;
+    assert_eq!(left["blocked"], json!([]), "{left}");
+    assert_eq!(left["changed"].as_array().unwrap().len(), 2, "{left}");
+    let undo = format!("/v1/projects/{pid}:untransfer");
+    let (code, body) = call(&h.app, "POST", &undo, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["state"], "proposed", "{body}");
+    let back = board(&h, &pid).await;
+    let mut want = before.0.clone();
+    want.insert(epic.clone(), status("closed", false));
+    assert_eq!(back, want);
+    assert!(run(&["show", &child, "--json"]).contains("Write in batches"));
+    assert_eq!(waits(&h, &pid), before.2);
+    let ids = |s: &BTreeMap<String, (String, i64)>| {
+        s.iter()
+            .map(|(id, (slug, _))| (id.clone(), slug.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(&shelf(&h, &pid).await), ids(&before.1));
+    assert_eq!(ids(&shelf(&h, &to).await).len(), 1);
+    let left = run(&["memories", "--json"]);
+    assert!(
+        left.contains("7500") && left.contains("same") && !left.contains(key),
+        "{left}"
+    );
+    let memories = there(&["memories", "--json"]);
+    assert!(
+        memories.contains("Ours is on 9000") && memories.contains("same"),
+        "{memories}"
+    );
+    assert!(!memories.contains("7500"), "{memories}");
+    assert!(copy(&to).is_empty());
+    let now = board(&h, &to).await;
+    assert_eq!(now[&child].0, "closed", "{now:?}");
+    assert_eq!(now[&read], status("open", false), "{now:?}");
+
+    // It can go again, over the closed copies.
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 2}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(board(&h, &to).await[&child], status("open", false));
+}
+
+#[tokio::test]
+async fn a_team_merges_back_into_its_office() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    let design = add_artifact(&h.app, &pid, "design.md").await;
+    beads_ready(&h, &pid).await;
+    let run = |args: &[&str]| bd_in(&h, &pid, args);
+    let api = run(&["create", "Ship the API", "-l", "engine", "--silent"]);
+    let announce = run(&["create", "Announce it", "--silent"]);
+    run(&["dep", "add", &announce, &api]);
+    let spec = json!({"spec": {"targets": [
+        {"name": "Engine", "labels": ["engine"], "artifacts": [design]}
+    ]}});
+    let split = format!("/v1/projects/{pid}/split");
+    let (code, body) = call(&h.app, "PUT", &split, Some(spec)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let go = format!("/v1/projects/{pid}:split");
+    let (code, r) = call(&h.app, "POST", &go, Some(json!({"revision": 1}))).await;
+    assert_eq!(code, StatusCode::OK, "{r}");
+    let engine = r["split"]["teams"][0]["project_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    // The team works on: a new issue, a closed one, an answered decision.
+    let new = bd_in(&h, &engine, &["create", "Version it", "--silent"]);
+    seed_decisions_and_proposals(&h, &engine);
+    let open = h
+        .store
+        .list_project_decisions(Some(&engine), None)
+        .unwrap()
+        .into_iter()
+        .find(|d| d.answer.is_none())
+        .unwrap();
+    h.store
+        .answer_decision(&open.id, "Gateway team", "matt")
+        .unwrap();
+
+    // And a repo of its own.
+    let own = json!({"url": "https://github.com/acme/tempo-engine.git"});
+    let repos = format!("/v1/projects/{engine}/repos");
+    let (code, body) = call(&h.app, "POST", &repos, Some(own)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let uri = format!("/v1/projects/{engine}/transfer");
+    let spec = json!({"spec": {"to": pid, "merge": true}});
+    let (code, body) = call(&h.app, "PUT", &uri, Some(spec)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let (_, seen) = call(&h.app, "GET", &format!("{uri}/preview"), None).await;
+    let codes = check_codes(&seen);
+    assert_eq!(codes, vec!["repos_added", "settings_stay"], "{seen}");
+    let merge = format!("/v1/projects/{engine}:transfer");
+    let (code, body) = call(&h.app, "POST", &merge, Some(json!({"revision": 1}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    // One Project again: the same issues, waiting on each other as before.
+    let archived = |p: &str| h.store.get_project(p).unwrap().archived_at.is_some();
+    assert!(archived(&engine) && !archived(&pid));
+    let names = || -> Vec<String> {
+        let repos = h.store.get_project(&pid).unwrap().repos;
+        repos.into_iter().filter_map(|r| r.name).collect()
+    };
+    assert_eq!(names(), vec!["tempo-api", "tempo-engine"]);
+    let now = board(&h, &pid).await;
+    assert_eq!(now[&api], status("open", true), "{now:?}");
+    assert_eq!(now[&new], status("open", true), "{now:?}");
+    assert_eq!(now[&announce], status("open", false), "{now:?}");
+    assert!(waits(&h, &pid).is_empty());
+    let files = shelf(&h, &pid).await;
+    assert_eq!(files[&design], ("design".to_string(), 1), "{files:?}");
+    let open = |p: &str| {
+        h.store
+            .list_memory_proposals(p, None)
+            .unwrap()
+            .iter()
+            .filter(|p| p.state.is_open())
+            .count()
+    };
+    let log = |p: &str| h.store.list_project_decisions(Some(p), None).unwrap().len();
+    assert_eq!((open(&pid), log(&pid)), (1, 2));
+
+    // Undone, the team is back with its work.
+    let undo = format!("/v1/projects/{engine}:untransfer");
+    let (code, body) = call(&h.app, "POST", &undo, None).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert!(!archived(&engine));
+    let team = board(&h, &engine).await;
+    assert_eq!(team[&api], status("open", true), "{team:?}");
+    assert_eq!(team[&new], status("open", true), "{team:?}");
+    let now = board(&h, &pid).await;
+    assert_eq!(now[&api].0, "closed", "{now:?}");
+    assert_eq!(now[&announce], status("open", false), "{now:?}");
+    assert_eq!(
+        waits(&h, &pid),
+        vec![(pid.clone(), announce, engine.clone(), api)]
+    );
+    assert_eq!((open(&pid), log(&pid)), (0, 0));
+    assert_eq!((open(&engine), log(&engine)), (1, 2));
+    assert!(shelf(&h, &engine).await.contains_key(&design));
+}
+
+#[tokio::test]
+async fn work_handed_on_comes_back_in_turn() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let (a, b, c) = tokio::join!(ready_project(&h), ready_project(&h), ready_project(&h));
+    for p in [&a, &b, &c] {
+        beads_ready(&h, p).await;
+    }
+    let issue = bd_in(&h, &a, &["create", "Ship it", "--silent"]);
+    let hand = |from: String, to: String| {
+        let (app, issue) = (h.app.clone(), issue.clone());
+        async move {
+            let uri = format!("/v1/projects/{from}/transfer");
+            let spec = json!({"spec": {"to": to, "issues": [issue]}});
+            let (code, body) = call(&app, "PUT", &uri, Some(spec)).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let go = format!("/v1/projects/{from}:transfer");
+            let (code, body) = call(&app, "POST", &go, Some(json!({"revision": 1}))).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+        }
+    };
+    hand(a.clone(), b.clone()).await;
+    hand(b.clone(), c.clone()).await;
+    let undo = |p: &str| {
+        let uri = format!("/v1/projects/{p}:untransfer");
+        let app = h.app.clone();
+        async move { call(&app, "POST", &uri, None).await }
+    };
+    let (code, body) = undo(&a).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("undo that first"), "{body}");
+    for p in [&b, &a] {
+        let (code, body) = undo(p).await;
+        assert_eq!(code, StatusCode::OK, "{body}");
+    }
+    assert_eq!(board(&h, &a).await[&issue], status("open", true));
+    for p in [&b, &c] {
+        assert_eq!(board(&h, p).await[&issue].0, "closed");
+    }
+
+    // One that cannot finish keeps its place: the Project that takes the
+    // file has a change of its own in the way, not committed.
+    let file = add_artifact(&h.app, &a, "notes.md").await;
+    let uri = format!("/v1/projects/{a}/transfer");
+    let spec = json!({"spec": {"to": c, "issues": [issue], "artifacts": [file]}, "revision": 2});
+    let (code, body) = call(&h.app, "PUT", &uri, Some(spec)).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let root = h.store.get_project(&c).unwrap().workspace_path.unwrap();
+    let stray = std::path::Path::new(&root).join("project/library/notes");
+    std::fs::create_dir_all(&stray).unwrap();
+    let meta = "artifact.yaml";
+    std::fs::write(stray.join(meta), "mine").unwrap();
+    let go = format!("/v1/projects/{a}:transfer");
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 3}))).await;
+    assert_ne!(code, StatusCode::OK, "{body}");
+    let (_, t) = call(&h.app, "GET", &uri, None).await;
+    assert_eq!(t["state"], "applying", "{t}");
+    assert!(t.get("running").is_none(), "{t}");
+    // Nothing has left yet.
+    assert_eq!(board(&h, &a).await[&issue], status("open", true));
+    assert_eq!(
+        h.store.issue_transferring(&a, &issue).unwrap().as_deref(),
+        Some("Tempo: Portability")
+    );
+    std::fs::remove_dir_all(&stray).unwrap();
+    let (code, body) = call(&h.app, "POST", &go, Some(json!({"revision": 3}))).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(board(&h, &a).await[&issue].0, "closed");
+    assert_eq!(board(&h, &c).await[&issue], status("open", true));
+    assert!(shelf(&h, &c).await.contains_key(&file));
+}

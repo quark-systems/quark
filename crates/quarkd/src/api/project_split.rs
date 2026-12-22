@@ -215,28 +215,29 @@ async fn check(
     Ok(project_export::preview_teams(&src, project, spec).await?)
 }
 
-/// The Projects whose split is being applied or undone now.
+/// The Projects whose split or transfer is being applied or undone now, on
+/// either side of it.
 static WORKING: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
 
 /// Holds one Project in [`WORKING`].
-struct Working(String);
+pub(super) struct Working(String);
 
 impl Working {
-    fn has(id: &str) -> bool {
+    pub(super) fn has(id: &str) -> bool {
         WORKING
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(id)
     }
 
-    fn on(id: &str) -> Result<Self, ApiError> {
+    pub(super) fn on(id: &str) -> Result<Self, ApiError> {
         let mut busy = WORKING.lock().unwrap_or_else(|e| e.into_inner());
         if busy.insert(id.to_string()) {
             Ok(Self(id.to_string()))
         } else {
             Err(conflict(
                 "split_running",
-                "the split is being applied or undone; wait for it",
+                "a split or transfer of this Project is being applied or undone; wait for it",
             ))
         }
     }
@@ -534,34 +535,15 @@ async fn give_up(
     .await?;
     crate::cross_links::reconcile(&issues(state), store, None).await;
 
-    // Children before the epics above them, which Beads keeps open: go
-    // round until a pass closes nothing.
-    let mut left: Vec<(&str, &str)> = list
+    let taken = list
         .iter()
         .filter(|i| i.status != "closed")
         .filter_map(|i| {
             let t = record.teams.iter().find(|t| t.issues.contains_key(&i.id))?;
-            Some((i.id.as_str(), t.name.as_str()))
+            Some((i.id.clone(), moved_to(&t.name)))
         })
         .collect();
-    while !left.is_empty() {
-        let mut again = Vec::new();
-        let mut why = None;
-        for (issue, team) in &left {
-            let reason = moved_to(team);
-            if let Err(e) = beads
-                .close_issue(store, home, &project.id, issue, &reason)
-                .await
-            {
-                again.push((*issue, *team));
-                why = Some(e);
-            }
-        }
-        if let (true, Some(e)) = (again.len() == left.len(), why) {
-            return Err(e.into());
-        }
-        left = again;
-    }
+    close_all(state, &project.id, taken).await?;
     for t in &record.teams {
         for key in t.memories.keys() {
             match beads.forget(store, home, &project.id, key).await {
@@ -594,6 +576,35 @@ async fn give_up(
             s.take_artifacts(&team, &ids)
         })
         .await?;
+    }
+    Ok(())
+}
+
+/// Closes `issues` (id and reason) of Project `id`, children before the
+/// epics above them, which Beads keeps open: goes round until a pass closes
+/// nothing.
+pub(super) async fn close_all(
+    state: &AppState,
+    id: &str,
+    issues: Vec<(String, String)>,
+) -> Result<(), ApiError> {
+    let mut left = issues;
+    while !left.is_empty() {
+        let (n, mut again, mut why) = (left.len(), Vec::new(), None);
+        for (issue, reason) in left {
+            let closed = state
+                .beads
+                .close_issue(&state.store, &state.layout.home, id, &issue, &reason)
+                .await;
+            if let Err(e) = closed {
+                again.push((issue, reason));
+                why = Some(e);
+            }
+        }
+        if let (true, Some(e)) = (again.len() == n, why) {
+            return Err(e.into());
+        }
+        left = again;
     }
     Ok(())
 }
@@ -784,7 +795,7 @@ async fn finished(state: &AppState, id: &str) -> Result<ProjectSplit, ApiError> 
 
 /// Repoints every link of Project `id` whose waiting or blocking issue has
 /// a new Project, as `new_home(project, issue)` names it.
-async fn repoint(
+pub(super) async fn repoint(
     state: &AppState,
     id: &str,
     new_home: impl Fn(&str, &str) -> Option<String>,
@@ -834,17 +845,17 @@ async fn tell(state: &AppState, project: &Project, record: &SplitRecord) {
     .await;
 }
 
-async fn note(state: &AppState, id: &str, body: String) {
+pub(super) async fn note(state: &AppState, id: &str, body: String) {
     let Some(engine) = &state.triggers else {
         return;
     };
     let message = quark_triggers::Inbound::note("Quark", body);
     if let Err(e) = engine.receive(&ProjectId::new(id), message).await {
-        tracing::warn!(project = %id, error = %e, "the coordinator was not told about the split");
+        tracing::warn!(project = %id, error = %e, "the coordinator was not told about the change");
     }
 }
 
-fn moved_to(team: &str) -> String {
+pub(super) fn moved_to(team: &str) -> String {
     format!("Moved to {team}")
 }
 
@@ -853,7 +864,7 @@ fn library_paths(t: &TakenTeam) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The Project repo and its checkout.
-fn repo(p: &Project) -> Option<(PathBuf, PathBuf)> {
+pub(super) fn repo(p: &Project) -> Option<(PathBuf, PathBuf)> {
     let bare = PathBuf::from(p.project_repo_path.as_ref()?);
     let checkout = FsPath::new(p.workspace_path.as_ref()?).join("project");
     bare.is_dir().then_some((bare, checkout))
@@ -868,7 +879,7 @@ fn bundle_path(state: &AppState, id: &str) -> PathBuf {
         .join(format!("{id}.tar.gz"))
 }
 
-async fn get(state: &AppState, id: &str) -> Result<Project, ApiError> {
+pub(super) async fn get(state: &AppState, id: &str) -> Result<Project, ApiError> {
     let id = id.to_string();
     db(state, move |s| s.get_project(&id)).await
 }
@@ -880,7 +891,7 @@ async fn record(state: &AppState, id: &str) -> Result<SplitRecord, ApiError> {
         .ok_or_else(ApiError::not_found)
 }
 
-async fn not_moved(state: &AppState, id: &str) -> Result<(), ApiError> {
+pub(super) async fn not_moved(state: &AppState, id: &str) -> Result<(), ApiError> {
     let pid = id.to_string();
     if db(state, move |s| s.is_moved(&pid)).await? {
         return Err(conflict(
@@ -891,7 +902,7 @@ async fn not_moved(state: &AppState, id: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-fn library(e: crate::project_repo::RepoError) -> ApiError {
+pub(super) fn library(e: crate::project_repo::RepoError) -> ApiError {
     match e {
         crate::project_repo::RepoError::Uncommitted(p) => conflict(
             "uncommitted",
@@ -901,10 +912,10 @@ fn library(e: crate::project_repo::RepoError) -> ApiError {
     }
 }
 
-fn conflict(code: &'static str, why: &str) -> ApiError {
+pub(super) fn conflict(code: &'static str, why: &str) -> ApiError {
     ApiError::new(StatusCode::CONFLICT, code, why)
 }
 
-fn internal(e: impl std::fmt::Display) -> ApiError {
+pub(super) fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::internal(e.to_string())
 }

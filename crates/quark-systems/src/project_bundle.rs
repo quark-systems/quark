@@ -67,7 +67,9 @@ pub struct PreflightCheck {
     /// What kind of finding: `repo_resolved`, `repo_local`,
     /// `memory_host_bound`, `workers_running`, `issue_in_work`,
     /// `access_stays`, `linked_outside`, `coordinator_switched`, `dispatch_rebuilt` or
-    /// `no_agent`.
+    /// `no_agent`. For a transfer also `issue_id_taken`, `decision_open`,
+    /// `has_teams`, `memory_renamed`, `file_renamed`, `repos_added` and
+    /// `settings_stay`.
     pub code: String,
     /// The target directory it is about, when it is about one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -153,7 +155,7 @@ pub struct SplitTarget {
     pub instructions: Option<String>,
 }
 
-/// Where a split plan stands.
+/// Where a split or transfer plan stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum SplitState {
@@ -162,7 +164,7 @@ pub enum SplitState {
     /// Being applied, or stopped part way; apply it again to finish, or
     /// undo it.
     Applying,
-    /// The teams are made and the Project is their program office.
+    /// Done: the teams are made, or the other Project has the work.
     Applied,
 }
 
@@ -208,7 +210,7 @@ pub struct SplitPreview {
     pub items: Vec<SplitItem>,
 }
 
-/// One thing a split gives to a team or leaves with the program office.
+/// One thing a split or transfer hands over, or leaves where it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct SplitItem {
     pub kind: SplitItemKind,
@@ -222,7 +224,7 @@ pub struct SplitItem {
     /// An issue's labels, by which a target may take it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub labels: Vec<String>,
-    /// The issue is closed.
+    /// The issue is closed, or the decision answered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub closed: bool,
     /// The issue has a worker on it, or a pull request that is not landed,
@@ -240,6 +242,8 @@ pub enum SplitItemKind {
     Issue,
     Memory,
     Artifact,
+    /// Only in a transfer: a split leaves decisions where they are.
+    Decision,
 }
 
 /// `GET /v1/projects/{id}/split/undo`: what undoing the split would leave

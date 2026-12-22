@@ -272,6 +272,25 @@ pub async fn preview_teams(
     Ok(SplitPreview { manifest, items })
 }
 
+/// Writes what `target`, a Project that exists, takes from `project` into
+/// `root`, an empty directory: its issues and memories as JSONL under
+/// [`TARGETS_DIR`], without the dependencies that end outside. Returns the
+/// manifest and where each item goes.
+pub async fn export_transfer(
+    src: &Sources<'_>,
+    project: &Project,
+    target: SplitTarget,
+    root: &Path,
+) -> Result<SplitPreview, ExportError> {
+    let spec = SplitSpec {
+        targets: vec![target],
+        parent: None,
+    };
+    let mut items = Vec::new();
+    let manifest = split_into(src, project, &spec, root, Make::Transfer, Some(&mut items)).await?;
+    Ok(SplitPreview { manifest, items })
+}
+
 /// What [`split_into`] makes.
 #[derive(Clone, Copy, PartialEq)]
 enum Make {
@@ -281,6 +300,8 @@ enum Make {
     Teams,
     /// Only the manifest of those teams.
     TeamsPreview,
+    /// The issues and memories another Project takes, and the manifest.
+    Transfer,
 }
 
 /// Refuses what a split where the Project lives does not do.
@@ -320,7 +341,7 @@ async fn split_into(
     items: Option<&mut Vec<SplitItem>>,
 ) -> Result<BundleManifest, ExportError> {
     let in_place = make != Make::Bundle;
-    let preview = make == Make::TeamsPreview;
+    let preview = matches!(make, Make::TeamsPreview | Make::Transfer);
     let dirs = check_spec(project, spec)?;
     let bare = project
         .project_repo_path
@@ -351,7 +372,7 @@ async fn split_into(
         .iter()
         .map(|l| l.str_field("id").unwrap_or_default().to_string())
         .collect();
-    let issue_to = assign(
+    let mut issue_to = assign(
         "issue",
         &issue_ids,
         spec,
@@ -382,6 +403,21 @@ async fn split_into(
         |t, i| t.memories.contains(&memory_keys[i]),
         |t| &t.memories,
     )?;
+    if make == Make::Transfer {
+        // Quark mirrors each Project's own decisions and standing rules in
+        // its Beads; the mirror stays with them.
+        for (i, line) in issues.iter().enumerate() {
+            let of = line.str_field("external_ref").unwrap_or_default();
+            if of.starts_with(crate::beads::REF_PREFIX) {
+                issue_to[i] = None;
+            }
+        }
+        for (i, key) in memory_keys.iter().enumerate() {
+            if key.starts_with(crate::beads::RULE_KEY_PREFIX) {
+                memory_to[i] = None;
+            }
+        }
+    }
     let mut checks = Vec::new();
     // A memory about this machine stays here unless a target names it.
     for (i, line) in memories.iter().enumerate() {
@@ -418,7 +454,7 @@ async fn split_into(
     } else {
         resolve_repos(&project.repos, &mut checks)
     };
-    if in_place {
+    if in_place && (make != Make::Transfer || rest.is_some()) {
         let secrets = src.store.project_secrets(&project.id)?.len();
         let cloud = src.store.project_cloud_account(&project.id)?.is_some();
         let kept = match (secrets, cloud) {
@@ -433,10 +469,17 @@ async fn split_into(
                 code: "access_stays".into(),
                 target: None,
                 message: format!(
-                    "{kept} set for this Project stay with it; set up what each team needs in its Settings"
+                    "{kept} set for this Project stay with it; set up what {} needs in its Settings",
+                    if make == Make::Transfer {
+                        spec.targets[0].name.as_str()
+                    } else {
+                        "each team"
+                    }
                 ),
             });
         }
+    }
+    if in_place {
         // The worker and its pull request stay in this Project, and so
         // must the issue they are for.
         for l in src.store.open_task_issues(&project.id)? {
@@ -575,6 +618,15 @@ async fn split_into(
                 .get_artifact(&project.id, id)
                 .map_or_else(|_| slug.clone(), |a| a.title);
             items.push(plain(SplitItemKind::Artifact, id, title, artifact_to[i]));
+        }
+        if make == Make::Transfer {
+            for (i, d) in decisions.iter().enumerate() {
+                let to = decision_to[i];
+                items.push(SplitItem {
+                    closed: d.state == quark_systems::DecisionState::Answered,
+                    ..plain(SplitItemKind::Decision, &d.id, opening(&d.question), to)
+                });
+            }
         }
     }
     // Gates that hold an issue for another Project's: Beads does not export
@@ -1175,13 +1227,17 @@ pub(crate) fn artifacts_of(
 }
 
 /// Copies the bare repo's `lfs/objects` tree to `to`, keeping its
-/// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied.
-fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
+/// `<aa>/<bb>/<oid>` layout. Returns how many objects it copied; one
+/// already there is the same.
+pub(crate) fn copy_lfs(bare: &Path, to: &Path) -> Result<usize, ExportError> {
     let from = bare.join("lfs").join("objects");
     let mut n = 0;
     for path in lfs_objects(bare)? {
         let rel = path.strip_prefix(&from).expect("under lfs/objects");
         let dest = to.join(rel);
+        if dest.exists() {
+            continue;
+        }
         if let Some(parent) = dest.parent() {
             std::fs::create_dir_all(parent).map_err(io(parent))?;
         }

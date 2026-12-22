@@ -40,6 +40,7 @@ mod project_parents;
 mod project_repos;
 mod project_secrets;
 mod project_split;
+mod project_transfer;
 pub mod pull_requests;
 mod repositories;
 mod routes;
@@ -158,6 +159,10 @@ const MODULES: &[Module] = &[
     Module {
         router: project_split::router,
         openapi: <project_split::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: project_transfer::router,
+        openapi: <project_transfer::Api as OpenApi>::openapi,
     },
     Module {
         router: project_links::router,
