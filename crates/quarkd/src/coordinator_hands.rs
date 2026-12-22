@@ -1550,13 +1550,20 @@ impl Hands for EngineHands {
                 if let Some(done) = crate::split_brief::done(&split) {
                     return Ok(done);
                 }
-                let preview = self.preview_split(&project, &split.spec).await?;
+                // Readable even when it no longer fits, or it could not be mended.
+                let what = match self.preview_split(&project, &split.spec).await {
+                    Ok(preview) => crate::split_brief::text(&split, &preview),
+                    Err(CoreError::Invalid(why)) => format!(
+                        "Split plan, revision {} (last changed by {}). It no longer fits the Project and cannot be applied until you revise it: {why}",
+                        split.revision, split.updated_by
+                    ),
+                    Err(e) => return Err(e),
+                };
                 let teams: Vec<_> = split.spec.targets.iter().map(planned_team).collect();
                 let teams = serde_json::to_string(&teams)
                     .map_err(|e| CoreError::Invalid(e.to_string()))?;
                 Ok(format!(
-                    "{}\n\nThe whole plan, as `propose_split` takes it. To revise it, send all of `teams` with your changes and revision {}; what you leave out is dropped:\n{teams}",
-                    crate::split_brief::text(&split, &preview),
+                    "{what}\n\nThe whole plan, as `propose_split` takes it. To revise it, send all of `teams` with your changes and revision {}; what you leave out is dropped:\n{teams}",
                     split.revision
                 ))
             }
@@ -1994,19 +2001,34 @@ mod tests {
         run("propose_split", again).await.unwrap();
         let kept = store.project_split(p.as_str()).unwrap().unwrap();
         assert_eq!((kept.revision, kept.spec), (3, spec));
+        // A plan the Project outgrew can still be read and mended.
+        let gone: quark_systems::SplitSpec = serde_json::from_value(serde_json::json!({
+            "targets": [{"name": "Engine", "issues": ["x-9"]}]
+        }))
+        .unwrap();
+        store
+            .save_project_split(p.as_str(), 3, &gone, "Dana")
+            .unwrap();
+        let read = run("split_plan", serde_json::json!({})).await.unwrap();
+        assert!(read.contains("no longer fits"), "{read}");
+        assert!(read.contains("revision 4"), "{read}");
+        assert!(
+            read.ends_with(r#"[{"name":"Engine","issues":["x-9"]}]"#),
+            "{read}"
+        );
         // Naming what is not there, and writing over a plan unread.
         let bad =
-            serde_json::json!({"revision": 3, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
+            serde_json::json!({"revision": 4, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
         let err = run("propose_split", bad).await.unwrap_err();
         assert!(err.to_string().contains("x-1"), "{err}");
         let err = run("propose_split", plan).await.unwrap_err();
         assert!(err.to_string().contains("read it again"), "{err}");
 
         store
-            .start_split(p.as_str(), 3, &Default::default())
+            .start_split(p.as_str(), 4, &Default::default())
             .unwrap();
         store.finish_split(p.as_str()).unwrap();
-        let edit = serde_json::json!({"revision": 3, "teams": [{"name": "Lake"}]});
+        let edit = serde_json::json!({"revision": 4, "teams": [{"name": "Lake"}]});
         assert!(run("propose_split", edit).await.is_err());
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
         assert!(read.contains("was split"), "{read}");
