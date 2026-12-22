@@ -411,7 +411,9 @@ test("worker view: input into a gone terminal says so and leaves Take over", asy
   await page.getByTestId("task-card").filter({ hasText: "Event stream" }).click();
   await expect(page).toHaveURL(/#\/t\//);
   const term = page.getByTestId("terminal");
-  await expect.poll(terminalText(page)).toContain("writing the failing test");
+  // Wait for the terminal to open: the Take over button shows only when live.
+  // (The screen's contents vary with what earlier tests did to this task.)
+  await expect(term.getByTestId("term-takeover")).toBeVisible();
 
   // The worker has exited: quarkd drops its route, so input answers 404.
   let inputs = 0;
