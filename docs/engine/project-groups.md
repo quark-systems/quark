@@ -41,6 +41,8 @@ runs on, then move the group if you want to
   writes the plan. `revision` is the plan it changes (0 for a first one);
   a plan changed since is refused with 409. `GET` reads it and `DELETE`
   discards it.
+- The coordinator reads the plan with `split_plan` and writes it with
+  `propose_split`, on the same revisions. It has no tool to apply one.
 - Each target becomes a team. The Project itself becomes the program
   office and keeps what no team takes, so a plan has no `rest` and no
   `parent`. Decisions and memory proposals stay with the office.

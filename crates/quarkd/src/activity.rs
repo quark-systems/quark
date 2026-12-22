@@ -511,6 +511,8 @@ impl Fold {
                     "group_memory" => "Read the group's memory".to_string(),
                     "send_to_team" => "Messaged a team".to_string(),
                     "handoff" => "Handed work to a team".to_string(),
+                    "split_plan" => "Read the split plan".to_string(),
+                    "propose_split" => "Changed the split plan".to_string(),
                     _ => return vec![],
                 };
                 vec![(

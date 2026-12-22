@@ -155,6 +155,15 @@ pub struct Issues {
 }
 
 impl Issues {
+    /// What working out a Project's split reads.
+    pub fn sources(&self) -> crate::project_export::Sources<'_> {
+        crate::project_export::Sources {
+            store: &self.store,
+            beads: &self.beads,
+            home: &self.home,
+        }
+    }
+
     pub fn new(beads: Arc<Beads>, store: Arc<Store>, home: PathBuf) -> Self {
         Self {
             beads,
