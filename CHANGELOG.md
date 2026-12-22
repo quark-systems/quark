@@ -426,7 +426,9 @@ page lists every merged pull request.
 ### Fixed
 
 - A number in a worker's status line ("starting from PR #226") no longer makes a pull request entry in the task's own
-  repository; only full URLs, a `pr:` line and the PRs found on the worker's branches do. An entry GitHub says does not
+  repository by itself. Quark looks it up on GitHub first and records it when it comes from the task's own branch or
+  commits, or when a `done` opens with it (`done: PR 100`) and it exists; otherwise it looks for one on the task's
+  branches, so such a task no longer finishes with its pull request untracked. An entry GitHub says does not
   exist is marked not found and closed, so it no longer holds its task in review, and any entry can be taken out of
   Quark: Remove on its page, `DELETE /v1/pull-requests/{id}`, or the coordinator's `remove_pull_request` (quark#687).
 - quarkd built from source no longer overflows its stack and aborts, on every start, when a finished task has a learning

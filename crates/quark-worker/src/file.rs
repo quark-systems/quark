@@ -54,8 +54,9 @@ pub fn parse_status_line(line: &str) -> Result<Option<WorkerMessage>> {
 /// whose full URLs it gives, so one opened mid-task is tracked at once;
 /// `pr: <url> <note>` says so explicitly. Only a `pr:` line with no URL may
 /// use a short reference (`PR #12`, `r#12`, `o/r#12`), which then names
-/// `repo`'s pull request. In any other line a number is prose: it is as
-/// often another repo's pull request the worker only mentions.
+/// `repo`'s pull request. In any other line a number may as well be
+/// another repo's pull request the worker only mentions, so it is only a
+/// claim ([`pull_request_claims`]), which the forge has to confirm.
 pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<WorkerMessage>> {
     let line = line.trim();
     if line.is_empty() || line.starts_with('#') {
@@ -142,9 +143,49 @@ pub fn parse_status_line_in(line: &str, repo: Option<&str>) -> Result<Option<Wor
 pub fn pull_requests_named(note: &str, repo: Option<&str>) -> Vec<String> {
     let urls = pull_requests_in(note);
     match repo {
-        Some(repo) if urls.is_empty() => short_refs_in(note, repo),
+        Some(repo) if urls.is_empty() => {
+            let mut out: Vec<String> = Vec::new();
+            for r in short_refs_in(note, repo).into_iter().filter(|r| !r.bare) {
+                if !out.contains(&r.url) {
+                    out.push(r.url);
+                }
+            }
+            out
+        }
         _ => urls,
     }
+}
+
+/// A pull request a message gives by number. The number alone does not say
+/// it is the task's, or that it exists: the forge does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestClaim {
+    /// The pull request, if the number is `repo`'s.
+    pub url: String,
+    /// The text opens with it, such as `PR #100 ready`: what the message is
+    /// about, not one it refers to on the way (`built on PR #226`).
+    pub leads: bool,
+}
+
+/// The pull requests `note` gives by number, as `repo`'s, in order and each
+/// once: every short reference a `pr:` line may use, `PR100`, and `#100`
+/// alone. A note with a full URL claims none: a number beside it is a
+/// mention.
+pub fn pull_request_claims(note: &str, repo: &str) -> Vec<PullRequestClaim> {
+    let mut out: Vec<PullRequestClaim> = Vec::new();
+    if !pull_requests_in(note).is_empty() {
+        return out;
+    }
+    for r in short_refs_in(note, repo) {
+        match out.iter_mut().find(|c| c.url == r.url) {
+            Some(c) => c.leads |= r.leads,
+            None => out.push(PullRequestClaim {
+                url: r.url,
+                leads: r.leads,
+            }),
+        }
+    }
+    out
 }
 
 /// A clone URL as the repo's web URL: `git@github.com:o/r.git`,
@@ -184,14 +225,21 @@ pub fn repo_web_url(remote: &str) -> Option<String> {
 /// `owner/name#12` and `name#12` for this repo, and `PR #12`, `PR 12` or
 /// `pull request #12` unless a different repo is named right before it
 /// (`tempo-api PR #140` in a tempo-ui worktree is not tempo-ui's #140).
-/// `#12` alone is left out: it is as often an issue or a step.
-fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |n: &str| {
-        let url = format!("{}/pull/{n}", repo.trim_end_matches('/'));
-        if !out.contains(&url) {
-            out.push(url);
+/// `#12` alone is marked `bare`: it is as often an issue or a step.
+fn short_refs_in(note: &str, repo: &str) -> Vec<ShortRef> {
+    let mut out: Vec<ShortRef> = Vec::new();
+    // The word after the references the note opens with.
+    let mut lead = 0;
+    let mut push = |n: &str, start: usize, end: usize, bare: bool, whose: bool| {
+        let leads = start == lead && !bare && !whose;
+        if leads {
+            lead = end;
         }
+        out.push(ShortRef {
+            url: format!("{}/pull/{n}", repo.trim_end_matches('/')),
+            leads,
+            bare,
+        });
     };
     let mut segs = repo.trim_end_matches('/').rsplitn(3, '/');
     let (name, owner) = match (segs.next(), segs.next()) {
@@ -207,6 +255,8 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
         let after = s[n.len()..].chars().next();
         (!n.is_empty() && !after.is_some_and(|c| c.is_alphanumeric() || c == '_')).then_some(n)
     };
+    // `PR #226's tooling` is about the tooling.
+    let whose = |t: &str| t.contains('\'') || t.contains('\u{2019}');
     let trim = |t: &str| {
         t.trim_matches(|c: char| "()[]{}<>,;:.\"'`*".contains(c))
             .to_string()
@@ -219,16 +269,27 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
             if !head.is_empty() && !head.eq_ignore_ascii_case("pr") {
                 if let Some(n) = digits(tail) {
                     if own(head) {
-                        push(&n);
+                        push(&n, i, i + 1, false, whose(tail));
                     }
                 }
                 continue;
             }
+            // `#12`, unless `PR` right before it already took it.
+            let taken = i > 0 && {
+                let before = trim(words[i - 1]);
+                before.eq_ignore_ascii_case("pr") || before.eq_ignore_ascii_case("request")
+            };
+            if head.is_empty() && !taken {
+                if let Some(n) = digits(tail) {
+                    push(&n, i, i + 1, true, whose(tail));
+                }
+                continue;
+            }
         }
-        // `PR #12`, `PR#12`, `PR 12`, `pull request #12`.
+        // `PR #12`, `PR#12`, `PR12`, `PR 12`, `pull request #12`.
         let (number, start) = if w.eq_ignore_ascii_case("pr") {
             (words.get(i + 1).map(|n| trim(n)), i)
-        } else if let Some(rest) = w.strip_prefix("PR#").or_else(|| w.strip_prefix("pr#")) {
+        } else if let Some(rest) = w.strip_prefix("PR").or_else(|| w.strip_prefix("pr")) {
             (Some(rest.to_string()), i)
         } else if w.eq_ignore_ascii_case("request")
             && i > 0
@@ -241,16 +302,33 @@ fn short_refs_in(note: &str, repo: &str) -> Vec<String> {
         let Some(n) = number.and_then(|n| digits(n.strip_prefix('#').unwrap_or(&n))) else {
             continue;
         };
+        let mut from = start;
         if start > 0 {
             let before = trim(words[start - 1]);
             let repo_like = before.contains('/') || before.contains('-') || before.contains('_');
-            if repo_like && !own(&before) {
+            if own(&before) {
+                from = start - 1;
+            } else if repo_like {
                 continue;
             }
         }
-        push(&n);
+        let end = if w.bytes().any(|b| b.is_ascii_digit()) {
+            i + 1
+        } else {
+            i + 2
+        };
+        push(&n, from, end, false, whose(words[end - 1]));
     }
     out
+}
+
+/// One short reference, as [`short_refs_in`] finds it.
+struct ShortRef {
+    url: String,
+    /// Nothing but other references comes before it.
+    leads: bool,
+    /// `#12` alone.
+    bare: bool,
 }
 
 /// The value of `[name=value]` stated before the colon.
@@ -557,6 +635,7 @@ mod tests {
         assert_eq!(named("pr: PR #107 open, waiting for checks"), vec![pr(107)]);
         assert_eq!(named("pr: PR 44 merged as 38cf7299"), vec![pr(44)]);
         assert_eq!(named("pr: PR#12 merged"), vec![pr(12)]);
+        assert_eq!(named("pr: PR12 merged"), vec![pr(12)]);
         assert_eq!(named("pr: pull request #8 squash-merged"), vec![pr(8)]);
         assert_eq!(named("pr: pushed da813a6 to tempo-api#612"), vec![pr(612)]);
         assert_eq!(named("pr: merged acme/tempo-api#140."), vec![pr(140)]);
@@ -576,6 +655,42 @@ mod tests {
         assert!(parse("pr: PR #107 merged")
             .mentioned_pull_requests()
             .is_empty());
+    }
+
+    #[test]
+    fn a_number_in_any_note_is_a_claim() {
+        let claims = |note: &str| -> Vec<(String, bool)> {
+            pull_request_claims(note, REPO)
+                .into_iter()
+                .map(|c| (c.url, c.leads))
+                .collect()
+        };
+        for note in [
+            "PR100",
+            "PR #100",
+            "PR 100 ready, checks green",
+            "pull request #100",
+            "tempo-api#100 up",
+            "tempo-api PR #100 up",
+        ] {
+            assert_eq!(claims(note), vec![(pr(100), true)], "{note}");
+        }
+        assert_eq!(
+            claims("PR #100, PR #101 stacked on PR #99"),
+            vec![(pr(100), true), (pr(101), true), (pr(99), false)]
+        );
+        // Referred to, or perhaps an issue.
+        for note in [
+            "opened PR #100",
+            "PR #100's tooling now works",
+            "#100 fixed",
+            "fixes #100",
+        ] {
+            assert_eq!(claims(note), vec![(pr(100), false)], "{note}");
+        }
+        assert!(claims("pinned in tempo-ui PR #230").is_empty());
+        assert!(claims("PROTOCOL9 and PRs pending").is_empty());
+        assert!(claims(&format!("{} follows PR #226", pr(231))).is_empty());
     }
 
     #[test]

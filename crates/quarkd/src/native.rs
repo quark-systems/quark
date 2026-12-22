@@ -144,6 +144,9 @@ impl NativeSupervision {
                 )
                 .with_store(store.clone()),
             ))
+            .with_pull_request_lookup(Arc::new(crate::pr_discovery::PrLookup::new(Arc::new(
+                crate::forge::GhForge::default(),
+            ))))
             .with_artifacts(Arc::new(crate::artifacts::WorkerArtifacts {
                 store,
                 files: files.clone(),
