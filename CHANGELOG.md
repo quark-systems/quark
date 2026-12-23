@@ -6,6 +6,13 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again
+  after it stopped part way also finishes the settings and dispatch rules (quark#614).
+
 ## 0.5.0-beta.3
 
 ### Added

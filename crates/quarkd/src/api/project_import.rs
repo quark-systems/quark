@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::Json;
+use axum::response::Response;
 use futures_util::StreamExt;
 use quark_auth::Claims;
 use quark_systems::{
@@ -109,10 +109,8 @@ pub async fn import(
     claims: Option<axum::Extension<Claims>>,
     Query(q): Query<ImportQuery>,
     body: Body,
-) -> Result<Json<ProjectImportReport>, ApiError> {
-    run(&state, claims.as_deref(), &q, None, body)
-        .await
-        .map(Json)
+) -> Result<Response, ApiError> {
+    run(state, claims.as_deref(), q, None, body).await
 }
 
 /// Import a one-target bundle as Project `id`.
@@ -139,24 +137,33 @@ pub async fn import_into(
     Path(id): Path<String>,
     Query(q): Query<ImportQuery>,
     body: Body,
-) -> Result<Json<ProjectImportReport>, ApiError> {
-    run(&state, claims.as_deref(), &q, Some(id), body)
-        .await
-        .map(Json)
+) -> Result<Response, ApiError> {
+    run(state, claims.as_deref(), q, Some(id), body).await
 }
 
+/// Takes the bundle in, then imports it as a task of its own: a group takes
+/// minutes, longer than what stands in front of a Cluster keeps a silent
+/// connection, and must not stop half way when the caller leaves.
 async fn run(
-    state: &AppState,
+    state: AppState,
     claims: Option<&Claims>,
-    q: &ImportQuery,
+    q: ImportQuery,
     want_id: Option<String>,
     body: Body,
-) -> Result<ProjectImportReport, ApiError> {
+) -> Result<Response, ApiError> {
+    /// One import at a time, so asking again waits for the one still going
+    /// on and then finds what it made.
+    static IMPORTING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
     let work = tempfile::tempdir().map_err(internal)?;
     let bundle = work.path().join("bundle.tar.gz");
     receive(body, &bundle).await?;
     let owner = super::owners::caller_as_owner(claims);
-    import_bundle(state, &owner, q, want_id, false, work.path(), &bundle).await
+    Ok(super::long_answer::answer(async move {
+        let _one = IMPORTING.lock().await;
+        import_bundle(&state, &owner, &q, want_id, false, work.path(), &bundle).await
+    })
+    .await)
 }
 
 /// Imports the bundle at `bundle`, unpacking it under `work`. With
@@ -479,6 +486,10 @@ async fn target(
             .as_ref()
             .is_some_and(|(p, _)| p.archived_at.is_some());
     let refresh = refresh || again;
+    // There while a Project made here still lacks its settings: an import
+    // that stopped before them leaves them to the next one.
+    let unsettled = state.layout.project_repo(&id).with_extension("importing");
+    let settle = existing.is_none() || unsettled.exists();
     let seeded = loaded.project_git().is_some();
     // Preflight: what this Quark needs before the Project can run here.
     let agent = if existing.is_none() {
@@ -535,6 +546,8 @@ async fn target(
                 return Ok(fail(out, &format!("Project repo: {e}")));
             }
         }
+        std::fs::create_dir_all(unsettled.parent().unwrap_or(&bare)).map_err(internal)?;
+        std::fs::write(&unsettled, "").map_err(internal)?;
         let p = &loaded.project;
         let input = CreateProject {
             name: p.name.clone(),
@@ -556,6 +569,7 @@ async fn target(
             Ok(p) => p,
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&bare);
+                let _ = std::fs::remove_file(&unsettled);
                 return Ok(fail(out, e.message()));
             }
         };
@@ -576,7 +590,7 @@ async fn target(
         Ok(p) => p,
         Err(why) => return Ok(pending(out, &why)),
     };
-    if existing.is_none() {
+    if settle {
         if let Err(e) = settings(state, &project, &loaded.project).await {
             out.detail = Some(format!("settings: {}", e.message()));
         }
@@ -590,6 +604,7 @@ async fn target(
                 ImportOutcome::NotImported
             }
         };
+        let _ = std::fs::remove_file(&unsettled);
     }
     // Decisions and proposals first: they need no Beads.
     let mut decisions = ImportCount::default();

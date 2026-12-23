@@ -119,6 +119,13 @@ export interface Health {
   capabilities?: Capabilities;
 }
 
+/** A move that failed after its answer began carries the error in a 200 (quarkd's api/long_answer.rs). */
+function finished<T>(r: T): T {
+  const e = (r as { error?: { code?: string; message?: string } }).error;
+  if (e?.message) throw new ApiError(502, e.code ?? null, e.message);
+  return r;
+}
+
 export const projectsApi = {
   /** Saves a file pasted or dropped into a prompt box where the Project's agents can read it. */
   attach: (pid: string, file: Blob, name: string) =>
@@ -143,13 +150,13 @@ export const projectsApi = {
     .catch((e) => { if (e instanceof ApiError && e.status === 404) return null; throw e; }),
   /** Moves the project to another Quark (`to`, with a short-lived `token` for it) and freezes it here. A project in a group moves with its program office and all its teams. */
   moveProject: (id: string, to: string, token: string) =>
-    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, { to, token, group: true }),
+    req<MoveReport>("POST", `/v1/projects/${enc(id)}:move`, { to, token, group: true }).then(finished),
   /** Undoes a move: archives the copy there and brings the project back here. */
   unmoveProject: (id: string, token: string) =>
     req<ProjectMove>("POST", `/v1/projects/${enc(id)}:unmove`, { token }),
   /** Move back: archives the copy there, brings its latest state here and runs the project here again. */
   returnProject: (id: string, token: string) =>
-    req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }),
+    req<{ import: MoveReport["import"]; moved: ProjectMove }>("POST", `/v1/projects/${enc(id)}:return`, { token }).then(finished),
   /** Puts the project under a parent (a program office), or takes it out with null. */
   setProjectParent: (id: string, parentId: string | null) =>
     req<Project>("PUT", `/v1/projects/${enc(id)}/parent`, { parent_id: parentId }),

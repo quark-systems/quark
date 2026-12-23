@@ -219,11 +219,12 @@ pub async fn project_action(
     }
     match target.rsplit_once(':') {
         Some((id, "move")) => {
-            Ok(
-                super::project_move::move_project(state, Path(id.to_string()), Json(json(&body)?))
-                    .await?
-                    .into_response(),
-            )
+            let (id, input) = (Path(id.to_string()), Json(json(&body)?));
+            Ok(super::long_answer::answer(async move {
+                let Json(r) = super::project_move::move_project(state, id, input).await?;
+                Ok(r)
+            })
+            .await)
         }
         Some((id, "unmove")) => Ok(super::project_move::unmove_project(
             state,
@@ -232,13 +233,14 @@ pub async fn project_action(
         )
         .await?
         .into_response()),
-        Some((id, "return")) => Ok(super::project_move::return_project(
-            state,
-            Path(id.to_string()),
-            Json(json(&body)?),
-        )
-        .await?
-        .into_response()),
+        Some((id, "return")) => {
+            let (id, input) = (Path(id.to_string()), Json(json(&body)?));
+            Ok(super::long_answer::answer(async move {
+                let Json(r) = super::project_move::return_project(state, id, input).await?;
+                Ok(r)
+            })
+            .await)
+        }
         Some((id, "split")) => {
             Ok(
                 super::project_split::apply_split(state, Path(id.to_string()), Json(json(&body)?))
