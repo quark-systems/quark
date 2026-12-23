@@ -208,7 +208,16 @@ jobs:
           if [ "$REF_TYPE" = branch ] && [ "$REF_NAME" = main ]; then tags+=(-t "$IMAGE:main"); fi
           # shellcheck disable=SC2046
           docker buildx imagetools create "${tags[@]}" $(printf "$IMAGE@sha256:%s " *)
-          digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{json .Manifest}}' | jq -r .digest)
+          # The registry can answer the inspect right after the push with nothing (seen on main cddc243),
+          # which left the scan an empty reference. Read it again until it names a digest.
+          digest=
+          for i in 1 2 3 4 5 6; do
+            digest=$(docker buildx imagetools inspect "$IMAGE:sha-$SHA" --format '{{json .Manifest}}' | jq -r '.digest // empty') || digest=
+            case "$digest" in sha256:*) break ;; esac
+            echo "no digest for $IMAGE:sha-$SHA yet (try $i)" >&2
+            sleep $((i * 5))
+          done
+          case "$digest" in sha256:*) ;; *) echo "could not read the index digest of $IMAGE:sha-$SHA" >&2; exit 1 ;; esac
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
           echo "ref=$IMAGE@$digest" >> "$GITHUB_OUTPUT"
           echo "$IMAGE@$digest" >> "$GITHUB_STEP_SUMMARY"
