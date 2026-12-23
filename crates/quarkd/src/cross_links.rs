@@ -156,26 +156,30 @@ async fn hold(
     Ok(())
 }
 
-/// Resolves the gate of `link`, and any other that holds its issue for the
-/// same blocker: Quark once made two for some links.
-async fn release(issues: &Issues, link: &ProjectLink, gate: &str) -> Result<(), IssueError> {
-    let provider = issues.provider(&link.project_id);
+/// Resolves the gate of `link`, and any twin of it that no link records:
+/// Quark once made two for some links, alike to the letter.
+async fn release(
+    issues: &Issues,
+    store: &Store,
+    link: &ProjectLink,
+    gate: &str,
+) -> Result<(), IssueError> {
+    let list = issues.provider(&link.project_id).list().await?;
     issues.resolve_gate(&link.project_id, gate).await?;
-    let list = provider.list().await?;
-    let held_by = list
-        .iter()
-        .find(|i| i.id == link.issue_id)
-        .map(|i| i.blocked_by.as_slice())
-        .unwrap_or_default();
-    // The blocker's Project may have another name by now.
-    let named = format!(": {} ", link.depends_on_issue);
+    let find = |id: &str| list.iter().find(|i| i.id == id);
+    let (Some(held), Some(gate)) = (find(&link.issue_id), find(gate)) else {
+        return Ok(());
+    };
+    let recorded = store
+        .list_project_links(&link.project_id)
+        .map_err(|e| IssueError::Failed(e.to_string()))?;
     for twin in list.iter().filter(|i| {
         i.issue_type == "gate"
             && i.status != "closed"
-            && i.id != gate
-            && held_by.contains(&i.id)
-            && i.title.starts_with("Waits for ")
-            && format!("{} ", i.title).contains(&named)
+            && i.id != gate.id
+            && i.title == gate.title
+            && held.blocked_by.contains(&i.id)
+            && !recorded.iter().any(|l| l.gate_id.as_ref() == Some(&i.id))
     }) {
         issues.resolve_gate(&link.project_id, &twin.id).await?;
     }
@@ -191,7 +195,7 @@ pub async fn unlink(issues: &Issues, store: &Store, key: &LinkKey) -> Result<boo
         return Ok(false);
     };
     if let (Some(gate), None) = (&link.gate_id, &link.resolved_at) {
-        release(issues, &link, gate).await?;
+        release(issues, store, &link, gate).await?;
     }
     store.remove_project_link(key).map_err(failed)
 }
@@ -275,7 +279,7 @@ pub async fn reconcile(
             continue;
         }
         if let Some(gate) = &link.gate_id {
-            if let Err(e) = release(issues, &link, gate).await {
+            if let Err(e) = release(issues, store, &link, gate).await {
                 tracing::warn!(project = %waiting.id, gate = %gate, error = %e, "cross-project gate not resolved; trying again");
                 continue;
             }

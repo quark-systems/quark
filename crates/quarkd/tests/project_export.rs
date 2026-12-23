@@ -1620,7 +1620,10 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
     // Quark once made two for a link; the other goes with the first.
     let twin = format!("--title={}", gates().await[0]);
     bd_in(&h, &lake, &["gate", "create", "--blocks", &after, &twin]);
-    assert_eq!(gates().await.len(), 3);
+    // One for another blocker stays, though its title names this one too.
+    let other = format!("--title=Waits for Engine: other-1 After {blocker} ships");
+    bd_in(&h, &lake, &["gate", "create", "--blocks", &after, &other]);
+    assert_eq!(gates().await.len(), 4);
 
     // Engine closes it: the links resolve and the issues are ready again.
     let (status, _) = call(
@@ -1635,9 +1638,11 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
         quarkd::cross_links::reconcile(&issues, &h.store, None).await,
         2
     );
-    assert!(gates().await.is_empty(), "{:?}", gates().await);
+    let left = gates().await;
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("other-1"), "{left:?}");
     assert!(ready(lake.clone()).await.contains(&waiting));
-    assert!(ready(lake.clone()).await.contains(&after));
+    assert!(!ready(lake.clone()).await.contains(&after));
     let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
     assert!(links[0]["resolved_at"].is_string(), "{links}");
 
