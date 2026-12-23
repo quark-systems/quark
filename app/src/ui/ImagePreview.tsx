@@ -32,7 +32,9 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
 
   const viewport = useRef<HTMLDivElement | null>(null);
   const [vp, setVp] = useState<Size>({ w: 0, h: 0 });
-  const [natural, setNatural] = useState<Size | null>(null);
+  // Kept with the image it measures: a cached image can load before an effect could clear the last one's.
+  const [measured, setMeasured] = useState<{ src: string; size: Size } | null>(null);
+  const natural = measured && measured.src === image?.src ? measured.size : null;
   const [view, setView] = useState<View>({ scale: 1, x: 0, y: 0 });
   // While true the image follows the viewport's size and refits when it switches.
   const [fitted, setFitted] = useState(true);
@@ -49,7 +51,6 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
     return () => ro.disconnect();
   }, [el]);
 
-  useEffect(() => { setNatural(null); }, [image?.src]);
   useEffect(() => { if (fitted && natural && vp.w) setView(fitView(natural, vp)); }, [fitted, natural, vp]);
 
   const apply = useCallback((next: View) => {
@@ -140,7 +141,7 @@ export function ImagePreview({ images, initial = 0, title, open, onOpenChange }:
             onPointerCancel={() => { drag.current = null; setDragging(false); }}
             onDoubleClick={(e) => { if (atFit) showActual(fromCentre(e.clientX, e.clientY)); else showFit(); }}>
             <img key={image.src} src={image.src} alt={image.alt} draggable={false}
-              onLoad={(e) => { const t = e.currentTarget; setNatural(t.naturalWidth && t.naturalHeight ? { w: t.naturalWidth, h: t.naturalHeight } : NO_SIZE); }}
+              onLoad={(e) => { const t = e.currentTarget; setMeasured({ src: image.src, size: t.naturalWidth && t.naturalHeight ? { w: t.naturalWidth, h: t.naturalHeight } : NO_SIZE }); }}
               // Sized rather than scaled with a transform, so an SVG is redrawn sharp at every zoom.
               style={{
                 position: "absolute", left: "50%", top: "50%", maxWidth: "none",
