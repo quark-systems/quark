@@ -6,6 +6,13 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- "Plan a split" and "Plan it…" ask the coordinator for a plan the review screen can show and apply, so it no longer
+  settles for a document of its own. A long split plan can come from a file in its workspace (quark#614).
+
 ## 0.5.0-beta.3
 
 ### Added

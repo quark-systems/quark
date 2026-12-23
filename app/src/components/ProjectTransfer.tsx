@@ -43,7 +43,7 @@ export function PlanTransferButton({ project, merge = false, last }: { project: 
     if (!taker) return;
     if (merge) return planMerge(project.id, taker.id);
     const which = what.trim() ? `Hand over: ${what.trim()}` : "Ask me which work if it isn't clear.";
-    await api.sendChat(project.id, `Plan what to hand over to the project ${taker.name} (${taker.id}), and write the plan for me to review. ${which}`, true);
+    await api.sendChat(project.id, `Plan what to hand over to the project ${taker.name} (${taker.id}), and write the plan with your propose_transfer tool, so I can review and apply it in Quark. A document or files are not enough. ${which}`, true);
     go({ name: "project", id: project.id });
   };
   return (

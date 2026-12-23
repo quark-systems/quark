@@ -1655,7 +1655,24 @@ impl Hands for EngineHands {
                     split.revision
                 ))
             }
-            ToolCall::ProposeSplit { teams, revision } => {
+            ToolCall::ProposeSplit {
+                teams,
+                path,
+                revision,
+            } => {
+                let teams = match path {
+                    Some(path) => {
+                        let (root, file) = (ws.root.clone(), path.clone());
+                        let (_, body) = tokio::task::spawn_blocking(move || {
+                            crate::artifacts::read_inside(&root, &file)
+                        })
+                        .await
+                        .map_err(|e| CoreError::Backend(e.to_string()))??;
+                        quark_coordinator::tools::teams_in(&body)
+                            .map_err(|e| CoreError::Invalid(format!("{path}: {e}")))?
+                    }
+                    None => teams.clone(),
+                };
                 let spec = quark_systems::SplitSpec {
                     targets: teams.iter().map(split_target).collect(),
                     parent: None,
@@ -2110,7 +2127,9 @@ mod tests {
 
     #[tokio::test]
     async fn the_coordinator_plans_a_split_it_cannot_apply() {
-        let (store, engine, p) = setup();
+        let dir = tempfile::tempdir().unwrap();
+        let (store, pid) = crate::artifacts::tests::project_with_repo(dir.path());
+        let (engine, p) = (Arc::new(StubEngine::new()), ProjectId::new(pid));
         let home = tempfile::tempdir().unwrap();
         // Without bd there are no issues, and the rest of a plan still works.
         let beads = crate::beads::Beads::new(Some("/nowhere/bd".into()), String::new());
@@ -2147,35 +2166,48 @@ mod tests {
         let again = serde_json::json!({"revision": 2, "teams": teams});
         run("propose_split", again).await.unwrap();
         let kept = store.project_split(p.as_str()).unwrap().unwrap();
-        assert_eq!((kept.revision, kept.spec), (3, spec));
+        assert_eq!((kept.revision, &kept.spec), (3, &spec));
+        // The same teams from a file, for lists too long to send.
+        let ws = store.get_project(p.as_str()).unwrap().workspace_path;
+        let ws = std::path::PathBuf::from(ws.unwrap());
+        std::fs::write(ws.join("split.json"), teams.to_string()).unwrap();
+        let file = |path: &str| serde_json::json!({"revision": 3, "path": path});
+        run("propose_split", file("split.json")).await.unwrap();
+        let from_file = store.project_split(p.as_str()).unwrap().unwrap();
+        assert_eq!((from_file.revision, from_file.spec), (4, kept.spec));
+        std::fs::write(ws.join("split.json"), r#"[{"nam": "Lake"}]"#).unwrap();
+        let err = run("propose_split", file("split.json")).await.unwrap_err();
+        assert!(err.to_string().contains("split.json"), "{err}");
+        let err = run("propose_split", file("/etc/hosts")).await.unwrap_err();
+        assert!(err.to_string().contains("outside"), "{err}");
         // A plan the Project outgrew can still be read and mended.
         let gone: quark_systems::SplitSpec = serde_json::from_value(serde_json::json!({
             "targets": [{"name": "Engine", "issues": ["x-9"]}]
         }))
         .unwrap();
         store
-            .save_project_split(p.as_str(), 3, &gone, "Dana")
+            .save_project_split(p.as_str(), 4, &gone, "Dana")
             .unwrap();
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
         assert!(read.contains("no longer fits"), "{read}");
-        assert!(read.contains("revision 4"), "{read}");
+        assert!(read.contains("revision 5"), "{read}");
         assert!(
             read.ends_with(r#"[{"name":"Engine","issues":["x-9"]}]"#),
             "{read}"
         );
         // Naming what is not there, and writing over a plan unread.
         let bad =
-            serde_json::json!({"revision": 4, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
+            serde_json::json!({"revision": 5, "teams": [{"name": "Lake", "issues": ["x-1"]}]});
         let err = run("propose_split", bad).await.unwrap_err();
         assert!(err.to_string().contains("x-1"), "{err}");
         let err = run("propose_split", plan).await.unwrap_err();
         assert!(err.to_string().contains("read it again"), "{err}");
 
         store
-            .start_split(p.as_str(), 4, &Default::default())
+            .start_split(p.as_str(), 5, &Default::default())
             .unwrap();
         store.finish_split(p.as_str()).unwrap();
-        let edit = serde_json::json!({"revision": 4, "teams": [{"name": "Lake"}]});
+        let edit = serde_json::json!({"revision": 5, "teams": [{"name": "Lake"}]});
         assert!(run("propose_split", edit).await.is_err());
         let read = run("split_plan", serde_json::json!({})).await.unwrap();
         assert!(read.contains("was split"), "{read}");
