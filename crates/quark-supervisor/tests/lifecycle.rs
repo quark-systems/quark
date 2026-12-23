@@ -295,6 +295,9 @@ async fn crashing_worker_is_recovered_then_failed() {
     let env = Env::new();
     let mut config = env.config();
     config.max_recoveries = 1;
+    // This test is about the recovery count, not the fast-exit guard: the
+    // fake agent exits moments after launch, so turn the guard off.
+    config.fast_exit_after = std::time::Duration::from_secs(60 * 60);
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await;
@@ -325,6 +328,67 @@ async fn crashing_worker_is_recovered_then_failed() {
     let w = sup.task(&p, &t).unwrap().1;
     assert_eq!(w.current.unwrap().exited, Some(Some(3)));
     // Failed tasks stay down.
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+}
+
+#[tokio::test]
+async fn a_fast_exit_fails_without_recovering() {
+    let env = Env::new();
+    let sup = env.supervisor(Arc::new(PtySupervisor::new())).await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+
+    sup.steer(&p, &t, "crash").await.unwrap();
+    eventually("failure", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.current.unwrap().exited, Some(Some(3)));
+    // Never recovered: the exit came within fast_exit_after of launch.
+    assert_eq!(w.recoveries, 0);
+    assert_eq!(sup.tick().await.unwrap().recovered, 0);
+    // The last screen was captured before the session was closed.
+    assert!(
+        w.last_exit_screen
+            .as_deref()
+            .is_some_and(|s| s.contains("fake agent ready")),
+        "{:?}",
+        w.last_exit_screen
+    );
+}
+
+#[tokio::test]
+async fn the_same_screen_twice_stops_recovering() {
+    let env = Env::new();
+    let mut config = env.config();
+    // No exit is ever "fast" here: only the repeated screen can stop it.
+    config.fast_exit_after = std::time::Duration::from_millis(1);
+    let sup = env
+        .supervisor_with(Arc::new(PtySupervisor::new()), config)
+        .await;
+    let (p, t) = ids("t1");
+    sup.spawn(env.request("t1")).await.unwrap();
+
+    sup.steer(&p, &t, "crash").await.unwrap();
+    eventually("one recovery", async || {
+        sup.tick().await.unwrap();
+        let w = sup.task(&p, &t).unwrap().1;
+        w.recoveries == 1 && w.current.unwrap().exited.is_none()
+    })
+    .await;
+
+    // The relaunched worker dies on the same screen: stop, do not loop.
+    sup.steer(&p, &t, "crash again").await.unwrap();
+    eventually("failure", async || {
+        sup.tick().await.unwrap();
+        sup.task(&p, &t).unwrap().0.state == TaskState::Failed
+    })
+    .await;
+    let w = sup.task(&p, &t).unwrap().1;
+    assert_eq!(w.recoveries, 1);
+    assert_eq!(w.current.unwrap().exited, Some(Some(3)));
     assert_eq!(sup.tick().await.unwrap().recovered, 0);
 }
 

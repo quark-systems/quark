@@ -98,6 +98,11 @@ pub struct Config {
     /// Times in a row the supervisor relaunches a worker whose session
     /// ended unexpectedly before failing the task.
     pub max_recoveries: u32,
+    /// A worker that exits non-zero within this of its launch is not
+    /// recovered: it never got going, and relaunching it lands on the
+    /// same start-up problem. The task fails with its last screen, so a
+    /// person can see what it stopped on instead of watching it loop.
+    pub fast_exit_after: Duration,
     /// How long a cancelled worker gets to exit before its session is
     /// killed.
     pub exit_grace: Duration,
@@ -133,6 +138,7 @@ impl Config {
             stall_settle: Duration::from_secs(60),
             stall_retries: 4,
             max_recoveries: 2,
+            fast_exit_after: Duration::from_secs(10),
             exit_grace: Duration::from_secs(3),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
             harness_defaults: None,
@@ -1491,6 +1497,9 @@ impl Supervisor {
             SupervisorEvent::Exited {
                 generation: g.id.clone(),
                 code,
+                // Stopped on purpose: no screen to compare a next
+                // generation against, and none is recovered anyway.
+                screen: None,
             },
         )
         .await
@@ -1798,7 +1807,10 @@ impl Supervisor {
     /// 2. Turn new worker messages into task transitions.
     /// 3. Finish spawns a crash interrupted.
     /// 4. Notice ended sessions: relaunch an active task's worker (up to
-    ///    [`Config::max_recoveries`] times in a row), else fail the task.
+    ///    [`Config::max_recoveries`] times in a row), else fail the task. A
+    ///    non-zero exit within [`Config::fast_exit_after`] of launch, or
+    ///    the same screen twice in a row, fails at once instead of
+    ///    relaunching into the same start-up problem.
     /// 5. Deliver steering messages that are still waiting.
     /// 6. Ask stalled workers to carry on ([`crate::stall`]).
     /// 7. Report workers that have shown no activity for
@@ -2375,6 +2387,18 @@ impl Supervisor {
             }
             if !info.is_some_and(|i| i.alive) {
                 let code = info.and_then(|i| i.exit_code);
+                // Read the last screen before the session is closed: it is
+                // what a fast exit stopped on, and `recover_worker` compares
+                // it with the previous generation's.
+                let screen = match info {
+                    Some(_) => self
+                        .sessions
+                        .snapshot(&g.session)
+                        .await
+                        .ok()
+                        .map(|snap| ready::viewport(&snap)),
+                    None => None,
+                };
                 if info.is_some() {
                     // The program ended but its session is still listed (a
                     // tmux pane tmux has not closed). Close it, so the
@@ -2392,12 +2416,14 @@ impl Supervisor {
                     SupervisorEvent::Exited {
                         generation: g.id.clone(),
                         code,
+                        screen: screen.clone(),
                     },
                 )
                 .await?;
                 t.exited += 1;
                 if active {
-                    self.recover_worker(project, task, &w, code, t).await?;
+                    self.recover_worker(project, task, &w, code, screen, t)
+                        .await?;
                 } else if lost_worktree(&w, code) {
                     self.park_lost(project, task, &g).await?;
                 }
@@ -2431,8 +2457,9 @@ impl Supervisor {
             }
         } else if active && !w.is_released() {
             // Ended earlier and not yet replaced (a crash between noticing
-            // and relaunching).
-            self.recover_worker(project, task, &w, g.exited.flatten(), t)
+            // and relaunching). The session is already gone, so there is no
+            // screen left to compare; the fast-exit check still applies.
+            self.recover_worker(project, task, &w, g.exited.flatten(), None, t)
                 .await?;
         } else if !w.is_released() && lost_worktree(&w, g.exited.flatten()) {
             self.park_lost(project, task, &g).await?;
@@ -2446,6 +2473,7 @@ impl Supervisor {
         task: &TaskId,
         w: &Worker,
         code: Option<i32>,
+        screen: Option<String>,
         t: &mut Tick,
     ) -> Result<()> {
         let how = match code {
@@ -2455,6 +2483,29 @@ impl Supervisor {
             Some(c) => format!("ended with exit code {c}"),
             None => "ended".to_string(),
         };
+        // A missing worktree on a worker host is taken again before the
+        // relaunch, so it gets its recoveries like any other end. Every
+        // other non-zero end that never got going is stopped here instead:
+        // relaunched, it lands on the same start-up problem. Failing the
+        // task (rather than asking a decision) is what stops it, since a
+        // decision raised first would be unanswerable once the task has
+        // finished; the failure, with the last screen in it, is what a
+        // person or the coordinator sees.
+        if let Some(reason) = early_exit_reason(
+            &how,
+            code,
+            code == Some(crate::hosts::NO_WORKTREE) && w.assignment.host.is_some(),
+            w.current.as_ref().and_then(|g| g.started_at),
+            SystemTime::now(),
+            self.config.fast_exit_after,
+            screen.as_deref(),
+            w.last_exit_screen.as_deref(),
+        ) {
+            tracing::warn!(%project, %task, %reason, "a worker kept exiting before it got going; failing the task instead of recovering it");
+            return self
+                .transition(project, task, TaskEvent::Failed { reason })
+                .await;
+        }
         if w.recoveries >= self.config.max_recoveries {
             let reason = format!(
                 "the worker's session {how} and was restarted {} times already",
@@ -3149,6 +3200,66 @@ fn hash(bytes: &[u8]) -> u64 {
     h.finish()
 }
 
+/// The failure reason for an exit that must not be recovered, or `None`
+/// to recover as usual: a non-zero exit within `fast_exit_after` of the
+/// generation's launch (`started`), or the same screen as the previous
+/// generation's exit (`previous_screen`). A missing worktree on a worker
+/// host (`lost_worktree`) is taken again before a relaunch, so it is
+/// never early. `how` says how the session ended, as in
+/// [`Supervisor::recover_worker`].
+#[allow(clippy::too_many_arguments)]
+fn early_exit_reason(
+    how: &str,
+    code: Option<i32>,
+    lost_worktree: bool,
+    started: Option<SystemTime>,
+    now: SystemTime,
+    fast_exit_after: Duration,
+    screen: Option<&str>,
+    previous_screen: Option<&str>,
+) -> Option<String> {
+    let failed = code.is_some_and(|c| c != 0) && !lost_worktree;
+    let elapsed = started.and_then(|s| now.duration_since(s).ok());
+    let fast = failed && elapsed.is_some_and(|e| e <= fast_exit_after);
+    let same_screen =
+        failed && screen.is_some_and(|s| !s.trim().is_empty() && previous_screen == Some(s));
+    if !fast && !same_screen {
+        return None;
+    }
+    let mut reason = format!("the worker's session {how}");
+    if let Some(elapsed) = elapsed {
+        reason.push_str(&format!(
+            " after {}s, within {}s of its launch",
+            elapsed.as_secs(),
+            fast_exit_after.as_secs()
+        ));
+    }
+    if same_screen {
+        reason.push_str(" on the same screen as the previous generation");
+    }
+    reason.push_str("; not recovered, so it does not loop on the same start-up problem");
+    if let Some(screen) = screen.filter(|s| !s.trim().is_empty()) {
+        reason.push_str("\n\nLast screen:\n");
+        reason.push_str(&truncate_screen(screen));
+    }
+    Some(reason)
+}
+
+/// A screen in a failure reason: trimmed, and cut short on a character
+/// boundary so a tall terminal does not bury the reason in it.
+fn truncate_screen(screen: &str) -> String {
+    const MAX: usize = 2000;
+    let screen = screen.trim();
+    if screen.len() <= MAX {
+        return screen.to_string();
+    }
+    let mut end = MAX;
+    while !screen.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &screen[..end])
+}
+
 /// Whether a snapshot shows anything but escape sequences and blanks.
 fn visible(text: &str) -> bool {
     let mut in_escape = false;
@@ -3228,6 +3339,120 @@ mod tests {
     fn visible_ignores_escapes() {
         assert!(!visible("\x1bc\x1b[?1049h\x1b[H  \r\n"));
         assert!(visible("\x1b[1m>\x1b[0m"));
+    }
+
+    #[test]
+    fn a_fast_non_zero_exit_fails_with_its_last_screen() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let reason = early_exit_reason(
+            "ended with exit code 1",
+            Some(1),
+            false,
+            Some(started),
+            started + Duration::from_secs(2),
+            Duration::from_secs(10),
+            Some("Do you trust this folder?\n1. Yes"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            reason.contains("after 2s, within 10s of its launch"),
+            "{reason}"
+        );
+        assert!(
+            reason.contains("Last screen:\nDo you trust this folder?"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_slow_exit_recovers() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 1",
+            Some(1),
+            false,
+            Some(started),
+            started + Duration::from_secs(11),
+            Duration::from_secs(10),
+            Some("working"),
+            None,
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_same_screen_twice_fails_even_when_slow() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let reason = early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("fake agent ready"),
+            Some("fake agent ready"),
+        )
+        .unwrap();
+        assert!(
+            reason.contains("on the same screen as the previous generation"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_different_screen_recovers() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("a new error"),
+            Some("fake agent ready"),
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn clean_unknown_and_lost_worktree_exits_recover() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        let now = started + Duration::from_secs(1);
+        for (code, lost) in [(Some(0), false), (None, false), (Some(97), true)] {
+            assert!(
+                early_exit_reason(
+                    "ended",
+                    code,
+                    lost,
+                    Some(started),
+                    now,
+                    Duration::from_secs(10),
+                    Some("screen"),
+                    Some("screen"),
+                )
+                .is_none(),
+                "code {code:?} lost {lost} should recover"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blank_screen_is_not_the_same_screen() {
+        let started = SystemTime::UNIX_EPOCH + Duration::from_secs(100);
+        assert!(early_exit_reason(
+            "ended with exit code 3",
+            Some(3),
+            false,
+            Some(started),
+            started + Duration::from_secs(60),
+            Duration::from_secs(10),
+            Some("  \n"),
+            Some("  \n"),
+        )
+        .is_none());
     }
 
     #[test]

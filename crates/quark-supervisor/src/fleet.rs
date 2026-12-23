@@ -186,6 +186,11 @@ pub struct Worker {
     /// Generations started by the supervisor itself since the last spawn
     /// or relaunch a caller asked for.
     pub recoveries: u32,
+    /// The visible screen the previous generation showed when it ended,
+    /// when it could be captured. Cleared by the next launch, so it only
+    /// ever names the generation before the current one.
+    #[serde(default)]
+    pub last_exit_screen: Option<String>,
     pub steers: Vec<Steer>,
     /// Set while the current generation cannot work until a person acts.
     #[serde(default)]
@@ -258,6 +263,7 @@ impl Worker {
             } => {
                 self.unhealthy = None;
                 self.parked = None;
+                self.last_exit_screen = None;
                 self.recoveries = match cause {
                     Cause::Recover => self.recoveries + 1,
                     Cause::Spawn | Cause::Relaunch | Cause::Wake => 0,
@@ -328,10 +334,19 @@ impl Worker {
                     self.unhealthy = None;
                 }
             }
-            SupervisorEvent::Exited { generation, code } => {
+            SupervisorEvent::Exited {
+                generation,
+                code,
+                screen,
+            } => {
                 if let Some(g) = self.current.as_mut().filter(|g| g.id == generation) {
                     g.exited = Some(code);
                     g.in_turn = false;
+                }
+                if let Some(screen) = screen {
+                    if self.current.as_ref().is_some_and(|g| g.id == generation) {
+                        self.last_exit_screen = Some(screen);
+                    }
                 }
             }
             SupervisorEvent::Parked { generation, .. } => {
@@ -519,6 +534,7 @@ impl ReadModel for Fleet {
                         worktree_at: None,
                         current: None,
                         recoveries: 0,
+                        last_exit_screen: None,
                         steers: Vec::new(),
                         unhealthy: None,
                         parked: None,
@@ -768,6 +784,7 @@ mod tests {
                 SupervisorEvent::Exited {
                     generation: "g1".into(),
                     code: Some(0),
+                    screen: None,
                 },
             ))
             .await
