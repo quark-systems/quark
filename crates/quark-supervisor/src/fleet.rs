@@ -187,8 +187,9 @@ pub struct Worker {
     /// or relaunch a caller asked for.
     pub recoveries: u32,
     /// The visible screen the previous generation showed when it ended,
-    /// when it could be captured. Cleared by the next launch, so it only
-    /// ever names the generation before the current one.
+    /// when it could be captured. Kept across a recovery launch, so the
+    /// next exit can be compared with it; cleared by a launch a person
+    /// or the coordinator asked for, which starts the comparison over.
     #[serde(default)]
     pub last_exit_screen: Option<String>,
     pub steers: Vec<Steer>,
@@ -263,11 +264,19 @@ impl Worker {
             } => {
                 self.unhealthy = None;
                 self.parked = None;
-                self.last_exit_screen = None;
-                self.recoveries = match cause {
-                    Cause::Recover => self.recoveries + 1,
-                    Cause::Spawn | Cause::Relaunch | Cause::Wake => 0,
-                };
+                match cause {
+                    Cause::Recover => {
+                        // Keep the previous generation's exit screen: the
+                        // next exit is compared with it. Clearing it here
+                        // would make the same-screen check always see no
+                        // previous screen.
+                        self.recoveries += 1;
+                    }
+                    Cause::Spawn | Cause::Relaunch | Cause::Wake => {
+                        self.recoveries = 0;
+                        self.last_exit_screen = None;
+                    }
+                }
                 self.current = Some(Generation {
                     id: generation,
                     session,
@@ -791,6 +800,77 @@ mod tests {
             .unwrap();
         assert!(!fleet.any_in_turn());
         assert_eq!(fleet.last_turn_at(), Some(sys_ts(140)));
+    }
+
+    #[tokio::test]
+    async fn a_recovery_keeps_the_last_exit_screen_for_the_next_comparison() {
+        let fleet = Fleet::new(Arc::new(ManifestRegistry::default()));
+        for ev in assign_and_launch("t1", "g1", 1, sys_ts(100)) {
+            fleet.apply(&ev).await.unwrap();
+        }
+        let launched = |seq: u64, generation: &str, cause: Cause, at: SystemTime| {
+            supervisor_event(
+                seq,
+                "t1",
+                at,
+                SupervisorEvent::Launched {
+                    generation: generation.into(),
+                    session: SessionId(format!("s-t1-{generation}")),
+                    backend: "tmux".into(),
+                    cause,
+                    dir: PathBuf::from("/tmp/w"),
+                    harness: "codex".into(),
+                    model: None,
+                    effort: None,
+                },
+            )
+        };
+        let exited = |seq: u64, generation: &str, screen: &str, at: SystemTime| {
+            supervisor_event(
+                seq,
+                "t1",
+                at,
+                SupervisorEvent::Exited {
+                    generation: generation.into(),
+                    code: Some(3),
+                    screen: Some(screen.into()),
+                },
+            )
+        };
+        let worker = || {
+            fleet
+                .get(&ProjectId::from("p"), &TaskId::from("t1"))
+                .unwrap()
+        };
+
+        fleet
+            .apply(&exited(3, "g1", "trust dialog", sys_ts(110)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+
+        // A recovery launch must not clear it: g2's exit is compared
+        // with g1's screen.
+        fleet
+            .apply(&launched(4, "g2", Cause::Recover, sys_ts(120)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+        assert_eq!(worker().recoveries, 1);
+
+        fleet
+            .apply(&exited(5, "g2", "trust dialog", sys_ts(130)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen.as_deref(), Some("trust dialog"));
+
+        // A launch a person asked for starts the comparison over.
+        fleet
+            .apply(&launched(6, "g3", Cause::Relaunch, sys_ts(140)))
+            .await
+            .unwrap();
+        assert_eq!(worker().last_exit_screen, None);
+        assert_eq!(worker().recoveries, 0);
     }
 
     #[tokio::test]

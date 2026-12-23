@@ -295,9 +295,10 @@ async fn crashing_worker_is_recovered_then_failed() {
     let env = Env::new();
     let mut config = env.config();
     config.max_recoveries = 1;
-    // This test is about the recovery count, not the fast-exit guard: the
-    // fake agent exits moments after launch, so turn the guard off.
-    config.fast_exit_after = std::time::Duration::from_secs(60 * 60);
+    // This test is about the recovery count, not the fast-exit guard:
+    // a window too short for any exit to count as fast. (A long window
+    // would do the opposite: every exit would be within it.)
+    config.fast_exit_after = std::time::Duration::from_millis(1);
     let sup = env
         .supervisor_with(Arc::new(PtySupervisor::new()), config)
         .await;
@@ -379,8 +380,9 @@ async fn the_same_screen_twice_stops_recovering() {
     })
     .await;
 
-    // The relaunched worker dies on the same screen: stop, do not loop.
-    sup.steer(&p, &t, "crash again").await.unwrap();
+    // The relaunched worker dies on the same screen (the same steer,
+    // so the fake agent prints the same crash line): stop, do not loop.
+    sup.steer(&p, &t, "crash").await.unwrap();
     eventually("failure", async || {
         sup.tick().await.unwrap();
         sup.task(&p, &t).unwrap().0.state == TaskState::Failed

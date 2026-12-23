@@ -36,7 +36,7 @@ while IFS= read -r line; do
   printf '%s\n' "$clean" >> "$dir/received"
   case "$clean" in
     /exit) exit 0 ;;
-    crash*) exit 3 ;;
+    crash*) echo "crashing on: $clean"; exit 3 ;;
     ask*) echo "needs-decision [key=k1]: which way?" >> "$QUARK_STATUS_FILE" ;;
     block*) echo "blocked: waiting on a token" >> "$QUARK_STATUS_FILE" ;;
     resume*) echo "working: back at it" >> "$QUARK_STATUS_FILE" ;;
