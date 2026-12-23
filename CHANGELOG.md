@@ -6,23 +6,13 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
-## Unreleased
+## 0.5.0-beta.3
 
 ### Added
 
 - A program office and its teams show together: teams sit under their office in the left list, the project header says
   which one you are in and switches between them, All projects frames them, and the office's Overview says which teams
   wait for which (quark#614).
-
-### Fixed
-
-- Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again
-  after it stopped part way also finishes the settings and dispatch rules (quark#614).
-
-## 0.5.0-beta.3
-
-### Added
-
 - Codex on Quark Cloud signs in with the person's ChatGPT plan (Codex's own device sign-in) or their OpenAI API key, and
   Claude Code with their Anthropic API key as well as a subscription token. The Quark Cluster's edge seals and
   refreshes them; runtimes hold only a placeholder (quark#636, quark#637, quark#645).
@@ -456,6 +446,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again
+  after it stopped part way also finishes the settings and dispatch rules (quark#614).
 - Messages to a coordinator arrive whole: a program office's message to a team, a team's status report and any other
   inbox message woke the coordinator with only its first line, so teams saw an empty message (quark#614).
 - "Plan a split" and "Plan it…" ask the coordinator for a plan the review screen can show and apply, so it no longer
