@@ -1323,7 +1323,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "send_to_team",
-            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It arrives as a note in that coordinator's inbox.",
+            description: "For a program office: send one of your teams' coordinators a message (see `group` for the teams). Use it to pass on a cross-team answer, a change of plan, or what another team needs from it. It wakes that coordinator at once, and an answer comes back as its status report. `group` shows which teams have not reported since your last message. When the user asks for a status again, message those teams again rather than waiting on the earlier message.",
             input_schema: object(
                 json!({"team": text("The team Project's id or name."), "text": text("The message.")}),
                 &["team", "text"],

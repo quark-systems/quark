@@ -13,6 +13,7 @@
 //!   acknowledging an inbound message needs the channels API, so it is
 //!   refused until that slice runs.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -719,7 +720,70 @@ fn planned_transfer(s: &quark_systems::TransferSpec) -> quark_coordinator::tools
 
 /// What `group` shows: the parent and the teams beside this Project, or
 /// the teams under it, with the parent's open decisions and library.
-fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
+/// The first line of a program office's message to a team ends with this.
+const FROM_OFFICE: &str = ", your program office:";
+
+/// How a program office's messages to `team` stand, from the two inboxes:
+/// when it last wrote to the team and whether a status report came since.
+/// `None` when neither has written.
+fn exchange(
+    team_id: &str,
+    team_inbox: &[quark_triggers::Inbound],
+    office_inbox: &[quark_triggers::Inbound],
+    now: OffsetDateTime,
+) -> Option<Exchange> {
+    let head = |m: &quark_triggers::Inbound| m.body.lines().next().unwrap_or("").to_string();
+    let asked = team_inbox
+        .iter()
+        .filter(|m| m.channel == quark_triggers::INBOX && head(m).ends_with(FROM_OFFICE))
+        .map(|m| m.at)
+        .max();
+    let id = format!("({team_id}):");
+    let told = office_inbox
+        .iter()
+        .filter(|m| m.channel == quark_triggers::INBOX)
+        .filter(|m| head(m).starts_with("Status from ") && head(m).ends_with(&id))
+        .map(|m| m.at)
+        .max();
+    let ago = |at: OffsetDateTime| {
+        let m = (now - at).whole_minutes().max(0);
+        match m {
+            0 => "just now".to_string(),
+            1..=59 => format!("{m}m ago"),
+            60..=1439 => format!("{}h ago", m / 60),
+            _ => format!("{}d ago", m / 1440),
+        }
+    };
+    let (text, unanswered) = match (asked, told) {
+        (None, None) => return None,
+        (Some(a), Some(t)) if t < a => (
+            format!(
+                "you messaged it {}, no status report since (last one {})",
+                ago(a),
+                ago(t)
+            ),
+            true,
+        ),
+        (Some(a), None) => (
+            format!("you messaged it {}, no status report since", ago(a)),
+            true,
+        ),
+        (_, Some(t)) => (format!("last status report {}", ago(t)), false),
+    };
+    Some(Exchange { text, unanswered })
+}
+
+struct Exchange {
+    text: String,
+    unanswered: bool,
+}
+
+/// `exchanges` is how each team's messages stand, by team id.
+fn group_text(
+    store: &Store,
+    pid: &str,
+    exchanges: &HashMap<String, Exchange>,
+) -> crate::store::Result<String> {
     let me = store.get_project(pid)?;
     let line = |p: &quark_systems::Project| match &p.goal {
         Some(g) if !g.trim().is_empty() => format!("- {} ({}): {}", p.name, p.id, g.trim()),
@@ -755,6 +819,7 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         ));
     }
     let mut teams = Vec::new();
+    let mut unanswered = false;
     for p in store.project_children(pid)? {
         if p.archived_at.is_some() {
             continue;
@@ -776,8 +841,15 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
         let open = store
             .list_project_decisions(Some(&p.id), Some(quark_systems::DecisionState::Open))?
             .len();
+        let messages = match exchanges.get(&p.id) {
+            Some(x) => {
+                unanswered |= x.unanswered;
+                format!("; {}", x.text)
+            }
+            None => String::new(),
+        };
         teams.push(format!(
-            "{} [{working} tasks under way, {open} open decisions]",
+            "{} [{working} tasks under way, {open} open decisions{messages}]",
             line(&p)
         ));
     }
@@ -786,6 +858,11 @@ fn group_text(store: &Store, pid: &str) -> crate::store::Result<String> {
             "This Project is the program office of (message one with send_to_team, give one work with handoff):\n{}\n",
             teams.join("\n")
         ));
+    }
+    if unanswered {
+        out.push_str(
+            "\nA message wakes a team's coordinator at once. One that has sent no report a few minutes later has most likely read it and moved on, so do not wait for it: send the message again if you still need the answer.\n",
+        );
     }
     if out.is_empty() {
         return Ok("This Project has no group: no parent and no teams under it.".into());
@@ -1539,7 +1616,20 @@ impl Hands for EngineHands {
             }
             ToolCall::Group {} => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                blocking(move || group_text(&store, &pid)).await
+                let mut exchanges = HashMap::new();
+                if let Some(channels) = &self.channels {
+                    let (s, p) = (store.clone(), pid.clone());
+                    let teams = blocking(move || s.project_children(p.as_str())).await?;
+                    let mine = channels.inbox(&ProjectId::new(pid.clone())).await;
+                    let now = OffsetDateTime::now_utc();
+                    for team in teams {
+                        let theirs = channels.inbox(&ProjectId::new(team.id.clone())).await;
+                        if let Some(x) = exchange(&team.id, &theirs, &mine, now) {
+                            exchanges.insert(team.id, x);
+                        }
+                    }
+                }
+                blocking(move || group_text(&store, pid.as_str(), &exchanges)).await
             }
             ToolCall::ReportStatus { text } => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
@@ -1619,7 +1709,7 @@ impl Hands for EngineHands {
                 })?;
                 let note = quark_triggers::Inbound::note(
                     me.name.clone(),
-                    format!("From {}, your program office:\n{}", me.name, text.trim()),
+                    format!("From {}{FROM_OFFICE}\n{}", me.name, text.trim()),
                 );
                 channels.receive(&ProjectId::new(team.id.clone()), note).await?;
                 Ok(format!("Sent to {}'s coordinator.", team.name))
@@ -2933,6 +3023,26 @@ mod tests {
         let inbox = channels.inbox(&team).await;
         assert_eq!(inbox.len(), 1);
         assert!(inbox[0].body.contains("From Tempo, your program office"));
+
+        // The office sees that nothing came back, until something does.
+        let group = hands.run(&office_p, &ToolCall::Group {}).await.unwrap();
+        assert!(
+            group.contains("you messaged it just now, no status report since (last one just now)")
+                && group.contains("send the message again"),
+            "{group}"
+        );
+        hands
+            .run(
+                &team,
+                &ToolCall::ReportStatus {
+                    text: "Took the gateway.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let group = hands.run(&office_p, &ToolCall::Group {}).await.unwrap();
+        assert!(group.contains("; last status report just now]"), "{group}");
+        assert!(!group.contains("send the message again"), "{group}");
     }
 
     #[tokio::test]
