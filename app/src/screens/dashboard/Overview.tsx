@@ -298,7 +298,7 @@ function Teams({ pid }: { pid: string }) {
           <li key={team.id} className="ov-row" data-testid="overview-team">
             <div className="ov-main">
               <div className="ov-line">
-                <a href={href({ name: "overview", project: team.id })}><ProjectLabel project={team.id} size="sm" /></a>
+                <a className="flex min-w-0" href={href({ name: "overview", project: team.id })}><ProjectLabel project={team.id} size="sm" /></a>
               </div>
               {team.goal && <div className="ov-note dim" title={team.goal}>{team.goal}</div>}
               <WaitsLine waits={waits[team.id]} project={team.id} />

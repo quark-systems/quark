@@ -91,7 +91,7 @@ test("long text stays inside its box: dispatch candidate editor", async ({ page 
 });
 
 // A program office and its team, both with long names: the left list, the header's menu, the cards and the Overview.
-for (const width of [1400, 1024]) for (const [name, hash, ready] of [["all projects", "#/", "home-office"], ["overview", "#/p/longtext/overview", "overview-waits"]]) {
+for (const width of [1400, 1024, 900]) for (const [name, hash, ready] of [["all projects", "#/", "home-office"], ["overview", "#/p/longtext/overview", "overview-waits"]]) {
   test(`long text stays inside its box at ${width}px: program office, ${name}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     const link = { project_id: "longteam", issue_id: "t-1", depends_on_project: "longtext", depends_on_issue: "lt-1", kind: "blocks", created_at: "2026-12-01T00:00:00Z" };
