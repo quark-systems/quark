@@ -27,6 +27,10 @@ use crate::store::StoreError;
 
 const DEFAULT_WAIT: u64 = 300;
 
+/// One move at a time: a move goes on when its caller leaves, so asking
+/// again must wait for it and then find the Project moved.
+static MOVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(OpenApi)]
 #[openapi(
     paths(move_project, unmove_project, return_project, get_move, split_plan),
@@ -169,6 +173,7 @@ pub async fn move_project(
 ) -> Result<Json<MoveReport>, ApiError> {
     let State(state) = state;
     let to = target_url(&input.to)?;
+    let _one = MOVING.lock().await;
     let project = {
         let id = id.clone();
         db(&state, move |s| s.get_project(&id)).await?
@@ -303,8 +308,8 @@ pub async fn move_project(
             "{to} refused the import ({status}): {why}"
         )));
     }
-    let import: ProjectImportReport = serde_json::from_str(&text)
-        .map_err(|e| bad_gateway(format!("{to} answered with no import report: {e}")))?;
+    let import: ProjectImportReport = super::long_answer::parse(&text)
+        .map_err(|why| bad_gateway(format!("{to} did not finish the import: {why}")))?;
     if !imported(&import, manifest.targets.len()) {
         return Ok(Json(MoveReport {
             import,
@@ -378,6 +383,7 @@ pub async fn unmove_project(
     Json(input): Json<UnmoveProject>,
 ) -> Result<Json<ProjectMove>, ApiError> {
     let State(state) = state;
+    let _one = MOVING.lock().await;
     let current = {
         let id = id.clone();
         db(&state, move |s| s.project_move(&id)).await?
@@ -459,6 +465,7 @@ pub async fn return_project(
     Json(input): Json<ReturnProject>,
 ) -> Result<Json<ReturnReport>, ApiError> {
     let State(state) = state;
+    let _one = MOVING.lock().await;
     let current = {
         let id = id.clone();
         db(&state, move |s| s.project_move(&id)).await?

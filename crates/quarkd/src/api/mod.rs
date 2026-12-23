@@ -23,6 +23,7 @@ mod harnesses;
 mod hosts;
 mod issue_hooks;
 mod lifecycle;
+mod long_answer;
 mod memory;
 mod memory_triage;
 mod merge_targets;

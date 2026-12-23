@@ -1119,15 +1119,16 @@ async fn import_project(
     let (status, body) = post(daemon, &path, &bytes)
         .await
         .map_err(|e| anyhow::anyhow!("reaching quarkd at {daemon}: {e}; is it running?"))?;
-    if !(200..300).contains(&status) {
-        let message = serde_json::from_slice::<serde_json::Value>(&body)
-            .ok()
-            .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
-            .unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
+    // An import that failed after its answer began says so in a 200.
+    let refused = serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v["error"]["message"].as_str().map(str::to_string));
+    if refused.is_some() || !(200..300).contains(&status) {
+        let message = refused.unwrap_or_else(|| String::from_utf8_lossy(&body).into_owned());
         anyhow::bail!("{message}");
     }
     if json {
-        println!("{}", String::from_utf8_lossy(&body));
+        println!("{}", String::from_utf8_lossy(&body).trim_start());
         return Ok(());
     }
     let report: ProjectImportReport = serde_json::from_slice(&body)?;

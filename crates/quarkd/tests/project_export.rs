@@ -1019,6 +1019,74 @@ async fn a_project_moves_and_the_move_can_be_undone() {
     assert_eq!(status, StatusCode::CONFLICT);
 }
 
+/// An import that stopped before a Project's settings leaves a note; the
+/// next one finishes them, and only then.
+#[tokio::test]
+async fn importing_again_finishes_the_settings() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let (status, body) = call(
+        &from.app,
+        "PATCH",
+        &format!("/v1/projects/{pid}"),
+        Some(json!({"icon": "rocket"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let uri = format!("/v1/projects/{pid}/export");
+    let (_, bundle) = raw(&from.app, "GET", &uri, None).await;
+    let to = harness();
+    let import = || post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bundle.clone());
+    let (status, body) = import().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let icon = || to.store.get_project(&pid).unwrap().icon;
+    assert_eq!(icon().as_deref(), Some("rocket"));
+    let note = to
+        .home
+        .path()
+        .join("projects")
+        .join(format!("{pid}.importing"));
+    assert!(!note.exists());
+
+    let clear = quark_systems::UpdateProject {
+        icon: Some("leaf".into()),
+        ..Default::default()
+    };
+    to.store.update_project(&pid, clear).unwrap();
+    import().await;
+    assert_eq!(icon().as_deref(), Some("leaf"), "settled: left alone");
+    std::fs::write(&note, "").unwrap();
+    import().await;
+    assert_eq!(icon().as_deref(), Some("rocket"));
+    assert!(!note.exists());
+}
+
+/// A target whose answer began before its import failed: the error is in a
+/// 200, and nothing here changes.
+#[tokio::test]
+async fn a_move_reads_an_error_after_a_long_answer() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let late = Router::new().fallback(|| async {
+        (
+            [("content-type", "application/json")],
+            r#"   {"error":{"code":"internal","message":"the disk is full"}}"#,
+        )
+    });
+    let url = serve(late).await;
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.ends_with("the disk is full"), "{message}");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+}
+
 #[tokio::test]
 async fn a_move_waits_for_running_workers() {
     let from = harness();
