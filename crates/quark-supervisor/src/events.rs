@@ -93,11 +93,12 @@ pub enum SupervisorEvent {
     Exited {
         generation: String,
         code: Option<i32>,
-        /// The worker's visible screen, captured before the ended session
-        /// was closed, when it could still be read. `recover_worker` compares it
-        /// with the previous generation's: the same screen twice in a row
-        /// means the worker is dying on the same start-up problem, not
-        /// making progress. Older events leave it out.
+        /// The worker's visible screen, captured (trimmed and capped)
+        /// before the ended session was closed, when it could still be
+        /// read. `recover_worker` compares it with the previous
+        /// generation's: the same screen twice in a row means the worker
+        /// is dying on the same start-up problem, not making progress.
+        /// Older events leave it out.
         #[serde(default)]
         screen: Option<String>,
     },

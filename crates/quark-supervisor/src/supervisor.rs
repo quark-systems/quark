@@ -58,6 +58,17 @@ fn lost_worktree(w: &Worker, code: Option<i32>) -> bool {
     w.assignment.host.is_some() && code == Some(crate::hosts::NO_WORKTREE)
 }
 
+/// How a generation ended, for [`Supervisor::recover_worker`]: its exit
+/// `code`, the screen it showed when it ended (`None` when the session
+/// was already gone and no screen could be read), and the previous
+/// generation's exit screen (`None` when there is none to compare
+/// against).
+struct ExitInfo {
+    code: Option<i32>,
+    screen: Option<String>,
+    previous_screen: Option<String>,
+}
+
 /// Tunables. [`Config::new`] has the defaults.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -2387,16 +2398,23 @@ impl Supervisor {
             }
             if !info.is_some_and(|i| i.alive) {
                 let code = info.and_then(|i| i.exit_code);
+                // The previous generation's screen, taken before recording
+                // this exit below overwrites it in the fleet. Passed to
+                // `recover_worker` explicitly so it does not have to rely
+                // on this pre-record snapshot of `w`.
+                let previous_screen = w.last_exit_screen.clone();
                 // Read the last screen before the session is closed: it is
                 // what a fast exit stopped on, and `recover_worker` compares
-                // it with the previous generation's.
+                // it with `previous_screen`. Trim and cap it here, so the
+                // event log and the fleet do not keep a full viewport.
                 let screen = match info {
                     Some(_) => self
                         .sessions
                         .snapshot(&g.session)
                         .await
                         .ok()
-                        .map(|snap| ready::viewport(&snap)),
+                        .map(|snap| truncate_screen(&ready::viewport(&snap)))
+                        .filter(|s| !s.is_empty()),
                     None => None,
                 };
                 if info.is_some() {
@@ -2422,8 +2440,18 @@ impl Supervisor {
                 .await?;
                 t.exited += 1;
                 if active {
-                    self.recover_worker(project, task, &w, code, screen, t)
-                        .await?;
+                    self.recover_worker(
+                        project,
+                        task,
+                        &w,
+                        ExitInfo {
+                            code,
+                            screen,
+                            previous_screen,
+                        },
+                        t,
+                    )
+                    .await?;
                 } else if lost_worktree(&w, code) {
                     self.park_lost(project, task, &g).await?;
                 }
@@ -2459,8 +2487,20 @@ impl Supervisor {
             // Ended earlier and not yet replaced (a crash between noticing
             // and relaunching). The session is already gone, so there is no
             // screen left to compare; the fast-exit check still applies.
-            self.recover_worker(project, task, &w, g.exited.flatten(), None, t)
-                .await?;
+            // `w.last_exit_screen` is this generation's own screen here,
+            // not the previous generation's, so pass no previous screen.
+            self.recover_worker(
+                project,
+                task,
+                &w,
+                ExitInfo {
+                    code: g.exited.flatten(),
+                    screen: None,
+                    previous_screen: None,
+                },
+                t,
+            )
+            .await?;
         } else if !w.is_released() && lost_worktree(&w, g.exited.flatten()) {
             self.park_lost(project, task, &g).await?;
         }
@@ -2472,11 +2512,10 @@ impl Supervisor {
         project: &ProjectId,
         task: &TaskId,
         w: &Worker,
-        code: Option<i32>,
-        screen: Option<String>,
+        exit: ExitInfo,
         t: &mut Tick,
     ) -> Result<()> {
-        let how = match code {
+        let how = match exit.code {
             Some(crate::hosts::NO_WORKTREE) if w.assignment.host.is_some() => {
                 "could not start: its worktree was missing on the worker host".to_string()
             }
@@ -2493,13 +2532,13 @@ impl Supervisor {
         // person or the coordinator sees.
         if let Some(reason) = early_exit_reason(
             &how,
-            code,
-            code == Some(crate::hosts::NO_WORKTREE) && w.assignment.host.is_some(),
+            exit.code,
+            exit.code == Some(crate::hosts::NO_WORKTREE) && w.assignment.host.is_some(),
             w.current.as_ref().and_then(|g| g.started_at),
             SystemTime::now(),
             self.config.fast_exit_after,
-            screen.as_deref(),
-            w.last_exit_screen.as_deref(),
+            exit.screen.as_deref(),
+            exit.previous_screen.as_deref(),
         ) {
             tracing::warn!(%project, %task, %reason, "a worker kept exiting before it got going; failing the task instead of recovering it");
             return self
@@ -3228,11 +3267,15 @@ fn early_exit_reason(
     }
     let mut reason = format!("the worker's session {how}");
     if let Some(elapsed) = elapsed {
-        reason.push_str(&format!(
-            " after {}s, within {}s of its launch",
-            elapsed.as_secs(),
-            fast_exit_after.as_secs()
-        ));
+        reason.push_str(&format!(" after {}s", elapsed.as_secs()));
+        // Only a fast exit is within the window; a same-screen failure
+        // can be slow, and must not claim otherwise.
+        if fast {
+            reason.push_str(&format!(
+                ", within {}s of its launch",
+                fast_exit_after.as_secs()
+            ));
+        }
     }
     if same_screen {
         reason.push_str(" on the same screen as the previous generation");
@@ -3245,8 +3288,11 @@ fn early_exit_reason(
     Some(reason)
 }
 
-/// A screen in a failure reason: trimmed, and cut short on a character
-/// boundary so a tall terminal does not bury the reason in it.
+/// A captured exit screen, for the event log, the fleet and a failure
+/// reason: trimmed, and cut short on a character boundary so a tall
+/// terminal does not bury the reason in it. Applied when the screen is
+/// captured, so a stored screen is already bounded; applying it again
+/// to an already-truncated screen is a no-op.
 fn truncate_screen(screen: &str) -> String {
     const MAX: usize = 2000;
     let screen = screen.trim();
@@ -3399,6 +3445,20 @@ mod tests {
             reason.contains("on the same screen as the previous generation"),
             "{reason}"
         );
+        // Slow, so the reason must not claim it was within the window.
+        assert!(reason.contains("after 60s"), "{reason}");
+        assert!(!reason.contains("within 10s"), "{reason}");
+    }
+
+    #[test]
+    fn truncate_screen_trims_and_caps_on_a_character_boundary() {
+        assert_eq!(truncate_screen("  ready\n\n"), "ready");
+        let long = "é".repeat(1500); // 3000 bytes
+        let capped = truncate_screen(&long);
+        assert_eq!(capped.len(), 2000 + "…".len());
+        assert!(capped.ends_with('…'), "{capped:?}");
+        // Re-applying it to a stored screen is a no-op.
+        assert_eq!(truncate_screen(&capped), capped);
     }
 
     #[test]
