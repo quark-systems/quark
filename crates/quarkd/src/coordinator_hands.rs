@@ -13,7 +13,7 @@
 //!   acknowledging an inbound message needs the channels API, so it is
 //!   refused until that slice runs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -723,28 +723,23 @@ fn planned_transfer(s: &quark_systems::TransferSpec) -> quark_coordinator::tools
 /// The first line of a program office's message to a team ends with this.
 const FROM_OFFICE: &str = ", your program office:";
 
-/// How a program office's messages to `team` stand, from the two inboxes:
-/// when it last wrote to the team and whether a status report came since.
-/// `None` when neither has written.
+/// How a program office's messages to a team stand, from the headings each
+/// has received: when the office last wrote to the team and whether a status
+/// report came since. `None` when neither has written.
 fn exchange(
     team_id: &str,
-    team_inbox: &[quark_triggers::Inbound],
-    office_inbox: &[quark_triggers::Inbound],
+    team_got: &BTreeMap<String, OffsetDateTime>,
+    office_got: &BTreeMap<String, OffsetDateTime>,
     now: OffsetDateTime,
 ) -> Option<Exchange> {
-    let head = |m: &quark_triggers::Inbound| m.body.lines().next().unwrap_or("").to_string();
-    let asked = team_inbox
-        .iter()
-        .filter(|m| m.channel == quark_triggers::INBOX && head(m).ends_with(FROM_OFFICE))
-        .map(|m| m.at)
-        .max();
-    let id = format!("({team_id}):");
-    let told = office_inbox
-        .iter()
-        .filter(|m| m.channel == quark_triggers::INBOX)
-        .filter(|m| head(m).starts_with("Status from ") && head(m).ends_with(&id))
-        .map(|m| m.at)
-        .max();
+    let last = |got: &BTreeMap<String, OffsetDateTime>, start: &str, end: &str| {
+        got.iter()
+            .filter(|(head, _)| head.starts_with(start) && head.ends_with(end))
+            .map(|(_, at)| *at)
+            .max()
+    };
+    let asked = last(team_got, "From ", FROM_OFFICE);
+    let told = last(office_got, "Status from ", &format!("({team_id}):"));
     let ago = |at: OffsetDateTime| {
         let m = (now - at).whole_minutes().max(0);
         match m {
@@ -1620,10 +1615,10 @@ impl Hands for EngineHands {
                 if let Some(channels) = &self.channels {
                     let (s, p) = (store.clone(), pid.clone());
                     let teams = blocking(move || s.project_children(p.as_str())).await?;
-                    let mine = channels.inbox(&ProjectId::new(pid.clone())).await;
+                    let mine = channels.headed(&ProjectId::new(pid.clone())).await;
                     let now = OffsetDateTime::now_utc();
                     for team in teams {
-                        let theirs = channels.inbox(&ProjectId::new(team.id.clone())).await;
+                        let theirs = channels.headed(&ProjectId::new(team.id.clone())).await;
                         if let Some(x) = exchange(&team.id, &theirs, &mine, now) {
                             exchanges.insert(team.id, x);
                         }
@@ -3043,6 +3038,20 @@ mod tests {
         let group = hands.run(&office_p, &ToolCall::Group {}).await.unwrap();
         assert!(group.contains("; last status report just now]"), "{group}");
         assert!(!group.contains("send the message again"), "{group}");
+
+        // Handling the notes changes nothing.
+        for project in [&office_p, &team] {
+            for m in channels.inbox(project).await {
+                channels
+                    .ack(project, &m.channel, &m.id, "user")
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            hands.run(&office_p, &ToolCall::Group {}).await.unwrap(),
+            group
+        );
     }
 
     #[tokio::test]

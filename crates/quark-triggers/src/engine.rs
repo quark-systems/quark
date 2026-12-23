@@ -279,6 +279,15 @@ impl Engine {
         st.inboxes.is_pending(project, channel, id) || st.inboxes.was_acked(project, channel, id)
     }
 
+    /// When the last inbox note under each heading (a first line that ends
+    /// with `:`) arrived in `project`, handled or not.
+    pub async fn headed(
+        &self,
+        project: &ProjectId,
+    ) -> std::collections::BTreeMap<String, OffsetDateTime> {
+        self.state.lock().await.inboxes.headed(project)
+    }
+
     pub async fn inbox(&self, project: &ProjectId) -> Vec<Inbound> {
         self.state.lock().await.inboxes.pending(project)
     }
