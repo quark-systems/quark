@@ -28,6 +28,10 @@ use quark_supervisor::{Assignment, Config, SpawnRequest, Supervisor};
 const AGENT: &str = r#"#!/bin/sh
 dir=$(dirname "$QUARK_STATUS_FILE")
 echo "args: $*" >> "$dir/received"
+# Do not echo typed input onto the screen: the brief a spawn types and
+# the note a recovery types would otherwise make two exits on the same
+# agent state show different screens.
+stty -echo 2>/dev/null || true
 echo "fake agent ready"
 esc=$(printf '\033')
 while IFS= read -r line; do
