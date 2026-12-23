@@ -115,8 +115,12 @@ pub async fn link(
         .ok_or_else(|| IssueError::Failed("the link was not kept".into()))
 }
 
+/// One [`hold`] at a time: a split's own [`reconcile`] and the one on a
+/// timer would otherwise both find a link without a gate and make one.
+static HOLDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Holds `key`'s issue with a gate named after its blocker, when its
-/// Project keeps its issues in Beads.
+/// Project keeps its issues in Beads and no gate holds it yet.
 async fn hold(
     issues: &Issues,
     store: &Store,
@@ -124,6 +128,13 @@ async fn hold(
     blocker: &Project,
     blocker_title: &str,
 ) -> Result<(), IssueError> {
+    let _one = HOLDING.lock().await;
+    let link = store
+        .get_project_link(key)
+        .map_err(|e| IssueError::Failed(e.to_string()))?;
+    if link.is_none_or(|l| l.gate_id.is_some()) {
+        return Ok(());
+    }
     let blocker_issue = &key.depends_on_issue;
     let title = format!(
         "Waits for {}: {blocker_issue} {}",
@@ -145,6 +156,32 @@ async fn hold(
     Ok(())
 }
 
+/// Resolves the gate of `link`, and any other that holds its issue for the
+/// same blocker: Quark once made two for some links.
+async fn release(issues: &Issues, link: &ProjectLink, gate: &str) -> Result<(), IssueError> {
+    let provider = issues.provider(&link.project_id);
+    issues.resolve_gate(&link.project_id, gate).await?;
+    let list = provider.list().await?;
+    let held_by = list
+        .iter()
+        .find(|i| i.id == link.issue_id)
+        .map(|i| i.blocked_by.as_slice())
+        .unwrap_or_default();
+    // The blocker's Project may have another name by now.
+    let named = format!(": {} ", link.depends_on_issue);
+    for twin in list.iter().filter(|i| {
+        i.issue_type == "gate"
+            && i.status != "closed"
+            && i.id != gate
+            && held_by.contains(&i.id)
+            && i.title.starts_with("Waits for ")
+            && format!("{} ", i.title).contains(&named)
+    }) {
+        issues.resolve_gate(&link.project_id, &twin.id).await?;
+    }
+    Ok(())
+}
+
 /// Forgets the link from `issue` in `waiting` to `blocker_issue` in
 /// `blocker`, resolving its gate if it still holds the issue. Returns
 /// whether there was one.
@@ -154,7 +191,7 @@ pub async fn unlink(issues: &Issues, store: &Store, key: &LinkKey) -> Result<boo
         return Ok(false);
     };
     if let (Some(gate), None) = (&link.gate_id, &link.resolved_at) {
-        issues.resolve_gate(&link.project_id, gate).await?;
+        release(issues, &link, gate).await?;
     }
     store.remove_project_link(key).map_err(failed)
 }
@@ -238,7 +275,7 @@ pub async fn reconcile(
             continue;
         }
         if let Some(gate) = &link.gate_id {
-            if let Err(e) = issues.resolve_gate(&waiting.id, gate).await {
+            if let Err(e) = release(issues, &link, gate).await {
                 tracing::warn!(project = %waiting.id, gate = %gate, error = %e, "cross-project gate not resolved; trying again");
                 continue;
             }

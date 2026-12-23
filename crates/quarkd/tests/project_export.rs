@@ -1594,7 +1594,35 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
         0
     );
 
-    // Engine closes it: the link resolves and the issue is ready again.
+    // A link that came with a split is held once, however many look at it.
+    let after = file(lake.clone(), "Read through the new engine").await;
+    h.store
+        .add_project_link(&lake, &after, &engine, &blocker, "blocks")
+        .unwrap();
+    tokio::join!(
+        quarkd::cross_links::reconcile(&issues, &h.store, None),
+        quarkd::cross_links::reconcile(&issues, &h.store, None),
+    );
+    let gates = || {
+        let (app, uri) = (h.app.clone(), format!("/v1/projects/{lake}/issues"));
+        async move {
+            let (_, list) = call(&app, "GET", &uri, None).await;
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|i| i["issue_type"] == "gate" && i["status"] != "closed")
+                .map(|i| i["title"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(gates().await.len(), 2, "{:?}", gates().await);
+    assert!(!ready(lake.clone()).await.contains(&after));
+    // Quark once made two for a link; the other goes with the first.
+    let twin = format!("--title={}", gates().await[0]);
+    bd_in(&h, &lake, &["gate", "create", "--blocks", &after, &twin]);
+    assert_eq!(gates().await.len(), 3);
+
+    // Engine closes it: the links resolve and the issues are ready again.
     let (status, _) = call(
         &h.app,
         "PATCH",
@@ -1605,11 +1633,22 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         quarkd::cross_links::reconcile(&issues, &h.store, None).await,
-        1
+        2
     );
+    assert!(gates().await.is_empty(), "{:?}", gates().await);
     assert!(ready(lake.clone()).await.contains(&waiting));
+    assert!(ready(lake.clone()).await.contains(&after));
     let (_, links) = call(&h.app, "GET", &format!("/v1/projects/{lake}/links"), None).await;
     assert!(links[0]["resolved_at"].is_string(), "{links}");
+
+    h.store
+        .remove_project_link(&quarkd::store::LinkKey {
+            project_id: lake.clone(),
+            issue_id: after,
+            depends_on_project: engine.clone(),
+            depends_on_issue: blocker.clone(),
+        })
+        .unwrap();
 
     // A closed blocker cannot be linked, and a link can be removed.
     let (status, _) = call(
@@ -2174,6 +2213,84 @@ async fn a_split_that_stops_part_way_goes_on() {
     let (_, moved) = call(&h.app, "GET", &there, None).await;
     assert_eq!(moved["status"], "open", "{moved}");
     assert_eq!(h.store.issue_leaving(&pid, &issue).unwrap(), None);
+}
+
+/// The issue above can go while a child stays, or goes to another team.
+#[tokio::test]
+async fn a_split_can_part_an_issue_from_its_children() {
+    if !installed() {
+        eprintln!("skipping: bd or dolt is not installed");
+        return;
+    }
+    let h = harness();
+    let pid = ready_project(&h).await;
+    beads_ready(&h, &pid).await;
+    let run = |args: &[&str]| bd_in(&h, &pid, args);
+    let make = |title: &str, more: &[&str]| {
+        let mut args = vec!["create", title, "--silent", "--no-inherit-labels"];
+        args.extend(more);
+        run(&args)
+    };
+    let top = make("Lake", &["--type", "epic", "-l", "lake"]);
+    let epic = make(
+        "Writes",
+        &["--type", "epic", "-l", "lake", "--parent", &top],
+    );
+    let goes = make("Append", &["-l", "lake", "--parent", &epic]);
+    let stays = make("Agree the format", &["--parent", &epic]);
+    let other = make("Read it back", &["-l", "engine", "--parent", &epic]);
+
+    let plan = format!("/v1/projects/{pid}/split");
+    let spec = json!({"targets": [
+        {"name": "Lake", "labels": ["lake"]}, {"name": "Engine", "labels": ["engine"]}
+    ]});
+    let (status, body) = call(&h.app, "PUT", &plan, Some(json!({"spec": spec}))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, preview) = call(&h.app, "GET", &format!("{plan}/preview"), None).await;
+    let said = preview["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["code"] == "family_apart")
+        .unwrap_or_else(|| panic!("{preview}"));
+    assert_eq!(said["level"], "warn");
+    let said = said["message"].as_str().unwrap();
+    assert!(said.starts_with("2 issues are parted"), "{said}");
+    assert!(
+        said.contains(&format!("{stays} \u{201c}Agree the format\u{201d} stays")),
+        "{said}"
+    );
+    assert!(said.contains("goes to Engine"), "{said}");
+
+    let body = json!({"revision": 1, "wait_secs": 120});
+    let split = format!("/v1/projects/{pid}:split");
+    let (status, r) = call(&h.app, "POST", &split, Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    assert_eq!(r["split"]["state"], "applied", "{r}");
+    let here = board(&h, &pid).await;
+    for i in [&top, &epic, &goes, &other] {
+        assert_eq!(here[i].0, "closed", "{i}");
+    }
+    assert_eq!(here[&stays], ("open".into(), true));
+    let team = |n: usize| r["split"]["teams"][n]["project_id"].as_str().unwrap();
+    let lake = board(&h, team(0)).await;
+    for i in [&top, &epic, &goes] {
+        assert_eq!(lake[i].0, "open", "{i}");
+    }
+    assert_eq!(board(&h, team(1)).await[&other], ("open".into(), true));
+
+    let (status, r) = call(
+        &h.app,
+        "POST",
+        &format!("/v1/projects/{pid}:unsplit"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{r}");
+    let back = board(&h, &pid).await;
+    for i in [&top, &epic, &goes, &stays, &other] {
+        assert_eq!(back[i].0, "open", "{i}");
+    }
 }
 
 /// Runs `bd` in the Beads database of Project `p`.

@@ -581,9 +581,10 @@ async fn give_up(
     Ok(())
 }
 
-/// Closes `issues` (id and reason) of Project `id`, children before the
-/// epics above them, which Beads keeps open: goes round until a pass closes
-/// nothing.
+/// Closes `issues` (id and reason) of Project `id`, which live in another
+/// Project now. Children close before the issues above them, which Beads
+/// keeps open for them: goes round until a pass closes nothing. What is
+/// left has a child that did not go along, and is closed all the same.
 pub(super) async fn close_all(
     state: &AppState,
     id: &str,
@@ -603,7 +604,14 @@ pub(super) async fn close_all(
             }
         }
         if let (true, Some(e)) = (again.len() == n, why) {
-            return Err(e.into());
+            tracing::info!(project = %id, issues = again.len(), error = %e, "closing moved issues whose children stay open here");
+            for (issue, reason) in again {
+                state
+                    .beads
+                    .close_moved(&state.store, &state.layout.home, id, &issue, &reason)
+                    .await?;
+            }
+            return Ok(());
         }
         left = again;
     }

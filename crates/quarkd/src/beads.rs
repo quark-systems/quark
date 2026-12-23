@@ -993,6 +993,24 @@ impl Beads {
         Ok(())
     }
 
+    /// Closes an issue that now lives in another Project, whatever Beads
+    /// would keep it open for here, such as a child that did not go with it.
+    pub async fn close_moved(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        id: &str,
+        reason: &str,
+    ) -> Result<(), BeadsError> {
+        valid_id(id)?;
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["close", id, "--force", "--reason", reason], &[])
+            .await?;
+        changed(store, project_id, Some(id.to_string()), "close");
+        Ok(())
+    }
+
     /// Applies `patch` to the issue: fields first, then a comment, then
     /// closing. `actor` is who the change is recorded as.
     pub async fn update_issue(

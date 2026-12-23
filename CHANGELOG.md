@@ -12,6 +12,10 @@ page lists every merged pull request.
 
 - "Plan a split" and "Plan it…" ask the coordinator for a plan the review screen can show and apply, so it no longer
   settles for a document of its own. A long split plan can come from a file in its workspace (quark#614).
+- A split or a hand-over no longer stops on an issue whose child stays behind, and a split plan says which issues it parts
+  from the issue above them (quark#614).
+- An issue that waits for one in another project is held once: a split could hold it twice, and only one hold cleared
+  (quark#614).
 
 ## 0.5.0-beta.3
 
