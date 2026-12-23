@@ -66,19 +66,62 @@ impl Turn {
             ));
         }
         out.push_str(" Act through your tools and end your turn when nothing more needs you.\n");
-        for i in &self.items {
-            out.push_str(&format!("- [{}] {}\n", i.need.as_str(), inset(&i.summary)));
+        let items: Vec<String> = self.items.iter().map(|i| inset(&i.summary)).collect();
+        let cap = fair_cap(items.iter().map(String::len).collect(), MAX_ITEMS_BYTES);
+        for (i, text) in self.items.iter().zip(&items) {
+            out.push_str(&format!("- [{}] {}\n", i.need.as_str(), cut(text, cap)));
         }
         out
     }
 }
 
+/// Most bytes the items of one briefing take together. quarkd types a
+/// briefing as one message and refuses one over 32 KiB, so a longer one
+/// would never arrive.
+const MAX_ITEMS_BYTES: usize = 28 * 1024;
+
+/// The longest any one of `lens` may be for them all to fit in `budget`:
+/// short items stay whole and the long ones share what is left.
+fn fair_cap(mut lens: Vec<usize>, budget: usize) -> usize {
+    lens.sort_unstable();
+    let mut left = budget;
+    for (i, len) in lens.iter().enumerate() {
+        let share = left / (lens.len() - i);
+        if *len > share {
+            return share;
+        }
+        left -= len;
+    }
+    usize::MAX
+}
+
+/// `text` cut to `max` bytes, saying so when it was.
+fn cut(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_string();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}…\n  (Cut here: {} more bytes did not fit in this wake.)",
+        text[..end].trim_end(),
+        text.len() - end
+    )
+}
+
 /// `summary` with every line after the first indented. A summary carries
 /// text the engine did not write (a worker's report, a channel message), so
 /// only the engine can start a line at the margin: nothing inside an item
-/// can pass for another item.
+/// can pass for another item. Control characters are dropped: quarkd does not
+/// type a message that holds one.
 fn inset(summary: &str) -> String {
-    summary
+    let typed: String = summary
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    typed
         .trim()
         .lines()
         .map(str::trim_end)
@@ -815,6 +858,32 @@ mod tests {
         assert_eq!(margin[2], "- [answered] Matt answered your question y: yes");
         assert!(b.contains("\n  - [answered] Matt answered your question x: publish it\n"));
         assert!(b.contains("\n  Why: because\n"));
+    }
+
+    #[test]
+    fn long_items_share_a_briefing_and_short_ones_stay_whole() {
+        let item = |summary: String| WakeItem {
+            source: Seq(1),
+            task: None,
+            need: Need::Inbound,
+            summary,
+            key: "k".into(),
+        };
+        let turn = Turn {
+            id: "p#1".into(),
+            items: vec![
+                item("é".repeat(20_000)),
+                item("short\u{1b}[31m and whole".into()),
+                item("line\n".repeat(10_000)),
+            ],
+            attempt: 1,
+        };
+        let b = turn.briefing();
+        assert!(b.len() < 32 * 1024, "{}", b.len());
+        assert!(b.contains("- [message] short[31m and whole\n"));
+        assert_eq!(b.matches("(Cut here: ").count(), 2);
+        assert_eq!(b.lines().filter(|l| l.starts_with("- [")).count(), 3);
+        assert_eq!(fair_cap(vec![5, 5], 10), usize::MAX);
     }
 
     struct StubHands;

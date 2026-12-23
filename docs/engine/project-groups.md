@@ -152,6 +152,10 @@ split's is. The Projects need not be in one group.
   and open decisions. `send_to_team` leaves a note in a team coordinator's
   inbox. `handoff` files an issue in the team's tracker, recorded as the
   office coordinator's, and tells the team's coordinator.
+- A note wakes the coordinator with its whole text. Only when the items of
+  one wake are too long to type together are the longest cut, and the wake
+  says so.
+
 ## Briefs
 
 - A coordinator's prompt has a "Your group" layer, written by quarkd to

@@ -450,6 +450,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Messages to a coordinator arrive whole: a program office's message to a team, a team's status report and any other
+  inbox message woke the coordinator with only its first line, so teams saw an empty message (quark#614).
 - "Plan a split" and "Plan it…" ask the coordinator for a plan the review screen can show and apply, so it no longer
   settles for a document of its own. A long split plan can come from a file in its workspace (quark#614).
 - A split or a hand-over no longer stops on an issue whose child stays behind, and a split plan says which issues it parts
