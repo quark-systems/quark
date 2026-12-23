@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { Project } from "./api";
-import { groupOf, officeChoices, officeOf, teamsOf } from "./projectGroups";
+import type { Project, ProjectLink } from "./api";
+import { groupOf, officeChoices, officeOf, teamsOf, waitsOf } from "./projectGroups";
 
 const p = (id: string, name: string, extra: Partial<Project> = {}) => ({ id, name, ...extra }) as Project;
 
@@ -37,5 +37,15 @@ describe("project groups", () => {
     }
     expect(groupOf(projects, "solo")).toBeNull();
     expect(groupOf(projects, "missing")).toBeNull();
+  });
+});
+
+describe("waitsOf", () => {
+  const l = (project_id: string, issue_id: string, depends_on_project: string, depends_on_issue: string, resolved_at?: string) =>
+    ({ project_id, issue_id, depends_on_project, depends_on_issue, kind: "blocks", created_at: "", resolved_at }) as ProjectLink;
+
+  it("counts waiting issues once each per project, both ways, and leaves out settled links", () => {
+    const w = waitsOf([l("a", "1", "b", "x"), l("a", "1", "b", "y"), l("a", "2", "b", "x"), l("a", "3", "c", "z"), l("a", "4", "c", "z", "2026-12-01"), l("d", "9", "a", "1")], "a");
+    expect(w).toEqual({ on: [{ project: "b", issues: 2 }, { project: "c", issues: 1 }], by: [{ project: "d", issues: 1 }] });
   });
 });

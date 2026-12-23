@@ -4,7 +4,7 @@
 // collection fall into a trailing "Ungrouped" section. Whether the list is grouped at all is a
 // preference the daemon keeps (see ./grouping).
 import type { Collection } from "../api";
-import type { ProjectGroup } from "./groups";
+import { topLevel, type ProjectGroup } from "./groups";
 
 /** A heading in the left list with the projects under it. `id` is null for the trailing
  *  "Ungrouped" section, which has no collection behind it. */
@@ -25,7 +25,7 @@ export const UNGROUPED = "Ungrouped";
 
 /** The left list's sections: every collection in its order, each holding its projects in the
  *  order the collection lists them, then Ungrouped for whatever is in no collection. A project
- *  in several collections appears under each of them. An empty collection keeps its heading, so
+ *  in several collections appears under each of them, and a program office brings its teams. An empty collection keeps its heading, so
  *  a new one is visible before anything is put in it. */
 export function collectionSections(collections: Collection[], groups: ProjectGroup[]): CollectionSection[] {
   const byId = new Map(groups.map((g) => [g.project.id, g]));
@@ -39,10 +39,12 @@ export function collectionSections(collections: Collection[], groups: ProjectGro
       if (!g) continue;
       inside.push(g);
       placed.add(id);
+      // An office brings its teams with it.
+      for (const t of g.teams) placed.add(t.project.id);
     }
-    return { id: c.id, name: c.name, groups: inside, members: c.projects, collapsed: c.collapsed };
+    return { id: c.id, name: c.name, groups: topLevel(inside), members: c.projects, collapsed: c.collapsed };
   });
-  const rest = groups.filter((g) => !placed.has(g.project.id));
+  const rest = topLevel(groups.filter((g) => !placed.has(g.project.id)));
   if (rest.length > 0) sections.push({ id: null, name: UNGROUPED, groups: rest, members: [], collapsed: false });
   return sections;
 }

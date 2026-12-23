@@ -1,11 +1,13 @@
 // The project's header: its name, the tabs (Agents, Overview, Work, Issues, Pull requests, Decisions,
 // Memory, Library, Metrics) and Settings. Every project screen sits under it.
 import React, { useMemo } from "react";
-import { href, Route } from "../nav";
+import { go, href, Route } from "../nav";
 import { useStore } from "../store";
 import { useLabels } from "../persona";
-import { CountBadge, ProjectLabel } from "../ui";
+import { CountBadge, Icon, Menu, ProjectLabel, ProjectMark, type MenuAction } from "../ui";
+import { groupOf } from "../projectGroups";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
+import { useShowHidden } from "./reveal";
 import { OpenInEditor } from "./OpenInEditor";
 
 export { buildEditorUrl } from "./OpenInEditor";
@@ -47,7 +49,7 @@ export function ProjectHeader({ project: pid, current }: { project: string; curr
   return (
     <header className="project-header" data-testid="project-header">
       <div className="ph-name">
-        <ProjectLabel project={pid} size="lg" nameClassName="ph-title" testid="project-title" />
+        <GroupSwitcher project={pid} current={current} />
         {project.status && project.status !== "ready" && (
           <span className={"pill " + (project.status === "failed" ? "red" : "yellow")} data-testid="project-status">{project.status}</span>
         )}
@@ -69,6 +71,43 @@ export function ProjectHeader({ project: pid, current }: { project: string; curr
         Settings
       </a>
     </header>
+  );
+}
+
+/** The project's name. In a program office or a team it says which, and opens a menu of the office
+ *  and its teams that keeps the tab you are on. */
+function GroupSwitcher({ project: pid, current }: { project: string; current: ProjectTab }) {
+  const projects = useStore((s) => s.projects);
+  const decisions = useStore((s) => s.decisions);
+  const showHidden = useShowHidden();
+  const group = useMemo(() => groupOf(projects, pid), [projects, pid]);
+  const title = <ProjectLabel project={pid} size="lg" nameClassName="ph-title" testid="project-title" />;
+  if (!group) return title;
+  const { office } = group;
+  // A hidden project stays out of the menu as it does out of the lists, unless it is the one open.
+  const shown = (p: { id: string; hidden?: boolean | null }) => !p.hidden || showHidden || p.id === pid;
+  const teams = group.teams.filter(shown);
+  const isOffice = office.id === pid;
+  const to = (id: string): MenuAction => {
+    const open = Object.values(decisions).filter((d) => d.project_id === id && d.state === "open").length;
+    return {
+      label: projects[id].name, icon: <ProjectMark project={id} />, current: id === pid, testid: `group-switch-${id}`,
+      detail: open ? `${open} to decide` : undefined,
+      onSelect: () => go(current === "settings" ? { name: "settings", project: id } : tabRoute(current, id)),
+    };
+  };
+  return (
+    <Menu label={`${office.name} and its teams`} width={300} groups={[
+      ...(shown(office) ? [{ label: "Program office", actions: [to(office.id)] }] : []),
+      ...(teams.length ? [{ label: "Teams", actions: teams.map((t) => to(t.id)) }] : []),
+    ]} trigger={
+      <button type="button" className="ph-group" data-testid="group-switch">
+        <span className="ph-group-role" data-testid="group-role">
+          {isOffice ? `Program office · ${group.teams.length} team${group.teams.length === 1 ? "" : "s"}` : `Team of ${office.name}`}
+        </span>
+        <span className="ph-group-name">{title}<Icon name="chevron-down" size={14} /></span>
+      </button>
+    } />
   );
 }
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hiddenIds, leftListGroups, unlistedIds, visibleProjects } from "./groups";
+import { hiddenIds, leftListGroups, topLevel, unlistedIds, visibleProjects } from "./groups";
 
 const p = (id: string, name: string) => ({ id, name, created_at: "", updated_at: "" });
 const t = (id: string, project_id: string, state: any, updated_at = "2026-10-08T00:00:00Z", state_note?: string) =>
@@ -36,6 +36,12 @@ describe("leftListGroups", () => {
     expect(g[0].workers.map((w) => w.id)).toEqual(["r1", "c1", "f1"]);
     expect(g[0].coordSub).toBe("1 worker");
     expect(g[1].coordSub).toBe("Nothing waiting");
+  });
+  it("puts an office's teams under it, and keeps a team whose office is not listed on its own", () => {
+    const team = { ...p("t", "Engine"), parent_id: "o" };
+    const all = leftListGroups({ o: p("o", "Tempo"), t: team, z: p("z", "Selah") }, {}, {});
+    expect(topLevel(all).map((x) => [x.project.id, x.teams.map((y) => y.project.id)])).toEqual([["z", []], ["o", ["t"]]]);
+    expect(topLevel(leftListGroups({ t: team }, {}, {})).map((x) => x.project.id)).toEqual(["t"]);
   });
   it("leaves archived projects out", () => {
     const g = leftListGroups({ a: p("a", "A"), b: { ...p("b", "B"), archived_at: "2026-10-18T00:00:00Z" } }, { t1: t("t1", "b", "running") }, {});

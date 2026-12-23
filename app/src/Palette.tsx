@@ -12,6 +12,7 @@ import { setThemePreference, themePreference, ThemePreference } from "./theme";
 import { BeadText } from "./ui/BeadText";
 import { useShowHidden } from "./shell/reveal";
 import { ProjectLabel, projectName } from "./ui";
+import { officeOf, teamsOf } from "./projectGroups";
 
 export function Palette({ onClose }: { onClose: () => void }) {
   const caps = useCapabilities();
@@ -93,8 +94,8 @@ export function Palette({ onClose }: { onClose: () => void }) {
             )}
             <Command.Group heading="Projects">
               {listed.map((p) => (
-                <Command.Item key={p.id} value={`project ${p.name} ${p.id}`} onSelect={() => pick(() => go({ name: "project", id: p.id }))}>
-                  <ProjectLabel project={p.id} /><span className="sub">{p.goal ?? ""}</span>
+                <Command.Item key={p.id} value={`project ${p.name} ${officeOf(projects, p.id)?.name ?? ""} ${p.id}`} onSelect={() => pick(() => go({ name: "project", id: p.id }))}>
+                  <ProjectLabel project={p.id} /><span className="sub">{officeOf(projects, p.id) ? `Team of ${officeOf(projects, p.id)!.name}` : teamsOf(projects, p.id).length ? "Program office" : p.goal ?? ""}</span>
                 </Command.Item>
               ))}
             </Command.Group>

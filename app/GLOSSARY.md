@@ -10,7 +10,7 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **All projects**: the app's home: what needs you across every project, open PRs, and one card per project.
   _Avoid_: dashboard, home screen, projects list.
-- **Left list**: the column on the left: projects, each with its coordinator pinned on top and its workers under it, then Accounts and Hosts in its footer. The app menu (a gear) sits in its head.
+- **Left list**: the column on the left: projects, each a row that opens its coordinator, with a program office's teams under it (they fold away), then Accounts and Hosts in its footer. The app menu (a gear) sits in its head.
   _Avoid_: sidebar, nav, tree.
 - **Agents**: a project's home tab: its coordinator in the middle, always, and the project panel on the right. A worker opens here too, as a tab in the project panel.
   _Avoid_: conversation (as the tab's name), chat tab.

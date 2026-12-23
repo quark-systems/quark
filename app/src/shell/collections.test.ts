@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { collectionSections, dropped, moved, UNGROUPED } from "./collections";
 
-const g = (id: string) => ({ project: { id, name: id, created_at: "", updated_at: "" }, waiting: 0, coordSub: "", workers: [] }) as any;
+const g = (id: string) => ({ project: { id, name: id, created_at: "", updated_at: "" }, waiting: 0, coordSub: "", workers: [], teams: [] }) as any;
 const c = (id: string, name: string, projects: string[]) =>
   ({ id, name, position: 0, collapsed: false, projects, created_at: "", updated_at: "" });
 
@@ -20,6 +20,15 @@ describe("collectionSections", () => {
     const s = collectionSections([c("c1", "Work", ["a"]), c("c2", "Empty", [])], [g("a")]);
     expect(s.map((x) => x.name)).toEqual(["Work", "Empty"]);
     expect(s[1].groups).toEqual([]);
+  });
+
+  it("brings an office's teams with it, and shows a team on its own only where its office is not", () => {
+    const team = { ...g("t"), project: { ...g("t").project, parent_id: "o" } };
+    const all = [{ ...g("o"), teams: [team] }, team];
+    const names = (cs: any[]) => collectionSections(cs, all).map((x) => [x.name, x.groups.map((y) => y.project.id)]);
+    expect(names([c("c1", "Work", ["o"])])).toEqual([["Work", ["o"]]]);
+    expect(names([c("c1", "Work", ["t", "o"])])).toEqual([["Work", ["o"]]]);
+    expect(names([c("c1", "Work", ["t"])])).toEqual([["Work", ["t"]], [UNGROUPED, ["o"]]]);
   });
 
   it("skips a member the list is not showing but keeps it in the membership", () => {
