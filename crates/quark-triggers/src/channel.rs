@@ -51,6 +51,13 @@ impl Inbound {
         }
     }
 
+    /// The first line of an inbox note, when it is a heading: it ends with
+    /// `:` and the note goes on below it.
+    fn heading(&self) -> Option<&str> {
+        let (head, _) = self.body.split_once('\n')?;
+        (self.channel == INBOX && head.ends_with(':')).then_some(head)
+    }
+
     /// The first line, cut to `max` characters, for digests and wakes.
     pub fn summary(&self, max: usize) -> String {
         let line = self
@@ -309,6 +316,9 @@ pub struct Inboxes {
     /// Project -> (channel, id) -> message, oldest first by arrival.
     pending: BTreeMap<ProjectId, BTreeMap<Key, (u64, Inbound)>>,
     acked: BTreeMap<ProjectId, std::collections::BTreeSet<Key>>,
+    /// Project -> heading -> when the last inbox note under it arrived,
+    /// handled or not. A heading is a first line that ends with `:`.
+    headed: BTreeMap<ProjectId, BTreeMap<String, OffsetDateTime>>,
 }
 
 impl Inboxes {
@@ -329,6 +339,15 @@ impl Inboxes {
         match ev {
             ChannelEvent::Received { message } => {
                 let key = (message.channel.clone(), message.id.clone());
+                if let Some(head) = message.heading() {
+                    let last = self
+                        .headed
+                        .entry(e.project.clone())
+                        .or_default()
+                        .entry(head.to_string())
+                        .or_insert(message.at);
+                    *last = message.at.max(*last);
+                }
                 if self.acked.get(&e.project).is_some_and(|a| a.contains(&key)) {
                     return;
                 }
@@ -359,6 +378,12 @@ impl Inboxes {
         v.into_iter().map(|(_, m)| m).collect()
     }
 
+    /// When the last inbox note under each heading arrived in `project`,
+    /// handled or not.
+    pub fn headed(&self, project: &ProjectId) -> BTreeMap<String, OffsetDateTime> {
+        self.headed.get(project).cloned().unwrap_or_default()
+    }
+
     pub fn is_pending(&self, project: &ProjectId, channel: &str, id: &str) -> bool {
         self.pending
             .get(project)
@@ -383,6 +408,28 @@ mod tests {
         NewEvent::typed(HostId::from("h"), p, None, c.kind(), c)
             .unwrap()
             .with_seq(Seq(seq))
+    }
+
+    #[test]
+    fn headings_outlive_an_ack() {
+        let note = Inbound::note("Tempo", "From Tempo:\nHow is it going?");
+        let plain = Inbound::note("user", "look: here");
+        let mut ib = Inboxes::default();
+        for (seq, message) in [(1, note.clone()), (2, plain)] {
+            ib.apply(&ev("p", seq, &ChannelEvent::Received { message }));
+        }
+        ib.apply(&ev(
+            "p",
+            3,
+            &ChannelEvent::Acked {
+                channel: INBOX.into(),
+                id: note.id.clone(),
+                by: "user".into(),
+            },
+        ));
+        let headed = ib.headed(&"p".into());
+        assert_eq!(headed.len(), 1);
+        assert_eq!(headed.get("From Tempo:"), Some(&note.at));
     }
 
     #[test]

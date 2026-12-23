@@ -6,6 +6,13 @@ quarkd upgrades an older home on its first start (see
 [Upgrading](docs/getting-started/build-from-source.md#upgrading)). Each release's GitHub
 page lists every merged pull request.
 
+## Unreleased
+
+### Fixed
+
+- A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
+  an answer that is not coming (quark#614).
+
 ## 0.5.0-beta.3
 
 ### Added

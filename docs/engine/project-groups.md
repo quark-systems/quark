@@ -150,7 +150,8 @@ split's is. The Projects need not be in one group.
   person as usual, so no separate push is needed.
 - For a program office, `group` lists each team with its tasks under way
   and open decisions. `send_to_team` leaves a note in a team coordinator's
-  inbox. `handoff` files an issue in the team's tracker, recorded as the
+  inbox, and `group` shows when the office last wrote to each team and
+  whether a status report came since. `handoff` files an issue in the team's tracker, recorded as the
   office coordinator's, and tells the team's coordinator.
 - A note wakes the coordinator with its whole text. Only when the items of
   one wake are too long to type together are the longest cut, and the wake
