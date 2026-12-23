@@ -14,7 +14,8 @@
 
 use quark_core::{Event, Seq, TaskId};
 use quark_triggers::away::AwayState;
-use quark_triggers::Occasion;
+use quark_triggers::channel::{ChannelEvent, PREFIX as CHANNEL};
+use quark_triggers::{Inbound, Occasion};
 use serde::{Deserialize, Serialize};
 
 use crate::events::{CoordinatorEvent, PREFIX};
@@ -136,6 +137,12 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
         let key = match (need, &e.task, ask_key(e)) {
             (Need::Decision, Some(task), Some(k)) => format!("ask:{task}:{k}"),
             _ => by_event(),
+        };
+        // An occasion's summary is one short line, for digests. The wake is
+        // the only place the coordinator reads a message, so it gets all of it.
+        let summary = match inbound(e) {
+            Some(m) => format!("{} from {}: {}", m.channel, m.from, m.body.trim()),
+            None => summary,
         };
         return Some(item(need, summary, key));
     }
@@ -285,6 +292,17 @@ pub fn judgment(e: &Event, away: &AwayState) -> Option<WakeItem> {
     None
 }
 
+/// The channel message `e` brought, when it brought one.
+fn inbound(e: &Event) -> Option<Inbound> {
+    if e.kind.prefix() != CHANNEL {
+        return None;
+    }
+    match e.decode::<ChannelEvent>().ok()? {
+        ChannelEvent::Received { message } => Some(message),
+        ChannelEvent::Acked { .. } => None,
+    }
+}
+
 /// The key a worker's question is asked under, when it has one.
 fn ask_key(e: &Event) -> Option<String> {
     let p = &e.payload;
@@ -410,6 +428,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blocked.need, Need::Blocked);
+    }
+
+    #[test]
+    fn a_message_reaches_the_coordinator_whole() {
+        let body = format!(
+            "From Tempo, your program office:\nSend a status with report_status.\n\n{}",
+            "What is blocked, and on what? ".repeat(20)
+        );
+        let received = ChannelEvent::Received {
+            message: Inbound::note("Tempo", body.clone()),
+        };
+        let e = ev(
+            1,
+            None,
+            received.kind().as_str(),
+            serde_json::to_value(&received).unwrap(),
+        );
+        let got = judgment(&e, &AwayState::default()).unwrap();
+        assert_eq!(got.need, Need::Inbound);
+        assert_eq!(got.summary, format!("inbox from Tempo: {}", body.trim()));
     }
 
     #[test]
