@@ -817,6 +817,34 @@ test("PR diff marks the files that conflict with the base branch", async ({ page
   await expect(page.getByTestId("diff-file").filter({ hasText: "src/lib/plans.ts" }).locator(".dv-flag.conflict")).toHaveText("Conflict");
 });
 
+test("PR diff: a preview opened before the other version has loaded keeps its image", async ({ page }) => {
+  // An image already in memory can load as soon as it is in the page, before React's effects run.
+  await page.addInitScript(() => {
+    const sel = "[data-testid=image-preview-viewport] img";
+    new MutationObserver((changes) => {
+      for (const n of changes.flatMap((c) => [...c.addedNodes])) {
+        if (!(n instanceof HTMLImageElement) || !n.matches(sel)) continue;
+        n.dispatchEvent(new Event("load"));
+        n.addEventListener("load", (e) => e.stopImmediatePropagation(), { capture: true });
+      }
+    }).observe(document, { childList: true, subtree: true });
+  });
+  let arrive = () => {};
+  const held = new Promise<void>((done) => { arrive = done; });
+  await page.route((u) => u.href.includes("32x32.png") && u.href.includes("base"), async (r) => { await held; await r.continue(); });
+  await open(page, "#/pr/pr-1");
+  await page.getByRole("tab", { name: "Diff" }).click();
+  const icon = page.getByTestId("pr-diff").getByTestId("diff-file").filter({ hasText: "32x32.png" });
+  await icon.getByRole("button", { name: /Preview .*after/ }).click();
+  const preview = page.getByRole("dialog");
+  await expect(preview).toContainText("64 × 64");
+  arrive();
+  await expect(preview.getByRole("button", { name: "After" })).toHaveAttribute("aria-pressed", "true");
+  await page.evaluate(() => new Promise((done) => setTimeout(done, 200))); // the switch to it is over
+  await expect(preview).toContainText("64 × 64");
+  await expect(preview.getByTestId("image-preview-viewport").locator("img")).toBeVisible();
+});
+
 test("PR diff: clicking an image opens a full-screen preview that zooms, pans and flips between before and after", async ({ page }) => {
   await open(page, "#/pr/pr-1");
   await page.getByRole("tab", { name: "Diff" }).click();

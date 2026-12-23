@@ -821,6 +821,8 @@ async fn split_into(
         }
     }
 
+    checks.extend(families_apart(&issues, &issue_ids, &links, &targets));
+
     let left = |to: &[Option<usize>]| to.iter().filter(|t| t.is_none()).count();
     let manifest = BundleManifest {
         format: if make == Make::Teams {
@@ -863,6 +865,63 @@ async fn split_into(
     };
     write_json(&root.join(MANIFEST), &manifest)?;
     Ok(manifest)
+}
+
+/// Says which open issues end up in another Project than the open issue
+/// above them: often one the plan left out, and never seen once it is split.
+fn families_apart(
+    issues: &[Line],
+    ids: &[String],
+    links: &[BundleLink],
+    targets: &[BundleTarget],
+) -> Option<PreflightCheck> {
+    const MOST: usize = 10;
+    let open: BTreeMap<&str, &str> = ids
+        .iter()
+        .zip(issues)
+        .filter(|(_, l)| l.str_field("status") != Some("closed"))
+        .map(|(id, l)| (id.as_str(), l.str_field("title").unwrap_or_default()))
+        .collect();
+    let goes = |dir: Option<&str>| {
+        targets
+            .iter()
+            .find(|t| Some(t.dir.as_str()) == dir)
+            .map_or("stays".to_string(), |t| format!("goes to {}", t.name))
+    };
+    let apart: Vec<String> = links
+        .iter()
+        .filter(|l| l.kind == "parent-child")
+        .filter_map(|l| {
+            let child = open.get(l.issue.as_str())?;
+            let above = open.get(l.depends_on.as_str())?;
+            Some(format!(
+                "{} \u{201c}{child}\u{201d} {}, and {} \u{201c}{above}\u{201d} above it {}",
+                l.issue,
+                goes(Some(&l.target)),
+                l.depends_on,
+                goes(l.depends_on_target.as_deref()),
+            ))
+        })
+        .collect();
+    let n = apart.len();
+    let more = match n.saturating_sub(MOST) {
+        0 => String::new(),
+        more => format!("; and {more} more"),
+    };
+    (n > 0).then(|| PreflightCheck {
+        level: CheckLevel::Warn,
+        code: "family_apart".into(),
+        target: None,
+        message: format!(
+            "{} from the issue above: {}{more}",
+            if n == 1 {
+                "1 issue is parted".to_string()
+            } else {
+                format!("{n} issues are parted")
+            },
+            apart[..n.min(MOST)].join("; ")
+        ),
+    })
 }
 
 static NONE: Vec<String> = Vec::new();
