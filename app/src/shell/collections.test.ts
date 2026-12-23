@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { collectionSections, dropped, moved, UNGROUPED } from "./collections";
+import { collectionSections, dropped, moved, movedAmong, UNGROUPED } from "./collections";
 
 const g = (id: string) => ({ project: { id, name: id, created_at: "", updated_at: "" }, waiting: 0, coordSub: "", workers: [], teams: [] }) as any;
 const c = (id: string, name: string, projects: string[]) =>
@@ -44,6 +44,13 @@ describe("reordering", () => {
     expect(moved(["a", "b", "c"], "a", -1)).toEqual(["a", "b", "c"]);
     expect(moved(["a", "b", "c"], "c", 1)).toEqual(["a", "b", "c"]);
     expect(moved(["a", "b"], "z", 1)).toEqual(["a", "b"]);
+  });
+
+  it("moves past the neighbour that has a row, not a member that has none", () => {
+    expect(movedAmong(["office", "team", "solo"], ["office", "solo"], "office", 1)).toEqual(["team", "solo", "office"]);
+    expect(movedAmong(["office", "team", "solo"], ["office", "solo"], "solo", -1)).toEqual(["solo", "office", "team"]);
+    expect(movedAmong(["a", "b", "c"], ["a", "b", "c"], "a", 1)).toEqual(["b", "a", "c"]);
+    expect(movedAmong(["a", "b"], ["a", "b"], "b", 1)).toEqual(["a", "b"]);
   });
 
   it("drops before another project, or at the end", () => {

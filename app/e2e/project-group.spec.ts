@@ -75,8 +75,13 @@ test("overview: which teams wait for which, counting each open issue once", asyn
   await expect(row("Lake Writes").getByTestId("overview-waits")).toHaveText("Waits for Engine (2)");
   await expect(row("Engine").getByTestId("overview-waits")).toHaveText("Holds up Lake Writes (2)");
   await expect(row("Agentic Work").getByTestId("overview-waits")).toHaveCount(0);
+  await page.clock.install();
   await open(page, "#/p/prj_l/overview");
   await expect(page.getByTestId("overview-office")).toContainText("Waits for Engine (2)");
+  // A blocker that closes while the Overview is open leaves the line by itself.
+  await page.route(`${HERE}/v1/projects/prj_l/links`, (r) => r.fulfill({ json: LINKS.slice(2, 3), headers: { "access-control-allow-origin": "*" } }));
+  await page.clock.runFor(31_000);
+  await expect(page.getByTestId("overview-office")).toContainText("Waits for Engine (1)");
 });
 
 test("all projects and quick search group a program office with its teams", async ({ page }) => {

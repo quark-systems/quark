@@ -60,6 +60,16 @@ export function moved(ids: string[], id: string, delta: number): string[] {
   return next;
 }
 
+/** `ids` with `id` moved one place up or down among `shown`, the ones that have a row of their own.
+ *  Members without one (hidden, or a team under its office) are passed over and stay in `ids`. */
+export function movedAmong(ids: string[], shown: string[], id: string, delta: -1 | 1): string[] {
+  const at = shown.indexOf(id), past = shown[at + delta];
+  if (at < 0 || past === undefined) return ids;
+  if (delta < 0) return dropped(ids, id, past);
+  const without = ids.filter((x) => x !== id);
+  return dropped(ids, id, without[without.indexOf(past) + 1] ?? null);
+}
+
 /** `ids` with `id` taken out and put back before `before` (or at the end with null), for a drop. */
 export function dropped(ids: string[], id: string, before: string | null): string[] {
   const without = ids.filter((x) => x !== id);

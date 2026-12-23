@@ -25,6 +25,8 @@ import { TeamMenu } from "../../components/TeamMenu";
 
 /** How often the tab re-reads while open; the daemon folds new log entries on each read. */
 const REFRESH_MS = 5000;
+/** How often the links between projects are read again: as often as the daemon checks their blockers. */
+const WAITS_MS = 30_000;
 
 const KIND: Record<DigestKind, { label: string; color: string }> = {
   decision_opened: { label: "Decision", color: "var(--violet)" },
@@ -318,9 +320,11 @@ function useWaits(ids: string[]): Record<string, Waits> {
   const [waits, setWaits] = useState<Record<string, Waits>>({});
   useEffect(() => {
     let live = true;
-    void Promise.all(ids.map((id) => api.projectLinks(id).then((l) => [id, waitsOf(l, id)] as const, () => null)))
-      .then((all) => { if (live) setWaits(Object.fromEntries(all.filter((x) => x !== null))); });
-    return () => { live = false; };
+    const load = () => void Promise.all(ids.map((id) => api.projectLinks(id).then((l) => [id, waitsOf(l, id)] as const, () => null)))
+      .then((all) => { if (live) setWaits((was) => ({ ...was, ...Object.fromEntries(all.filter((x) => x !== null)) })); });
+    load();
+    const t = setInterval(() => { if (!isPaused()) load(); }, WAITS_MS);
+    return () => { live = false; clearInterval(t); };
   }, [ids]);
   return waits;
 }

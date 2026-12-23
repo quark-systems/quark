@@ -11,7 +11,7 @@ import { leftListGroups, ProjectGroup, topLevel, visibleProjects } from "./group
 import { setTeamsFolded, useTeamsFolded } from "./teamsFolded";
 import { useShowHidden } from "./reveal";
 import { RemoveCollection } from "./RemoveCollection";
-import { CollectionSection, collectionSections, dropped, moved } from "./collections";
+import { CollectionSection, collectionSections, dropped, moved, movedAmong } from "./collections";
 import { useGroupByCollection } from "./grouping";
 import { NextAttention } from "./NextAttention";
 import "./shell.css";
@@ -234,7 +234,7 @@ function CollectionRows({ section, route, reorder }: { section: CollectionSectio
           onKeyDown={(e) => {
             if (!sortable || !e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
             e.preventDefault();
-            void save(moved(section.members, g.project.id, e.key === "ArrowUp" ? -1 : 1));
+            void save(movedAmong(section.members, section.groups.map((x) => x.project.id), g.project.id, e.key === "ArrowUp" ? -1 : 1));
           }}>
           <ProjectSection g={g} route={route} />
         </div>
