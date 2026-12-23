@@ -2,6 +2,7 @@
 // and one card per project. The decisions inbox and PR center open from here. Archived projects
 // are left out, except under the Archived filter, where each can be brought back.
 import React, { useMemo, useState } from "react";
+import type { Project } from "../api";
 import { href } from "../nav";
 import { useCapabilities, useStore } from "../store";
 import { ago, isActive } from "../util";
@@ -22,6 +23,8 @@ const KIND: Record<AttentionKind, { label: string; tone: "needs-you" | "failed" 
   worker: { label: "Worker stuck", tone: "failed" },
 };
 type Filter = "all" | AttentionKind;
+
+interface Row { p: Project; active: number; waiting: number }
 
 export function Projects() {
   const projects = useStore((s) => s.projects);
@@ -49,6 +52,15 @@ export function Projects() {
     const ts = Object.values(tasks).filter((t) => t.project_id === p.id);
     return { p, active: ts.filter((t) => isActive(t.state)).length, waiting: queue.filter((i) => i.projectId === p.id).length };
   }).sort((a, b) => b.p.updated_at.localeCompare(a.p.updated_at)), [projects, tasks, queue, archivedShown, showHidden]);
+
+  // A program office and its teams stand together, ahead of the projects on their own.
+  const { offices, alone } = useMemo(() => {
+    const listed = new Set(rows.map((r) => r.p.id));
+    const under = (r: Row) => !!r.p.parent_id && listed.has(r.p.parent_id);
+    const offices = rows.map((office) => ({ office, teams: rows.filter((r) => r.p.parent_id === office.p.id).sort((a, b) => a.p.name.localeCompare(b.p.name)) })).filter((g) => g.teams.length);
+    const ids = new Set(offices.map((g) => g.office.p.id));
+    return { offices, alone: rows.filter((r) => !ids.has(r.p.id) && !under(r)) };
+  }, [rows]);
 
   return (
     <>
@@ -122,24 +134,36 @@ export function Projects() {
               )}
               {rows.length === 0 && <p className="faint">{archivedShown ? "No archived projects." : <>Every project is archived. <a href={href({ name: "new" })}>Create one</a>.</>}</p>}
               <section className="home-cards" aria-label="Projects">
-                {rows.map(({ p, active, waiting }) => (
-                  <a className={"project-card" + (p.archived_at ? " archived" : "")} key={p.id} href={href({ name: "project", id: p.id })} data-testid="project-card">
-                    <div className="pc-name"><ProjectLabel project={p.id} /><span className="spacer" /><CountBadge n={waiting} tone="needs-you" /></div>
-                    {p.goal && <div className="pc-goal">{p.goal}</div>}
-                    <div className="meta">
-                      <span>{active} {active === 1 ? "worker" : "workers"}</span>
-                      {p.status && p.status !== "ready" && <span className={"pill " + (p.status === "failed" ? "red" : "yellow")}>{p.status}</span>}
-                      <span className="spacer" />
-                      {p.archived_at ? <><span title={p.archived_at}>Archived {ago(p.archived_at)}</span><UnarchiveButton project={p} /></>
-                        : <span>{ago(p.updated_at)}</span>}
-                    </div>
-                  </a>
+                {offices.map(({ office, teams }) => (
+                  <section key={office.p.id} className="home-office" aria-label={`${office.p.name} and its teams`} data-testid="home-office">
+                    <ProjectCard {...office} role={`Program office · ${teams.length} team${teams.length === 1 ? "" : "s"}`} />
+                    <div className="home-office-teams">{teams.map((t) => <ProjectCard key={t.p.id} {...t} />)}</div>
+                  </section>
                 ))}
+                {alone.map((r) => <ProjectCard key={r.p.id} {...r} role={r.p.parent_id && projects[r.p.parent_id] ? `Team of ${projects[r.p.parent_id].name}` : undefined} />)}
               </section>
             </>
           )}
         </div>
       </div>
     </>
+  );
+}
+
+/** One project's card. `role` says where it stands in a program office's group. */
+function ProjectCard({ p, active, waiting, role }: Row & { role?: string }) {
+  return (
+    <a className={"project-card" + (p.archived_at ? " archived" : "")} href={href({ name: "project", id: p.id })} data-testid="project-card">
+      <div className="pc-name"><ProjectLabel project={p.id} /><span className="spacer" /><CountBadge n={waiting} tone="needs-you" /></div>
+      {role && <div className="pc-role">{role}</div>}
+      {p.goal && <div className="pc-goal">{p.goal}</div>}
+      <div className="meta">
+        <span>{active} {active === 1 ? "worker" : "workers"}</span>
+        {p.status && p.status !== "ready" && <span className={"pill " + (p.status === "failed" ? "red" : "yellow")}>{p.status}</span>}
+        <span className="spacer" />
+        {p.archived_at ? <><span title={p.archived_at}>Archived {ago(p.archived_at)}</span><UnarchiveButton project={p} /></>
+          : <span>{ago(p.updated_at)}</span>}
+      </div>
+    </a>
   );
 }

@@ -8,6 +8,12 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- A program office and its teams show together: teams sit under their office in the left list, the project header says
+  which one you are in and switches between them, All projects frames them, and the office's Overview says which teams
+  wait for which (quark#614).
+
 ### Fixed
 
 - Moving a large project or a group to Quark Cloud no longer fails when it takes longer than a minute, and moving again

@@ -180,8 +180,17 @@ The app calls a parent a **program office** and its children **teams**
 - Settings › General › Program office puts a Project under an office or
   takes it out (`PUT /v1/projects/{id}/parent`). It offers only top-level
   Projects, and an office, which has teams, cannot pick one.
-- An office's Overview lists its teams, each with its work under way and
-  open decisions; a team's Overview names its office.
+- The left list shows teams under their office (`topLevel` in
+  `app/src/shell/groups.ts`). They fold away, and the folded office's count
+  adds theirs. An office in a collection brings its teams; a team in a
+  collection without its office stands alone and says whose team it is.
+- The project header says "Program office" or "Team of …" over the name,
+  which opens a menu of the office and its teams on the same tab.
+- All projects frames an office's card with its teams', and quick search
+  finds teams by their office's name.
+- An office's Overview lists its teams, each with its work under way, open
+  decisions, and which projects it waits for or holds up, counted from the
+  open issue links; a team's Overview names its office and says the same.
 - A team's Library shows the office's artifacts in their own section, opened
   in the office (`app/src/projectGroups.ts` finds the office and teams from
   the loaded Projects).

@@ -89,3 +89,27 @@ test("long text stays inside its box: dispatch candidate editor", async ({ page 
   await page.screenshot({ path: "test-results/long-text-candidate-editor.png" });
   expect(found, JSON.stringify(found, null, 1)).toEqual([]);
 });
+
+// A program office and its team, both with long names: the left list, the header's menu, the cards and the Overview.
+for (const width of [1400, 1024, 900]) for (const [name, hash, ready] of [["all projects", "#/", "home-office"], ["overview", "#/p/longtext/overview", "overview-waits"]]) {
+  test(`long text stays inside its box at ${width}px: program office, ${name}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const link = { project_id: "longteam", issue_id: "t-1", depends_on_project: "longtext", depends_on_issue: "lt-1", kind: "blocks", created_at: "2026-12-01T00:00:00Z" };
+    await page.route((u) => u.origin === DAEMON && ["/v1/projects", "/v1/projects/longteam", "/v1/projects/longteam/links"].includes(u.pathname), async (r) => {
+      const { pathname } = new URL(r.request().url());
+      const headers = { "access-control-allow-origin": "*" };
+      if (pathname.endsWith("/links")) return r.fulfill({ json: [link], headers });
+      const all = await (await fetch(`${DAEMON}/v1/projects`)).json() as { id: string; name: string }[];
+      const office = all.find((p) => p.id === "longtext")!;
+      const team = { ...office, id: "longteam", name: `Team ${office.name}`, parent_id: "longtext" };
+      return r.fulfill({ json: pathname === "/v1/projects" ? [...all, team] : team, headers });
+    });
+    await open(page, hash);
+    await expect(page.getByTestId(ready).first()).toBeVisible();
+    if (name === "overview") await page.getByTestId("group-switch").click();
+    await page.waitForTimeout(300);
+    const found = await findOverflows(page);
+    await page.screenshot({ path: `test-results/long-text-${width}-office-${name.replace(" ", "-")}.png` });
+    expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+  });
+}
