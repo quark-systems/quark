@@ -73,7 +73,7 @@ pub fn text(split: &ProjectSplit, preview: &BundleManifest) -> String {
             let _ = writeln!(out, "\n{title}:\n- {}", found.join("\n- "));
         }
     }
-    out.push_str("\nNothing has changed yet. Only the user can apply the plan.");
+    out.push_str("\nNothing has changed yet. Only the user can apply the plan, on its review screen: Settings > Lifecycle > Split into teams. Point them there; no decision or document stands in for it.");
     out
 }
 

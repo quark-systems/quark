@@ -378,7 +378,11 @@ pub enum ToolCall {
     SplitPlan {},
     /// Write or change that plan. Only a person applies it.
     ProposeSplit {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
         teams: Vec<PlannedTeam>,
+        /// A JSON file in the workspace that holds the teams instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
         /// The revision this changes; none for a first plan.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<i64>,
@@ -812,14 +816,50 @@ impl ToolCall {
             }
             ToolCall::SplitPlan {} | ToolCall::TransferPlan {} => Ok(()),
             ToolCall::ProposeTransfer { plan, .. } => blank("to", &plan.to),
-            ToolCall::ProposeSplit { teams, .. } => {
-                if teams.is_empty() {
-                    return Err("`teams` must name at least one team".into());
+            ToolCall::ProposeSplit {
+                teams,
+                path: Some(path),
+                ..
+            } => {
+                if !teams.is_empty() {
+                    return Err("send `teams` or `path`, not both".into());
                 }
-                teams.iter().try_for_each(|t| blank("name", &t.name))
+                blank("path", path)
             }
+            ToolCall::ProposeSplit { teams, .. } => check_teams(teams),
         }
     }
+}
+
+/// A split plan names its teams.
+fn check_teams(teams: &[PlannedTeam]) -> std::result::Result<(), String> {
+    if teams.is_empty() {
+        return Err("`teams` must name at least one team".into());
+    }
+    match teams.iter().any(|t| t.name.trim().is_empty()) {
+        true => Err("`name` must not be empty".into()),
+        false => Ok(()),
+    }
+}
+
+/// The teams in a split plan's file: the list `propose_split` takes as
+/// `teams`, alone or under that key.
+pub fn teams_in(body: &[u8]) -> std::result::Result<Vec<PlannedTeam>, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct File {
+        teams: Vec<PlannedTeam>,
+    }
+    // Which of the two it is comes first, so the error names what is wrong in it.
+    let v: Value = serde_json::from_slice(body).map_err(|e| e.to_string())?;
+    let teams = if v.is_array() {
+        serde_json::from_value(v)
+    } else {
+        serde_json::from_value::<File>(v).map(|f| f.teams)
+    }
+    .map_err(|e| e.to_string())?;
+    check_teams(&teams)?;
+    Ok(teams)
 }
 
 /// The lists `issues` can show.
@@ -1311,7 +1351,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "propose_split",
-            description: "Write or revise the plan to split this Project into team Projects, when the user asks for one. This Project becomes their program office and keeps whatever no team takes, its decisions included. The plan replaces the last one whole, and is checked: each issue, memory and library file goes to one team at most. Nothing changes until the user applies it, which you cannot do. Leave memories that every team needs here: teams read the program office's memory.",
+            description: "Write or revise the plan to split this Project into team Projects, when the user asks for one. This Project becomes their program office and keeps whatever no team takes, its decisions included. This is the only plan Quark can apply: a document, a decision or files in your workspace are not one, so do not ask the user to approve those instead. The plan replaces the last one whole, and is checked: each issue, memory and library file goes to one team at most. Nothing changes until the user applies it on the plan's review screen, which you cannot do. Leave memories that every team needs here: teams read the program office's memory.",
             input_schema: object(
                 json!({
                     "teams": {
@@ -1330,9 +1370,10 @@ pub fn catalog() -> Vec<ToolSpec> {
                             &["name"],
                         )
                     },
+                    "path": text("In place of `teams`, when the lists are long: a JSON file in your workspace that holds the same `teams` list, such as one a script wrote."),
                     "revision": {"type": "integer", "description": "The revision you are changing, from `split_plan`. Leave it out for a first plan."}
                 }),
-                &["teams"],
+                &[],
             ),
         },
         ToolSpec {
@@ -1502,6 +1543,21 @@ mod tests {
         assert!(bad("issue", json!({"id": "e1c"})).contains("issue id"));
         assert!(bad("propose_split", json!({"teams": []})).contains("at least one"));
         assert!(bad("propose_split", json!({"teams": [{"name": " "}]})).contains("name"));
+        assert!(bad("propose_split", json!({})).contains("at least one"));
+        assert!(bad(
+            "propose_split",
+            json!({"path": "a.json", "teams": [{"name": "Lake"}]})
+        )
+        .contains("not both"));
+        assert_eq!(teams_in(br#"[{"name": "Lake"}]"#).unwrap()[0].name, "Lake");
+        assert_eq!(
+            teams_in(br#"{"teams": [{"name": "Lake"}]}"#).unwrap().len(),
+            1
+        );
+        assert!(teams_in(br#"[{"name": "Lake", "tasks": []}]"#)
+            .unwrap_err()
+            .contains("tasks"));
+        assert!(teams_in(b"[]").unwrap_err().contains("at least one"));
         assert!(bad("propose_transfer", json!({"plan": {"to": " "}})).contains("to"));
         assert!(bad("create_issue", json!({"title": " "})).contains("title"));
         assert!(bad("create_issue", json!({"title": "t", "priority": 7})).contains("priority"));

@@ -177,6 +177,7 @@ test("without a plan, Settings asks the coordinator for one", async ({ page }) =
   await page.getByTestId("plan-split").click();
   await expect(page).toHaveURL(/#\/p\/prj_t$/);
   expect(s.asked[0]).toContain("Plan how to split this project into teams");
+  expect(s.asked[0]).toContain("propose_split");
   // The plan it writes is a card in the conversation that opens the review.
   await page.reload();
   const card = page.getByTestId("split-proposed");

@@ -10,7 +10,7 @@ import { addProject, useStore } from "../store";
 import { errText } from "../util";
 import { Banner, Button, ButtonLink, Dialog, FieldHint } from "../ui";
 
-const ASK = "Plan how to split this project into teams, and write the plan for me to review. Put each open issue with the repo it touches, and keep the memories every team needs here.";
+const ASK = "Plan how to split this project into teams, and write the plan with your propose_split tool, so I can review and apply it in Quark. A document or files are not enough. If you planned this split before, start from that. Put each open issue with the repo it touches, and keep the memories every team needs here.";
 
 /** Asks the coordinator for a plan and opens its conversation. */
 export function PlanSplitButton({ project, kind }: { project: Project; kind?: "primary" }) {

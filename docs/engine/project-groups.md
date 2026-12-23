@@ -42,7 +42,8 @@ runs on, then move the group if you want to
   a plan changed since is refused with 409. `GET` reads it and `DELETE`
   discards it.
 - The coordinator reads the plan with `split_plan` and writes it with
-  `propose_split`, on the same revisions. It has no tool to apply one.
+  `propose_split`, on the same revisions, sending the teams or the `path` of
+  a JSON file in its workspace that holds them. It has no tool to apply one.
 - Each target becomes a team. The Project itself becomes the program
   office and keeps what no team takes, so a plan has no `rest` and no
   `parent`. Decisions and memory proposals stay with the office.

@@ -99,6 +99,7 @@ test("work is handed over from Settings through the coordinator, reviewed, and t
   await expect(page).toHaveURL(/#\/p\/prj_t$/);
   expect(s.asked[0]).toContain("Plan what to hand over to the project Lakehouse (prj_h)");
   expect(s.asked[0]).toContain("everything labelled lake");
+  expect(s.asked[0]).toContain("propose_transfer");
   s.plans.prj_t = written;
   await page.reload();
   const card = page.getByTestId("transfer-proposed");
