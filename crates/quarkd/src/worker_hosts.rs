@@ -437,6 +437,9 @@ pub struct NodeWiring {
 pub struct Places {
     connected: Arc<RwLock<BTreeMap<HostId, Arc<Place>>>>,
     demand: Arc<RwLock<BTreeMap<HostId, Arc<Demand>>>>,
+    /// Every worker host with its health and last sample, connected or not:
+    /// what the heartbeat tells Quark Cloud (`fleet_report.rs`).
+    seen: Arc<RwLock<BTreeMap<HostId, HostSeen>>>,
     /// How long a placement waits for a host to connect.
     wait: Duration,
 }
@@ -446,9 +449,21 @@ impl Default for Places {
         Self {
             connected: Arc::default(),
             demand: Arc::default(),
+            seen: Arc::default(),
             wait: READY_WAIT,
         }
     }
+}
+
+/// A worker host as its connection last knew it.
+#[derive(Debug, Clone)]
+pub struct HostSeen {
+    /// Its machine's name at the backend, or its SSH destination.
+    pub machine: String,
+    pub health: Health,
+    /// When it last changed to this kind of health.
+    pub since: time::OffsetDateTime,
+    pub sample: Option<quark_core::telemetry::HostSample>,
 }
 
 /// Wake requests and connections of one host.
@@ -466,6 +481,38 @@ struct Demand {
 impl Places {
     fn get(&self, host: &HostId) -> Option<Arc<Place>> {
         self.connected.read().unwrap().get(host).cloned()
+    }
+
+    /// Every worker host, with its health and last sample.
+    pub fn seen(&self) -> BTreeMap<HostId, HostSeen> {
+        self.seen.read().unwrap().clone()
+    }
+
+    fn saw_host(&self, host: HostId, machine: String, health: Health) {
+        self.seen.write().unwrap().insert(
+            host,
+            HostSeen {
+                machine,
+                health,
+                since: time::OffsetDateTime::now_utc(),
+                sample: None,
+            },
+        );
+    }
+
+    fn saw_health(&self, host: &HostId, health: &Health) {
+        if let Some(h) = self.seen.write().unwrap().get_mut(host) {
+            if std::mem::discriminant(&h.health) != std::mem::discriminant(health) {
+                h.since = time::OffsetDateTime::now_utc();
+            }
+            h.health = health.clone();
+        }
+    }
+
+    fn saw_sample(&self, sample: quark_core::telemetry::HostSample) {
+        if let Some(h) = self.seen.write().unwrap().get_mut(&sample.host) {
+            h.sample = Some(sample);
+        }
     }
 
     /// Runs commands on `host` while it is connected (a sleeping host is
@@ -1049,6 +1096,13 @@ impl HostAdder {
             .await
             .with_context(|| format!("registering worker host {}", h.id))?;
         let (demand, wake) = self.wiring.places.expect(h.id.clone());
+        self.wiring.places.saw_host(
+            h.id.clone(),
+            h.machine.clone().or(h.ssh.clone()).unwrap_or_default(),
+            Health::Unreachable {
+                reason: "connecting".into(),
+            },
+        );
         let conn = Connection {
             idle_after: h.idle_after(&reach),
             demand,
@@ -1276,6 +1330,7 @@ impl Connection {
         match sample(rt, &self.host.id).await {
             Ok((mut s, _, shares)) => {
                 s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                self.wiring.places.saw_sample(s.clone());
                 match quark_hosts::recorder::sample_event(&s) {
                     Ok(e) => {
                         if let Err(e) = self.wiring.log.append(e).await {
@@ -1335,6 +1390,7 @@ impl Connection {
             match sample(rt, &self.host.id).await {
                 Ok((mut s, writable, shares)) => {
                     s.usage = usage_of(&(self.wiring.workers)(&self.host.id), &shares);
+                    self.wiring.places.saw_sample(s.clone());
                     // Close to its memory limit: save everyone's work now, in case it is killed.
                     // Admission already sends it no more workers (quark-dispatch admission.rs).
                     if s.memory_pressure >= HIGH_MEMORY
@@ -1420,6 +1476,7 @@ impl Connection {
     }
 
     async fn health(&self, health: Health) {
+        self.wiring.places.saw_health(&self.host.id, &health);
         if let Err(e) = self.wiring.registry.set_health(&self.host.id, health).await {
             tracing::warn!(host = %self.host.id, error = %e, "could not record worker host health");
         }

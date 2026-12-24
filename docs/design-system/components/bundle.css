@@ -785,3 +785,27 @@ a.qs-cite:focus-visible { outline: 2px solid var(--action); outline-offset: 1px;
 .qs-personmark-18 { width: 18px; height: 18px; font-size: 8px; }
 .qs-personmark-24 { width: 24px; height: 24px; font-size: 10px; }
 .qs-personmark-40 { width: 40px; height: 40px; font-size: 14px; }
+
+/* A runtime's live map: HostColumn, WorkerChip, MapLinks */
+.qs-hostcol { position: absolute; top: 0; box-sizing: border-box; display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: var(--radius-lg); background: var(--bg-field); font-family: var(--font-sans); font-size: 13px; color: var(--ink); }
+.qs-hostcol-asleep { border-style: dashed; border-color: var(--line-control); background: none; }
+.qs-hostcol-trouble { border-color: var(--warn); }
+.qs-hostcol-selected { outline: 2px solid var(--action); }
+.qs-hostcol-head { display: flex; flex-direction: column; gap: 4px; min-width: 0; padding: 10px 10px 0; }
+.qs-hostcol-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-hostcol-link { max-width: 100%; border: 0; padding: 0; background: none; color: var(--link); font: 400 13px var(--font-mono); text-align: left; cursor: pointer; }
+.qs-hostcol-link:hover { text-decoration: underline; }
+.qs-hostcol-state { display: flex; min-width: 0; }
+.qs-hostcol-meta { min-height: 18px; font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-hostcol-meters { display: flex; flex-direction: column; margin-top: 4px; font-size: 12px; color: var(--ink-3); }
+.qs-hostcol-heading { position: absolute; left: 10px; font-size: 11px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-3); }
+.qs-hostcol-chips { margin: 0; padding: 0; list-style: none; }
+.qs-hostcol-foot { margin-top: auto; padding: 8px 10px; border-top: 1px solid var(--line); font-size: 12px; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-workerchip { position: absolute; z-index: 1; box-sizing: border-box; display: flex; flex-direction: column; justify-content: center; gap: 2px; padding: 0 8px; border: 1px solid var(--line-control); border-radius: var(--radius-md); background: var(--bg-raised); font-size: 12px; }
+.qs-workerchip-faded { border-style: dashed; background: var(--bg-field); }
+.qs-workerchip-asks { border-color: color-mix(in srgb, var(--agent) 50%, transparent); background: color-mix(in srgb, var(--agent) 12%, var(--bg-field)); }
+.qs-workerchip-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.qs-workerchip-line > i { width: 8px; height: 8px; flex: none; border-radius: 2px; }
+.qs-workerchip-name { min-width: 0; color: var(--ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-workerchip-detail { min-width: 0; color: var(--ink-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.qs-maplinks { position: absolute; top: 0; left: 0; pointer-events: none; }

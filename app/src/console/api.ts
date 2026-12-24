@@ -6,7 +6,7 @@ import type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, Or
 export type { CloudCluster, CloudOrg, CloudRelease, CloudUser, NewInvitation, OrgInvitation, OrgMember, OrgRole };
 
 /** A worker host as the Quark Cluster reports it. */
-export interface WorkerHost { name: string; id?: string; state: string }
+export interface WorkerHost { name: string; id?: string; state: string; node?: string | null }
 /** What the Quark Cluster says about one Cluster right now; `state` null when it didn't answer. */
 /** What the Quark Cluster says now. `current`: on the newest image (null when it can't tell). */
 /** `idle_minutes`: how long no agent has been working (null when asleep). */
@@ -71,11 +71,15 @@ export interface InstanceNode {
   /** Memory by org on this node; `org` "other" for what no org owns. */
   by_org: { org: string; memory_bytes: number; percent: number | null }[];
   system_bytes: number | null; system_percent: number | null; runtimes: string[];
+  /** Runtimes can wake here at all; whether they do now; and who stopped it since when. Absent: a Quark Cluster too old to say. */
+  takes_runtimes?: boolean; taking_wakes?: boolean; held?: { since: string; by: string } | null;
 }
 export interface InstanceRuntime {
   id: string; status: string; state: string | null; owner: CloudUser | null; version: string | null; last_seen: string | null;
   wake_error: string | null; wake_error_since: string | null; memory_bytes: number | null; nodes: string[];
   worker_hosts: WorkerHost[] | null;
+  /** Workers at work, as it last reported; null while it sleeps or when it is too old to say. */
+  workers_running?: number | null;
   projects: { id: string; name: string; activity: string | null; last_active: string | null }[];
 }
 export interface InstanceOrg { id: string; name: string; slug: string; people: number; created_at: string; memory_bytes: number; runtimes: InstanceRuntime[] }
@@ -93,6 +97,26 @@ export interface InstanceFleet {
   orgs: InstanceOrg[]; nodes: InstanceNode[];
   alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts;
   thresholds: { warn: number; crit: number };
+}
+/** A worker host on a runtime's map: `state` and `node` from the Quark Cluster, the rest as the runtime last said. */
+export interface MapHost {
+  name: string; id: string | null; state: string | null; node: string | null;
+  health: "healthy" | "degraded" | "unreachable" | "asleep" | null; reason: string | null; since: string | null;
+  sample: { at: string; cpu: number; memory_used_bytes: number; memory_total_bytes: number; disk_free_bytes: number } | null;
+}
+/** `host`: a worker host's id; null on the runtime itself, or waiting for a place. */
+export interface MapWorker {
+  id: string; project: string; title: string; harness: string | null; state: string; host: string | null; parked: boolean; memory_bytes: number | null; since: string | null;
+}
+/** One runtime with its worker hosts and workers (crates/quark-control/src/runtime_map.rs). */
+export interface RuntimeMap {
+  id: string; status: string; state: string | null; node: string | null; owner: CloudUser | null; org: { id: string; name: string } | null;
+  version: string | null; last_seen: string | null; wake_error: string | null;
+  core: { cpu: number; memory_used_bytes: number; memory_total_bytes: number } | null;
+  projects: { id: string; name: string; activity: string | null; last_active: string | null; agents?: string[] }[];
+  worker_hosts: MapHost[]; workers: MapWorker[]; workers_total: number; workers_running: number;
+  /** Null: it never reported its workers. */
+  reported_at: string | null; at: string;
 }
 export type HistoryWindow = "1h" | "24h" | "7d";
 /** Percent over time: `series.cpu|memory|disk`, a point every `step` seconds from `start`. */
@@ -262,6 +286,9 @@ export const api = {
   releases: (limit = 30) => call<{ current: CloudRelease | null; releases: CloudRelease[] }>("GET", `/v1/releases?limit=${limit}`),
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
   instanceFleet: () => call<InstanceFleet>("GET", "/v1/instance/fleet"),
+  instanceRuntime: (id: string) => call<RuntimeMap>("GET", `/v1/instance/runtimes/${encodeURIComponent(id)}`),
+  /** Stops new wakes on a node, or allows them again. */
+  holdNode: (node: string, hold: boolean) => call<null>(hold ? "PUT" : "DELETE", `/v1/instance/nodes/${encodeURIComponent(node)}/hold`),
   instanceAlarms: () => call<{ alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts }>("GET", "/v1/instance/alarms"),
   instanceHistory: (node: string | null, window: HistoryWindow) =>
     call<InstanceHistory>("GET", `/v1/instance/history?window=${window}${node ? `&node=${encodeURIComponent(node)}` : ""}`),

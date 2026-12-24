@@ -1,0 +1,21 @@
+<!-- @dsCard group="Instance admin" height=420 subtitle="A runtime, a host at work and one in repair" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>HostColumn preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { position: 'relative', width: Q.mapWidth(3), height: Q.mapHeight(3) } },
+    h(Q.HostColumn, { index: 0, rows: 3, name: 'Runtime', state: h(Q.StatePill, { state: 'done', label: 'Awake' }), meta: '6 GiB \u00b7 node-a1', cpu: 18, memory: 60, heading: 'Coordinators', foot: '2 coordinators' },
+      h(Q.WorkerChip, { row: 0, name: 'Arm firmware', group: 0, dot: h(Q.StatusDot, { status: 'busy' }), detail: 'Claude Code \u00b7 working' }),
+      h(Q.WorkerChip, { row: 1, name: 'Vision stack', group: 1, dot: h(Q.StatusDot, { status: 'agent' }), detail: 'Codex \u00b7 needs a person', asks: true })),
+    h(Q.HostColumn, { index: 1, rows: 3, name: 'w1', state: h(Q.StatePill, { state: 'done', label: 'Awake' }), meta: '24 GiB \u00b7 node-a1', cpu: 58, memory: 64, heading: 'Workers', foot: '2 workers', onOpen: function () {} },
+      h(Q.WorkerChip, { row: 0, name: 'Fix gripper torque when the arm is cold', group: 0, dot: h(Q.StatusDot, { status: 'busy' }), detail: 'Claude Code \u00b7 working' }),
+      h(Q.WorkerChip, { row: 1, name: 'Depth calibration', group: 1, dot: h(Q.StatusDot, { status: 'agent' }), detail: 'Codex \u00b7 needs a person', asks: true })),
+    h(Q.HostColumn, { index: 2, rows: 3, name: 'w2', state: h(Q.StatePill, { state: 'busy', label: 'Repairing' }), meta: '24 GiB', cpu: null, memory: null, heading: 'Last ran', foot: '1 worker', look: 'trouble', onOpen: function () {} },
+      h(Q.WorkerChip, { row: 2, name: 'Encoder fuzzing', group: 0, dot: h(Q.StatusDot, { status: 'idle' }), detail: 'Claude Code \u00b7 stopped', faded: true })),
+    h(Q.MapLinks, { columns: 3, rows: 3, links: [{ from: [0, 0], to: [1, 0], group: 0 }, { from: [0, 1], to: [1, 1], group: 1 }, { from: [0, 0], to: [2, 2], group: 0, dashed: true }] })));
+</script>
+</body>
+</html>

@@ -113,3 +113,53 @@ for (const width of [1400, 1024, 900]) for (const [name, hash, ready] of [["all 
     expect(found, JSON.stringify(found, null, 1)).toEqual([]);
   });
 }
+
+// Quark Cloud's console: one runtime in the fleet, its hosts, projects and workers all with long names.
+const LONG = "An extraordinarily long name that a person or an agent wrote without a thought for the width of any box it lands in";
+const TOKEN = "ip-10-0-1-12-with-a-very-long-unbroken-machine-name-that-never-ends.us-west-2.compute.internal";
+async function openRuntime(page: Page, query = "") {
+  const state = (s: string) => ({ state: s, node: TOKEN, since: "2026-12-24T10:00:00Z" });
+  const worker = (id: string, s: string, host: string | null) =>
+    ({ id, project: `p${id}`, title: `${id} ${LONG}`, harness: "claude-code", state: s, host, parked: false, memory_bytes: 7e9, since: "2026-12-24T10:00:00Z" });
+  const sample = { at: "2026-12-24T10:00:00Z", cpu: 0.5, memory_used_bytes: 16e9, memory_total_bytes: 24e9, disk_free_bytes: 6e10 };
+  const user = { id: "u1", name: LONG, login: null, avatar_url: null };
+  const runtime = {
+    id: "dp_1", status: "active", ...state("running"), owner: user, org: { id: "org_1", name: LONG }, version: "2026.12.24.2", last_seen: "2026-12-24T10:00:00Z", wake_error: null,
+    core: { cpu: 0.2, memory_used_bytes: 3e9, memory_total_bytes: 6e9 },
+    projects: ["1", "2", "3"].map((n) => ({ id: `p${n}`, name: `${n} ${LONG}`, activity: n === "2" ? "needs_you" : "working", last_active: null, agents: ["claude-code"] })),
+    worker_hosts: [
+      { name: `w1-${TOKEN}`, id: "h1", ...state("running"), health: "healthy", reason: null, sample },
+      { name: "w2", id: "h2", ...state("crashed"), health: "unreachable", reason: `repairing it: ${LONG} ${TOKEN}`, sample },
+    ],
+    workers: [worker("1", "running", "h1"), worker("2", "needs_decision", "h1"), worker("3", "running", "h2"), { ...worker("1", "queued", null), id: "4" }],
+    workers_total: 4, workers_running: 2, reported_at: "2026-12-24T10:00:00Z", at: "2026-12-24T10:00:30Z",
+  };
+  const answers: Record<string, unknown> = {
+    "/v1/auth/web/session": { access_token: "t", expires_in: 900, token_type: "Bearer", user },
+    "/v1/me": { user, orgs: [{ id: "org_1", name: LONG, slug: "long", role: "admin" }], deployment_admin: true },
+    "/v1/instance/runtimes/dp_1": runtime,
+    "/v1/instance/alarms": { alarms: [], repaired: [], alarm_counts: { needs: 0, busy: 0, warn: 0, done: 0 } },
+  };
+  await page.route((u) => u.port === "1421" && (u.pathname.startsWith("/v1/") || u.pathname.startsWith("/console/")), async (r) => {
+    const { pathname } = new URL(r.request().url());
+    if (pathname.startsWith("/console/")) return r.fulfill({ response: await r.fetch({ url: "http://127.0.0.1:1421/console.html" }) });
+    return pathname in answers ? r.fulfill({ json: answers[pathname] }) : r.fulfill({ status: 404, json: { error: { code: "not_found", message: "not in this test" } } });
+  });
+  await page.goto(`/console/instance/fleet/dp_1${query}`);
+}
+
+for (const width of [1400, 1024]) for (const view of ["map", "tree", "host drawer"]) {
+  test(`long text stays inside its box at ${width}px: console runtime, ${view}`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await openRuntime(page, view === "tree" ? "?view=tree" : "");
+    await expect(page.getByTestId(view === "tree" ? "runtime-tree" : "runtime-map")).toBeVisible();
+    if (view === "host drawer") {
+      await page.getByRole("button", { name: "w2", exact: true }).click();
+      await expect(page.getByRole("dialog")).toBeVisible();
+    }
+    await page.waitForTimeout(300);
+    const found = await findOverflows(page);
+    await page.screenshot({ path: `test-results/long-text-${width}-console-${view.replace(" ", "-")}.png` });
+    expect(found, JSON.stringify(found, null, 1)).toEqual([]);
+  });
+}

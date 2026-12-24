@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -845,6 +845,48 @@ export const CATALOGUE: CatalogueEntry[] = [
         <TreeCell depth={0} expanded strong name="Acme Robotics" sub="12 people · 9 projects" onToggle={() => {}} />
         <TreeCell depth={1} expanded={false} name="Dana Okafor" sub="Arm firmware, Vision stack" onToggle={() => {}} />
         <TreeCell depth={2} name="worker-host-1" sub="4 workers · 24 GiB" />
+      </div>
+    ),
+  },
+  {
+    name: "HostColumn",
+    when: "One machine on a runtime's live map: the runtime itself or a worker host, with the agents on it.",
+    contract: "index and rows place and size it (mapWidth, mapHeight); name, state (a StatePill), meta, cpu and memory (percents), heading over the chips, foot, look (awake, asleep, trouble), selected, onOpen; children, WorkerChips.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(1), height: mapHeight(1), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={1} name="w1" state={<StatePill state="done" label="Awake" />} meta="24 GiB · node-a1" cpu={58} memory={64} heading="Workers" foot="1 worker" onOpen={() => {}}>
+          <WorkerChip row={0} name="Fix gripper torque" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+      </div>
+    ),
+  },
+  {
+    name: "WorkerChip",
+    when: "One coordinator or worker in a HostColumn, with its project's colour.",
+    contract: "row (its place), name, group (index into GROUP_FILL), tone and detail (harness and state in words), asks tints one that waits for a person, faded is for one that isn't running now.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(1), height: mapHeight(3), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={3} name="w2" state={<StatePill state="busy" label="Repairing" />} cpu={null} memory={null} heading="Workers" foot="3 workers" look="trouble">
+          <WorkerChip row={0} name="Rewrite the docs navigation" group={1} tone="busy" detail="Kiro · working" />
+          <WorkerChip row={1} name="Depth calibration" group={2} tone="needs-you" detail="Codex · needs a person" asks />
+          <WorkerChip row={2} name="Encoder fuzzing" group={0} tone="idle" detail="Codex · stopped" faded />
+        </HostColumn>
+      </div>
+    ),
+  },
+  {
+    name: "MapLinks",
+    when: "The lines on a runtime's map from each coordinator to its workers.",
+    contract: "links [{from [column, row], to [column, row], group, dashed}]; columns and rows as the HostColumns have them. Decorative: put the same facts in words.",
+    example: () => (
+      <div className="relative isolate" style={{ width: mapWidth(2), height: mapHeight(1), maxWidth: "100%" }}>
+        <HostColumn index={0} rows={1} name="Runtime" state={<StatePill state="done" label="Awake" />} cpu={12} memory={40} heading="Coordinators" foot="1 coordinator">
+          <WorkerChip row={0} name="Arm firmware" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+        <HostColumn index={1} rows={1} name="w1" state={<StatePill state="done" label="Awake" />} cpu={58} memory={64} heading="Workers" foot="1 worker">
+          <WorkerChip row={0} name="Fix gripper torque" group={0} tone="busy" detail="Codex · working" />
+        </HostColumn>
+        <MapLinks columns={2} rows={1} links={[{ from: [0, 0], to: [1, 0], group: 0 }]} />
       </div>
     ),
   },

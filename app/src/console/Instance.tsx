@@ -6,14 +6,14 @@
 // alarm or follow its link. Names, states and use only, never what is in a project.
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  AlarmRow, Banner, Button, Drawer, EmptyState, Facts, FilterChip, GroupChip, Icon, LineChart, Meter, NodeCard, PersonMark,
+  AlarmRow, Banner, Button, Dialog, Drawer, EmptyState, Facts, FilterChip, GroupChip, Icon, LineChart, Meter, NodeCard, PersonMark,
   QuarkLoader, SearchBox, SegmentedControl, StackBar, StatePill, StatusDot, StatTile, TreeCell, buttonClass, meterLevel, useToast,
   type StackSegment,
 } from "../ui";
 import { api, type HistoryWindow, type InstanceAlarm, type InstanceFleet, type InstanceHistory, type InstanceNode, type InstanceOrg } from "./api";
 import {
-  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, metricsNote, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, orgGroups, runtimeName,
-  runtimeWord, sortAlarms, troubled, worst, type Check,
+  alarmNote, alarmWhen, bytes, checks, checksLine, clock, events, metricsNote, counted, healthLine, holds, hostWord, lasted, matches, nodeWord, onlyWakeNode, orgGroups, runtimeName,
+  runtimeWord, sortAlarms, troubled, wakeAction, worst, type Check,
 } from "./instanceModel";
 import { PageHead, SectionHead, Table, Td } from "./kit";
 
@@ -131,7 +131,7 @@ export function InstanceOverview({ link, go }: {
         <NodesTable fleet={fleet} open={setNode} />
       </section>
       <ChecksAndEvents fleet={fleet} />
-      <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} />
+      <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} changed={load} />
     </div>
   );
 }
@@ -242,16 +242,29 @@ function History({ node, thresholds }: { node: string | null; thresholds: { warn
 
 // ---- Node drawer ------------------------------------------------------------------------------
 
-function NodeDrawer({ fleet, name, close }: { fleet: InstanceFleet; name: string | null; close: () => void }) {
+function NodeDrawer({ fleet, name, close, changed }: { fleet: InstanceFleet; name: string | null; close: () => void; changed: () => Promise<void> }) {
+  const toast = useToast();
+  const [asking, setAsking] = useState(false);
+  const [busy, setBusy] = useState(false);
   const n = fleet.nodes.find((x) => x.name === name) ?? null;
   const orgName = new Map(fleet.orgs.map((o) => [o.id, o.name]));
   const rts = new Map(fleet.orgs.flatMap((o) => o.runtimes.map((r) => [r.id, { r, org: o }] as const)));
   const th = fleet.thresholds;
+  const act = n && wakeAction(n);
+  const allow = async () => {
+    if (!n) return;
+    setBusy(true);
+    try { await api.holdNode(n.name, false); await changed(); toast(`Runtimes can wake on ${n.name} again`); }
+    catch (e) { toast(e instanceof Error ? e.message : String(e)); } finally { setBusy(false); }
+  };
   const nodeAlarms = n ? fleet.alarms.filter((a) => a.node === n.name) : [];
   return (
-    <Drawer open={!!n} onOpenChange={(o) => { if (!o) close(); }} kicker="Node" title={n?.name ?? ""} testid="instance-node-drawer" width={480}>
+    <Drawer open={!!n} onOpenChange={(o) => { if (!o) close(); }} kicker="Node" title={n?.name ?? ""} testid="instance-node-drawer" width={480}
+      footer={act === "stop" ? <Button onClick={() => setAsking(true)} data-testid="node-stop-wakes">Stop new wakes here</Button>
+        : act === "allow" ? <Button disabled={busy} onClick={() => void allow()} data-testid="node-allow-wakes">{busy ? "Allowing…" : "Allow new wakes"}</Button> : undefined}>
       {n && (
         <div className="flex flex-col gap-4">
+          {n.held && <Banner title="No new wakes here.">{`${n.held.by || "An instance admin"} stopped them ${clock(n.held.since)}. What runs here stays until it sleeps, then wakes on another node.`}</Banner>}
           <Facts rows={[
             ["Type", [n.instance_type, n.memory.total ? `${Math.round(n.cpu.total ?? 0)} cores · ${bytes(n.memory.total)}` : null].filter(Boolean).join(" · ") || "—"],
             ["Zone", n.zone || "—"],
@@ -298,7 +311,14 @@ function NodeDrawer({ fleet, name, close }: { fleet: InstanceFleet; name: string
             </div>
             {n.by_org.some((b) => b.memory_bytes > 0) && <div className="flex flex-wrap gap-1.5">{n.by_org.filter((b) => b.memory_bytes > 0).map((b) => <GroupChip key={b.org} group={orgGroups(fleet.orgs).get(b.org) ?? 5}>{orgName.get(b.org) ?? "Other"}</GroupChip>)}</div>}
           </section>
-          <History node={n.name} thresholds={th} />
+          {fleet.metrics.ok && <History node={n.name} thresholds={th} />}
+          <Dialog open={asking} onOpenChange={setAsking} title={`Stop new wakes on ${n.name}?`} keep="Keep it open" action="Stop new wakes" running="Stopping…" testid="node-stop-dialog"
+            consequences={[
+              "What runs here now keeps running until it sleeps.",
+              onlyWakeNode(n, fleet.nodes) ? "No other node takes wakes right now: runtimes and worker hosts that sleep can't wake until one does, or you allow them here again." : "The next wake goes to another node.",
+              "It stays so until an instance admin allows new wakes again.",
+            ]}
+            onAction={async () => { await api.holdNode(n.name, true); await changed(); toast(`No new wakes on ${n.name}`); }} />
         </div>
       )}
     </Drawer>
@@ -309,7 +329,9 @@ function NodeDrawer({ fleet, name, close }: { fleet: InstanceFleet; name: string
 
 type FleetView = "org" | "node";
 
-export function InstanceFleetPage() {
+type LinkProps = { href: string; onClick: (e: React.MouseEvent) => void };
+
+export function InstanceFleetPage({ runtime }: { runtime: (id: string) => LinkProps }) {
   const { fleet, err, loading, load } = useInstanceFleet();
   const [view, setView] = useState<FleetView>(() => (new URLSearchParams(location.search).get("view") === "node" ? "node" : "org"));
   const [node, setNode] = useState<string | null>(null);
@@ -335,14 +357,14 @@ export function InstanceFleetPage() {
         <SegmentedControl label="Show the fleet" value={view} onChange={setView} testid="instance-fleet-view"
           segments={[{ value: "org", label: "By org" }, { value: "node", label: "By node" }]} />
       </div>
-      {view === "org" ? <FleetByOrg fleet={fleet} openNode={setNode} /> : <FleetByNode fleet={fleet} open={setNode} />}
+      {view === "org" ? <FleetByOrg fleet={fleet} openNode={setNode} runtime={runtime} /> : <FleetByNode fleet={fleet} open={setNode} />}
       <p className="m-0 text-s text-dim">A runtime is one person's, and holds all their projects in the org. Instance admins see names, states and resource use, never project content, transcripts or code.</p>
-      <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} />
+      <NodeDrawer fleet={fleet} name={node} close={() => setNode(null)} changed={load} />
     </div>
   );
 }
 
-function FleetByOrg({ fleet, openNode }: { fleet: InstanceFleet; openNode: (n: string) => void }) {
+function FleetByOrg({ fleet, openNode, runtime }: { fleet: InstanceFleet; openNode: (n: string) => void; runtime: (id: string) => LinkProps }) {
   const [q, setQ] = useState("");
   const [onlyTrouble, setOnlyTrouble] = useState(false);
   const [onlyAwake, setOnlyAwake] = useState(false);
@@ -380,8 +402,8 @@ function FleetByOrg({ fleet, openNode }: { fleet: InstanceFleet; openNode: (n: s
       rows.push(
         <tr key={r.id} data-testid="fleet-runtime">
           <Td grow><TreeCell depth={1} expanded={hosts.length ? ropen : undefined} onToggle={() => toggle(r.id)}
-            name={<span className="flex min-w-0 items-center gap-2"><PersonMark name={runtimeName(r)} login={r.owner?.login} avatarUrl={r.owner?.avatar_url} size={18} /><span className="truncate">{runtimeName(r)}</span></span>}
-            sub={r.projects.length ? `Projects: ${r.projects.map((p) => p.name).join(", ")}` : "No projects yet"} /></Td>
+            name={<span className="flex min-w-0 items-center gap-2"><PersonMark name={runtimeName(r)} login={r.owner?.login} avatarUrl={r.owner?.avatar_url} size={18} /><a {...runtime(r.id)} className="truncate text-link" data-testid="fleet-runtime-link">{runtimeName(r)}</a></span>}
+            sub={`${r.workers_running ? `${r.workers_running} ${r.workers_running === 1 ? "worker" : "workers"} at work · ` : ""}${r.projects.length ? `Projects: ${r.projects.map((p) => p.name).join(", ")}` : "No projects yet"}`} /></Td>
           <Td className="text-s text-dim">Runtime</Td>
           <Td><StatePill state={s.state} label={s.word} /></Td>
           <Td className="font-mono text-s text-dim">{r.nodes.length ? [...new Set(r.nodes)].map((n) => (
@@ -397,7 +419,7 @@ function FleetByOrg({ fleet, openNode }: { fleet: InstanceFleet; openNode: (n: s
             <Td grow><TreeCell depth={2} name={`Worker host ${h.name}`} /></Td>
             <Td className="text-s text-dim">Worker host</Td>
             <Td><StatePill state={hs.state} label={hs.word} /></Td>
-            <Td /><Td />
+            <Td className="font-mono text-s text-dim">{h.node ? <button type="button" onClick={() => openNode(h.node!)} className="cursor-pointer border-0 bg-transparent p-0 font-mono text-s text-link hover:underline">{h.node}</button> : "—"}</Td><Td />
           </tr>,
         );
       }
@@ -428,6 +450,7 @@ function FleetByNode({ fleet, open }: { fleet: InstanceFleet; open: (n: string) 
   }
   return (
     <div className="flex flex-col gap-3">
+      {!fleet.metrics.ok && <p className="m-0 text-s text-dim">{metricsNote(fleet)}</p>}
       <div className="flex flex-wrap gap-1.5" aria-label="Colours">
         {fleet.orgs.filter((o) => present.has(o.id)).map((o) => <GroupChip key={o.id} group={groups.get(o.id) ?? 0}>{o.name}</GroupChip>)}
         {present.has("other") && <GroupChip group={5}>Other workspaces</GroupChip>}
@@ -445,7 +468,7 @@ function FleetByNode({ fleet, open }: { fleet: InstanceFleet; open: (n: string) 
             <NodeCard key={n.name} testid="fleet-node" name={n.name} sub={[n.instance_type, n.zone].filter(Boolean).join(" · ")}
               state={<StatePill state={s.state} label={s.word} />} segments={segments} memory={n.memory.percent} cpu={n.cpu.percent} disk={n.disk.percent}
               warn={s.state !== "done" && s.state !== "idle"} onOpen={() => open(n.name)}
-              note={crit ? "New wakes go to other nodes until memory falls below 80%." : n.ready === false ? "Nothing new is placed here." : undefined}
+              note={crit ? "New wakes go to other nodes until memory falls below 80%." : n.ready === false ? "Nothing new is placed here." : n.held ? `${n.held.by || "An instance admin"} stopped new wakes ${clock(n.held.since)}.` : undefined}
               chips={<span className="text-s text-dim">{holds(n, fleet)}</span>} />
           );
         })}

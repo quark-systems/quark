@@ -154,6 +154,12 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   workspaces are left alone. Suspends and wakes go to the request log (`idle-suspend`, `scheduled-wake`, shown on
   `/quark8s/admin`); `idle_suspended` is shown as "Last paused" on the settings page. Suspending only frees the actor's
   worker; worker pods and nodes don't scale down with it yet ([roadmap](../../ROADMAP.md)).
+* **Nodes that take no new wakes** (`nodes.go`). A Quark Cloud instance admin can stop new wakes on a node (`PUT
+  /_nodes/<node>/hold`, `DELETE` to allow them again, `GET /_nodes` to list). Every Worker on it is marked UNAVAILABLE
+  in Substrate, so nothing new is placed there; what runs there is left alone and wakes elsewhere next time. Substrate
+  marks a Ready pod's Worker ACTIVE again whenever the pod changes, so one replica at a time, under a lease, puts holds back every 15 seconds. A
+  wake already under way on a Worker is waited for, at most 2 minutes. Kept in the users table (`META#held-nodes`), with
+  the Workers the hold took out, so a release gives back only those.
 * **Eviction suspend** (`idle.go`, always on, even with `IDLE_TIMEOUT=0`). When a worker goes away (WorkerPool roll or
   scale-down, node drain), Substrate sends SIGTERM to each of its actors, which then has 30 min to be suspended or is
   killed and loses everything since its last snapshot. The workspace's PID1 (`workspace-entrypoint`) traps it without

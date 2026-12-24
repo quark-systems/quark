@@ -21,6 +21,7 @@ import { Connections } from "./Connections";
 import { TelemetryNotice } from "./Telemetry";
 import { SignIn } from "./SignIn";
 import { InstanceAlarms, InstanceFleetPage, InstanceOverview, useAlarmCounts } from "./Instance";
+import { RuntimePage } from "./RuntimePage";
 import { worst } from "./instanceModel";
 import { useOpenQuark } from "./runtime";
 
@@ -91,14 +92,15 @@ export function Console() {
     history.pushState(null, "", routeHref(next));
     setRoute(next);
   }, []);
-  const link = (page: Page, org: string | null) => ({
-    href: pageHref(page, org),
+  const linkTo = (to: Route) => ({
+    href: routeHref(to),
     onClick: (e: React.MouseEvent) => {
       if (e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
       e.preventDefault();
-      go({ page, org, runtime: null });
+      go(to);
     },
   });
+  const link = (page: Page, org: string | null) => linkTo({ page, org, runtime: null });
 
   const orgs = me?.orgs ?? [];
   // A link to an org you aren't in says so, rather than quietly showing another org.
@@ -109,7 +111,7 @@ export function Console() {
   // A member who follows a link to an admin page lands on Home: there are no greyed pages.
   const deployAdmin = !!me?.deployment_admin;
   const page = org ? pageFor(route.page, admin, deployAdmin) : pageFor(route.page, true, deployAdmin);
-  const runtime = page === "usage" ? route.runtime : null;
+  const runtime = page === "usage" || page === "instance-fleet" ? route.runtime : null;
   const instance = isInstancePage(page);
   const alarmCounts = useAlarmCounts(deployAdmin);
   const alarmWorst = worst(alarmCounts);
@@ -254,7 +256,9 @@ export function Console() {
         {org && page === "settings" && <Settings key={org.id} org={org} people={link("people", org.id)}
           changed={(deleted) => { if (deleted) go({ page: "home", org: null, runtime: null }); void loadMe(); }} />}
         {page === "instance" && <InstanceOverview link={(p) => link(p, org?.id ?? route.org)} go={(p) => go({ page: p, org: org?.id ?? route.org, runtime: null })} />}
-        {page === "instance-fleet" && <InstanceFleetPage />}
+        {page === "instance-fleet" && (runtime
+          ? <RuntimePage key={runtime} id={runtime} fleet={link("instance-fleet", org?.id ?? route.org)} />
+          : <InstanceFleetPage runtime={(id) => linkTo({ page: "instance-fleet", org: org?.id ?? route.org, runtime: id })} />)}
         {page === "instance-alarms" && <InstanceAlarms />}
         {page === "instance-access" && <SignIn />}
         {page === "account" && <Account user={me.user} orgs={orgs} open={(id) => go({ page: "home", org: id, runtime: null })} changed={() => void loadMe()}

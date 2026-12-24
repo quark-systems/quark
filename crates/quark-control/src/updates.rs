@@ -246,6 +246,7 @@ mod tests {
             current,
             wake_error: None,
             wake_error_since: None,
+            node: None,
         }
     }
 

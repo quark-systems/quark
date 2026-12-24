@@ -59,7 +59,7 @@ The core instance has the same harness CLIs and `gh` as the node image, since co
 
 - **Key.** On first start the core makes an Ed25519 key and keeps it as `quark/core/signing-key`. It never leaves the data plane.
 - **Registration.** If `<home>/remote/registered.json` is missing, the core reads `quark/core/registration-code` (written by whoever deployed the data plane), registers its public key and address with the control plane, records the org, and deletes the code.
-- **Heartbeat.** Every minute: address, version, epoch and node count, signed with a 5-minute `core` token.
+- **Heartbeat.** Every minute: address, version, epoch and node count, signed with a 5-minute `core` token. It also carries what Quark Cloud's console shows of the runtime: its Projects, and its worker hosts and workers for the instance admin's live map (`fleet`, `quarkd::fleet_report`): each host's health and last sample, and each unfinished worker's title, harness, state, host and memory, at most 200. The title goes through the redactor; no transcript, code or prompt is sent. It costs no sampling of its own: the numbers are the ones admission control took last.
 - **Epoch.** `<home>/remote/epoch` rises on every start and is reported by `GET /v1/remote`. A client that sees it change re-reads state instead of trusting its event cursor, since a restore from Litestream can lose the last second of the log.
 
 ## Durability (D-B)

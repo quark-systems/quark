@@ -17,6 +17,7 @@ pub mod instance;
 pub mod kiro_sso;
 pub mod pages;
 pub mod releases;
+pub mod runtime_map;
 pub mod secret;
 pub mod secrets;
 pub mod sign_in;

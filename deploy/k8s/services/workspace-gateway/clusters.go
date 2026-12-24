@@ -57,6 +57,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
 // coreTemplate is the persona name of the core's template (template-quark-core.yaml). loadPersonas leaves it out, so
@@ -113,6 +115,7 @@ type clusters struct {
 	roles        roleAssumer        // orgs' AWS roles (aws_roles.go); nil assumes none
 	own          ownAccount         // roles in this Quark Cluster's own account (aws_roles.go); zero allows none
 	workers      *clusterWorkers    // worker hosts (cluster_workers.go); nil runs none
+	nodes        *nodeHolds         // nodes that take no new wakes (nodes.go); nil holds none
 	egressSynced map[string]bool    // dp -> its egress policy was put since this gateway started
 	upgrading    map[string]bool    // dp -> an upgrade of it is running (upgrade)
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
@@ -246,6 +249,8 @@ func (c *clusters) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		c.assumeRole(w, r)
 	case r.URL.Path == fleetPath || r.URL.Path == fleetHistoryPath:
 		c.serveFleet(w, r)
+	case r.URL.Path == nodesPath || strings.HasPrefix(r.URL.Path, nodesPath+"/"):
+		c.serveNodes(w, r)
 	case strings.HasPrefix(r.URL.Path, "/_clusters/"):
 		c.manage(w, r)
 	case strings.HasPrefix(r.URL.Path, "/dp/"):
@@ -353,8 +358,15 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 				out["wake_error_since"] = since.UTC().Format(time.RFC3339)
 			}
 		}
-		if current, ok := c.onCurrentTemplate(r.Context(), ref, coreTemplate); ok {
-			out["current"] = current
+		if c.workers != nil {
+			if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil {
+				if current, ok := c.onCurrentTemplate(a, coreTemplate); ok {
+					out["current"] = current
+				}
+				if node := a.GetStatus().GetWorkerAssignment().GetNodeName(); node != "" {
+					out["node"] = node
+				}
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(out)
@@ -383,16 +395,12 @@ type templateNamer interface {
 
 // onCurrentTemplate says whether the actor runs its persona's current template, the newest image; ok is false when
 // that can't be told.
-func (c *clusters) onCurrentTemplate(ctx context.Context, ref actorRef, persona string) (current, ok bool) {
+func (c *clusters) onCurrentTemplate(a *ateapi.Actor, persona string) (current, ok bool) {
 	namer, isNamer := c.g.upgrader.(templateNamer)
-	if c.workers == nil || !isNamer {
+	if !isNamer {
 		return false, false
 	}
 	want, err := namer.TemplateName(persona)
-	if err != nil {
-		return false, false
-	}
-	a, err := c.workers.actors.Actor(ctx, ref)
 	if err != nil {
 		return false, false
 	}

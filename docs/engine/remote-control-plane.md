@@ -71,6 +71,9 @@ An invitation link is `/invite/<code>`. It shows the org, the role and who sent 
 | `POST /v1/orgs/{org}/data-planes {name, region}`, `DELETE …/{dp}` | admin; the registration code is shown once |
 | `POST /v1/data-planes/{dp}/register {code, jwk, address, version}` | the core, once, with its registration code |
 | `POST /v1/data-planes/{dp}/heartbeat {address, version, epoch, nodes}` | the core, with its own `core` token |
+| `GET /v1/instance/fleet`, `…/alarms`, `…/history` | a deployment admin: every org, runtime, worker host and node with its use, and the alarms |
+| `GET /v1/instance/runtimes/{dp}` | a deployment admin: one runtime's worker hosts and workers, joined from its core's last heartbeat (table `runtime_fleet`) and the Quark Cluster's word now. Names, states and use only |
+| `PUT /v1/instance/nodes/{node}/hold`, `DELETE …` | a deployment admin: stop new wakes on a node, or allow them again. What runs there stays until it sleeps |
 | `GET /v1/data-planes/{dp}/jwks.json` | anyone: the core's public key |
 | `GET /v1/orgs/{org}/github` | any member: the linked installation; for an admin, the installations they may link |
 | `PUT /v1/orgs/{org}/github {installation_id}`, `DELETE …` | admin; only an installation on their own GitHub account or an organization they own |

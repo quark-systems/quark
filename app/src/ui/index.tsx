@@ -143,3 +143,5 @@ export { StackBar, NodeCard, GroupChip, TreeCell, GROUP_FILL } from "./Fleet";
 export type { StackSegment } from "./Fleet";
 export { LineChart } from "./LineChart";
 export type { ChartSeries } from "./LineChart";
+export { HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight } from "./RuntimeMap";
+export type { MapLink } from "./RuntimeMap";

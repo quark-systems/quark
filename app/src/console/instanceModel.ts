@@ -102,7 +102,9 @@ export function hostWord(state: string): { state: "busy" | "done" | "idle" | "fa
     case "suspended": return { state: "idle", word: "Asleep" };
     case "suspending": return { state: "busy", word: "Going to sleep" };
     case "resuming": return { state: "busy", word: "Waking" };
-    case "failed": return { state: "failed", word: "Down" };
+    // "crashed" is the Quark Cluster's word for a machine that died; "failed" an older one's.
+    case "crashed": case "failed": return { state: "failed", word: "Down" };
+    case "reverting": return { state: "busy", word: "Repairing" };
     default: return { state: "idle", word: state ? state[0].toUpperCase() + state.slice(1) : "Not known" };
   }
 }
@@ -110,10 +112,19 @@ export function hostWord(state: string): { state: "busy" | "done" | "idle" | "fa
 /** A node's condition in a word, from readiness and the alarm thresholds. */
 export function nodeWord(n: InstanceNode, crit = 90): { state: "done" | "warn" | "failed" | "idle"; word: string } {
   if (n.ready === false) return { state: "failed", word: "Not ready" };
+  if (n.held) return { state: "warn", word: "No new wakes" };
   if ((n.memory.percent ?? 0) >= crit) return { state: "warn", word: "Memory pressure" };
   if ((n.disk.percent ?? 0) >= crit) return { state: "warn", word: "Disk filling" };
   if (n.ready == null) return { state: "idle", word: "Not known" };
   return { state: "done", word: "Ready" };
+}
+
+/** What an admin may do about a node's wakes: only a node runtimes wake on can be stopped, and only a stopped one allowed again. */
+export function wakeAction(n: InstanceNode): "stop" | "allow" | null { return n.held ? "allow" : n.takes_runtimes ? "stop" : null; }
+
+/** Whether stopping wakes on `n` would leave no node taking them. */
+export function onlyWakeNode(n: InstanceNode, nodes: InstanceNode[]): boolean {
+  return !nodes.some((x) => x.name !== n.name && x.taking_wakes && !x.held);
 }
 
 /** Each org keeps one colour on every node: its place in the org list. "other" (what no org owns) is grey. */
