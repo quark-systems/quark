@@ -270,7 +270,7 @@ func (d *ddbKeeperStore) WakeSoon(ctx context.Context, pk string, at time.Time) 
 // last snapshot stays until the new one is uploaded. What a pause costs is the core's open connections.
 //
 // It waits for a quiet moment. A core that has none for CLUSTER_SNAPSHOT_FORCE_AFTER past its due time is paused at work;
-// 0, the default, never interrupts one.
+// 0 never interrupts one.
 //
 // CLUSTER#<dp>: keep_snapshot_at and keep_snapshot_template (the last one saved, and the template it ran then),
 // keep_snapshot_tried, and keep_pause_until (its open tabs are told it is waking until then, not that it is asleep).
@@ -282,7 +282,6 @@ const (
 	snapshotSettle = 5 * time.Minute  // not right after a start
 	snapshotGap    = time.Hour        // never more often than this on the same template
 	snapshotRetry  = 10 * time.Minute // after one that was not saved
-	upgradeForce   = 30 * time.Minute // after an upgrade, a core that is never quiet is paused at work after this long
 	pauseTimeout   = 4 * time.Minute
 )
 
@@ -297,7 +296,7 @@ func (c snapshotConfig) snapshotDue(w idleWorkspace, template string, now time.T
 		return false, false
 	}
 	if template != w.SnapshotTemplate { // upgraded since, or never saved
-		return true, c.force > 0 && now.Sub(w.AwakeSince) >= upgradeForce
+		return true, c.force > 0 && now.Sub(w.AwakeSince) >= c.force
 	}
 	if now.Sub(w.SnapshotAt) < snapshotGap {
 		return false, false

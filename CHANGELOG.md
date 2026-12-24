@@ -16,8 +16,7 @@ page lists every merged pull request.
 - On Quark Cloud, an instance admin can give one runtime more memory, on its page in Fleet, without a release. A running
   one is saved and restarts; one that ran out of memory comes back with more.
 - A Quark Cluster that stays awake saves a snapshot every few hours and after an upgrade, so a crash costs less work. It
-  pauses for a moment to do so, in a quiet minute; agents carry on where they were. `CLUSTER_SNAPSHOT_FORCE_AFTER` lets
-  one that is never quiet be paused at work.
+  pauses for a moment to do so, in a quiet minute, or at work once 4 hours overdue; agents carry on where they were.
 - A Quark Cluster that crashes comes back by itself, from its last snapshot, within about a minute. One that keeps
   crashing is given more time between tries, up to an hour, and shows in the instance alarms. Opening Quark tries at once.
 - A Quark Cluster watches its memory. System health warns at 80%. At 90%, new workers and new projects wait until there

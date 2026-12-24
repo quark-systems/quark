@@ -336,7 +336,7 @@ func main() {
 		go cl.nodes.run(ctx)
 		var snaps snapshotConfig
 		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
-		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "0"))
+		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "4h"))
 		if err := errors.Join(err1, err2); err != nil || snaps.every < 0 || snaps.force < 0 {
 			slog.Error("CLUSTER_SNAPSHOT_EVERY and CLUSTER_SNAPSHOT_FORCE_AFTER are durations", "err", err)
 			os.Exit(2)
