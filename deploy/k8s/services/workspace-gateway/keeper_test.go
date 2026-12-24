@@ -46,6 +46,7 @@ type fakeKeeper struct {
 	lost                 bool // another replica recorded the restart first
 	revertErr, resumeErr error
 	settingsErrs         int // how many tries at the settings fail
+	act                  quarkActivity
 }
 
 func (f *fakeKeeper) Lease(context.Context, string, time.Time) (bool, error) { return f.leased, nil }
@@ -59,12 +60,25 @@ func (f *fakeKeeper) WakeSoon(context.Context, string, time.Time) error {
 	f.calls = append(f.calls, "wake-soon")
 	return nil
 }
+func (f *fakeKeeper) Pausing(context.Context, idleWorkspace, string, time.Time) (bool, error) {
+	f.calls = append(f.calls, "record")
+	return !f.lost, nil
+}
+func (f *fakeKeeper) Paused(context.Context, string) error {
+	f.calls = append(f.calls, "done")
+	return nil
+}
+func (f *fakeKeeper) Activity(context.Context, actorRef) (quarkActivity, error) { return f.act, nil }
+func (f *fakeKeeper) SuspendAsync(context.Context, actorRef) error {
+	f.calls = append(f.calls, "suspend")
+	return nil
+}
 func (f *fakeKeeper) Actor(_ context.Context, ref actorRef) (*ateapi.Actor, error) {
 	st, ok := f.states[ref.atespace]
 	if !ok {
 		return nil, status.Error(codes.NotFound, "no actor")
 	}
-	return &ateapi.Actor{Status: &ateapi.ActorStatus{State: st,
+	return &ateapi.Actor{ActorTemplate: &ateapi.ObjectRef{Name: "core-v2"}, Status: &ateapi.ActorStatus{State: st,
 		Crash: &ateapi.ActorCrash{Message: "out of memory", CrashTime: timestamppb.New(ago(time.Second))}}}, nil
 }
 func (f *fakeKeeper) Revert(context.Context, string, string) error {
@@ -78,6 +92,7 @@ func (f *fakeKeeper) Resume(context.Context, actorRef) error {
 
 func (f *fakeKeeper) keeper(logs *[]requestLog) *keeper {
 	return &keeper{store: f, actors: f, busy: func(dp string) bool { return dp == "dp_upgrading" }, holder: "gw-1",
+		snapshots: snapshotConfig{every: 4 * time.Hour, force: 4 * time.Hour}, spawn: func(f func()) { f() },
 		log: func(e requestLog) { *logs = append(*logs, e) }, now: func() time.Time { return idleNow },
 		settings: func(context.Context, string) error {
 			f.calls = append(f.calls, "settings")
@@ -220,3 +235,72 @@ func TestACrashedClusterSaysWhy(t *testing.T) {
 		t.Fatalf("%d %s", w.Code, w.Body)
 	}
 }
+
+func TestSnapshotDue(t *testing.T) {
+	quietOnly := snapshotConfig{every: 4 * time.Hour}
+	forced := snapshotConfig{every: 4 * time.Hour, force: 4 * time.Hour}
+	at := func(awake, snapshot time.Duration, template string) idleWorkspace {
+		return idleWorkspace{AwakeSince: ago(awake), SnapshotAt: ago(snapshot), SnapshotTemplate: template}
+	}
+	slept := at(3*time.Hour, 9*time.Hour, "v2")
+	slept.Suspended = ago(3 * time.Hour)
+	for _, c := range []struct {
+		name       string
+		cfg        snapshotConfig
+		w          idleWorkspace
+		due, force bool
+	}{
+		{"saved recently", forced, at(9*time.Hour, 2*time.Hour, "v2"), false, false},
+		{"four hours old", forced, at(9*time.Hour, 4*time.Hour, "v2"), true, false},
+		{"eight hours old: at work too", forced, at(9*time.Hour, 8*time.Hour, "v2"), true, true},
+		{"eight hours old, quiet moments only", quietOnly, at(9*time.Hour, 8*time.Hour, "v2"), true, false},
+		{"an idle suspend saved it since", forced, slept, false, false},
+		{"upgraded: soon", forced, at(6*time.Minute, 10*time.Minute, "v1"), true, false},
+		{"upgraded, never quiet", forced, at(31*time.Minute, time.Hour, "v1"), true, true},
+		{"only just started", forced, at(time.Minute, 9*time.Hour, "v1"), false, false},
+		{"not seen running yet", forced, idleWorkspace{}, false, false},
+		{"never saved", forced, idleWorkspace{AwakeSince: ago(10 * time.Minute)}, true, false},
+		{"off", snapshotConfig{force: time.Hour}, at(9*time.Hour, 9*time.Hour, "v1"), false, false},
+	} {
+		if due, force := c.cfg.snapshotDue(c.w, "v2", idleNow); due != c.due || force != c.force {
+			t.Errorf("%s: due %v, force %v", c.name, due, force)
+		}
+	}
+}
+
+func TestKeeperSavesARunningCore(t *testing.T) {
+	paused := []string{"record", "suspend", "resume", "done"}
+	quiet := quarkActivity{LastActivity: ago(2 * time.Minute).Unix()}
+	for _, c := range []struct {
+		name string
+		f    fakeKeeper
+		old  time.Duration // its last snapshot's age
+		seen time.Time
+		want []string
+	}{
+		{name: "quiet", f: fakeKeeper{act: quiet}, old: 5 * time.Hour, want: paused},
+		{name: "not due", f: fakeKeeper{act: quiet}, old: 2 * time.Hour},
+		{name: "working", f: fakeKeeper{act: quarkActivity{Busy: true, LastActivity: ago(time.Hour).Unix()}}, old: 5 * time.Hour},
+		{name: "someone is in the app", f: fakeKeeper{act: quiet}, old: 5 * time.Hour, seen: ago(10 * time.Second)},
+		{name: "working, long overdue", f: fakeKeeper{act: quarkActivity{Busy: true}}, old: 9 * time.Hour, want: paused},
+		{name: "another replica was first", f: fakeKeeper{act: quiet, lost: true}, old: 5 * time.Hour, want: []string{"record"}},
+		// idle_wake_at stays set: the idle controller resumes it.
+		{name: "no room to resume", f: fakeKeeper{act: quiet, resumeErr: errors.New("pool full")}, old: 5 * time.Hour,
+			want: []string{"record", "suspend", "resume"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, w := c.f, keptCluster("dp_a")
+			w.AwakeSince, w.SnapshotAt, w.SnapshotTemplate, w.Seen = ago(10*time.Hour), ago(c.old), "core-v2", c.seen
+			f.leased, f.ws, f.states = true, []idleWorkspace{w}, map[string]ateapi.ActorState{"dp-a": ateapi.ActorState_ACTOR_STATE_RUNNING}
+			var logs []requestLog
+			f.keeper(&logs).tick(context.Background())
+			if !slices.Equal(f.calls, c.want) {
+				t.Errorf("did %v, want %v", f.calls, c.want)
+			}
+		})
+	}
+}
+
+type fakePauses bool
+
+func (f fakePauses) Pausing(context.Context, string) bool { return bool(f) }

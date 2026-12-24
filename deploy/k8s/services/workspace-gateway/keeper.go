@@ -1,6 +1,6 @@
 package main
 
-// The keeper brings crashed Quark Clusters back. Substrate marks a core CRASHED when its sandbox runs out of memory or
+// The keeper brings crashed Quark Clusters back, and keeps their snapshots recent (below). Substrate marks a core CRASHED when its sandbox runs out of memory or
 // its node goes away, and leaves it so. Nobody has to be there: agents work while their person is away. One gateway
 // replica at a time (a lease of its own, so a slow idle suspend never holds it up) looks at every Cluster's core each
 // keeperEvery, and puts a CRASHED one back on its last snapshot, resumes it and hands it its settings.
@@ -20,6 +20,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
@@ -57,6 +58,21 @@ type keeperActors interface {
 	Actor(ctx context.Context, ref actorRef) (*ateapi.Actor, error)
 	Revert(ctx context.Context, atespace, actor string) error
 	Resume(ctx context.Context, ref actorRef) error
+	Activity(ctx context.Context, ref actorRef) (quarkActivity, error)
+	// SuspendAsync returns once the snapshot is on the node; its upload goes on in the background.
+	SuspendAsync(ctx context.Context, ref actorRef) error
+}
+
+// keptActors: like forgetOnSuspend (waking.go), a request after a pause began checks the state again.
+type keptActors struct {
+	*ateProvisioner
+	g *gateway
+}
+
+func (k keptActors) SuspendAsync(ctx context.Context, ref actorRef) error {
+	err := k.ateProvisioner.SuspendAsync(ctx, ref)
+	k.g.forgetRunning(ref)
+	return err
 }
 
 type keeperStore interface {
@@ -67,6 +83,9 @@ type keeperStore interface {
 	Restarting(ctx context.Context, w idleWorkspace, nth int64, at time.Time) (bool, error)
 	// WakeSoon has the idle controller resume the core, which it retries while the pool is full.
 	WakeSoon(ctx context.Context, pk string, at time.Time) error
+	// Pausing records a pause for a snapshot before it starts; false when another replica just did.
+	Pausing(ctx context.Context, w idleWorkspace, template string, at time.Time) (bool, error)
+	Paused(ctx context.Context, pk string) error
 }
 
 type keeper struct {
@@ -80,6 +99,11 @@ type keeper struct {
 	holder string
 	now    func() time.Time
 	pause  time.Duration // between tries to hand over the settings
+
+	snapshots snapshotConfig
+	spawn     func(func()) // runs a pause; main: on a goroutine of its own
+	mu        sync.Mutex
+	pausing   map[string]bool // Clusters being paused here
 }
 
 func (k *keeper) run(ctx context.Context) {
@@ -138,8 +162,11 @@ func (k *keeper) check(ctx context.Context, w idleWorkspace) {
 		}
 		return
 	}
-	if a.GetStatus().GetState() == ateapi.ActorState_ACTOR_STATE_CRASHED {
+	switch a.GetStatus().GetState() {
+	case ateapi.ActorState_ACTOR_STATE_CRASHED:
 		k.restart(ctx, w, a.GetStatus().GetCrash())
+	case ateapi.ActorState_ACTOR_STATE_RUNNING:
+		k.snapshot(ctx, w, a.GetActorTemplate().GetName())
 	}
 }
 
@@ -201,14 +228,21 @@ func (k *keeper) restart(ctx context.Context, w idleWorkspace, crash *ateapi.Act
 type ddbKeeperStore struct{ ddbIdleStore }
 
 func (d *ddbKeeperStore) Restarting(ctx context.Context, w idleWorkspace, nth int64, at time.Time) (bool, error) {
-	cond := "attribute_exists(pk) AND attribute_not_exists(keep_restarted_at)"
-	vals := map[string]types.AttributeValue{":n": n(nth), ":at": n(at.Unix())}
-	if !w.RestartedAt.IsZero() {
-		cond = "keep_restarted_at = :last"
-		vals[":last"] = n(w.RestartedAt.Unix())
+	return d.claim(ctx, w.Key, "keep_restarted_at", w.RestartedAt, at, "keep_restarts = :n",
+		map[string]types.AttributeValue{":n": n(nth)})
+}
+
+// claim sets the time attribute attr to at, with whatever else set names, unless it changed since it was read as last:
+// then another replica was first, and it is false. The idle clock starts over with the actor.
+func (d *ddbKeeperStore) claim(ctx context.Context, pk, attr string, last, at time.Time, set string, vals map[string]types.AttributeValue) (bool, error) {
+	cond := "attribute_exists(pk) AND attribute_not_exists(" + attr + ")"
+	if !last.IsZero() {
+		cond = attr + " = :last"
+		vals[":last"] = n(last.Unix())
 	}
-	expr := "SET keep_restarts = :n, keep_restarted_at = :at REMOVE idle_awake_since" // the idle clock starts over
-	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(w.Key),
+	vals[":at"] = n(at.Unix())
+	expr := "SET " + attr + " = :at, " + set + " REMOVE idle_awake_since"
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(pk),
 		UpdateExpression: &expr, ConditionExpression: &cond, ExpressionAttributeValues: vals})
 	var cf *types.ConditionalCheckFailedException
 	if errors.As(err, &cf) {
@@ -219,4 +253,151 @@ func (d *ddbKeeperStore) Restarting(ctx context.Context, w idleWorkspace, nth in
 
 func (d *ddbKeeperStore) WakeSoon(ctx context.Context, pk string, at time.Time) error {
 	return d.update(ctx, pk, "SET idle_wake_at = :t", map[string]types.AttributeValue{":t": n(at.Unix())})
+}
+
+// --- Snapshots of a running core ---
+//
+// A crash costs everything since the last snapshot, and Substrate makes one only by suspending. An idle core is
+// suspended anyway (idle.go); one whose agents work all day never is, and an upgrade leaves it on the snapshot from
+// before. So the keeper pauses a running core now and then: an asynchronous suspend returns once the snapshot is on the
+// node, and the resume right after keeps those files, so its upload goes on while the agents carry on from memory. The
+// last snapshot stays until the new one is uploaded. What a pause costs is the core's open connections.
+//
+// It waits for a quiet moment. A core that has none for CLUSTER_SNAPSHOT_FORCE_AFTER past its due time is paused at work;
+// 0, the default, never interrupts one.
+//
+// CLUSTER#<dp>: keep_snapshot_at, keep_snapshot_template (the template it ran then) and keep_pause_until (its open tabs
+// are told it is waking until then, not that it is asleep). idle_wake_at is set for the length of the pause: should
+// this gateway die or the pool be full, the idle controller resumes the core.
+
+const (
+	snapshotQuiet  = time.Minute      // nobody and nothing did anything in it for this long
+	snapshotSettle = 5 * time.Minute  // not right after a start
+	snapshotGap    = time.Hour        // never more often than this on the same template
+	upgradeForce   = 30 * time.Minute // after an upgrade, a core that is never quiet is paused at work after this long
+	pauseTimeout   = 4 * time.Minute
+)
+
+type snapshotConfig struct {
+	every time.Duration // CLUSTER_SNAPSHOT_EVERY; 0: none
+	force time.Duration // CLUSTER_SNAPSHOT_FORCE_AFTER; 0: only in quiet moments
+}
+
+// snapshotDue: whether a core running template needs a snapshot at now, and whether it may be paused at work for it.
+func (c snapshotConfig) snapshotDue(w idleWorkspace, template string, now time.Time) (due, force bool) {
+	if c.every <= 0 || w.AwakeSince.IsZero() || now.Sub(w.AwakeSince) < snapshotSettle {
+		return false, false
+	}
+	if template != w.SnapshotTemplate { // upgraded since, or never saved
+		return true, c.force > 0 && now.Sub(w.AwakeSince) >= upgradeForce
+	}
+	if now.Sub(w.SnapshotAt) < snapshotGap {
+		return false, false
+	}
+	age := now.Sub(later(later(w.SnapshotAt, w.Suspended), w.Evicted))
+	return age >= c.every, c.force > 0 && age >= c.every+c.force
+}
+
+// snapshot pauses the core when it is due and may be.
+func (k *keeper) snapshot(ctx context.Context, w idleWorkspace, template string) {
+	now := k.now()
+	due, force := k.snapshots.snapshotDue(w, template, now)
+	if !due {
+		return
+	}
+	if !force {
+		a, err := k.actors.Activity(ctx, w.Ref)
+		if err != nil {
+			slog.Warn("keeper probe; no snapshot", "dp", w.User, "err", err)
+			return
+		}
+		if a.Busy || now.Sub(later(time.Unix(a.LastActivity, 0), w.Seen)) < snapshotQuiet {
+			return
+		}
+	}
+	if !k.begin(w.User) {
+		return
+	}
+	k.spawn(func() { // apart from the tick: a slow pause must not hold up a restart
+		defer k.end(w.User)
+		k.pauseFor(context.WithoutCancel(ctx), w, template, force, now)
+	})
+}
+
+func (k *keeper) pauseFor(ctx context.Context, w idleWorkspace, template string, forced bool, now time.Time) {
+	if ok, err := k.store.Pausing(ctx, w, template, now); err != nil || !ok {
+		if err != nil {
+			slog.Error("keeper record snapshot", "dp", w.User, "err", err)
+		}
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, pauseTimeout)
+	defer cancel()
+	start := k.now()
+	e := requestLog{User: w.User, Action: "snapshot", Result: "ok", Ref: w.Ref, Detail: "in a quiet moment"}
+	if forced {
+		e.Detail = "at work: no quiet moment"
+	}
+	err := k.actors.SuspendAsync(ctx, w.Ref)
+	if err == nil {
+		err = k.actors.Resume(ctx, w.Ref)
+	}
+	if err != nil { // idle_wake_at stays, so the idle controller brings it back
+		e.Result, e.Detail = "failed", e.Detail+": "+err.Error()
+	} else if err := k.store.Paused(ctx, w.Key); err != nil {
+		slog.Error("keeper end of pause", "dp", w.User, "err", err)
+	}
+	e.Detail += "; paused " + k.now().Sub(start).Round(time.Millisecond).String()
+	slog.Info("cluster snapshot", "dp", w.User, "result", e.Result, "detail", e.Detail)
+	k.log(e)
+}
+
+// begin claims the Cluster for a pause here; false while one runs.
+func (k *keeper) begin(dp string) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if k.pausing[dp] {
+		return false
+	}
+	if k.pausing == nil {
+		k.pausing = map[string]bool{}
+	}
+	k.pausing[dp] = true
+	return true
+}
+
+func (k *keeper) end(dp string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.pausing, dp)
+}
+
+func (d *ddbKeeperStore) Pausing(ctx context.Context, w idleWorkspace, template string, at time.Time) (bool, error) {
+	return d.claim(ctx, w.Key, "keep_snapshot_at", w.SnapshotAt, at,
+		"keep_snapshot_template = :t, keep_pause_until = :until, idle_wake_at = :at",
+		map[string]types.AttributeValue{":t": s(template), ":until": n(at.Add(pauseTimeout).Unix())})
+}
+
+func (d *ddbKeeperStore) Paused(ctx context.Context, pk string) error {
+	return d.update(ctx, pk, "REMOVE keep_pause_until, idle_wake_at", nil)
+}
+
+// clusterPauses says whether a sleeping Cluster is only being saved (clusters.go serveCluster).
+type clusterPauses interface {
+	Pausing(ctx context.Context, dp string) bool
+}
+
+type ddbPauses struct {
+	ddb   clusterDDB
+	table string
+}
+
+func (d ddbPauses) Pausing(ctx context.Context, dp string) bool {
+	out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: key("CLUSTER#" + dp),
+		ConsistentRead: aws.Bool(true)})
+	if err != nil {
+		slog.Warn("cluster pause", "dp", dp, "err", err)
+		return false
+	}
+	return time.Now().Before(unix(out.Item, "keep_pause_until"))
 }

@@ -160,6 +160,10 @@ type idleWorkspace struct {
 	// Restarts and RestartedAt: a Cluster's restarts after a crash (keeper.go).
 	Restarts    int64
 	RestartedAt time.Time
+	// SnapshotAt and SnapshotTemplate: its last snapshot while running (keeper.go); Suspended: its last idle suspend.
+	SnapshotAt       time.Time
+	SnapshotTemplate string
+	Suspended        time.Time
 }
 
 type idleActors interface {
@@ -289,7 +293,8 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 			c.suspendSSOStale(ctx, w, b, now)
 			return
 		}
-		if c.cfg.def <= 0 { // idle suspend off: the controller runs for evictions and SSO staleness only
+		// Idle suspend off: the controller runs for evictions and SSO staleness only, and the keeper's clock (keeper.go).
+		if c.cfg.def <= 0 && !w.Cluster {
 			return
 		}
 		if w.AwakeSince.IsZero() { // first look since it (re)started
@@ -546,7 +551,8 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
-		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at")
+		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at",
+		"keep_snapshot_at", "keep_snapshot_template", "idle_suspended")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -562,7 +568,9 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
 						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
 						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen"),
-						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at")})
+						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at"),
+						SnapshotAt: unix(it, "keep_snapshot_at"), SnapshotTemplate: str(it, "keep_snapshot_template"),
+						Suspended: unix(it, "idle_suspended")})
 				}
 				continue
 			}

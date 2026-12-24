@@ -121,6 +121,7 @@ type clusters struct {
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
+	pauses   clusterPauses // Clusters being paused for a snapshot (keeper.go); nil: none are
 }
 
 // clusterActivity keeps when someone last used a Cluster's app, which the idle controller counts as activity
@@ -805,6 +806,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
 	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	if asleep && c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
+		ok, asleep = false, false // only being saved: the app keeps polling, and is back in a moment
+	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")

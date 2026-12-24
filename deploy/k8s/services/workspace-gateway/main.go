@@ -334,8 +334,17 @@ func main() {
 			cl.nodes.ready = g.resources.nodeReady
 		}
 		go cl.nodes.run(ctx)
+		var snaps snapshotConfig
+		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
+		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "0"))
+		if err := errors.Join(err1, err2); err != nil || snaps.every < 0 || snaps.force < 0 {
+			slog.Error("CLUSTER_SNAPSHOT_EVERY and CLUSTER_SNAPSHOT_FORCE_AFTER are durations", "err", err)
+			os.Exit(2)
+		}
+		cl.pauses = ddbPauses{ddb: ddb, table: users}
 		keep := &keeper{store: &ddbKeeperStore{ddbIdleStore{ddb: ddb, users: users, leaseKey: keeperLeaseKey, now: time.Now}},
-			actors: prov, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second,
+			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second,
+			snapshots: snaps, spawn: func(f func()) { go f() },
 			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
 		keeperDone = make(chan struct{})
 		go func() { defer close(keeperDone); keep.run(ctx) }()

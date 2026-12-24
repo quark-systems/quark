@@ -556,13 +556,22 @@ func (p *ateProvisioner) ActorState(ctx context.Context, ref actorRef) (ateapi.A
 
 // Suspend is a synchronous suspend: it returns once the snapshot is in S3, so a lost node can't take it along.
 func (p *ateProvisioner) Suspend(ctx context.Context, ref actorRef) error {
+	return p.suspend(ctx, ref, ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS)
+}
+
+// SuspendAsync returns once the snapshot is captured on the node, and it uploads in the background (keeper.go).
+func (p *ateProvisioner) SuspendAsync(ctx context.Context, ref actorRef) error {
+	return p.suspend(ctx, ref, ateapi.DurabilityMode_DURABILITY_MODE_ASYNCHRONOUS)
+}
+
+func (p *ateProvisioner) suspend(ctx context.Context, ref actorRef, mode ateapi.DurabilityMode) error {
 	c, done, err := p.client()
 	if err != nil {
 		return err
 	}
 	defer done()
 	_, err = c.SuspendActor(ctx, &ateapi.SuspendActorRequest{Actor: &ateapi.ObjectRef{Atespace: ref.atespace, Name: ref.name},
-		Options: &ateapi.SuspendOptions{Mode: ateapi.DurabilityMode_DURABILITY_MODE_SYNCHRONOUS}})
+		Options: &ateapi.SuspendOptions{Mode: mode}})
 	return err
 }
 
