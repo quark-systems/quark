@@ -46,6 +46,7 @@ use crate::coordinator_http::{
     codex_overrides, install, CoordinatorUrls, Tokens, Wiring, BOB_MODE, BOB_PROMPT,
     COORDINATOR_HARNESSES, KIRO_AGENT, PI_EXTENSION,
 };
+use crate::project_repo::github_repo;
 use crate::provision::Layout;
 use crate::sessions::{SessionError, Sessions, WindowSpec};
 
@@ -819,10 +820,26 @@ async fn upstream(url: &str) -> Option<String> {
     git(Some(dir), &["remote", "get-url", "origin"]).await.ok()
 }
 
-/// A clone already at `dest` must be of `source`.
+/// Whether two clone URLs are of one repo: the same text, or one GitHub repo
+/// over SSH or HTTPS. Elsewhere ports and case may tell repos apart.
+fn same_repo(a: &str, b: &str) -> bool {
+    a == b
+        || match (github_repo(a), github_repo(b)) {
+            (Some(a), Some(b)) => a.eq_ignore_ascii_case(&b),
+            _ => false,
+        }
+}
+
+/// A clone already at `dest` must be of `source`. On a Cluster git is told
+/// to reach GitHub over HTTPS (`url.….insteadOf`), and then answers an SSH
+/// origin as an HTTPS one.
 async fn check_origin(dest: &Path, source: &SourceRepo) -> Result<(), EngineError> {
     let origin = git(Some(dest), &["remote", "get-url", "origin"]).await?;
-    if origin == source.url || upstream(&source.url).await.as_deref() == Some(origin.as_str()) {
+    if same_repo(&origin, &source.url)
+        || upstream(&source.url)
+            .await
+            .is_some_and(|u| same_repo(&origin, &u))
+    {
         Ok(())
     } else {
         Err(EngineError::Invalid(format!(
@@ -897,6 +914,64 @@ mod tests {
         assert_eq!(origin.await.unwrap(), url);
         // Adding it again finds the same clone.
         setup.add_source(&command, &source).await.unwrap();
+    }
+
+    /// Two Projects share a repo by its SSH URL, where git answers origins
+    /// over HTTPS, as on a Cluster.
+    #[tokio::test]
+    async fn a_clone_is_known_by_its_repo_not_its_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let quark = upstream(dir.path(), "quark");
+        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test"));
+        let command = dir.path().join("command");
+        let cloned = command.join("repos/quark");
+        setup
+            .add_source(&command, &source("quark", &quark))
+            .await
+            .unwrap();
+        run(
+            &cloned,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "git@github.com:acme/quark.git",
+            ],
+        );
+        run(
+            &cloned,
+            &[
+                "config",
+                "url.https://github.com/.insteadOf",
+                "git@github.com:",
+            ],
+        );
+        let origin = git(Some(&cloned), &["remote", "get-url", "origin"]);
+        assert_eq!(origin.await.unwrap(), "https://github.com/acme/quark.git");
+        for url in [
+            "git@github.com:acme/quark.git",
+            "ssh://git@github.com/acme/quark",
+            "https://github.com/Acme/quark.git",
+        ] {
+            setup
+                .add_source(&command, &source("quark", url))
+                .await
+                .unwrap();
+        }
+        let other = source("quark", "git@github.com:else/quark.git");
+        let err = setup.add_source(&command, &other).await.unwrap_err();
+        assert!(matches!(err, EngineError::Invalid(_)), "{err}");
+
+        // Another server's ports and case may tell repos apart.
+        for (a, b) in [
+            (
+                "https://git.example:8443/a/b",
+                "https://git.example:9443/a/b",
+            ),
+            ("ssh://git@git.example/a/App", "ssh://git@git.example/a/app"),
+        ] {
+            assert!(!same_repo(a, b), "{a} {b}");
+        }
     }
 
     fn source(name: &str, url: &str) -> SourceRepo {
