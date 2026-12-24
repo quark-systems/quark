@@ -30,6 +30,7 @@ pub mod http;
 pub mod mcp;
 pub mod memory;
 pub mod recorder;
+pub mod search;
 
 pub use artifacts::{ArtifactRequest, ArtifactSink, ArtifactSource};
 pub use file::{

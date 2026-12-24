@@ -44,8 +44,12 @@ impl MemoryProposalState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MemoryVerdict {
     /// Send it on for the user's review, with `text` in place of the
-    /// worker's when given.
-    Endorse { text: Option<String> },
+    /// worker's when given; `replaces` names the memories it takes the
+    /// place of.
+    Endorse {
+        text: Option<String>,
+        replaces: Vec<String>,
+    },
     /// It was work: the coordinator filed it as this issue.
     File { issue: String },
     /// Not worth keeping.
@@ -136,6 +140,10 @@ pub struct MemoryProposal {
     /// Why the coordinator proposed the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// The Beads memories it takes the place of: accepting it moves them to
+    /// the archive, naming this one as what replaced them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub replaces: Vec<String>,
 }
 
 /// Accept a memory proposal, optionally edited.
@@ -241,4 +249,81 @@ pub struct MemoryCommit {
     pub date: Option<String>,
     /// Unified diff of what it changed under `memory/`.
     pub patch: String,
+}
+
+/// What a memory is, which decides how fast it fades.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryKind {
+    /// How work is to be done here. Never fades.
+    Rule,
+    /// Something true of the system.
+    Fact,
+    /// A trap, and the way around it.
+    Gotcha,
+    /// How things stood at one moment: a status, a version, a count.
+    Snapshot,
+}
+
+/// How a memory left the ones in force.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryArchiveReason {
+    /// A newer memory says otherwise.
+    Superseded,
+    /// Another memory says the same.
+    Merged,
+    /// It was only true for a while.
+    Expired,
+    /// The repo's docs say it now.
+    MovedToDocs,
+    /// Someone forgot it.
+    Forgotten,
+}
+
+/// What Quark knows about a memory beside its text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryDetails {
+    pub kind: MemoryKind,
+    pub topic: Option<String>,
+    /// 0 to 1: how much it still counts, fading with age by its kind and
+    /// less the more it is read.
+    pub strength: f64,
+    /// Since when it is known to be true (RFC 3339 UTC).
+    pub valid_from: String,
+    /// When it was last checked against the code.
+    pub verified_at: Option<String>,
+    /// How often a session read it in full.
+    pub reads: u32,
+    pub last_read: Option<String>,
+    /// The latest tasks that read it, newest last.
+    pub used_in: Vec<String>,
+    /// The archived memories it took the place of.
+    pub replaced: Vec<String>,
+}
+
+/// A memory no session gets any more, kept with its text.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ArchivedMemory {
+    pub key: String,
+    pub value: String,
+    pub kind: MemoryKind,
+    pub topic: Option<String>,
+    pub reason: MemoryArchiveReason,
+    /// The memory that took its place, if one did.
+    pub superseded_by: Option<String>,
+    pub valid_from: String,
+    /// When it was archived (RFC 3339 UTC).
+    pub valid_to: String,
+    pub reads: u32,
+}
+
+/// Correct what Quark thinks a memory is.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateMemoryDetails {
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    /// Empty clears it.
+    #[serde(default)]
+    pub topic: Option<String>,
 }

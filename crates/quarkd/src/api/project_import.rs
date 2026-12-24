@@ -751,6 +751,10 @@ async fn target(
         }
     }
     out.memory_proposals = proposals;
+    for e in &loaded.book {
+        let (pid, e) = (id.clone(), e.clone());
+        db(state, move |s| s.import_memory_book_entry(&pid, &e)).await?;
+    }
     reindex_library(state, &project).await;
     if loaded.issues().is_some() || loaded.memories().is_some() {
         if let Err(why) = beads_ready(state, &id, deadline).await {

@@ -32,7 +32,7 @@ How sessions use the Project's memory is in two kinds of event:
 - `memory.primed`: a session was given the memory. That is a coordinator's session start, when its hook GETs `/memory`, or a new worker's brief. The payload has `role`, `count` (memories the Project had), `shown` (memories named in what the session got) and `bytes`.
 - `memory.read`: a worker asked for memory with `recall` or `$QUARK_MEMORY_URL`. The payload has `via`, `key` or `query`, and `found`.
 
-A coordinator's own `bd recall` and `bd memories` run in its shell and are not recorded. For example, per Project and day:
+A coordinator's `recall` is not in the event log, and neither is `bd` in its shell. How often each memory is read, by workers and by the coordinator's `recall`, is counted in the store (`reads` in [Memory](../api/memory.md)). For example, per Project and day:
 
 ```sql
 SELECT project, substr(ts, 1, 10) AS day, kind, json_extract(payload, '$.role') AS role, count(*)

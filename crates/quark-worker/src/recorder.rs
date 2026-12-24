@@ -192,16 +192,23 @@ impl Recorder {
         key: Option<&str>,
         query: Option<&str>,
     ) -> Result<String> {
-        let (project, memories) = self.memories(who).await?;
+        let project = self.memory_reader(who).await?;
+        let answer = match &self.memory {
+            Some(m) => crate::memory::recall(m.as_ref(), &project, key, query).await?,
+            None => crate::memory::Recalled {
+                text: "This Project has no memories yet.".into(),
+                ..Default::default()
+            },
+        };
         let read = crate::memory::MemoryEvent::Read {
             via: via.to_string(),
             key: key.map(str::to_string),
             query: query.map(str::to_string),
-            found: crate::memory::found(&memories, key, query),
+            found: answer.found,
         };
         match NewEvent::typed(
             self.host.clone(),
-            project,
+            project.clone(),
             Some(who.task.clone()),
             kinds::MEMORY_READ,
             &read,
@@ -213,16 +220,15 @@ impl Recorder {
             }
             Err(e) => tracing::warn!(error = %e, "could not record a memory read"),
         }
-        Ok(crate::memory::recall(&memories, key, query))
+        if let (Some(m), false) = (&self.memory, answer.read.is_empty()) {
+            m.was_read(&project, Some(&who.task), &answer.read).await;
+        }
+        Ok(answer.text)
     }
 
-    /// The Project's memories as `who` may read them, with the Project: its
-    /// task must exist and `who` must be its current worker. Empty without a
-    /// memory source.
-    async fn memories(
-        &self,
-        who: &WorkerIdentity,
-    ) -> Result<(ProjectId, BTreeMap<String, String>)> {
+    /// The Project whose memories `who` may read: its task must exist and
+    /// `who` must be its current worker.
+    async fn memory_reader(&self, who: &WorkerIdentity) -> Result<ProjectId> {
         let binding = self.binding_of(&who.task, &who.generation).await?;
         if binding.generation != who.generation {
             return Err(CoreError::Refused(format!(
@@ -230,11 +236,7 @@ impl Recorder {
                 who.generation, who.task
             )));
         }
-        let memories = match &self.memory {
-            Some(m) => m.memories(&binding.project).await?,
-            None => BTreeMap::new(),
-        };
-        Ok((binding.project, memories))
+        Ok(binding.project)
     }
 
     /// The task's binding as `generation` sees it. A worker can speak (a

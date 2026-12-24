@@ -9,9 +9,9 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    AcceptMemoryProposal, DraftIssue, ErrorBody, FileMemoryProposal, MemoryChange, MemoryCommit,
-    MemoryEntry, MemoryProposal, MemoryProposalState, MemoryScope, PromoteMemoryEntry,
-    RejectMemoryProposal, UserMemoryEntry,
+    AcceptMemoryProposal, DraftIssue, ErrorBody, FileMemoryProposal, MemoryArchiveReason,
+    MemoryChange, MemoryCommit, MemoryEntry, MemoryProposal, MemoryProposalState, MemoryScope,
+    PromoteMemoryEntry, RejectMemoryProposal, UserMemoryEntry,
 };
 use serde::Deserialize;
 use utoipa::IntoParams;
@@ -196,6 +196,22 @@ pub async fn accept(
             .await?;
         entry.id = key.clone();
         entry.path = format!("beads:{key}");
+        // The user accepted it with what it replaces, so those go to the
+        // archive. One already gone is nothing to stop for.
+        for old in proposal.replaces.iter().filter(|k| **k != key) {
+            let put = crate::memory_book::put_away(
+                &state.beads,
+                &state.store,
+                &state.layout.home,
+                &project_id,
+                old,
+                MemoryArchiveReason::Superseded,
+                Some(&key),
+            );
+            if let Err(e) = put.await {
+                tracing::warn!(project = %project_id, memory = %old, error = %e, "a replaced memory stays in force");
+            }
+        }
         entry.beads_key = Some(key);
     } else {
         let (Some(bare), Some(root)) = (project.project_repo_path.clone(), root.clone()) else {
@@ -288,10 +304,16 @@ async fn accept_change(
             .revise(&state.store, home, &project_id, &key, &text)
             .await?;
     } else {
-        state
-            .beads
-            .forget(&state.store, home, &project_id, &key)
-            .await?;
+        crate::memory_book::put_away(
+            &state.beads,
+            &state.store,
+            home,
+            &project_id,
+            &key,
+            MemoryArchiveReason::Forgotten,
+            None,
+        )
+        .await?;
     }
     let entry = MemoryEntry {
         id: key.clone(),
@@ -326,7 +348,7 @@ async fn accept_change(
             )
         } else {
             crate::chat::engine_note(
-                &format!("Project memory: the user accepted forgetting `{key}`; it is gone."),
+                &format!("Project memory: the user accepted forgetting `{key}`; no session gets it any more."),
                 "",
             )
         };
@@ -367,7 +389,7 @@ fn tell_coordinator(
     let mut what = match &entry.beads_key {
         Some(key) => format!(
             "Project memory: a new memory was added to the Project's Beads as `{key}` \
-             (`bd recall {key}`). Apply it from your next plan on."
+             (`recall` reads it by that key). Apply it from your next plan on."
         ),
         None => format!(
             "Project memory: a new entry was accepted and committed to the Project repo at project/{}. \

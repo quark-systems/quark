@@ -40,6 +40,8 @@ pub struct NewProposal {
     pub change: MemoryChange,
     pub target: Option<String>,
     pub reason: Option<String>,
+    /// The memories it takes the place of.
+    pub replaces: Vec<String>,
 }
 
 /// Tasks whose worker has finished: learnings are proposed from then on.
@@ -51,7 +53,8 @@ const FINISHED: [TaskState; 4] = [
 ];
 
 const PROPOSAL_SELECT: &str = "SELECT id, project_id, text, evidence, source, state, proposed_at, \
-                               decided_at, decided_by, entry, issue_id, change, target, reason \
+                               decided_at, decided_by, entry, issue_id, change, target, reason, \
+                               replaces \
                                FROM memory_proposals";
 
 fn state_str(s: MemoryProposalState) -> &'static str {
@@ -79,6 +82,14 @@ fn source_str(s: MemorySource) -> &'static str {
         MemorySource::Worker => "worker",
         MemorySource::Coordinator => "coordinator",
     }
+}
+
+/// NULL when it replaces nothing, as in older rows.
+fn replaces_json(keys: &[String]) -> Result<Option<String>> {
+    if keys.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(keys)?))
 }
 
 /// A JSON column; an unreadable one is a storage fault, reported as such.
@@ -129,6 +140,10 @@ fn proposal_from_row(r: &Row) -> rusqlite::Result<MemoryProposal> {
         },
         target: r.get(12)?,
         reason: r.get(13)?,
+        replaces: match r.get::<_, Option<String>>(14)? {
+            Some(_) => json(r, 14)?,
+            None => Vec::new(),
+        },
     })
 }
 
@@ -159,8 +174,8 @@ impl Store {
         self.write(|tx, events| {
             let inserted = tx.execute(
                 "INSERT OR IGNORE INTO memory_proposals (id, project_id, task_id, task_event_id,
-                     text, evidence, source, state, proposed_at, change, target, reason)
-                 VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                     text, evidence, source, state, proposed_at, change, target, reason, replaces)
+                 VALUES (?1, ?2, NULL, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                 params![
                     p.id,
                     project_id,
@@ -172,6 +187,7 @@ impl Store {
                     change_str(p.change),
                     p.target,
                     p.reason,
+                    replaces_json(&p.replaces)?,
                 ],
             )?;
             if inserted == 0 {
@@ -251,11 +267,12 @@ impl Store {
                 change: p.change,
                 target: p.target,
                 reason: p.reason,
+                replaces: p.replaces,
             };
             let inserted = tx.execute(
                 "INSERT INTO memory_proposals (id, project_id, task_id, task_event_id, text,
-                     evidence, source, state, proposed_at, change, target, reason)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                     evidence, source, state, proposed_at, change, target, reason, replaces)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                  ON CONFLICT (task_event_id) DO NOTHING",
                 params![
                     proposal.id,
@@ -270,6 +287,7 @@ impl Store {
                     change_str(proposal.change),
                     proposal.target,
                     proposal.reason,
+                    replaces_json(&proposal.replaces)?,
                 ],
             )?;
             if inserted == 0 {
@@ -432,9 +450,14 @@ impl Store {
             }
             let reason = Some(note.trim().to_string());
             let (proposal, event) = match verdict {
-                MemoryVerdict::Endorse { text } => (
+                MemoryVerdict::Endorse { text, replaces } => (
                     MemoryProposal {
                         text: text.unwrap_or_else(|| old.text.clone()),
+                        replaces: if replaces.is_empty() {
+                            old.replaces.clone()
+                        } else {
+                            replaces
+                        },
                         state: MemoryProposalState::Proposed,
                         reason,
                         ..old
@@ -490,7 +513,7 @@ fn decide(
     let entry = p.entry.as_ref().map(serde_json::to_string).transpose()?;
     tx.execute(
         "UPDATE memory_proposals SET text = ?2, state = ?3, decided_at = ?4, decided_by = ?5,
-             entry = ?6, issue_id = ?7, reason = ?8
+             entry = ?6, issue_id = ?7, reason = ?8, replaces = ?9
          WHERE id = ?1",
         params![
             p.id,
@@ -500,7 +523,8 @@ fn decide(
             p.decided_by,
             entry,
             p.issue_id,
-            p.reason
+            p.reason,
+            replaces_json(&p.replaces)?,
         ],
     )?;
     append_event(
@@ -591,6 +615,7 @@ mod tests {
                             change: MemoryChange::Add,
                             target: None,
                             reason: None,
+                            replaces: Vec::new(),
                         },
                     )
                     .unwrap()
@@ -674,6 +699,7 @@ mod tests {
                 a,
                 MemoryVerdict::Endorse {
                     text: Some("a, tightened".into()),
+                    replaces: Vec::new(),
                 },
                 "a real build quirk",
             )
@@ -692,6 +718,7 @@ mod tests {
                 a,
                 MemoryVerdict::Endorse {
                     text: Some("a, with b merged in".into()),
+                    replaces: Vec::new(),
                 },
                 "merged a duplicate",
             )
@@ -749,6 +776,7 @@ mod tests {
                     change: MemoryChange::Add,
                     target: None,
                     reason: None,
+                    replaces: Vec::new(),
                 },
             )
             .unwrap()

@@ -17,7 +17,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use axum::Router;
 use http_body_util::BodyExt;
-use quark_systems::{TaskKind, TaskState};
+use quark_systems::{MemoryChange, MemoryEvidence, MemorySource, TaskKind, TaskState};
 use quarkd::api::{self, AppState};
 use quarkd::beads::Beads;
 use quarkd::chat::RecordingInput;
@@ -25,7 +25,7 @@ use quarkd::engine::{EngineTask, FleetSnapshot, Hold, StatusEntry, StubEngine, S
 use quarkd::harness::HarnessRegistry;
 use quarkd::projector::Projector;
 use quarkd::provision::Layout;
-use quarkd::store::Store;
+use quarkd::store::{NewProposal, Store};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -562,7 +562,7 @@ async fn an_accepted_learning_becomes_a_beads_memory_or_user_memory() {
     assert_eq!(accepted["entry"]["beads_key"], key);
     assert_eq!(accepted["entry"]["path"], format!("beads:{key}"));
     let told = told(&h).await;
-    assert!(told.contains(&format!("bd recall {key}")), "{told}");
+    assert!(told.contains(&format!("Beads as `{key}`")), "{told}");
 
     let (_, mems) = call(
         &h.app,
@@ -599,9 +599,65 @@ async fn an_accepted_learning_becomes_a_beads_memory_or_user_memory() {
     .await;
     assert_eq!(mems.as_array().unwrap().len(), 1);
 
+    // A newer fact takes its place: accepting it archives the old one.
+    let newer = h
+        .store
+        .propose_memory(
+            &pid,
+            NewProposal {
+                task_event_id: None,
+                task_id: None,
+                text: "tmux 3.6 reports pane exits itself".into(),
+                evidence: MemoryEvidence::default(),
+                source: MemorySource::Coordinator,
+                change: MemoryChange::Add,
+                target: None,
+                reason: None,
+                replaces: vec![key.into()],
+            },
+        )
+        .unwrap()
+        .unwrap();
+    let (status, accepted) =
+        call(&h.app, "POST", &format!("{uri}/{}:accept", newer.id), None).await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let new_key = "tmux-3-6-reports-pane-exits";
+    assert_eq!(accepted["entry"]["beads_key"], new_key);
+    let list = format!("/v1/projects/{pid}/beads/memories");
+    let archive = format!("/v1/projects/{pid}/memory/archive");
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    assert_eq!(mems.as_array().unwrap().len(), 1, "{mems}");
+    assert_eq!(mems[0]["key"], new_key);
+    assert_eq!(mems[0]["details"]["replaced"], json!([key]));
+    let (_, old) = call(&h.app, "GET", &archive, None).await;
+    assert_eq!(old[0]["key"], key);
+    assert_eq!(old[0]["reason"], "superseded");
+    assert_eq!(old[0]["superseded_by"], new_key);
+
+    let one = format!("{list}/{new_key}");
+    let (status, set) = call(
+        &h.app,
+        "PATCH",
+        &one,
+        Some(json!({"kind": "gotcha", "topic": "tmux"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{set}");
+    assert_eq!(set["details"]["kind"], "gotcha");
+    assert_eq!(set["details"]["topic"], "tmux");
+    let (status, _) = call(&h.app, "PATCH", &format!("{list}/none"), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = call(&h.app, "POST", &format!("{archive}/{key}/restore"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, mems) = call(&h.app, "GET", &list, None).await;
+    assert_eq!(mems.as_array().unwrap().len(), 2, "{mems}");
+
     let forget = format!("/v1/projects/{pid}/beads/memories/{key}");
     let (status, _) = call(&h.app, "DELETE", &forget, None).await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, old) = call(&h.app, "GET", &archive, None).await;
+    assert_eq!(old[0]["reason"], "forgotten");
     let (status, _) = call(&h.app, "DELETE", &forget, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }

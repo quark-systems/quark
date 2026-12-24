@@ -21,6 +21,7 @@ use quark_systems::{
 };
 
 use crate::project_export::{hash_tree, MANIFEST, TARGETS_DIR};
+use crate::store::BookEntry;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ImportError {
@@ -160,6 +161,9 @@ pub struct Loaded {
     pub project: BundleProject,
     pub decisions: Vec<Decision>,
     pub proposals: Vec<MemoryProposal>,
+    /// What the Project knows of its memories, and the archived ones; empty
+    /// in a bundle from before it was kept.
+    pub book: Vec<BookEntry>,
 }
 
 impl Loaded {
@@ -196,6 +200,10 @@ pub fn load(root: &Path, t: &BundleTarget) -> Result<Loaded, ImportError> {
             &t.dir,
             "memory-proposals.jsonl",
         )?,
+        book: match dir.join("memory-book.jsonl").is_file() {
+            true => jsonl(&read("memory-book.jsonl")?, &t.dir, "memory-book.jsonl")?,
+            false => Vec::new(),
+        },
         project,
         dir,
     })

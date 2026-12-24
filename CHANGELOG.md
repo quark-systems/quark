@@ -18,6 +18,11 @@ page lists every merged pull request.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).
+- Project memory now knows how old, how used and how certain each memory is. Sessions start with the memories that count
+  most and the ones that bear on their work instead of the first of an alphabetical list, coordinators and workers search
+  the rest by words with `recall`, and a wake names the few memories that bear on it.
+- A memory proposal can say which memories it replaces. Replaced and forgotten memories go to an archive with their text,
+  and can be put back.
 
 ### Security
 

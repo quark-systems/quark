@@ -446,16 +446,29 @@ impl Supervisor {
         self.recorder = Arc::new(recorder);
     }
 
-    /// The memory section of a new worker's brief, if the Project has any.
-    /// A slow or failing read leaves it out rather than holding the launch.
-    async fn memory_section(&self, project: &ProjectId, task: &TaskId) -> Option<String> {
+    /// The memory section of a new worker's brief: the memories that bear
+    /// most on `brief`, if the Project has any. A slow or failing read
+    /// leaves it out rather than holding the launch.
+    async fn memory_section(
+        &self,
+        project: &ProjectId,
+        task: &TaskId,
+        brief: &str,
+    ) -> Option<String> {
         let memory = self.memory.as_ref()?;
-        match tokio::time::timeout(MEMORY_READ_TIMEOUT, memory.memories(project)).await {
-            Ok(Ok(m)) => {
-                let section = quark_worker::memory::brief_section(&m)?;
+        let read = async {
+            let count = memory.memories(project).await?.len();
+            let top = memory
+                .for_brief(project, brief, quark_worker::memory::BRIEF_MEMORIES)
+                .await?;
+            Ok::<_, quark_core::CoreError>((count, top))
+        };
+        match tokio::time::timeout(MEMORY_READ_TIMEOUT, read).await {
+            Ok(Ok((count, top))) => {
+                let section = quark_worker::memory::brief_section(&top, count)?;
                 let primed = quark_worker::memory::MemoryEvent::Primed {
                     role: "worker".into(),
-                    count: m.len(),
+                    count,
                     shown: quark_worker::memory::shown(&section),
                     bytes: section.len(),
                 };
@@ -794,7 +807,7 @@ impl Supervisor {
         // A resumed conversation already has its brief, memory included.
         let memory = match resume {
             true => None,
-            false => self.memory_section(project, task).await,
+            false => self.memory_section(project, task, &a.brief).await,
         };
         let mut plan = launch::plan(&launch::Inputs {
             manifest: &manifest,

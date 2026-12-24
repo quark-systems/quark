@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use quark_coordinator::tools::Agent;
@@ -202,7 +203,18 @@ pub struct InputBrain {
     store: Arc<Store>,
     input: Arc<dyn CoordinatorInput>,
     compactor: Option<Arc<crate::compaction::Compactor>>,
+    memory: Option<Arc<crate::beads::WorkerMemory>>,
+    /// When each Project's wakes last named a memory.
+    named: std::sync::Mutex<HashMap<(String, String), Instant>>,
 }
+
+/// Most memories a wake names, and most characters of each.
+const WAKE_MEMORIES: usize = 5;
+const WAKE_MEMORY_CHARS: usize = 300;
+/// Longest a wake waits for them.
+const WAKE_MEMORY_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long a wake does not repeat a memory an earlier one named.
+const WAKE_MEMORY_REPEAT: Duration = Duration::from_secs(2 * 60 * 60);
 
 impl InputBrain {
     pub fn new(store: Arc<Store>, input: Arc<dyn CoordinatorInput>) -> Self {
@@ -210,7 +222,61 @@ impl InputBrain {
             store,
             input,
             compactor: None,
+            memory: None,
+            named: Default::default(),
         }
+    }
+
+    /// Name, in each wake, the memories that bear on it.
+    pub fn with_memory(mut self, memory: Arc<crate::beads::WorkerMemory>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The part of a wake that names what the Project knows about its
+    /// items; empty when nothing bears on them or memory is slow to read.
+    /// With the keys it names.
+    async fn known(&self, project: &ProjectId, turn: &Turn) -> (String, Vec<String>) {
+        let none = || (String::new(), Vec::new());
+        let Some(memory) = &self.memory else {
+            return none();
+        };
+        let about: Vec<&str> = turn.items.iter().map(|i| i.summary.as_str()).collect();
+        let about = about.join("\n");
+        let read = memory.telling(project.as_str(), &about, WAKE_MEMORIES);
+        let found = match tokio::time::timeout(WAKE_MEMORY_TIMEOUT, read).await {
+            Ok(Ok(found)) => found,
+            Ok(Err(e)) => {
+                tracing::warn!(%project, error = %e, "a wake goes without the Project's memories");
+                return none();
+            }
+            Err(_) => return none(),
+        };
+        let mut named = self.named.lock().unwrap();
+        named.retain(|_, at| at.elapsed() < WAKE_MEMORY_REPEAT);
+        let new: Vec<_> = found
+            .into_iter()
+            .filter(|(k, _)| !named.contains_key(&(project.to_string(), k.clone())))
+            .collect();
+        if new.is_empty() {
+            return none();
+        }
+        let lines: Vec<String> = new
+            .iter()
+            .map(|(k, text)| {
+                let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+                let mut cut: String = line.chars().take(WAKE_MEMORY_CHARS).collect();
+                if cut.len() < line.len() {
+                    cut.push('…');
+                }
+                format!("    `{k}`: {cut}\n")
+            })
+            .collect();
+        let text = format!(
+            "- [memory] What the Project knows that may bear on this (`recall` reads one in full):\n{}",
+            lines.concat()
+        );
+        (text, new.into_iter().map(|(k, _)| k).collect())
     }
 
     /// Hold a wake while `compactor` compacts its coordinator.
@@ -224,7 +290,16 @@ impl InputBrain {
 impl Brain for InputBrain {
     async fn wake(&self, project: &ProjectId, turn: &Turn) -> Result<()> {
         let ws = workspace(&self.store, project).await?;
-        match self.input.send(&ws, &turn.briefing()).await {
+        let mut briefing = turn.briefing();
+        let (known, keys) = self.known(project, turn).await;
+        briefing.push_str(&known);
+        let sent = self.input.send(&ws, &briefing).await;
+        if sent.is_ok() {
+            let now = Instant::now();
+            let keys = keys.into_iter().map(|k| ((project.to_string(), k), now));
+            self.named.lock().unwrap().extend(keys);
+        }
+        match sent {
             Ok(Delivery::Confirmed) => Ok(()),
             // Typed and submitted into a coordinator that was between turns
             // ([`Brain::ready`]), yet its log did not show it: its harness
@@ -291,6 +366,7 @@ pub struct EngineHands {
     side_chats: Option<Arc<crate::side_chats::SideChats>>,
     issues: Option<crate::issues::Issues>,
     health: Option<crate::system_health::Probe>,
+    memory: Option<Arc<crate::beads::WorkerMemory>>,
 }
 
 impl EngineHands {
@@ -302,7 +378,40 @@ impl EngineHands {
             side_chats: None,
             issues: None,
             health: None,
+            memory: None,
         }
+    }
+
+    /// What `recall` reads.
+    pub fn with_memory(mut self, memory: Arc<crate::beads::WorkerMemory>) -> Self {
+        self.memory = Some(memory);
+        self
+    }
+
+    /// The memories that already say something close to `text`, to tell the
+    /// coordinator when it proposes a new one. Empty when there are none or
+    /// they cannot be read now.
+    async fn close_to(&self, project: &str, text: &str, but: &[String]) -> String {
+        let Some(memory) = &self.memory else {
+            return String::new();
+        };
+        let read = memory.telling(project, text, 3 + but.len());
+        let Ok(Ok(found)) = tokio::time::timeout(WAKE_MEMORY_TIMEOUT, read).await else {
+            return String::new();
+        };
+        let near: Vec<String> = found
+            .into_iter()
+            .filter(|(k, _)| !but.contains(k) && !k.starts_with(crate::beads::RULE_KEY_PREFIX))
+            .take(3)
+            .map(|(k, _)| format!("`{k}`"))
+            .collect();
+        if near.is_empty() {
+            return String::new();
+        }
+        format!(
+            " The Project already has {} on this. If the new one takes the place of any, vet it with `endorse` and `replaces`; if one already says it, drop this.",
+            near.join(", ")
+        )
     }
 
     /// Works out what splitting `project` as `spec` says would do.
@@ -1013,6 +1122,7 @@ fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Re
         change,
         target: Some(key.to_string()),
         reason: Some(why.to_string()),
+        replaces: Vec::new(),
     })
 }
 
@@ -1349,8 +1459,40 @@ impl Hands for EngineHands {
             ToolCall::TellUser { .. } => Err(CoreError::Invalid(
                 quark_coordinator::tools::TELL_USER_RETIRED.into(),
             )),
-            ToolCall::Remember { fact } => {
+            ToolCall::Recall { key, query } => {
+                let memory = self.memory.as_ref().ok_or_else(|| {
+                    CoreError::Invalid("memories are not available in this daemon".into())
+                })?;
+                let given = |s: &Option<String>| {
+                    s.as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                };
+                let (key, query) = (given(key), given(query));
+                let pid = ProjectId::new(ws.project_id.clone());
+                let answer = quark_worker::memory::recall(
+                    memory.as_ref(),
+                    &pid,
+                    key.as_deref(),
+                    query.as_deref(),
+                )
+                .await?;
+                if !answer.read.is_empty() {
+                    quark_worker::ProjectMemory::was_read(
+                        memory.as_ref(),
+                        &pid,
+                        None,
+                        &answer.read,
+                    )
+                    .await;
+                }
+                Ok(answer.text)
+            }
+            ToolCall::Remember { fact, replaces } => {
                 crate::memory::validate_text(fact).map_err(CoreError::Invalid)?;
+                let replaces: Vec<String> = replaces.iter().map(|k| k.trim().into()).collect();
+                let near = self.close_to(&ws.project_id, fact, &replaces).await;
                 let proposal = NewProposal {
                     task_event_id: None,
                     task_id: None,
@@ -1360,10 +1502,14 @@ impl Hands for EngineHands {
                     change: MemoryChange::Add,
                     target: None,
                     reason: None,
+                    replaces,
                 };
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                blocking(move || store.propose_memory(&pid, proposal)).await?;
-                Ok("Proposed for Project memory; the user reviews it.".into())
+                let made = blocking(move || store.propose_memory(&pid, proposal)).await?;
+                let id = made.map_or(String::new(), |m| format!(" as {}", m.id));
+                Ok(format!(
+                    "Proposed for Project memory{id}; the user reviews it.{near}"
+                ))
             }
             ToolCall::ReviseMemory { key, text, why } => {
                 crate::memory::validate_text(text).map_err(CoreError::Invalid)?;
@@ -1430,6 +1576,7 @@ impl Hands for EngineHands {
                 id,
                 verdict,
                 text,
+                replaces,
                 issue,
                 reason,
             } => {
@@ -1444,6 +1591,7 @@ impl Hands for EngineHands {
                         }
                         MemoryVerdict::Endorse {
                             text: text.as_ref().map(|t| t.trim().to_string()),
+                            replaces: replaces.iter().map(|k| k.trim().into()).collect(),
                         }
                     }
                     ("file", Some(i)) => MemoryVerdict::File { issue: i.clone() },
@@ -1675,7 +1823,7 @@ impl Hands for EngineHands {
                         Some(p) => store.get_project(&p),
                         None if !store.project_children(&pid)?.is_empty() => Ok(me),
                         None => Err(StoreError::Conflict(
-                            "This Project has no group, so no group memory; its own is in `bd memories`."
+                            "This Project has no group, so no group memory; `recall` reads its own."
                                 .into(),
                         )),
                     }
@@ -2214,6 +2362,7 @@ mod tests {
                 &p,
                 &ToolCall::Remember {
                     fact: "Run cargo nextest, not cargo test.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2496,6 +2645,7 @@ mod tests {
                     change: MemoryChange::Add,
                     target: None,
                     reason: None,
+                    replaces: Vec::new(),
                 },
             )
             .unwrap()
@@ -2520,6 +2670,7 @@ mod tests {
                     text: None,
                     issue: Some("qk-3".into()),
                     reason: "It is a follow-up.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2535,6 +2686,7 @@ mod tests {
                 &p,
                 &ToolCall::Remember {
                     fact: "The box is up.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2552,6 +2704,7 @@ mod tests {
                     text: None,
                     issue: None,
                     reason: "Snapshot state.".into(),
+                    replaces: Vec::new(),
                 },
             )
             .await
@@ -2717,7 +2870,13 @@ mod tests {
         let hands = EngineHands::new(store.clone(), engine.clone());
         for fact in ["Keep it small.", "The box is up."] {
             hands
-                .run(&p, &ToolCall::Remember { fact: fact.into() })
+                .run(
+                    &p,
+                    &ToolCall::Remember {
+                        fact: fact.into(),
+                        replaces: Vec::new(),
+                    },
+                )
                 .await
                 .unwrap();
         }
@@ -3142,6 +3301,92 @@ mod tests {
         fn last_typed(&self, _: &str) -> Option<OffsetDateTime> {
             *self.1.lock().unwrap()
         }
+    }
+
+    #[tokio::test]
+    async fn memory_that_bears_on_the_work_reaches_the_coordinator() {
+        let (store, engine, p) = setup();
+        let home = tempfile::tempdir().unwrap();
+        let bd = crate::memory_book::tests::fake_bd(
+            home.path(),
+            p.as_str(),
+            &[
+                (
+                    "gateway-lock",
+                    "Two gateway processes on one stack fight over the Glue lock.",
+                ),
+                ("icons", "Icons squeezed to dots need flex none."),
+                (
+                    "quark-rule-merge",
+                    "Merge your own pull requests once CI is green.",
+                ),
+            ],
+        );
+        let memory = Arc::new(
+            crate::beads::WorkerMemory::new(Some(bd), home.path().into()).with_store(store.clone()),
+        );
+
+        // A wake names what bears on its items, and not again soon after.
+        let typed = Arc::new(Typed::default());
+        let brain = InputBrain::new(store.clone(), typed.clone()).with_memory(memory.clone());
+        let turn = Turn {
+            id: format!("{p}#1"),
+            items: vec![quark_coordinator::WakeItem {
+                source: quark_core::Seq(1),
+                task: None,
+                need: quark_coordinator::Need::Inbound,
+                summary: "the gateway cannot take the Glue lock".into(),
+                key: "k".into(),
+            }],
+            attempt: 1,
+        };
+        brain.wake(&p, &turn).await.unwrap();
+        brain.wake(&p, &turn).await.unwrap();
+        let sent = typed.0.lock().unwrap().clone();
+        let extra = sent[0].strip_prefix(&turn.briefing()).unwrap();
+        assert!(extra.starts_with("- [memory] "), "{extra}");
+        assert!(
+            extra.contains("\n    `gateway-lock`: Two gateway"),
+            "{extra}"
+        );
+        assert!(
+            !extra.contains("icons") && !extra.contains("merge"),
+            "{extra}"
+        );
+        assert_eq!(sent[1], turn.briefing());
+
+        let hands = EngineHands::new(store.clone(), engine).with_memory(memory);
+        let recall = |key: Option<&str>, query: Option<&str>| ToolCall::Recall {
+            key: key.map(Into::into),
+            query: query.map(Into::into),
+        };
+        let out = hands
+            .run(&p, &recall(None, Some("lock gateway")))
+            .await
+            .unwrap();
+        assert!(out.starts_with("## gateway-lock\n"), "{out}");
+        hands
+            .run(&p, &recall(Some("gateway-lock"), None))
+            .await
+            .unwrap();
+        let book = store.memory_book(p.as_str()).unwrap();
+        let reads = |k: &str| book.iter().find(|e| e.key == k).unwrap().reads;
+        assert_eq!((reads("gateway-lock"), reads("icons")), (2, 0));
+
+        // A new fact close to one the Project has says so.
+        let fact = |replaces: Vec<String>| ToolCall::Remember {
+            fact: "The gateway now queues for the Glue lock instead of failing.".into(),
+            replaces,
+        };
+        let out = hands.run(&p, &fact(vec![])).await.unwrap();
+        assert!(out.contains("already has `gateway-lock`"), "{out}");
+        let out = hands
+            .run(&p, &fact(vec!["gateway-lock".into()]))
+            .await
+            .unwrap();
+        assert!(!out.contains("already has"), "{out}");
+        let made = store.list_memory_proposals(p.as_str(), None).unwrap();
+        assert_eq!(made[1].replaces, ["gateway-lock"]);
     }
 
     #[tokio::test]

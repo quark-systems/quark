@@ -4690,6 +4690,82 @@
             }
           }
         }
+      },
+      "patch": {
+        "tags": [
+          "beads"
+        ],
+        "summary": "Correct what Quark takes one of the Project's memories to be: its kind,\nwhich decides how fast it fades, and its topic.",
+        "operationId": "update_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Memory key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemoryDetails"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BeadsMemory"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
       }
     },
     "/v1/projects/{id}/beads/sync-rules": {
@@ -7150,6 +7226,100 @@
           },
           "500": {
             "description": "`project_repo_failed`: the repo could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/archive": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "The memories the Project no longer uses, the latest first: replaced by a\nnewer one, merged, expired, moved to the docs or forgotten. Nothing is\never removed from here.",
+        "operationId": "memory_archive",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/ArchivedMemory"
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/archive/{key}/restore": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Put an archived memory back in force, as it was.",
+        "operationId": "restore_memory",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "key",
+            "in": "path",
+            "description": "Memory key",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {},
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`",
             "content": {
               "application/json": {
                 "schema": {
@@ -14067,6 +14237,58 @@
           }
         }
       },
+      "ArchivedMemory": {
+        "type": "object",
+        "description": "A memory no session gets any more, kept with its text.",
+        "required": [
+          "key",
+          "value",
+          "kind",
+          "reason",
+          "valid_from",
+          "valid_to",
+          "reads"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "reads": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "reason": {
+            "$ref": "#/components/schemas/MemoryArchiveReason"
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The memory that took its place, if one did."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "valid_from": {
+            "type": "string"
+          },
+          "valid_to": {
+            "type": "string",
+            "description": "When it was archived (RFC 3339 UTC)."
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
       "Artifact": {
         "type": "object",
         "description": "An artifact in a Project's library, at its current version.",
@@ -14609,6 +14831,17 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "details": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryDetails",
+                "description": "How it ages and how it is used; absent from an older daemon."
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "evidence": {
@@ -19944,6 +20177,17 @@
           }
         }
       },
+      "MemoryArchiveReason": {
+        "type": "string",
+        "description": "How a memory left the ones in force.",
+        "enum": [
+          "superseded",
+          "merged",
+          "expired",
+          "moved_to_docs",
+          "forgotten"
+        ]
+      },
       "MemoryChange": {
         "type": "string",
         "description": "What a proposal would do to Project memory.",
@@ -19984,6 +20228,71 @@
           },
           "subject": {
             "type": "string"
+          }
+        }
+      },
+      "MemoryDetails": {
+        "type": "object",
+        "description": "What Quark knows about a memory beside its text.",
+        "required": [
+          "kind",
+          "strength",
+          "valid_from",
+          "reads",
+          "used_in",
+          "replaced"
+        ],
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/MemoryKind"
+          },
+          "last_read": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reads": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How often a session read it in full.",
+            "minimum": 0
+          },
+          "replaced": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The archived memories it took the place of."
+          },
+          "strength": {
+            "type": "number",
+            "format": "double",
+            "description": "0 to 1: how much it still counts, fading with age by its kind and\nless the more it is read."
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "used_in": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The latest tasks that read it, newest last."
+          },
+          "valid_from": {
+            "type": "string",
+            "description": "Since when it is known to be true (RFC 3339 UTC)."
+          },
+          "verified_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "When it was last checked against the code."
           }
         }
       },
@@ -20099,6 +20408,16 @@
           }
         }
       },
+      "MemoryKind": {
+        "type": "string",
+        "description": "What a memory is, which decides how fast it fades.",
+        "enum": [
+          "rule",
+          "fact",
+          "gotcha",
+          "snapshot"
+        ]
+      },
       "MemoryProposal": {
         "type": "object",
         "description": "A learning from a finished task, waiting for review before it becomes\nProject memory.",
@@ -20165,6 +20484,13 @@
               "null"
             ],
             "description": "Why the coordinator proposed the change."
+          },
+          "replaces": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Beads memories it takes the place of: accepting it moves them to\nthe archive, naming this one as what replaced them."
           },
           "source": {
             "$ref": "#/components/schemas/MemorySource"
@@ -26213,6 +26539,29 @@
               "type": "string"
             },
             "description": "Replaces what is in the collection, in the order given. An id that\nnames no Project is refused; a repeated one is kept once."
+          }
+        }
+      },
+      "UpdateMemoryDetails": {
+        "type": "object",
+        "description": "Correct what Quark thinks a memory is.",
+        "properties": {
+          "kind": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryKind"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "topic": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Empty clears it."
           }
         }
       },

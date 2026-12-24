@@ -315,4 +315,7 @@ pub struct BeadsMemory {
     pub source: Option<MemorySource>,
     pub accepted_at: Option<String>,
     pub accepted_by: Option<String>,
+    /// How it ages and how it is used; absent from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<crate::MemoryDetails>,
 }

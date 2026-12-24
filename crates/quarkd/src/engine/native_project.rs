@@ -108,8 +108,8 @@ pub struct ProjectSetup {
     /// The home directory whose default Claude Code config the coordinator
     /// uses when its account names none ([`quark_harness::prepare_folder`]).
     agent_home: Option<PathBuf>,
-    /// `bd`, for the memories a Codex or Pi coordinator's prompt carries.
-    bd: PathBuf,
+    /// The memories a Codex or Pi coordinator's prompt carries.
+    memory: Option<Arc<dyn quark_worker::ProjectMemory>>,
     /// Coordinator starts take turns, so two never race for one window.
     starts: tokio::sync::Mutex<()>,
 }
@@ -128,7 +128,7 @@ impl ProjectSetup {
             base_url: base_url.into(),
             roots: SessionRoots::from_env(),
             agent_home: std::env::var_os("HOME").map(PathBuf::from),
-            bd: PathBuf::from("bd"),
+            memory: None,
             starts: tokio::sync::Mutex::new(()),
         }
     }
@@ -157,10 +157,10 @@ impl ProjectSetup {
         self
     }
 
-    /// The `bd` to prime Codex and Pi coordinators with, instead of `bd`
-    /// from `PATH`.
-    pub fn with_bd(mut self, bd: impl Into<PathBuf>) -> Self {
-        self.bd = bd.into();
+    /// Where the memories come from that a coordinator without a
+    /// session-start hook gets in its prompt.
+    pub fn with_memory(mut self, memory: Arc<dyn quark_worker::ProjectMemory>) -> Self {
+        self.memory = Some(memory);
         self
     }
 
@@ -371,6 +371,24 @@ impl ProjectSetup {
             .find(|t| t.split_once(':').is_some_and(|(_, w)| w == window)))
     }
 
+    /// The Project's memory for a prompt file; `None` when it has none or it
+    /// cannot be read now.
+    async fn prompt_memory(&self, project: &str) -> Option<String> {
+        let memory = self.memory.as_ref()?;
+        let pid = quark_core::ProjectId::from(project);
+        match memory.relevant(&pid, "", usize::MAX).await {
+            Ok(m) => Some(crate::coordinator_http::session_memory(
+                &m,
+                crate::coordinator_http::MAX_PROMPT_MEMORY_BYTES,
+            ))
+            .filter(|t| !t.is_empty()),
+            Err(e) => {
+                tracing::warn!(%project, error = %e, "the coordinator starts without its memories");
+                None
+            }
+        }
+    }
+
     /// Render the coordinator's layered prompt into the workspace.
     async fn write_prompt(
         &self,
@@ -384,7 +402,7 @@ impl ProjectSetup {
         let memories = match wiring {
             Wiring::Claude | Wiring::Bob => None,
             Wiring::Codex | Wiring::Pi | Wiring::Kiro | Wiring::Antigravity => {
-                crate::beads::prime_memories(&self.bd, &layout.home, &pid).await
+                self.prompt_memory(&pid).await
             }
         };
         tokio::task::spawn_blocking(move || {
@@ -992,7 +1010,6 @@ mod tests {
             ..Default::default()
         })
         .with_agent_home(dir.join("agent-home"))
-        .with_bd(dir.join("no-bd"))
     }
 
     fn agent(harness: &str) -> AgentConfig {
@@ -1401,41 +1418,42 @@ mod tests {
 
     #[test]
     fn codex_and_pi_prompts_carry_the_beads_memories() {
-        use std::os::unix::fs::PermissionsExt;
+        struct Fixed;
+        #[async_trait::async_trait]
+        impl quark_worker::ProjectMemory for Fixed {
+            async fn memories(
+                &self,
+                p: &quark_core::ProjectId,
+            ) -> quark_core::Result<std::collections::BTreeMap<String, String>> {
+                assert_eq!(p.as_str(), "p1");
+                Ok([("gates".to_string(), "Run the gates.".to_string())].into())
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("ws");
         std::fs::create_dir_all(ws.join("project")).unwrap();
-        let bd = dir.path().join("fake-bd");
-        std::fs::write(
-            &bd,
-            "#!/bin/sh\n[ \"$*\" = \"prime --memories-only\" ] || exit 1\necho \"# Memories from $BEADS_DIR\"\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test")).with_bd(&bd);
+        let setup = setup(dir.path(), Sessions::disabled("no tmux in this test"))
+            .with_memory(Arc::new(Fixed));
         let rt = tokio::runtime::Runtime::new().unwrap();
         let wref = WorkspaceRef {
             project_id: "p1".into(),
             root: ws.clone(),
         };
         let md = || std::fs::read_to_string(ws.join(".quark/coordinator.md")).unwrap();
-        let want = format!(
-            "# Memories from {}",
-            crate::beads::beads_dir(&dir.path().join("home"), "p1").display()
-        );
+        let want = "- `gates`: Run the gates.";
         for wiring in [Wiring::Codex, Wiring::Pi, Wiring::Kiro] {
             rt.block_on(setup.write_prompt(&wref, wiring)).unwrap();
-            assert!(md().contains(&want), "{wiring:?}: {}", md());
+            assert!(md().contains(want), "{wiring:?}: {}", md());
         }
         // Claude Code primes itself from its session-start hook.
         rt.block_on(setup.write_prompt(&wref, Wiring::Claude))
             .unwrap();
-        assert!(!md().contains("# Memories"));
+        assert!(!md().contains(want));
         // So does Bob, which reads the prompt as its coordinator mode's rules.
         let bob = rt.block_on(setup.write_prompt(&wref, Wiring::Bob)).unwrap();
         assert_eq!(bob, ws.join(BOB_PROMPT));
         assert_eq!(std::fs::read_to_string(&bob).unwrap(), md());
-        assert!(!md().contains("# Memories"));
+        assert!(!md().contains(want));
     }
 
     /// A Claude Code stand-in that records its arguments, then waits.

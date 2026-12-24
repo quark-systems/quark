@@ -31,6 +31,7 @@ The bundle is a gzipped tar:
 | `targets/<dir>/memories.jsonl` | Beads memories (the `"_type":"memory"` lines of the same export) |
 | `targets/<dir>/decisions.jsonl` | decisions, open and answered, with their briefs |
 | `targets/<dir>/memory-proposals.jsonl` | memory proposals still waiting for review |
+| `targets/<dir>/memory-book.jsonl` | optional: each memory's kind, topic, age and reads, and the archived memories with their text |
 
 Sign-ins, API keys and tokens are never in a bundle. With `dry_run=true` the route answers with the manifest alone (counts, no file hashes) and writes nothing. An export of a whole Project has one target; `POST /v1/projects/{id}/export` with a split (below) writes one target per new Project.
 

@@ -366,6 +366,8 @@ async fn split_into(
         .filter(|p| p.state.is_open())
         .collect();
 
+    let book = src.store.memory_book(&project.id)?;
+
     // Which target takes each item: `None` leaves it in the source.
     let rest = spec.targets.iter().position(|t| t.rest);
     let issue_ids: Vec<String> = issues
@@ -760,6 +762,25 @@ async fn split_into(
         }
         let path = target_root.join("memories.jsonl");
         std::fs::write(&path, text).map_err(io(&path))?;
+
+        // What the book knows of the memories it takes; the archive goes
+        // with the rest.
+        let takes = |key: &str| {
+            memory_keys
+                .iter()
+                .position(|k| k == key)
+                .is_some_and(|i| memory_to[i] == Some(ti))
+        };
+        let mine: Vec<_> = book
+            .iter()
+            .filter(|e| match e.archived {
+                None => takes(&e.key),
+                Some(_) => rest == Some(ti),
+            })
+            .collect();
+        if !mine.is_empty() {
+            write_jsonl(&target_root.join("memory-book.jsonl"), &mine)?;
+        }
 
         let mine: Vec<_> = decisions
             .iter()
