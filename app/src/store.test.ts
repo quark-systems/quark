@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  AppState, applyEvent, effectiveCapabilities, getState, handleEvent, initialState,
-  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start,
+  AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
+  isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
 } from "./store";
 import { api, ASLEEP_HEADER, type DaemonEvent, type Health, type Task, WAKE_HEADER } from "./api";
 
@@ -214,6 +214,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
 
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
 
@@ -390,6 +391,97 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     expect(getState().tasks).toEqual({});
     expect(getState().lastSeq).toBe(1);
     expect(FakeWebSocket.instances[FakeWebSocket.instances.length - 1].url).toMatch(/\/v1\/events\?cursor=1$/);
+  });
+
+  describe("a stream that dies without a close event", () => {
+    /** A daemon at `head`, with the stream open; `answers` false makes health hang. */
+    async function openStream() {
+      vi.useFakeTimers();
+      const daemon = { head: 5, answers: true };
+      stubDaemon((path) => {
+        if (path !== "/v1/health") return jsonResponse([]);
+        if (!daemon.answers) return new Promise<Response>(() => {});
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: daemon.head, instance_id: "inst-1" });
+      });
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+      await start();
+      await socketOpened();
+      FakeWebSocket.instances[0].emitOpen();
+      return daemon;
+    }
+    const sockets = () => FakeWebSocket.instances;
+    const notice = (seq: number) => ({ data: JSON.stringify(ev(seq, "notice.posted", { project_id: "p1", kind: "now", text: `n${seq}` })) });
+
+    it("reconnects from the last event when the daemon is ahead and nothing arrives", async () => {
+      const daemon = await openStream();
+      daemon.head = 9;
+      await checkStreamFor(STREAM_GRACE_MS);
+      expect(getState().connected).toBe(false);
+      expect(sockets()[0].closed).toBe(true);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      expect(sockets()[1].url).toMatch(/\/v1\/events\?cursor=5$/);
+      sockets()[1].emitOpen();
+      sockets()[1].onmessage?.(notice(6));
+      expect(getState().lastSeq).toBe(6);
+      // The stream it left has no say any more.
+      sockets()[0].onmessage?.(notice(7));
+      sockets()[0].emitClose();
+      expect(getState().lastSeq).toBe(6);
+      expect(getState().connected).toBe(true);
+    });
+
+    it("notices on its own", async () => {
+      const daemon = await openStream();
+      daemon.head = 9;
+      await vi.advanceTimersByTimeAsync(STREAM_CHECK_MS * 2 + STREAM_GRACE_MS);
+      expect(sockets().length).toBeGreaterThan(1);
+    });
+
+    it("leaves a quiet stream and a slow one that still moves alone", async () => {
+      const daemon = await openStream();
+      await checkStreamFor(STREAM_GRACE_MS);
+      daemon.head = 9;
+      const checked = checkStream();
+      await vi.advanceTimersByTimeAsync(1_000);
+      sockets()[0].onmessage?.(notice(6));
+      await vi.advanceTimersByTimeAsync(STREAM_GRACE_MS);
+      await checked;
+      expect(sockets()).toHaveLength(1);
+      expect(getState().connected).toBe(true);
+    });
+
+    it("gives up on a stream after two checks without an answer, and keeps trying until there is one", async () => {
+      const daemon = await openStream();
+      daemon.answers = false;
+      await checkStreamFor(STREAM_WAIT_MS);
+      expect(getState().connected).toBe(true);
+      await checkStreamFor(STREAM_WAIT_MS);
+      expect(getState().connected).toBe(false);
+      // The probe before a reconnect hangs too: it must not hold the reconnect for good.
+      await vi.advanceTimersByTimeAsync(STREAM_WAIT_MS);
+      daemon.answers = true;
+      for (let i = 0; i < 25 && sockets().length < 2; i++) await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      sockets()[1].emitOpen();
+      expect(getState().connected).toBe(true);
+    });
+
+    it("tries again when a stream never opens", async () => {
+      await openStream();
+      sockets()[0].emitClose();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(sockets()).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(STREAM_WAIT_MS + 2_000);
+      expect(sockets()).toHaveLength(3);
+      expect(sockets()[1].closed).toBe(true);
+    });
+
+    async function checkStreamFor(ms: number) {
+      const checked = checkStream();
+      await vi.advanceTimersByTimeAsync(ms);
+      await checked;
+    }
   });
 
   it("routes worker.output events for shell terminals to onOutput subscribers", () => {
