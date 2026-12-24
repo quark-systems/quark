@@ -1,0 +1,405 @@
+//! Keeps secrets out of what Quark logs and reports.
+//!
+//! No token, key or password belongs in a log, whoever can read it. Code
+//! should not log one in the first place; this is what catches the rest: an
+//! error that quotes a command's output, a URL that carries a token.
+//!
+//! [`redact`] replaces two kinds of text:
+//!
+//! - what looks like a secret: provider key shapes, JWTs, `Bearer …`,
+//!   credentials in URLs, `NAME_TOKEN=value`, private key blocks;
+//! - the exact values this process was told about with [`remember`], which
+//!   need no recognisable shape.
+//!
+//! [`Redacted`] wraps a `tracing_subscriber` writer so every line goes
+//! through it, and [`install_panic_hook`] does the same for panics. It errs
+//! toward removing too much, but never touches a bare number, so a JSON
+//! line stays JSON.
+
+use std::borrow::Cow;
+use std::io;
+use std::sync::{OnceLock, RwLock};
+
+use regex::{Captures, Regex};
+use tracing_subscriber::fmt::MakeWriter;
+
+/// What stands in for a removed secret.
+pub const REDACTED: &str = "[redacted]";
+
+/// Values shorter than this are not remembered: replacing them everywhere
+/// would blank ordinary words.
+const SHORTEST: usize = 8;
+
+fn re(cell: &'static OnceLock<Regex>, pattern: &str) -> &'static Regex {
+    cell.get_or_init(|| Regex::new(pattern).expect("redaction pattern"))
+}
+
+/// Shapes that are secrets on their own.
+fn shapes() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        &[
+            // PEM private keys, whole block.
+            r"(?s:-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|\z))",
+            // JWTs.
+            r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+            // Anthropic, OpenAI and others that took the same prefix.
+            r"\bsk-[A-Za-z0-9_\-]{16,}",
+            // GitHub, GitLab.
+            r"\bgh[pousr]_[A-Za-z0-9]{20,}",
+            r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+            r"\bglpat-[A-Za-z0-9_\-]{16,}",
+            // AWS access key ids.
+            r"\b(?:AKIA|ASIA)[A-Z0-9]{16}\b",
+            // Slack, PostHog, Google, Hugging Face, Kiro, Linear, Atlassian.
+            r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
+            r"\bph[cx]_[A-Za-z0-9]{20,}",
+            r"\bAIza[0-9A-Za-z_\-]{30,}",
+            r"\bya29\.[0-9A-Za-z_\-]{20,}",
+            r"\bhf_[A-Za-z0-9]{20,}",
+            r"\bksk_[A-Za-z0-9_\-]{16,}",
+            r"\blin_(?:api|oauth)_[A-Za-z0-9]{20,}",
+            r"\bATATT[A-Za-z0-9_\-=]{20,}",
+            // Quark Cloud's own (`quark-control` secret::token).
+            r"\b(?:dc|inv|lc|pv|reg|rt|st|x)_[A-Za-z0-9_\-]{43}",
+        ]
+        .join("|"),
+    )
+}
+
+/// `Bearer x`, `Basic x`, and the `bearer.x` WebSocket subprotocol: the
+/// scheme stays.
+fn schemes() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r"(?i)\b(bearer|basic)([\s.]+)[A-Za-z0-9._~+/=\-]{12,}")
+}
+
+/// `scheme://user:pass@host` and `scheme://token@host`.
+fn url_credentials() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r#"(?i)\b([a-z][a-z0-9+.\-]*://)(?:[^\s/:@"'\\]*:[^\s/@"'\\]+|[^\s/:@"'\\]{20,})@"#,
+    )
+}
+
+/// Query parameters that carry a credential, whatever they are called
+/// elsewhere: sign-in codes and states, and signed URLs.
+fn query() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r#"(?i)([?&](?:code|state|key|sig|signature|nonce|x-amz-(?:signature|credential|security-token))=)[^\s&"'\\#]+"#,
+    )
+}
+
+/// The capability in a coordinator's own URLs
+/// (`/v1/coordinator/<project>/<token>/…`).
+fn coordinator_path() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(&R, r#"(/v1/coordinator/[^/\s"'\\]+/)[^/\s"'\\?]+"#)
+}
+
+/// A cookie header: every cookie on it.
+fn cookies() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r#"(?i)(\bcookie(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)[^\r\n"'\\]{4,}"#,
+    )
+}
+
+/// `NAME=value`, `NAME: value`, `"name": "value"`, also inside a JSON
+/// string, where the name says secret. A terminal log colours the name and the
+/// `=`, so colour codes may stand between them.
+fn assignments() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    re(
+        &R,
+        r#"(?i)(\b[A-Z0-9_\-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_\-]?KEY|ACCESS[_\-]?KEY|PRIVATE[_\-]?KEY|SIGNING[_\-]?KEY|CREDENTIALS?|AUTHORIZATION|COOKIE|_AUTH)(?:[_\-][A-Z0-9_\-]*)?(?:\\?["'])?(?:\x1b\[[0-9;]*m)*\s*[:=]\s*(?:\x1b\[[0-9;]*m)*(?:\\?["'])?)([^\s"',;&\\\[{(<$\x1b][^\s"',;&\\\x1b]{3,})"#,
+    )
+}
+
+/// Whether an assigned value is plainly no secret: a number, a flag, a word
+/// saying it is absent. Numbers matter most: `"tokens":1234` must stay JSON.
+fn harmless(value: &str) -> bool {
+    let v = value.trim_end_matches(['}', ']', ')', '.', ':']);
+    v.chars().all(|c| c.is_ascii_digit() || ".-+_%".contains(c))
+        || matches!(
+            v.to_ascii_lowercase().as_str(),
+            "true" | "false" | "null" | "none" | "some" | "missing" | "unset"
+        )
+        || v.starts_with("//")
+}
+
+fn known() -> &'static RwLock<Vec<String>> {
+    static K: OnceLock<RwLock<Vec<String>>> = OnceLock::new();
+    K.get_or_init(Default::default)
+}
+
+/// Never let `secret` through again, whatever it looks like. Call it where
+/// a secret enters the process: read from a store, handed in by the
+/// environment, or minted here.
+pub fn remember(secret: &str) {
+    // A value of several lines (a key file) is met line by line.
+    for part in secret.lines().map(str::trim) {
+        if part.len() < SHORTEST || part.starts_with("-----") {
+            continue;
+        }
+        // One with a shape of its own needs no list, which short-lived tokens
+        // would grow for as long as the process runs.
+        if shapes().find(part).is_some_and(|m| m.len() == part.len()) {
+            continue;
+        }
+        if known().read().unwrap().iter().any(|k| k == part) {
+            continue;
+        }
+        let mut k = known().write().unwrap();
+        k.push(part.to_owned());
+        // The longest first, so one that holds another goes whole.
+        k.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    }
+}
+
+/// [`remember`] every environment variable whose name says it is a secret:
+/// how a server gets its own.
+pub fn remember_env() {
+    static R: OnceLock<Regex> = OnceLock::new();
+    let secret = re(
+        &R,
+        r"(?i)(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|SIGNING_KEY|POSTHOG_KEY|CREDENTIALS?)$",
+    );
+    for (name, value) in std::env::vars_os() {
+        let (Some(name), Some(value)) = (name.to_str(), value.to_str()) else {
+            continue;
+        };
+        // A path to a secret is not one.
+        if secret.is_match(name) && !value.starts_with('/') && !harmless(value) {
+            remember(value);
+        }
+    }
+}
+
+fn replace<'a>(
+    text: Cow<'a, str>,
+    r: &Regex,
+    with: impl Fn(&Captures<'_>) -> String,
+) -> Cow<'a, str> {
+    match r.replace_all(&text, |c: &Captures<'_>| with(c)) {
+        Cow::Owned(s) if s != *text => Cow::Owned(s),
+        _ => text,
+    }
+}
+
+/// `text` with secrets replaced by [`REDACTED`].
+pub fn redact(text: &str) -> Cow<'_, str> {
+    let mut out = Cow::Borrowed(text);
+    for k in known().read().unwrap().iter() {
+        if out.contains(k.as_str()) {
+            out = Cow::Owned(out.replace(k.as_str(), REDACTED));
+        }
+    }
+    out = replace(out, shapes(), |_| REDACTED.into());
+    out = replace(out, schemes(), |c| format!("{}{}{REDACTED}", &c[1], &c[2]));
+    out = replace(out, url_credentials(), |c| format!("{}{REDACTED}@", &c[1]));
+    out = replace(out, query(), |c| format!("{}{REDACTED}", &c[1]));
+    out = replace(out, coordinator_path(), |c| format!("{}{REDACTED}", &c[1]));
+    out = replace(out, cookies(), |c| format!("{}{REDACTED}", &c[1]));
+    replace(out, assignments(), |c| {
+        // `Authorization: Bearer [redacted]` has had its turn.
+        let scheme = ["bearer", "basic"]
+            .iter()
+            .any(|s| c[2].eq_ignore_ascii_case(s));
+        if scheme || harmless(&c[2]) {
+            c[0].to_owned()
+        } else {
+            format!("{}{REDACTED}", &c[1])
+        }
+    })
+}
+
+/// A log writer whose lines go through [`redact`] first. `tracing_subscriber`
+/// hands each event over in one write, so a secret is never split.
+#[derive(Debug, Clone, Default)]
+pub struct Redacted<M>(pub M);
+
+impl<'a, M: MakeWriter<'a>> MakeWriter<'a> for Redacted<M> {
+    type Writer = RedactedWriter<M::Writer>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        RedactedWriter(self.0.make_writer())
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        RedactedWriter(self.0.make_writer_for(meta))
+    }
+}
+
+/// See [`Redacted`].
+#[derive(Debug)]
+pub struct RedactedWriter<W>(W);
+
+impl<W: io::Write> io::Write for RedactedWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let text = String::from_utf8_lossy(buf);
+        self.0.write_all(redact(&text).as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// Copies a command's output to `to` a line at a time, redacted. A private
+/// key spans lines, so its body is dropped until the line that ends it.
+pub fn copy(from: impl io::Read, mut to: impl io::Write) -> io::Result<()> {
+    use io::{BufRead, Read};
+    /// The longest piece held: output need not have lines at all.
+    const PIECE: u64 = 1 << 20;
+    let mut from = io::BufReader::new(from);
+    let mut line = Vec::new();
+    let mut in_key = false;
+    loop {
+        line.clear();
+        if (&mut from).take(PIECE).read_until(b'\n', &mut line)? == 0 {
+            return to.flush();
+        }
+        let text = String::from_utf8_lossy(&line);
+        let ends = text.contains("-----END ") && text.contains("PRIVATE KEY-----");
+        if in_key {
+            in_key = !ends;
+            continue;
+        }
+        in_key = text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") && !ends;
+        to.write_all(redact(&text).as_bytes())?;
+        if in_key {
+            to.write_all(b"\n")?;
+        }
+    }
+}
+
+/// Prints panics to stderr as the default hook does, redacted: the message
+/// of a failed `unwrap` quotes the error it met.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("<unnamed>").to_owned();
+        let trace = std::backtrace::Backtrace::capture();
+        let trace = match trace.status() {
+            std::backtrace::BacktraceStatus::Captured => format!("\nstack backtrace:\n{trace}"),
+            _ => String::new(),
+        };
+        eprintln!("{}", redact(&format!("thread '{name}' {info}{trace}")));
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    const JWT: &str = "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ1c3JfMSJ9.c2lnbmF0dXJlLXZhbHVl";
+
+    #[test]
+    fn removes_what_looks_like_a_secret() {
+        let hex = "0123456789abcdef".repeat(4);
+        for (text, want) in [
+            (format!("GET /v1/events?cursor=7&access_token={JWT} HTTP/1.1"), "GET /v1/events?cursor=7&access_token=[redacted] HTTP/1.1".to_owned()),
+            (format!("Authorization: Bearer {hex}"), "Authorization: Bearer [redacted]".into()),
+            ("git clone https://me:s3cretpass@github.com/x/y".into(), "git clone https://[redacted]@github.com/x/y".into()),
+            ("fetch https://ghs_abcdefghijklmnopqrstuvwxyz@github.com/x".into(), "fetch https://[redacted]@github.com/x".into()),
+            ("ANTHROPIC_API_KEY=sk-ant-REDACTED".into(), "ANTHROPIC_API_KEY=[redacted]".into()),
+            (format!("POST /v1/coordinator/prj_1/{hex}/hooks/Stop"), "POST /v1/coordinator/prj_1/[redacted]/hooks/Stop".into()),
+            ("GET /v1/auth/github/callback?code=abc123&state=xyz HTTP".into(), "GET /v1/auth/github/callback?code=[redacted]&state=[redacted] HTTP".into()),
+            ("https://b.s3.amazonaws.com/k?X-Amz-Credential=A%2Fb&X-Amz-Signature=beef&X-Amz-Expires=60".into(), "https://b.s3.amazonaws.com/k?X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted]&X-Amz-Expires=60".into()),
+            ("Set-Cookie: a=b; Path=/; session=xyz".into(), "Set-Cookie: [redacted]".into()),
+            (r#"{"password": "hunter2hunter2"}"#.into(), r#"{"password": "[redacted]"}"#.into()),
+            (r#"{"error":"got {\"refresh_token\":\"abcd-efgh\"}"}"#.into(), r#"{"error":"got {\"refresh_token\":\"[redacted]\"}"}"#.into()),
+            (format!("rt_{}", "Ab-_".repeat(11).split_at(43).0), "[redacted]".into()),
+            ("-----BEGIN PRIVATE KEY-----\\nMIIB\\n-----END PRIVATE KEY-----!".into(), "[redacted]!".into()),
+        ] {
+            assert_eq!(redact(&text), want);
+        }
+    }
+
+    #[test]
+    fn leaves_ordinary_lines_alone() {
+        for text in [
+            r#"{"input_tokens":123456,"max_tokens":1000000,"token_count":-1}"#,
+            "tokens: 12345, threshold=700000",
+            "kept a host token for the account",
+            "issue not found: tempo-9gz4",
+            "task tsk_01a0fe6f61ca72a5803eeb6b29a2b60a head 364afd9c68b73c8f68c62bdddc1b89c489aa9540",
+            "https://github.com/quark-systems/quark/pull/706?x=1",
+            "git@github.com:quark-systems/quark.git",
+            "token=none authorization: missing",
+        ] {
+            assert_eq!(redact(text), text);
+            assert!(matches!(redact(text), Cow::Borrowed(_)), "{text}");
+        }
+    }
+
+    #[test]
+    fn removes_the_exact_values_it_was_told() {
+        remember("plain-words-only\n");
+        remember("short");
+        assert_eq!(
+            redact("tool said plain-words-only."),
+            "tool said [redacted]."
+        );
+        assert_eq!(redact("a short line"), "a short line");
+    }
+
+    #[test]
+    fn sees_through_a_terminals_colours() {
+        assert_eq!(
+            redact("\x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0mhunter22 \x1b[3mtokens\x1b[0m\x1b[2m=\x1b[0m9999"),
+            "\x1b[3mpassword\x1b[0m\x1b[2m=\x1b[0m[redacted] \x1b[3mtokens\x1b[0m\x1b[2m=\x1b[0m9999"
+        );
+    }
+
+    #[test]
+    fn copies_output_without_keys() {
+        let out = "ok\n-----BEGIN PRIVATE KEY-----\nMIIBVQ\nAAAA\n-----END PRIVATE KEY-----\nDB_PASSWORD=hunter22\nlast";
+        let mut to = Vec::new();
+        copy(out.as_bytes(), &mut to).unwrap();
+        assert_eq!(
+            String::from_utf8(to).unwrap(),
+            "ok\n[redacted]\nDB_PASSWORD=[redacted]\nlast"
+        );
+    }
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl Write for Buf {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_json_log_line_stays_json() {
+        let buf = Buf::default();
+        let out = buf.clone();
+        let sub = tracing_subscriber::fmt()
+            .json()
+            .with_writer(Redacted(move || out.clone()))
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            tracing::warn!(tokens = 1234, url = %format!("https://x/y?access_token={JWT}"),
+                body = %r#"{"client_secret":"abcdefgh"}"#, "refused: password=hunter22");
+        });
+        let line = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).expect(&line);
+        assert_eq!(v["fields"]["tokens"], 1234);
+        assert_eq!(v["fields"]["url"], "https://x/y?access_token=[redacted]");
+        assert_eq!(v["fields"]["body"], r#"{"client_secret":"[redacted]"}"#);
+        assert_eq!(v["fields"]["message"], "refused: password=[redacted]");
+    }
+}

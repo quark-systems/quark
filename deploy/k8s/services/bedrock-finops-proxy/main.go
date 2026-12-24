@@ -40,7 +40,7 @@ func mustEnv(k string) string {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
 	var profiles map[string]string // {"claude-sonnet-5-5": "arn:aws:bedrock:...:application-inference-profile/..."}
 	if err := json.Unmarshal([]byte(mustEnv("MODEL_PROFILES")), &profiles); err != nil {
 		slog.Error("bad MODEL_PROFILES", "err", err)

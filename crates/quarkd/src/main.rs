@@ -777,9 +777,9 @@ async fn run(widened: Vec<PathBuf>) -> anyhow::Result<()> {
     }
 }
 
-/// Logs to stderr, and with `log_dir` also as JSON lines to a file there
+/// Logs to stdout, and with `log_dir` also as JSON lines to a file there
 /// that rolls daily, keeping a week. The returned guard flushes the file on
-/// drop.
+/// drop. Every line is redacted first ([`quark_redact`]).
 fn init_tracing(
     log_dir: Option<&std::path::Path>,
 ) -> Option<tracing_appender::non_blocking::WorkerGuard> {
@@ -787,6 +787,8 @@ fn init_tracing(
     use tracing_subscriber::util::SubscriberInitExt;
     use tracing_subscriber::Layer;
 
+    quark_redact::remember_env();
+    quark_redact::install_panic_hook();
     let filter = || {
         tracing_subscriber::EnvFilter::try_from_env("QUARKD_LOG").unwrap_or_else(|_| {
             // quark_verify: the merge guard's and the guarded merge's own
@@ -796,7 +798,10 @@ fn init_tracing(
                 .into()
         })
     };
-    let stderr = tracing_subscriber::fmt::layer().with_filter(filter());
+    let stdout = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stdout()))
+        .with_writer(quark_redact::Redacted(std::io::stdout))
+        .with_filter(filter());
     let file = log_dir.and_then(|dir| {
         let appender = tracing_appender::rolling::Builder::new()
             .rotation(tracing_appender::rolling::Rotation::DAILY)
@@ -813,7 +818,7 @@ fn init_tracing(
             Some(
                 tracing_subscriber::fmt::layer()
                     .json()
-                    .with_writer(writer)
+                    .with_writer(quark_redact::Redacted(writer))
                     .with_filter(filter()),
             ),
             Some(guard),
@@ -821,7 +826,7 @@ fn init_tracing(
         None => (None, None),
     };
     tracing_subscriber::registry()
-        .with(stderr)
+        .with(stdout)
         .with(file_layer)
         .init();
     guard

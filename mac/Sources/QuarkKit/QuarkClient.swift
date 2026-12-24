@@ -13,7 +13,7 @@ public struct QuarkClient: Sendable {
     /// A Quark Cluster's token for each request (Cloud connections); nil for this Mac's quarkd.
     public var bearer: (@Sendable () async throws -> String)?
 
-    public init(base: URL = QuarkClient.configuredBase(), session: URLSession = .shared,
+    public init(base: URL = QuarkClient.configuredBase(), session: URLSession = .quark,
                 bearer: (@Sendable () async throws -> String)? = nil) {
         self.base = base
         self.session = session

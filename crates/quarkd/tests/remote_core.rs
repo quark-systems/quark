@@ -289,6 +289,47 @@ async fn roles_decide_what_a_request_may_change() {
 }
 
 #[tokio::test]
+async fn a_websocket_takes_its_token_as_a_subprotocol_and_answers_the_other() {
+    let g = gate();
+    let t = g.token(Role::Viewer, DP);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = g.app.clone();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // A real connection: only one can switch protocols.
+    let upgrade = |protocols: String| async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(
+            format!(
+                "GET /v1/events HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\n\
+                 Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+                 Sec-WebSocket-Protocol: {protocols}\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(s.read_u8().await.unwrap());
+        }
+        String::from_utf8(head).unwrap().to_ascii_lowercase()
+    };
+    let head = upgrade(format!("quark.v1, bearer.{t}")).await;
+    assert!(head.starts_with("http/1.1 101"), "{head}");
+    assert!(
+        head.contains("sec-websocket-protocol: quark.v1\r\n"),
+        "{head}"
+    );
+    assert!(head.contains("x-quark-socket-auth: core\r\n"), "{head}");
+    let head = upgrade("quark.v1, bearer.nope".into()).await;
+    assert!(head.starts_with("http/1.1 401"), "{head}");
+}
+
+/// Apps from before the subprotocol.
+#[tokio::test]
 async fn a_websocket_upgrade_may_carry_its_token_in_the_query() {
     let g = gate();
     let t = g.token(Role::Viewer, DP);

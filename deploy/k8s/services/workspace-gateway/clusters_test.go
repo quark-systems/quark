@@ -214,6 +214,47 @@ func TestClusterTokenInTheURLStopsAtTheGateway(t *testing.T) {
 	}
 }
 
+func TestClusterTokenAsASubprotocol(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	seen := make(chan http.Header, 1)
+	f.core.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { // a core that upgrades
+		seen <- r.Header.Clone()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		_, _ = io.WriteString(conn, "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"+
+			"X-Quark-Socket-Auth: core\r\nAccess-Control-Allow-Origin: tauri://localhost\r\n\r\n")
+	})
+	gw := httptest.NewServer(f.c)
+	defer gw.Close()
+	req, _ := http.NewRequest("GET", gw.URL+"/dp/dp_abc/v1/events?cursor=7", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	req.Header.Set("Origin", "tauri://localhost")
+	req.Header.Set("Sec-WebSocket-Protocol", "quark.v1, bearer."+tok+", other")
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 101 || resp.Header.Get("Sec-WebSocket-Protocol") != "quark.v1" {
+		t.Fatalf("answer: %d %v", resp.StatusCode, resp.Header)
+	}
+	if v := resp.Header.Values("X-Quark-Socket-Auth"); len(v) != 1 || v[0] != "gateway" ||
+		!strings.Contains(strings.Join(resp.Header.Values("Access-Control-Expose-Headers"), ","), "X-Quark-Socket-Auth") {
+		t.Fatalf("the app can't tell: %v", resp.Header)
+	}
+	got := <-seen
+	if got.Get("Authorization") != "Bearer "+tok || got.Get("Sec-WebSocket-Protocol") != "other" {
+		t.Fatalf("core saw protocols %q, Authorization set: %v", got.Get("Sec-WebSocket-Protocol"), got.Get("Authorization") != "")
+	}
+}
+
 func TestClusterRequestReachesCoreWithoutPrefix(t *testing.T) {
 	f := newClusterFixture(t, 200)
 	f.keys.keys["dp_abc"] = make([]byte, 32)

@@ -127,6 +127,8 @@ resource "aws_route53_record" "origin" {
   ttl     = 300
 }
 
+# No request samples: WAF would keep whole requests for three hours, Authorization and Cookie headers and invitation
+# links included. The metrics still show which rule blocked how much.
 resource "aws_wafv2_web_acl" "edge" {
   provider    = aws.us_east_1
   name        = "${var.cluster_name}-edge"
@@ -152,7 +154,7 @@ resource "aws_wafv2_web_acl" "edge" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "rate-limit"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -173,7 +175,7 @@ resource "aws_wafv2_web_acl" "edge" {
             count {}
           }
         }
-        # Browsers can't set headers on a WebSocket, so the desktop app sends its Cluster token as
+        # Browsers can't set headers on a WebSocket, so older desktop apps send their Cluster token as
         # ?access_token= on /dp/<id>/v1/events; a user token makes the query string longer than this
         # rule's 2 KB, and CloudFront answered every such upgrade 403.
         rule_action_override {
@@ -187,7 +189,7 @@ resource "aws_wafv2_web_acl" "edge" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "common"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
@@ -206,14 +208,14 @@ resource "aws_wafv2_web_acl" "edge" {
     visibility_config {
       cloudwatch_metrics_enabled = true
       metric_name                = "known-bad-inputs"
-      sampled_requests_enabled   = true
+      sampled_requests_enabled   = false
     }
   }
 
   visibility_config {
     cloudwatch_metrics_enabled = true
     metric_name                = "${var.cluster_name}-edge"
-    sampled_requests_enabled   = true
+    sampled_requests_enabled   = false
   }
 }
 

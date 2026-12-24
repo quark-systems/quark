@@ -95,6 +95,7 @@ impl Tokens {
         })?;
         if let Ok(t) = std::fs::read_to_string(&path) {
             if !t.trim().is_empty() {
+                quark_redact::remember(t.trim());
                 return Ok(t.trim().to_string());
             }
         }
@@ -116,6 +117,7 @@ impl Tokens {
             f.sync_all()?;
         }
         std::fs::rename(&tmp, &path)?;
+        quark_redact::remember(&token);
         Ok(token)
     }
 

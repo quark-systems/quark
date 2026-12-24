@@ -22,6 +22,18 @@ use crate::{
 
 pub(crate) type St = State<Arc<App>>;
 
+/// Answers of the API hold tokens: no client or proxy may keep a copy.
+async fn no_store(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let api = req.uri().path().starts_with("/v1/");
+    let mut r = next.run(req).await;
+    if api {
+        r.headers_mut()
+            .entry(axum::http::header::CACHE_CONTROL)
+            .or_insert(axum::http::HeaderValue::from_static("no-store"));
+    }
+    r
+}
+
 pub fn router(app: Arc<App>) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
@@ -244,6 +256,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/data-planes/{dp}/register", post(register))
         .route("/v1/data-planes/{dp}/heartbeat", post(heartbeat))
         .route("/v1/data-planes/{dp}/jwks.json", get(data_plane_jwks))
+        .layer(axum::middleware::from_fn(no_store))
         .with_state(app)
 }
 

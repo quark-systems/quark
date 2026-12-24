@@ -110,7 +110,7 @@ func routerDialerFromEnv(resumeWait time.Duration) *routerDialer {
 }
 
 func main() {
-	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
+	slog.SetDefault(slog.New(slog.NewJSONHandler(redactedLog(os.Stdout), nil)))
 	if len(os.Args) > 1 { // the same image runs the SSH gateway (ssh_gateway.go)
 		err := fmt.Errorf("unknown command %q", os.Args[1])
 		if os.Args[1] == "ssh" {

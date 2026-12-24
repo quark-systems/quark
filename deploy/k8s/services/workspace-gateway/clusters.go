@@ -168,6 +168,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 			// The core reads the token from Authorization (serveCluster sets it). In the URL it would end up in the
 			// access log of the router between here and the core.
 			r.Out.URL.RawQuery = withoutToken(r.Out.URL.RawQuery)
+			withoutSocketAuth(r.Out.Header)
 			// Quark Cloud's own session cookie stays with Quark Cloud.
 			var keep []string
 			for _, ck := range r.In.Cookies() {
@@ -182,6 +183,14 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 		},
 		Transport: transport,
 		ModifyResponse: func(resp *http.Response) error {
+			resp.Header.Set(socketAuthHeader, "gateway")
+			if resp.Header.Get("Access-Control-Allow-Origin") != "" {
+				resp.Header.Add("Access-Control-Expose-Headers", socketAuthHeader)
+			}
+			// The core never saw the offer, and a browser refuses a socket that picks none of what it offered.
+			if resp.StatusCode == http.StatusSwitchingProtocols && resp.Request.Context().Value(socketProtocolKey{}) != nil {
+				resp.Header.Set("Sec-WebSocket-Protocol", socketProtocol)
+			}
 			// workspace-web answers 502 while quarkd isn't up: after a cold boot it waits for its settings.
 			if resp.StatusCode == http.StatusBadGateway {
 				dp := resp.Request.Context().Value(dataPlaneKey{}).(string)
@@ -216,6 +225,7 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 }
 
 type prefixKey struct{}
+type socketProtocolKey struct{} // set when the client offered socketProtocol
 type dataPlaneKey struct{}
 
 func clusterError(w http.ResponseWriter, status int, code, message string) {
@@ -667,11 +677,54 @@ func withoutToken(query string) string {
 	return strings.Join(keep, "&")
 }
 
+// A webview can't set headers on a WebSocket, but it can offer subprotocols: the app offers socketProtocol, which is
+// answered, and socketBearer+<token>, which goes no further than here. Unlike a URL, no access log has them.
+const (
+	socketProtocol = "quark.v1"
+	socketBearer   = "bearer."
+	// socketAuthHeader tells the app this gateway reads the token there. Cores say "core", which an older gateway
+	// passes on although it reads only the URL, so the app goes by "gateway" on a Cluster.
+	socketAuthHeader = "X-Quark-Socket-Auth"
+)
+
+func socketProtocols(h http.Header) []string {
+	var out []string
+	for _, v := range h.Values("Sec-WebSocket-Protocol") {
+		for _, p := range strings.Split(v, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+// withoutSocketAuth drops the app's own subprotocols from h, keeping any others.
+func withoutSocketAuth(h http.Header) {
+	var keep []string
+	for _, p := range socketProtocols(h) {
+		if p != socketProtocol && !strings.HasPrefix(p, socketBearer) {
+			keep = append(keep, p)
+		}
+	}
+	h.Del("Sec-WebSocket-Protocol")
+	if len(keep) > 0 {
+		h.Set("Sec-WebSocket-Protocol", strings.Join(keep, ", "))
+	}
+}
+
+// requestToken is the token on a request. Only a WebSocket may carry it outside Authorization: as a subprotocol, or
+// from apps older than that in its URL.
 func requestToken(r *http.Request) string {
 	if t, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer "); ok {
 		return strings.TrimSpace(t)
 	}
 	if strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		for _, p := range socketProtocols(r.Header) {
+			if t, ok := strings.CutPrefix(p, socketBearer); ok {
+				return t
+			}
+		}
 		return r.URL.Query().Get("access_token")
 	}
 	return ""
@@ -755,6 +808,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	ctx := context.WithValue(r.Context(), actorKey{}, ref)
 	ctx = context.WithValue(ctx, dataPlaneKey{}, dp)
 	ctx = context.WithValue(ctx, prefixKey{}, "/dp/"+dp)
+	if slices.Contains(socketProtocols(r.Header), socketProtocol) {
+		ctx = context.WithValue(ctx, socketProtocolKey{}, true)
+	}
 	r2 := r.Clone(ctx)
 	r2.URL.Path = rest
 	r2.URL.RawPath = ""
@@ -774,7 +830,7 @@ var appOrigins = map[string]bool{
 	"http://127.0.0.1:1420":  true,
 }
 
-var appCORSHeaders = []string{"Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Vary"}
+var appCORSHeaders = []string{"Access-Control-Allow-Origin", "Access-Control-Expose-Headers", "Vary", socketAuthHeader}
 
 // appOrigin is the request's Origin when it is the desktop app's, else "".
 func appOrigin(r *http.Request) string {
@@ -786,7 +842,8 @@ func appOrigin(r *http.Request) string {
 
 func appCORS(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", Retry-After")
+	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", Retry-After, "+socketAuthHeader)
+	w.Header().Set(socketAuthHeader, "gateway")
 	w.Header().Set("Vary", "Origin")
 }
 

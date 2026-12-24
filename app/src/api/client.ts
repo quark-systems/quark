@@ -297,17 +297,46 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
     const token = own ? await remoteToken(fresh) : null;
     const headers = new Headers(init.headers);
     if (token) headers.set("authorization", `Bearer ${token}`);
-    return fetch(url, { ...init, headers });
+    const r = await fetch(url, { ...init, headers });
+    if (token) noteSocketAuth(url, r);
+    return r;
   };
   const r = await send(false);
   return r.status === 401 && remote && own && connectionId() === asked ? send(true) : r;
 }
 
-/** The WebSocket URL for `path`, with a fresh token when remote (a webview can't set headers). */
-export async function socketUrl(path: string): Promise<string> {
+/**
+ * The servers (by origin and `/dp/<id>`) that take a WebSocket's token as a subprotocol, as
+ * their latest answer said (`X-Quark-Socket-Auth`).
+ */
+const socketAuth = new Map<string, boolean>();
+const serverOf = (url: string) => {
+  const u = new URL(url);
+  return u.origin + (/^\/dp\/[^/]+/.exec(u.pathname)?.[0] ?? "");
+};
+function noteSocketAuth(url: string, r: Response) {
+  const server = serverOf(url);
+  const says = r.headers.get("x-quark-socket-auth");
+  // A Cluster's core says "core" even behind a gateway too old to read the token there.
+  const yes = says === "gateway" || (says === "core" && !server.includes("/dp/"));
+  if (yes || r.ok) socketAuth.set(server, yes);
+}
+
+/**
+ * What to open a WebSocket for `path` with. When remote it needs a fresh token, and a webview
+ * can't set headers on it: the token goes as a subprotocol, never in the URL, which every
+ * server and proxy on the way may log. Only a Quark Cloud from before that gets it there.
+ */
+export async function socketTo(path: string): Promise<{ url: string; protocols?: string[] }> {
   const token = await remoteToken(true);
-  if (!token) return wsUrl(path);
-  return wsUrl(path) + (path.includes("?") ? "&" : "?") + `access_token=${enc(token)}`;
+  const url = wsUrl(path);
+  if (!token) return { url };
+  if (!socketAuth.has(serverOf(daemon))) await daemonFetch(daemon + "/v1/health");
+  const byProtocol = socketAuth.get(serverOf(daemon));
+  // Not a guess: a wrong one would put the token in a URL. The caller tries again.
+  if (byProtocol === undefined) throw new Error("Cannot reach the daemon");
+  if (byProtocol) return { url, protocols: ["quark.v1", `bearer.${token}`] };
+  return { url: url + (path.includes("?") ? "&" : "?") + `access_token=${enc(token)}` };
 }
 
 /** A Blob body is sent as is, with its own type; anything else as JSON. */

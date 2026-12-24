@@ -392,6 +392,9 @@ fn cors(extra_origins: &[String]) -> CorsLayer {
             header::AUTHORIZATION,
             header::HeaderName::from_static("x-quark-wake"),
         ])
+        .expose_headers([header::HeaderName::from_static(
+            crate::remote_core::SOCKET_AUTH_HEADER,
+        )])
 }
 
 /// Runs a blocking store call off the async runtime.

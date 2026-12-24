@@ -619,14 +619,11 @@ impl Outcome {
     }
 }
 
-fn shell(
-    cmd: &str,
-    cwd: &Path,
-    env: &[(&str, &str)],
-    log: Option<&Path>,
-) -> std::io::Result<Command> {
+fn shell(cmd: &str, cwd: &Path, env: &[(&str, &str)], log: bool) -> Command {
     let mut c = Command::new("bash");
-    c.args(["-c", cmd])
+    // Both streams down one pipe, so the log keeps their order.
+    let joined = format!("exec 2>&1\n{cmd}");
+    c.args(["-c", if log { &joined } else { cmd }])
         .current_dir(cwd)
         .stdin(Stdio::null())
         .process_group(0)
@@ -634,16 +631,40 @@ fn shell(
     for (k, v) in env {
         c.env(k, v);
     }
-    match log {
-        Some(path) => {
-            let f = std::fs::File::create(path)?;
-            c.stdout(f.try_clone()?).stderr(f);
-        }
-        None => {
-            c.stdout(Stdio::null()).stderr(Stdio::null());
-        }
+    c.stdout(if log { Stdio::piped() } else { Stdio::null() })
+        .stderr(Stdio::null());
+    c
+}
+
+/// Tells when a command's output is all in its log.
+type Logged = tokio::sync::oneshot::Receiver<()>;
+
+/// Start `cmd`, its output redacted on the way to `log`: a check may print
+/// the environment it ran in.
+fn spawn(
+    cmd: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    log: Option<&Path>,
+) -> std::io::Result<(tokio::process::Child, Logged)> {
+    let file = log.map(std::fs::File::create).transpose()?;
+    let mut child = shell(cmd, cwd, env, file.is_some()).spawn()?;
+    let (done, logged) = tokio::sync::oneshot::channel();
+    if let (Some(file), Some(out)) = (file, child.stdout.take()) {
+        let out = std::fs::File::from(out.into_owned_fd()?);
+        // A thread, not a runtime task: a process the command left behind
+        // may hold the pipe open for as long as it runs.
+        std::thread::spawn(move || {
+            let _ = quark_redact::copy(out, file);
+            let _ = done.send(());
+        });
     }
-    Ok(c)
+    Ok((child, logged))
+}
+
+/// Wait for the rest of the output, but not for a process left behind.
+async fn finish_log(logged: Logged) {
+    let _ = tokio::time::timeout(Duration::from_secs(2), logged).await;
 }
 
 /// Run `cmd` through bash in its own process group; on timeout the whole
@@ -655,12 +676,12 @@ async fn run(
     limit: Duration,
     log: Option<&Path>,
 ) -> Outcome {
-    let mut child = match shell(cmd, cwd, env, log).and_then(|mut c| c.spawn()) {
+    let (mut child, logged) = match spawn(cmd, cwd, env, log) {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(e.to_string()),
     };
     let pgid = child.id();
-    match tokio::time::timeout(limit, child.wait()).await {
+    let outcome = match tokio::time::timeout(limit, child.wait()).await {
         Ok(Ok(status)) => match status.code() {
             Some(code) => Outcome::Exit(code),
             None => Outcome::Signal,
@@ -673,7 +694,9 @@ async fn run(
             let _ = child.wait().await;
             Outcome::TimedOut(limit)
         }
-    }
+    };
+    finish_log(logged).await;
+    outcome
 }
 
 fn kill_group(pgid: u32, signal: i32) {
@@ -688,13 +711,18 @@ fn kill_group(pgid: u32, signal: i32) {
 struct App {
     child: tokio::process::Child,
     pgid: Option<u32>,
+    logged: Logged,
 }
 
 impl App {
     fn start(cmd: &str, cwd: &Path, log: &Path) -> std::io::Result<App> {
-        let child = shell(cmd, cwd, &[], Some(log))?.spawn()?;
+        let (child, logged) = spawn(cmd, cwd, &[], Some(log))?;
         let pgid = child.id();
-        Ok(App { child, pgid })
+        Ok(App {
+            child,
+            pgid,
+            logged,
+        })
     }
 
     /// TERM the group, then KILL it after 10 seconds.
@@ -709,6 +737,7 @@ impl App {
                 let _ = self.child.wait().await;
             }
         }
+        finish_log(self.logged).await;
     }
 }
 
