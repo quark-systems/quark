@@ -979,6 +979,24 @@ function addMemoryEntry(e) {
 const beadsStatus = new Map(); // project id -> BeadsStatus
 const beadsIssues = new Map(); // project id -> Map(issue id -> stored issue: Issue fields minus the computed ones, plus `related`, `comments`)
 const beadsMemories = new Map(); // project id -> BeadsMemory[]
+const memoryArchive = new Map(); // project id -> ArchivedMemory[]
+const memoryCurators = new Map(); // project id -> MemoryCurator
+const memoryDetails = (kind, topic, days, reads, strength, extra = {}) => ({
+  kind, topic, strength, valid_from: minutesAgo(days * 1440), verified_at: null, reads, last_read: reads ? minutesAgo(90) : null, used_in: [], replaced: [], ...extra,
+});
+const curatorOf = (pid) => {
+  if (!memoryCurators.has(pid)) memoryCurators.set(pid, { enabled: true, auto_archive: false, running: false, last_run: null, last_note: null, charter: null, items: [] });
+  return memoryCurators.get(pid);
+};
+/** Moves a memory to the archive, as quarkd does for every way one leaves. */
+function archiveMemory(pid, key, reason, by = null) {
+  const list = beadsMemories.get(pid) ?? [], m = list.find((x) => x.key === key);
+  if (!m) return false;
+  const d = m.details ?? memoryDetails("fact", null, 0, 0, 0.6);
+  beadsMemories.set(pid, list.filter((x) => x !== m));
+  memoryArchive.set(pid, [{ key, value: m.value, kind: d.kind, topic: d.topic, reason, superseded_by: by, valid_from: d.valid_from, valid_to: now(), reads: d.reads }, ...(memoryArchive.get(pid) ?? [])]);
+  return true;
+}
 const issueTracking = new Map();
 const relabeled = new Set(); // Projects whose GitHub labels were fixed
 const projectJiraTokens = new Map();
@@ -1549,9 +1567,14 @@ function seed() {
   I("qk-46", "Glossary and copy rules for the app", { issue_type: "chore", priority: 2, created_by: "attention-model", created_at: minutesAgo(60),
     description: "One page of the words the app uses and the ones it avoids, so every screen reads the same." });
   beadsMemories.set(quark.id, [
-    { key: "one-task-one-pr", value: "One task, one PR against main; never stack PRs.", evidence: null, source: "coordinator", accepted_at: minutesAgo(880), accepted_by: "matt" },
+    { key: "one-task-one-pr", value: "One task, one PR against main; never stack PRs.", evidence: null, source: "coordinator", accepted_at: minutesAgo(880), accepted_by: "matt",
+      details: memoryDetails("rule", "reviews", 9, 14, 1) },
     { key: "e2e-serially-on-ci", value: "Run the app's e2e suite serially on CI; the demo daemon is shared between tests.", source: "worker", accepted_at: minutesAgo(400), accepted_by: "matt",
-      evidence: { task_id: null, task_title: "Flaky e2e on CI", pull_request_url: "https://github.com/quark-systems/quark/pull/94", files: ["app/playwright.config.ts"] } },
+      evidence: { task_id: null, task_title: "Flaky e2e on CI", pull_request_url: "https://github.com/quark-systems/quark/pull/94", files: ["app/playwright.config.ts"] },
+      details: memoryDetails("gotcha", "ci", 4, 3, 0.68, { replaced: ["e2e-two-workers"] }) },
+  ]);
+  memoryArchive.set(quark.id, [
+    { key: "e2e-two-workers", value: "Run the app's e2e suite with two workers on CI.", kind: "gotcha", topic: "ci", reason: "superseded", superseded_by: "e2e-serially-on-ci", valid_from: minutesAgo(20 * 1440), valid_to: minutesAgo(400), reads: 2 },
   ]);
   // The library: a coordinator's plan (two versions), a worker's data and a page, one pinned.
   publishArtifact(quark.id, { name: "plan.md", title: "Slice 3 rollout plan", summary: "How sessions move to the native engine, in three steps.", created_by: "coordinator",
@@ -2564,6 +2587,59 @@ const server = http.createServer(async (req, res) => {
     if (!projects.has(pid)) return notFound(res);
     return send(res, 200, memoryEntries.get(pid) ?? []);
   }
+  if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/(archive|map|curator|charter|curator\/run|curator\/decide|archive\/[^/]+\/restore)$/))) {
+    const pid = decodeURIComponent(r[1]), what = r[2], list = beadsMemories.get(pid) ?? [], c = curatorOf(pid);
+    if (what === "archive") return send(res, 200, memoryArchive.get(pid) ?? []);
+    if (what.startsWith("archive/")) {
+      const key = decodeURIComponent(what.split("/")[1]), old = (memoryArchive.get(pid) ?? []).find((a) => a.key === key);
+      if (!old) return send(res, 404, { error: { code: "not_found", message: `no memory ${key}` } });
+      memoryArchive.set(pid, memoryArchive.get(pid).filter((a) => a !== old));
+      beadsMemories.set(pid, [...list, { key, value: old.value, evidence: null, source: null, accepted_at: null, accepted_by: null,
+        details: { ...memoryDetails(old.kind, old.topic, 0, old.reads, 0.6), valid_from: old.valid_from } }]);
+      beadsChanged(pid, "memory");
+      return send(res, 204);
+    }
+    if (what === "map") {
+      // quarkd places them by what they say; here each topic is a ring of its own.
+      const names = [...new Set(list.map((x) => x.details?.topic ?? ""))].sort();
+      const middle = (t) => ({ x: (names.indexOf(t) + 0.5) / names.length, y: names.indexOf(t) % 2 ? 0.65 : 0.35 });
+      const points = list.map((x) => {
+        const t = x.details?.topic ?? "", same = list.filter((o) => (o.details?.topic ?? "") === t), i = same.indexOf(x), a = i * 2.4, rad = Math.sqrt(i) * 0.09, c0 = middle(t);
+        return { key: x.key, x: Math.min(1, Math.max(0, c0.x + rad * Math.cos(a))), y: Math.min(1, Math.max(0, c0.y + rad * Math.sin(a))) };
+      });
+      return send(res, 200, { points, topics: names.filter(Boolean).map((t) => ({ topic: t, memories: points.length, x: middle(t).x, y: Math.max(0, middle(t).y - 0.16) })) });
+    }
+    const b = req.method === "GET" ? {} : await readJson(req);
+    if (what === "curator" && req.method === "PATCH") Object.assign(c, b);
+    if (what === "charter") c.charter = b.text?.trim() ? { text: b.text.trim(), updated_at: now(), updated_by: "matt" } : null;
+    if (what === "curator/run") { c.last_run = now(); c.last_note = `I read ${list.length} memories. Nothing new needs you.`; }
+    if (what === "curator/decide") {
+      for (const id of [...(b.accept ?? []), ...(b.decline ?? [])]) {
+        const item = c.items.find((i) => i.id === id);
+        if (item?.state !== "proposed") return send(res, 409, { error: { code: "conflict", message: "this was already decided" } });
+        const yes = (b.accept ?? []).includes(id);
+        Object.assign(item, { state: yes ? "accepted" : "declined", decided_at: now(), decided_by: "matt" });
+        if (!yes) continue;
+        if (item.action === "charter") c.charter = { text: item.text, updated_at: now(), updated_by: "matt" };
+        if (item.action === "merge") { const keep = list.find((x) => x.key === item.keep); if (keep) keep.value = item.text; }
+        const reason = { supersede: "superseded", merge: "merged", expire: "expired" }[item.action];
+        if (reason) for (const key of item.keys) archiveMemory(pid, key, reason, item.keep);
+      }
+    }
+    if (req.method !== "GET") beadsChanged(pid, "memory");
+    return send(res, 200, c);
+  }
+  // Mock only, not a quarkd route: gives a project memories and proposals of the curator to try the
+  // Atlas, the River and the Curator with.
+  if ((r = m(/^\/mock\/projects\/([^/]+)\/memory\/curated$/)) && req.method === "POST") {
+    const pid = decodeURIComponent(r[1]), b = await readJson(req);
+    beadsMemories.set(pid, [...(beadsMemories.get(pid) ?? []), ...(b.memories ?? []).map((x) => ({ key: x.key, value: x.value, evidence: null, source: "worker", accepted_at: minutesAgo((x.days ?? 0) * 1440), accepted_by: "matt",
+      details: memoryDetails(x.kind ?? "fact", x.topic ?? null, x.days ?? 0, x.reads ?? 0, x.strength ?? 0.6) }))]);
+    curatorOf(pid).items = (b.items ?? []).map((i, n) => ({ id: `cur-${n + 1}`, keys: [], keep: null, text: null, state: "proposed", created_at: now(), decided_at: null, decided_by: null, ...i }));
+    Object.assign(curatorOf(pid), { last_run: minutesAgo(400), last_note: b.note ?? null });
+    beadsChanged(pid, "memory");
+    return send(res, 200, curatorOf(pid));
+  }
   if ((r = m(/^\/v1\/projects\/([^/]+)\/memory\/proposals$/)) && req.method === "GET") {
     const pid = decodeURIComponent(r[1]), st = url.searchParams.get("state");
     if (!projects.has(pid)) return notFound(res);
@@ -2800,9 +2876,17 @@ const server = http.createServer(async (req, res) => {
     if (rest.startsWith("beads/memories/") && req.method === "DELETE") {
       const key = decodeURIComponent(rest.slice(15)), list = beadsMemories.get(pid) ?? [];
       if (!list.some((x) => x.key === key)) return send(res, 404, { error: { code: "not_found", message: `no memory ${key}` } });
-      beadsMemories.set(pid, list.filter((x) => x.key !== key));
+      archiveMemory(pid, key, "forgotten");
       beadsChanged(pid, "forget");
       return send(res, 204);
+    }
+    if (rest.startsWith("beads/memories/") && req.method === "PATCH") {
+      const m = (beadsMemories.get(pid) ?? []).find((x) => x.key === decodeURIComponent(rest.slice(15)));
+      if (!m) return send(res, 404, { error: { code: "not_found", message: "no such memory" } });
+      const b = await readJson(req), d = m.details ?? memoryDetails("fact", null, 0, 0, 0.6);
+      m.details = { ...d, kind: b.kind ?? d.kind, topic: b.topic === undefined ? d.topic : b.topic || null, strength: b.kind === "rule" ? 1 : d.strength };
+      beadsChanged(pid, "memory");
+      return send(res, 200, m);
     }
   }
   // Side chats: a second conversation about one thing; it answers on its own and hands back briefs.

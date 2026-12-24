@@ -1,7 +1,9 @@
 // J8: a Project's memory. Learnings from finished tasks are reviewed here as proposals, and each is
 // kept where the people who need it will find it: this Project (its Beads memories, or `memory/` in
 // the Project repo without Beads), all of the user's Projects (user-level memory), or anyone working
-// in the repo (a PR to AGENTS.md). The other lists browse what is kept, and the Project's decisions.
+// in the repo (a PR to AGENTS.md). The other lists browse what is kept, what was archived, and the
+// Project's decisions. With Beads, the same memory also shows as the Atlas (by what it says), the
+// River (by when it was learned) and through the curator, which proposes how to tidy it.
 //
 // Keys: j/k or ↑/↓ move, p shows what is to review, a what this Project keeps, t opens the task.
 // To review: Enter or e edits, ⌘/Ctrl+Enter accepts, x twice rejects, Esc leaves the box.
@@ -9,12 +11,12 @@
 // memory and c shows the commit.
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
-  api, BeadsMemory, Issue, MemoryCommit, MemoryEntry, MemoryEvidence, MemoryProposal, MemoryScope, NotAvailable, UserMemoryEntry,
+  api, ArchivedMemory, BeadsMemory, Issue, MemoryCommit, MemoryCurator, MemoryKind, MemoryEntry, MemoryEvidence, MemoryProposal, MemoryScope, NotAvailable, UserMemoryEntry,
 } from "../api";
 import { go, href } from "../nav";
 import { loadBeads, upsertMemoryProposal, useStore } from "../store";
 import { nextAfterAnswer, step } from "../inbox";
-import { pendingProposals, prLabel, promotedCopy, sortEntries } from "../memory";
+import { KIND_LABEL, lineage, pendingProposals, prLabel, promotedCopy, REASON_LABEL, sortEntries, topicOrder } from "../memory";
 import { isDecision, scopeChoices, statusLabel } from "../issues";
 import { parseUnifiedDiff } from "../components/diff/model";
 import { ago, errText, savedUser, saveUser } from "../util";
@@ -22,8 +24,15 @@ import { DiffView } from "../components/diff/DiffView";
 import { Unavailable } from "../components/Unavailable";
 import "./issues.css";
 import { BeadText } from "../ui/BeadText";
+import { Button, SegmentedControl, Select, TextInput } from "../ui";
+import { Atlas } from "./memory/Atlas";
+import { Curator } from "./memory/Curator";
+import { River } from "./memory/River";
+import "./memory/memory.css";
 
-type Tab = "proposed" | "project" | "user" | "decisions";
+type View = "list" | "atlas" | "river" | "curator";
+
+type Tab = "proposed" | "project" | "user" | "decisions" | "archive";
 /** What the keyboard can do to the selected row. */
 interface Actions { edit?: () => void; accept?: () => void; reject?: () => void; promote?: () => void; commit?: () => void }
 
@@ -58,19 +67,30 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
   // With Beads, this Project's memory and its decisions are Beads records.
   const [memories, setMemories] = useState<BeadsMemory[] | null>(null);
   const [decisions, setDecisions] = useState<Issue[]>([]);
+  // An older quarkd has neither; then the archive and the curator's view stay away.
+  const [archive, setArchive] = useState<ArchivedMemory[] | null>(null);
+  const [curator, setCurator] = useState<MemoryCurator | null>(null);
+  const [reread, setReread] = useState(0);
   useEffect(() => {
     if (!beadsReady) return;
     let live = true;
     const t = setTimeout(() => {
       api.memories(pid).then((list) => { if (live) setMemories(sortMemories(list)); }).catch((e) => { if (live) setErr(errText(e)); });
+      api.memoryArchive(pid).then((list) => { if (live) setArchive(list); }).catch(() => undefined);
+      api.memoryCurator(pid).then((c) => { if (live) setCurator(c); }).catch(() => undefined);
       api.issues(pid, "all").then((list) => { if (live) setDecisions(list.filter(isDecision)); }).catch(() => undefined);
     }, activity ? 250 : 0);
     return () => { live = false; clearTimeout(t); };
-  }, [pid, beadsReady, accepted, activity, connected]);
+  }, [pid, beadsReady, accepted, activity, connected, reread]);
 
+  const topics = useMemo(() => topicOrder(memories ?? [], archive ?? []), [memories, archive]);
+  const waiting = useMemo(() => (curator?.items ?? []).filter((i) => i.state === "proposed"), [curator]);
+
+  const [view, setView] = useState<View>("list");
   const [tab, setTab] = useState<Tab>("proposed");
   const projectList: { id: string }[] = beadsReady ? (memories ?? []).map((m) => ({ id: m.key })) : entries ?? [];
-  const list: { id: string }[] = tab === "proposed" ? proposed : tab === "project" ? projectList : tab === "user" ? shared : decisions;
+  const list: { id: string }[] = tab === "proposed" ? proposed : tab === "project" ? projectList : tab === "user" ? shared
+    : tab === "archive" ? (archive ?? []).map((a) => ({ id: a.key })) : decisions;
   // A selection in the URL wins; otherwise the first row of the current list.
   const selected = id && list.some((x) => x.id === id) ? id : list[0]?.id;
   const proposal = tab === "proposed" ? proposed.find((m) => m.id === selected) : undefined;
@@ -78,17 +98,19 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
   const entry = tab === "project" && !beadsReady ? entries?.find((e) => e.id === selected) : undefined;
   const userEntry = tab === "user" ? shared.find((u) => u.id === selected) : undefined;
   const decision = tab === "decisions" ? decisions.find((d) => d.id === selected) : undefined;
+  const archived = tab === "archive" ? archive?.find((a) => a.key === selected) : undefined;
   const select = (next: string | undefined) => go({ name: "memory", project: pid, id: next });
   const show = (t: Tab) => { setTab(t); select(undefined); };
 
   // Arriving with a row in the URL shows the list it is in.
-  const loaded = `${entries !== null}${memories !== null}${shared.length}${decisions.length}`;
+  const loaded = `${entries !== null}${memories !== null}${shared.length}${decisions.length}${archive !== null}`;
   useEffect(() => {
     if (!id) return;
     if (proposed.some((m) => m.id === id)) setTab("proposed");
     else if (projectList.some((e) => e.id === id)) setTab("project");
     else if (shared.some((u) => u.id === id)) setTab("user");
     else if (decisions.some((d) => d.id === id)) setTab("decisions");
+    else if (archive?.some((a) => a.key === id)) setTab("archive");
     // Only when the URL changes or a list arrives, so switching lists by hand is not undone.
   }, [id, loaded]);
 
@@ -105,6 +127,7 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
     const onKey = (e: KeyboardEvent) => {
       if (e.altKey || e.defaultPrevented) return;
       const t = e.target as HTMLElement | null;
+      if (view !== "list") return;
       if (t && (t.closest("input, textarea, select, [contenteditable]") || t.closest("[cmdk-root]"))) return;
       if (e.metaKey || e.ctrlKey) {
         if (e.key === "Enter" && proposal) { e.preventDefault(); actions.current.accept?.(); }
@@ -150,16 +173,39 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
     { tab: "project", label: "This project", n: beadsReady ? memories?.length ?? null : entries?.length ?? null },
     { tab: "user", label: "All projects", n: shared.length },
     { tab: "decisions", label: "Decisions", n: decisions.length },
+    ...(archive ? [{ tab: "archive" as const, label: "Archive", n: archive.length }] : []),
   ];
   const rowRef = (rid: string) => (el: HTMLElement | null) => { if (el) rowRefs.current.set(rid, el); else rowRefs.current.delete(rid); };
   const row = (rid: string, body: React.ReactNode, key = rid) => (
     <a key={key} ref={rowRef(rid)} className={"mem-row" + (rid === selected ? " on" : "")}
       href={href({ name: "memory", project: pid, id: rid })} data-testid="memory-row" aria-current={rid === selected ? "true" : undefined}>{body}</a>
   );
+  const onUpdated = (m: BeadsMemory) => setMemories((cur) => (cur ?? []).map((x) => (x.key === m.key ? m : x)));
+  const beadsDetail = (m: BeadsMemory) => (
+    <BeadsMemoryDetail key={m.key} pid={pid} m={m} archive={archive ?? []} topics={topics} actions={actions} armed={armed} onForget={reject} onForgotten={onForgotten} onUpdated={onUpdated} />
+  );
+  const inView = view !== "list" && beadsReady && curator && memories ? view : "list";
+  const onAtlas = memories?.find((m) => m.key === id);
   const projectUnavailable = tab === "project" && !beadsReady && unavailable;
   return (
     <>
-      <div className="screen issues-layout">
+      {beadsReady && curator && (
+        <div className="mem-views">
+          <SegmentedControl<View> label="View" value={inView} onChange={(v) => { setView(v); setArmed(false); }} testid="memory-view" segments={[
+            { value: "list", label: "List" }, { value: "atlas", label: "Atlas" }, { value: "river", label: "River" },
+            { value: "curator", label: waiting.length ? `Curator ${waiting.length}` : "Curator" },
+          ]} />
+        </div>
+      )}
+      {inView === "atlas" && memories && (
+        <div className="screen"><Atlas pid={pid} memories={memories} topics={topics} proposals={waiting} selected={onAtlas?.key}
+          onSelect={(key) => { setTab("project"); select(key); }} detail={onAtlas ? beadsDetail(onAtlas) : null} /></div>
+      )}
+      {inView === "river" && memories && <div className="screen"><River memories={memories} archive={archive ?? []} topics={topics} /></div>}
+      {inView === "curator" && memories && curator && (
+        <div className="screen scroll"><Curator pid={pid} curator={curator} memories={memories} onChange={(c) => { setCurator(c); setReread((n) => n + 1); }} /></div>
+      )}
+      {inView === "list" && <div className="screen issues-layout">
         <section className="mem-list" aria-label="Memory" data-testid="memory-list">
           <div className="chips" role="group" aria-label="Show">
             {chips.map((c) => (
@@ -216,10 +262,22 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
               <span className="meta"><span className="mono">{d.id}</span><span>· {d.status === "closed" ? "decided" : "waiting on you"}</span></span>
             </>
           )))}
+          {tab === "archive" && (archive ?? []).map((a) => row(a.key, (
+            <>
+              <span className="q"><BeadText text={a.value} project={pid} /></span>
+              <span className="meta">
+                <span>{REASON_LABEL[a.reason]}</span>
+                <span className="mono ellipsis">{a.superseded_by ? `· by ${a.superseded_by}` : `· ${a.key}`}</span>
+                <span className="spacer" />
+                <span>{ago(a.valid_to)}</span>
+              </span>
+            </>
+          )))}
           {!list.length && (
             <div className="empty">
               {!connected ? "Waiting for the daemon…"
                 : tab === "proposed" ? "Nothing to review. Learnings from finished tasks arrive here."
+                : tab === "archive" ? "Nothing archived. Memories that are replaced, merged or forgotten are kept here."
                 : tab === "user" ? "Nothing in your own memory yet."
                 : tab === "decisions" ? (beadsReady ? "No decisions recorded yet." : "Decisions are recorded once this project has Beads.")
                 : projectUnavailable || (err && !entries && !memories) ? "" : (beadsReady ? memories : entries) === null ? "Loading…" : "Nothing kept yet."}
@@ -227,7 +285,7 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
           )}
           {beadsReady && (
             <div className="mem-note">
-              Accepted memory is a Beads record in the repo. Every worker gets the relevant entries in its brief; the coordinator reads all of them.
+              Accepted memory is a Beads record in the repo. Every worker gets the ones that bear on its work in its brief, and the coordinator the strongest; both can look up the rest.
             </div>
           )}
         </section>
@@ -235,7 +293,8 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
           {projectUnavailable ? <Unavailable what="Project memory" endpoint={`GET /v1/projects/${pid}/memory`} />
             : tab === "project" && err && !entries && !memories ? <div className="empty bad">{err}</div>
             : proposal ? <ProposalDetail key={proposal.id} m={proposal} beadsReady={beadsReady} scopes={scopeChoices(beads)} actions={actions} armed={armed} onReject={reject} onDecided={onDecided} />
-            : memory ? <BeadsMemoryDetail key={memory.key} pid={pid} m={memory} actions={actions} armed={armed} onForget={reject} onForgotten={onForgotten} />
+            : memory ? beadsDetail(memory)
+            : archived ? <ArchivedDetail key={archived.key} pid={pid} a={archived} onRestored={() => { setReread((n) => n + 1); select(undefined); }} />
             : entry ? <EntryDetail key={entry.id} e={entry} promoted={promotedCopy(shared, entry)} actions={actions} onPromoted={onPromoted} />
             : userEntry ? <UserEntryDetail key={userEntry.id} u={userEntry} />
             : decision ? <DecisionDetail key={decision.id} pid={pid} d={decision} />
@@ -248,7 +307,7 @@ export function Memory({ project: pid, id }: { project: string; id?: string }) {
             <span className="kbd">p</span><span className="kbd">a</span> to review/this project · <span className="kbd">t</span> task
           </div>
         </div>
-      </div>
+      </div>}
     </>
   );
 }
@@ -394,8 +453,9 @@ function ProposalDetail({ m, beadsReady, scopes, actions, armed, onReject, onDec
   );
 }
 
-function BeadsMemoryDetail({ pid, m, actions, armed, onForget, onForgotten }: {
-  pid: string; m: BeadsMemory; actions: React.MutableRefObject<Actions>; armed: boolean; onForget: () => void; onForgotten: (key: string) => void;
+function BeadsMemoryDetail({ pid, m, archive, topics, actions, armed, onForget, onForgotten, onUpdated }: {
+  pid: string; m: BeadsMemory; archive: ArchivedMemory[]; topics: string[]; actions: React.MutableRefObject<Actions>; armed: boolean;
+  onForget: () => void; onForgotten: (key: string) => void; onUpdated: (m: BeadsMemory) => void;
 }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -418,13 +478,104 @@ function BeadsMemoryDetail({ pid, m, actions, armed, onForget, onForgotten }: {
           {m.accepted_at ? <>accepted{m.accepted_by ? <> by <b>{m.accepted_by}</b></> : ""}{m.source ? ` from the ${m.source}` : ""} · {ago(m.accepted_at)}</> : "remembered by hand"}
         </div>
       </div>
+      {m.details && <StandingFacts pid={pid} m={m} topics={topics} onUpdated={onUpdated} />}
+      <Lineage m={m} archive={archive} />
       {m.evidence && <EvidenceLinks ev={m.evidence} />}
       <div className="mem-actions">
-        <span className="faint small-text">Workers get it in their brief when it is relevant; the coordinator reads every one.</span>
+        <span className="faint small-text">Agents get it when it bears on their work. Forgetting it moves it to the archive.</span>
         <span className="spacer" />
         <button className={"btn big" + (armed ? " danger" : "")} type="button" disabled={busy} onClick={() => (armed ? void forget() : onForget())} data-testid="memory-forget">
           {armed ? "Forget? Press again" : "Forget"}
         </button>
+      </div>
+      {err && <div className="bad small-text">{err}</div>}
+    </div>
+  );
+}
+
+/** How much a memory still counts, and what Quark takes it to be, which a person can correct. */
+function StandingFacts({ pid, m, topics, onUpdated }: { pid: string; m: BeadsMemory; topics: string[]; onUpdated: (m: BeadsMemory) => void }) {
+  const d = m.details!;
+  const [topic, setTopic] = useState(d.topic ?? "");
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => { setTopic(d.topic ?? ""); }, [d.topic]);
+  const save = (body: { kind?: MemoryKind; topic?: string }) => {
+    setErr(null);
+    api.updateMemory(pid, m.key, body).then(onUpdated).catch((e) => { setErr(errText(e)); setTopic(d.topic ?? ""); });
+  };
+  const saveTopic = () => { if (topic.trim() !== (d.topic ?? "")) save({ topic: topic.trim() }); };
+  const percent = Math.round(d.strength * 100);
+  return (
+    <div className="issue-section" data-testid="memory-standing">
+      <div className="issue-label">Standing</div>
+      <div className="mem-strength" role="img" aria-label={`Strength ${percent}%`}><i style={{ width: `${percent}%` }} /></div>
+      <div className="small-text faint">
+        {d.kind === "rule" ? "A rule never fades." : `${percent}% strength. It fades with age, and less the more it is read.`}{" "}
+        {d.reads ? `Read ${d.reads} ${d.reads === 1 ? "time" : "times"}, last ${ago(d.last_read)}.` : "Not read yet."}
+        {d.verified_at && ` Confirmed ${ago(d.verified_at)}.`}
+      </div>
+      <div className="mem-standing-edit">
+        <label>Kind
+          <Select aria-label="Kind" value={d.kind} onValueChange={(kind) => save({ kind: kind as MemoryKind })}>
+            {(Object.keys(KIND_LABEL) as MemoryKind[]).map((k) => <option key={k} value={k}>{KIND_LABEL[k]}</option>)}
+          </Select>
+        </label>
+        <label>Topic
+          <TextInput aria-label="Topic" list={`topics-${m.key}`} maxLength={60} placeholder="ci" value={topic} onChange={(e) => setTopic(e.target.value)}
+            onBlur={saveTopic} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); e.currentTarget.blur(); } }} />
+          <datalist id={`topics-${m.key}`}>{topics.map((t) => <option key={t} value={t} />)}</datalist>
+        </label>
+      </div>
+      {err && <div className="bad small-text">{err}</div>}
+    </div>
+  );
+}
+
+/** What a memory took the place of, oldest first, ending with the memory itself. */
+function Lineage({ m, archive }: { m: BeadsMemory; archive: ArchivedMemory[] }) {
+  const steps = lineage(m, archive);
+  if (steps.length < 2) return null;
+  return (
+    <div className="issue-section" data-testid="memory-lineage">
+      <div className="issue-label">Lineage</div>
+      <ol className="mem-lineage">
+        {steps.map((s) => (
+          <li key={s.key} className={s.reason ? "old" : "now"}>
+            <span className="faint small-text">{s.from ? new Date(s.from).toLocaleDateString(undefined, { month: "short", day: "numeric" }) : "By hand"} · {s.reason ? REASON_LABEL[s.reason] : "In force"}</span>
+            <span>{s.value}</span>
+          </li>
+        ))}
+      </ol>
+    </div>
+  );
+}
+
+/** A memory no agent gets any more. Its text stays, and it can be put back. */
+function ArchivedDetail({ pid, a, onRestored }: { pid: string; a: ArchivedMemory; onRestored: () => void }) {
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const restore = async () => {
+    setBusy(true); setErr(null);
+    try { await api.restoreMemory(pid, a.key); onRestored(); }
+    catch (e) { setErr(errText(e)); setBusy(false); }
+  };
+  return (
+    <div className="issue" data-testid="memory-detail">
+      <div className="issue-head">
+        <div className="issue-facts"><span className="mono">{a.key}</span><span>{REASON_LABEL[a.reason]}</span></div>
+        <div className="mem-value"><BeadText text={a.value} project={pid} link /></div>
+        <div className="faint small-text">{KIND_LABEL[a.kind]}{a.topic ? ` · ${a.topic}` : ""} · archived {ago(a.valid_to)}</div>
+      </div>
+      {a.superseded_by && (
+        <div className="issue-section">
+          <div className="issue-label">What took its place</div>
+          <div><a className="mono" href={href({ name: "memory", project: pid, id: a.superseded_by })}>{a.superseded_by}</a></div>
+        </div>
+      )}
+      <div className="mem-actions">
+        <span className="faint small-text">No agent gets it. Restoring it puts it back as it was.</span>
+        <span className="spacer" />
+        <Button disabled={busy} onClick={() => void restore()} data-testid="memory-restore">Restore</Button>
       </div>
       {err && <div className="bad small-text">{err}</div>}
     </div>

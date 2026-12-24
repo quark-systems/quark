@@ -1,5 +1,5 @@
 import { enc, req } from "./client";
-import type { MemoryEvidence, MemorySource } from "./memory";
+import type { MemoryDetails, MemoryEvidence, MemoryKind, MemorySource } from "./memory";
 
 // Beads (https://beads.gascity.com): the Project's issues, decision beads and memories, in one
 // Beads database per Project that quarkd runs in server mode under its home, outside every repo.
@@ -190,6 +190,8 @@ export interface BeadsMemory {
   /** Where it came from, when it was accepted from a memory proposal in Quark. */
   evidence?: MemoryEvidence | null; source?: MemorySource | null;
   accepted_at?: string | null; accepted_by?: string | null;
+  /** What Quark knows of it beside its text; absent from an older quarkd. */
+  details?: MemoryDetails | null;
 }
 
 export const beadsApi = {
@@ -236,5 +238,8 @@ export const beadsApi = {
   acceptIssueDraft: (id: string, body: AcceptIssueDraft = {}) => req<IssueDraft>("POST", `/v1/issue-drafts/${enc(id)}:accept`, body),
   discardIssueDraft: (id: string) => req<IssueDraft>("POST", `/v1/issue-drafts/${enc(id)}:discard`),
   memories: (pid: string) => req<BeadsMemory[]>("GET", `/v1/projects/${enc(pid)}/beads/memories`),
+  /** Corrects a memory's kind (how fast it fades) or topic; an empty topic clears it. */
+  updateMemory: (pid: string, key: string, body: { kind?: MemoryKind; topic?: string }) =>
+    req<BeadsMemory>("PATCH", `/v1/projects/${enc(pid)}/beads/memories/${enc(key)}`, body),
   forgetMemory: (pid: string, key: string) => req<void>("DELETE", `/v1/projects/${enc(pid)}/beads/memories/${enc(key)}`),
 };

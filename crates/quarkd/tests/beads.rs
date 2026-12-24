@@ -747,6 +747,10 @@ async fn the_curator_proposes_and_only_the_user_changes_memory() {
     let (_, mems) = call(&h.app, "GET", &list, None).await;
     assert_eq!(mems.as_array().unwrap().len(), 4);
     assert_eq!(mems[0]["details"]["topic"], "ci", "{mems}");
+    let map = format!("/v1/projects/{pid}/memory/map");
+    let (_, map) = call(&h.app, "GET", &map, None).await;
+    assert_eq!(map["points"].as_array().unwrap().len(), 4, "{map}");
+    assert_eq!(map["topics"][0]["topic"], "ci");
 
     let decide = format!("/v1/projects/{pid}/memory/curator/decide");
     let id = |i: usize| items[i]["id"].clone();

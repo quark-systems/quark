@@ -424,3 +424,27 @@ pub struct DecideCuration {
     #[serde(default)]
     pub decline: Vec<String>,
 }
+
+/// Where the memories in force stand on a map of what they say. Both ways
+/// run from 0 to 1.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryMap {
+    pub points: Vec<MemoryPoint>,
+    pub topics: Vec<MemoryTopicPlace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryPoint {
+    pub key: String,
+    pub x: f64,
+    pub y: f64,
+}
+
+/// The middle of a topic's memories.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryTopicPlace {
+    pub topic: String,
+    pub memories: u32,
+    pub x: f64,
+    pub y: f64,
+}

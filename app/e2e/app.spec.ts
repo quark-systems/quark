@@ -1169,6 +1169,72 @@ test("memory: review proposals from the keyboard, browse entries with their comm
   await expect(page.getByTestId("memory-count")).toHaveCount(0);
 });
 
+test("memory: the atlas, the river, a memory's lineage, the curator's proposals and the archive", async ({ page }) => {
+  await page.request.post("http://127.0.0.1:7392/mock/projects/quark/memory/curated", { data: {
+    note: "I read 7 memories. 2 changes need you.",
+    memories: [
+      { key: "stack-local", value: "Test stacks run on the laptop.", topic: "deploys", days: 12, reads: 1, strength: 0.4 },
+      { key: "stack-aws", value: "Test stacks run on the AWS box, never on the laptop.", topic: "deploys", days: 3, reads: 5, strength: 0.8 },
+      { key: "pr-open", value: "PR 12 is still open.", kind: "snapshot", topic: "deploys", days: 20, strength: 0.1 },
+    ],
+    items: [
+      { action: "supersede", keys: ["stack-local"], keep: "stack-aws", why: "The newer one says where they run now." },
+      { action: "expire", keys: ["pr-open"], why: "PR 12 merged." },
+      { action: "charter", text: "Run the **gates** before a pull request.", why: "Every worker needs it." },
+    ],
+  } });
+  // The mock daemon is shared, so other tests may have kept memories of their own.
+  const count = async (path: string) => (await (await page.request.get(`http://127.0.0.1:7392/v1/projects/quark/${path}`)).json()).length as number;
+  const kept = await count("beads/memories"), archived = await count("memory/archive");
+  await open(page, "#/p/quark/memory");
+  const detail = page.getByTestId("memory-detail");
+
+  // The atlas: a dot for each memory, narrowed by a filter, opened by a click.
+  await page.getByTestId("memory-view-atlas").click();
+  const dots = page.getByTestId("atlas-dot");
+  await expect(dots).toHaveCount(kept);
+  await page.getByRole("button", { name: /^Faded/ }).click();
+  await expect(page.getByTestId("memory-atlas")).toContainText("1 shown");
+  await page.getByRole("button", { name: `All ${kept}` }).click();
+  await page.getByRole("button", { name: /^e2e-serially-on-ci/ }).click();
+  await expect(detail.getByTestId("memory-lineage")).toContainText("with two workers on CI");
+  await expect(detail.getByTestId("memory-standing")).toContainText("68% strength");
+
+  // A person corrects what Quark takes a memory to be.
+  await detail.getByLabel("Topic").fill("tests");
+  await detail.getByLabel("Topic").press("Enter");
+  await expect(page.getByTestId("memory-atlas").locator("text.mem-topic", { hasText: "tests" })).toBeVisible();
+
+  await page.getByTestId("memory-view-river").click();
+  await expect(page.getByTestId("memory-river")).toContainText(`${kept + archived} memories since`);
+
+  // The curator: one accepted, one declined, the charter accepted and then edited.
+  await page.getByTestId("memory-view-curator").click();
+  await expect(page.getByTestId("memory-view-curator")).toHaveText("Curator 3");
+  const curator = page.getByTestId("memory-curator");
+  await expect(curator).toContainText("2 changes need you");
+  await curator.getByTestId("curation-supersede").getByRole("button", { name: "Accept" }).click();
+  await expect(curator.getByTestId("curation-supersede")).toHaveCount(0);
+  await curator.getByTestId("curation-expire").getByRole("button", { name: "Decline" }).click();
+  await curator.getByTestId("curation-charter").getByRole("button", { name: "Accept" }).click();
+  const charter = curator.getByTestId("memory-charter");
+  await expect(charter.locator("strong")).toHaveText("gates");
+  await charter.getByRole("button", { name: "Edit" }).click();
+  await charter.getByLabel("Charter").fill("Run the gates twice.");
+  await charter.getByRole("button", { name: "Save charter" }).click();
+  await expect(charter).toContainText("Run the gates twice.");
+  await expect(page.getByTestId("memory-view-curator")).toHaveText("Curator");
+
+  // What was replaced is in the archive, and can be put back.
+  await page.getByTestId("memory-view-list").click();
+  await page.getByRole("button", { name: `Archive ${archived + 1}` }).click();
+  await expect(detail).toContainText("Test stacks run on the laptop.");
+  await expect(detail.getByRole("link", { name: "stack-aws" })).toBeVisible();
+  await page.getByTestId("memory-restore").click();
+  await expect(page.getByRole("button", { name: `Archive ${archived}` })).toBeVisible();
+  await expect(page.getByRole("button", { name: `This project ${kept}` })).toBeVisible();
+});
+
 test("dispatch: edit rules, test them, save them as a commit and test again", async ({ page }) => {
   await open(page, "#/p/quark");
   await page.getByTestId("nav-settings").click();

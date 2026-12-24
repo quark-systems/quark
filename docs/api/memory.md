@@ -78,6 +78,7 @@ It also fills in the topic of memories that have none. Nothing else changes unti
 | `DELETE .../beads/memories/{key}` | archives it as forgotten | `beads.changed` |
 | `GET /v1/projects/{id}/memory/archive` | the archived memories, the latest first | |
 | `POST .../memory/archive/{key}/restore` | puts one back in force, as it was | `beads.changed` |
+| `GET /v1/projects/{id}/memory/map` | where each memory stands on the Atlas: x and y from 0 to 1, topics together and alike ones near each other (`crates/quarkd/src/memory_map.rs`) | |
 | `GET /v1/projects/{id}/memory/curator` | the curator's settings, the charter, what it proposes and what was decided of late | |
 | `PATCH .../memory/curator` | sets `enabled` or `auto_archive` | |
 | `POST .../memory/curator/run` | runs it now, in the background | `beads.changed` when done |
