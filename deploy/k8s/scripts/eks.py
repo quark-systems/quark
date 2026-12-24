@@ -99,7 +99,7 @@ ENVOY_GATEWAY_VERSION = "v1.10.0"  # = edge.just
 KPS_CHART_VERSION = "93.6.0"  # kube-prometheus-stack, = monitoring.just
 MONITORING = ROOT / "k8s/platform/monitoring"
 POLICY_CONTROLLER_CHART = "0.10.8"  # sigstore/helm-charts policy-controller (app 0.13.1)
-ACTORS_PER_WORKER = 7  # 112 GiB over 6 GiB cores and 24 GiB worker hosts, about 15 GiB each (workerpool.yaml)
+ACTORS_PER_WORKER = 4  # 112 GiB over 24 GiB cores and 24 GiB worker hosts (workerpool.yaml)
 CLUSTER_TEMPLATES = (
     "base",
     *kind.CLUSTER_TEMPLATES,
