@@ -54,9 +54,10 @@ export function Palette({ onClose }: { onClose: () => void }) {
               <Command.Item value="all projects" onSelect={() => pick(() => go({ name: "projects" }))}>All projects</Command.Item>
               <Command.Item value="new project create" onSelect={() => pick(() => go({ name: "new" }))}>New project</Command.Item>
               {caps.import && <Command.Item value="import projects firstmate" onSelect={() => pick(() => go({ name: "import" }))}>Import projects</Command.Item>}
-              <Command.Item value="decisions inbox answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
-                Decisions inbox<span className="sub">{open.length} open</span>
+              <Command.Item value="inbox needs you waiting answer" onSelect={() => pick(() => go({ name: "inbox" }))}>
+                Inbox<span className="sub">{open.length} {open.length === 1 ? "decision" : "decisions"} open</span>
               </Command.Item>
+              <Command.Item value="decision log answered rules" onSelect={() => pick(() => go({ name: "decisionlog" }))}>Decision log</Command.Item>
               <Command.Item value="pull requests pr center" onSelect={() => pick(() => go({ name: "prs" }))}>Pull requests</Command.Item>
               <Command.Item value="accounts agents logins pools quota" onSelect={() => pick(() => go({ name: "accounts" }))}>{onCluster() ? "Your agents" : "Accounts"}</Command.Item>
               {canSwitch() && <Command.Item value="connections switch cloud sign in address this computer" onSelect={() => pick(() => go({ name: "connections" }))}>Connections</Command.Item>}

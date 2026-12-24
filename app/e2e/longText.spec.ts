@@ -29,6 +29,7 @@ const SCREENS: [string, string, string][] = [
   ["dispatch rules", "#/p/longtext/settings/dispatch", "[data-testid=dispatch-candidate]"],
   ["split plan", "#/p/longtext/split", "[data-testid=split-items]"],
   ["hand-over plan", "#/p/longtext/transfer", "[data-testid=transfer-items]"],
+  ["inbox", "#/inbox", "[data-testid=inbox-card]"],
   ["PR center", "#/prs", "main"],
   ["privacy", "#/privacy", "[data-testid=privacy]"],
   ["about", "#/about", "[data-testid=about]"],

@@ -4,7 +4,9 @@
 // the test pane shows what a Project's rules would do with a task description. Rules can be copied
 // from another Project or the defaults, and a Project can be reset to the defaults.
 //
-// Keys: r and t switch between rules and test, ⌘/Ctrl+Enter saves (rules) or runs the test.
+// The Queue tab shows what waits for a worker now and what holds it back.
+//
+// Keys: r, t and q switch between rules, test and queue, ⌘/Ctrl+Enter saves (rules) or runs the test.
 // Rules: j/k or ↑/↓ move, Enter or e edits, n adds a rule, J/K move the rule down or up,
 // x twice deletes it, Esc leaves a field.
 import React, { useEffect, useMemo, useRef, useState } from "react";
@@ -18,6 +20,7 @@ import { href } from "../nav";
 import { useStore } from "../store";
 import { errText } from "../util";
 import { Unavailable } from "../components/Unavailable";
+import { DispatchQueue } from "../components/queue/DispatchQueue";
 import { DECIDER } from "../components/WhyThisAgent";
 import { useDraft } from "../drafts";
 import {
@@ -30,7 +33,7 @@ import { HarnessDefaults } from "./HarnessDefaults";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
 
-type Tab = "rules" | "test" | "harnesses";
+type Tab = "rules" | "test" | "harnesses" | "queue";
 const VALID: HarnessValidation = { valid: true, errors: [], warnings: [] };
 const CHECKS: Record<string, string> = {
   harness_installed: "Harness installed", model_accepted: "Model accepted", account_health: "Account health", quota_headroom: "Quota headroom",
@@ -225,6 +228,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       if (e.key === "r") { e.preventDefault(); show("rules"); return; }
       if (e.key === "t" && pid) { e.preventDefault(); show("test"); return; }
       if (e.key === "h" && isDefaults) { e.preventDefault(); show("harnesses"); return; }
+      if (e.key === "q") { e.preventDefault(); show("queue"); return; }
       if (tab !== "rules" || !draft) return;
       const to = (i: number) => { e.preventDefault(); setSel(Math.max(0, Math.min(count, i))); };
       switch (e.key) {
@@ -252,14 +256,14 @@ export function Dispatch({ project: pid }: { project?: string }) {
   const mine = (where: number | "default") => issues.filter((p) => p.at === where);
   const blocked = issues.length > 0 || refused;
   const tabs = pid
-    ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }]
-    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }];
+    ? [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "test" as Tab, label: "Test" }, { value: "queue" as Tab, label: "Queue" }]
+    : [{ value: "rules" as Tab, label: draft ? `Rules ${count}` : "Rules" }, { value: "harnesses" as Tab, label: "Harness defaults" }, { value: "queue" as Tab, label: "Queue" }];
 
   const toolbar = (
     <div className="flex flex-wrap items-center gap-2.5" data-testid="dispatch-toolbar">
       <SegmentedControl label="Dispatch" value={tab} onChange={show} segments={tabs} testid="dispatch-tab" />
       <span className="flex-1" />
-      {tab !== "harnesses" && <>
+      {(tab === "rules" || tab === "test") && <>
         {commit && !dirty && <span className="font-sans text-s text-dim" data-testid="dispatch-commit">Saved as commit <span className="font-mono">{commit.slice(0, 10)}</span></span>}
         {dirty && <Badge tone="action" testid="dispatch-dirty">Unsaved changes</Badge>}
         {dirty && <Button kind="quiet" onClick={() => { setDraft(cleanDraft(saved!)); setErr(null); setCopied(null); }}>Revert</Button>}
@@ -278,7 +282,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
     </div>
   );
 
-  const body = tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
+  const body = tab === "queue" ? <DispatchQueue project={pid} /> : tab === "harnesses" ? <HarnessDefaults harnesses={harnesses} />
     : unavailable ? <Unavailable what={isDefaults ? "Dispatch" : "The dispatch rule editor"} endpoint={pid ? `GET /v1/projects/${pid}/dispatch` : "GET /v1/dispatch/defaults"} />
     : !draft ? (
       <div className="flex flex-col items-start gap-2 py-6 font-sans text-control text-dim">
@@ -381,7 +385,7 @@ export function Dispatch({ project: pid }: { project?: string }) {
       <div className="mx-auto flex max-w-[1100px] flex-col gap-4 px-6 pt-5 pb-16" data-testid="dispatch-editor">
         <div className="flex flex-col gap-1">
           <h1 className="m-0 font-sans text-[20px] font-semibold text-fg">Dispatch</h1>
-          <p className="m-0 font-sans text-s text-dim">The rules every project follows until it has its own, and each harness's default model and effort.</p>
+          <p className="m-0 font-sans text-s text-dim">The rules every project follows until it has its own, each harness's default model and effort, and what waits for a worker now.</p>
         </div>
         {toolbar}
         {body}

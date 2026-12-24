@@ -10,6 +10,7 @@ import { initRemote } from "./remote";
 import { initConnections, reportConnectionState } from "./connections";
 import { connectionKind } from "./api/client";
 import { startActivityPings } from "./activity";
+import { startAwayWatch } from "./away";
 
 initTheme();
 initRemote();
@@ -27,6 +28,7 @@ subscribe(() => {
 });
 void start();
 startActivityPings();
+startAwayWatch();
 // Automation handle for the end-to-end tests.
 (window as any).__quark = { getState, terminalText };
 createRoot(document.getElementById("root")!).render(<App />);

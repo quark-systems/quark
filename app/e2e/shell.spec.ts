@@ -12,7 +12,7 @@ test("catalogue: every shared part with when to use it, searchable, reached from
   await expect(page).toHaveURL(/#\/catalogue$/);
 
   const entries = page.getByTestId("catalogue-entry");
-  await expect(entries).toHaveCount(97);
+  await expect(entries).toHaveCount(103);
   await expect(page.getByRole("heading", { name: "StatusDot" })).toBeVisible();
   await expect(page.getByRole("img", { name: "Needs you" }).first()).toBeVisible();
   await page.getByLabel("Search components").fill("shortcut");
@@ -212,7 +212,7 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
   const panel = page.getByTestId("project-panel");
   await expect(panel.getByTestId("panel-worker-tab")).toContainText("OpenAPI check in CI");
   const view = panel.getByTestId("worker-view");
-  await expect(view.getByRole("tab")).toHaveText(["Terminal", "Transcript", "Changes", "PR", "Brief", "Why this agent"]);
+  await expect(view.getByRole("tab")).toHaveText(["Terminal", "Transcript", "Changes", "PR", "Brief", "Cost", "Why this agent"]);
   await expect(view.getByTestId("terminal")).toBeVisible();
   await expect(view.getByTestId("worker-composer")).toBeVisible();
   await expect(page.getByTestId("dock")).toHaveCount(0);
@@ -226,7 +226,7 @@ test("worker view: a tab in the project panel beside the coordinator, expanding 
   await expect(page.locator(".worker-center").getByTestId("terminal")).toBeVisible();
   await expect(page.locator(".worker-center").getByTestId("worker-composer")).toBeVisible();
   const pane = page.getByRole("complementary", { name: "Work" });
-  await expect(pane.getByRole("tab")).toHaveText(["Transcript", "Changes", "PR", "Brief", "Why this agent"]);
+  await expect(pane.getByRole("tab")).toHaveText(["Transcript", "Changes", "PR", "Brief", "Cost", "Why this agent"]);
   await pane.getByRole("tab", { name: "PR", exact: true }).click();
   await expect(pane.getByTestId("worker-pr")).toContainText("#2");
 

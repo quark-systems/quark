@@ -13,6 +13,7 @@ import { archivedIds, unlistedIds } from "../shell/groups";
 import { useShowHidden } from "../shell/reveal";
 import { UnarchiveButton } from "../components/ProjectLifecycle";
 import { BeadText } from "../ui/BeadText";
+import { WhileYouWereAway } from "../components/Recap";
 import { ClusterWelcome } from "../components/ClusterWelcome";
 import { WaitingForQuark } from "../ui/QuarkLoader";
 import { onCluster } from "../cloud";
@@ -79,6 +80,7 @@ export function Projects() {
             </div>
           ) : (
             <>
+              <WhileYouWereAway />
               <section className="home-section" aria-label="Needs you">
                 <SectionLabel right={
                   <div className="home-filters" role="group" aria-label="Show">
@@ -102,7 +104,7 @@ export function Projects() {
                     ))}
                   </div>
                 ) : <p className="faint">Nothing needs you.</p>}
-                <a className="home-more" href={href({ name: "inbox" })} data-testid="nav-inbox">All decisions{counts.decision > 0 && <span className="ui-count needs-you" data-testid="inbox-count">{counts.decision}</span>}</a>
+                <a className="home-more" href={href({ name: "decisionlog" })} data-testid="nav-inbox">All decisions{counts.decision > 0 && <span className="ui-count needs-you" data-testid="inbox-count">{counts.decision}</span>}</a>
               </section>
 
               <section className="home-section" aria-label="Open PRs">

@@ -8,6 +8,7 @@ import { externalLink } from "../../links";
 import { isPaused, useCapabilities, useStore } from "../../store";
 import { ago, errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
+import { ActivitySpark } from "../../components/Recap";
 import { CommandButton } from "../../components/CoordinatorCommand";
 import { HarnessLogo } from "../../components/WorkerCard/HarnessLogo";
 import { ProjectHostSlice } from "../../components/hosts/ProjectHostSlice";
@@ -107,6 +108,7 @@ export function Overview({ project: pid }: { project: string }) {
               {d && d.events > 0 && <button className="btn" onClick={markRead} data-testid="overview-mark-read">Mark as read</button>}
             </div>
             {d && <p className="ov-summary" data-testid="overview-summary">{summarize(d)}</p>}
+            {d?.from && d.to && <ActivitySpark project={pid} from={d.from} to={d.to} />}
             {d && d.highlights.length > 0 && (
               <ul className="ov-list" data-testid="overview-highlights">
                 {d.highlights.map((h) => <Highlight key={h.seq} h={h} pid={pid} />)}

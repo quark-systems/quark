@@ -29,10 +29,13 @@ export interface TokenSpend {
   unpriced_tokens: number;
 }
 export interface ModelSpend { model: string; input_tokens: number; output_tokens: number; usd?: number | null }
+export interface TaskSpend { task_id: string; title: string; spend: TokenSpend }
 export interface SpendMetrics {
   workers: TokenSpend; coordinator: TokenSpend;
   /** Most expensive first. */
   by_model: ModelSpend[];
+  /** The workers that spent the most, most expensive first; absent from daemons without it. */
+  by_task?: TaskSpend[];
   done_tasks: number;
   /** Lifetime worker spend per task done in the window. */
   usd_per_done_task?: number | null;
