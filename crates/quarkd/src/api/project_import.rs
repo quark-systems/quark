@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::StatusCode;
 use axum::response::Response;
 use futures_util::StreamExt;
 use quark_auth::Claims;
@@ -31,6 +31,7 @@ use tokio::io::AsyncWriteExt;
 use utoipa::{IntoParams, OpenApi};
 
 use super::{db, ApiError, AppState};
+use crate::memory_guard::Claim;
 use crate::project_import::{self, ImportError, Loaded};
 use crate::runtime::DaemonRuntime;
 use crate::store::LinkKey;
@@ -116,12 +117,11 @@ pub async fn import(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
-    headers: HeaderMap,
     Query(q): Query<ImportQuery>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    check_room(&rt, &q, &headers)?;
-    run(state, claims.as_deref(), q, None, body).await
+    let room = claim_room(&rt, &q, &body)?;
+    run(state, claims.as_deref(), q, None, room, body).await
 }
 
 /// Import a one-target bundle as Project `id`.
@@ -147,13 +147,12 @@ pub async fn import_into(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
     axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
-    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ImportQuery>,
     body: Body,
 ) -> Result<Response, ApiError> {
-    check_room(&rt, &q, &headers)?;
-    run(state, claims.as_deref(), q, Some(id), body).await
+    let room = claim_room(&rt, &q, &body)?;
+    run(state, claims.as_deref(), q, Some(id), room, body).await
 }
 
 #[derive(Debug, Clone, Default, Deserialize, IntoParams)]
@@ -192,14 +191,17 @@ pub async fn room(
 }
 
 /// Refuses a bundle that would not fit, before its body is read (a hosted
-/// Quark's temporary files are in memory too).
-fn check_room(rt: &DaemonRuntime, q: &ImportQuery, headers: &HeaderMap) -> Result<(), ApiError> {
-    let Some(m) = &rt.memory else { return Ok(()) };
-    let bytes = headers
-        .get(axum::http::header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok()?.parse().ok())
-        .unwrap_or(0);
-    m.room_for(q.projects.unwrap_or(1), bytes)
+/// Quark's temporary files are in memory too), and keeps the room for one
+/// that does. An estimate, from what the caller says it sends:
+/// [`import_bundle`] checks what the bundle really holds.
+fn claim_room(rt: &DaemonRuntime, q: &ImportQuery, body: &Body) -> Result<Option<Claim>, ApiError> {
+    let Some(m) = &rt.memory else { return Ok(None) };
+    m.claim(q.projects.unwrap_or(1), size_of(body)).map(Some)
+}
+
+/// The body's size as its sender gave it; 0 when it did not.
+fn size_of(body: &Body) -> u64 {
+    axum::body::HttpBody::size_hint(body).exact().unwrap_or(0)
 }
 
 /// Takes the bundle in, then imports it as a task of its own: a group takes
@@ -210,6 +212,7 @@ async fn run(
     claims: Option<&Claims>,
     q: ImportQuery,
     want_id: Option<String>,
+    mut room: Option<Claim>,
     body: Body,
 ) -> Result<Response, ApiError> {
     /// One import at a time, so asking again waits for the one still going
@@ -218,24 +221,45 @@ async fn run(
 
     let work = tempfile::tempdir().map_err(internal)?;
     let bundle = work.path().join("bundle.tar.gz");
-    receive(body, &bundle).await?;
+    let projects = q.projects.unwrap_or(1);
+    let size = receive(body, &bundle, room.as_mut().map(|r| (r, projects))).await?;
     let owner = super::owners::caller_as_owner(claims);
     Ok(super::long_answer::answer(async move {
         let _one = IMPORTING.lock().await;
-        import_bundle(&state, &owner, &q, want_id, false, work.path(), &bundle).await
+        if let Some(room) = &mut room {
+            // What was free may have gone to the import it waited for. That
+            // one may have made these Projects too, so only the bundle counts
+            // until it is unpacked and says which they are.
+            room.change(0, size)?;
+        }
+        import_bundle(
+            &state,
+            &owner,
+            &q,
+            want_id,
+            false,
+            room,
+            work.path(),
+            &bundle,
+        )
+        .await
     })
     .await)
 }
 
 /// Imports the bundle at `bundle`, unpacking it under `work`. With
 /// `refresh`, a Project already here takes the bundle's Project repo and
-/// decision answers too (Move back); otherwise those are only added.
+/// decision answers too (Move back); otherwise those are only added. `room`
+/// is the import's claim on a hosted Quark's memory, held until it is done;
+/// a bundle whose Projects don't fit is refused before any is made.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn import_bundle(
     state: &AppState,
     owner: &Option<crate::store::ProjectOwner>,
     q: &ImportQuery,
     want_id: Option<String>,
     refresh: bool,
+    mut room: Option<Claim>,
     work: &FsPath,
     bundle: &FsPath,
 ) -> Result<ProjectImportReport, ApiError> {
@@ -277,6 +301,10 @@ pub(crate) async fn import_bundle(
             }
         }
     }
+    if let Some(room) = &mut room {
+        // Unpacked by now, so its files are in what is used.
+        room.change(coming(state, &manifest).await?, 0)?;
+    }
     let wait = Duration::from_secs(q.wait_secs.unwrap_or(DEFAULT_WAIT));
     let mut targets = Vec::new();
     let mut ids = std::collections::BTreeMap::new();
@@ -307,6 +335,23 @@ pub(crate) async fn import_bundle(
         targets,
         links,
     })
+}
+
+/// How many of the manifest's Projects don't run here yet.
+async fn coming(state: &AppState, m: &BundleManifest) -> Result<u64, ApiError> {
+    let ids: Vec<String> = m.targets.iter().map(|t| target_id(m, t)).collect();
+    db(state, move |s| {
+        let mut n = 0;
+        for id in &ids {
+            match s.get_project(id) {
+                Ok(p) if p.archived_at.is_none() => {}
+                Ok(_) | Err(crate::store::StoreError::NotFound) => n += 1,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(n)
+    })
+    .await
 }
 
 /// Removes the links between the manifest's Projects that it does not list:
@@ -471,8 +516,16 @@ pub(super) fn target_id(m: &BundleManifest, t: &BundleTarget) -> String {
 }
 
 /// Streams the request body to `to`, refusing more than
-/// [`MAX_BUNDLE_BYTES`].
-async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
+/// [`MAX_BUNDLE_BYTES`]; returns its size. One that did not say its size
+/// grows its claim, on `room` for that many Projects, as it comes in.
+async fn receive(
+    body: Body,
+    to: &FsPath,
+    mut room: Option<(&mut Claim, u64)>,
+) -> Result<u64, ApiError> {
+    /// How much more is claimed at a time.
+    const STEP: u64 = 64 << 20;
+    let mut expected = size_of(&body);
     let mut file = tokio::fs::File::create(to).await.map_err(internal)?;
     let mut stream = body.into_data_stream();
     let mut n: u64 = 0;
@@ -486,13 +539,19 @@ async fn receive(body: Body, to: &FsPath) -> Result<(), ApiError> {
                 "a bundle may be at most 4 GiB",
             ));
         }
+        if n > expected {
+            expected = n + STEP;
+            if let Some((room, projects)) = &mut room {
+                room.change(*projects, expected)?;
+            }
+        }
         file.write_all(&chunk).await.map_err(internal)?;
     }
     file.flush().await.map_err(internal)?;
     if n == 0 {
         return Err(ApiError::invalid("send the bundle as the request body"));
     }
-    Ok(())
+    Ok(n)
 }
 
 #[allow(clippy::too_many_arguments)]

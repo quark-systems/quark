@@ -8,12 +8,13 @@
 //! - from [`HOLD`] no new worker starts (tasks wait in line, see
 //!   [`MemoryGuard::hold_reason`]), and no Project is made or taken in;
 //! - a Project import or move is refused up front when what it brings would
-//!   pass [`HOLD`] ([`MemoryGuard::room_for`]).
+//!   pass [`HOLD`] ([`MemoryGuard::room_for`]). While one comes in it holds a
+//!   [`Claim`] on what it needs, so two at once can't both take the same room.
 //!
 //! Only hosted: on a person's own machine used memory is mostly other
 //! programs and caches, and the OS pages rather than kills.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use axum::http::StatusCode;
 
@@ -73,7 +74,38 @@ fn parse(meminfo: &str) -> Option<Memory> {
 
 /// Reads the runtime's memory and says what still fits. Cheap to clone.
 #[derive(Clone)]
-pub struct MemoryGuard(Arc<dyn Fn() -> Option<Memory> + Send + Sync>);
+pub struct MemoryGuard {
+    reading: Arc<dyn Fn() -> Option<Memory> + Send + Sync>,
+    /// What the imports going on have claimed, in bytes.
+    claimed: Arc<Mutex<u64>>,
+}
+
+/// Room kept for one import until this is dropped.
+#[derive(Debug)]
+pub struct Claim {
+    guard: MemoryGuard,
+    bytes: u64,
+}
+
+impl Claim {
+    /// Claims this instead of what it did, against memory as it is now;
+    /// keeps the earlier claim when it does not fit.
+    pub fn change(&mut self, projects: u64, bundle: u64) -> Result<(), ApiError> {
+        let mut claimed = self.guard.claimed();
+        let others = claimed.saturating_sub(self.bytes);
+        let needs = self.guard.fits(others, projects, bundle)?;
+        *claimed = others.saturating_add(needs);
+        self.bytes = needs;
+        Ok(())
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        let mut claimed = self.guard.claimed();
+        *claimed = claimed.saturating_sub(self.bytes);
+    }
+}
 
 impl MemoryGuard {
     /// This sandbox's memory.
@@ -82,12 +114,15 @@ impl MemoryGuard {
     }
 
     pub fn reading(f: impl Fn() -> Option<Memory> + Send + Sync + 'static) -> Self {
-        Self(Arc::new(f))
+        Self {
+            reading: Arc::new(f),
+            claimed: Arc::default(),
+        }
     }
 
     /// `None` where it can't be read; nothing is held then.
     pub fn read(&self) -> Option<Memory> {
-        (self.0)()
+        (self.reading)()
     }
 
     /// Why no new worker may start now. The same words each time: a held
@@ -101,23 +136,52 @@ impl MemoryGuard {
     /// Refuses `projects` more Projects and a bundle of `bundle` bytes when
     /// they would take the runtime past [`HOLD`].
     pub fn room_for(&self, projects: u64, bundle: u64) -> Result<(), ApiError> {
-        let Some(m) = self.read() else { return Ok(()) };
+        let claimed = *self.claimed();
+        self.fits(claimed, projects, bundle).map(|_| ())
+    }
+
+    /// Keeps that room, when there is, until the claim is dropped.
+    pub fn claim(&self, projects: u64, bundle: u64) -> Result<Claim, ApiError> {
+        let mut claim = Claim {
+            guard: self.clone(),
+            bytes: 0,
+        };
+        claim.change(projects, bundle)?;
+        Ok(claim)
+    }
+
+    fn claimed(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.claimed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What they need, in bytes, when it fits beside the `others` claimed.
+    fn fits(&self, others: u64, projects: u64, bundle: u64) -> Result<u64, ApiError> {
         let needs = projects
             .saturating_mul(PER_PROJECT)
             .saturating_add(bundle.saturating_mul(UNPACKED));
-        if m.used.saturating_add(needs) as f64 <= m.total as f64 * HOLD {
-            return Ok(());
+        let Some(m) = self.read() else {
+            return Ok(needs);
+        };
+        let after = m.used.saturating_add(others).saturating_add(needs);
+        // Finishing what is here already takes nothing more.
+        if needs == 0 || after as f64 <= m.total as f64 * HOLD {
+            return Ok(needs);
         }
-        let what = if projects == 1 {
-            "one more Project needs".to_string()
+        let what = match projects {
+            0 => "this bundle needs".to_string(),
+            1 => "one more Project needs".to_string(),
+            n => format!("{n} more Projects need"),
+        };
+        let others = if others == 0 {
+            String::new()
         } else {
-            format!("{projects} more Projects need")
+            format!(", {} GiB is kept for imports going on", gib(others))
         };
         Err(ApiError::new(
             StatusCode::INSUFFICIENT_STORAGE,
             "low_memory",
             format!(
-                "Not enough memory: {} is in use, and {what} about {} GiB. \
+                "Not enough memory: {} is in use{others}, and {what} about {} GiB. \
                  Archive Projects you don't use, or ask an admin to give it more memory.",
                 m.describe(),
                 gib(needs)
@@ -173,5 +237,29 @@ mod tests {
         assert!(at(5.1, 24).room_for(6, 20 << 20).is_ok());
         assert!(at(5.1, 24).room_for(1, 4 * GIB).is_err());
         assert!(MemoryGuard::reading(|| None).room_for(99, 0).is_ok());
+        // Finishing Projects already here is never refused.
+        assert!(at(5.9, 6).room_for(0, 0).is_ok());
+    }
+
+    #[test]
+    fn two_imports_do_not_share_the_same_room() {
+        // 5.4 GiB is the most of 6: room for two more Projects.
+        let g = at(3.0, 6);
+        let mut one = g.claim(1, 0).unwrap();
+        let two = g.claim(1, 0).unwrap();
+        let e = g.claim(1, 0).unwrap_err();
+        assert!(
+            e.message().contains("2.0 GiB is kept for imports"),
+            "{}",
+            e.message()
+        );
+        // The first turns out to hold two Projects; its claim stays as it was.
+        assert!(one.change(2, 0).is_err());
+        assert!(g.room_for(1, 0).is_err());
+        drop(two);
+        one.change(2, 0).unwrap();
+        assert!(g.room_for(1, 0).is_err());
+        drop(one);
+        assert!(g.room_for(2, 0).is_ok());
     }
 }

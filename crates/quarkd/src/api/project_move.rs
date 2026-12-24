@@ -9,6 +9,7 @@
 //! used for this request only and never stored. Nothing goes through Quark
 //! Cloud itself.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -22,7 +23,9 @@ use quark_systems::{
 use utoipa::OpenApi;
 
 use super::{db, ApiError, AppState};
+use crate::memory_guard::Claim;
 use crate::project_export::{self, Sources};
+use crate::runtime::DaemonRuntime;
 use crate::store::StoreError;
 
 const DEFAULT_WAIT: u64 = 300;
@@ -464,11 +467,13 @@ pub async fn unmove_project(
         (status = 200, body = ReturnReport),
         (status = 404, body = ErrorBody),
         (status = 409, body = ErrorBody, description = "`not_moved`, `split_move` (it moved as several Projects), or `workers_running` at the target"),
-        (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed")
+        (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed"),
+        (status = 507, body = ErrorBody, description = "`low_memory`: it would not fit in this Quark Cluster's memory")
     )
 )]
 pub async fn return_project(
     state: State<AppState>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<ReturnProject>,
 ) -> Result<Json<ReturnReport>, ApiError> {
@@ -531,6 +536,9 @@ pub async fn return_project(
         return Err(workers_running(&busy));
     }
 
+    let room = rt.memory.as_ref().map(|m| m.claim(copies.len() as u64, 0));
+    let room = room.transpose()?;
+
     // Fence: the copies there stop before they are copied.
     let live: Vec<&String> = copies.iter().filter(|(_, a)| !a).map(|(p, _)| p).collect();
     let fence = async {
@@ -560,6 +568,7 @@ pub async fn return_project(
                 whole.is_some(),
                 &input.token,
                 wait,
+                room,
             )
             .await
         }
@@ -683,6 +692,7 @@ async fn unfreeze(
 /// Exports the Project, or with `group` the program office and its teams,
 /// from `there` and imports it here over the frozen
 /// copy; an error when it did not fully import.
+#[allow(clippy::too_many_arguments)]
 async fn bring_back(
     state: &AppState,
     client: &reqwest::Client,
@@ -691,6 +701,7 @@ async fn bring_back(
     group: bool,
     token: &str,
     wait: u64,
+    room: Option<Claim>,
 ) -> Result<ProjectImportReport, ApiError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -724,6 +735,7 @@ async fn bring_back(
         &q,
         (!group).then(|| id.to_string()),
         true,
+        room,
         work.path(),
         &bundle,
     )

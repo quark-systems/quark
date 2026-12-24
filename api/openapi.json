@@ -9901,6 +9901,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -9966,6 +9976,16 @@
           },
           "409": {
             "description": "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: the teams would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {

@@ -210,6 +210,7 @@ pub(super) fn start_provisioning(state: &AppState, project_id: &str) {
 pub async fn project_action(
     state: State<AppState>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
+    rt: axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Path(target): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<axum::response::Response, ApiError> {
@@ -241,18 +242,19 @@ pub async fn project_action(
         Some((id, "return")) => {
             let (id, input) = (Path(id.to_string()), Json(json(&body)?));
             Ok(super::long_answer::answer(async move {
-                let Json(r) = super::project_move::return_project(state, id, input).await?;
+                let Json(r) = super::project_move::return_project(state, rt, id, input).await?;
                 Ok(r)
             })
             .await)
         }
-        Some((id, "split")) => {
-            Ok(
-                super::project_split::apply_split(state, Path(id.to_string()), Json(json(&body)?))
-                    .await?
-                    .into_response(),
-            )
-        }
+        Some((id, "split")) => Ok(super::project_split::apply_split(
+            state,
+            rt,
+            Path(id.to_string()),
+            Json(json(&body)?),
+        )
+        .await?
+        .into_response()),
         Some((id, "unsplit")) => {
             Ok(
                 super::project_split::undo_split(state, Path(id.to_string()), Json(json(&body)?))
