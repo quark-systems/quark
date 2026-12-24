@@ -276,6 +276,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     vi.useFakeTimers();
     let asleep = false;
     let wakeSeen = false;
+    let head = 10;
     stubDaemon((path, init) => {
       if (path === "/v1/health") {
         if (new Headers(init?.headers).get(WAKE_HEADER) === "1") {
@@ -283,7 +284,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
           asleep = false;
         }
         if (asleep) return jsonResponse({ error: { message: "asleep" } }, 503, { [ASLEEP_HEADER]: "1" });
-        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+        return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: head, instance_id: "inst-1" });
       }
       if (path.startsWith("/v1/projects?include_archived=true")) {
         return jsonResponse([{ id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }]);
@@ -297,6 +298,7 @@ describe("capabilities, session pause, wake, and instance_id", () => {
     sock1.emitOpen();
     handleEvent(ev(12, "project.updated", { id: "p1", name: "Proj 1", created_at: "t", updated_at: "t" }));
     expect(getState().lastSeq).toBe(12);
+    head = 12;
 
     // Workspace goes asleep and WebSocket closes.
     asleep = true;
@@ -429,6 +431,24 @@ describe("capabilities, session pause, wake, and instance_id", () => {
       sockets()[0].emitClose();
       expect(getState().lastSeq).toBe(6);
       expect(getState().connected).toBe(true);
+    });
+
+    it.each(["the stream stays open", "the stream closed"])("starts over when the daemon was restored to an earlier event and %s", async (how) => {
+      const daemon = await openStream();
+      sockets()[0].onmessage?.(notice(40));
+      daemon.head = 9;
+      if (how === "the stream closed") {
+        sockets()[0].emitClose();
+        await vi.advanceTimersByTimeAsync(1_000);
+      } else {
+        await checkStreamFor(STREAM_GRACE_MS);
+      }
+      expect(sockets()).toHaveLength(2);
+      expect(sockets()[1].url).toMatch(/\/v1\/events\?cursor=9$/);
+      sockets()[1].emitOpen();
+      // Its next event has a number this app saw before the restore.
+      sockets()[1].onmessage?.({ data: JSON.stringify(ev(10, "project.updated", { id: "p1", name: "Tempo", status: "ready", parent_id: "p0" })) });
+      expect(getState().projects["p1"]).toMatchObject({ status: "ready", parent_id: "p0" });
     });
 
     it("notices on its own", async () => {

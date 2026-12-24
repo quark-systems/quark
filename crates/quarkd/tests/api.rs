@@ -197,6 +197,10 @@ async fn projects_tasks_decisions_and_event_replay() {
     assert_eq!(next_event(&mut replay).await.seq, 2);
     assert_quiet(&mut replay).await;
 
+    // One ahead of this quarkd, as after a restore from an earlier copy,
+    // gets what happens from now on.
+    let mut ahead = connect(h.addr, "?cursor=90").await;
+
     h.engine.set_snapshot(FleetSnapshot {
         tasks: vec![task(TaskState::NeedsDecision)],
     });
@@ -212,7 +216,7 @@ async fn projects_tasks_decisions_and_event_replay() {
     // Nothing changed upstream: a second refresh emits nothing.
     h.projector.refresh_all().await.unwrap();
 
-    for ws in [&mut live, &mut replay] {
+    for ws in [&mut live, &mut replay, &mut ahead] {
         let e = next_event(ws).await;
         assert_eq!((e.seq, e.event_type), (3, EventType::TaskStateChanged));
         assert_eq!(e.payload["previous_state"], "running");

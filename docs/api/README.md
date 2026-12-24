@@ -25,6 +25,7 @@ The request and event types live in `crates/quark-systems`, shared by the daemon
 
 The event stream is a WebSocket at `/v1/events?cursor=<seq>`.
 Each frame is one JSON event with a monotonic `seq`, and a client that reconnects with its last `seq` replays everything it missed.
+A quarkd restored from an earlier copy counts on from that copy: a `cursor` past its `last_seq` (`GET /v1/health`) gets the events from now on, and the client should load everything again.
 Each API page lists the events its resources emit.
 
 ## Pages

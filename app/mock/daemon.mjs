@@ -3543,6 +3543,17 @@ const server = http.createServer(async (req, res) => {
     const n = await readJson(req);
     return send(res, 200, emit("notice.posted", n, n.project_id));
   }
+  // Go back `events` events, as a Quark Cluster restored from a snapshot does: open streams end, and
+  // new events take numbers that clients have already seen.
+  if (p === "/mock/restore" && req.method === "POST") {
+    seq = Math.max(0, seq - (await readJson(req)).events);
+    while (events.at(-1)?.seq > seq) events.pop();
+    for (const list of [...chats.values(), ...transcripts.values()]) {
+      for (let i = list.length - 1; i >= 0; i--) if (list[i].id > seq) list.splice(i, 1);
+    }
+    for (const ws of wss.clients) ws.close();
+    return send(res, 200, { last_seq: seq });
+  }
   // Unknown route: an empty 404, like axum's default, which the app reads as "not available yet".
   res.writeHead(404, cors);
   res.end();

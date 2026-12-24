@@ -57,6 +57,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- After a Quark Cluster is restored from a snapshot, open apps show its changes again. They took its events for ones
+  they had already seen, so a project that was set up since still showed "Setup failed", outside its program office.
 - Moving a project with many decisions no longer stops on "serialization failure" while its issues are imported: the
   decisions follow the issues, and an import that meets another writer runs again (quark#614).
 - A message sent to a working coordinator no longer shows twice for a moment.
