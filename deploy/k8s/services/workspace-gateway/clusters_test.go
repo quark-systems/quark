@@ -187,6 +187,33 @@ func TestClusterRequestsNeedATokenForThatCluster(t *testing.T) {
 	}
 }
 
+// The app's event stream carries its token in the URL. The core must get it as a header only: the router between the
+// gateway and the core logs every URL.
+func TestClusterTokenInTheURLStopsAtTheGateway(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	f.keys.keys["dp_abc"] = make([]byte, 32)
+	tok := f.token(t, nil)
+	r := httptest.NewRequest("GET", "/dp/dp_abc/v1/events?cursor=7&access_token="+tok, nil)
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Connection", "Upgrade")
+	w := httptest.NewRecorder()
+	f.c.ServeHTTP(w, r)
+	if w.Code != 200 {
+		t.Fatalf("stream: %d %s", w.Code, w.Body)
+	}
+	got := <-f.seen
+	if got.RequestURI != "/v1/events?cursor=7" || got.Header.Get("Authorization") != "Bearer "+tok {
+		t.Fatalf("core saw %q, Authorization set: %v", got.RequestURI, got.Header.Get("Authorization") != "")
+	}
+	for in, want := range map[string]string{
+		"": "", "access_token=t": "", "a=1&access_token=t&b=%2F": "a=1&b=%2F", "access%5Ftoken=t&a": "a", "x_access_token=1": "x_access_token=1",
+	} {
+		if got := withoutToken(in); got != want {
+			t.Errorf("withoutToken(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
 func TestClusterRequestReachesCoreWithoutPrefix(t *testing.T) {
 	f := newClusterFixture(t, 200)
 	f.keys.keys["dp_abc"] = make([]byte, 32)

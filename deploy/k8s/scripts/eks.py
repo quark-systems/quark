@@ -790,11 +790,11 @@ def deploy(inst: Instance, hotfix: bool = False) -> None:
     with operator_token(inst) as tok:
         run(["just", f"cluster={inst.cluster}", f"ate_token_file={tok}", "gateway-ate-owner"], cwd=ROOT)
 
-    # 2. The edge's route to the gateway (edge applied the rest).
+    # 2. The edge's route to the gateway, and its proxy's settings (its access log). `edge` applied the rest.
     edge_docs = yaml.safe_load_all(fill((MANIFESTS / "edge.yaml").read_text(), {
         "EKS_EDGE_CERT_ARN": o["edge_acm_certificate_arn"], "EKS_EDGE_SG": o["edge_nlb_security_group_id"],
         "EKS_CLUSTER": inst.cluster, "EKS_HOSTNAME": inst.hostname, "EKS_TAGS_CSV": tags_csv(o["tags"])}))  # fmt: skip
-    apply_docs(inst, [d for d in edge_docs if d and d["kind"] == "HTTPRoute"])
+    apply_docs(inst, [d for d in edge_docs if d and d["kind"] in ("EnvoyProxy", "HTTPRoute")])
 
     # 3. Quark Cloud.
     ca = urllib.request.urlopen(o["rds_ca_bundle_url"], timeout=30).read().decode()

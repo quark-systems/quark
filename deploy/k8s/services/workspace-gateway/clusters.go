@@ -165,6 +165,9 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 			r.Out.Host = r.In.Host
 			r.SetXForwarded()
 			r.Out.Header.Set("X-Forwarded-Prefix", r.In.Context().Value(prefixKey{}).(string))
+			// The core reads the token from Authorization (serveCluster sets it). In the URL it would end up in the
+			// access log of the router between here and the core.
+			r.Out.URL.RawQuery = withoutToken(r.Out.URL.RawQuery)
 			// Quark Cloud's own session cookie stays with Quark Cloud.
 			var keep []string
 			for _, ck := range r.In.Cookies() {
@@ -646,6 +649,22 @@ func clusterPath(p string) (dp, rest string, ok bool) {
 		return "", "", false
 	}
 	return dp, "/" + rest, true
+}
+
+// withoutToken is a query string less its access_token, everything else as the client wrote it.
+func withoutToken(query string) string {
+	if query == "" {
+		return ""
+	}
+	var keep []string
+	for _, pair := range strings.Split(query, "&") {
+		name, _, _ := strings.Cut(pair, "=")
+		if n, err := url.QueryUnescape(name); err == nil && n == "access_token" {
+			continue
+		}
+		keep = append(keep, pair)
+	}
+	return strings.Join(keep, "&")
 }
 
 func requestToken(r *http.Request) string {

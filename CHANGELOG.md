@@ -16,6 +16,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its
+  live updates' address, and each token works for 15 minutes.
 - The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,
   messages and worker status could stay hours out of date until the app was relaunched.
 - A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for

@@ -30,7 +30,7 @@ The public listener serves the app's `/v1` API and `GET /v1/remote`. It never se
 
 Every other request on the public listener needs `Authorization: Bearer <token>`: a `user` token whose issuer is the control plane, whose audience is this data plane, and whose signature checks against the control plane's JWKS.
 The core fetches the JWKS at start and again when a token names an unknown key, at most once a minute.
-A WebSocket upgrade, which a webview can't add headers to, may carry the token as `?access_token=`; no other request may.
+A WebSocket upgrade, which a webview can't add headers to, may carry the token as `?access_token=`; no other request may. On a Quark Cluster the gateway passes it on to the core as the `Authorization` header only, and the edge's access log leaves query strings out, so the token stays out of both logs.
 
 The token's role must allow the request's action ([policy table](remote-auth.md#roles-and-the-policy-table)):
 
