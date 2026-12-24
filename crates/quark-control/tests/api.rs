@@ -5379,7 +5379,20 @@ impl quark_control::clusters::Clusters for FleetCluster {
             wake_error: None,
             wake_error_since: None,
             node: Some("n-fleet-test".into()),
+            memory: Some(quark_control::clusters::CoreMemory {
+                gib: 24,
+                default_gib: 24,
+                max_gib: 64,
+            }),
         }))
+    }
+    async fn set_memory(&self, _: &str, gib: u32) -> anyhow::Result<(u16, Value)> {
+        let error = |code: &str| json!({"error": {"code": code, "message": "24 to 64 GiB"}});
+        Ok(match gib {
+            0 | 32 => (202, Value::Null),
+            48 => (409, error("busy")),
+            _ => (400, error("bad_request")),
+        })
     }
     async fn machines(
         &self,
@@ -5781,6 +5794,22 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
         assert_eq!(s, want, "{node}");
     }
 
+    let memory = format!("{path}/memory");
+    let (_, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(
+        v["memory"],
+        json!({"gib": 24, "default_gib": 24, "max_gib": 64})
+    );
+    for (gib, want) in [
+        (json!(32), StatusCode::ACCEPTED),
+        (Value::Null, StatusCode::ACCEPTED),
+        (json!(48), StatusCode::CONFLICT),
+        (json!(1000), StatusCode::BAD_REQUEST),
+    ] {
+        let (s, v, _) = call(&r, "PUT", &memory, Some(at), Some(json!({"gib": gib}))).await;
+        assert_eq!(s, want, "{gib}: {v}");
+    }
+
     // Nobody else may look or stop anything.
     let other = person();
     let b = sign_in(&r, &other).await;
@@ -5789,6 +5818,8 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
             let (s, _, _) = call(&r, m, p, Some(bt), None).await;
             assert_eq!(s, StatusCode::FORBIDDEN, "{m} {p}");
         }
+        let (s, _, _) = call(&r, "PUT", &memory, Some(bt), Some(json!({"gib": 32}))).await;
+        assert_eq!(s, StatusCode::FORBIDDEN);
     } else {
         panic!("{b}");
     }

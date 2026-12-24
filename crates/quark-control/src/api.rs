@@ -83,6 +83,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/instance/fleet", get(crate::instance::fleet))
         .route("/v1/instance/runtimes/{id}", get(crate::runtime_map::map))
         .route(
+            "/v1/instance/runtimes/{id}/memory",
+            put(crate::runtime_map::set_memory),
+        )
+        .route(
             "/v1/instance/nodes/{node}/hold",
             put(crate::instance::hold_node).delete(crate::instance::release_node),
         )

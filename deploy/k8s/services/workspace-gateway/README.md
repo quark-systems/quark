@@ -132,6 +132,8 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   `Retry-After: 5` that reloads itself. It's never cached, so it clears as soon as the script sets it back to `ready`.
   If the script died, an `updating` flag older than 30 min (`staleUpdate`) reads as `ready`. Quark tabs that are already
   open show Quark's own reconnecting state until the workspace is back.
+* **A core's memory** (`core_memory.go`). `PUT /_clusters/<dp>/memory` gives one Cluster's core more than the template's,
+  up to `CLUSTER_CORE_MEMORY_MAX_GIB` (64), kept as `core_memory_gib` on `CLUSTER#<dp>` and through upgrades.
 * **Crashes and snapshots of Quark Clusters** (`keeper.go`). One replica (lease `META#keeper-leader`) looks at every
   Cluster's core each 30 s. A `CRASHED` one goes back to its last snapshot and is resumed: at once, then after 1, 5 and
   15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A running one is paused for a new snapshot (suspend, then resume: memory

@@ -399,6 +399,11 @@ type workspaceUpgrader interface {
 // atespace, then the repoint, which Substrate allows only while the actor is SUSPENDED. The actor stays suspended and
 // cold-boots on next use; /home/dev (a durableDir) is kept. An actor already on the template is left alone.
 func (p *ateProvisioner) Upgrade(ctx context.Context, ref actorRef, persona string, opts egressOptions, step func(string)) error {
+	return p.UpgradeSized(ctx, ref, persona, opts, 0, step)
+}
+
+// UpgradeSized is Upgrade with gib GiB of memory rather than the template's (core_memory.go sized).
+func (p *ateProvisioner) UpgradeSized(ctx context.Context, ref actorRef, persona string, opts egressOptions, gib int64, step func(string)) error {
 	pol, err := p.egressPolicy(ref, persona, opts)
 	if err != nil {
 		return err
@@ -411,6 +416,7 @@ func (p *ateProvisioner) Upgrade(ctx context.Context, ref actorRef, persona stri
 	if p.image != "" && persona == defaultPersona { // as Provision
 		tmpl.Containers[0].Image = p.image
 	}
+	sized(tmpl, gib)
 	target := tmpl.GetMetadata().GetName()
 	c, done, err := p.client()
 	if err != nil {
@@ -473,13 +479,16 @@ func (p *ateProvisioner) Upgrade(ctx context.Context, ref actorRef, persona stri
 	return nil
 }
 
-// TemplateName is the template a persona's actors belong on: the one Provision and Upgrade use.
-func (p *ateProvisioner) TemplateName(persona string) (string, error) {
+// Template is the one a persona's actors belong on, with gib GiB of memory when it isn't 0: its name, and the memory
+// the persona's own template has.
+func (p *ateProvisioner) Template(persona string, gib int64) (name string, defaultGiB int64, err error) {
 	tmpl, err := loadProto[ateapi.ActorTemplate](templatePath(p.templateDir, persona))
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
-	return tmpl.GetMetadata().GetName(), nil
+	defaultGiB = tmpl.GetResources().GetLimits().GetMemoryBytes() >> 30
+	sized(tmpl, gib)
+	return tmpl.GetMetadata().GetName(), defaultGiB, nil
 }
 
 func (p *ateProvisioner) Delete(ctx context.Context, ref actorRef) error {

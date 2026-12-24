@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, StatusCode};
 use axum::Json;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -209,6 +209,7 @@ pub async fn map(
         "node": s.and_then(|s| s.node.as_ref()),
         "wake_error": s.and_then(|s| s.wake_error.as_ref()),
         "core": report.core,
+        "memory": s.and_then(|s| s.memory.as_ref()),
         "projects": projects,
         "worker_hosts": hosts(machines.as_deref(), report),
         "workers": report.workers,
@@ -218,6 +219,56 @@ pub async fn map(
         "reported_at": reported.as_ref().map(|(_, at)| rfc(*at)),
         "at": rfc(OffsetDateTime::now_utc()),
     })))
+}
+
+#[derive(Deserialize)]
+pub struct SetMemory {
+    /// GiB; null for the default.
+    gib: Option<u32>,
+}
+
+/// PUT /v1/instance/runtimes/{id}/memory: gives one runtime more memory, or
+/// the default again. One that is up is saved and restarts; one that crashed
+/// comes back from its last snapshot.
+pub async fn set_memory(
+    State(app): St,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<SetMemory>,
+) -> ApiResult<StatusCode> {
+    let who = require_deployment_admin(&app, &headers).await?;
+    let known = app.db.instance_runtimes().await?;
+    if !known.iter().any(|r| r.id == id && r.status == "active") {
+        return Err(ApiError::not_found("runtime"));
+    }
+    let failed = |why: String| ApiError::new(StatusCode::BAD_GATEWAY, "unavailable", why);
+    let Some(clusters) = &app.clusters else {
+        return Err(failed("this Quark Cloud has no Quark Cluster".into()));
+    };
+    let gib = body.gib.unwrap_or(0);
+    let (status, v) = clusters
+        .set_memory(&id, gib)
+        .await
+        .map_err(|e| failed(format!("{e:#}")))?;
+    let why = || {
+        v["error"]["message"]
+            .as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("the Quark Cluster answered {status}"))
+    };
+    match (status, v["error"]["code"].as_str()) {
+        (200..=299, _) => {
+            tracing::info!(runtime = %id, gib, by = %who.sub, "runtime memory changed");
+            Ok(StatusCode::ACCEPTED)
+        }
+        (400, _) => Err(ApiError::bad(why())),
+        (409, _) => Err(ApiError::new(StatusCode::CONFLICT, "busy", why())),
+        // An older Quark Cluster has no such path.
+        (404, _) | (501, _) => Err(failed(
+            "this Quark Cluster can't change a runtime's memory yet".into(),
+        )),
+        _ => Err(failed(why())),
+    }
 }
 
 #[cfg(test)]

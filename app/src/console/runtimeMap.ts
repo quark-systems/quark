@@ -3,7 +3,7 @@
 // rule is tested on its own.
 import { harnessMark } from "../components/WorkerCard/harnessMarks";
 import type { MapLink, PillState, Tone } from "../ui";
-import type { MapHost, MapWorker, RuntimeMap } from "./api";
+import type { MapHost, MapWorker, RuntimeMap, RuntimeMemory } from "./api";
 import { bytes, hostWord } from "./instanceModel";
 
 /** Each project keeps one colour: its place in the runtime's list. The last colour is for one no longer listed. */
@@ -51,6 +51,12 @@ export interface MapChip { id: string; name: string; project: string; group: num
 export interface MapColumn {
   key: string; name: string; host: MapHost | null; state: HostState; meta: string;
   cpu: number | null; memory: number | null; heading: string; foot: string; look: "awake" | "asleep" | "trouble"; chips: MapChip[];
+}
+
+/** The sizes an admin may pick for a runtime, in GiB: the default, the usual larger ones, the most there is, and the one it has. */
+export function memoryChoices(m: RuntimeMemory): number[] {
+  const sizes = [16, 24, 32, 48, 64, 96, 128].filter((g) => g > m.default_gib && g < m.max_gib);
+  return [...new Set([m.default_gib, ...sizes, m.max_gib, m.gib])].sort((a, b) => a - b);
 }
 
 const percent = (used: number, total: number) => (total > 0 ? (100 * used) / total : null);

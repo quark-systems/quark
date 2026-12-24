@@ -126,7 +126,7 @@ async function openRuntime(page: Page, query = "") {
   const user = { id: "u1", name: LONG, login: null, avatar_url: null };
   const runtime = {
     id: "dp_1", status: "active", ...state("running"), owner: user, org: { id: "org_1", name: LONG }, version: "2026.12.24.2", last_seen: "2026-12-24T10:00:00Z", wake_error: null,
-    core: { cpu: 0.2, memory_used_bytes: 3e9, memory_total_bytes: 6e9 },
+    core: { cpu: 0.2, memory_used_bytes: 3e9, memory_total_bytes: 6e9 }, memory: { gib: 24, default_gib: 24, max_gib: 64 },
     projects: ["1", "2", "3"].map((n) => ({ id: `p${n}`, name: `${n} ${LONG}`, activity: n === "2" ? "needs_you" : "working", last_active: null, agents: ["claude-code"] })),
     worker_hosts: [
       { name: `w1-${TOKEN}`, id: "h1", ...state("running"), health: "healthy", reason: null, sample },
@@ -149,7 +149,7 @@ async function openRuntime(page: Page, query = "") {
   await page.goto(`/console/instance/fleet/dp_1${query}`);
 }
 
-for (const width of [1400, 1024]) for (const view of ["map", "tree", "host drawer"]) {
+for (const width of [1400, 1024]) for (const view of ["map", "tree", "host drawer", "memory dialog"]) {
   test(`long text stays inside its box at ${width}px: console runtime, ${view}`, async ({ page }) => {
     await page.setViewportSize({ width, height: 900 });
     await openRuntime(page, view === "tree" ? "?view=tree" : "");
@@ -157,6 +157,10 @@ for (const width of [1400, 1024]) for (const view of ["map", "tree", "host drawe
     if (view === "host drawer") {
       await page.getByRole("button", { name: "w2", exact: true }).click();
       await expect(page.getByRole("dialog")).toBeVisible();
+    }
+    if (view === "memory dialog") {
+      await page.getByTestId("runtime-memory-change").click();
+      await expect(page.getByTestId("runtime-memory-dialog")).toBeVisible();
     }
     await page.waitForTimeout(300);
     const found = await findOverflows(page);

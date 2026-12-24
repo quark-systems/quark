@@ -210,19 +210,22 @@ func (k *keeper) restart(ctx context.Context, w idleWorkspace, crash *ateapi.Act
 		}
 		return
 	}
-	for try := 1; ; try++ { // its pairing endpoint takes a moment to answer
-		err := k.settings(ctx, w.User)
-		if err == nil {
-			return
-		}
-		if try == 5 { // whoever connects next has it asked again (clusters.repush)
-			e.Detail += "; its settings: " + err.Error()
-			return
+	if err := handSettings(ctx, w.User, k.settings, k.pause); err != nil { // whoever connects next has it asked again
+		e.Detail += "; its settings: " + err.Error()
+	}
+}
+
+// handSettings gives a core that just started its settings: its pairing endpoint takes a moment to answer.
+func handSettings(ctx context.Context, dp string, push func(ctx context.Context, dp string) error, pause time.Duration) error {
+	for try := 1; ; try++ {
+		err := push(ctx, dp)
+		if err == nil || try == 5 {
+			return err
 		}
 		select {
 		case <-ctx.Done():
-			return
-		case <-time.After(k.pause):
+			return err
+		case <-time.After(pause):
 		}
 	}
 }

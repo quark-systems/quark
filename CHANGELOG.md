@@ -13,6 +13,8 @@ page lists every merged pull request.
 - On Quark Cloud, an instance admin can open a runtime from Fleet and see it as a live map: its coordinators, its
   worker hosts with their CPU and memory, and the workers on each, coloured by project. They can also stop new wakes on
   a node, and allow them again: what runs there stays until it sleeps, then wakes on another node.
+- On Quark Cloud, an instance admin can give one runtime more memory, on its page in Fleet, without a release. A running
+  one is saved and restarts; one that ran out of memory comes back with more.
 - A Quark Cluster that stays awake saves a snapshot every few hours and after an upgrade, so a crash costs less work. It
   pauses for a moment to do so, in a quiet minute; agents carry on where they were. `CLUSTER_SNAPSHOT_FORCE_AFTER` lets
   one that is never quiet be paused at work.
