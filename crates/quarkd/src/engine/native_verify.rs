@@ -12,6 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use quark_core::verify::{Change, VerifyPipeline};
 use quark_core::{CoreError, EventLog, HostId, ProjectId, TaskId};
 use quark_eventlog::TaskRecord;
 use quark_supervisor::Supervisor;
@@ -20,7 +21,8 @@ use quark_systems::{
     TaskState,
 };
 use quark_verify::{
-    Forge, GatesConfig, GuardedMerge, LandRequest, Outcome, RepoGates, StandingApproval,
+    Forge, GatesConfig, GuardedMerge, LandRequest, NativePipeline, Outcome, PipelineTarget,
+    RepoGates, StandingApproval,
 };
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -32,15 +34,21 @@ pub const GATES_CONFIG: &str = "config/gates.json";
 /// Each task's gate directory, relative to the workspace root.
 pub const VERIFY_DIR: &str = "verify";
 const EVIDENCE: &str = "evidence.json";
+/// Where a review loop round runs a task's gates, in its gate directory.
+const ROUND_DIR: &str = "round";
 
 pub struct NativeVerify {
     merge: GuardedMerge,
+    /// Held while gates that start an app run: two runs of one repo's
+    /// journeys would want the same port.
+    app: tokio::sync::Mutex<()>,
 }
 
 impl NativeVerify {
     pub fn new(forge: Arc<dyn Forge>, log: Arc<dyn EventLog>, host: HostId) -> Self {
         Self {
             merge: GuardedMerge::new(forge, log, host),
+            app: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -151,6 +159,10 @@ impl NativeVerify {
         if logs.exists() {
             std::fs::remove_dir_all(&logs)?;
         }
+        let _app = match gates.journeys {
+            Some(_) => Some(self.app.lock().await),
+            None => None,
+        };
         let started_at = now();
         let landing = self
             .merge
@@ -176,6 +188,84 @@ impl NativeVerify {
             (None, _) => {}
         }
         Ok(landing.outcome)
+    }
+
+    /// Run the gates of `task`'s repo on exactly `head`, for a round of the
+    /// review loop. It keeps its files under [`ROUND_DIR`], away from a merge
+    /// that runs meanwhile, and its evidence becomes the task's.
+    pub async fn verify_head(
+        &self,
+        supervisor: &Supervisor,
+        ws: &WorkspaceRef,
+        task: &TaskId,
+        head: &super::HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        let project = ProjectId::new(ws.project_id.clone());
+        let checkout = supervisor
+            .tasks(&project)
+            .await
+            .map_err(core)?
+            .into_iter()
+            .find(|(_, w)| &w.task == task)
+            .map(|(_, w)| w.assignment.repo.clone())
+            .ok_or_else(|| EngineError::TaskNotFound(task.to_string()))?;
+        let repo_name = checkout
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| EngineError::Invalid(format!("{} has no repo checkout", head.url)))?;
+        let gates = GatesConfig::load(&ws.root.join(GATES_CONFIG))
+            .map_err(core)?
+            .repos
+            .remove(&repo_name)
+            .unwrap_or_default();
+        if !gates.declared() {
+            return Ok(None);
+        }
+        let dir = task_dir(ws, task);
+        let scratch = dir.join(ROUND_DIR);
+        let logs = quark_verify::logs_dir(&scratch);
+        if logs.exists() {
+            std::fs::remove_dir_all(&logs)?;
+        }
+        let _app = match gates.journeys {
+            Some(_) => Some(self.app.lock().await),
+            None => None,
+        };
+        let pipeline = NativePipeline::new(&scratch);
+        pipeline.set_target(
+            project.clone(),
+            PipelineTarget {
+                remote: quark_verify::forge_remote(&checkout, &head.repo).await,
+                checkout,
+                repo_name,
+                base: head.base.clone(),
+                tip: None,
+                gates: gates.clone(),
+                push_rebased: false,
+            },
+        );
+        let started_at = now();
+        let verdict = pipeline
+            .verify(&Change {
+                project,
+                task: task.clone(),
+                pull_request: Some(head.url.clone()),
+                branch: head.branch.clone(),
+                head: head.sha.clone(),
+            })
+            .await
+            .map_err(core)?;
+        let mut e = evidence(&verdict, &gates, &scratch, started_at, now());
+        for a in e
+            .gates
+            .iter_mut()
+            .flat_map(|g| g.cases.iter_mut())
+            .flat_map(|c| c.artifacts.iter_mut())
+        {
+            a.id = format!("{ROUND_DIR}/{}", a.id);
+        }
+        write_atomic(&dir.join(EVIDENCE), &serde_json::to_vec_pretty(&e).unwrap())?;
+        Ok(Some(e))
     }
 
     /// The forge reports `url` merged outside [`Self::merge`]: mark the task

@@ -13,6 +13,7 @@ import { ChangedFiles } from "../components/diff/ChangedFiles";
 import { DiffTarget, PrConversation } from "../components/PrConversation";
 import { FileSource } from "../components/diff/ImageDiff";
 import { StandingApproval } from "../components/StandingApproval";
+import { RoundsPanel } from "../components/Rounds";
 import { EvidencePanel, EvidenceSummary } from "../components/Evidence";
 import { Unavailable } from "../components/Unavailable";
 import { useAutoGrow } from "../components/Composer";
@@ -118,6 +119,7 @@ export function PullRequestView({ id, project: scope }: { id: string; project?: 
           </div>
         </section>
         <aside className="pr-info">
+          <RoundsPanel pr={pr} />
           <div className="panel-head">Verification gates</div>
           <EvidenceSummary ev={pr.evidence} onOpen={() => setTab("evidence")} />
           <ChecksPanel pr={pr} />

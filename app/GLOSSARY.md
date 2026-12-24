@@ -112,6 +112,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: hold, gate, ask, blocker, prompt, needs-decision.
 - **Standing rule**: a decision you turned into a rule, so the coordinator decides matching cases itself and logs each one.
   _Avoid_: policy, standing approval, auto-approve, yolo.
+- **Review loop**: Quark judging each push to a worker's pull request and sending failures back to the worker, until a push passes. Off until you turn it on in the project's Settings.
+  _Avoid_: verification loop, auto-review, CI (that is the repository's own).
+- **Round**: one pass of the review loop on one push, numbered from 1 on each pull request. It passed, failed or could not run.
+  _Avoid_: run, iteration, attempt.
 - **Memory**: what the project learned and every agent reads.
   _Avoid_: learnings, notes, knowledge base.
 - **Library**: a project's tab of artifacts, as a grid of cards, pinned first.

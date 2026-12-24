@@ -47,6 +47,7 @@ mod project_secrets;
 pub(crate) mod project_splits;
 pub(crate) mod project_transfers;
 mod pull_requests;
+mod review_rounds;
 mod screen_prompts;
 mod side_chats;
 mod switches;

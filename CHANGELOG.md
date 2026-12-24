@@ -32,6 +32,9 @@ page lists every merged pull request.
   dispatch for one project or all, and set how many workers a project runs at once.
 - A worker's **Cost** tab shows what each message cost, step by step to the total, by model and kind of token. Metrics
   compares workers the same way.
+- A review loop for workers' pull requests. On each push Quark runs the project's verification gates, reports on the
+  pull request and with a `quark/verify` status, keeps it a draft until a round passes, and sends a failure back to the
+  worker. It is off until you turn it on in a project's Settings under Merging, because every push uses machine time.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).

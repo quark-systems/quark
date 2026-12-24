@@ -703,6 +703,34 @@ async fn merges_through_the_gates_and_the_guard_then_lands_the_task() {
         .await;
     assert!(other.is_err());
 
+    // A round of the review loop runs the gates on the head and nothing else.
+    let round = |sha: &str| quarkd::engine::HeadToVerify {
+        url: url.into(),
+        repo: "o/r".into(),
+        sha: sha.into(),
+        branch: "quark/t1".into(),
+        base: "main".into(),
+    };
+    let e = engine.verify_head(&ws, "t1", &round(&head)).await.unwrap();
+    let e = e.expect("the repo declares gates");
+    assert_eq!(
+        (e.state, e.head_sha.as_deref()),
+        (GateState::Passed, Some(head.as_str()))
+    );
+    assert_eq!(
+        engine.gate_evidence(&ws, "t1").await.unwrap(),
+        Some(e.clone())
+    );
+    let log = &e.gates[0].cases[0].artifacts[0].id;
+    assert!(log.starts_with("round/logs/"), "{log}");
+    assert!(engine.gate_artifact(&ws, "t1", log).unwrap().is_file());
+    assert!(engine
+        .verify_head(&ws, "t1", &round(&"0".repeat(40)))
+        .await
+        .is_err());
+    assert!(forge.merges().is_empty());
+    assert_eq!(state(&engine, &ws, "t1").await, TaskState::InReview);
+
     // Its checks are still running: refused, but the gates ran and passed.
     forge.set_checks(
         &head,

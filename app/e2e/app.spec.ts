@@ -561,6 +561,21 @@ test("decisions inbox: the project decision log across every project, answered f
   await expect(rows).toHaveCount(1);
 });
 
+test("PR center: the review loop's rounds, newest first with its steps", async ({ page }) => {
+  await open(page, "#/pr/pr-1");
+  const rounds = page.getByTestId("pr-rounds").getByTestId("pr-round");
+  await expect(rounds).toHaveCount(2);
+  await expect(rounds.first()).toContainText("Round 2 passed");
+  await expect(rounds.first()).toContainText("Repository checks passed");
+  await expect(rounds.nth(1)).toContainText("Round 1 failed");
+  await expect(rounds.nth(1).getByRole("link", { name: "Report" })).toHaveAttribute("href", /issuecomment-1$/);
+  if (process.env.SHOTS) await page.screenshot({ path: `${process.env.SHOTS}/pr-rounds.png` });
+  // A PR the loop never judged has no such panel.
+  await open(page, "#/pr/pr-2");
+  await expect(page.getByTestId("pr-evidence")).toBeVisible();
+  await expect(page.getByTestId("pr-rounds")).toHaveCount(0);
+});
+
 test("PR center: list by state, checks, line comment, merge, standing approval", async ({ page }) => {
   await open(page, "#/");
   await page.getByTestId("nav-prs").click();
@@ -1409,7 +1424,7 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   // Filters: what commits to the project repo, and what needs a look.
   await page.getByTestId("settings-filter-commits").click();
   await expect(page.getByTestId("settings-filter-commits")).toHaveAttribute("aria-pressed", "true");
-  await expect(page.locator("[data-testid=settings-page] [data-testid^=setting-][id]")).toHaveCount(2);
+  await expect(page.locator("[data-testid=settings-page] [data-testid^=setting-][id]")).toHaveCount(3);
   await expect(page.getByTestId("setting-dispatch-rules").getByTestId("settings-dispatch-summary")).toContainText(/\d+ rules? and \d+ default candidates?/);
   await page.getByTestId("settings-filter-attention").click();
   await expect(page.getByTestId("setting-holdout").getByTestId("setting-attention")).toContainText("firstmate");
@@ -1428,6 +1443,20 @@ test("settings: grouped, searchable, filterable; a suggestion jumps to its setti
   await expect(page.getByTestId("setting-holdout").getByTestId("setting-changed")).toBeVisible();
   await quark.getByRole("switch").click();
   await expect(quark.getByTestId("settings-holdout-state")).toHaveText("Runs 1 category: daemon-api");
+
+  // The review loop is off until turned on; then its other switches show.
+  const loop = page.getByTestId("review-loop-enabled").getByRole("switch");
+  await expect(loop).toHaveAttribute("aria-checked", "false");
+  await expect(page.getByTestId("review-loop-draft")).toHaveCount(0);
+  await loop.click();
+  await page.getByTestId("review-loop-draft").getByRole("switch").click();
+  await expect(page.getByTestId("review-loop-draft").getByRole("switch")).toHaveAttribute("aria-checked", "false");
+  s = await page.evaluate(async () => (await fetch("http://127.0.0.1:7392/v1/projects/quark/settings")).json());
+  expect(s.verification.review_loop).toEqual({ enabled: true, post_to_pr: true, draft: false });
+  if (process.env.SHOTS) await page.getByTestId("setting-review-loop").screenshot({ path: `${process.env.SHOTS}/review-loop.png` });
+  await page.getByTestId("review-loop-draft").getByRole("switch").click();
+  await loop.click();
+  await expect(loop).toHaveAttribute("aria-checked", "false");
 
   // Merge when green flips and sticks on the daemon.
   const toggle = page.getByTestId("merge-when-green-toggle");

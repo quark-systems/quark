@@ -1,0 +1,355 @@
+//! The review loop over the stub engine and stub forge.
+
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+
+use quark_systems::{
+    CheckStatus, CreateProject, Evidence, Gate, GateKind, GateState, Mergeability, ProjectStatus,
+    PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundState, TaskKind, TaskState,
+};
+use quarkd::engine::{EngineTask, FleetSnapshot, StubEngine, StubWrite};
+use quarkd::forge::{ForgePr, StatusState, StubForge, StubPost};
+use quarkd::pr_center::PrCenter;
+use quarkd::review_loop::ReviewLoop;
+use quarkd::store::Store;
+
+const URL: &str = "https://github.com/quark-systems/quark/pull/16";
+const DIFF: &str = "diff --git a/a b/a\nindex 1..2\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-x\n+y\n";
+const ON: &str = "verification:\n  loop: { enabled: true }\n";
+
+struct Harness {
+    dir: tempfile::TempDir,
+    store: Arc<Store>,
+    engine: Arc<StubEngine>,
+    forge: Arc<StubForge>,
+    rounds: Arc<ReviewLoop>,
+    center: PrCenter,
+    project_id: String,
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let o = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@x"])
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "git {args:?}: {o:?}");
+}
+
+/// Commits `yaml` as the Project repo's `project.yaml`.
+fn declare(dir: &Path, yaml: &str) {
+    let (bare, work) = (dir.join("p.git"), dir.join("p"));
+    if !bare.exists() {
+        git(dir, &["init", "-q", "--bare", "-b", "main", "p.git"]);
+        git(dir, &["clone", "-q", "p.git", "p"]);
+        git(&work, &["checkout", "-q", "-B", "main"]);
+    }
+    std::fs::write(work.join("project.yaml"), yaml).unwrap();
+    git(&work, &["add", "."]);
+    git(&work, &["commit", "-qm", "x"]);
+    git(&work, &["push", "-q", "origin", "main"]);
+}
+
+fn forge_pr(head: &str, state: PullRequestState) -> ForgePr {
+    ForgePr {
+        title: "Change".into(),
+        body: String::new(),
+        comments: None,
+        default_branch: None,
+        author: Some("matt".into()),
+        state,
+        head_ref: Some("quark/ship".into()),
+        base_ref: Some("main".into()),
+        head_sha: Some(head.into()),
+        mergeable: Mergeability::Mergeable,
+        review_decision: ReviewDecision::None,
+        additions: None,
+        deletions: None,
+        changed_files: None,
+        opened_at: None,
+        updated_at: None,
+        merged_at: None,
+        closed_at: None,
+        checks: vec![quark_systems::Check {
+            name: "ci".into(),
+            status: CheckStatus::Success,
+            conclusion: None,
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+        }],
+        reviews: vec![],
+    }
+}
+
+fn evidence(head: &str, state: GateState) -> Evidence {
+    Evidence {
+        head_sha: Some(head.into()),
+        state,
+        stale: false,
+        started_at: None,
+        completed_at: None,
+        gates: vec![Gate {
+            kind: GateKind::Checks,
+            state,
+            summary: Some("test: failed (exit 1)".into()),
+            started_at: None,
+            completed_at: None,
+            cases: vec![],
+        }],
+    }
+}
+
+/// A Project whose `project.yaml` is `yaml`, with one task in review on
+/// [`URL`].
+async fn harness(yaml: &str) -> Harness {
+    let dir = tempfile::tempdir().unwrap();
+    declare(dir.path(), yaml);
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    let engine = Arc::new(StubEngine::new());
+    let forge = Arc::new(StubForge::new());
+    let project = store
+        .create_project(CreateProject {
+            name: "Quark".into(),
+            repos: vec![RepoSource {
+                url: "https://github.com/quark-systems/quark.git".into(),
+                name: Some("quark".into()),
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_project_status(
+            &project.id,
+            ProjectStatus::Ready,
+            None,
+            Some(dir.path().to_str().unwrap()),
+            Some(dir.path().join("p.git").to_str().unwrap()),
+        )
+        .unwrap();
+    let h = Harness {
+        rounds: ReviewLoop::new(store.clone(), engine.clone(), forge.clone()),
+        center: PrCenter::new(store.clone(), engine.clone(), forge.clone()),
+        dir,
+        store,
+        engine,
+        forge,
+        project_id: project.id,
+    };
+    h.task(TaskState::InReview);
+    h.push("aaa1111", DIFF).await;
+    h
+}
+
+impl Harness {
+    fn task(&self, state: TaskState) {
+        let task = EngineTask {
+            id: "ship".into(),
+            title: "Ship".into(),
+            kind: Some(TaskKind::Ship),
+            state,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: Some(URL.into()),
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            parked_at: None,
+        };
+        self.store
+            .apply_snapshot(&self.project_id, &FleetSnapshot { tasks: vec![task] })
+            .unwrap();
+    }
+
+    fn result(&self, state: GateState) {
+        self.engine
+            .set_evidence("ship", evidence("x", state), self.dir.path().into());
+    }
+
+    /// The pull request's head is now `head`, which changes `diff`.
+    async fn push(&self, head: &str, diff: &str) {
+        let state = match self.store.list_pull_requests(None, None).unwrap().first() {
+            Some(pr) => pr.state,
+            None => PullRequestState::Open,
+        };
+        self.forge.set(URL, forge_pr(head, state));
+        self.forge.set_diff(URL, diff);
+        self.center.refresh().await;
+    }
+
+    fn pr(&self) -> PullRequest {
+        self.store.list_pull_requests(None, None).unwrap().remove(0)
+    }
+
+    fn statuses(&self) -> Vec<(String, StatusState)> {
+        self.forge
+            .posts()
+            .into_iter()
+            .filter_map(|p| match p {
+                StubPost::Status { sha, status, .. } => Some((sha, status.state)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn comments(&self) -> Vec<String> {
+        self.forge
+            .posts()
+            .into_iter()
+            .filter_map(|p| match p {
+                StubPost::Comment { body, .. } => Some(body),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn told(&self) -> Vec<String> {
+        self.engine
+            .writes()
+            .into_iter()
+            .filter_map(|w| match w {
+                StubWrite::Message { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn merges(&self) -> usize {
+        self.engine
+            .writes()
+            .iter()
+            .filter(|w| matches!(w, StubWrite::MergePullRequest { .. }))
+            .count()
+    }
+}
+
+#[tokio::test]
+async fn nothing_runs_until_the_loop_is_turned_on() {
+    let h = harness("schema: \"quark.project.v1\"\n").await;
+    h.rounds.pass().await;
+    assert!(h.engine.verified().is_empty() && h.forge.posts().is_empty());
+
+    declare(h.dir.path(), ON);
+    // A worker still at work has not handed its pull request in.
+    h.task(TaskState::Running);
+    h.rounds.pass().await;
+    assert!(h.engine.verified().is_empty());
+    h.task(TaskState::InReview);
+    h.rounds.pass().await;
+    assert_eq!(h.engine.verified()[0].sha, "aaa1111");
+}
+
+#[tokio::test]
+async fn a_failed_round_goes_to_the_worker_and_the_next_push_gets_another() {
+    let h = harness(ON).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    let pr = h.pr();
+    assert_eq!(pr.state, PullRequestState::Draft);
+    assert_eq!(pr.rounds[0].state, RoundState::Failed);
+    assert_eq!(
+        h.statuses(),
+        vec![
+            ("aaa1111".into(), StatusState::Pending),
+            ("aaa1111".into(), StatusState::Failure)
+        ]
+    );
+    let comment = &h.comments()[0];
+    assert!(comment.contains("| Checks | failed | test: failed (exit 1) |"));
+    let told = h.told();
+    assert_eq!(told.len(), 1);
+    assert!(told[0].starts_with("Round 1 of Quark's review loop failed"));
+    assert!(told[0].contains(pr.rounds[0].report_url.as_deref().unwrap()));
+
+    // The same head is not judged twice.
+    h.rounds.pass().await;
+    assert_eq!(h.engine.verified().len(), 1);
+
+    h.push("bbb2222", &DIFF.replace("+y", "+z")).await;
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    let pr = h.pr();
+    assert_eq!(pr.state, PullRequestState::Open);
+    assert_eq!(
+        (pr.rounds[1].number, pr.rounds[1].state),
+        (2, RoundState::Passed)
+    );
+    assert_eq!(h.told().len(), 1);
+}
+
+#[tokio::test]
+async fn a_rebase_that_resolved_nothing_keeps_the_verdict() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    h.push("bbb2222", &DIFF.replace("@@ -1 +1 @@", "@@ -9 +9 @@"))
+        .await;
+    h.rounds.pass().await;
+    assert_eq!(h.engine.verified().len(), 1);
+    let round = &h.pr().rounds[1];
+    assert!(round.carried && round.state == RoundState::Passed && round.number == 1);
+    assert_eq!(
+        h.statuses().last().unwrap(),
+        &("bbb2222".into(), StatusState::Success)
+    );
+    assert_eq!(h.comments().len(), 1);
+}
+
+#[tokio::test]
+async fn standing_approval_waits_for_a_passed_round() {
+    let h = harness(&format!("{ON}    # draft stays on\n")).await;
+    declare(
+        h.dir.path(),
+        "verification:\n  loop: { enabled: true, draft: false }\n",
+    );
+    h.store
+        .update_project(
+            &h.project_id,
+            quark_systems::UpdateProject {
+                standing_approval: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    h.center.refresh().await;
+    assert_eq!(h.merges(), 0);
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    assert!(!h
+        .forge
+        .posts()
+        .iter()
+        .any(|p| matches!(p, StubPost::Draft { .. })));
+    h.center.refresh().await;
+    assert_eq!(h.merges(), 1);
+}
+
+#[tokio::test]
+async fn a_round_that_cannot_run_blames_nobody() {
+    let h = harness(ON).await;
+    h.engine.fail_writes(Some("the clone is gone"));
+    h.rounds.pass().await;
+    let round = &h.pr().rounds[0];
+    assert_eq!(round.state, RoundState::Error);
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Error);
+    assert!(h.comments().is_empty() && h.told().is_empty());
+}
+
+#[tokio::test]
+async fn turning_the_loop_off_makes_its_drafts_ready() {
+    let h = harness(ON).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+    declare(h.dir.path(), "schema: \"quark.project.v1\"\n");
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Open);
+}

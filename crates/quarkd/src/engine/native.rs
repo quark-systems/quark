@@ -654,6 +654,17 @@ impl EngineAdapter for NativeEngine {
         self.verify.set_gates(ws, config)
     }
 
+    async fn verify_head(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        head: &super::HeadToVerify,
+    ) -> Result<Option<Evidence>, EngineError> {
+        self.verify
+            .verify_head(&self.supervisor, ws, &task_id(task)?, head)
+            .await
+    }
+
     async fn gate_evidence(
         &self,
         ws: &WorkspaceRef,

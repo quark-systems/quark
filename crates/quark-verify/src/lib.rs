@@ -27,8 +27,8 @@ pub use merge::{
     COORDINATOR_CHANGE,
 };
 pub use pipeline::{
-    check_log, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate, JourneysGate,
-    NativePipeline, PipelineTarget, RepoGates, GATES_SCHEMA, LEGACY_GATES_SCHEMA,
+    check_log, forge_remote, journeys_log_prefix, logs_dir, CheckGate, GatesConfig, HoldoutGate,
+    JourneysGate, NativePipeline, PipelineTarget, RepoGates, GATES_SCHEMA, LEGACY_GATES_SCHEMA,
 };
 
 /// Event kinds this crate owns (prefix `verify`).
@@ -51,7 +51,24 @@ pub mod kinds {
     /// closed without merging: its base is gone, and only a person or the
     /// coordinator knows whether to rebase, retarget or close it.
     pub const BASE_CLOSED: &str = "verify.base_closed";
+    /// A round of the review loop ended. Payload: [`crate::Round`].
+    pub const ROUND: &str = "verify.round";
     /// Standing approval was set for a repo. Payload:
     /// [`crate::StandingApproval`].
     pub const STANDING_APPROVAL: &str = "verify.standing_approval";
+}
+
+/// Payload of a [`kinds::ROUND`] event: one round of the review loop.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Round {
+    pub pull_request: String,
+    pub head: String,
+    /// Counts from 1 on each pull request.
+    pub number: u32,
+    pub passed: bool,
+    /// The head has the change an earlier round passed; nothing ran.
+    pub carried: bool,
+    /// Each stage that ran as `name: state`, in order.
+    pub stages: Vec<String>,
+    pub report: Option<String>,
 }

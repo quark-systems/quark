@@ -22,7 +22,11 @@ export function settingStates(project: Project, s: ProjectSettings | null, a: Pr
     if (s.dispatch.source === "project") set("dispatch-rules", { changed: true });
     if (s.dispatch.error) set("dispatch-rules", { attention: s.dispatch.error });
     if (s.verification.error) set("gates", { attention: s.verification.error });
+    const loop = s.verification.review_loop;
     const sources = s.verification.sources;
+    if (loop && (loop.enabled || !loop.post_to_pr || !loop.draft)) set("review-loop", { changed: true });
+    if (loop?.enabled && sources.length && !sources.some((v) => v.checks.length || v.journeys || v.holdout.categories.length))
+      set("review-loop", { attention: "On, but no source declares checks, journeys or holdout tests to run" });
     if (sources.some((v) => !v.holdout.enabled)) set("holdout", { changed: true });
     const empty = sources.filter((v) => v.holdout.enabled && v.holdout.categories.length === 0).map((v) => v.source);
     if (empty.length) set("holdout", { attention: `On with no tests under holdout/ for ${empty.join(", ")}` });

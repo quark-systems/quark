@@ -478,6 +478,9 @@ impl PrCenter {
         };
         for owner in ready {
             let pr = &owner.pull_request;
+            if crate::review_loop::holds(&self.store, pr).await {
+                continue;
+            }
             let key = (pr.id.clone(), pr.head_sha.clone().unwrap_or_default());
             let tries = {
                 let mut attempted = self.attempted.lock().unwrap();
@@ -629,6 +632,10 @@ fn asks_worker(pr: &PullRequest, r: &Review) -> bool {
         return false;
     }
     if r.author.is_some() && r.author == pr.author {
+        return false;
+    }
+    // The review loop tells the worker itself.
+    if crate::review_loop::report::is_ours(&r.body) {
         return false;
     }
     match r.state {
@@ -824,7 +831,7 @@ enum Target {
     Untasked(WorkspaceRef),
 }
 
-/// Merges through the engine, then reads the result back from the forge.
+/// Merges through the engine, making a draft the review loop holds ready first, then reads the result back from the forge.
 pub async fn merge(
     store: &Arc<Store>,
     engine: &dyn EngineAdapter,
@@ -898,6 +905,7 @@ pub async fn merge(
             &default_branch,
         )));
     }
+    crate::review_loop::ready_to_merge(forge, pr).await?;
     match target {
         Target::Task(ws, task) => {
             engine

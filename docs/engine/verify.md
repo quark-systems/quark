@@ -55,6 +55,29 @@ A task can open more than one pull request, such as a stack where each is based 
 - **Bottom up.** Quark's merge refuses a pull request stacked on another that is still open (`stacked`); merge the one below first. Once it merges, the worker is told to retarget the next one (above), and it merges from the default branch like any other. Standing approval already merges only pull requests based on the default branch, so it works up the stack on its own.
 - **Done when all land.** Merging one of a task's pull requests completes the task only when none of its others is still open. quarkd moves the task to done once every one of its pull requests landed or was closed, and at least one landed, so a linked issue closes only then (its note lists every pull request).
 
+## The review loop
+
+`crates/quarkd/src/review_loop` judges each push to a task's pull request before anyone merges it. It is off until a Project turns it on, in Settings under Merging or in `project.yaml`:
+
+```yaml
+verification:
+  loop: { enabled: true, post_to_pr: true, draft: true }
+```
+
+A source's own `verification.loop` overrides it field by field. Every 30 seconds quarkd looks for open pull requests whose task is in review and whose head has no verdict, and runs at most two rounds at once. A round:
+
+1. makes the pull request a draft (`draft`) and sets the `quark/verify` status to pending;
+2. runs the repo's gates on exactly that head, without rebasing it;
+3. posts a report comment with the end of each failed log, sets the status (`post_to_pr`), and records `verify.round`;
+4. marks the pull request ready when it passed, else sends the worker what failed. Its next push gets the next round.
+
+- **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
+- **Rounds that cannot run** (the clone cannot fetch, say) blame nobody: the status is `error`, the worker is not told, and the head is tried again after 5, 10 and 15 minutes.
+- **Merging.** Standing approval waits for a passed round on the head. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
+- **Holdout tests.** The report and the message name only each category and whether it passed.
+- **Logs** in a report go through the redactor, and only their end is quoted. They are as public as the pull request.
+- Turning the loop off marks the drafts it made ready.
+
 ## Pieces
 
 | Type | Does |

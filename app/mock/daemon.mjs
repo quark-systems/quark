@@ -368,7 +368,7 @@ const verification = new Map(); // project id -> VerificationSettings
 function verificationOf(proj) {
   if (!verification.has(proj.id)) {
     verification.set(proj.id, {
-      revision: hex40(), error: null,
+      revision: hex40(), error: null, review_loop: { enabled: false, post_to_pr: true, draft: true },
       sources: proj.repos.map((r) => ({
         source: r.name,
         checks: r.name === "quark" ? [{ name: "test", run: "cargo test --workspace", timeout_s: 1800 }] : [],
@@ -1362,6 +1362,15 @@ function seed() {
     number: 2, title: "OpenAPI check in CI", head_ref: "quark/openapi-check", base_ref: "main", diff: DIFFS[0] + IMAGES_DIFF + TREE_DIFF,
     body: "Fails CI when `api/openapi.json` is stale, so the app's types never drift from the daemon.",
     checks: [ok("CI / rust"), ok("CI / desktop-app")], updated_at: minutesAgo(40), evidence: evidence("pr-1", false),
+    // The review loop: a failed round, then the push that passed, rebased since.
+    rounds: [
+      { id: "rnd-1", number: 1, head_sha: "1a2b3c4d5e", carried: false, state: "failed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-1",
+        stages: [{ kind: "checks", state: "failed", summary: "test: failed (exit 101)" }, { kind: "holdout", state: "skipped", summary: null }],
+        started_at: minutesAgo(70), completed_at: minutesAgo(65) },
+      { id: "rnd-2", number: 2, head_sha: "9f1e2d3c4b", carried: false, state: "passed", error: null, report_url: "https://github.com/quark-systems/quark/pull/2#issuecomment-2",
+        stages: [{ kind: "checks", state: "passed", summary: "test: passed" }, { kind: "holdout", state: "passed", summary: "daemon-api: passed" }],
+        started_at: minutesAgo(50), completed_at: minutesAgo(45) },
+    ],
   });
   PR("pr-2", quark, b, {
     number: 15, title: "Terminal sessions over tmux control mode", head_ref: "quark/tmux-control", base_ref: "main", diff: DIFFS[1],
@@ -2236,7 +2245,7 @@ const server = http.createServer(async (req, res) => {
     if (!b || (b.standing_approval !== undefined && typeof b.standing_approval !== "boolean")) return invalid(res, "standing_approval must be a boolean");
     const v = verificationOf(proj);
     const holdout = b.holdout ?? [];
-    if (holdout.length) {
+    if (holdout.length || b.review_loop) {
       if (b.revision != null && b.revision !== v.revision) {
         return send(res, 409, { error: { code: "settings_changed", message: "project.yaml changed on main since these settings were loaded; load them again and repeat the change" } });
       }
@@ -2247,6 +2256,7 @@ const server = http.createServer(async (req, res) => {
         const s = v.sources.find((x) => x.source === c.source);
         if (s.holdout.enabled !== c.enabled) { s.holdout.enabled = c.enabled; changed = true; }
       }
+      if (b.review_loop && JSON.stringify(b.review_loop) !== JSON.stringify(v.review_loop)) { v.review_loop = b.review_loop; changed = true; }
       if (changed) v.revision = hex40();
     }
     if (b.compaction) {
@@ -3457,6 +3467,9 @@ const server = http.createServer(async (req, res) => {
         await new Promise((r) => setTimeout(r, 500)); // the rebase takes a moment
         const old = pr.head_sha;
         Object.assign(pr, { behind: false, head_sha: "4c3b2a1f9e", updated_at: now() });
+        // A rebase that resolved nothing keeps the review loop's verdict.
+        const passed = pr.rounds?.findLast((x) => x.state === "passed");
+        if (passed) pr.rounds.push({ ...passed, id: `${passed.id}-rebased`, head_sha: pr.head_sha, carried: true, started_at: now(), completed_at: now() });
         emit("pr.updated", { ...pr }, pr.project_id);
         return send(res, 409, { error: { code: "merge_refused", message: `merge refused: ${old} did not contain ${pr.base_ref}'s tip, so it was rebased and pushed as ${pr.head_sha}; the gates passed on it, so merge again once its checks pass` } });
       }

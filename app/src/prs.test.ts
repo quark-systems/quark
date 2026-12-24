@@ -60,6 +60,13 @@ describe("PR helpers", () => {
     expect(mergeBlocker(pr({ state: "draft" }))?.hard).toBe(true);
     expect(mergeBlocker(pr({ review_decision: "changes_requested" }))?.hard).toBe(false);
   });
+  it("asks twice to merge past the review loop, and lets a passed round through", () => {
+    const round = (state: "passed" | "failed" | "running", head_sha = "abc") =>
+      ({ id: "r", number: 2, head_sha, carried: false, state, stages: [], started_at: "2026-10-02T10:00:00Z" });
+    expect(mergeBlocker(pr({ state: "draft", rounds: [round("failed")] }))).toEqual({ reason: "Round 2 of the review loop failed.", hard: false });
+    expect(mergeBlocker(pr({ rounds: [round("passed")] }))).toBeNull();
+    expect(mergeBlocker(pr({ rounds: [round("passed", "old")] }))?.reason).toMatch(/latest push/);
+  });
   it("finds the PR a stacked one sits on and orders a stack bottom first", () => {
     const bottom = pr({ id: "b20", number: 20, head_ref: "feat-a", base_ref: "main", opened_at: "2026-10-02T11:00:00Z" });
     const top = pr({ id: "b21", number: 21, head_ref: "feat-b", base_ref: "feat-a", opened_at: "2026-10-02T10:00:00Z" });

@@ -18,6 +18,15 @@
 //!         holdout: { timeout_s: 600 }   # or false to turn it off
 //! ```
 //!
+//! The top-level `verification.loop` sets the review loop
+//! ([`crate::review_loop`]) for every source, and a source's own
+//! `verification.loop` overrides it field by field ([`loop_rules`]):
+//!
+//! ```yaml
+//! verification:
+//!   loop: { enabled: true, post_to_pr: true, draft: true }
+//! ```
+//!
 //! Holdout tests live in the Project repo under `holdout/<source>/`, one
 //! directory per category, each with an executable `run`. They are on for a
 //! source whenever that directory exists on `main`, unless `holdout: false`.
@@ -32,6 +41,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 
+use quark_systems::ReviewLoopSettings;
 use serde::{Deserialize, Serialize};
 
 pub const CONFIG_SCHEMA: &str = quark_verify::GATES_SCHEMA;
@@ -43,6 +53,38 @@ pub const HOLDOUT_DIR: &str = "holdout";
 struct ProjectYaml {
     #[serde(default)]
     workspace: Option<WorkspaceYaml>,
+    #[serde(default)]
+    verification: Option<ProjectVerification>,
+}
+
+/// The top-level `verification`: what holds for every source.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProjectVerification {
+    #[serde(default, rename = "loop")]
+    review_loop: Option<LoopYaml>,
+}
+
+/// `verification.loop`; what it leaves out keeps the value above it.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LoopYaml {
+    #[serde(default)]
+    enabled: Option<bool>,
+    #[serde(default)]
+    post_to_pr: Option<bool>,
+    #[serde(default)]
+    draft: Option<bool>,
+}
+
+impl LoopYaml {
+    fn over(&self, base: ReviewLoopSettings) -> ReviewLoopSettings {
+        ReviewLoopSettings {
+            enabled: self.enabled.unwrap_or(base.enabled),
+            post_to_pr: self.post_to_pr.unwrap_or(base.post_to_pr),
+            draft: self.draft.unwrap_or(base.draft),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -56,6 +98,8 @@ struct SourceYaml {
     #[serde(default)]
     name: Option<String>,
     #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
     verification: Option<Verification>,
 }
 
@@ -68,6 +112,8 @@ struct Verification {
     journeys: Option<Journeys>,
     #[serde(default)]
     holdout: Option<HoldoutSetting>,
+    #[serde(default, rename = "loop")]
+    review_loop: Option<LoopYaml>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -183,6 +229,72 @@ pub fn compile(
         schema: CONFIG_SCHEMA,
         repos,
     })
+}
+
+/// The review loop's settings, for the Project and per source.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoopRules {
+    pub project: ReviewLoopSettings,
+    /// Sources that set their own.
+    pub sources: Vec<SourceLoop>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceLoop {
+    pub name: String,
+    pub url: Option<String>,
+    pub settings: ReviewLoopSettings,
+}
+
+impl LoopRules {
+    /// The settings for pull requests of `repo` (`owner/name`): those of the
+    /// source cloned from it, else of the source with its name, else the
+    /// Project's.
+    pub fn for_repo(&self, repo: &str) -> ReviewLoopSettings {
+        let repo = repo.to_lowercase();
+        let name = repo.rsplit('/').next().unwrap_or(&repo);
+        let cloned = |s: &&SourceLoop| {
+            s.url.as_deref().is_some_and(|u| {
+                let u = u
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .to_lowercase();
+                u.strip_suffix(&repo)
+                    .is_some_and(|host| host.ends_with(['/', ':']))
+            })
+        };
+        self.sources
+            .iter()
+            .find(cloned)
+            .or_else(|| self.sources.iter().find(|s| s.name.to_lowercase() == name))
+            .map_or(self.project, |s| s.settings)
+    }
+}
+
+/// The review loop settings `project_yaml` declares.
+pub fn loop_rules(project_yaml: &str) -> Result<LoopRules, String> {
+    let doc: ProjectYaml =
+        serde_yaml_ng::from_str(project_yaml).map_err(|e| format!("project.yaml: {e}"))?;
+    let default = ReviewLoopSettings::default();
+    let project = doc
+        .verification
+        .and_then(|v| v.review_loop)
+        .map_or(default, |l| l.over(default));
+    let sources = doc
+        .workspace
+        .map(|w| w.sources)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|s| {
+            let settings = s.verification?.review_loop?.over(project);
+            Some(SourceLoop {
+                name: s.name?,
+                url: s.url,
+                settings,
+            })
+        })
+        .collect();
+    Ok(LoopRules { project, sources })
 }
 
 /// What `main` of a bare Project repo declares: its `project.yaml` blob id
@@ -308,6 +420,29 @@ delivery:
         let bad =
             "workspace:\n  sources:\n    - name: \"a\"\n      verification:\n        chekcs: []\n";
         assert!(compile(bad, Path::new("/r.git"), &[]).is_err());
+    }
+
+    #[test]
+    fn the_loop_is_off_unless_declared_and_sources_override_it() {
+        assert!(!loop_rules(YAML).unwrap().for_repo("acme/app").enabled);
+        let yaml = "verification:\n  loop: { enabled: true, draft: false }\n\
+                    workspace:\n  sources:\n\
+                    \x20   - name: \"web\"\n      url: \"git@github.com:Acme/App.git\"\n\
+                    \x20     verification:\n        loop: { enabled: false }\n\
+                    \x20   - name: \"lib\"\n      url: \"/src/lib\"\n\
+                    \x20     verification:\n        loop: { draft: true }\n";
+        let rules = loop_rules(yaml).unwrap();
+        // Matched by where it was cloned from, not by its name here.
+        let app = rules.for_repo("acme/app");
+        assert_eq!((app.enabled, app.draft), (false, false));
+        assert!(rules.for_repo("other/lib").draft);
+        assert!(rules.for_repo("acme/webapp").enabled);
+        assert!(loop_rules("verification: { loop: { enabeld: true } }").is_err());
+        // The gates compile the same file.
+        assert!(compile(yaml, Path::new("/r.git"), &[])
+            .unwrap()
+            .repos
+            .is_empty());
     }
 
     #[test]

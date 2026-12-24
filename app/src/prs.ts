@@ -1,5 +1,5 @@
 // PR center helpers: labels, colors and ordering for pull requests, checks and reviews.
-import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision } from "./api";
+import type { Check, ChecksState, PullRequest, PullRequestState, Review, ReviewDecision, ReviewRound } from "./api";
 
 export const PR_STATES: { id: PullRequestState; label: string }[] = [
   { id: "open", label: "Open" },
@@ -76,8 +76,10 @@ export function countByState(prs: PullRequest[], projectId: string | null): Reco
  * daemon's guarded merge refuses (not open, conflicting, not green); a soft one needs a second click.
  */
 export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closedBelow?: PullRequest | null): { reason: string; hard: boolean } | null {
-  if (pr.state === "draft") return { reason: "This PR is a draft.", hard: true };
-  if (pr.state !== "open") return { reason: `This PR is ${pr.state}.`, hard: true };
+  const round = pr.rounds?.[pr.rounds.length - 1];
+  // Quark marks a draft of its review loop ready when a person merges it anyway.
+  if (pr.state === "draft" && !round) return { reason: "This PR is a draft.", hard: true };
+  if (pr.state !== "open" && pr.state !== "draft") return { reason: `This PR is ${pr.state}.`, hard: true };
   if (below) return { reason: `Stacked on #${below.number}: merge that one first.`, hard: true };
   if (closedBelow) return {
     reason: `Stacked on #${closedBelow.number}, which was closed without merging: rebase this onto the default branch, retarget it, or close it.`,
@@ -87,7 +89,15 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
   if (pr.review_decision === "changes_requested") return { reason: "A reviewer requested changes.", hard: false };
+  if (round && !(round.state === "passed" && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
+  if (pr.state === "draft") return { reason: "This PR is still a draft.", hard: false };
   return null;
+}
+
+function roundReason(r: ReviewRound, pr: PullRequest): string {
+  if (r.head_sha !== pr.head_sha) return "The review loop has not judged the latest push.";
+  if (r.state === "running") return `Round ${r.number} of the review loop is running.`;
+  return r.state === "failed" ? `Round ${r.number} of the review loop failed.` : `Round ${r.number} of the review loop could not run.`;
 }
 
 /**
