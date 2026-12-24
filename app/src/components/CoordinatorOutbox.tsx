@@ -25,7 +25,7 @@ export function waitingMessages(outbox: Record<string, OutboxMessage> | undefine
     // A command's note: its card shows it while it is on its way.
     .filter((m) => !m.text.startsWith("Engine note: "))
     .filter((m) => {
-      if (m.state !== "sending") return true;
+      if (m.state === "failed") return true;
       const i = mine.indexOf(same(m.text));
       if (i < 0) return true;
       mine.splice(i, 1);
