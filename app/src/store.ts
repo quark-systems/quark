@@ -706,7 +706,24 @@ export function removeProject(id: string) {
 }
 
 // ---- event stream ----
+// A stream can die without a close event reaching the page (a network change, sleep, or a proxy
+// that drops its side), while ordinary requests keep working on other connections. So nothing
+// here waits for the network without a limit, and a watch compares the daemon's last event with
+// ours: a daemon that is ahead of a stream that brings nothing means the stream is dead.
+
+/** How often the open stream is checked against the daemon. */
+export const STREAM_CHECK_MS = 20_000;
+/** How long events the daemon already has may take to arrive before the stream counts as dead. */
+export const STREAM_GRACE_MS = 5_000;
+/** The longest wait for a health answer, or for the stream to open. */
+export const STREAM_WAIT_MS = 15_000;
+
 let ws: WebSocket | null = null;
+let watchTimer: ReturnType<typeof setInterval> | null = null;
+/** The stream being checked: one check of it at a time. */
+let checking: WebSocket | null = null;
+/** Checks in a row the daemon did not answer. */
+let missedChecks = 0;
 let backoff = 250;
 let generation = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -716,6 +733,64 @@ function clearReconnectTimer() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+}
+
+/** `p`, or a rejection once `ms` pass without an answer. */
+function within<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(`${what} took too long`)), ms);
+    p.then(resolve, reject).finally(() => clearTimeout(t));
+  });
+}
+
+/** Leaves the current stream, which may never report its own close, and reconnects from the last event. */
+function dropStream(why: string) {
+  const sock = ws;
+  ws = null;
+  missedChecks = 0;
+  console.warn(`event stream dropped: ${why}; reconnecting from event ${state.lastSeq}`);
+  sock?.close();
+  set({ connected: false });
+  void probeAndReconnect(generation);
+}
+
+/** Reconnects when the open stream has stopped bringing events the daemon has. */
+export async function checkStream(): Promise<void> {
+  const sock = ws;
+  const gen = generation;
+  const current = () => ws === sock && gen === generation && state.connected && !state.asleep && !state.authExpired;
+  if (!sock || checking === sock || !current()) return;
+  checking = sock;
+  try {
+    const before = state.lastSeq;
+    let head: number;
+    try {
+      head = (await within(api.health(), STREAM_WAIT_MS, "The health check")).last_seq;
+    } catch {
+      // One slow answer proves nothing; two in a row and the stream is no better off.
+      if (current() && state.lastSeq === before && ++missedChecks >= 2) dropStream("the daemon did not answer twice");
+      return;
+    }
+    missedChecks = 0;
+    if (head <= before) return;
+    await new Promise((r) => setTimeout(r, STREAM_GRACE_MS));
+    if (current() && state.lastSeq === before) dropStream(`the daemon is at event ${head}`);
+  } finally {
+    if (checking === sock) checking = null;
+  }
+}
+
+function watchStream() {
+  const first = watchTimer === null;
+  if (watchTimer !== null) clearInterval(watchTimer);
+  watchTimer = setInterval(() => void checkStream(), STREAM_CHECK_MS);
+  if (!first) return;
+  if (typeof window === "undefined" || typeof document === "undefined") return;
+  // Back from sleep, another network or another window: find out now, not at the next tick.
+  const now = () => { if (document.visibilityState !== "hidden") void checkStream(); };
+  window.addEventListener("online", now);
+  window.addEventListener("focus", now);
+  document.addEventListener("visibilitychange", now);
 }
 
 function applyHealthMetadata(health: Health) {
@@ -766,7 +841,7 @@ async function probeAndReconnect(gen: number) {
   const delay = backoff;
   backoff = Math.min(backoff * 2, 5000);
   try {
-    const health = await api.health();
+    const health = await within(api.health(), STREAM_WAIT_MS, "The health check");
     if (gen !== generation || state.asleep || state.authExpired) return;
     if (instanceChanged(health)) {
       void start();
@@ -796,7 +871,7 @@ async function probeAndReconnect(gen: number) {
 
 function connect(cursor: number | null) {
   const gen = generation;
-  socketUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`))
+  within(socketUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
     .then((url) => { if (gen === generation) openSocket(url, gen); })
     .catch((err) => {
       if (gen !== generation) return;
@@ -809,13 +884,18 @@ function connect(cursor: number | null) {
 function openSocket(url: string, gen: number) {
   const sock = new WebSocket(url);
   ws = sock;
-  sock.onopen = () => { backoff = 250; set({ connected: true, error: null }); };
+  const opening = setTimeout(() => {
+    if (ws === sock && gen === generation) dropStream("it did not open");
+  }, STREAM_WAIT_MS);
+  sock.onopen = () => { clearTimeout(opening); backoff = 250; set({ connected: true, error: null }); };
   sock.onmessage = (m) => {
+    if (ws !== sock) return; // a stream already left
     let e: DaemonEvent;
     try { e = JSON.parse(m.data); } catch { return; }
     handleEvent(e);
   };
   sock.onclose = () => {
+    clearTimeout(opening);
     if (ws !== sock || gen !== generation) return;
     ws = null;
     set({ connected: false });
@@ -877,6 +957,8 @@ export async function start() {
   const gen = generation;
   clearReconnectTimer();
   backoff = 250;
+  missedChecks = 0;
+  watchStream();
   const prev = ws;
   ws = null;
   prev?.close();

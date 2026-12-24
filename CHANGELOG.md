@@ -16,6 +16,8 @@ page lists every merged pull request.
 
 ### Fixed
 
+- The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,
+  messages and worker status could stay hours out of date until the app was relaunched.
 - A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
   an answer that is not coming (quark#614).
 - On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
