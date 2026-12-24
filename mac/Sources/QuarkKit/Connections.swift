@@ -464,7 +464,7 @@ public actor QuarkCloud {
     var tokens: [String: (token: ClusterToken, until: Date)] = [:]
     static let margin: TimeInterval = 60
 
-    public init(store: ConnectionStore, secrets: ConnectionSecrets, session: URLSession = .shared) {
+    public init(store: ConnectionStore, secrets: ConnectionSecrets, session: URLSession = .quark) {
         self.store = store
         self.secrets = secrets
         self.session = session

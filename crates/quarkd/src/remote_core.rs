@@ -393,9 +393,29 @@ impl Auth {
     }
 }
 
+/// The WebSocket subprotocol a client offers next to its token, and the one
+/// answered: a browser refuses a socket whose server picks none it offered.
+const SOCKET_PROTOCOL: &str = "quark.v1";
+/// Prefix of the subprotocol that carries the token.
+const SOCKET_BEARER: &str = "bearer.";
+/// On every answer: a socket's token may come as a subprotocol, so the
+/// client keeps it out of the URL. A Quark Cluster's gateway replaces `core`
+/// with `gateway`: behind one that doesn't, `core` must not be relied on.
+pub(crate) const SOCKET_AUTH_HEADER: &str = "x-quark-socket-auth";
+
+/// The subprotocols a WebSocket upgrade offers.
+fn socket_protocols(req: &Request) -> impl Iterator<Item = &str> {
+    req.headers()
+        .get_all(header::SEC_WEBSOCKET_PROTOCOL)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+}
+
 /// The token on a request: the `Authorization` header, or for a WebSocket
-/// upgrade (which a webview can't add headers to) an `access_token` query
-/// parameter.
+/// upgrade (which a webview can't add headers to) a `bearer.<token>`
+/// subprotocol. Apps from before that put it in the URL as `access_token`.
 fn token_of(req: &Request) -> Option<String> {
     if let Some(t) = req
         .headers()
@@ -412,6 +432,9 @@ fn token_of(req: &Request) -> Option<String> {
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
     if !upgrade {
         return None;
+    }
+    if let Some(t) = socket_protocols(req).find_map(|p| p.strip_prefix(SOCKET_BEARER)) {
+        return Some(t.to_string());
     }
     url::form_urlencoded::parse(req.uri().query()?.as_bytes())
         .find(|(k, _)| k == "access_token")
@@ -467,8 +490,16 @@ pub async fn require(State(auth): State<Arc<Auth>>, mut req: Request, next: Next
             "not allowed for your role",
         );
     }
+    let by_protocol = socket_protocols(&req).any(|p| p == SOCKET_PROTOCOL);
     req.extensions_mut().insert(claims);
-    next.run(req).await
+    let mut r = next.run(req).await;
+    if by_protocol && r.status() == StatusCode::SWITCHING_PROTOCOLS {
+        r.headers_mut().insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            header::HeaderValue::from_static(SOCKET_PROTOCOL),
+        );
+    }
+    r
 }
 
 /// The public API: the app's routes, each behind [`require`], plus
@@ -484,6 +515,11 @@ pub fn public_router(api: axum::Router, auth: Arc<Auth>, info: CoreInfo) -> axum
         }),
     )
     .layer(axum::middleware::from_fn_with_state(auth, require))
+    .layer(axum::middleware::map_response(|mut r: Response| async {
+        r.headers_mut()
+            .insert(SOCKET_AUTH_HEADER, header::HeaderValue::from_static("core"));
+        r
+    }))
 }
 
 /// A hosted core's app (a Quark Cluster in a Kubernetes actor): the web app

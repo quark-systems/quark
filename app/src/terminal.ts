@@ -11,7 +11,7 @@
 // A Project's plain shell (the terminal drawer) is different: its output is never in the event
 // log. It opens its own WebSocket (`/v1/shells/{id}/stream`), which starts with a repaint, then
 // carries output one way and keys and sizes the other.
-import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketUrl, Terminal, TerminalOutput, utf8ToB64 } from "./api";
+import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketTo, Terminal, TerminalOutput, utf8ToB64 } from "./api";
 import { onOutput } from "./store";
 import { keepScrollback } from "./term/repaint";
 import { AdapterOptions, TermAdapter, TERM_FONT } from "./term/types";
@@ -80,7 +80,8 @@ async function openShell(h: TermHandle) {
   if (!terms.has(h.id)) return; // dropped while opening
   let socket: WebSocket;
   try {
-    socket = new WebSocket(await socketUrl(shellStreamPath(h.id)));
+    const to = await socketTo(shellStreamPath(h.id));
+    socket = new WebSocket(to.url, to.protocols);
   } catch (e) {
     setStatus(h, "error", String((e as Error).message ?? e));
     return;

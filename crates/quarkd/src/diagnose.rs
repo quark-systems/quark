@@ -305,7 +305,9 @@ impl Findings {
         project: Option<&str>,
         sample: String,
     ) {
-        let summary = mask(summary);
+        // Findings leave this computer (triage files them as issues), and the
+        // logs they quote may be older than the redaction of logs.
+        let summary = mask(&quark_redact::redact(summary));
         let fingerprint = fingerprint(source, &summary);
         let f = self
             .0
@@ -335,7 +337,7 @@ impl Findings {
             }
         }
         if f.samples.len() < SAMPLES {
-            f.samples.push(truncate(&sample));
+            f.samples.push(truncate(&quark_redact::redact(&sample)));
         }
     }
 

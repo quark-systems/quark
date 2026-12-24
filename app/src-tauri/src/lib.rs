@@ -168,7 +168,7 @@ fn open_link(app: &AppHandle, url: &str) {
         let _ = window.eval(script);
     } else if let (Some(id), Some(hash)) = (link_connection(url), link_hash(url)) {
         if let Err(e) = new_window(app, Some(&id), Some(&hash)) {
-            eprintln!("open {url}: {e}");
+            eprintln!("could not open a link in its own window: {e}");
         }
         return;
     } else if let Some(hash) = link_hash(url) {

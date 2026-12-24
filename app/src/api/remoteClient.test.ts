@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, req, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketUrl } from "./client";
+import { ApiError, connectionId, ConnectionMovedError, type DataPlaneToken, daemonFetch, daemonUrl, DEFAULT_DAEMON, localDaemonUrl, req, setAuthExpiredHandler, setRemoteConnection, setTokenSource, socketTo } from "./client";
 
 const conn = { control: "https://cp.example.com", dataPlane: "dp_1", name: "pilot" };
 
@@ -100,11 +100,42 @@ describe("remote data plane requests", () => {
     expect(f).toHaveBeenCalledTimes(2);
   });
 
-  it("puts a fresh token on WebSocket URLs only when remote", async () => {
-    expect(await socketUrl("/v1/events")).not.toContain("access_token");
-    setTokenSource(async () => ({ token: "a b", address: "https://dp.example.com", role: null, expires_in: 900 }));
-    setRemoteConnection(conn, "https://dp.example.com");
-    expect(await socketUrl("/v1/events?cursor=3")).toBe("wss://dp.example.com/v1/events?cursor=3&access_token=a%20b");
+  describe("a WebSocket's token", () => {
+    const answer = (says?: string) => vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { headers: says ? { "x-quark-socket-auth": says } : {} })));
+    const connect = (address: string) => {
+      setTokenSource(async () => ({ token: "a.b-c_d", address, role: null, expires_in: 900 }));
+      setRemoteConnection(conn, address);
+    };
+    const protocols = ["quark.v1", "bearer.a.b-c_d"];
+
+    it("is not there on this computer", async () => {
+      expect(await socketTo("/v1/events")).toEqual({ url: expect.not.stringContaining("access_token") });
+    });
+
+    it("goes as a subprotocol, never in the URL", async () => {
+      answer("gateway");
+      connect("https://q1.example.com/dp/dp_1");
+      expect(await socketTo("/v1/events?cursor=3")).toEqual({ url: "wss://q1.example.com/dp/dp_1/v1/events?cursor=3", protocols });
+      answer("core");
+      connect("https://core.example.com");
+      expect(await socketTo("/v1/events")).toEqual({ url: "wss://core.example.com/v1/events", protocols });
+    });
+
+    it("goes nowhere while the server can't say", async () => {
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 503 })));
+      connect("https://down.example.com/dp/dp_1");
+      await expect(socketTo("/v1/events")).rejects.toThrow("Cannot reach the daemon");
+    });
+
+    it("goes in the URL to a Quark Cloud that reads it only there, until it is updated", async () => {
+      // An older gateway passes on what the core behind it says.
+      answer("core");
+      connect("https://old.example.com/dp/dp_1");
+      expect(await socketTo("/v1/events?cursor=3")).toEqual({ url: "wss://old.example.com/dp/dp_1/v1/events?cursor=3&access_token=a.b-c_d" });
+      answer("gateway");
+      await req("GET", "/v1/projects");
+      expect(await socketTo("/v1/events")).toEqual({ url: "wss://old.example.com/dp/dp_1/v1/events", protocols });
+    });
   });
 
   it("asks this computer's daemon about the app's updates while remote", () => {

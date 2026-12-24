@@ -184,6 +184,19 @@ final class QuarkKitTests: XCTestCase {
         XCTAssertEqual(projectSections(status.projects, collections: [], grouped: true).first?.projects.count, 3)
     }
 
+    func testRepliesAreNotKeptOnDisk() throws {
+        XCTAssertNil(URLSession.quark.configuration.urlCache)
+        let caches = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: caches) }
+        let dir = caches.appendingPathComponent("a.bar")
+        try FileManager.default.createDirectory(at: dir.appendingPathComponent("fsCachedData"), withIntermediateDirectories: true)
+        for name in ["Cache.db", "Cache.db-wal", "fsCachedData/1", "other"] {
+            try Data("x".utf8).write(to: dir.appendingPathComponent(name))
+        }
+        dropReplyCache(caches: caches, bundle: "a.bar")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["other"])
+    }
+
     func testOneBarStays() {
         let t = Date(timeIntervalSince1970: 1000)
         func bar(_ pid: Int32, build: Int, at launched: Date?) -> BarInstance {

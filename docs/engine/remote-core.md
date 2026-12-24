@@ -30,7 +30,9 @@ The public listener serves the app's `/v1` API and `GET /v1/remote`. It never se
 
 Every other request on the public listener needs `Authorization: Bearer <token>`: a `user` token whose issuer is the control plane, whose audience is this data plane, and whose signature checks against the control plane's JWKS.
 The core fetches the JWKS at start and again when a token names an unknown key, at most once a minute.
-A WebSocket upgrade, which a webview can't add headers to, may carry the token as `?access_token=`; no other request may. On a Quark Cluster the gateway passes it on to the core as the `Authorization` header only, and the edge's access log leaves query strings out, so the token stays out of both logs.
+A webview can't add headers to a WebSocket, so the app offers the token as a subprotocol: `Sec-WebSocket-Protocol: quark.v1, bearer.<token>`. The server answers `quark.v1`. A URL would end up in the log of every server and proxy on the way. Servers that read it there say so in `X-Quark-Socket-Auth` on every answer (`gateway` or `core`); the app falls back to `?access_token=`, which only a WebSocket upgrade may use, for a server that doesn't. On a Quark Cluster the gateway passes the token on to the core as the `Authorization` header only.
+
+No secret goes into a log. Everything `quarkd`, Quark Cloud, the relay and the gateway log goes through one redactor (`crates/quark-redact`, `redact.go` in the Go services), and so do diagnostics findings and the logs of gate checks. It removes what looks like a key or a token and the exact values of the secrets the process holds. The edge's access log leaves out query strings and invitation codes, and the WAF keeps no request samples.
 
 The token's role must allow the request's action ([policy table](remote-auth.md#roles-and-the-policy-table)):
 

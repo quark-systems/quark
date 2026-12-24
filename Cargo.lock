@@ -1904,6 +1904,7 @@ dependencies = [
  "http-body-util",
  "quark-auth",
  "quark-build",
+ "quark-redact",
  "reqwest",
  "rustls",
  "serde",
@@ -2049,6 +2050,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "quark-redact"
+version = "0.5.0-beta.3"
+dependencies = [
+ "regex",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "quark-relay"
 version = "0.5.0-beta.3"
 dependencies = [
@@ -2056,6 +2067,7 @@ dependencies = [
  "base64 0.22.1",
  "quark-core",
  "quark-harness",
+ "quark-redact",
  "quark-runtime",
  "quark-transcript",
  "rusqlite",
@@ -2132,6 +2144,7 @@ name = "quark-telemetry"
 version = "0.5.0-beta.3"
 dependencies = [
  "axum",
+ "quark-redact",
  "quark-systems",
  "regex",
  "reqwest",
@@ -2178,6 +2191,7 @@ dependencies = [
  "async-trait",
  "libc",
  "quark-core",
+ "quark-redact",
  "serde",
  "serde_json",
  "tempfile",
@@ -2252,6 +2266,7 @@ dependencies = [
  "quark-hosts",
  "quark-isolation",
  "quark-persona",
+ "quark-redact",
  "quark-relay",
  "quark-runtime",
  "quark-sessions",

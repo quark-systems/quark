@@ -9,6 +9,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+quark-redact.workspace = true
 quark-core.workspace = true
 async-trait.workspace = true
 libc = "0.2"

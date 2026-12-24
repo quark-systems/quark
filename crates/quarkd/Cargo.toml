@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+quark-redact.workspace = true
 quark-systems.workspace = true
 quark-core.workspace = true
 quark-harness.workspace = true

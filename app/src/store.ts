@@ -3,7 +3,7 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketUrl, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
+  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
@@ -871,8 +871,8 @@ async function probeAndReconnect(gen: number) {
 
 function connect(cursor: number | null) {
   const gen = generation;
-  within(socketUrl("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
-    .then((url) => { if (gen === generation) openSocket(url, gen); })
+  within(socketTo("/v1/events" + (cursor === null ? "" : `?cursor=${cursor}`)), STREAM_WAIT_MS, "Signing in to the event stream")
+    .then((to) => { if (gen === generation) openSocket(to, gen); })
     .catch((err) => {
       if (gen !== generation) return;
       set({ connected: false, error: String(err?.message ?? err) });
@@ -881,8 +881,8 @@ function connect(cursor: number | null) {
     });
 }
 
-function openSocket(url: string, gen: number) {
-  const sock = new WebSocket(url);
+function openSocket(to: { url: string; protocols?: string[] }, gen: number) {
+  const sock = new WebSocket(to.url, to.protocols);
   ws = sock;
   const opening = setTimeout(() => {
     if (ws === sock && gen === generation) dropStream("it did not open");

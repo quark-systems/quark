@@ -14,6 +14,19 @@ page lists every merged pull request.
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).
 
+### Security
+
+- Tokens, keys and passwords no longer reach Quark's logs. Everything `quarkd`, Quark Cloud and its services log, the
+  findings `quarkd diagnose` and `triage` report, and the logs of gate checks go through a redactor first. It removes
+  what looks like a secret, and the exact values of the secrets Quark holds.
+- Secrets that agents print or people paste are redacted in the transcripts Quark keeps. Transcripts saved before stay
+  as they are, and so do the agents' own session files.
+- The desktop app no longer puts its sign-in token in the address of its live updates and shells, where any server on
+  the way may log it. It still does with a Quark Cloud that is not updated yet.
+- QuarkBar no longer keeps replies in a file under `~/Library/Caches`, where Quark Cloud's sign-in tokens ended up, and
+  deletes the file older versions left. Quark Cloud also tells clients to keep none of its API's answers.
+- On AWS, invitation codes stay out of the edge's access log, and the firewall no longer keeps samples of requests.
+
 ### Fixed
 
 - Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its

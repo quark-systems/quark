@@ -199,20 +199,26 @@ pub enum DefaultStore {
 #[async_trait]
 impl quark_supervisor::Secrets for DefaultStore {
     async fn get(&self, service: &str) -> Result<String, String> {
-        match self {
+        let got = match self {
             DefaultStore::Keychain(k) => k.get(service).await,
             DefaultStore::Aws(a) => a.get(service).await,
             DefaultStore::File(f) => f.get(service).await,
             DefaultStore::Disabled => Err(format!(
                 "local Keychain storage is disabled in this environment (requested {service})"
             )),
+        };
+        // Whatever the store holds never reaches a log.
+        if let Ok(secret) = &got {
+            quark_redact::remember(secret);
         }
+        got
     }
 }
 
 #[async_trait]
 impl SecretStore for DefaultStore {
     async fn set(&self, service: &str, secret: &str) -> Result<(), String> {
+        quark_redact::remember(secret);
         match self {
             DefaultStore::Keychain(k) => k.set(service, secret).await,
             DefaultStore::Aws(a) => a.set(service, secret).await,

@@ -248,8 +248,12 @@ async fn bootstrap(args: BootstrapArgs) -> anyhow::Result<()> {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // No secret in the logs: the server's own by value, the rest by shape.
+    quark_redact::remember_env();
+    quark_redact::install_panic_hook();
     tracing_subscriber::fmt()
         .json()
+        .with_writer(quark_redact::Redacted(std::io::stdout))
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| "info,tower_http=info".into()),
