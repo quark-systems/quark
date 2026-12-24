@@ -12,7 +12,7 @@
 // log. It opens its own WebSocket (`/v1/shells/{id}/stream`), which starts with a repaint, then
 // carries output one way and keys and sizes the other.
 import { api, ApiError, b64ToBytes, NotAvailable, ShellFrame, shellStreamPath, socketTo, Terminal, TerminalOutput, utf8ToB64 } from "./api";
-import { onOutput } from "./store";
+import { getState, onOutput } from "./store";
 import { keepScrollback } from "./term/repaint";
 import { AdapterOptions, TermAdapter, TERM_FONT } from "./term/types";
 import { cssVar } from "./theme";
@@ -47,6 +47,10 @@ export interface TermHandle {
 /** Where a terminal's output comes from: the event log (workers, coordinators) or a shell's own stream. */
 export type TermSource = "events" | "shell";
 
+/** How often a shell's lost stream is opened again before the terminal says so. */
+const SHELL_TRIES = 5;
+const SHELL_RETRY_MS = 1000;
+
 const terms = new Map<string, TermHandle>();
 
 export function getTerm(id: string, source: TermSource = "events"): TermHandle {
@@ -63,7 +67,14 @@ export function getTerm(id: string, source: TermSource = "events"): TermHandle {
 /** A shell: xterm fed by the shell's own stream; keys and sizes go back on it. */
 async function openShell(h: TermHandle) {
   const { createXterm } = await import("./term/xterm");
-  const send = (frame: object) => { if (h.socket?.readyState === WebSocket.OPEN) h.socket.send(JSON.stringify(frame)); };
+  // Keys typed while the stream is away (it comes back by itself, below) go out when it is back.
+  let unsent: string[] = [];
+  let live = false;
+  const send = (frame: { type: string; [field: string]: unknown }) => {
+    const text = JSON.stringify(frame);
+    if (live && h.socket?.readyState === WebSocket.OPEN) h.socket.send(text);
+    else if (frame.type === "input") unsent.push(text);
+  };
   let resizeTimer = 0;
   const adapter = createXterm({
     cols: 120, rows: 30, fontFamily: cssVar("--font-terminal") || TERM_FONT, fontSize: 13, lineHeight: 1.15,
@@ -78,38 +89,54 @@ async function openShell(h: TermHandle) {
   await whenAttached(h.host);
   await adapter.open(h.host);
   if (!terms.has(h.id)) return; // dropped while opening
-  let socket: WebSocket;
-  try {
-    const to = await socketTo(shellStreamPath(h.id));
-    socket = new WebSocket(to.url, to.protocols);
-  } catch (e) {
-    setStatus(h, "error", String((e as Error).message ?? e));
-    return;
-  }
-  h.socket = socket;
   let ended = false;
-  socket.onmessage = (m) => {
-    let f: ShellFrame;
-    try { f = JSON.parse(String(m.data)); } catch { return; }
-    if (f.type === "snapshot") {
-      applyChunk(adapter, { terminal_id: h.id, role: "shell", kind: "snapshot", data_b64: f.data_b64, cols: f.cols, rows: f.rows });
-      h.adapter = adapter;
-      adapter.setInput(h.typing);
-      // Fitting resizes to this view, and onResize tells the shell its new size.
-      adapter.fit();
-      if (h.typing) adapter.focus();
-      setStatus(h, "live");
-    } else if (f.type === "output") {
-      adapter.write(b64ToBytes(f.data_b64));
-    } else if (f.type === "exited") {
-      ended = true;
-      setStatus(h, "none", "This shell has ended.");
+  let opened = false;
+  let tries = 0;
+  // A snapshot of the Cluster cuts the stream for some seconds; the shell itself goes on.
+  const again = (why: string) => {
+    if (!getState().saving && (!opened || ++tries > SHELL_TRIES)) { unsent = []; setStatus(h, "error", why); return; }
+    setStatus(h, "connecting");
+    setTimeout(() => { if (terms.get(h.id) === h) void connect(); }, SHELL_RETRY_MS);
+  };
+  const connect = async () => {
+    let socket: WebSocket;
+    try {
+      const to = await socketTo(shellStreamPath(h.id));
+      if (terms.get(h.id) !== h) return; // dropped meanwhile
+      socket = new WebSocket(to.url, to.protocols);
+    } catch (e) {
+      again(String((e as Error).message ?? e));
+      return;
     }
+    h.socket = socket;
+    socket.onmessage = (m) => {
+      let f: ShellFrame;
+      try { f = JSON.parse(String(m.data)); } catch { return; }
+      if (f.type === "snapshot") {
+        applyChunk(adapter, { terminal_id: h.id, role: "shell", kind: "snapshot", data_b64: f.data_b64, cols: f.cols, rows: f.rows });
+        h.adapter = adapter;
+        adapter.setInput(h.typing);
+        // Fitting resizes to this view, and onResize tells the shell its new size.
+        adapter.fit();
+        if (h.typing && !opened) adapter.focus();
+        tries = 0;
+        opened = live = true;
+        unsent.splice(0).forEach((text) => socket.send(text));
+        setStatus(h, "live");
+      } else if (f.type === "output") {
+        adapter.write(b64ToBytes(f.data_b64));
+      } else if (f.type === "exited") {
+        ended = true;
+        setStatus(h, "none", "This shell has ended.");
+      }
+    };
+    socket.onclose = () => {
+      if (h.socket !== socket || ended || !terms.has(h.id)) return;
+      live = false;
+      again("The connection to this shell closed.");
+    };
   };
-  socket.onclose = () => {
-    if (h.socket !== socket || ended || !terms.has(h.id)) return;
-    setStatus(h, "error", "The connection to this shell closed.");
-  };
+  await connect();
 }
 
 /** Lets keys through to the agent (Take over), or makes the terminal view only again. */

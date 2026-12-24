@@ -139,7 +139,9 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   and 15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A
   running one is paused for a new snapshot (suspend, then resume: memory kept, connections cut) once the last is
   `CLUSTER_SNAPSHOT_EVERY` (4h; 0: never) old or from before an upgrade. That waits for a minute without work or
-  input, or, once the snapshot is `CLUSTER_SNAPSHOT_FORCE_AFTER` (4h; 0: never) overdue, pauses it at work.
+  input, or, once the snapshot is `CLUSTER_SNAPSHOT_FORCE_AFTER` (4h; 0: never) overdue, pauses it at work. Nobody's
+  request fails for it: every replica holds new ones first (up to 20 s, then a 503 with `X-Quark-Saving: 1`, which the
+  app sends again), and the pause waits for the core to answer the changes it already has, or is put off.
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
   `IDLE_CHECK_EVERY` (1m) and suspends a RUNNING actor (`DURABILITY_MODE_SYNCHRONOUS`) once its agents have been quiet

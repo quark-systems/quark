@@ -102,6 +102,7 @@ type keeper struct {
 	holder string
 	now    func() time.Time
 	pause  time.Duration // between tries to hand over the settings
+	settle time.Duration // pauseSettle; tests: 0
 
 	snapshots snapshotConfig
 	spawn     func(func()) // runs a pause; main: on a goroutine of its own
@@ -269,6 +270,10 @@ func (d *ddbKeeperStore) WakeSoon(ctx context.Context, pk string, at time.Time) 
 // node, and the resume right after keeps those files, so its upload goes on while the agents carry on from memory. The
 // last snapshot stays until the new one is uploaded. What a pause costs is the core's open connections.
 //
+// Nobody's request may fail for it. Pausing tells every replica first: they hold new requests from then on
+// (clusters.go hold) and send them on once the core is back. The pause starts when the core has answered every request
+// that changes something and came before; if one takes longer than pauseDrain, it is put off (snapshotRetry).
+//
 // It waits for a quiet moment. A core that has none for CLUSTER_SNAPSHOT_FORCE_AFTER past its due time is paused at work;
 // 0 never interrupts one.
 //
@@ -283,7 +288,12 @@ const (
 	snapshotGap    = time.Hour        // never more often than this on the same template
 	snapshotRetry  = 10 * time.Minute // after one that was not saved
 	pauseTimeout   = 4 * time.Minute
+	pauseSeen      = time.Second     // how long a replica goes by what it last read of a Cluster's pause
+	pauseSettle    = 2 * pauseSeen   // after this every replica holds, and what it let through has reached the core
+	pauseDrain     = 5 * pauseSettle // how long the requests before the pause may take
 )
+
+var errWritesOpen = errors.New("put off: a request is still being answered")
 
 type snapshotConfig struct {
 	every time.Duration // CLUSTER_SNAPSHOT_EVERY; 0: none
@@ -340,11 +350,20 @@ func (k *keeper) pauseFor(ctx context.Context, w idleWorkspace, template string,
 	}
 	ctx, cancel := context.WithTimeout(ctx, pauseTimeout)
 	defer cancel()
-	start := k.now()
 	e := requestLog{User: w.User, Action: "snapshot", Result: "ok", Ref: w.Ref, Detail: "in a quiet moment"}
 	if forced {
 		e.Detail = "at work: no quiet moment"
 	}
+	if err := k.drain(ctx, w.Ref, forced); err != nil {
+		if err := k.store.Paused(context.WithoutCancel(ctx), w.Key); err != nil {
+			slog.Error("keeper end of pause", "dp", w.User, "err", err)
+		}
+		e.Result, e.Detail = "postponed", err.Error()
+		slog.Info("cluster snapshot", "dp", w.User, "result", e.Result, "detail", e.Detail)
+		k.log(e)
+		return
+	}
+	start := k.now()
 	err := k.actors.SuspendAsync(ctx, w.Ref)
 	if err == nil {
 		if err := k.store.Saved(ctx, w.Key, template, now); err != nil { // it is only taken again sooner
@@ -367,6 +386,27 @@ func (k *keeper) pauseFor(ctx context.Context, w idleWorkspace, template string,
 	e.Detail += "; paused " + k.now().Sub(start).Round(time.Millisecond).String()
 	slog.Info("cluster snapshot", "dp", w.User, "result", e.Result, "detail", e.Detail)
 	k.log(e)
+}
+
+// drain waits until the core has answered every change people asked of it before the replicas began to hold requests. A
+// core that can't say is only paused when forced: its own trouble must not keep it from ever being saved.
+func (k *keeper) drain(ctx context.Context, ref actorRef, forced bool) error {
+	for tries := pauseDrain / pauseSettle; ; tries-- {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(k.settle):
+		}
+		a, err := k.actors.Activity(ctx, ref)
+		switch {
+		case err != nil && !forced:
+			return err
+		case err != nil || a.OpenWrites == nil || *a.OpenWrites == 0:
+			return nil
+		case tries <= 1:
+			return errWritesOpen
+		}
+	}
 }
 
 // begin claims the Cluster for a pause here; false while one runs.
@@ -404,22 +444,43 @@ func (d *ddbKeeperStore) Paused(ctx context.Context, pk string) error {
 	return d.update(ctx, pk, "REMOVE keep_pause_until, idle_wake_at, keep_resuming", nil)
 }
 
-// clusterPauses says whether a sleeping Cluster is only being saved (clusters.go serveCluster).
+// clusterPauses says whether a Cluster is being paused for a snapshot, or about to be (clusters.go hold).
 type clusterPauses interface {
 	Pausing(ctx context.Context, dp string) bool
 }
 
+// ddbPauses reads keep_pause_until, at most once per Cluster and pauseSeen. While it can't, the last answer counts.
 type ddbPauses struct {
 	ddb   clusterDDB
 	table string
+	mu    sync.Mutex
+	known map[string]knownPause
 }
 
-func (d ddbPauses) Pausing(ctx context.Context, dp string) bool {
+type knownPause struct{ until, read time.Time }
+
+func (d *ddbPauses) Pausing(ctx context.Context, dp string) bool {
+	now := time.Now() // before the read: the answer is at least this fresh
+	d.mu.Lock()
+	k := d.known[dp]
+	d.mu.Unlock()
+	if now.Sub(k.read) < pauseSeen {
+		return now.Before(k.until)
+	}
 	out, err := d.ddb.GetItem(ctx, &dynamodb.GetItemInput{TableName: &d.table, Key: key("CLUSTER#" + dp),
 		ConsistentRead: aws.Bool(true)})
 	if err != nil {
-		slog.Warn("cluster pause", "dp", dp, "err", err)
-		return false
+		if ctx.Err() == nil {
+			slog.Warn("cluster pause", "dp", dp, "err", err)
+		}
+		return now.Before(k.until)
 	}
-	return time.Now().Before(unix(out.Item, "keep_pause_until"))
+	k = knownPause{until: unix(out.Item, "keep_pause_until"), read: now}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.known == nil {
+		d.known = map[string]knownPause{}
+	}
+	d.known[dp] = k
+	return now.Before(k.until)
 }

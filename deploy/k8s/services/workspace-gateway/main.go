@@ -346,9 +346,9 @@ func main() {
 			os.Exit(2)
 		}
 		cl.memory = &ddbCoreMemory{ddb: ddb, table: users}
-		cl.pauses = ddbPauses{ddb: ddb, table: users}
+		cl.pauses = &ddbPauses{ddb: ddb, table: users}
 		keep := &keeper{store: &ddbKeeperStore{ddbIdleStore{ddb: ddb, users: users, leaseKey: keeperLeaseKey, now: time.Now}},
-			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second,
+			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second, settle: pauseSettle,
 			snapshots: snaps, spawn: func(f func()) { go f() },
 			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
 		keeperDone = make(chan struct{})

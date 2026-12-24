@@ -5,7 +5,7 @@ POST /host-label {"label": ..., "github": ...} -> PRETTY_HOSTNAME and QUARK8S_GI
 ~/.local/state/workspace/machine-info, which /etc/machine-info links to: the shell prompt reads PRETTY_HOSTNAME (first
 line) live and workspace-motd reports QUARK8S_GITHUB, and
 POST /authorized-keys {"keys": [...]} -> atomically validate and write ~/.ssh/authorized_keys.
-GET /activity -> {"busy", "waiting", "lastActivity", "nextScheduled"}, from quarkd's loopback idle probe
+GET /activity -> {"busy", "waiting", "lastActivity", "nextScheduled", "openWrites"?}, from quarkd's loopback idle probe
 (GET http://127.0.0.1:7380/v1/internal/activity), T3's state database (read-only) and the latest SSH input or editor
 edit, for idle suspend (idle.go). Any probe failure is a 5xx here, so the gateway never suspends on a bad probe.
 GET /eviction -> {"sigterm"}: when workspace-entrypoint (PID1) last got SIGTERM, unix seconds, 0: never. The gateway
@@ -426,12 +426,14 @@ def parse_rfc3339(value: object) -> int:
 def map_quarkd_activity(probe: object, workspace_input: int) -> dict:
     """Pure mapping of quarkd's idle probe to what the gateway reads (idle.go quarkActivity). No I/O.
 
-    quarkd sends {"version": 1, "busy": bool, "waiting": bool, "last_activity": RFC3339?, "next_due": RFC3339?}.
+    quarkd sends {"version": 1, "busy": bool, "waiting": bool, "last_activity": RFC3339?, "next_due": RFC3339?,
+    "open_writes": int?}.
       - Anything that is not exactly that shape raises ValueError: a different version, a missing or non-boolean
         busy/waiting, or an unparsable timestamp. The caller turns that into a 5xx, which means "do not suspend".
       - busy and waiting pass through unchanged.
       - lastActivity: latest of quarkd's last_activity, SSH input and editor edits (unix seconds, 0 when unknown).
       - nextScheduled: quarkd's next_due as unix seconds, 0 when absent or null (nothing scheduled).
+      - openWrites: quarkd's open_writes; left out when quarkd doesn't send it.
     """
     if not isinstance(probe, dict):
         raise ValueError("probe response is not an object")  # noqa: TRY004 -- every bad probe is ValueError
@@ -440,7 +442,11 @@ def map_quarkd_activity(probe: object, workspace_input: int) -> dict:
     busy, waiting = probe.get("busy"), probe.get("waiting")
     if not isinstance(busy, bool) or not isinstance(waiting, bool):
         raise ValueError("busy and waiting must be booleans")  # noqa: TRY004 -- every bad probe is ValueError
+    writes = probe.get("open_writes")
+    if writes is not None and (not isinstance(writes, int) or isinstance(writes, bool)):
+        raise ValueError("open_writes must be a number")
     return {
+        **({} if writes is None else {"openWrites": writes}),
         "busy": busy,
         "waiting": waiting,
         "lastActivity": max(parse_rfc3339(probe.get("last_activity")), workspace_input),
@@ -532,6 +538,7 @@ def merge_activity(quark: dict, t3: dict | None) -> dict:
         return dict(quark)
     due = [t for t in (quark["nextScheduled"], t3["nextScheduled"]) if t]
     return {
+        **quark,
         "busy": quark["busy"] or t3["busy"],
         "waiting": quark["waiting"] or t3["waiting"],
         "lastActivity": max(quark["lastActivity"], t3["lastActivity"]),

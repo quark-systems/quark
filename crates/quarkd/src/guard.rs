@@ -14,6 +14,7 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::runtime::ActivityTracker;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{header, HeaderValue, StatusCode, Uri};
@@ -123,6 +124,20 @@ pub fn hosted_router(api_router: Router, web_dir: Option<PathBuf>) -> Router {
     });
 
     router.layer(middleware::from_fn(hosted_origin_check))
+}
+
+/// Counts the open requests of people that change something, so the platform
+/// can wait for them before it pauses this sandbox: a pause cuts connections,
+/// and nobody could tell whether a request that was cut had been carried out.
+pub fn count_writes(router: Router, activity: Arc<ActivityTracker>) -> Router {
+    router.layer(middleware::from_fn(move |req: Request, next: Next| {
+        let open = (!req.method().is_safe()).then(|| activity.begin_write());
+        async move {
+            let response = next.run(req).await;
+            drop(open);
+            response
+        }
+    }))
 }
 
 async fn hosted_fallback(
@@ -277,6 +292,7 @@ fn not_found() -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tower::ServiceExt;
 
     #[test]
     fn loopback_host_checks() {
@@ -360,5 +376,29 @@ mod tests {
         let injected = inject_hosted_meta(html);
         assert!(injected.contains(HOSTED_META_TAG));
         assert_eq!(inject_hosted_meta(&injected), injected);
+    }
+
+    #[tokio::test]
+    async fn open_writes_are_counted_until_answered() {
+        let activity = Arc::new(ActivityTracker::new());
+        let seen = activity.clone();
+        let app = count_writes(
+            Router::new().route(
+                "/",
+                axum::routing::any(move || async move { seen.open_writes().to_string() }),
+            ),
+            activity.clone(),
+        );
+        for (method, during) in [("GET", "0"), ("POST", "1"), ("DELETE", "1")] {
+            let req = Request::builder()
+                .method(method)
+                .uri("/")
+                .body(Body::empty())
+                .unwrap();
+            let body = app.clone().oneshot(req).await.unwrap().into_body();
+            let body = axum::body::to_bytes(body, 64).await.unwrap();
+            assert_eq!(body, during, "{method}");
+            assert_eq!(activity.open_writes(), 0);
+        }
     }
 }

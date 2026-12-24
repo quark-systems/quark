@@ -17,6 +17,7 @@ page lists every merged pull request.
   one is saved and restarts; one that ran out of memory comes back with more.
 - A Quark Cluster that stays awake saves a snapshot every few hours and after an upgrade, so a crash costs less work. It
   pauses for a moment to do so, in a quiet minute, or at work once 4 hours overdue; agents carry on where they were.
+  A message sent during that pause waits and goes through when it is over, and an open shell comes back by itself.
 - A Quark Cluster that crashes comes back by itself, from its last snapshot, within about a minute. One that keeps
   crashing is given more time between tries, up to an hour, and shows in the instance alarms. Opening Quark tries at once.
 - A Quark Cluster watches its memory. System health warns at 80%. At 90%, new workers and new projects wait until there

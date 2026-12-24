@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -48,6 +50,7 @@ type fakeKeeper struct {
 	suspendErr           error
 	settingsErrs         int // how many tries at the settings fail
 	act                  quarkActivity
+	open                 int // looks that still find a request open
 }
 
 func (f *fakeKeeper) Lease(context.Context, string, time.Time) (bool, error) { return f.leased, nil }
@@ -73,7 +76,18 @@ func (f *fakeKeeper) Paused(context.Context, string) error {
 	f.calls = append(f.calls, "done")
 	return nil
 }
-func (f *fakeKeeper) Activity(context.Context, actorRef) (quarkActivity, error) { return f.act, nil }
+func (f *fakeKeeper) Activity(context.Context, actorRef) (quarkActivity, error) {
+	a := f.act
+	if slices.Contains(f.calls, "record") { // the pause has been announced
+		open := int64(0)
+		if f.open > 0 {
+			f.open--
+			open = 1
+		}
+		a.OpenWrites = &open
+	}
+	return a, nil
+}
 func (f *fakeKeeper) SuspendAsync(context.Context, actorRef) error {
 	f.calls = append(f.calls, "suspend")
 	return f.suspendErr
@@ -318,6 +332,78 @@ func TestKeeperSavesARunningCore(t *testing.T) {
 	}
 }
 
-type fakePauses bool
+// The pause waits for the core to answer the changes people asked of it, and is put off when one takes too long.
+func TestAPauseWaitsForOpenRequests(t *testing.T) {
+	quiet := quarkActivity{LastActivity: ago(2 * time.Minute).Unix()}
+	many := int(pauseDrain / pauseSettle)
+	for _, c := range []struct {
+		name string
+		open int // how many looks after the first one find a request open
+		want []string
+	}{
+		{"one is answered soon", 2, []string{"record", "suspend", "saved", "resume", "done"}},
+		{"one takes long", many + 1, []string{"record", "done"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f, w := fakeKeeper{act: quiet, open: c.open}, keptCluster("dp_a")
+			w.AwakeSince, w.SnapshotAt, w.SnapshotTemplate = ago(10*time.Hour), ago(5*time.Hour), "core-v2"
+			f.leased, f.ws, f.states = true, []idleWorkspace{w}, map[string]ateapi.ActorState{"dp-a": ateapi.ActorState_ACTOR_STATE_RUNNING}
+			var logs []requestLog
+			f.keeper(&logs).tick(context.Background())
+			if !slices.Equal(f.calls, c.want) {
+				t.Errorf("did %v, want %v", f.calls, c.want)
+			}
+		})
+	}
+}
 
-func (f fakePauses) Pausing(context.Context, string) bool { return bool(f) }
+// Requests between two reads go by the first, and by the last answer while the table can't be read.
+func TestPausesAreReadOnceASecond(t *testing.T) {
+	ddb := &pauseDDB{until: time.Now().Add(time.Minute)}
+	p := &ddbPauses{ddb: ddb, table: "users"}
+	for range 3 {
+		if !p.Pausing(context.Background(), "dp_a") {
+			t.Fatal("not pausing")
+		}
+	}
+	if ddb.reads != 1 {
+		t.Errorf("%d reads", ddb.reads)
+	}
+	age := func() {
+		k := p.known["dp_a"]
+		k.read = k.read.Add(-pauseSeen)
+		p.known["dp_a"] = k
+	}
+	age()
+	ddb.err = errors.New("down")
+	if !p.Pausing(context.Background(), "dp_a") {
+		t.Error("a failed read ended the pause")
+	}
+	ddb.err, ddb.until = nil, time.Time{}
+	if p.Pausing(context.Background(), "dp_a") {
+		t.Error("still pausing")
+	}
+}
+
+type pauseDDB struct {
+	clusterDDB
+	until time.Time
+	err   error
+	reads int
+}
+
+func (d *pauseDDB) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
+	d.reads++
+	if d.err != nil {
+		return nil, d.err
+	}
+	return &dynamodb.GetItemOutput{Item: map[string]types.AttributeValue{"keep_pause_until": n(d.until.Unix())}}, nil
+}
+
+// fakePauses is a Cluster being paused for the next left looks.
+type fakePauses struct{ left int }
+
+func (f *fakePauses) Pausing(context.Context, string) bool {
+	f.left--
+	return f.left >= 0
+}

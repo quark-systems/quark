@@ -312,8 +312,16 @@ class QuarkdActivityMappingTests(unittest.TestCase):
     def test_bridge_input_alone_counts_when_quarkd_has_no_last_activity(self) -> None:
         self.assertEqual(wp.map_quarkd_activity(self.probe(), 777)["lastActivity"], 777)
 
+    def test_open_writes_pass_through_when_sent(self) -> None:
+        self.assertNotIn("openWrites", wp.map_quarkd_activity(self.probe(), 0))
+        got = wp.map_quarkd_activity(self.probe(open_writes=2), 0)
+        self.assertEqual(got["openWrites"], 2)
+        t3 = {"busy": False, "waiting": False, "lastActivity": 0, "nextScheduled": 0}
+        self.assertEqual(wp.merge_activity(got, t3)["openWrites"], 2)
+
     def test_rejects_anything_unexpected(self) -> None:
         bad = {
+            "open_writes not a number": self.probe(open_writes=True),
             "not an object": [1],
             "null": None,
             "missing version": {"busy": False, "waiting": False},

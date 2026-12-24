@@ -34,3 +34,24 @@ test("terminal drawer: Ctrl+` opens the Project's shell, keys reach it, and Cmd+
   await expect(page.getByTestId("shell-no-project")).toBeVisible();
   await expect(page.getByTestId("shell-new")).toBeDisabled();
 });
+
+test("terminal drawer: a shell whose stream is cut comes back, with the keys typed meanwhile", async ({ page }) => {
+  let streams = 0;
+  let cut = () => {};
+  await page.routeWebSocket(/\/v1\/shells\/.*\/stream/, (ws) => {
+    streams++;
+    ws.connectToServer();
+    cut = () => void ws.close();
+  });
+  await open(page, "#/p/website");
+  await expect(page.getByTestId("connection")).toContainText("connected");
+  await page.keyboard.press("Control+Backquote");
+  const term = page.getByTestId("shell-drawer").locator('[data-testid^="shell-term-"]').first();
+  await expect(term).toContainText("$");
+  await term.click();
+  const before = streams;
+  cut();
+  await page.keyboard.type("echo still-here");
+  await expect(term).toContainText("echo still-here");
+  expect(streams).toBeGreaterThan(before);
+});

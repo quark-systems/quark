@@ -216,6 +216,12 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 				slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
 				g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
 			}
+			// A pause cuts what only reads (keeper.go drain waits for the rest): it can be asked again.
+			if dp, _ := r.Context().Value(dataPlaneKey{}).(string); (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+				c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
+				saving(w, r)
+				return
+			}
 			// Just resumed, its pod is up but Quark isn't listening yet: a page load keeps waiting.
 			if wantsPage(r) {
 				w.Header().Set("Retry-After", wakeRetry)
@@ -798,14 +804,14 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		c.seen(w, r, dp)
 		return
 	}
+	if !c.hold(w, r, dp, rest) {
+		return
+	}
 	ref := clusterRef(dp)
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
 	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
-	if asleep && c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
-		ok, asleep = false, false // only being saved: the app keeps polling, and is back in a moment
-	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -845,6 +851,48 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	c.proxy.ServeHTTP(w, r2)
 }
 
+// savingHeader is on a 503 for a request that went no further than here, because the Cluster is being paused for a
+// snapshot (keeper.go): the app sends it again by itself (app/src/api/client.ts).
+const savingHeader = "X-Quark-Saving"
+
+// holdFor is how long a request waits here for the end of a pause: well under the 60 s that CloudFront and browsers give
+// an answer. A pause takes seconds; past this the app does the waiting.
+var holdFor = 20 * time.Second
+
+const holdPoll = 250 * time.Millisecond
+
+// hold keeps a request here while its Cluster is being paused for a snapshot, so that it is neither lost nor answered
+// with an error, and is true when it may go on. The app's health check is answered at once: that is how it learns of the
+// pause.
+func (c *clusters) hold(w http.ResponseWriter, r *http.Request, dp, rest string) bool {
+	if c.pauses == nil {
+		return true
+	}
+	for until := time.Now().Add(holdFor); c.pauses.Pausing(r.Context(), dp); {
+		if rest == "/v1/health" || time.Now().After(until) {
+			saving(w, r)
+			return false
+		}
+		select {
+		case <-r.Context().Done():
+			return false
+		case <-time.After(holdPoll):
+		}
+	}
+	return true
+}
+
+func saving(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(savingHeader, "1")
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	if wantsPage(r) {
+		wakingPage(w, wake{})
+		return
+	}
+	clusterError(w, http.StatusServiceUnavailable, "saving", "Quark is saving a snapshot. This wasn't sent; try again in a moment.")
+}
+
 // appOrigins are the desktop app's origins, as quarkd allows them (crates/quarkd/src/api/mod.rs APP_ORIGINS).
 var appOrigins = map[string]bool{
 	"tauri://localhost":      true,
@@ -865,7 +913,7 @@ func appOrigin(r *http.Request) string {
 
 func appCORS(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", Retry-After, "+socketAuthHeader)
+	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", "+savingHeader+", Retry-After, "+socketAuthHeader)
 	w.Header().Set(socketAuthHeader, "gateway")
 	w.Header().Set("Vary", "Origin")
 }
@@ -917,7 +965,11 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
 	defer cancel()
 	for {
-		ok, asleep, wk := c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		var ok, asleep bool
+		var wk wake
+		if c.pauses == nil || !c.pauses.Pausing(ctx, dp) { // else the keeper resumes it
+			ok, asleep, wk = c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		}
 		if asleep {
 			ok, wk = c.g.awake(ctx, ref)
 		}

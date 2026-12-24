@@ -835,6 +835,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     tracing::info!(addr = %listener.local_addr()?, db = %db_path.display(), "quarkd listening");
 
     if let Some(hosted_addr) = config.hosted_listen {
+        let activity = runtime.activity.clone();
         let hosted_app = match hosted_core_app {
             Some(app) => app,
             None => config.hosted_auth.apply(guard::hosted_router(
@@ -842,6 +843,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 config.web_dir.clone(),
             )),
         };
+        let hosted_app = guard::count_writes(hosted_app, activity);
         let hosted_listener = TcpListener::bind(hosted_addr)
             .await
             .with_context(|| format!("binding hosted listener {hosted_addr}"))?;

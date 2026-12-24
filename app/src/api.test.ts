@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   api, ApiError, apiMismatch, API_VERSION, ASLEEP_HEADER, daemonUrl, DEFAULT_DAEMON,
-  isHostedPage, NotAvailable, setDaemonUrl, WAKE_HEADER, WorkspaceAsleepError, wsUrl,
+  isHostedPage, NotAvailable, SAVING_HEADER, setDaemonUrl, WAKE_HEADER, WorkspaceAsleepError, wsUrl,
 } from "./api";
 
 const respond = (status: number, body?: unknown, type = "application/json", extraHeaders?: Record<string, string>) =>
@@ -41,6 +41,31 @@ describe("api errors", () => {
     expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({ text: "hi", queue: true });
     respond(202);
     await expect(api.sendChat("p", "hi")).resolves.toBeUndefined();
+  });
+});
+
+describe("while a snapshot is being saved", () => {
+  const saving = () => new Response(JSON.stringify({ error: { code: "saving", message: "Quark is saving a snapshot" } }),
+    { status: 503, headers: { "content-type": "application/json", [SAVING_HEADER]: "1" } });
+  afterEach(() => vi.useRealTimers());
+
+  it("sends a message again until it is through", async () => {
+    vi.useFakeTimers();
+    const answers = [saving(), saving(), new Response(null, { status: 202 })];
+    vi.stubGlobal("fetch", vi.fn(async () => answers.shift()!));
+    const sent = api.sendChat("p", "hi");
+    await vi.advanceTimersByTimeAsync(5_000);
+    await expect(sent).resolves.toBeUndefined();
+    const calls = vi.mocked(fetch).mock.calls;
+    expect(calls).toHaveLength(3);
+    expect(calls.map((c) => JSON.parse(String(c[1]?.body)).text)).toEqual(["hi", "hi", "hi"]);
+  });
+  it("answers the health check at once, and never repeats another 503", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => saving()));
+    await expect(api.health()).rejects.toMatchObject({ status: 503, code: "saving" });
+    respond(503, { error: { code: "waking", message: "Quark is waking up." } });
+    await expect(api.sendChat("p", "hi")).rejects.toThrow("Quark is waking up");
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });
 

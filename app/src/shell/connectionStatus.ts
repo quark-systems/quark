@@ -21,9 +21,10 @@ export function lastSeen(c: Connection): ConnectionStatus {
 }
 
 /** What the window sees of its own connection now. */
-export function liveStatus(s: Pick<AppState, "authExpired" | "asleep" | "connected" | "health" | "error">, projects: number): ConnectionStatus {
+export function liveStatus(s: Pick<AppState, "authExpired" | "asleep" | "saving" | "connected" | "health" | "error">, projects: number): ConnectionStatus {
   if (s.authExpired) return { tone: "needs-you", word: "Signed out" };
   if (s.asleep) return { tone: "idle", word: "Asleep" };
+  if (s.saving) return { tone: "busy", word: "Saving a snapshot…" };
   if (s.connected) return { tone: "ready", word: projectsLine(projects) };
   if (s.health) return { tone: "failed", word: "Reconnecting…" };
   return s.error ? { tone: "failed", word: "Can't reach it" } : { tone: "busy", word: "Connecting…" };
@@ -42,6 +43,7 @@ export function useConnections(): { list: ShownConnection[]; current: ShownConne
   useEffect(() => onConnectionsChanged(changed), []);
   const authExpired = useStore((s) => s.authExpired);
   const asleep = useStore((s) => s.asleep);
+  const saving = useStore((s) => s.saving);
   const connected = useStore((s) => s.connected);
   const health = useStore((s) => s.health);
   const error = useStore((s) => s.error);
@@ -51,11 +53,11 @@ export function useConnections(): { list: ShownConnection[]; current: ShownConne
   return useMemo(() => {
     // While it keeps trying, the error clears for a moment each time; the status should not blink with it.
     const live = down === "down" ? { tone: "failed" as const, word: "Can't reach it" }
-      : liveStatus({ authExpired, asleep, connected, health, error }, projects);
+      : liveStatus({ authExpired, asleep, saving, connected, health, error }, projects);
     const list = listConnections().map((c) => ({ c, current: c.id === id, status: c.id === id ? live : lastSeen(c) }));
     const current = list.find((x) => x.current) ?? { c: currentConnection(), current: true, status: live };
     return { list, current };
-  }, [version, id, authExpired, asleep, connected, health, error, projects, down]);
+  }, [version, id, authExpired, asleep, saving, connected, health, error, projects, down]);
 }
 
 /**
