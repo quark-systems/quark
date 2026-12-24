@@ -54,6 +54,19 @@ const SIDECAR: &str = "quark-beads.json";
 /// Longest a `bd` call may run before it is killed.
 const BD_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Longest a `bd import` may run: it upserts every issue of a Project.
+const IMPORT_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
+/// The waits before running a `bd import` again that lost to another
+/// writer of the same database.
+const IMPORT_RETRIES: [Duration; 5] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+];
+
 /// How long the journal must be quiet before a burst becomes one event.
 const COALESCE: Duration = Duration::from_millis(300);
 
@@ -395,6 +408,16 @@ impl Beads {
         args: &[&str],
         env: &[(&str, &str)],
     ) -> Result<String, BeadsError> {
+        self.bd_within(BD_TIMEOUT, dir, args, env).await
+    }
+
+    async fn bd_within(
+        &self,
+        limit: Duration,
+        dir: &Path,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<String, BeadsError> {
         let mut cmd = Command::new(&self.bd);
         cmd.args(args)
             .current_dir(dir)
@@ -409,11 +432,11 @@ impl Beads {
             cmd.env(k, v);
         }
         let shown = args.join(" ");
-        let out = match tokio::time::timeout(BD_TIMEOUT, cmd.output()).await {
+        let out = match tokio::time::timeout(limit, cmd.output()).await {
             Err(_) => {
                 return Err(BeadsError::Bd {
                     args: shown,
-                    message: format!("no answer in {}s", BD_TIMEOUT.as_secs()),
+                    message: format!("no answer in {}s", limit.as_secs()),
                 })
             }
             Ok(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -896,7 +919,8 @@ impl Beads {
     /// Upserts the issues and memories in `file`, JSONL as
     /// [`Beads::export_jsonl`] writes it, keeping their ids: what
     /// `bd import` does. An issue changed here since keeps this copy, unless
-    /// `replace` takes the file's.
+    /// `replace` takes the file's. An import that conflicts with another
+    /// writer runs again: what it committed stays, and it converges.
     pub async fn import_jsonl(
         &self,
         home: &Path,
@@ -910,8 +934,22 @@ impl Beads {
         if replace {
             args.push("--allow-stale");
         }
-        self.bd(&dir, &args, &[]).await?;
-        Ok(())
+        let mut waits = IMPORT_RETRIES.iter();
+        loop {
+            match self.bd_within(IMPORT_TIMEOUT, &dir, &args, &[]).await {
+                Err(BeadsError::Bd { message, .. }) if lost_to_another(&message) => {
+                    let Some(wait) = waits.next() else {
+                        return Err(BeadsError::Bd {
+                            args: args.join(" "),
+                            message,
+                        });
+                    };
+                    tracing::info!(project = %project_id, "bd import met another writer; trying again");
+                    tokio::time::sleep(*wait).await;
+                }
+                r => return r.map(drop),
+            }
+        }
     }
 
     /// Stores `text` as a new memory and returns its key, unique among the
@@ -1871,6 +1909,12 @@ fn is_blocked(message: &str) -> bool {
 }
 
 /// The last `max` bytes of `s`, trimmed, on a character boundary.
+/// Whether a write was refused only because another one landed first
+/// (MySQL's 1213), so the same write can work a moment later.
+fn lost_to_another(message: &str) -> bool {
+    message.contains("Error 1213") || message.contains("serialization failure")
+}
+
 fn tail(s: &str, max: usize) -> String {
     let s = s.trim();
     if s.len() <= max {
@@ -1969,6 +2013,44 @@ mod tests {
             .unwrap();
         assert_eq!(o.len(), 2);
         assert_eq!(o["gates"], "Office gates.");
+    }
+
+    #[tokio::test]
+    async fn an_import_that_meets_another_writer_runs_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("calls");
+        let bd = home.path().join("bd");
+        std::fs::write(
+            &bd,
+            format!(
+                "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+                 case \"$*\" in\n\
+                 *busy*) [ \"$(wc -l < '{log}')\" -ge 3 ] && exit 0\n\
+                 echo 'Error: import failed: commit write tx: Error 1213 (40001): serialization failure' >&2; exit 1;;\n\
+                 *) echo 'Error: not JSONL' >&2; exit 1;;\n\
+                 esac\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bd, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let dir = dir_of(home.path(), "p1").join(".beads");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("metadata.json"), "{}").unwrap();
+        let beads = Beads::new(Some(bd), String::new());
+        let calls = || std::fs::read_to_string(&log).unwrap().lines().count();
+        beads
+            .import_jsonl(home.path(), "p1", Path::new("/busy.jsonl"), false)
+            .await
+            .unwrap();
+        assert_eq!(calls(), 3);
+        // Any other failure is final.
+        beads
+            .import_jsonl(home.path(), "p1", Path::new("/bad.jsonl"), false)
+            .await
+            .unwrap_err();
+        assert_eq!(calls(), 4);
     }
 
     #[tokio::test]

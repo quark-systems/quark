@@ -619,22 +619,8 @@ async fn target(
         };
         let _ = std::fs::remove_file(&unsettled);
     }
-    // Decisions and proposals first: they need no Beads.
-    let mut decisions = ImportCount::default();
-    for d in &loaded.decisions {
-        let (pid, d) = (id.clone(), d.clone());
-        let added = if refresh {
-            db(state, move |s| s.refresh_decision(&pid, &d)).await?
-        } else {
-            db(state, move |s| s.import_decision(&pid, &d)).await?
-        };
-        if added {
-            decisions.imported += 1;
-        } else {
-            decisions.present += 1;
-        }
-    }
-    out.decisions = decisions;
+    // Not in until the issues are: a `pending` answer must not count them.
+    out.decisions = ImportCount::default();
     let mut proposals = ImportCount::default();
     for p in &loaded.proposals {
         let (pid, p) = (id.clone(), p.clone());
@@ -661,6 +647,24 @@ async fn target(
             Err(e) => return Ok(pending(out, &format!("issues and memories: {e}"))),
         }
     }
+    // After the issues: each decision gets a bead of its own
+    // (`decision_beads`), and making hundreds of those beside `bd import`
+    // makes one of the two fail.
+    let mut decisions = ImportCount::default();
+    for d in &loaded.decisions {
+        let (pid, d) = (id.clone(), d.clone());
+        let added = if refresh {
+            db(state, move |s| s.refresh_decision(&pid, &d)).await?
+        } else {
+            db(state, move |s| s.import_decision(&pid, &d)).await?
+        };
+        if added {
+            decisions.imported += 1;
+        } else {
+            decisions.present += 1;
+        }
+    }
+    out.decisions = decisions;
     if t.archived && q.moved {
         super::lifecycle::archive(state, &id).await?;
         if let Err(e) = super::lifecycle::stop_coordinator(state, &id).await {
