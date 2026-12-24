@@ -76,7 +76,7 @@ function RecapLane({ state, title, word, items, primary }: { state: PillState; t
     <Lane state={state} title={title} count={items.length} framed={false} testid={`recap-${state}`}>
       {(all ? items : items.slice(0, SHOWN)).map((i) => {
         const go = where(i, tasks);
-        return <LaneCard key={i.key} state={state} kind={word} project={<ProjectLabel project={i.projectId} size="sm" />} when={ago(i.at)}
+        return <LaneCard key={i.key} state={state} kind={i.stuck ? "Stuck" : word} project={<ProjectLabel project={i.projectId} size="sm" />} when={ago(i.at)}
           title={<BeadText text={i.text} project={i.projectId} />} testid="recap-card"
           actions={<ButtonLink kind={primary ? "primary" : "secondary"} href={go.to}>{go.label}</ButtonLink>} />;
       })}
@@ -95,14 +95,16 @@ function Recap({ away }: { away: Away }) {
   const got = useActivityBetween(undefined, away.from, away.to);
   const decisions = useStore((s) => s.decisions);
   const memories = useStore((s) => s.memoryProposals);
+  const tasks = useStore((s) => s.tasks);
   const projects = useStore((s) => s.projects);
   const showHidden = useShowHidden();
   const r = useMemo(() => {
     if (!got) return null;
     const unlisted = unlistedIds(projects, showHidden);
-    const open = (x: ActivityRef) => (x.kind === "decision" ? decisions[x.id]?.state === "open" : x.kind === "memory" && memories[x.id]?.state === "proposed");
+    const open = (x: ActivityRef) => (x.kind === "decision" ? decisions[x.id]?.state === "open"
+      : x.kind === "memory" ? memories[x.id]?.state === "proposed" : x.kind === "task" && tasks[x.id]?.state === "blocked");
     return recapOf(got.entries.filter((e) => projects[e.project_id] && !unlisted.has(e.project_id)), away.from, away.to, open);
-  }, [got, away, decisions, memories, projects, showHidden]);
+  }, [got, away, decisions, memories, tasks, projects, showHidden]);
   if (!r || !r.events) return null;
   const range = awayRange(away.from, away.to);
   const [from, to] = range.split(" to ");

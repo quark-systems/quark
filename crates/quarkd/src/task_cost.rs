@@ -5,6 +5,8 @@
 //! what started it: the brief, or the message typed into the worker just
 //! before.
 
+use std::collections::HashMap;
+
 use quark_core::Event;
 use quark_systems::{CostPart, CostStep, CostTrigger, ModelCost, TaskCost, TaskMessage};
 use quark_transcript::ModelUsage;
@@ -32,8 +34,11 @@ pub fn fold(events: &[Event], messages: &[TaskMessage]) -> TaskCost {
         let Ok(UsageTurn { turn, .. }) = e.decode() else {
             continue;
         };
-        let step = match steps.iter().position(|s| s.id == turn.id) {
-            // More of a turn already counted.
+        // More of a turn already counted. Some agents number their turns
+        // afresh in each session, so only a continued turn is looked up, and
+        // the latest one with its id is meant.
+        let known = steps.iter().rposition(|s| s.id == turn.id);
+        let step = match known.filter(|_| turn.continued) {
             Some(i) => &mut steps[i],
             None => {
                 steps.push(Step {
@@ -52,6 +57,14 @@ pub fn fold(events: &[Event], messages: &[TaskMessage]) -> TaskCost {
         }
     }
     steps.sort_by_key(|s| s.at);
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    for s in &mut steps {
+        let n = seen.entry(s.id.clone()).or_default();
+        *n += 1;
+        if *n > 1 {
+            s.id = format!("{}#{n}", s.id);
+        }
+    }
 
     let mut delivered: Vec<(OffsetDateTime, &str)> = messages
         .iter()
@@ -173,5 +186,22 @@ mod tests {
         assert!((first.output.usd.unwrap() - 2.0).abs() < 1e-9);
         let unknown = &c.steps[2].models[0];
         assert_eq!((unknown.usd, unknown.output.usd), (None, None));
+    }
+
+    #[test]
+    fn a_new_session_that_numbers_its_turns_afresh_adds_steps() {
+        let sonnet = "claude-sonnet-5-5";
+        let events = [
+            turn(1, "step-0", "2026-10-07T09:00:00Z", false, sonnet, 1),
+            turn(2, "step-0", "2026-10-07T10:00:00Z", false, sonnet, 1),
+            turn(3, "step-0", "2026-10-07T10:00:00Z", true, sonnet, 1),
+        ];
+        let c = fold(&events, &[]);
+        let steps: Vec<_> = c
+            .steps
+            .iter()
+            .map(|s| (s.id.as_str(), s.models[0].output.tokens))
+            .collect();
+        assert_eq!(steps, [("step-0", 1), ("step-0#2", 2)]);
     }
 }

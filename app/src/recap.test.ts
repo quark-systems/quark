@@ -17,7 +17,7 @@ describe("recapOf", () => {
       e(1, "decision_opened", "needs_you", ref("decision", "d1")), e(2, "decision_opened", "needs_you", ref("decision", "d2")),
       e(3, "task_failed", "failed", ref("task", "t1"), w("t1")), e(4, "task_started", "running", ref("task", "t1")),
       e(5, "checks_failed", "failed", ref("pull_request", "a")), e(6, "checks_failed", "failed", ref("pull_request", "a")),
-      e(7, "task_done", "ok", ref("task", "t2"), w("t2")), e(8, "pr_merged", "ok", ref("pull_request", "b"), w("t2")),
+      e(7, "task_done", "ok", ref("task", "t2"), w("t2")), e(8, "pr_merged", "ok", undefined, { refs: [ref("pull_request", "b"), ref("task", "t2")] }),
       e(9, "issue_closed", "ok", ref("issue", "i1")), e(10, "issue_closed", "ok", ref("issue", "i2")),
       e(11, "reply", "info"), e(700, "task_done", "ok", ref("task", "late")),
     ], at(0), at(600), (x) => x.id === "d1");
@@ -25,6 +25,15 @@ describe("recapOf", () => {
     expect(r.failed.map((i) => i.ref?.id)).toEqual(["a"]);
     expect(r.done.map((i) => i.text)).toEqual(["Closed 2 issues", "pr_merged"]);
     expect(recapSummary(r)).toBe("10 events · 1 needs you · 1 failed · 2 done");
+  });
+
+  it("lists a worker that is still stuck once, and not one that only asked a question since answered", () => {
+    const r = recapOf([
+      e(1, "task_blocked", "needs_you", ref("task", "t1")), e(2, "task_blocked", "needs_you", ref("task", "t1")),
+      e(3, "task_blocked", "needs_you", ref("task", "t2")),
+      e(4, "decision_opened", "needs_you", undefined, { refs: [ref("decision", "answered"), ref("task", "t1")] }),
+    ], at(0), at(600), (x) => x.id === "t1");
+    expect(r.needs.map((i) => [i.ref?.id, i.stuck])).toEqual([["t1", true]]);
   });
 
   it("puts each event in its bar and colours it by what matters most", () => {
