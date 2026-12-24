@@ -122,6 +122,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "029_project_secrets",
         include_str!("../migrations/029_project_secrets.sql"),
     ),
+    (
+        "030_refresh_parent",
+        include_str!("../migrations/030_refresh_parent.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -1796,8 +1800,6 @@ impl Db {
         Ok(())
     }
 
-    /// Spend a refresh token. A token already spent means it was stolen or
-    /// replayed: its whole family is revoked and the call refused.
     /// The person a refresh token signs in, without spending it: a browser
     /// session (web.rs) keeps one token for its life.
     pub async fn peek_refresh(&self, token_hash: &str) -> anyhow::Result<Option<String>> {
@@ -1814,9 +1816,32 @@ impl Db {
             .map(|r| r.get(0)))
     }
 
-    pub async fn spend_refresh(&self, token_hash: &str) -> anyhow::Result<Spend> {
+    /// Spends a refresh token and stores its replacement, `new_hash`, in one
+    /// step, so a token is never spent without one.
+    ///
+    /// The replacement can be lost on its way to the device (a phone that
+    /// loses its network), which then has only the spent token. So the last
+    /// spent token still works while its replacement is unused, for up to
+    /// `retry_for`: the lost replacement is spent in its place. Any other
+    /// spent token was stolen or replayed, and revokes its whole family. That
+    /// includes a replacement given up this way, so if a thief is the one who
+    /// retried, the device's next refresh signs both out.
+    pub async fn rotate_refresh(
+        &self,
+        token_hash: &str,
+        new_hash: &str,
+        new_expires_at: OffsetDateTime,
+        retry_for: std::time::Duration,
+    ) -> anyhow::Result<Spend> {
         let mut c = self.conn().await?;
         let tx = c.transaction().await?;
+        // One at a time per family: this touches several of its rows.
+        tx.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended(family, 0))
+               FROM refresh_tokens WHERE token_hash = $1",
+            &[&token_hash],
+        )
+        .await?;
         let Some(r) = tx
             .query_opt(
                 "SELECT family, user_id, device, expires_at, spent_at, revoked_at
@@ -1828,32 +1853,49 @@ impl Db {
             return Ok(Spend::Unknown);
         };
         let family: String = r.get(0);
+        let user_id: String = r.get(1);
+        let device: String = r.get(2);
         let expires_at: OffsetDateTime = r.get(3);
         let spent: Option<OffsetDateTime> = r.get(4);
         let revoked: Option<OffsetDateTime> = r.get(5);
-        if revoked.is_some() || expires_at < OffsetDateTime::now_utc() {
+        let now = OffsetDateTime::now_utc();
+        if revoked.is_some() || expires_at < now {
             return Ok(Spend::Unknown);
         }
-        if spent.is_some() {
+        if let Some(spent) = spent {
+            let retried = now < spent + retry_for
+                && tx
+                    .execute(
+                        "UPDATE refresh_tokens SET spent_at = now()
+                          WHERE parent_hash = $1 AND spent_at IS NULL AND revoked_at IS NULL",
+                        &[&token_hash],
+                    )
+                    .await?
+                    > 0;
+            if !retried {
+                tx.execute(
+                    "UPDATE refresh_tokens SET revoked_at = now() WHERE family = $1 AND revoked_at IS NULL",
+                    &[&family],
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(Spend::Replayed);
+            }
+        } else {
             tx.execute(
-                "UPDATE refresh_tokens SET revoked_at = now() WHERE family = $1 AND revoked_at IS NULL",
-                &[&family],
+                "UPDATE refresh_tokens SET spent_at = now() WHERE token_hash = $1",
+                &[&token_hash],
             )
             .await?;
-            tx.commit().await?;
-            return Ok(Spend::Replayed);
         }
         tx.execute(
-            "UPDATE refresh_tokens SET spent_at = now() WHERE token_hash = $1",
-            &[&token_hash],
+            "INSERT INTO refresh_tokens (token_hash, family, user_id, device, expires_at, parent_hash)
+             VALUES ($1, $2, $3, $4, $5, $6)",
+            &[&new_hash, &family, &user_id, &device, &new_expires_at, &token_hash],
         )
         .await?;
         tx.commit().await?;
-        Ok(Spend::Ok {
-            family,
-            user_id: r.get(1),
-            device: r.get(2),
-        })
+        Ok(Spend::Ok { user_id })
     }
 
     /// Where `user_id` is signed in: one per sign-in (a refresh token family)
@@ -3351,12 +3393,9 @@ pub enum Accept {
     NotForYou,
 }
 
+/// What trading in a refresh token came to.
 pub enum Spend {
-    Ok {
-        family: String,
-        user_id: String,
-        device: String,
-    },
+    Ok { user_id: String },
     Unknown,
     Replayed,
 }

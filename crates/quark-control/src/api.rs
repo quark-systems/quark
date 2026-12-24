@@ -17,7 +17,7 @@ use crate::db::{Accept, DataPlane, DevicePoll, Heartbeat, LoginState, MemberChan
 use crate::github::{self, GitHubPerson};
 use crate::{
     secret, App, ACCESS_TTL, DEVICE_CODE_TTL, DEVICE_POLL_INTERVAL, INVITATION_TTL, LOGIN_CODE_TTL,
-    LOGIN_STATE_TTL, REFRESH_TTL,
+    LOGIN_STATE_TTL, REFRESH_RETRY, REFRESH_TTL,
 };
 
 pub(crate) type St = State<Arc<App>>;
@@ -617,19 +617,9 @@ pub(crate) struct Tokens {
     user: User,
 }
 
+/// The first token pair of a sign-in.
 async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> ApiResult<Tokens> {
-    if !crate::sign_in::user_may(app, user_id).await? {
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "not_invited",
-            "this Quark Cloud is invite-only, and you are no longer on its list",
-        ));
-    }
-    let user = app
-        .db
-        .user(user_id)
-        .await?
-        .ok_or_else(|| ApiError::unauthorized("no such user"))?;
+    let user = signed_in_user(app, user_id).await?;
     let refresh = secret::token("rt");
     app.db
         .put_refresh(
@@ -640,10 +630,30 @@ async fn new_tokens(app: &App, user_id: &str, family: &str, device: &str) -> Api
             OffsetDateTime::now_utc() + REFRESH_TTL,
         )
         .await?;
+    with_access(app, user, refresh)
+}
+
+/// The person `user_id`, while they may still use this Quark Cloud.
+async fn signed_in_user(app: &App, user_id: &str) -> ApiResult<User> {
+    if !crate::sign_in::user_may(app, user_id).await? {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "not_invited",
+            "this Quark Cloud is invite-only, and you are no longer on its list",
+        ));
+    }
+    app.db
+        .user(user_id)
+        .await?
+        .ok_or_else(|| ApiError::unauthorized("no such user"))
+}
+
+/// `refresh`, already stored, with an access token to go with it.
+fn with_access(app: &App, user: User, refresh: String) -> ApiResult<Tokens> {
     let access = app
         .issuer
         .session(
-            user_id,
+            &user.id,
             Some(&user.name),
             ACCESS_TTL,
             OffsetDateTime::now_utc(),
@@ -688,16 +698,21 @@ struct RefreshRequest {
 }
 
 async fn auth_refresh(State(app): St, Json(r): Json<RefreshRequest>) -> ApiResult<Json<Tokens>> {
+    let next = secret::token("rt");
     match app
         .db
-        .spend_refresh(&secret::hash(&r.refresh_token))
+        .rotate_refresh(
+            &secret::hash(&r.refresh_token),
+            &secret::hash(&next),
+            OffsetDateTime::now_utc() + REFRESH_TTL,
+            REFRESH_RETRY,
+        )
         .await?
     {
-        Spend::Ok {
-            family,
-            user_id,
-            device,
-        } => Ok(Json(new_tokens(&app, &user_id, &family, &device).await?)),
+        Spend::Ok { user_id } => {
+            let user = signed_in_user(&app, &user_id).await?;
+            Ok(Json(with_access(&app, user, next)?))
+        }
         Spend::Unknown => Err(ApiError::unauthorized("unknown or expired refresh token")),
         Spend::Replayed => {
             tracing::warn!("refresh token replayed; its sign-in is revoked");

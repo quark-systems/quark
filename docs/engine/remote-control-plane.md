@@ -36,7 +36,7 @@ GitHub sign-in is OAuth 2.0, not OpenID Connect, so each identity provider is an
 1. The app opens `GET /v1/auth/github/start?redirect_uri=…&code_challenge=…&state=…&device=…` in the browser. `redirect_uri` must be a loopback address on any port (RFC 8252) or `quark://`; the challenge must be PKCE S256. The desktop app sends `redirect_port=<port>` instead, meaning `http://127.0.0.1:<port>/signed-in`, because AWS WAF's common rule set refuses (403) a query that holds a loopback URL.
 2. GitHub calls back to `/v1/auth/github/callback`. The control plane finds or makes the user and redirects to the app's `redirect_uri` with a one-time code that lasts two minutes.
 3. The app trades it with its PKCE verifier at `POST /v1/auth/token` for a refresh token and a 15-minute session token.
-4. `POST /v1/auth/refresh` rotates the refresh token on every use. A refresh token used twice revokes every token of that sign-in, so a stolen copy signs both holders out. `POST /v1/auth/logout` revokes too. Refresh tokens last 30 days unused.
+4. `POST /v1/auth/refresh` rotates the refresh token on every use. A device can lose the answer with its new token, so for a day the last spent token still works while its replacement is unused, and the lost replacement stops working. Any other spent token revokes every token of that sign-in, so a stolen copy signs both holders out. `POST /v1/auth/logout` revokes too. Refresh tokens last 30 days unused.
 
 Tokens, codes and invitations are random 256-bit values, shown once and stored only as hashes.
 

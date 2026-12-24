@@ -699,6 +699,86 @@ async fn sign_in_org_data_plane_and_tokens() {
     assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
+/// Trades in a refresh token: the new one, or `None` when it is refused.
+async fn refresh(r: &axum::Router, token: &str) -> Option<String> {
+    let (s, t, _) = call(
+        r,
+        "POST",
+        "/v1/auth/refresh",
+        None,
+        Some(json!({"refresh_token": token})),
+    )
+    .await;
+    if s == StatusCode::OK {
+        return Some(t["refresh_token"].as_str().unwrap().to_owned());
+    }
+    assert_eq!(s, StatusCode::UNAUTHORIZED, "{t}");
+    None
+}
+
+#[tokio::test]
+async fn a_lost_refresh_answer_keeps_the_device_signed_in() {
+    let Some(r) = app().await else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    // The answers holding `lost` and `lost_again` never reached the device.
+    let lost = refresh(&r, rt0).await.unwrap();
+    let lost_again = refresh(&r, rt0).await.unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
+    assert!(lost != lost_again && lost_again != rt1);
+    // It is still one sign-in, and it goes on from the answer that arrived.
+    let at = t["access_token"].as_str().unwrap();
+    let (s, me, _) = call(&r, "GET", "/v1/me/sessions", Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{me}");
+    assert_eq!(me["sessions"].as_array().unwrap().len(), 1, "{me}");
+    let rt2 = refresh(&r, &rt1).await.unwrap();
+    // A replacement given up for lost was held by someone else: both go.
+    assert_eq!(refresh(&r, &lost).await, None);
+    assert_eq!(refresh(&r, &rt2).await, None);
+
+    // Repeats at the same moment leave one working token.
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    let (a, b, c) = tokio::join!(refresh(&r, rt0), refresh(&r, rt0), refresh(&r, rt0));
+    let (pg, conn) = tokio_postgres::connect(
+        &std::env::var("QUARK_CONTROL_TEST_DATABASE_URL").unwrap(),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap();
+    tokio::spawn(conn);
+    let hashes: Vec<String> = [a, b, c]
+        .into_iter()
+        .map(|t| quark_control::secret::hash(&t.unwrap()))
+        .collect();
+    let live: i64 = pg
+        .query_one(
+            "SELECT count(*) FROM refresh_tokens
+              WHERE token_hash = ANY($1) AND spent_at IS NULL AND revoked_at IS NULL",
+            &[&hashes],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(live, 1);
+
+    // A day later the spent token is no longer good, and signs out.
+    let t = sign_in(&r, &person()).await;
+    let rt0 = t["refresh_token"].as_str().unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
+    pg.execute(
+        "UPDATE refresh_tokens SET spent_at = now() - interval '25 hours' WHERE token_hash = $1",
+        &[&quark_control::secret::hash(rt0)],
+    )
+    .await
+    .unwrap();
+    assert_eq!(refresh(&r, rt0).await, None);
+    assert_eq!(refresh(&r, &rt1).await, None);
+}
+
 #[tokio::test]
 async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     let Some(r) = app().await else {
@@ -707,36 +787,13 @@ async fn refresh_tokens_rotate_and_a_replay_signs_out() {
     };
     let t0 = sign_in(&r, &person()).await;
     let rt0 = t0["refresh_token"].as_str().unwrap();
-    let (s, t1, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt0})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
-    let rt1 = t1["refresh_token"].as_str().unwrap();
+    let rt1 = refresh(&r, rt0).await.unwrap();
     assert_ne!(rt0, rt1);
-    // Replaying the old one revokes the family, so the new one dies too.
-    let (s, _, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt0})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
-    let (s, _, _) = call(
-        &r,
-        "POST",
-        "/v1/auth/refresh",
-        None,
-        Some(json!({"refresh_token": rt1})),
-    )
-    .await;
-    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let rt2 = refresh(&r, &rt1).await.unwrap();
+    // The device had rt1, so whoever replays rt0 is not it. That revokes the
+    // family, so the newest one dies too.
+    assert_eq!(refresh(&r, rt0).await, None);
+    assert_eq!(refresh(&r, &rt2).await, None);
 
     // Logout revokes.
     let t = sign_in(&r, &person()).await;
