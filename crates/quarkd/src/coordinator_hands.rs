@@ -796,6 +796,12 @@ fn group_text(
             .collect();
         if !teams.is_empty() {
             out.push_str(&format!("\nTeams beside this one:\n{}\n", teams.join("\n")));
+            let waits = crate::link_prompt::waits(store, pid)?;
+            out.push_str(&if waits.is_empty() {
+                "\nNone of your issues is linked to wait for another Project's.\n".to_string()
+            } else {
+                format!("\nYour issues that wait: {}.\n", waits.join(", "))
+            });
         }
         let open = store
             .list_project_decisions(Some(parent_id), Some(quark_systems::DecisionState::Open))?;
@@ -843,8 +849,14 @@ fn group_text(
             }
             None => String::new(),
         };
+        let waits = crate::link_prompt::waits(store, &p.id)?;
+        let waits = if waits.is_empty() {
+            String::new()
+        } else {
+            format!("; waits: {}", waits.join(", "))
+        };
         teams.push(format!(
-            "{} [{working} tasks under way, {open} open decisions{messages}]",
+            "{} [{working} tasks under way, {open} open decisions{messages}{waits}]",
             line(&p)
         ));
     }
@@ -1627,8 +1639,9 @@ impl Hands for EngineHands {
                 blocking(move || group_text(&store, pid.as_str(), &exchanges)).await
             }
             ToolCall::ReportStatus { text } => {
-                let (store, pid) = (self.store.clone(), ws.project_id.clone());
-                let (me, parent) = blocking_refused("no parent".into(), move || {
+                let (store, pid, said) =
+                    (self.store.clone(), ws.project_id.clone(), text.clone());
+                let (me, parent, unlinked) = blocking_refused("no parent".into(), move || {
                     let me = store.get_project(&pid)?;
                     let parent = match &me.parent_id {
                         Some(p) => store.get_project(p)?,
@@ -1638,7 +1651,8 @@ impl Hands for EngineHands {
                             ))
                         }
                     };
-                    Ok((me, parent))
+                    let unlinked = crate::link_prompt::for_status(&store, &pid, &said)?;
+                    Ok((me, parent, unlinked))
                 })
                 .await?;
                 let channels = self.channels.as_ref().ok_or_else(|| {
@@ -1651,7 +1665,7 @@ impl Hands for EngineHands {
                 channels
                     .receive(&ProjectId::new(parent.id.clone()), note)
                     .await?;
-                Ok(format!("Told {}'s coordinator.", parent.name))
+                Ok(format!("Told {}'s coordinator.{unlinked}", parent.name))
             }
             ToolCall::GroupMemory { key } => {
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());

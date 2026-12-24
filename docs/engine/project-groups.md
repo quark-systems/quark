@@ -227,6 +227,15 @@ as a team's issue on another team's (`crates/quarkd/src/cross_links.rs`).
   naming the Project by name or id, in `create_issue` and
   `update_issue`'s `blocked_by` and `unlink`. `issue` lists what an issue
   waits for in other Projects and what waits for it.
+- Coordinators are asked to link (`crates/quarkd/src/link_prompt.rs`):
+  their "Your group" layer says when to, and `issue`, `create_issue` and
+  `update_issue` end with "Not linked" when the issue names an open issue
+  of the group that it has no link with. `report_status` says so when it
+  names a team that none of the reporter's issues waits for. Quark never
+  links on its own: naming an issue is not always waiting for it.
+- A coordinator reads the group's other trackers with `issues` and
+  `project`, or `issue` and `<project>:<issue>`, and `group` lists the open
+  links of its own issues, or of each team's for a program office.
 - API: `GET /v1/projects/{id}/links` (both sides, with titles where the
   trackers answer), `POST` (`{issue_id, depends_on_project,
   depends_on_issue}`; the blocker must be open) and `DELETE` (the same
