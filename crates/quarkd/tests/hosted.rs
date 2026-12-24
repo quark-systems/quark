@@ -87,6 +87,7 @@ async fn hosted_listener_serves_app_blocks_cross_origin_and_hides_internal_route
     );
     let instance_id = quarkd::config::load_or_create_instance_id(home.path()).unwrap();
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         instance_id: instance_id.clone(),
         hosted: true,
         capabilities: Capabilities {
@@ -326,6 +327,7 @@ async fn idle_probe_reports_busy_waiting_activity_and_next_due() {
         Projector::new(store.clone(), engine.clone()).with_session_roots(Default::default());
     let activity_tracker = Arc::new(ActivityTracker::new());
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         instance_id: "inst-1".into(),
         hosted: true,
         capabilities: Capabilities::default(),
@@ -537,6 +539,7 @@ async fn project_shells_run_in_ptyd_and_stream_without_the_event_log() {
         .unwrap();
     let backend = Arc::new(quark_core::fake::FakeSessions::new());
     let runtime = Arc::new(DaemonRuntime {
+        memory: None,
         shells: quarkd::shells::Shells::new(Some(backend.clone())),
         ..DaemonRuntime::default()
     });

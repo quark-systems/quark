@@ -72,6 +72,8 @@ impl Drop for OpGuard {
 pub struct DaemonRuntime {
     pub instance_id: String,
     pub hosted: bool,
+    /// How full this sandbox is; `None` on a person's own machine.
+    pub memory: Option<crate::memory_guard::MemoryGuard>,
     pub capabilities: Capabilities,
     pub github_connect_url: Option<String>,
     pub activity: Arc<ActivityTracker>,
@@ -87,6 +89,7 @@ impl Default for DaemonRuntime {
         Self {
             instance_id: uuid::Uuid::new_v4().to_string(),
             hosted: false,
+            memory: None,
             capabilities: Capabilities::default(),
             github_connect_url: None,
             activity: Arc::new(ActivityTracker::new()),

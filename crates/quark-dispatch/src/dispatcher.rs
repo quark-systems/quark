@@ -119,6 +119,10 @@ impl Configs for FixedConfig {
     }
 }
 
+/// Says why no worker may start now, or `None` when they may. The reason
+/// should read the same each time: a waiting task records a new one only.
+pub type Hold = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
 /// What the dispatcher is built from.
 pub struct Parts {
     pub log: Arc<dyn EventLog>,
@@ -133,6 +137,9 @@ pub struct Parts {
     pub spawner: Arc<dyn Spawner>,
     /// The red-main guard; `None` allows every dispatch.
     pub guard: Option<Arc<dyn MergeGuard>>,
+    /// Why nothing may start now, asked at each placement (quarkd's own
+    /// sandbox is almost out of memory); `None` never holds.
+    pub hold: Option<Hold>,
     pub pool: Option<Arc<dyn IdlePool>>,
 }
 
@@ -839,6 +846,22 @@ impl Dispatcher {
         chosen.sort();
         for (_, key, held) in chosen {
             let (project, task) = &key;
+            if let Some(reason) = self.parts.hold.as_ref().and_then(|h| h()) {
+                if held.as_deref() != Some(reason.as_str()) {
+                    self.record(
+                        &mut s,
+                        project,
+                        Some(task),
+                        DispatchEvent::Held {
+                            reason,
+                            refusals: Vec::new(),
+                        },
+                    )
+                    .await?;
+                }
+                out.held += 1;
+                continue;
+            }
             if let Some(guard) = &self.parts.guard {
                 if let quark_core::Permit::Deny { reason } =
                     guard.may_dispatch(project, task).await?

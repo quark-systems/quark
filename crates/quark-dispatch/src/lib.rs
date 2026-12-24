@@ -32,8 +32,8 @@ pub mod rules;
 pub use admission::{admit, Admission, HostLimits, HostView, Limits, ProjectLimits};
 pub use classify::{Classification, Classifier, Given, SystemOne};
 pub use dispatcher::{
-    Configs, Dispatcher, FixedConfig, IdlePool, LocalSpawner, Parts, Pending, Settings, Spawner,
-    Stage, Tick,
+    Configs, Dispatcher, FixedConfig, Hold, IdlePool, LocalSpawner, Parts, Pending, Settings,
+    Spawner, Stage, Tick,
 };
 pub use events::{Choice, Decider, DispatchEvent, Request};
 pub use pools::{Accounts, NoAccounts, PoolAccount, StaticAccounts};

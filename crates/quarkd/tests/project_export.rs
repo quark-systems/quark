@@ -66,6 +66,11 @@ fn installed() -> bool {
 }
 
 fn harness() -> Harness {
+    harness_with(None)
+}
+
+/// A Quark whose memory reads `memory`: a hosted one, when given.
+fn harness_with(memory: Option<quarkd::memory_guard::Memory>) -> Harness {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let home = tempfile::tempdir().unwrap();
     let harnesses = Arc::new(HarnessRegistry::new(
@@ -97,9 +102,14 @@ fn harness() -> Harness {
     };
     Harness {
         home,
-        app: api::router(state).layer(axum::Extension(Arc::new(
-            quarkd::runtime::DaemonRuntime::default(),
-        ))),
+        app: api::router_with_runtime(
+            state,
+            Arc::new(quarkd::runtime::DaemonRuntime {
+                memory: memory.map(|m| quarkd::memory_guard::MemoryGuard::reading(move || Some(m))),
+                ..Default::default()
+            }),
+            &[],
+        ),
         store,
     }
 }
@@ -1111,6 +1121,99 @@ async fn a_move_reads_an_error_after_a_long_answer() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(message.ends_with("the disk is full"), "{message}");
     assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn a_move_that_does_not_fit_in_memory_never_starts() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let full = harness_with(Some(quarkd::memory_guard::Memory {
+        used: 51 << 27,
+        total: 6 << 30,
+    }));
+    let url = serve(full.app.clone()).await;
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    assert_eq!(body["error"]["code"], "low_memory");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(full.store.list_projects().unwrap().is_empty());
+
+    // An older sender doesn't ask first; its bundle is refused unread.
+    let (status, body) = call(
+        &full.app,
+        "POST",
+        &format!("/v1/projects/{pid}/import?moved=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+}
+
+#[tokio::test]
+async fn a_bundle_is_held_to_the_projects_it_really_holds() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let (status, bundle) = raw(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}/export"),
+        Some(json!({"targets": [{"name": "Engine"}, {"name": "Office", "rest": true}]})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bundle)
+    );
+    // Room for one more Project: 4 of 6 GiB in use.
+    let to = harness_with(Some(quarkd::memory_guard::Memory {
+        used: 4 << 30,
+        total: 6 << 30,
+    }));
+    // The sender does not say it brings two.
+    let (status, body) = post_bundle(&to.app, "/v1/imports/project", bundle).await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    assert_eq!(body["error"]["code"], "low_memory");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("2 more Projects"), "{message}");
+    assert!(to.store.list_projects().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_bundle_still_coming_in_keeps_its_room() {
+    let to = harness_with(Some(quarkd::memory_guard::Memory {
+        used: 4 << 30,
+        total: 6 << 30,
+    }));
+    let room = || call(&to.app, "GET", "/v1/imports/room", None);
+    assert_eq!(room().await.0, StatusCode::NO_CONTENT);
+    let (send, chunks) = tokio::sync::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(1);
+    let body = Body::from_stream(futures_util::stream::unfold(chunks, |mut c| async {
+        c.recv().await.map(|x| (x, c))
+    }));
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/imports/project")
+        .body(body)
+        .unwrap();
+    let first = tokio::spawn(to.app.clone().oneshot(req));
+    // The second send goes through once the first chunk was taken.
+    send.send(Ok(vec![0; 16])).await.unwrap();
+    send.send(Ok(vec![0; 16])).await.unwrap();
+    let (status, body) = room().await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    // It was no bundle: refused, and its room is free again.
+    drop(send);
+    let res = first.await.unwrap().unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(room().await.0, StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

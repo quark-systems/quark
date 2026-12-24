@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path as FsPath, PathBuf};
+use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -31,8 +32,10 @@ use super::beads::issues;
 use super::project_import::{import_bundle, target_id, ImportQuery};
 use super::{db, ApiError, AppState};
 use crate::beads::BeadsError;
+use crate::memory_guard::Claim;
 use crate::project_export::{self, Sources};
 use crate::project_repo::paths_of as repo;
+use crate::runtime::DaemonRuntime;
 use crate::store::project_splits::{SplitRecord, TakenTeam};
 use crate::store::LinkKey;
 
@@ -269,18 +272,20 @@ impl Drop for Working {
         (status = 200, body = SplitReport),
         (status = 400, body = ErrorBody, description = "The plan no longer fits the Project"),
         (status = 404, body = ErrorBody, description = "No Project, or no plan"),
-        (status = 409, body = ErrorBody, description = "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`")
+        (status = 409, body = ErrorBody, description = "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`"),
+        (status = 507, body = ErrorBody, description = "`low_memory`: the teams would not fit in this Quark Cluster's memory")
     )
 )]
 pub async fn apply_split(
     State(state): State<AppState>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<ApplySplit>,
 ) -> Result<Json<SplitReport>, ApiError> {
     // On its own task, so it finishes when the caller goes away.
     tokio::spawn(async move {
         let _one = Working::on(&id)?;
-        apply(&state, &id, &input).await
+        apply(&state, &rt, &id, &input).await
     })
     .await
     .map_err(internal)?
@@ -344,7 +349,12 @@ pub async fn undo_split(
     .map(Json)
 }
 
-async fn apply(state: &AppState, id: &str, input: &ApplySplit) -> Result<SplitReport, ApiError> {
+async fn apply(
+    state: &AppState,
+    rt: &DaemonRuntime,
+    id: &str,
+    input: &ApplySplit,
+) -> Result<SplitReport, ApiError> {
     let split = plan(state, id).await?;
     if split.revision != input.revision {
         return Err(conflict(
@@ -357,10 +367,20 @@ async fn apply(state: &AppState, id: &str, input: &ApplySplit) -> Result<SplitRe
     }
     not_moved(state, id).await?;
     let project = get(state, id).await?;
-    if split.state == SplitState::Proposed {
+    // One that is being applied may have made its teams; the import counts
+    // those still to come.
+    let proposed = split.state == SplitState::Proposed;
+    let teams = if proposed {
+        split.spec.targets.len()
+    } else {
+        0
+    };
+    let room = rt.memory.as_ref().map(|m| m.claim(teams as u64, 0));
+    let room = room.transpose()?;
+    if proposed {
         start(state, &project, &split).await?;
     }
-    let import = make_teams(state, &project, input.wait_secs).await?;
+    let import = make_teams(state, &project, input.wait_secs, room).await?;
     let made = import
         .targets
         .iter()
@@ -463,6 +483,7 @@ async fn make_teams(
     state: &AppState,
     project: &Project,
     wait_secs: Option<u64>,
+    room: Option<Claim>,
 ) -> Result<ProjectImportReport, ApiError> {
     let work = tempfile::tempdir().map_err(internal)?;
     // The import consumes the file it is given.
@@ -477,7 +498,7 @@ async fn make_teams(
         in_place: true,
         ..Default::default()
     };
-    import_bundle(state, &owner, &q, None, false, work.path(), &bundle).await
+    import_bundle(state, &owner, &q, None, false, room, work.path(), &bundle).await
 }
 
 /// Makes the teams this Project's, and takes out of it what they took.

@@ -106,6 +106,8 @@ pub struct DispatchParts {
     pub settings: Settings,
     /// Frees disk on a host running low by pruning idle pool worktrees.
     pub pool: Option<Arc<dyn quark_dispatch::IdlePool>>,
+    /// Why no worker may start now ([`crate::memory_guard`]).
+    pub hold: Option<quark_dispatch::Hold>,
 }
 
 impl DispatchParts {
@@ -127,6 +129,7 @@ impl DispatchParts {
                 ..Settings::default()
             },
             pool: None,
+            hold: None,
         }
     }
 }
@@ -196,6 +199,7 @@ impl NativeDispatch {
                 spawner: spawner.clone(),
                 // The red-main guard comes with native verification (slice 2).
                 guard: None,
+                hold: parts.hold,
                 pool: parts.pool,
             },
             parts.settings,

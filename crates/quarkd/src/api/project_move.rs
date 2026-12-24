@@ -9,6 +9,7 @@
 //! used for this request only and never stored. Nothing goes through Quark
 //! Cloud itself.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -22,7 +23,9 @@ use quark_systems::{
 use utoipa::OpenApi;
 
 use super::{db, ApiError, AppState};
+use crate::memory_guard::Claim;
 use crate::project_export::{self, Sources};
+use crate::runtime::DaemonRuntime;
 use crate::store::StoreError;
 
 const DEFAULT_WAIT: u64 = 300;
@@ -163,7 +166,8 @@ pub async fn get_move(
         (status = 400, body = ErrorBody, description = "`to` is not an http(s) URL"),
         (status = 404, body = ErrorBody),
         (status = 409, body = ErrorBody, description = "`moved` already, `in_group` (it has a program office or teams), `workers_running`, `preflight` blocked, or still provisioning"),
-        (status = 502, body = ErrorBody, description = "The target refused or could not be reached; nothing here changed")
+        (status = 502, body = ErrorBody, description = "The target refused or could not be reached; nothing here changed"),
+        (status = 507, body = ErrorBody, description = "`low_memory`: it would not fit in the target's memory; nothing here changed")
     )
 )]
 pub async fn move_project(
@@ -236,6 +240,12 @@ pub async fn move_project(
         return Err(workers_running(&busy));
     }
 
+    let coming = match &input.split {
+        Some(spec) => spec.targets.len().max(1) as u64,
+        None => members.len() as u64,
+    };
+    has_room(&to, &input.token, coming, 0).await?;
+
     let root = tempfile::tempdir().map_err(internal)?;
     let src = Sources {
         store: &state.store,
@@ -273,18 +283,19 @@ pub async fn move_project(
     .map_err(internal)??;
 
     let wait = input.wait_secs.unwrap_or(DEFAULT_WAIT);
+    let targets = manifest.targets.len().max(1) as u64;
     // Several Projects go to the import of bundles; a whole Project keeps its id and goes to its own import.
     let url = if input.split.is_some() || group.is_some() {
-        format!("{to}/v1/imports/project?moved=true&wait_secs={wait}")
+        format!("{to}/v1/imports/project?moved=true&wait_secs={wait}&projects={targets}")
     } else {
-        format!("{to}/v1/projects/{id}/import?moved=true&wait_secs={wait}")
+        format!("{to}/v1/projects/{id}/import?moved=true&wait_secs={wait}&projects={targets}")
     };
     let file = tokio::fs::File::open(packed.path())
         .await
         .map_err(internal)?;
     let len = file.metadata().await.map_err(internal)?.len();
+    has_room(&to, &input.token, targets, len).await?;
     let body = reqwest::Body::wrap_stream(tokio_util_stream(file));
-    let targets = manifest.targets.len().max(1) as u64;
     let res = quark_client::http_builder()
         .build()
         .map_err(internal)?
@@ -456,11 +467,13 @@ pub async fn unmove_project(
         (status = 200, body = ReturnReport),
         (status = 404, body = ErrorBody),
         (status = 409, body = ErrorBody, description = "`not_moved`, `split_move` (it moved as several Projects), or `workers_running` at the target"),
-        (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed")
+        (status = 502, body = ErrorBody, description = "The target refused or could not be reached, or its copy did not import here; nothing here changed"),
+        (status = 507, body = ErrorBody, description = "`low_memory`: it would not fit in this Quark Cluster's memory")
     )
 )]
 pub async fn return_project(
     state: State<AppState>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
     Path(id): Path<String>,
     Json(input): Json<ReturnProject>,
 ) -> Result<Json<ReturnReport>, ApiError> {
@@ -523,6 +536,9 @@ pub async fn return_project(
         return Err(workers_running(&busy));
     }
 
+    let room = rt.memory.as_ref().map(|m| m.claim(copies.len() as u64, 0));
+    let room = room.transpose()?;
+
     // Fence: the copies there stop before they are copied.
     let live: Vec<&String> = copies.iter().filter(|(_, a)| !a).map(|(p, _)| p).collect();
     let fence = async {
@@ -552,6 +568,7 @@ pub async fn return_project(
                 whole.is_some(),
                 &input.token,
                 wait,
+                room,
             )
             .await
         }
@@ -675,6 +692,7 @@ async fn unfreeze(
 /// Exports the Project, or with `group` the program office and its teams,
 /// from `there` and imports it here over the frozen
 /// copy; an error when it did not fully import.
+#[allow(clippy::too_many_arguments)]
 async fn bring_back(
     state: &AppState,
     client: &reqwest::Client,
@@ -683,6 +701,7 @@ async fn bring_back(
     group: bool,
     token: &str,
     wait: u64,
+    room: Option<Claim>,
 ) -> Result<ProjectImportReport, ApiError> {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
@@ -716,6 +735,7 @@ async fn bring_back(
         &q,
         (!group).then(|| id.to_string()),
         true,
+        room,
         work.path(),
         &bundle,
     )
@@ -738,6 +758,35 @@ async fn bring_back(
         )));
     }
     Ok(import)
+}
+
+/// Asks `to` whether `projects` more Projects and a bundle of `bytes` fit
+/// in its memory, so a move that can't finish never starts. Only a clear no
+/// (507) stops it: an older Quark has no such route, and one that can't be
+/// reached is reported by the move itself.
+async fn has_room(to: &str, token: &str, projects: u64, bytes: u64) -> Result<(), ApiError> {
+    let res = quark_client::http_builder()
+        .build()
+        .map_err(internal)?
+        .get(format!(
+            "{to}/v1/imports/room?projects={projects}&bytes={bytes}"
+        ))
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await;
+    match res {
+        Ok(r) if r.status() == StatusCode::INSUFFICIENT_STORAGE => {
+            let e: Option<ErrorBody> = r.json().await.ok();
+            Err(ApiError::new(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "low_memory",
+                e.map(|e| e.error.message)
+                    .unwrap_or_else(|| "Quark there does not have enough memory".into()),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Refuses a team, or a program office with teams still here: moved alone it

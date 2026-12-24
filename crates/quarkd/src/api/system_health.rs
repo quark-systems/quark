@@ -32,6 +32,7 @@ pub fn probe(state: &AppState, rt: &DaemonRuntime) -> Probe {
         harnesses: state.harnesses.clone(),
         home: state.layout.home.clone(),
         hosted: rt.hosted,
+        memory: rt.memory.clone(),
         github_connect_url: rt.github_connect_url.clone(),
     }
 }

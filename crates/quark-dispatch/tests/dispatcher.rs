@@ -182,6 +182,7 @@ struct Rig {
     hosts: Arc<MemoryHosts>,
     fake: FakeHosts,
     guard: Arc<Guard>,
+    hold: Option<quark_dispatch::Hold>,
     pool: Arc<Pool>,
 }
 
@@ -198,6 +199,7 @@ impl Rig {
             log,
             hosts,
             guard: Arc::default(),
+            hold: None,
             pool: Arc::default(),
         }
     }
@@ -229,6 +231,7 @@ impl Rig {
                 hosts: self.hosts.clone(),
                 spawner: Arc::new(self.fake.clone()),
                 guard: Some(self.guard.clone()),
+                hold: self.hold.clone(),
                 pool: Some(self.pool.clone()),
             },
             Settings {
@@ -569,6 +572,35 @@ async fn with_no_classifier_and_no_rules_the_default_applies() {
     let r = resolutions(&rig.log).pop().unwrap();
     assert_eq!(r.rule.as_deref(), Some("default"));
     assert_eq!(r.notes[0], quark_dispatch::ONLY_DEFAULT);
+}
+
+#[tokio::test]
+async fn low_memory_holds_new_work_until_there_is_room() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let full = Arc::new(AtomicBool::new(true));
+    let mut rig = Rig::new().await;
+    let asked = full.clone();
+    rig.hold = Some(Arc::new(move || {
+        asked.load(Ordering::SeqCst).then(|| "no memory".into())
+    }));
+    let d = rig
+        .dispatcher(answer("rule_1", 0.9), Duration::from_secs(600))
+        .await;
+    d.submit("p".into(), "t1".into(), request("one"))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        let t = d.tick().await.unwrap();
+        assert_eq!((t.spawned, t.held), (0, 1));
+    }
+    let held = rig.kinds().iter().filter(|k| *k == "dispatch.held").count();
+    assert_eq!(held, 1, "the same reason is recorded once");
+    assert_eq!(
+        d.pending().await.unwrap()[0].held.as_deref(),
+        Some("no memory")
+    );
+    full.store(false, Ordering::SeqCst);
+    assert_eq!(d.tick().await.unwrap().spawned, 1);
 }
 
 #[tokio::test]

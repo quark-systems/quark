@@ -86,6 +86,7 @@ On import (also in a preview):
 - The import goes on when the caller leaves. Asking again waits for the one still going on, then reports what it made; settings an earlier import did not get to are applied then, and a Project whose setup failed is set up again.
 - Decisions go in after the issues, because each gets an issue of its own. An issue import that conflicts with another writer of the same Beads database, such as the Project's coordinator, runs again by itself for a while before the Project is reported `pending`.
 - On a data plane any member may import (it creates a Project). A bundle whose Project is already there and owned by someone else is refused with 409.
+- A Quark Cluster refuses an import, and a new Project, that would take it past 90% of its memory: 507 `low_memory`, before the bundle is read (`crates/quarkd/src/memory_guard.rs`). It counts 1 GiB for each Project (`projects=N`, default 1) and five times the bundle's size, keeps that room while the import runs so two at once can't both take it, and counts again from the bundle's own list of Projects not here yet before making any. A split and a Move back are checked the same way. `GET /v1/imports/room?projects=N&bytes=B` asks first: 204 when it fits. `:move` asks before it exports and again before it sends.
 - No sign-in, key or token comes with a bundle. The person adds their own agents where the Project now runs.
 
 ### Moving a Project

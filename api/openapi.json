@@ -2716,6 +2716,17 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects the bundle holds, so one that would not fit in a\nQuark Cluster's memory is refused before it is sent; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "requestBody": {
@@ -2765,6 +2776,65 @@
           },
           "413": {
             "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/imports/room": {
+      "get": {
+        "tags": [
+          "imports"
+        ],
+        "summary": "Whether an import would fit.",
+        "description": "A move asks the target before it exports, and again before it sends the\nbundle. Only a Quark Cluster ever says no: its memory is limited.",
+        "operationId": "room",
+        "parameters": [
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects would come; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "bytes",
+            "in": "query",
+            "description": "The bundle's size in bytes, when known.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "It fits"
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {
@@ -3264,6 +3334,16 @@
           },
           "409": {
             "description": "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: a Quark Cluster without the memory for one more Project",
             "content": {
               "application/json": {
                 "schema": {
@@ -5553,6 +5633,17 @@
             "schema": {
               "type": "boolean"
             }
+          },
+          {
+            "name": "projects",
+            "in": "query",
+            "description": "How many Projects the bundle holds, so one that would not fit in a\nQuark Cluster's memory is refused before it is sent; default 1.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
           }
         ],
         "requestBody": {
@@ -5602,6 +5693,16 @@
           },
           "413": {
             "description": "Larger than 4 GiB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {
@@ -9668,6 +9769,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in the target's memory; nothing here changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -9790,6 +9901,16 @@
                 }
               }
             }
+          },
+          "507": {
+            "description": "`low_memory`: it would not fit in this Quark Cluster's memory",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
           }
         }
       }
@@ -9855,6 +9976,16 @@
           },
           "409": {
             "description": "The plan changed since `revision` or is applied, `split_blocked`, `moved` or `split_running`",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "507": {
+            "description": "`low_memory`: the teams would not fit in this Quark Cluster's memory",
             "content": {
               "application/json": {
                 "schema": {
