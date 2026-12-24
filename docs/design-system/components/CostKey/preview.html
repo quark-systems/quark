@@ -1,0 +1,12 @@
+<!-- @dsCard group="Agent work" height=70 subtitle="Always above the bars it explains" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>CostKey preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h(Q.CostKey, { kinds: [{ label: 'Output', value: '$3.10' }, { label: 'New input', value: '$0.60' }, { label: 'Cache writes', value: '$0' }, { label: 'Cache reads', value: '$2.30' }] }));
+</script>
+</body>
+</html>

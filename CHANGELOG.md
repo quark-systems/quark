@@ -20,6 +20,16 @@ page lists every merged pull request.
   crashing is given more time between tries, up to an hour, and shows in the instance alarms. Opening Quark tries at once.
 - A Quark Cluster watches its memory. System health warns at 80%. At 90%, new workers and new projects wait until there
   is room. A move or import that would not fit is refused before it starts, and the message says how much it needs.
+- The inbox shows everything waiting on you across every project, what is running, and what just failed or finished.
+  Decisions, prompts and memories are answered on their cards. The decision log moved to **Decisions**.
+- All projects opens with what happened while you were away: how much and when, what needs you, what failed and what
+  got done.
+- A message to a busy worker shows above its message box until the worker has it, with a way to take it back, and then
+  how far it got: sent, read, answered. ⌘↩ sends it without waiting.
+- Dispatch has a **Queue** tab: which tasks wait and why, who runs on which account, and how the line grew. Pause
+  dispatch for one project or all, and set how many workers a project runs at once.
+- A worker's **Cost** tab shows what each message cost, step by step to the total, by model and kind of token. Metrics
+  compares workers the same way.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).
@@ -47,6 +57,7 @@ page lists every merged pull request.
 
 - Moving a project with many decisions no longer stops on "serialization failure" while its issues are imported: the
   decisions follow the issues, and an import that meets another writer runs again (quark#614).
+- A message sent to a working coordinator no longer shows twice for a moment.
 - Quark Cloud's edge and gateway keep the desktop app's sign-in token out of their access logs. The app sends it in its
   live updates' address, and each token works for 15 minutes.
 - The app notices when its live updates have stopped without the connection closing, and catches up by itself. Before,

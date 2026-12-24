@@ -8,7 +8,7 @@ A person runs Quark on its own engine (`quarkd --engine native`): they create a 
 - `nat-coordinator`: the coordinator runs in its own terminal (role `coordinator`) and answers typed input; its MCP route (`.mcp.json` in the workspace, server `quark-coordinator`) lists `start_task`.
 - `nat-dispatch`: `start_task` starts a worker in an isolated worktree on branch `quark/<task id>`, and the board's Running column shows its card.
 - `nat-steer`: a message sent from the worker view reaches the worker.
-- `nat-decision`: the worker's question opens a decision; answering it from the decisions inbox reaches the worker, and the task runs again.
+- `nat-decision`: the worker's question opens a decision; answering it from the inbox reaches the worker, and the task runs again.
 - `nat-lifecycle`: cancel stops the task and its worker process; relaunch starts a new worker in the same worktree.
 
 ## How to get to it (user POV)
@@ -16,7 +16,7 @@ A person runs Quark on its own engine (`quarkd --engine native`): they create a 
 - Start quarkd with `--engine native` (self-hosting does this once switched on).
 - `New project` with a repo URL or path; the Project's `Work` tab (`#/p/<id>/work`) is its board.
 - Click a worker's card to open `#/t/<task>`, with `Message the worker`, `Cancel` and `Relaunch`.
-- `Decisions` in the sidebar (`#/inbox`) to answer.
+- `Inbox` in the sidebar (`#/inbox`) to answer, on the card.
 
 ## Driving it with quark-verify
 

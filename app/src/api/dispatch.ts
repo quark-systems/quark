@@ -92,7 +92,23 @@ export interface DispatchDefaults extends DispatchRulesDraft {
   projects: string[];
 }
 
+/** One project's hold on its own dispatch. */
+export interface ProjectQueue { project_id: string; paused: boolean; max_workers?: number | null }
+export interface DispatchQueue {
+  /** Paused for every project. */
+  paused: boolean;
+  /** Only projects whose controls were ever set. */
+  projects: ProjectQueue[];
+  /** The most tasks waiting in each step of the last 6 hours, oldest first. */
+  backlog: { at: string; waiting: number }[];
+}
+export interface QueueControls { paused: boolean; max_workers?: number | null }
+
 export const dispatchApi = {
+  dispatchQueue: (pid?: string) => req<DispatchQueue>("GET", `/v1/dispatch/queue${pid ? `?project_id=${enc(pid)}` : ""}`),
+  /** Pauses or resumes dispatch for one project, or for all of them without `pid`; running workers carry on. */
+  setDispatchQueue: (controls: QueueControls, pid?: string) =>
+    req<DispatchQueue>("PUT", pid ? `/v1/projects/${enc(pid)}/dispatch/queue` : "/v1/dispatch/queue", controls),
   /** What the Project's dispatch rules would do with a task description; with a `draft`, what those unsaved rules would do. 409 `dispatch_invalid` when `dispatch.yaml` does not compile. */
   testDispatch: (pid: string, description: string, draft?: DispatchRulesDraft) =>
     req<DispatchTest>("POST", `/v1/projects/${enc(pid)}/dispatch:test`, { description, ...(draft ? { draft } : {}) }),

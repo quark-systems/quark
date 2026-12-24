@@ -111,6 +111,16 @@ A **side chat** is a separate conversation with the coordinator about one thing:
 
 **Comment threads follow this design.** A comment thread on an artifact is a side chat anchored to the quoted words or a pinned element: the same `CitedAnswer` replies, `StatePill` states and `StepRow` trail. Unlike a side chat it acts: Quark answers every comment at once and makes the change as a new version that paints in place, so there is no brief and no recipient to choose. Threads sit in the artifact's margin (`CommentThread`, `ThreadCard`, `CommentPin`), level with their spots; see `components/CommentThread`.
 
+## Agent work
+
+What agents did, are doing and need, told the same way everywhere.
+
+- **Inbox.** Three `Lane`s: Needs you, Running, Failed and done. Every `LaneCard` can be settled in place. Only what waits on a person or went wrong is tinted.
+- **Recap.** What happened while you were away: a one-line count, an `EventSpark` of the time away, then the same lanes. It shows once, and only when something happened.
+- **Steering.** A message to a busy worker waits above its composer as a `QueuedNote` that says what it waits for, with Cancel to take it back. ⌘↩ sends without waiting. How far the last message came shows in one line, and opens to a `Trail` of `StepRow`s: sent, read, answered.
+- **Queue.** What waits for a worker and why, in words ("this Project already runs 3 of its 3 workers"). A `SlotTrack` per account shows who runs where, and an `EventSpark` shows how the line grew.
+- **Cost.** A waterfall of `CostBar`s under one `CostKey`: each step is what a message cost, and it starts where the last one ended. Cost is never green or red. An unpriced model says so; it is never shown as $0.
+
 ## Dispatch rules
 
 The **Dispatch** rules (project Settings › Dispatch and the app-wide Dispatch screen) are one list of rows, one per rule, then Default. A rule's row shows values, not controls: its name, its When clamped to 2 lines, how it picks (`SegmentedControl` In order / By quota), and its candidates. Editing happens one thing at a time.

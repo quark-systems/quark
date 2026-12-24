@@ -3,15 +3,17 @@
 // own, interventions, failovers, the quota of the accounts its tasks ran under, what the agents'
 // tokens cost and the coordinator's turns and tokens.
 import React, { useEffect, useState } from "react";
-import { api, CoordinatorMetrics, CoordinatorTurns, DayCount, NotAvailable, ProjectMetrics, SpendMetrics, TokenSpend } from "../../api";
+import { api, CoordinatorMetrics, CoordinatorTurns, DayCount, NotAvailable, ProjectMetrics, SpendMetrics, TaskSpend, TokenSpend } from "../../api";
 import { href } from "../../nav";
 import { useStore } from "../../store";
+import { BeadText } from "../../ui/BeadText";
 import { errText } from "../../util";
 import { Unavailable } from "../../components/Unavailable";
 import { ProjectHostSlice } from "../../components/hosts/ProjectHostSlice";
 import "./overview.css";
 import "./metrics.css";
-import { ProjectLabel } from "../../ui";
+import { tokens, usd } from "../../money";
+import { CostBar, CostKey, Fit, ProjectLabel } from "../../ui";
 
 const WINDOWS = [7, 30, 90] as const;
 
@@ -83,7 +85,7 @@ export function Metrics({ project: pid }: { project: string }) {
             <Throughput days={m.throughput.per_day} />
           </section>
 
-          {m.spend && hasSpend(m.spend) && <Spend s={m.spend} />}
+          {m.spend && hasSpend(m.spend) && <Spend s={m.spend} project={pid} />}
 
           <section className="met-section" data-testid="metrics-accounts">
             <h2>Accounts and quota</h2>
@@ -164,7 +166,7 @@ function total(s: SpendMetrics): TokenSpend {
 }
 
 /** Tokens and cost of worker and coordinator turns, and per model. */
-function Spend({ s }: { s: SpendMetrics }) {
+function Spend({ s, project }: { s: SpendMetrics; project: string }) {
   const all = total(s);
   const row = (name: string, t: TokenSpend, testId: string) => (
     <tr data-testid={testId}>
@@ -187,6 +189,7 @@ function Spend({ s }: { s: SpendMetrics }) {
           {row("Coordinator", s.coordinator, "metrics-spend-coordinator")}
         </tbody>
       </table>
+      {(s.by_task ?? []).length > 0 && <ByWorker tasks={s.by_task!} project={project} />}
       {s.by_model.length > 0 && (
         <table className="met-table" data-testid="metrics-spend-models">
           <thead><tr><th>Model</th><th>Input</th><th>Output</th><th>Cost</th></tr></thead>
@@ -199,21 +202,32 @@ function Spend({ s }: { s: SpendMetrics }) {
   );
 }
 
-/** US dollars: cents under $100, whole dollars above. */
-export function usd(n?: number | null): string {
-  if (n == null) return "–";
-  if (n > 0 && n < 0.01) return "<$0.01";
-  return n < 100 ? `$${n.toFixed(2)}` : `$${Math.round(n).toLocaleString("en-US")}`;
+/** The workers that spent the most, each bar starting where the one above it ended. */
+function ByWorker({ tasks, project }: { tasks: TaskSpend[]; project: string }) {
+  // Workers whose models have no known price are left to the tokens in the table above.
+  const priced = tasks.filter((t) => (t.spend.usd ?? 0) > 0);
+  if (!priced.length) return null;
+  const all = priced.reduce((n, t) => n + t.spend.usd!, 0);
+  let start = 0;
+  return (
+    <div className="flex w-full min-w-0 flex-col gap-2.5 font-sans text-control" data-testid="metrics-spend-workers-chart">
+      <CostKey kinds={[{ label: priced.length === 1 ? "The worker that cost anything" : `The ${priced.length} workers that cost the most`, value: usd(all) }]} />
+      {priced.map((t) => {
+        const from = start;
+        start += t.spend.usd!;
+        return (
+          <div key={t.task_id} className="flex min-w-0 flex-col gap-1">
+            <a href={href({ name: "task", id: t.task_id })} className="flex min-w-0 text-fg no-underline hover:underline"><Fit><BeadText text={t.title} project={project} /></Fit></a>
+            <CostBar max={all} start={from} value={usd(t.spend.usd)} label={`${t.title}, ${usd(t.spend.usd)}`}
+              segments={[{ kind: 0, value: t.spend.usd!, label: `${plural(t.spend.turns, "turn")}, ${tokens(t.spend.input_tokens + t.spend.output_tokens)} tokens` }]} />
+          </div>
+        );
+      })}
+    </div>
+  );
 }
 
 function num(n?: number | null) { return n == null ? "–" : n.toFixed(1); }
-
-export function tokens(n?: number | null): string {
-  if (n == null) return "–";
-  if (n < 1000) return String(Math.round(n));
-  if (n < 1_000_000) return `${(n / 1000).toFixed(n < 10_000 ? 1 : 0)}k`;
-  return `${(n / 1_000_000).toFixed(1)}M`;
-}
 
 function Tile({ label, value, sub, testId }: { label: string; value: string; sub: string; testId: string }) {
   return (

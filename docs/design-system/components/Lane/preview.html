@@ -1,0 +1,15 @@
+<!-- @dsCard group="Agent work" height=260 subtitle="One state per column" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Lane preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '14px', alignItems: 'start' } },
+    h(Q.Lane, { state: 'needs', title: 'Needs you', count: 1 }, h(Q.LaneCard, { state: 'needs', kind: 'Prompt', when: '4m ago', title: 'Allow db:reset on the test database?', detail: 'seed-big-carts · read off its screen', actions: [h(Q.Button, { key: 'a', variant: 'primary' }, 'Allow'), h(Q.Button, { key: 'd' }, 'Decline')] })),
+    h(Q.Lane, { state: 'busy', title: 'Running', count: 1 }, h(Q.LaneCard, { state: 'busy', kind: 'Running', when: '12m', title: 'Batch cart price lookups', detail: 'Claude Code · running the tests' })),
+    h(Q.Lane, { state: 'done', title: 'Failed and done', count: 0, empty: 'Nothing has finished today.' })));
+</script>
+</body>
+</html>

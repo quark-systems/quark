@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"},{"name":"StatTile"},{"name":"Meter"},{"name":"Menu"},{"name":"ScopeMark"},{"name":"ScopeStrip"},{"name":"AlarmRow"},{"name":"StackBar"},{"name":"GroupChip"},{"name":"NodeCard"},{"name":"TreeCell"},{"name":"LineChart"},{"name":"HostColumn"},{"name":"WorkerChip"},{"name":"MapLinks"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"},{"name":"StatTile"},{"name":"Meter"},{"name":"Menu"},{"name":"ScopeMark"},{"name":"ScopeStrip"},{"name":"AlarmRow"},{"name":"StackBar"},{"name":"GroupChip"},{"name":"NodeCard"},{"name":"TreeCell"},{"name":"LineChart"},{"name":"HostColumn"},{"name":"WorkerChip"},{"name":"MapLinks"},{"name":"Lane"},{"name":"LaneCard"},{"name":"EventSpark"},{"name":"CostBar"},{"name":"CostKey"},{"name":"SlotTrack"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -569,6 +569,7 @@
     collapse: 'M13.5 2.5 9.5 6.5M9.5 3v3.5H13M2.5 13.5l4-4M6.5 13V9.5H3',
     compare: 'M5 2.5v11M11 2.5v11M2.5 5H5M11 11h2.5M2.5 8H5M11 8h2.5',
     comment: 'M2.5 3h11v7.5H7L4 13v-2.5H2.5z',
+    inbox: 'M2.5 9.5 4.25 3h7.5l1.75 6.5V13h-11zM2.5 9.5h3.25l1 1.75h2.5l1-1.75h3.25',
     'side-chat': 'M1.75 2.5h8.5v6H6L3.5 10.5v-2H1.75zM12.25 5.5h2v6H12.5v2l-2.5-2H7',
     restore: 'M2.75 3v3.25H6M3.2 6A5.25 5.25 0 1 1 3 9.5',
     reveal: 'M1.75 4.25h4.5l1.25 1.5h6.75v7.5H1.75zM1.75 4.25v-1.5h4',
@@ -1359,6 +1360,74 @@
       }));
   }
 
+  // Agent work at a glance: Lane, LaneCard, EventSpark, CostBar, CostKey and SlotTrack. The inbox, the
+  // recap, the dispatch queue and the cost waterfall are built from these. Mirrors the app's ui/ parts.
+  function Lane(p) {
+    var none = window.React.Children.toArray(p.children).length === 0;
+    return h('section', { className: cx('qs-lane', p.framed !== false && 'qs-lane-framed', p.className), 'aria-label': p.title },
+      h('h2', { className: 'qs-lane-head' }, h(StateShape, { state: p.state }), h('span', { className: 'qs-lane-title' }, p.title),
+        p.count !== undefined ? h('span', { className: 'qs-lane-count' }, p.count) : null),
+      none ? h('p', { className: 'qs-lane-empty' }, p.empty || 'Nothing here.') : p.children);
+  }
+  function LaneCard(p) {
+    var title = h('span', { className: 'qs-lanecard-title' }, p.title);
+    return h('article', { className: cx('qs-lanecard', 'qs-lanecard-' + p.state, p.className) },
+      h('div', { className: 'qs-lanecard-meta' },
+        h('span', { className: 'qs-lanecard-kind' }, p.kind),
+        p.project ? h('span', { className: 'qs-lanecard-project' }, p.project) : null,
+        p.when ? h('span', { className: 'qs-lanecard-when' }, p.when) : null,
+        h('span', { className: 'qs-sr' }, STATE_WORD[p.state])),
+      p.href ? h('a', { className: 'qs-lanecard-link', href: p.href }, title) : title,
+      p.detail ? h('span', { className: 'qs-lanecard-detail' }, p.detail) : null,
+      p.children,
+      p.actions ? h('div', { className: 'qs-lanecard-actions' }, p.actions) : null,
+      p.error ? h('p', { role: 'alert', className: 'qs-lanecard-error' }, p.error) : null);
+  }
+
+  function EventSpark(p) {
+    var bars = p.bars || [], t = p.threshold;
+    var max = bars.reduce(function (m, b) { return Math.max(m, b.n); }, Math.max(1, t ? t.at : 0));
+    return h('figure', { className: cx('qs-spark', p.className) },
+      h('div', { className: 'qs-spark-plot', role: 'img', 'aria-label': p.label, style: { height: p.height || 48 } },
+        t ? h('span', { className: 'qs-spark-line', 'aria-hidden': 'true', title: t.label, style: { bottom: (t.at / max) * 100 + '%' } }) : null,
+        bars.map(function (b, i) {
+          return h('span', { key: i, className: 'qs-spark-slot', title: b.label },
+            h('i', { className: b.state ? 'qs-spark-' + b.state : b.n ? 'qs-spark-some' : undefined, style: { height: b.n ? Math.max(12, (b.n / max) * 100) + '%' : 2 } }));
+        })),
+      p.from || p.to || t ? h('figcaption', { className: 'qs-spark-ends' }, h('span', null, p.from), t ? h('span', { className: 'qs-spark-note' }, t.label) : null, h('span', null, p.to)) : null);
+  }
+
+  // Kinds take these in order, so a kind has one color in every bar beside its CostKey.
+  var COST_FILL = ['var(--busy)', 'var(--agent)', 'color-mix(in srgb, var(--busy) 45%, transparent)', 'var(--ink-4)', 'var(--ink-3)'];
+  function CostBar(p) {
+    var segs = (p.segments || []).filter(function (s) { return s.value > 0; });
+    var total = segs.reduce(function (n, s) { return n + s.value; }, 0);
+    function at(n) { return p.max > 0 ? Math.min(100, Math.max(0, (n / p.max) * 100)) : 0; }
+    return h('div', { className: cx('qs-cost', p.className) },
+      h('div', { className: 'qs-cost-track', role: 'img', 'aria-label': p.label },
+        h('div', { className: 'qs-cost-bar', style: { left: 'min(' + at(p.start || 0) + '%, calc(100% - 3px))', width: at(total) + '%' } },
+          segs.map(function (s) { return h('span', { key: s.kind, title: s.label, style: { width: (s.value / total) * 100 + '%', background: COST_FILL[s.kind % COST_FILL.length] } }); }))),
+      h('span', { className: 'qs-cost-value' }, p.value));
+  }
+  function CostKey(p) {
+    return h('ul', { className: cx('qs-costkey', p.className) }, (p.kinds || []).map(function (k, i) {
+      return h('li', { key: k.label }, h('i', { 'aria-hidden': 'true', style: { background: COST_FILL[i % COST_FILL.length] } }), k.label,
+        k.value !== undefined ? h('span', { className: 'qs-costkey-value' }, k.value) : null);
+    }));
+  }
+
+  function SlotTrack(p) {
+    var free = [];
+    for (var i = 0; i < (p.free || 0); i++) free.push(h('i', { key: 'free-' + i, 'aria-hidden': 'true', className: 'qs-slot qs-slot-free' }));
+    return h('div', { className: cx('qs-slots', p.held && 'qs-slots-held', p.className), role: 'group', 'aria-label': p.label },
+      h('span', { className: 'qs-slots-label' }, p.mark || null, h('span', null, p.label)),
+      h('span', { className: 'qs-slots-cells' }, (p.slots || []).map(function (s, n) {
+        var o = { key: n, title: s.label, 'aria-label': s.label, className: 'qs-slot qs-slot-' + s.state };
+        return s.href ? h('a', Object.assign(o, { href: s.href })) : h('span', Object.assign(o, { role: 'img' }));
+      }), free),
+      p.note ? h('span', { className: 'qs-slots-note' }, p.note) : null);
+  }
+
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
     OptionCard: OptionCard, FieldList: FieldList, AgentCallout: AgentCallout, EvidenceList: EvidenceList,
@@ -1374,6 +1443,7 @@
     QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES,
     StatTile: StatTile, Meter: Meter, meterLevel: meterLevel, Menu: Menu, ScopeMark: ScopeMark, ScopeStrip: ScopeStrip, PersonMark: PersonMark, AlarmRow: AlarmRow,
     StackBar: StackBar, GroupChip: GroupChip, GROUP_FILL: GROUP_FILL, NodeCard: NodeCard, TreeCell: TreeCell, LineChart: LineChart,
-    HostColumn: HostColumn, WorkerChip: WorkerChip, MapLinks: MapLinks, mapWidth: mapWidth, mapHeight: mapHeight
+    HostColumn: HostColumn, WorkerChip: WorkerChip, MapLinks: MapLinks, mapWidth: mapWidth, mapHeight: mapHeight,
+    Lane: Lane, LaneCard: LaneCard, EventSpark: EventSpark, CostBar: CostBar, CostKey: CostKey, COST_FILL: COST_FILL, SlotTrack: SlotTrack
   });
 })();

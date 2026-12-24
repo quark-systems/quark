@@ -399,12 +399,32 @@ async fn starts_tasks_through_native_dispatch() {
     assert_eq!(r.status, DispatchStatus::NotConsulted);
     assert!(engine.choose_profile(&ws, "nope", &pick).await.is_err());
 
+    // Paused, a free host takes nothing, and the waiting tasks say why.
+    use quark_systems::QueueControls;
+    let paused = QueueControls {
+        paused: true,
+        max_workers: None,
+    };
+    assert!(engine.set_queue(None, paused).await.unwrap());
+    let q = engine.queue(Some("p")).await.unwrap().unwrap();
+    assert!(q.paused && q.projects.is_empty());
+    assert_eq!((q.backlog.len(), q.backlog[71].waiting), (72, 2));
+
     // When the first task ends, the oldest waiting one takes the host.
     engine
         .control(&ws, "fix-the-parser", &TaskControl::Cancel)
         .await
         .unwrap();
     dispatch.place().await.unwrap();
+    assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_none());
+    let snap = engine.snapshot(&ws).await.unwrap();
+    let waits = snap.tasks.iter().find(|t| t.id == "fix-the-parser-2");
+    assert_eq!(
+        waits.unwrap().state_note.as_deref(),
+        Some("Dispatch is paused")
+    );
+    let resumed = QueueControls::default();
+    assert!(engine.set_queue(None, resumed).await.unwrap());
     assert!(sup.task(&"p".into(), &"fix-the-parser-2".into()).is_some());
     assert!(sup.task(&"p".into(), &"write-docs".into()).is_none());
     assert!(engine

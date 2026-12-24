@@ -379,6 +379,42 @@ function verificationOf(proj) {
   }
   return verification.get(proj.id);
 }
+// Messages sent to each task's worker (GET /v1/tasks/{id}/messages), oldest first.
+const taskMessages = new Map();
+const messagesOf = (id) => { if (!taskMessages.has(id)) taskMessages.set(id, []); return taskMessages.get(id); };
+const heldBack = (task) => !!task.parked_at || task.state === "queued"
+  || [...decisions.values()].some((d) => d.task_id === task.id && d.state === "open" && /\n\s*1\. /.test(d.question));
+
+// GET /v1/tasks/{id}/cost: turns priced at list price, as quarkd's task_cost.rs folds them.
+const PRICE = { "claude-opus-5-5": [4, 20, 5, 0.2], "claude-sonnet-5-5": [2, 10, 2.5, 0.2] };
+function modelCost(model, calls, fresh, cache_write, cache_read, output) {
+  const [i, o, w, r] = PRICE[model], part = (tokens, per) => ({ tokens, usd: (tokens * per) / 1e6 });
+  const m = { model, calls, fresh: part(fresh, i), cache_write: part(cache_write, w), cache_read: part(cache_read, r), output: part(output, o) };
+  return { ...m, usd: m.fresh.usd + m.cache_write.usd + m.cache_read.usd + m.output.usd };
+}
+function costOf(task) {
+  if (task.state === "queued") return { steps: [] };
+  const said = task.id.startsWith("lt-") || task.project_id === "longtext" ? LONG_SENTENCE : "Use the new parser and keep the old one behind a flag";
+  const step = (n, trigger, text, ...models) => ({ id: `turn-${n}`, at: minutesAgo(90 - n * 20), trigger, text, models });
+  return { steps: [
+    step(1, "brief", null, modelCost("claude-opus-5-5", 41, 48_000, 210_000, 3_900_000, 62_000)),
+    step(2, "message", said, modelCost("claude-opus-5-5", 18, 9_000, 64_000, 2_100_000, 21_000), modelCost("claude-sonnet-5-5", 6, 30_000, 20_000, 240_000, 9_000)),
+    step(3, "other", null, modelCost("claude-opus-5-5", 4, 2_000, 11_000, 410_000, 3_000)),
+  ] };
+}
+
+// Dispatch holds and the backlog (GET/PUT /v1/dispatch/queue).
+const queueControls = new Map(); // project id, or "" for every project
+function queueOf(pid) {
+  const waiting = [...tasks.values()].filter((t) => t.state === "queued" && !t.cleared_at && (!pid || t.project_id === pid)).length;
+  const shape = [0, 0, 1, 2, 2, 4, 3, 2, 1, 1, 0, 0, 0, 1, 3, 5, 4, 3, 2, 2, 1, 1];
+  return {
+    paused: !!queueControls.get("")?.paused,
+    projects: [...queueControls].filter(([id]) => id && (!pid || id === pid)).map(([project_id, c]) => ({ project_id, ...c })),
+    backlog: Array.from({ length: 72 }, (_, i) => ({ at: minutesAgo((72 - i) * 5), waiting: i === 71 ? waiting : shape[i % shape.length] })),
+  };
+}
+
 // GET /v1/projects/{id}/metrics: the dashboard's Metrics tab. The mock derives a plausible history
 // from the Project's tasks: each finished task lands on a day of the window by its index.
 function metricsOf(proj, days) {
@@ -422,6 +458,10 @@ function metricsOf(proj, days) {
         { model: "claude-sonnet-5-5", input_tokens: 3_300_000, output_tokens: 120_000, usd: 3.82 },
         { model: "gpt-5-codex", input_tokens: 1_840_000, output_tokens: 26_000, usd: 2.31 },
       ],
+      by_task: mine.filter((t) => t.state !== "queued").slice(0, 6).map((t, n) => {
+        const usd = [6.4, 4.1, 3.2, 2.3, 1.5, 0.9][n];
+        return { task_id: t.id, title: t.title, spend: { turns: 12 - n, input_tokens: usd * 500_000, output_tokens: usd * 17_000, cache_read_tokens: usd * 440_000, usd, unpriced_tokens: 0 } };
+      }),
       done_tasks: done, usd_per_done_task: done ? 4.75 : null,
     },
     unavailable: [],
@@ -1169,7 +1209,7 @@ function seed() {
   const a = T(quark, "Event stream: resync slow clients from the store", "running", { diff: DIFFS[0], harness: "claude-code", model: "claude-sonnet-5-5", branch: "claude/event-stream-resync", updated_at: minutesAgo(1) });
   const b = T(quark, "Terminal sessions over tmux control mode", "running", { diff: DIFFS[1], harness: "codex", model: "gpt-5-codex", branch: "codex/tmux-control-mode", updated_at: minutesAgo(4) });
   T(quark, "Decision records carry who answered", "needs_decision", { diff: DIFFS[2], harness: "cursor", state_note: "Asked: keep answer history per decision?", updated_at: minutesAgo(12) });
-  T(quark, "Harness registry trait", "queued", { updated_at: minutesAgo(20) });
+  T(quark, "Harness registry trait", "queued", { state_note: "host mac is full (4 of 4 workers)", updated_at: minutesAgo(20) });
   T(quark, "OpenAPI check in CI", "in_review", { harness: "gemini", pull_request_url: "https://github.com/quark-systems/quark/pull/2", updated_at: minutesAgo(40) });
   T(quark, "Daemon skeleton", "done", { updated_at: minutesAgo(300) });
   T(site, "Pricing page on the new grid", "running", { diff: DIFFS[3], harness: "codex", updated_at: minutesAgo(8) });
@@ -1558,7 +1598,7 @@ function seedLongText() {
   T(long("Investigate the 401 responses"), "needs_decision", { state_note: long("Asked") + " " + LONG_URL, updated_at: minutesAgo(5) });
   T(long("Roll out to dev"), "in_review", { pull_request_url: "https://github.com/acme/prism-deploy/pull/190", updated_at: minutesAgo(9) });
   T(long("Old attempt"), "failed", { state_note: "Build failed: " + LONG_PATH, updated_at: minutesAgo(30) });
-  T(LONG_PATH, "queued", { updated_at: minutesAgo(40) });
+  T(LONG_PATH, "queued", { state_note: "waiting for its agent to be chosen: " + LONG_SENTENCE + " " + LONG_URL, updated_at: minutesAgo(40) });
   recordDispatch(t1, "coordinator", { silent: true, ts: minutesAgo(3) });
   transcript(t1, "user", long("Task contract") + " " + LONG_URL, { ts: minutesAgo(3) });
   transcript(t1, "assistant", `Read \`${LONG_PATH}\` and ${LONG_URL}; ${LONG_SENTENCE}.`, { ts: minutesAgo(2) });
@@ -2269,6 +2309,16 @@ const server = http.createServer(async (req, res) => {
       harnessDefaults = next.sort((x, y) => x.harness.localeCompare(y.harness));
       return send(res, 200, { defaults: harnessDefaults });
     }
+  }
+  if (url.pathname === "/v1/dispatch/queue" && req.method === "GET") return send(res, 200, queueOf(url.searchParams.get("project_id")));
+  if ((r = m(/^\/v1\/(?:projects\/([^/]+)\/)?dispatch\/queue$/)) && req.method === "PUT") {
+    const pid = r[1] ? decodeURIComponent(r[1]) : "";
+    if (pid && !projects.has(pid)) return notFound(res);
+    const b = (await readJson(req)) ?? {};
+    if (b.max_workers === 0) return invalid(res, "workers at once must be at least 1; pause dispatch to start none");
+    if (!pid && b.max_workers != null) return invalid(res, "max_workers is set per Project");
+    queueControls.set(pid, { paused: !!b.paused, max_workers: b.max_workers ?? null });
+    return send(res, 200, queueOf(pid || null));
   }
   if (url.pathname === "/v1/dispatch/defaults") {
     if (req.method === "GET") return send(res, 200, defaultsBody());
@@ -3264,10 +3314,28 @@ const server = http.createServer(async (req, res) => {
       const text = b?.text?.trim();
       if (!text) return invalid(res, "text is required");
       if (/^(--|\/|\$)/.test(text)) return invalid(res, "messages cannot start with --, / or $");
+      const sent = { id: nextId("msg"), text, status: "queued", sent_at: now(), delivered_at: null, read_at: null, answered_at: null };
+      messagesOf(task.id).push(sent);
+      // A prompt on the worker's screen, or a parked worker, holds messages back until it is gone.
+      if (heldBack(task)) return send(res, 204);
+      Object.assign(sent, { status: "delivered", delivered_at: now() });
       transcript(task, "user", text);
-      setTimeout(() => transcript(task, "assistant", `Noted: "${text}". Adjusting the plan.`), QUIET ? 50 : 600);
+      setTimeout(() => {
+        Object.assign(sent, { status: "answered", read_at: now(), answered_at: now() });
+        transcript(task, "assistant", `Noted: "${text}". Adjusting the plan.`);
+      }, QUIET ? 50 : 600);
       return send(res, 204);
     }
+    if (rest === "/messages" && req.method === "GET") return send(res, 200, messagesOf(task.id));
+    const oneMessage = rest.match(/^\/messages\/([^/]+)$/);
+    if (oneMessage && req.method === "DELETE") {
+      const list = messagesOf(task.id), i = list.findIndex((x) => x.id === oneMessage[1]);
+      if (i < 0) return notFound(res);
+      if (list[i].status !== "queued") return invalid(res, "the worker already has it");
+      list.splice(i, 1);
+      return send(res, 204);
+    }
+    if (rest === "/cost" && req.method === "GET") return send(res, 200, costOf(task));
     if (rest === ":cancel" && req.method === "POST") {
       if (ended(task)) return send(res, 409, { error: { code: "conflict", message: "task already finished" } });
       setState(task, "cancelled", "Cancelled from the app");

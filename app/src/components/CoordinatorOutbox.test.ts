@@ -23,6 +23,8 @@ describe("waitingMessages", () => {
     const local = [{ key: 1, text: "fix the\nparser", sending: true, confirmed: false, after: 0 }];
     expect(waitingMessages(outbox, [], local)).toEqual([]);
     expect(waitingMessages(outbox, [], [{ ...local[0], sending: false }]).map((m) => m.id)).toEqual(["s"]);
+    // The daemon may have queued it before it answers the send.
+    expect(waitingMessages({ s: msg("s", "queued", "fix the parser") }, [], local)).toEqual([]);
   });
 
   it("leaves a command's note to its card", () => {

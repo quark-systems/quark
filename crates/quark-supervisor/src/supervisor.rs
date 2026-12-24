@@ -47,6 +47,9 @@ const MEMORY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The worker signal an agent's start-up hook sends once its input is live.
 const READY: &str = "ready";
+/// How a message that answers a worker's question starts, up to the
+/// question's key.
+const ANSWER_PREFIX: &str = "Answer to [";
 
 fn is_signal(m: &quark_core::WorkerMessage, name: &str) -> bool {
     matches!(m, quark_core::WorkerMessage::Signal { signal } if signal == name)
@@ -1233,6 +1236,36 @@ impl Supervisor {
         Ok(id)
     }
 
+    /// Take back the message `id` while no worker has received it. One the
+    /// worker already has is refused, and so is the answer to a question:
+    /// the question is closed, so its worker must hear the answer.
+    pub async fn withdraw(&self, project: &ProjectId, task: &TaskId, id: &str) -> Result<()> {
+        let key = (project.clone(), task.clone());
+        let _guard = self.lock(&key).await;
+        self.refresh().await?;
+        let w = self.worker(project, task)?;
+        let steer = w
+            .steers
+            .iter()
+            .find(|s| s.id == id)
+            .ok_or_else(|| CoreError::NotFound(format!("message {id}")))?;
+        if steer.delivered_to.is_some() {
+            return Err(CoreError::Refused("the worker already has it".into()));
+        }
+        if steer.text.starts_with(ANSWER_PREFIX) {
+            return Err(CoreError::Refused(
+                "it answers a question that is now closed".into(),
+            ));
+        }
+        self.record(
+            project,
+            task,
+            SupervisorEvent::Withdrawn { id: id.to_string() },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Stop the worker's current turn and send `text` as its next prompt.
     ///
     /// A harness hands a message typed while it works to the agent only at
@@ -1315,7 +1348,7 @@ impl Supervisor {
         for e in events {
             self.transition(project, task, e).await?;
         }
-        self.steer(project, task, &format!("Answer to [{key}]: {answer}"))
+        self.steer(project, task, &format!("{ANSWER_PREFIX}{key}]: {answer}"))
             .await
     }
 

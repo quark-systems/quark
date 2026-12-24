@@ -39,9 +39,9 @@ use quark_core::{
 };
 use quark_dispatch::events::PREFIX;
 use quark_dispatch::{
-    Accounts, Choice, Classifier, Configs, DispatchConfig, DispatchEvent, Dispatcher, LocalSpawner,
-    NoAccounts, Parts, Pending, PoolAccount, Profile, ProviderFamilies, QuotaSource, Request,
-    Resolution, Settings, Spawner, Stage, Status,
+    Accounts, Choice, Classifier, Configs, Controls, DispatchConfig, DispatchEvent, Dispatcher,
+    LocalSpawner, NoAccounts, Parts, Pending, PoolAccount, Profile, ProviderFamilies, QuotaSource,
+    Request, Resolution, Settings, Spawner, Stage, Status,
 };
 use quark_supervisor::{SpawnRequest, Supervisor};
 use quark_systems::{
@@ -91,6 +91,10 @@ const MAX_SLUG: usize = 40;
 /// Most `-<n>` suffixes tried for a free task id.
 const MAX_SUFFIX: usize = 100;
 const REPLAY_BATCH: usize = 512;
+
+/// The queue's backlog: the last 6 hours in steps of 5 minutes.
+const BACKLOG_STEP: Duration = Duration::from_secs(5 * 60);
+const BACKLOG_STEPS: u32 = 72;
 
 type Key = (ProjectId, TaskId);
 
@@ -239,6 +243,59 @@ impl NativeDispatch {
     /// timer.
     pub async fn place(&self) -> Result<(), EngineError> {
         self.dispatcher.tick().await.map(drop).map_err(engine_error)
+    }
+
+    /// What holds dispatch back, and the backlog over the last 6 hours.
+    pub async fn queue(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<quark_systems::DispatchQueue, EngineError> {
+        let project = project_id.map(ProjectId::from);
+        let q = self
+            .dispatcher
+            .queue(project.as_ref(), BACKLOG_STEP, BACKLOG_STEPS)
+            .await
+            .map_err(engine_error)?;
+        let rfc3339 = time::format_description::well_known::Rfc3339;
+        Ok(quark_systems::DispatchQueue {
+            paused: q.paused,
+            projects: q
+                .projects
+                .into_iter()
+                .map(|(p, c)| quark_systems::ProjectQueue {
+                    project_id: p.to_string(),
+                    paused: c.paused,
+                    max_workers: c.max_workers,
+                })
+                .collect(),
+            backlog: q
+                .backlog
+                .into_iter()
+                .map(|(at, waiting)| quark_systems::BacklogPoint {
+                    at: at.format(&rfc3339).unwrap_or_default(),
+                    waiting,
+                })
+                .collect(),
+        })
+    }
+
+    /// Set what holds dispatch back for one Project, or for all of them,
+    /// and place what may start now.
+    pub async fn set_queue(
+        &self,
+        project_id: Option<&str>,
+        controls: quark_systems::QueueControls,
+    ) -> Result<(), EngineError> {
+        let project = project_id.map_or_else(ProjectId::engine, ProjectId::from);
+        let controls = Controls {
+            paused: controls.paused,
+            max_workers: controls.max_workers,
+        };
+        self.dispatcher
+            .set_controls(&project, controls)
+            .await
+            .map_err(engine_error)?;
+        self.place().await
     }
 
     /// Create the task, resolve its agent, and start it if a host has room.

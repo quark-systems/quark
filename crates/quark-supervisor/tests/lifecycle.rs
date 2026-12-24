@@ -1357,6 +1357,11 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
         sup.task(&p, &t).unwrap().1.steers[0].status(),
         SteerStatus::Queued
     );
+    // One still waiting can be taken back; the worker never gets it.
+    let second = sup.steer(&p, &t, "never mind").await.unwrap();
+    sup.withdraw(&p, &t, &second).await.unwrap();
+    assert_eq!(sup.task(&p, &t).unwrap().1.steers.len(), 1);
+    assert!(sup.withdraw(&p, &t, &second).await.is_err());
 
     // An answer that names no choice is refused; one that does is pressed.
     assert!(sup.answer(&p, &t, &key, "maybe").await.is_err());
@@ -1388,6 +1393,11 @@ async fn a_permission_prompt_on_screen_is_asked_and_answered_there() {
         record.state == TaskState::Running && w.steers[0].status() != SteerStatus::Queued
     })
     .await;
+    let first = sup.task(&p, &t).unwrap().1.steers[0].id.clone();
+    assert!(sup.withdraw(&p, &t, &first).await.is_err());
+    assert!(!received(&env, "t1", &g.id)
+        .iter()
+        .any(|l| l == "never mind"));
 }
 
 #[tokio::test]

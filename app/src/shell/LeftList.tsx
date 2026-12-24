@@ -14,6 +14,7 @@ import { RemoveCollection } from "./RemoveCollection";
 import { CollectionSection, collectionSections, dropped, moved, movedAmong } from "./collections";
 import { useGroupByCollection } from "./grouping";
 import { NextAttention } from "./NextAttention";
+import { useInbox } from "../components/inbox/AgentInbox";
 import "./shell.css";
 import { BeadText } from "../ui/BeadText";
 import { ConnectionSwitcher } from "./ConnectionSwitcher";
@@ -35,6 +36,7 @@ export function LeftList({ mod }: { mod: string }) {
   const caps = useCapabilities();
   // Nothing answered yet, or this connection is down: having no projects to list is not having none.
   const loaded = useStore((s) => !!s.health);
+  const waiting = useInbox().filter((i) => i.lane === "needs").length;
   const down = useDown();
   const byCollection = useGroupByCollection();
   const grouped = byCollection && collections.length > 0;
@@ -64,10 +66,12 @@ export function LeftList({ mod }: { mod: string }) {
       {canSwitch() && <ConnectionSwitcher mod={mod} />}
       {!down && <NextAttention mod={mod} />}
       <div className="ll-top">
-        <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || (route.name === "inbox" && !route.id)} title="All projects"
+        <Row href={href({ name: "projects" })} current={route.name === "projects" || route.name === "prs" || route.name === "decisionlog"} title="All projects"
           trail={openPrs ? <span className="ll-trail" data-testid="ll-open-prs">{openPrs} PR{openPrs === 1 ? "" : "s"}</span> : undefined}
           lead={<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5" /><rect x="14" y="3" width="7" height="7" rx="1.5" /><rect x="3" y="14" width="7" height="7" rx="1.5" /><rect x="14" y="14" width="7" height="7" rx="1.5" /></svg>} />
-      <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
+        <Row href={href({ name: "inbox" })} current={route.name === "inbox" && !route.id} title="Inbox" testid="ll-inbox"
+          trail={<CountBadge n={waiting} tone="needs-you" label={`${waiting} need you`} />} lead={<Icon name="inbox" />} />
+        <Row href={href({ name: "libraries" })} current={route.name === "libraries"} title="Library" testid="nav-libraries"
           lead={<Icon name="library" />} />
       </div>
       <div className="ll-projects">

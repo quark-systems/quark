@@ -37,6 +37,46 @@ pub struct DispatchRecord {
     pub recorded_at: String,
 }
 
+/// What holds dispatch back, and how many tasks waited for a worker lately.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DispatchQueue {
+    /// Dispatch is paused for every Project.
+    pub paused: bool,
+    /// Every Project with controls of its own.
+    pub projects: Vec<ProjectQueue>,
+    /// The most tasks waiting for a worker in each step of the last 6
+    /// hours, oldest first.
+    pub backlog: Vec<BacklogPoint>,
+}
+
+/// One Project's dispatch controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct ProjectQueue {
+    pub project_id: String,
+    pub paused: bool,
+    /// The most workers it runs at once; absent leaves it to the hosts.
+    pub max_workers: Option<u32>,
+}
+
+/// How many tasks waited for a worker during one step of time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct BacklogPoint {
+    /// The step's start (RFC 3339 UTC).
+    pub at: String,
+    pub waiting: u32,
+}
+
+/// Hold dispatch back, or let it go on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QueueControls {
+    /// No new worker starts while this is on; running workers carry on.
+    pub paused: bool,
+    /// The most workers the Project runs at once, at least 1; absent
+    /// leaves it to the hosts. Not allowed for every Project together.
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DispatchTrigger {

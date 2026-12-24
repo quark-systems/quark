@@ -7,17 +7,14 @@ import { useStore } from "../store";
 import { ago } from "../util";
 import { SectionLabel, StatusDot } from "../ui";
 import { lastSeen, summarize } from "../screens/dashboard/summary";
-import { useAttention } from "./NextAttention";
+import { InboxLanes, useInbox } from "../components/inbox/AgentInbox";
 import { CommandButton } from "../components/CoordinatorCommand";
-import { BeadText } from "../ui/BeadText";
 import { ActivityFeed } from "./ActivityFeed";
 
-const KIND = { decision: "decision", pr: "check failed", worker: "worker stuck" } as const;
-
-/** What needs you in this project: open decisions, failed checks, stuck workers. */
+/** What needs you in this project: open decisions, prompts, memories, failed checks, stuck and failed workers. */
 export function useNeedsYou(pid: string) {
-  const queue = useAttention();
-  return useMemo(() => queue.filter((i) => i.projectId === pid), [queue, pid]);
+  const items = useInbox(pid);
+  return useMemo(() => items.filter((i) => i.lane === "needs" || i.lane === "failed"), [items]);
 }
 
 /** This project's open and draft PRs, newest first. */
@@ -32,14 +29,7 @@ export function NeedsYouPanel({ project: pid }: { project: string }) {
   const mine = useNeedsYou(pid);
   return (
     <div className="since" data-testid="panel-needs">
-      <section>
-        {mine.length ? mine.map((i) => (
-          <a key={i.key} className="since-item needs" href={href(i.route)} data-testid="since-needs">
-            <StatusDot tone={i.kind === "decision" ? "needs-you" : "failed"} />
-            <span className="since-title"><BeadText text={i.title} project={i.projectId} /></span><span className="since-kind">{KIND[i.kind]}</span>
-          </a>
-        )) : <p className="since-none">Nothing needs you here.</p>}
-      </section>
+      <InboxLanes items={mine} layout="list" only="needs-you" />
     </div>
   );
 }

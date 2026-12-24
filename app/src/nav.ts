@@ -25,7 +25,8 @@ export const ROUTES = {
   metrics: "p/:project/metrics", // the Project dashboard's Metrics tab: how the work has gone
   automation: "p/:project/automation", // an older link to Settings › Notifications
   task: "t/:id", // one worker, open in its project's Agents tab
-  inbox: "inbox/:id?", // decisions inbox, optionally with one decision selected
+  inbox: "inbox/:id?", // the inbox: what needs you, what runs, what failed or finished; with a decision, the decision log with it open
+  decisionlog: "decisions", // every project's decision log
   prs: "prs", // PR center
   libraries: "library", // the All projects library: every Project's artifacts, searchable
   pr: "pr/:id", // one pull request: checks, reviews, diff

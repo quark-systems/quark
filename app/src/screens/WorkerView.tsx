@@ -11,11 +11,14 @@ import { externalLink } from "../links";
 import { loadFullTranscript, loadTranscript, refreshTask, useStore } from "../store";
 import { attach, getTerm, resetTerm, setTyping, TermHandle } from "../terminal";
 import { ago, errText, isActive, stateMeta } from "../util";
+import { useSteering } from "../steering";
 import { stackedOn, stackOrder } from "../prs";
 import { DiffFile, parseUnifiedDiff } from "../components/diff/model";
 import { FileDiff } from "../components/diff/DiffView";
 import { Unavailable } from "../components/Unavailable";
 import { Composer } from "../components/Composer";
+import { CostPanel } from "../components/CostPanel";
+import { SteerTrail } from "../components/SteerTrail";
 import { screenPrompt, ScreenPrompt } from "../screenPrompt";
 import { ScreenPromptCard } from "../components/ScreenPromptCard";
 import { Transcript } from "../components/transcript";
@@ -52,7 +55,7 @@ export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
   return <div className="empty">{why}</div>;
 }
 
-type PaneTab = "terminal" | "transcript" | "changes" | "pr" | "brief" | "why";
+type PaneTab = "terminal" | "transcript" | "changes" | "pr" | "brief" | "cost" | "why";
 
 /** Expand to the full width, or back into the panel beside the coordinator. */
 function ExpandButton({ fit }: { fit: Fit }) {
@@ -72,12 +75,13 @@ function LiveWorker({ task, fit }: { task: Task; fit: Fit }) {
   const [tab, setTab] = useState<PaneTab>(fit.expanded ? "transcript" : "terminal");
   const pr = useStore((s) => Object.values(s.pullRequests).find((p) => p.task_id === id));
   const [paneWidth, setPaneWidth] = useWorkPaneWidth();
-  const views: PaneTab[] = ["transcript", "changes", ...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "why"];
+  const views: PaneTab[] = ["transcript", "changes", ...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "cost", "why"];
   const body = (t: PaneTab) => <>
     {t === "transcript" && <div className="tab-body"><TranscriptPanel taskId={id} /></div>}
     {t === "changes" && <div className="tab-body"><ChangesPanel taskId={id} stateKey={task.state + task.updated_at + ":" + activity} /></div>}
     {t === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
     {t === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+    {t === "cost" && <div className="tab-body"><CostPanel taskId={id} tick={activity} /></div>}
     {t === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
   </>;
 
@@ -132,7 +136,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
       <TranscriptPanel taskId={id} full projectId={task.project_id} />
     </div>
   );
-  const views: PaneTab[] = [...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "why"];
+  const views: PaneTab[] = [...(pr || task.pull_request_url ? ["pr" as const] : []), "brief", "cost", "why"];
 
   if (!fit.expanded) {
     return (
@@ -143,6 +147,7 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         {tab === "transcript" ? transcript : <>
           {tab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
           {tab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+          {tab === "cost" && <div className="tab-body"><CostPanel taskId={id} /></div>}
           {tab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
         </>}
       </div>
@@ -162,13 +167,14 @@ function ClearedWorker({ task, fit }: { task: Task; fit: Fit }) {
         <PaneTabs tab={paneTab} setTab={setTab} tabs={views} />
         {paneTab === "pr" && <div className="tab-body"><PrPanel taskId={id} url={task.pull_request_url ?? pr?.url ?? null} /></div>}
         {paneTab === "brief" && <div className="tab-body"><WorkerArtifacts taskId={id} /><WorkerBrief taskId={id} /></div>}
+        {paneTab === "cost" && <div className="tab-body"><CostPanel taskId={id} /></div>}
         {paneTab === "why" && <div className="tab-body"><WhyThisAgent taskId={id} /></div>}
       </aside>
     </div>
   );
 }
 
-const TAB_LABEL: Record<PaneTab, string> = { terminal: "Terminal", transcript: "Transcript", changes: "Changes", pr: "PR", brief: "Brief", why: "Why this agent" };
+const TAB_LABEL: Record<PaneTab, string> = { terminal: "Terminal", transcript: "Transcript", changes: "Changes", pr: "PR", brief: "Brief", cost: "Cost", why: "Why this agent" };
 
 function PaneTabs({ tab, setTab, tabs }: { tab: PaneTab; setTab: (t: PaneTab) => void; tabs: PaneTab[] }) {
   return (
@@ -453,13 +459,16 @@ function WorkerComposer({ taskId }: { taskId: string }) {
   const [resting, setResting] = useState(false);
   const prompts = useScreenPrompts(taskId);
   const active = !!task && isActive(task.state);
+  const { messages, reload } = useSteering(taskId, task?.updated_at);
+  const why = prompts.length ? "Goes in once the prompt below is answered" : task?.parked_at ? "Goes in as it wakes" : "Goes in when it starts again";
 
-  const send = async () => {
+  const send = async (now = false) => {
     const t = text.trim();
     if ((!t && !attach.items.length) || busy || attach.uploading || !pid) return;
     setBusy(true); setNote(null);
     try {
-      await api.steer(taskId, withAttachments(t, attach.items));
+      await api.steer(taskId, withAttachments(t, attach.items), now);
+      void reload();
       setNote({ ok: true, text: prompts.length ? `Sent. The ${worker} gets it once the prompt above is answered` : `Delivered to the ${worker}'s inbox` });
       setText(""); attach.clear();
     } catch (e) {
@@ -478,10 +487,13 @@ function WorkerComposer({ taskId }: { taskId: string }) {
 
   return (
     <div className="worker-composer" data-testid="worker-composer">
+      <SteerTrail taskId={taskId} messages={messages} why={why} reload={reload} />
       <Composer value={text} onChange={(v) => { setText(v); setNote(null); }} onSend={() => void send()} sending={busy}
+        onSendNow={active && !prompts.length ? () => void send(true) : undefined}
         className="steer" label={`Message the ${worker}`} placeholder={placeholder} attachments={attach}
         above={prompts.length ? prompts.map(({ d, p }) => <ScreenPromptCard key={d.id} d={d} p={p} who={worker} />) : null}
         hint={note ? <span className={note.ok ? "ok" : "bad"} role="status">{note.text}</span>
+          : active && !prompts.length && text.trim() ? <>Enter sends for its next step · <kbd>{MOD}Enter</kbd> stops it to read this now</>
           : <>Enter sends · <kbd>{MOD}K</kbd> asks the {coordinator} about it</>}
         onStop={active ? () => void stopWorker() : undefined} stopping={resting} />
     </div>

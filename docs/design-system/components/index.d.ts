@@ -308,7 +308,7 @@ export interface DrawerProps {
 
 /** One of the 16px stroke glyphs. Same set as the app's ui/Icon.tsx. */
 export type IconName = 'doc' | 'page' | 'diagram' | 'image' | 'data' | 'file' | 'pin' | 'download' | 'expand' | 'collapse' | 'compare'
-  | 'comment' | 'side-chat' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
+  | 'comment' | 'inbox' | 'side-chat' | 'restore' | 'reveal' | 'link' | 'archive' | 'edit' | 'close' | 'grid' | 'list' | 'plus' | 'search' | 'library'
   | 'decision' | 'worker' | 'pull-request' | 'id-card' | 'repository' | 'compass' | 'fork' | 'shield-check' | 'bell'
   | 'arrow-up' | 'chevron-right' | 'chevron-down' | 'check' | 'arrow-down' | 'cloud' | 'server' | 'pulse'
   | 'home' | 'people' | 'usage' | 'settings' | 'open' | 'lock' | 'more' | 'computer' | 'window';
@@ -755,3 +755,21 @@ export interface MapLink { /** [column, row] of each end. */ from: [number, numb
 export declare function MapLinks(p: { links: MapLink[]; columns: number; rows: number }): JSX.Element;
 export declare function mapWidth(columns: number): number;
 export declare function mapHeight(rows: number): number;
+
+// Agent work at a glance: the inbox, the recap, the dispatch queue and the cost waterfall.
+export interface LaneProps { state: StateName; title: string; /** A number, or words: "1 failed · 9 done". */ count?: ReactNode; /** Shown with no children. */ empty?: ReactNode; /** Default true; false inside a panel that has a border. */ framed?: boolean; className?: string; /** LaneCards. */ children?: ReactNode }
+export declare function Lane(p: LaneProps): JSX.Element;
+export interface LaneCardProps { state: StateName; /** One or two words: Decision, Prompt, Failed. */ kind: string; /** When the lane mixes projects. */ project?: ReactNode; when?: ReactNode; title: ReactNode; detail?: ReactNode; href?: string; /** Buttons; one primary at most. */ actions?: ReactNode; error?: string | null; className?: string; /** Above the actions: a Trail of last steps. */ children?: ReactNode }
+export declare function LaneCard(p: LaneCardProps): JSX.Element;
+export interface SparkBar { n: number; /** The most important thing in the bar. */ state?: 'needs' | 'failed' | 'warn'; /** Its tooltip. */ label?: string }
+export interface EventSparkProps { bars: SparkBar[]; /** For screen readers: "31 events, 1 failed". */ label: string; from?: string; to?: string; /** A dashed line and what it means. */ threshold?: { at: number; label: string }; /** Pixels, default 48. */ height?: number; className?: string }
+export declare function EventSpark(p: EventSparkProps): JSX.Element;
+export interface CostSegment { /** Its place in the CostKey. */ kind: number; value: number; /** Its tooltip. */ label: string }
+export interface CostBarProps { segments: CostSegment[]; /** The whole. */ max: number; /** The sum of the steps before it. */ start?: number; /** As shown: "$1.84". */ value: ReactNode; /** For screen readers: "The brief, $1.84". */ label: string; className?: string }
+export declare function CostBar(p: CostBarProps): JSX.Element;
+export declare function CostKey(p: { kinds: { label: string; value?: ReactNode }[]; className?: string }): JSX.Element;
+/** The fills kinds take, in order. */
+export declare const COST_FILL: string[];
+export interface Slot { /** The worker and its state: "Fix the parser, needs you". */ label: string; state: StateName; href?: string }
+export interface SlotTrackProps { label: string; /** A harness mark. */ mark?: ReactNode; slots: Slot[]; /** Empty slots, only where a limit says how many. */ free?: number; /** Takes no new worker now; the note says why. */ held?: boolean; note?: ReactNode; className?: string }
+export declare function SlotTrack(p: SlotTrackProps): JSX.Element;

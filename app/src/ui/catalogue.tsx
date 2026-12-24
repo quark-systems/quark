@@ -3,7 +3,7 @@
 import React, { useState } from "react";
 import type { Decision } from "../api";
 import { useStore } from "../store";
-import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight } from ".";
+import { AttachButton, AttachmentList, AttachmentChip, Button, ButtonLink, ControlRow, CoordinatorMark, Disclosure, Field, FieldError, FieldHint, FolderPicker, Form, ImagePreview, FormActions, FormError, OptionCards, Select, TextArea, TextInput, Toggle, UsageMeter, Menu, CountBadge, BeadMarkdown, BeadText, ObjectRef, ActivityLog, ActivityChip, railFor, ProjectLabel, ProjectMark, ArtifactCard, KindMark, Icon, ICON_NAMES, IconButton, SegmentedControl, DecisionCard, DecisionEvidence, Kbd, Row, SectionLabel, StatusDot, Tone, Badge, FilterChip, SearchBox, SectionNav, SettingGroup, SettingRow, Highlight, StatePill, StateShape, StepRow, Trail, Cite, CitedAnswer, SuggestionCard, BriefCard, QueuedNote, ChatRow, DiscussButton, Fit, Popover, CandidateChip, CandidateSet, FloorTag, CandidateEditor, ModelPicker, QuarkLoader, WaitingForQuark, WAKING_LINES, Dialog, Spinner, Banner, ToastProvider, useToast, PersonMark, ProductMark, AgentRow, SetupList, SecretField, CopyField, TokenInput, RolePicker, StatTile, UsageBar, EmptyState, Drawer, Facts, inviteeKind, Meter, ScopeMark, ScopeStrip, AlarmRow, StackBar, NodeCard, GroupChip, TreeCell, LineChart, HostColumn, WorkerChip, MapLinks, mapWidth, mapHeight, Lane, LaneCard, EventSpark, CostBar, CostKey, SlotTrack } from ".";
 import type { OrgRole, SecretState } from ".";
 
 export interface CatalogueEntry {
@@ -898,6 +898,67 @@ export const CATALOGUE: CatalogueEntry[] = [
       <div style={{ width: "100%", maxWidth: 480 }}>
         <LineChart label="Memory climbed from 62% to 84% over 24 hours" threshold={90} from="24 hours ago" to="now"
           series={[{ label: "CPU", color: "var(--blue)", points: [22, 31, 40, 36, 52, 41, 46, 41] }, { label: "Memory", color: "var(--yellow)", points: [62, 66, 71, 78, 80, 82, 84, 84] }]} />
+      </div>
+    ),
+  },
+  {
+    name: "Lane",
+    when: "Group cards that share a state: the inbox's Needs you, Running, and Failed and done; a recap's lanes; the dispatch queue. For plain rows with columns, use a table.",
+    contract: "state (its shape), title, count (a number, or words such as \"1 failed · 9 done\"), empty, framed (false inside a panel that has a border); children are LaneCards. Put lanes in a grid that wraps at 280px.",
+    example: () => (
+      <div className="grid w-full grid-cols-[repeat(auto-fit,minmax(240px,1fr))] items-start gap-3.5">
+        <Lane state="needs" title="Needs you" count={1}><LaneCard state="needs" kind="Prompt" when="4m ago" title="Allow db:reset on the test database?" detail="seed-big-carts · read off its screen" actions={<><Button kind="primary">Allow</Button><Button>Decline</Button></>} /></Lane>
+        <Lane state="busy" title="Running" count={0} empty="No worker is running." />
+      </div>
+    ),
+  },
+  {
+    name: "LaneCard",
+    when: "One thing in a Lane, settled where it stands: a decision, a prompt, a memory, a worker. A question that needs its evidence opens a DecisionCard instead.",
+    contract: "state tints needs you, failed and warning only; kind is one or two words; project is a ProjectLabel when lanes mix projects; when, title (3 lines), detail (2 lines), href; actions with one primary at most; error; children go above the actions (a Trail of last steps).",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 360 }}>
+        <LaneCard state="failed" kind="Failed" when="3h ago" title="Reindex Acme Search" detail="Codex · quota reached" actions={<Button>Try again</Button>} />
+        <LaneCard state="done" kind="Merged" when="6h ago" title="#418 Batch cart price lookups" detail="Merged after checks passed" />
+      </div>
+    ),
+  },
+  {
+    name: "EventSpark",
+    when: "How much happened over a stretch of time, where the shape matters more than the numbers: a recap, the dispatch backlog. For values someone reads off, use LineChart.",
+    contract: "bars [{n, state (needs, failed or warn: the most important thing in it), label (its tooltip)}]; label says the total for screen readers; from and to under the ends; threshold {at, label} draws a dashed line; height (48).",
+    example: () => (
+      <div className="w-full" style={{ maxWidth: 480 }}>
+        <EventSpark label="31 events, 1 needed you, 1 failed" from="9:40 PM" to="7:55 AM"
+          bars={[0, 1, 2, 1, 0, 3, 5, 2, 1, 0, 0, 1, 2, 4, 6, 3, 1, 0, 0, 1, 0, 0, 1, 3].map((n, i) => ({ n, state: i === 6 ? "needs" as const : i === 14 ? "failed" as const : undefined }))} />
+      </div>
+    ),
+  },
+  {
+    name: "CostBar",
+    when: "What a total is made of, step by step: a worker's turns, or the workers of a project. Down the rows it is a waterfall. For one amount against the largest, use UsageBar.",
+    contract: "segments [{kind (its place in the CostKey), value, label (tooltip)}]; max is the whole; start is the sum of the steps before it, so each bar begins where the last one ended; value is the amount as shown; label says it for screen readers.",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 420 }}>
+        <CostBar max={6} value="$3.90" label="The brief, $3.90" segments={[{ kind: 0, value: 1.9, label: "Output, $1.90" }, { kind: 1, value: 0.6, label: "New input, $0.60" }, { kind: 3, value: 1.4, label: "Cache reads, $1.40" }]} />
+        <CostBar max={6} start={3.9} value="$2.10" label="Use the new parser, $2.10" segments={[{ kind: 0, value: 1.2, label: "Output, $1.20" }, { kind: 3, value: 0.9, label: "Cache reads, $0.90" }]} />
+      </div>
+    ),
+  },
+  {
+    name: "CostKey",
+    when: "Above the CostBars it explains: which colour is which kind, and what each came to.",
+    contract: "kinds [{label, value}] in the order the bars' kind counts them, at most five.",
+    example: () => <CostKey kinds={[{ label: "Output", value: "$3.10" }, { label: "New input", value: "$0.60" }, { label: "Cache writes", value: "$0" }, { label: "Cache reads", value: "$2.30" }]} />,
+  },
+  {
+    name: "SlotTrack",
+    when: "Who is running where: a row per account or host, a slot per worker. A row that takes no new worker is held, and its note says why. For how full something is, use Meter.",
+    contract: "label, mark (a HarnessLogo), slots [{label, state, href}], free (only where a limit says how many), note, held.",
+    example: () => (
+      <div className="flex w-full flex-col gap-2" style={{ maxWidth: 480 }}>
+        <SlotTrack label="Claude Code, Work" slots={[{ label: "Fix the parser, running", state: "busy" }, { label: "Cart totals, needs you", state: "needs" }]} free={2} note="2 of 4" />
+        <SlotTrack label="Codex" held slots={[{ label: "Reindex, running", state: "busy" }]} note="Quota used up until 6:00 PM" />
       </div>
     ),
   },

@@ -288,6 +288,10 @@ impl Worker {
                     self.steers.push(s);
                 }
             }
+            SupervisorEvent::Withdrawn { id } => {
+                self.steers
+                    .retain(|s| s.id != id || s.delivered_to.is_some());
+            }
             SupervisorEvent::Delivered { id, generation } => {
                 if let Some(s) = self.steers.iter_mut().find(|s| s.id == id) {
                     if s.delivered_to.is_none() {

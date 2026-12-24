@@ -6,11 +6,13 @@ import { useLayoutEffect, useRef, type ReactNode, type RefObject } from "react";
 import type { Attachments } from "../attachments";
 import { AttachButton, AttachmentList, cx } from "../ui";
 
-export function Composer({ value, onChange, onSend, sending, label, placeholder, attachments, tools, hint, onStop, stopping, className, above }: {
+export function Composer({ value, onChange, onSend, sending, label, placeholder, attachments, tools, hint, onSendNow, onStop, stopping, className, above }: {
   value: string; onChange: (v: string) => void; onSend: () => void; sending: boolean; label: string; placeholder: string;
   attachments?: Attachments;
   /** More tools after the attach button, such as the commands button. */
   tools?: ReactNode;
+  /** ⌘/Ctrl+Enter, for sending without waiting; without it, that key sends like Enter. */
+  onSendNow?: () => void;
   /** A short line before the send button, such as what Enter does now. */
   hint?: ReactNode;
   /** Shown in place of Send while the box is empty: stops what the agent is doing. */
@@ -33,7 +35,10 @@ export function Composer({ value, onChange, onSend, sending, label, placeholder,
       <textarea ref={ref} rows={1} value={value} placeholder={placeholder} aria-label={label}
         onChange={(e) => onChange(e.target.value)} onPaste={a?.onPaste}
         onKeyDown={(e) => {
-          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); onSend(); }
+          if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            if (onSendNow && (e.metaKey || e.ctrlKey)) onSendNow(); else onSend();
+          }
         }} />
       <div className="composer-tools">
         {a && <AttachButton onFiles={(f) => void a.add(f)} />}

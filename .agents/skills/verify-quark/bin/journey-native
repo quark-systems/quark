@@ -5,7 +5,7 @@
 # has its coordinator start a task through the coordinator's own start_task
 # tool (the fake harness is no LLM, so the journey makes the tool call a
 # coordinator agent would), sees the worker on the board, steers it from
-# the app, answers its decision from the decisions inbox, cancels it and
+# the app, answers its decision from the inbox, cancels it and
 # relaunches it from the worker view, reading every outcome back through
 # /v1 and the worker's own answers.
 #
@@ -182,11 +182,12 @@ fi
 # With no rules file, dispatch leaves the pick to the
 # coordinator, which names the agent with choose_profile.
 answer=$(jq -r '.result.content[0].text' "$ev/start_task.json")
-if [[ $answer == *"Pick with choose_profile for task "* ]]; then
+if [[ $answer == *"choose_profile for task "* ]]; then
   slug=${answer##*choose_profile for task }
+  slug=${slug%%$'\n'*}
   slug=${slug%.}
   rpc "$(jq -nc --arg t "$slug" '{jsonrpc: "2.0", id: 3, method: "tools/call", params: {name: "choose_profile",
-    arguments: {task: $t, agent: {harness: "claude-code", effort: "low"}}}}')" >"$ev/choose_profile.json"
+    arguments: {task: $t, user_named: true, agent: {harness: "claude-code", effort: "low"}}}}')" >"$ev/choose_profile.json"
   if jq -e '.result.isError == false' "$ev/choose_profile.json" >/dev/null; then
     pass "coordinator: choose_profile answered: $(jq -r '.result.content[0].text' "$ev/choose_profile.json")"
   else
@@ -268,13 +269,12 @@ else
 fi
 if [ -n "$decision" ]; then
   "$Q" browser open "#/inbox" >/dev/null 2>&1
-  if browser click --testid decision-log-row --has-text "REST or gRPC" &&
-    browser wait --testid decision-detail --contains "$question" &&
-    browser click --in decision-detail --role button --name "REST" --exact &&
+  if browser wait --testid inbox-needs --contains "$question" &&
+    browser click --in inbox-needs --role button --name "REST" --exact &&
     wait_for 15 bash -c "'$Q' api GET /v1/decisions 2>/dev/null | jq -e --arg d '$decision' 'any(.[]; .id == \$d and .state == \"answered\")' >/dev/null"; then
-    pass "app: answered from the decisions inbox ($(api GET /v1/decisions | jq -r --arg d "$decision" '.[] | select(.id == $d) | "answered by \(.answered_by): \(.answer)"'))"
+    pass "app: answered from the inbox ($(api GET /v1/decisions | jq -r --arg d "$decision" '.[] | select(.id == $d) | "answered by \(.answered_by): \(.answer)"'))"
   else
-    fail "app: answering from the decisions inbox did not record an answer"
+    fail "app: answering from the inbox did not record an answer"
   fi
   "$Q" browser screenshot --path native/04-answered.png >/dev/null 2>&1 || true
   if wait_for 30 bash -c "'$Q' api GET /v1/tasks/$task 2>/dev/null | jq -e '.state == \"running\" and ((.state_note // \"\") | startswith(\"answered api-shape:\"))' >/dev/null"; then

@@ -13,7 +13,7 @@ import { Issues } from "./screens/Issues";
 import { Decisions } from "./screens/Decisions";
 import { Dispatch } from "./screens/Dispatch";
 import { WorkerRoute } from "./screens/Agents";
-import { Inbox } from "./screens/Inbox";
+import { DecisionLog, Inbox } from "./screens/Inbox";
 import { PullRequests } from "./screens/PullRequests";
 import { PullRequestView } from "./screens/PullRequestView";
 import { Accounts } from "./screens/Accounts";
@@ -57,6 +57,7 @@ export const SCREENS: Screens = {
   automation: (r) => framed(r, r.project, <SettingsPage key={r.project} project={r.project} group="notifications" />),
   task: (r) => <WorkerRoute key={r.id} id={r.id}>{(pid) => framed(r, pid, <Conversation key={pid} id={pid} worker={r.id} />)}</WorkerRoute>,
   inbox: (r) => <Inbox id={r.id} />,
+  decisionlog: () => <DecisionLog />,
   prs: () => <PullRequests />,
   libraries: () => <AllLibraries />,
   pr: (r) => <PullRequestView key={r.id} id={r.id} />,

@@ -35,7 +35,7 @@ pub use dispatcher::{
     Configs, Dispatcher, FixedConfig, Hold, IdlePool, LocalSpawner, Parts, Pending, Settings,
     Spawner, Stage, Tick,
 };
-pub use events::{Choice, Decider, DispatchEvent, Request};
+pub use events::{Choice, Controls, Decider, DispatchEvent, Request};
 pub use pools::{Accounts, NoAccounts, PoolAccount, StaticAccounts};
 pub use quota::{FixedQuota, LocalQuota, ProviderFamilies, QuotaSnapshot, QuotaSource};
 pub use resolve::{

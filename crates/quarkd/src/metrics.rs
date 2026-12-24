@@ -18,8 +18,8 @@ use quark_core::{Event, TaskId};
 use quark_supervisor::SupervisorEvent;
 use quark_systems::{
     AccountFailover, CoordinatorMetrics, CoordinatorTurns, DayCount, Failovers, GateMetrics,
-    Interventions, LeadTime, ModelSpend, ProjectMetrics, SpendMetrics, Throughput, TokenSpend,
-    UnavailableMetric,
+    Interventions, LeadTime, ModelSpend, ProjectMetrics, SpendMetrics, TaskSpend, Throughput,
+    TokenSpend, UnavailableMetric,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -68,7 +68,8 @@ fn ratio(n: u32, d: u32) -> Option<f64> {
 /// Metrics for `project_id` over the `days` ending at `now`.
 ///
 /// `events` are the Project's events in log order; `failovers` every
-/// failover its tasks recorded. Accounts are left empty for the caller.
+/// failover its tasks recorded. Accounts are left empty for the caller, and
+/// `spend.by_task` holds every task under the engine's own id, untitled.
 pub fn compute(
     project_id: &str,
     events: &[Event],
@@ -273,6 +274,7 @@ fn spend(
     let mut coordinator = Tally::default();
     let mut models: BTreeMap<String, ModelSpend> = BTreeMap::new();
     let mut per_task: BTreeMap<&TaskId, f64> = BTreeMap::new();
+    let mut in_task: BTreeMap<&TaskId, Tally> = BTreeMap::new();
     for e in events.iter().filter(|e| e.kind.as_str() == KIND) {
         let Ok(t) = e.decode::<UsageTurn>() else {
             continue;
@@ -290,6 +292,13 @@ fn spend(
         };
         if !t.turn.continued {
             tally.spend.turns += 1;
+        }
+        if let (Agent::Worker, Some(task)) = (t.agent, &e.task) {
+            let tally = in_task.entry(task).or_default();
+            if !t.turn.continued {
+                tally.spend.turns += 1;
+            }
+            t.turn.models.iter().for_each(|u| tally.add(u));
         }
         for u in &t.turn.models {
             tally.add(u);
@@ -311,6 +320,21 @@ fn spend(
             .total_cmp(&a.usd.unwrap_or(0.0))
             .then(b.output_tokens.cmp(&a.output_tokens))
     });
+    let mut by_task: Vec<TaskSpend> = in_task
+        .into_iter()
+        .map(|(task, t)| TaskSpend {
+            task_id: task.to_string(),
+            title: String::new(),
+            spend: t.spend,
+        })
+        .collect();
+    by_task.sort_by(|a, b| {
+        let (a, b) = (&a.spend, &b.spend);
+        b.usd
+            .unwrap_or(0.0)
+            .total_cmp(&a.usd.unwrap_or(0.0))
+            .then(b.output_tokens.cmp(&a.output_tokens))
+    });
     let read: Vec<f64> = done
         .iter()
         .filter_map(|t| per_task.get(t))
@@ -321,6 +345,7 @@ fn spend(
         workers: workers.spend,
         coordinator: coordinator.spend,
         by_model,
+        by_task,
         done_tasks: read.len() as u32,
         usd_per_done_task: (!priced.is_empty())
             .then(|| read.iter().sum::<f64>() / read.len() as f64),

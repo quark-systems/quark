@@ -104,6 +104,7 @@ pub mod store;
 pub mod switch;
 pub mod system_health;
 pub mod task_brief;
+pub mod task_cost;
 pub mod transcripts;
 mod transfer_brief;
 pub mod triage;

@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { dur, hasTurns, tokens, usd } from "./Metrics";
+import { tokens, usd } from "../../money";
+import { dur, hasTurns } from "./Metrics";
 
 describe("dur", () => {
   it("reads durations at the right scale", () => {

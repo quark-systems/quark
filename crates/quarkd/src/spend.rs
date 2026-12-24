@@ -99,15 +99,39 @@ pub fn cost(u: &ModelUsage) -> Option<f64> {
     if let (Some(credits), Some(unit)) = (u.credits, u.credit_unit.as_deref()) {
         return credit_price(unit).map(|p| credits * p);
     }
+    parts(u).map(|p| p.fresh + p.cache_write + p.cache_read + p.output)
+}
+
+/// What each kind of token cost, US dollars.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Parts {
+    pub fresh: f64,
+    pub cache_write: f64,
+    pub cache_read: f64,
+    pub output: f64,
+}
+
+/// `u`'s cost split by kind of token, at list price. `None` when the model
+/// has no known price, and when the harness gave its own figure or bills in
+/// credits: neither says what each kind cost.
+pub fn parts(u: &ModelUsage) -> Option<Parts> {
+    if u.cost_usd.is_some() || (u.credits.is_some() && u.credit_unit.is_some()) {
+        return None;
+    }
     let p = price(&u.model)?;
-    let fresh = u.input.saturating_sub(u.cache_read + u.cache_write);
     let m = |tokens: u64, per: f64| tokens as f64 * per / 1_000_000.0;
-    Some(
-        m(fresh, p.input)
-            + m(u.cache_write, p.cache_write)
-            + m(u.cache_read, p.cache_read)
-            + m(u.output, p.output),
-    )
+    Some(Parts {
+        fresh: m(fresh(u), p.input),
+        cache_write: m(u.cache_write, p.cache_write),
+        cache_read: m(u.cache_read, p.cache_read),
+        output: m(u.output, p.output),
+    })
+}
+
+/// Input tokens that were neither read from the prompt cache nor written
+/// to it.
+pub fn fresh(u: &ModelUsage) -> u64 {
+    u.input.saturating_sub(u.cache_read + u.cache_write)
 }
 
 #[cfg(test)]

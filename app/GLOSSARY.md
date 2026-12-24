@@ -12,6 +12,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: dashboard, home screen, projects list.
 - **Left list**: the column on the left: projects, each a row that opens its coordinator, with a program office's teams under it (they fold away), then Accounts and Hosts in its footer. The app menu (a gear) sits in its head.
   _Avoid_: sidebar, nav, tree.
+- **Inbox**: everything waiting on you across every project, what is running, and what just failed or finished, in three lanes. Decisions, prompts and memories are answered on their cards. **Decisions** is the log of every decision, open and answered.
+  _Avoid_: notifications, attention queue, triage.
+- **While you were away**: what happened since you last looked, on All projects when you come back: how much and when, then what needs you, what failed and what got done. **Mark as read** puts it away.
+  _Avoid_: recap (in copy), digest, morning report.
 - **Agents**: a project's home tab: its coordinator in the middle, always, and the project panel on the right. A worker opens here too, as a tab in the project panel.
   _Avoid_: conversation (as the tab's name), chat tab.
 - **Project panel**: the right-hand side of the Agents tab. Its tabs are Work (the project's workers by state), Needs you, PRs and Activity (the project's whole run as one timeline: what people said, what the coordinator thought and did, workers, PRs, decisions, memories and issues, with what waits on you answered in place), then one tab per worker or artifact you opened. An open worker can expand to the full width.
@@ -96,6 +100,10 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
 
 - **Dispatch** (app menu, under Projects): the app-wide dispatch rules every project follows until you save rules for it; then they are the project's own until **Reset to defaults**. Until you save app-wide rules, Quark's recommended tiers apply: Trivial, Standard, Complex, Scout, and the default for any other task. **Copy from…** fills the editor with another project's rules or the app-wide ones.
   _Avoid_: default rules, global rules, template, inherited rules.
+- **Queue** (a tab of Dispatch): the tasks waiting for a worker and why, who is running on which account, and how many waited over the last hours. **Pause** starts no new worker, for one project or all; running workers carry on. **Workers at once** is the most a project runs at the same time.
+  _Avoid_: backlog (that is issues), pipeline, scheduler, concurrency.
+- **Cost** (a worker's tab): what each message to the worker cost, step by step to the total, split into Output, New input, Cache writes and Cache reads. A model without a known price says so and is left out of the sum.
+  _Avoid_: billing, invoice, waterfall (in copy).
 - **Harness defaults** (Dispatch, app-wide): the model and effort each harness's workers start with when no rule candidate, coordinator pick or relaunch names one. Without one the worker's header says **harness default** until the harness reports its model.
 
 ## Asking and answering

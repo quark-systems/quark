@@ -6,8 +6,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityEntry, ActivityKind, ActivityRef, api, Decision, MemoryProposal, NotAvailable, Task } from "../api";
 import { href } from "../nav";
-import { upsertMemoryProposal, useStore } from "../store";
-import { errText, savedUser } from "../util";
+import { useStore } from "../store";
+import { decideMemory } from "../memoryActions";
+import { savedUser } from "../util";
 import { Discuss } from "../components/sidechat/ChatsPanel";
 import {
   ActivityChip, ActivityDot, ActivityLog, ActivityLogItem, BeadMarkdown, BeadText, Button, CoordinatorMark, DecisionCard,
@@ -131,15 +132,8 @@ export function MemoryCard({ m }: { m: MemoryProposal }) {
   const decide = async (keep: boolean) => {
     if (busy) return;
     setBusy(true); setErr(null);
-    const by = savedUser().trim() || null;
-    try {
-      upsertMemoryProposal(keep
-        ? await api.acceptMemoryProposal(m.project_id, m.id, { decided_by: by })
-        : await api.rejectMemoryProposal(m.project_id, m.id, { decided_by: by }));
-    } catch (e) {
-      setErr(e instanceof NotAvailable ? "This version of Quark can't decide memories here." : errText(e));
-      setBusy(false);
-    }
+    const problem = await decideMemory(m, keep);
+    if (problem) { setErr(problem); setBusy(false); }
   };
   const verb = m.change === "forget" ? "Forget" : m.change === "revise" ? "Revise to" : "Remember";
   return (
