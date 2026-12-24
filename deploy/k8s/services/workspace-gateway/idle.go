@@ -163,7 +163,12 @@ type idleWorkspace struct {
 	// SnapshotAt and SnapshotTemplate: its last snapshot while running (keeper.go); Suspended: its last idle suspend.
 	SnapshotAt       time.Time
 	SnapshotTemplate string
-	Suspended        time.Time
+	// SnapshotTried: when the keeper last began one, whether or not it was saved.
+	SnapshotTried time.Time
+	// KeepResuming: WakeAt is no scheduled task but the keeper's: its core should be running, so waking it is never
+	// given up (keeper.go).
+	KeepResuming bool
+	Suspended    time.Time
 }
 
 type idleActors interface {
@@ -484,7 +489,7 @@ func (c *idleController) wake(ctx context.Context, w idleWorkspace, now time.Tim
 	err := c.actors.Resume(ctx, w.Ref)
 	switch {
 	case err == nil:
-	case now.Sub(w.WakeAt) < wakeGiveUp: // e.g. RESOURCE_EXHAUSTED while the pool is full: next tick tries again
+	case w.KeepResuming || now.Sub(w.WakeAt) < wakeGiveUp: // e.g. RESOURCE_EXHAUSTED while the pool is full: next tick tries again
 		slog.Warn("scheduled wake; retrying", "user", w.User, "err", err)
 		return
 	default:
@@ -552,7 +557,7 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
 		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at",
-		"keep_snapshot_at", "keep_snapshot_template", "idle_suspended")
+		"keep_snapshot_at", "keep_snapshot_template", "keep_snapshot_tried", "keep_resuming", "idle_suspended")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -570,6 +575,7 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen"),
 						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at"),
 						SnapshotAt: unix(it, "keep_snapshot_at"), SnapshotTemplate: str(it, "keep_snapshot_template"),
+						SnapshotTried: unix(it, "keep_snapshot_tried"), KeepResuming: !unix(it, "keep_resuming").IsZero(),
 						Suspended: unix(it, "idle_suspended")})
 				}
 				continue
@@ -659,7 +665,7 @@ func (d *ddbIdleStore) update(ctx context.Context, pk, expr string, vals map[str
 }
 
 func (d *ddbIdleStore) MarkAwake(ctx context.Context, pk string, since time.Time) error {
-	return d.update(ctx, pk, "SET idle_awake_since = :t REMOVE idle_wake_at", map[string]types.AttributeValue{":t": n(since.Unix())})
+	return d.update(ctx, pk, "SET idle_awake_since = :t REMOVE idle_wake_at, keep_resuming", map[string]types.AttributeValue{":t": n(since.Unix())})
 }
 
 // Seen records that someone is using Cluster dp's app (clusters.go activePath).
@@ -681,7 +687,7 @@ func (d *ddbIdleStore) MarkSuspended(ctx context.Context, pk string, at, wake ti
 }
 
 func (d *ddbIdleStore) ClearWake(ctx context.Context, pk string) error {
-	return d.update(ctx, pk, "REMOVE idle_wake_at", nil)
+	return d.update(ctx, pk, "REMOVE idle_wake_at, keep_resuming", nil)
 }
 
 func (d *ddbIdleStore) MarkEvicted(ctx context.Context, pk string, at, wake time.Time) error {

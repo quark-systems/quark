@@ -45,6 +45,7 @@ type fakeKeeper struct {
 	calls                []string
 	lost                 bool // another replica recorded the restart first
 	revertErr, resumeErr error
+	suspendErr           error
 	settingsErrs         int // how many tries at the settings fail
 	act                  quarkActivity
 }
@@ -60,9 +61,13 @@ func (f *fakeKeeper) WakeSoon(context.Context, string, time.Time) error {
 	f.calls = append(f.calls, "wake-soon")
 	return nil
 }
-func (f *fakeKeeper) Pausing(context.Context, idleWorkspace, string, time.Time) (bool, error) {
+func (f *fakeKeeper) Pausing(context.Context, idleWorkspace, time.Time) (bool, error) {
 	f.calls = append(f.calls, "record")
 	return !f.lost, nil
+}
+func (f *fakeKeeper) Saved(context.Context, string, string, time.Time) error {
+	f.calls = append(f.calls, "saved")
+	return nil
 }
 func (f *fakeKeeper) Paused(context.Context, string) error {
 	f.calls = append(f.calls, "done")
@@ -71,7 +76,7 @@ func (f *fakeKeeper) Paused(context.Context, string) error {
 func (f *fakeKeeper) Activity(context.Context, actorRef) (quarkActivity, error) { return f.act, nil }
 func (f *fakeKeeper) SuspendAsync(context.Context, actorRef) error {
 	f.calls = append(f.calls, "suspend")
-	return nil
+	return f.suspendErr
 }
 func (f *fakeKeeper) Actor(_ context.Context, ref actorRef) (*ateapi.Actor, error) {
 	st, ok := f.states[ref.atespace]
@@ -176,6 +181,9 @@ func TestKeeperStore(t *testing.T) {
 	if c := *f.updates[0].ConditionExpression; !strings.Contains(c, "attribute_not_exists(keep_restarted_at)") {
 		t.Errorf("first restart's condition: %s", c)
 	}
+	if u := *f.updates[0].UpdateExpression; !strings.Contains(u, "keep_resuming = :at") {
+		t.Errorf("a restart cut short would leave the core asleep: %s", u)
+	}
 	w.RestartedAt = ago(time.Hour)
 	if _, err := d.Restarting(context.Background(), w, 2, idleNow); err != nil {
 		t.Fatal(err)
@@ -244,6 +252,11 @@ func TestSnapshotDue(t *testing.T) {
 	}
 	slept := at(3*time.Hour, 9*time.Hour, "v2")
 	slept.Suspended = ago(3 * time.Hour)
+	failed := func(tried time.Duration) idleWorkspace {
+		w := at(9*time.Hour, 5*time.Hour, "v1")
+		w.SnapshotTried = ago(tried)
+		return w
+	}
 	for _, c := range []struct {
 		name       string
 		cfg        snapshotConfig
@@ -257,6 +270,8 @@ func TestSnapshotDue(t *testing.T) {
 		{"an idle suspend saved it since", forced, slept, false, false},
 		{"upgraded: soon", forced, at(6*time.Minute, 10*time.Minute, "v1"), true, false},
 		{"upgraded, never quiet", forced, at(31*time.Minute, time.Hour, "v1"), true, true},
+		{"upgraded, but the save just failed", forced, failed(9 * time.Minute), false, false},
+		{"upgraded, and the save failed a while ago", forced, failed(10 * time.Minute), true, true},
 		{"only just started", forced, at(time.Minute, 9*time.Hour, "v1"), false, false},
 		{"not seen running yet", forced, idleWorkspace{}, false, false},
 		{"never saved", forced, idleWorkspace{AwakeSince: ago(10 * time.Minute)}, true, false},
@@ -269,7 +284,7 @@ func TestSnapshotDue(t *testing.T) {
 }
 
 func TestKeeperSavesARunningCore(t *testing.T) {
-	paused := []string{"record", "suspend", "resume", "done"}
+	paused := []string{"record", "suspend", "saved", "resume", "done"}
 	quiet := quarkActivity{LastActivity: ago(2 * time.Minute).Unix()}
 	for _, c := range []struct {
 		name string
@@ -284,9 +299,10 @@ func TestKeeperSavesARunningCore(t *testing.T) {
 		{name: "someone is in the app", f: fakeKeeper{act: quiet}, old: 5 * time.Hour, seen: ago(10 * time.Second)},
 		{name: "working, long overdue", f: fakeKeeper{act: quarkActivity{Busy: true}}, old: 9 * time.Hour, want: paused},
 		{name: "another replica was first", f: fakeKeeper{act: quiet, lost: true}, old: 5 * time.Hour, want: []string{"record"}},
-		// idle_wake_at stays set: the idle controller resumes it.
 		{name: "no room to resume", f: fakeKeeper{act: quiet, resumeErr: errors.New("pool full")}, old: 5 * time.Hour,
-			want: []string{"record", "suspend", "resume"}},
+			want: []string{"record", "suspend", "saved", "resume", "wake-soon"}},
+		{name: "not saved", f: fakeKeeper{act: quiet, suspendErr: errors.New("no")}, old: 5 * time.Hour,
+			want: []string{"record", "suspend", "wake-soon"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f, w := c.f, keptCluster("dp_a")

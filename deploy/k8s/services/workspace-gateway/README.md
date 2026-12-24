@@ -134,7 +134,7 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   open show Quark's own reconnecting state until the workspace is back.
 * **Crashes and snapshots of Quark Clusters** (`keeper.go`). One replica (lease `META#keeper-leader`) looks at every
   Cluster's core each 30 s. A `CRASHED` one goes back to its last snapshot and is resumed: at once, then after 1, 5 and
-  15 min when it crashes again, then hourly. A running one is paused for a new snapshot (suspend, then resume: memory
+  15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A running one is paused for a new snapshot (suspend, then resume: memory
   kept, connections cut) once the last is `CLUSTER_SNAPSHOT_EVERY` (4h; 0: never) old or from before an upgrade. That
   waits for a minute without work or input, for as long as it takes. With `CLUSTER_SNAPSHOT_FORCE_AFTER` (0: off) a
   core that is never quiet is paused at work once its snapshot is that long overdue, or 30 min after an upgrade.
