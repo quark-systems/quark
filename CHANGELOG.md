@@ -19,6 +19,8 @@ page lists every merged pull request.
 - Tokens, keys and passwords no longer reach Quark's logs. Everything `quarkd`, Quark Cloud and its services log, the
   findings `quarkd diagnose` and `triage` report, and the logs of gate checks go through a redactor first. It removes
   what looks like a secret, and the exact values of the secrets Quark holds.
+- Secrets that agents print or people paste are redacted in the transcripts Quark keeps. Transcripts saved before stay
+  as they are, and so do the agents' own session files.
 - The desktop app no longer puts its sign-in token in the address of its live updates and shells, where any server on
   the way may log it. It still does with a Quark Cloud that is not updated yet.
 - QuarkBar no longer keeps replies in a file under `~/Library/Caches`, where Quark Cloud's sign-in tokens ended up, and

@@ -1726,7 +1726,10 @@ function send(res, status, body, type = "application/json") {
 const cors = {
   "access-control-allow-origin": "*",
   "access-control-allow-methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
-  "access-control-allow-headers": "content-type",
+  "access-control-allow-headers": "content-type, authorization",
+  // As a core: it takes a WebSocket's token as a subprotocol (`ws` answers the first offered, quark.v1).
+  "access-control-expose-headers": "x-quark-socket-auth",
+  "x-quark-socket-auth": "core",
 };
 const notFound = (res) => send(res, 404, { error: { code: "not_found", message: "resource not found" } });
 const invalid = (res, message) => send(res, 400, { error: { code: "invalid_request", message } });

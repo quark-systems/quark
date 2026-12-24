@@ -2220,8 +2220,15 @@ fn append_event(
     events: &mut Vec<Event>,
     project_id: Option<&str>,
     event_type: EventType,
-    payload: serde_json::Value,
+    mut payload: serde_json::Value,
 ) -> Result<()> {
+    // Agents print keys and people paste them: a transcript is kept without.
+    if matches!(
+        event_type,
+        EventType::CoordinatorMessage | EventType::WorkerTranscript
+    ) {
+        quark_redact::redact_json(&mut payload);
+    }
     append_subject_event(tx, events, project_id, event_type, payload, None)
 }
 
@@ -3354,6 +3361,36 @@ mod tests {
         assert_eq!(stored.chosen.account.as_deref(), Some("acc_2"));
         assert!(store.record_dispatch(&record, "s1.1.1").unwrap().is_none());
         assert_eq!(store.list_dispatch("tsk_1").unwrap(), vec![stored]);
+    }
+
+    #[test]
+    fn transcripts_are_kept_without_secrets() {
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let source = TranscriptSource::Coordinator {
+            project_id: p.id.clone(),
+        };
+        let entry: TranscriptEntry = serde_json::from_value(serde_json::json!({
+            "role": "assistant",
+            "text": "the token: String is ghp_abcdefghijklmnopqrstuvwxyz0123",
+            "is_error": false,
+            "truncated": false,
+            "ts": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap();
+        store
+            .apply_transcript(&p.id, &source, "/log", 1, &[entry])
+            .unwrap();
+        let kept: String = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT json_extract(payload, '$.entry.text') FROM events WHERE type = ?1",
+                    [EventType::CoordinatorMessage.as_str()],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(kept, "the token: String is [redacted]");
     }
 
     #[test]

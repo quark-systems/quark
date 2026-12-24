@@ -72,7 +72,10 @@ fn shapes() -> &'static Regex {
 /// scheme stays.
 fn schemes() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
-    re(&R, r"(?i)\b(bearer|basic)([\s.]+)[A-Za-z0-9._~+/=\-]{12,}")
+    re(
+        &R,
+        r"(?i)(\b(?:bearer|basic)[\s.]+)[A-Za-z0-9._~+/=\-]{12,}",
+    )
 }
 
 /// `scheme://user:pass@host` and `scheme://token@host`.
@@ -192,8 +195,41 @@ fn replace<'a>(
     }
 }
 
-/// `text` with secrets replaced by [`REDACTED`].
+/// `text` with secrets replaced by [`REDACTED`]. For logs and reports: it
+/// takes the value of anything named like a secret.
 pub fn redact(text: &str) -> Cow<'_, str> {
+    clean(text, |_| true)
+}
+
+/// [`redact`] for text people read, such as a transcript, where code and
+/// prose talk about tokens all the time (`token: String`, "basic
+/// understanding"). What stands where a secret would goes only if it looks
+/// like one; known values and known shapes always go.
+pub fn redact_prose(text: &str) -> Cow<'_, str> {
+    clean(text, |v| {
+        v.len() >= SHORTEST
+            && v.chars().any(|c| c.is_ascii_digit())
+            && v.chars().any(|c| c.is_ascii_alphabetic())
+            && !v.contains(['(', ')', '[', ']', '{', '}', '<', '>', '`', '$'])
+    })
+}
+
+/// [`redact_prose`] on every string in `value`.
+pub fn redact_json(value: &mut serde_json::Value) {
+    use serde_json::Value;
+    match value {
+        Value::String(s) => {
+            if let Cow::Owned(clean) = redact_prose(s) {
+                *s = clean;
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_json),
+        Value::Object(fields) => fields.values_mut().for_each(redact_json),
+        _ => {}
+    }
+}
+
+fn clean(text: &str, secret: impl Fn(&str) -> bool) -> Cow<'_, str> {
     let mut out = Cow::Borrowed(text);
     for k in known().read().unwrap().iter() {
         if out.contains(k.as_str()) {
@@ -201,17 +237,24 @@ pub fn redact(text: &str) -> Cow<'_, str> {
         }
     }
     out = replace(out, shapes(), |_| REDACTED.into());
-    out = replace(out, schemes(), |c| format!("{}{}{REDACTED}", &c[1], &c[2]));
     out = replace(out, url_credentials(), |c| format!("{}{REDACTED}@", &c[1]));
-    out = replace(out, query(), |c| format!("{}{REDACTED}", &c[1]));
     out = replace(out, coordinator_path(), |c| format!("{}{REDACTED}", &c[1]));
-    out = replace(out, cookies(), |c| format!("{}{REDACTED}", &c[1]));
+    // The rest is told only by where it stands: what precedes it is group 1.
+    for place in [schemes(), query(), cookies()] {
+        out = replace(out, place, |c| {
+            if secret(&c[0][c[1].len()..]) {
+                format!("{}{REDACTED}", &c[1])
+            } else {
+                c[0].to_owned()
+            }
+        });
+    }
     replace(out, assignments(), |c| {
         // `Authorization: Bearer [redacted]` has had its turn.
         let scheme = ["bearer", "basic"]
             .iter()
             .any(|s| c[2].eq_ignore_ascii_case(s));
-        if scheme || harmless(&c[2]) {
+        if scheme || harmless(&c[2]) || !secret(&c[2]) {
             c[0].to_owned()
         } else {
             format!("{}{REDACTED}", &c[1])
@@ -340,6 +383,30 @@ mod tests {
             assert_eq!(redact(text), text);
             assert!(matches!(redact(text), Cow::Borrowed(_)), "{text}");
         }
+    }
+
+    #[test]
+    fn prose_keeps_code_and_loses_secrets() {
+        for text in [
+            "a basic understanding of the bearer authentication flow",
+            "let token: String = next_token(); password: Option<String>, api_key: &str",
+            "const token = tokens2[0].value1; secret = load_secret1()",
+            "https://github.com/quark-systems/quark/issues?state=open&key=priority",
+        ] {
+            assert_eq!(redact_prose(text), text);
+        }
+        let mut v = serde_json::json!({
+            "text": "export DB_PASSWORD=hunter2hunter2",
+            "items": [{"output": format!("curl -H 'Authorization: Bearer {JWT}'"), "n": 7}],
+        });
+        redact_json(&mut v);
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "text": "export DB_PASSWORD=[redacted]",
+                "items": [{"output": "curl -H 'Authorization: Bearer [redacted]'", "n": 7}],
+            })
+        );
     }
 
     #[test]

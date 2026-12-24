@@ -50,12 +50,17 @@ const calls = (page: import("@playwright/test").Page) => page.evaluate(() => (wi
 test("Accounts on a Quark Cluster lists Your agents from Quark Cloud", async ({ page }) => {
   const errors: string[] = [];
   page.on("pageerror", (e) => errors.push(e.message));
+  const sockets: string[] = [];
+  page.on("websocket", (w) => { if (w.url().includes("/v1/")) sockets.push(w.url()); });
   await page.goto("/?daemon=http://127.0.0.1:7392#/accounts");
   const mine = page.getByTestId("cloud-agents");
   await expect(mine).toBeVisible();
   await expect(mine).not.toContainText("didn't load");
   await expect(mine.getByTestId("my-agent-claude")).toBeVisible();
   expect(await calls(page)).toContainEqual({ method: "GET", path: "/v1/me/agents" });
+  // The live updates open without the sign-in token in their address.
+  await expect.poll(() => sockets.length).toBeGreaterThan(0);
+  expect(sockets.join()).not.toContain("token");
   expect(errors).toEqual([]);
 });
 
