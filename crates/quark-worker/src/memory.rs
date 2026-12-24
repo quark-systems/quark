@@ -106,6 +106,11 @@ pub trait ProjectMemory: Send + Sync {
         Ok(out)
     }
 
+    /// What every session of the Project is told first, if anything.
+    async fn charter(&self, _project: &ProjectId) -> Option<String> {
+        None
+    }
+
     /// Notes that a session read the memories `keys` in full: `task`'s, or
     /// the coordinator's.
     async fn was_read(&self, _project: &ProjectId, _task: Option<&TaskId>, _keys: &[String]) {}
@@ -147,12 +152,14 @@ pub fn index(memories: &[Memory], total: usize, max_bytes: usize) -> String {
     out
 }
 
-/// The section a worker's brief ends with: `top`, of the Project's `total`
-/// memories. `None` without memories.
-pub fn brief_section(top: &[Memory], total: usize) -> Option<String> {
+/// The section a worker's brief ends with: the Project's charter, then
+/// `top`, of its `total` memories. `None` without either.
+pub fn brief_section(charter: Option<&str>, top: &[Memory], total: usize) -> Option<String> {
+    let charter = charter.map(str::trim).filter(|c| !c.is_empty());
     if top.is_empty() {
-        return None;
+        return charter.map(str::to_string);
     }
+    let first = charter.map_or(String::new(), |c| format!("{c}\n\n"));
     let which = if top.len() < total {
         " These are the ones that bear most on your task; search the rest before you work out \
          something the Project may already know."
@@ -160,7 +167,7 @@ pub fn brief_section(top: &[Memory], total: usize) -> Option<String> {
         ""
     };
     Some(format!(
-        "Project memory: what this Quark Project has learned, kept apart from any Beads \
+        "{first}Project memory: what this Quark Project has learned, kept apart from any Beads \
          database the repo has (use the repo's own `bd` as its instructions say). Each line \
          is a memory's key and how it starts.{which} Read one in full with the `recall` tool, or \
          with `curl -s \"$QUARK_MEMORY_URL?key=<key>\"` (`?query=<words>` searches, no \
@@ -337,11 +344,11 @@ mod tests {
 
     #[test]
     fn no_memories_add_no_section() {
-        assert_eq!(brief_section(&[], 0), None);
-        let s = brief_section(&list(&[("k", "v")]), 1).unwrap();
+        assert_eq!(brief_section(None, &[], 0), None);
+        let s = brief_section(None, &list(&[("k", "v")]), 1).unwrap();
         assert!(s.contains("repo's own `bd`") && !s.contains("bear most"));
         assert!(s.ends_with("- `k`: v\n"));
-        let s = brief_section(&list(&[("k", "v")]), 9).unwrap();
+        let s = brief_section(None, &list(&[("k", "v")]), 9).unwrap();
         assert!(s.contains("bear most") && s.contains("…and 8 more"), "{s}");
     }
 

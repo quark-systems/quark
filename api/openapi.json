@@ -7491,6 +7491,66 @@
         }
       }
     },
+    "/v1/projects/{id}/memory/charter": {
+      "put": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Write the Project's charter: what every session is told first.",
+        "operationId": "write_charter",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WriteMemoryCharter"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Longer than 8 KB",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/projects/{id}/memory/commits/{commit}": {
       "get": {
         "tags": [
@@ -7539,6 +7599,205 @@
           },
           "500": {
             "description": "`project_repo_failed`: the repo could not be read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator": {
+      "get": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "The curator of the Project's memory: its settings, the charter, what it\nproposes and what was decided of late.",
+        "operationId": "get_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Turn the curator's own runs, or archiving without asking, on or off.",
+        "operationId": "update_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateMemoryCurator"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/decide": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Accept or decline what the curator proposes, several at once.",
+        "description": "Accepting archives what is replaced, merged or expired (each can be put\nback from the archive), marks a checked memory as fresh, writes the\ncharter, or asks the coordinator for a pull request to the docs. When\none cannot be carried out, those before it stand and the answer says why.",
+        "operationId": "decide",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DecideCuration"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`conflict`: already decided; `memory_changed`: a memory it names is gone",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/memory/curator/run": {
+      "post": {
+        "tags": [
+          "memory"
+        ],
+        "summary": "Run the curator now. It answers at once with `running`; a\n`beads.changed` event follows when it is done.",
+        "operationId": "run_curator",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MemoryCurator"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "`no_beads`, or `running` already",
             "content": {
               "application/json": {
                 "schema": {
@@ -16538,6 +16797,90 @@
           }
         }
       },
+      "CurationAction": {
+        "type": "string",
+        "description": "What the curator proposes to do with memories.",
+        "enum": [
+          "supersede",
+          "merge",
+          "expire",
+          "verify",
+          "graduate",
+          "charter"
+        ]
+      },
+      "CurationItem": {
+        "type": "object",
+        "description": "One change the curator proposes.",
+        "required": [
+          "id",
+          "action",
+          "keys",
+          "why",
+          "state",
+          "created_at"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/CurationAction"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "decided_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "decided_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`curator` when automatic archiving applied it."
+          },
+          "id": {
+            "type": "string"
+          },
+          "keep": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The memory that stays, for a supersede or merge."
+          },
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The memories it is about, by key."
+          },
+          "state": {
+            "$ref": "#/components/schemas/CurationState"
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The merged memory's text, or the charter."
+          },
+          "why": {
+            "type": "string"
+          }
+        }
+      },
+      "CurationState": {
+        "type": "string",
+        "enum": [
+          "proposed",
+          "accepted",
+          "declined",
+          "lapsed"
+        ]
+      },
       "DayCount": {
         "type": "object",
         "required": [
@@ -16559,6 +16902,24 @@
             "type": "integer",
             "format": "int32",
             "minimum": 0
+          }
+        }
+      },
+      "DecideCuration": {
+        "type": "object",
+        "description": "Decide some of what the curator proposes.",
+        "properties": {
+          "accept": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "decline": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         }
       },
@@ -20577,6 +20938,27 @@
           "forget"
         ]
       },
+      "MemoryCharter": {
+        "type": "object",
+        "description": "What every session of a Project is told first.",
+        "required": [
+          "text",
+          "updated_at",
+          "updated_by"
+        ],
+        "properties": {
+          "text": {
+            "type": "string",
+            "description": "Markdown."
+          },
+          "updated_at": {
+            "type": "string"
+          },
+          "updated_by": {
+            "type": "string"
+          }
+        }
+      },
       "MemoryCommit": {
         "type": "object",
         "description": "A Project repo commit that touched `memory/`.",
@@ -20608,6 +20990,59 @@
           },
           "subject": {
             "type": "string"
+          }
+        }
+      },
+      "MemoryCurator": {
+        "type": "object",
+        "description": "The curator of a Project's memory.",
+        "required": [
+          "enabled",
+          "auto_archive",
+          "running",
+          "items"
+        ],
+        "properties": {
+          "auto_archive": {
+            "type": "boolean",
+            "description": "Whether it archives what is replaced or expired without asking."
+          },
+          "charter": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/MemoryCharter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enabled": {
+            "type": "boolean",
+            "description": "Whether it runs by itself, at night and after many new memories."
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurationItem"
+            },
+            "description": "What waits for the user, then the latest decided."
+          },
+          "last_note": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What the last run did, in a sentence."
+          },
+          "last_run": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "running": {
+            "type": "boolean"
           }
         }
       },
@@ -27056,6 +27491,24 @@
           }
         }
       },
+      "UpdateMemoryCurator": {
+        "type": "object",
+        "description": "Change the curator's settings; an absent field stays.",
+        "properties": {
+          "auto_archive": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
       "UpdateMemoryDetails": {
         "type": "object",
         "description": "Correct what Quark thinks a memory is.",
@@ -27626,6 +28079,18 @@
               "null"
             ],
             "description": "What to say in the side chat."
+          }
+        }
+      },
+      "WriteMemoryCharter": {
+        "type": "object",
+        "description": "Write the charter; empty removes it.",
+        "required": [
+          "text"
+        ],
+        "properties": {
+          "text": {
+            "type": "string"
           }
         }
       },

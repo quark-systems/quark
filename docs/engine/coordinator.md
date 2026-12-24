@@ -20,7 +20,7 @@ It replaces firstmate's coordinator contract (`AGENTS.md`, the watcher's wake qu
 2. **Persona**: the pack's coordinator fragment, voice and flavor words (`quark-persona`). Switching a Project's pack changes this layer and nothing else.
 3. **Instructions**: the Project repo's `instructions.md`, then each code repo's `AGENTS.md` (or a `CLAUDE.md` that is more than a pointer to it), each cut at 48 KiB.
 4. **Group**: for a team Project, its program office, the office's charter (its `instructions.md`, 16 KiB), the group's pinned plan and the tools that reach the office; for a program office, its teams. quarkd writes it to `.quark/group.md` each pass (`group_brief`); see [project-groups.md](project-groups.md).
-5. **Memory**: the Project's memory entries, then the user's, front matter stripped, 24 KiB in all.
+5. **Memory**: the Project's charter ([Memory](../api/memory.md)), its memory entries, then the user's, front matter stripped, 24 KiB in all.
 6. **Skills**: each skill's name and description from `.agents/skills/*/SKILL.md` and `.claude/skills/*/SKILL.md` (a symlinked directory is listed once). The body is loaded on demand with `load_skill`.
 
 The log keeps a `PromptRecord` (each layer's source, size and digest, never the text) whenever a Project's prompt changes, so a persona switch or an edited `AGENTS.md` shows up there.

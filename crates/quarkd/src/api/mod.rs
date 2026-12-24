@@ -25,6 +25,7 @@ mod issue_hooks;
 mod lifecycle;
 mod long_answer;
 mod memory;
+mod memory_curator;
 mod memory_triage;
 mod merge_targets;
 mod metrics;
@@ -74,6 +75,7 @@ pub use decision_records::reconcile as reconcile_decision_records;
 pub use error::ApiError;
 pub use issue_hooks::spawn_poller as spawn_issue_poller;
 pub use issue_hooks::HOOK_PATH as ISSUE_HOOK_PATH;
+pub use memory_curator::spawn as spawn_memory_curator;
 pub use memory_triage::spawn as spawn_memory_triage;
 pub use openapi::ApiDoc;
 pub(crate) use project_move::at_work;
@@ -141,6 +143,10 @@ const MODULES: &[Module] = &[
     Module {
         router: memory::router,
         openapi: <memory::Api as OpenApi>::openapi,
+    },
+    Module {
+        router: memory_curator::router,
+        openapi: <memory_curator::Api as OpenApi>::openapi,
     },
     Module {
         router: firstmate_import::router,

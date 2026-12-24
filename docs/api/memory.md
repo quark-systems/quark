@@ -44,6 +44,27 @@ When an [Ollama](https://ollama.com) server on this machine has `nomic-embed-tex
 
 Coordinators and workers search the rest with `recall`; a side chat has no Quark tools. A team Project's sessions get its program office's memories too.
 
+## The charter
+
+A charter is the few rules and facts every session must know before anything else: at most 8 KB of Markdown the user writes, or accepts from the curator. It is the first part of the coordinator's memory layer and of the memory section in each worker's brief. A changed charter restarts an idle coordinator in its conversation, as any change to its prompt does. A team reads its program office's charter before its own.
+
+## The curator
+
+The curator (`crates/quarkd/src/memory_curator.rs`) runs at 3 AM on this machine's clock, or at the next chance when the machine slept, and by day once 15 memories were accepted since. It skips a Project with fewer than 10 memories, and one whose memories are unchanged for less than a week.
+
+It gathers the memories that read alike and the ones that faded, and asks the harness the coordinator uses, in a session of its own that can read the workspace and change nothing, what each needs:
+
+| It proposes | Accepting it |
+| :--- | :--- |
+| `supersede` | archives the older memories, naming the newer |
+| `merge` | gives one memory the combined text and archives the others |
+| `expire` | archives a memory that is no longer true |
+| `verify` | counts a memory it checked in the workspace as fresh |
+| `graduate` | asks the coordinator for a pull request to the repo's docs; the memory stays until that merged and `forget_memory` says where it went |
+| `charter` | writes the charter |
+
+It also fills in the topic of memories that have none. Nothing else changes until the user decides, a change they declined is not proposed again, and standing rules (`quark-rule-…`) are left alone. With `auto_archive` on, `supersede` and `expire` are carried out at once; both can be undone from the archive. When no agent answers, it proposes only near-copies and long-past snapshots.
+
 ## Routes
 
 | Route | What it does | Event |
@@ -57,6 +78,11 @@ Coordinators and workers search the rest with `recall`; a side chat has no Quark
 | `DELETE .../beads/memories/{key}` | archives it as forgotten | `beads.changed` |
 | `GET /v1/projects/{id}/memory/archive` | the archived memories, the latest first | |
 | `POST .../memory/archive/{key}/restore` | puts one back in force, as it was | `beads.changed` |
+| `GET /v1/projects/{id}/memory/curator` | the curator's settings, the charter, what it proposes and what was decided of late | |
+| `PATCH .../memory/curator` | sets `enabled` or `auto_archive` | |
+| `POST .../memory/curator/run` | runs it now, in the background | `beads.changed` when done |
+| `POST .../memory/curator/decide` | accepts and declines proposals by id | `beads.changed` |
+| `PUT .../memory/charter` | writes the charter; empty removes it | `beads.changed` |
 | `GET /v1/projects/{id}/memory` | the entries in the Project repo's `memory/`, each with the commit that added it | |
 | `GET .../memory/commits/{commit}` | shows that commit | |
 | `POST /v1/projects/{id}/memory/{entry_id}:promote` | copies an entry into user-level memory | |

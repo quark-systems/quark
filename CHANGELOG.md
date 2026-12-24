@@ -38,6 +38,8 @@ page lists every merged pull request.
   the rest by words with `recall`, and a wake names the few memories that bear on it.
 - A memory proposal can say which memories it replaces. Replaced and forgotten memories go to an archive with their text,
   and can be put back.
+- A curator looks over each Project's memory at night and proposes what to merge, replace, retire, confirm or move to the
+  docs, and a short charter every session reads first. It changes nothing until you accept, unless you let it archive.
 
 ### Security
 
