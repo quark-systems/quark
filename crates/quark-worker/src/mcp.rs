@@ -412,12 +412,12 @@ pub fn tools() -> Value {
         },
         {
             "name": "recall",
-            "description": "Read the Project's memory: what earlier work in this Quark Project learned. With `key`, one memory's full text; with `query`, the memories that mention it; with neither, the list of keys. Read only. The repo's own Beads database, if it has one, is separate.",
+            "description": "Read the Project's memory: what earlier work in this Quark Project learned. With `key`, one memory's full text; with `query`, the memories closest to its words, best first; with neither, the list of keys. Read only. The repo's own Beads database, if it has one, is separate.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "key": { "type": "string", "description": "A memory's key, as the list or the brief shows it" },
-                    "query": { "type": "string", "description": "Words to look for in keys and texts" }
+                    "query": { "type": "string", "description": "Words about what you want to know; each counts on its own, so name the things involved" }
                 }
             }
         },

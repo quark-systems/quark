@@ -59,6 +59,8 @@ pub mod issues;
 pub mod link_prompt;
 pub mod login_identity;
 pub mod memory;
+pub mod memory_book;
+pub mod memory_embed;
 pub mod memory_guard;
 pub mod metrics;
 pub mod native;
@@ -375,15 +377,26 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         }
         _ => None,
     };
+    // Coordinators' and side chats' view of the Projects' memories.
+    let project_memory = Arc::new(
+        beads::WorkerMemory::new(
+            std::env::var_os("QUARK_BD").map(Into::into),
+            layout.home.clone(),
+        )
+        .with_store(store.clone()),
+    );
     let engine: Arc<dyn EngineAdapter> = match (&native, &dispatch) {
         (Some(n), Some(d)) => Arc::new(
             engine::native::NativeEngine::new(Arc::new(events.clone()), n.supervisor.clone())
                 .with_dispatch(d.clone())
-                .with_project_setup(Arc::new(engine::native_project::ProjectSetup::new(
-                    sessions.clone(),
-                    layout.clone(),
-                    format!("http://{}", config.listen),
-                ))),
+                .with_project_setup(Arc::new(
+                    engine::native_project::ProjectSetup::new(
+                        sessions.clone(),
+                        layout.clone(),
+                        format!("http://{}", config.listen),
+                    )
+                    .with_memory(project_memory.clone()),
+                )),
         ),
         _ => config::build_engine(engine)?,
     };
@@ -587,11 +600,13 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         let wiring = native_coordinator::Wiring {
             brain: Arc::new(
                 coordinator_hands::InputBrain::new(store.clone(), chat_input.clone())
+                    .with_memory(project_memory.clone())
                     .with_compactor(compactor.clone()),
             ),
             hands: Arc::new(
                 coordinator_hands::EngineHands::new(store.clone(), engine.clone())
                     .with_channels(triggers.clone())
+                    .with_memory(project_memory.clone())
                     .with_side_chats(side_chats.clone())
                     .with_health(system_health::Probe {
                         store: store.clone(),
@@ -635,13 +650,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 )
                 .merge(coordinator_http::memory_router(
                     c.tokens(),
-                    Arc::new(
-                        beads::WorkerMemory::new(
-                            std::env::var_os("QUARK_BD").map(Into::into),
-                            layout.home.clone(),
-                        )
-                        .with_store(store.clone()),
-                    ),
+                    project_memory.clone(),
                     Arc::new(events.clone()),
                 ));
                 (

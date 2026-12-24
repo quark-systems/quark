@@ -216,7 +216,19 @@ pub enum ToolCall {
     /// read; a new call is refused with [`TELL_USER_RETIRED`].
     TellUser { text: String },
     /// Keep a fact in Project memory (as a proposal the user reviews).
-    Remember { fact: String },
+    Remember {
+        fact: String,
+        /// The memories it takes the place of, by key.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaces: Vec<String>,
+    },
+    /// Search the Project's memory, or read one in full.
+    Recall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
     /// Propose replacing a Project memory's text.
     ReviseMemory {
         key: String,
@@ -242,6 +254,9 @@ pub enum ToolCall {
         /// endorse: the text to send on in place of the worker's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
+        /// endorse: the memories it takes the place of, by key.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        replaces: Vec<String>,
         /// file: the issue it was filed as.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<String>,
@@ -421,6 +436,7 @@ impl ToolCall {
             ToolCall::WithdrawDecision { .. } => "withdraw_decision",
             ToolCall::TellUser { .. } => "tell_user",
             ToolCall::Remember { .. } => "remember",
+            ToolCall::Recall { .. } => "recall",
             ToolCall::ReviseMemory { .. } => "revise_memory",
             ToolCall::ForgetMemory { .. } => "forget_memory",
             ToolCall::MemoryProposals { .. } => "memory_proposals",
@@ -459,6 +475,7 @@ impl ToolCall {
                 | ToolCall::Task { .. }
                 | ToolCall::Screen { .. }
                 | ToolCall::LoadSkill { .. }
+                | ToolCall::Recall { .. }
                 | ToolCall::MemoryProposals { .. }
                 | ToolCall::Artifacts { .. }
                 | ToolCall::ReadArtifact { .. }
@@ -635,7 +652,14 @@ impl ToolCall {
                 blank("reason", reason)
             }
             ToolCall::TellUser { .. } => Err(TELL_USER_RETIRED.into()),
-            ToolCall::Remember { fact } => blank("fact", fact),
+            ToolCall::Remember { fact, replaces } => {
+                blank("fact", fact)?;
+                replaceable(replaces)
+            }
+            ToolCall::Recall { key, query } => match (key, query) {
+                (Some(_), Some(_)) => Err("give `key` or `query`, not both".into()),
+                _ => Ok(()),
+            },
             ToolCall::ReviseMemory { key, text, why } => {
                 blank("key", key)?;
                 blank("text", text)?;
@@ -661,11 +685,16 @@ impl ToolCall {
                 id,
                 verdict,
                 text,
+                replaces,
                 issue,
                 reason,
             } => {
                 blank("id", id)?;
                 blank("reason", reason)?;
+                replaceable(replaces)?;
+                if !replaces.is_empty() && verdict != "endorse" {
+                    return Err("`replaces` goes with `endorse`".into());
+                }
                 match verdict.as_str() {
                     "endorse" => match text {
                         Some(t) => blank("text", t),
@@ -889,6 +918,27 @@ fn priority_ok(p: Option<u8>) -> std::result::Result<(), String> {
         Some(n) if n > 4 => Err("`priority` is 0 (highest) to 4".into()),
         _ => Ok(()),
     }
+}
+
+/// `keys` can be memories another takes the place of: the user's standing
+/// rules change only with the decisions behind them.
+fn replaceable(keys: &[String]) -> Result<(), String> {
+    for k in keys {
+        let key = k.trim();
+        if key.is_empty()
+            || key.len() > 200
+            || key.starts_with('-')
+            || key.chars().any(char::is_control)
+        {
+            return Err(format!("`replaces`: {k:?} is not a memory key"));
+        }
+        if key.starts_with("quark-rule-") {
+            return Err(format!(
+                "`{key}` is a standing rule the user set: nothing takes its place but their new answer"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Why `start_task` refuses an `agent`, and what to do instead.
@@ -1182,12 +1232,29 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "remember",
-            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `create_issue`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change.",
-            input_schema: object(json!({"fact": text("The fact, standing alone.")}), &["fact"]),
+            description: "Propose a durable fact for Project memory, which the user reviews: how something in the Project works, a quirk a later worker would trip on, a preference or standing rule the user stated. Not for work still to do (a bug, follow-up, cleanup or unmet criterion is an issue: `create_issue`), not for a decision's answer (the decision log keeps it), and not for progress or state that will change. When it says something newer than a memory the Project has, or covers several, name those in `replaces`: once the user accepts, they move to the archive.",
+            input_schema: object(
+                json!({
+                    "fact": text("The fact, standing alone."),
+                    "replaces": {"type": "array", "items": {"type": "string"}, "description": "Keys of the memories it takes the place of."}
+                }),
+                &["fact"],
+            ),
+        },
+        ToolSpec {
+            name: "recall",
+            description: "The Project's memory. `query` finds memories by words, best first, the closest in full; `key` gives one in full; neither lists them all, what counts most now first. Your session started with only some of them: search before you plan, answer or brief a worker on something the Project may already know.",
+            input_schema: object(
+                json!({
+                    "query": text("Words the memory would have, such as `s1b dev deployment`."),
+                    "key": text("One memory's key.")
+                }),
+                &[],
+            ),
         },
         ToolSpec {
             name: "revise_memory",
-            description: "Propose replacing a Project memory's text, which the user reviews: when it went stale, was wrong, or duplicates another (revise one to say both, then forget the other). Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: change it only when the user asked.",
+            description: "Propose replacing a Project memory's text, which the user reviews: when it went stale, was wrong, or to keep its key. When a new fact takes the place of one or more memories, `remember` it with `replaces` instead. Name it by its key from `recall`. A `quark-rule-…` memory is the user's standing rule: change it only when the user asked.",
             input_schema: object(
                 json!({
                     "key": text("The memory's key."),
@@ -1213,6 +1280,7 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "id": text("The proposal's id (mpr_…)."),
                     "verdict": {"type": "string", "enum": ["endorse", "file", "drop"]},
                     "text": text("endorse only: the text to send on instead of the worker's."),
+                    "replaces": {"type": "array", "items": {"type": "string"}, "description": "endorse only: keys of the memories it takes the place of, which move to the archive once the user accepts."},
                     "issue": text("file only: the issue's id from `create_issue`."),
                     "reason": text("Why, in one line.")
                 }),
@@ -1229,7 +1297,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "forget_memory",
-            description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `bd memories`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
+            description: "Propose removing a Project memory, which the user reviews: it is no longer true, it was work rather than a fact (file the issue too), or another memory already says it. Name it by its key from `recall`. A `quark-rule-…` memory is the user's standing rule: forget it only when the user asked.",
             input_schema: object(
                 json!({
                     "key": text("The memory's key."),
@@ -1487,7 +1555,8 @@ mod tests {
                 "answers": {"task": "t1", "key": "schema"}
             }),
             "withdraw_decision" => json!({"number": 3, "reason": "covered by D-4"}),
-            "remember" => json!({"fact": "f"}),
+            "remember" => json!({"fact": "f", "replaces": ["k"]}),
+            "recall" => json!({"query": "dev stack"}),
             "revise_memory" => json!({"key": "k", "text": "t", "why": "w"}),
             "forget_memory" => json!({"key": "k", "why": "w"}),
             "memory_proposals" => json!({"state": "all"}),

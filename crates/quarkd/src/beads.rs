@@ -39,7 +39,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::task::JoinHandle;
 
-use crate::store::Store;
+use crate::memory_book;
+use crate::store::{BookEntry, Store};
 
 mod decisions;
 pub mod firstmate;
@@ -155,45 +156,28 @@ pub fn beads_dir(home: &Path, project_id: &str) -> PathBuf {
     dir_of(home, project_id).join(".beads")
 }
 
-/// Longest a `bd prime` for a coordinator's prompt may take.
-const PRIME_TIMEOUT: Duration = Duration::from_secs(15);
+/// Longest a read of the memories for a session may take.
+const MEMORIES_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The Project's Beads memories as `bd prime --memories-only` prints them,
-/// for a coordinator whose harness has no session-start hook to run it
-/// (Codex, Pi): Claude Code gets them from the hook [`crate::coordinator_http`]
-/// installs. `None` without `bd`, without a database yet, or when it prints
-/// nothing.
-pub async fn prime_memories(bd: &Path, home: &Path, project_id: &str) -> Option<String> {
-    let (key, value) = agent_env(home, project_id);
-    let mut cmd = Command::new(bd);
-    cmd.args(["prime", "--memories-only"])
-        .env(key, value)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-    let out = match tokio::time::timeout(PRIME_TIMEOUT, cmd.output()).await {
-        Ok(Ok(out)) if out.status.success() => out,
-        Ok(Ok(_)) | Ok(Err(_)) => return None,
-        Err(_) => {
-            tracing::warn!(project = %project_id, "bd prime took too long; the coordinator starts without its memories");
-            return None;
-        }
-    };
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (!text.is_empty()).then_some(text)
-}
+/// How long one read of a Project's memories serves: a brief or a `recall`
+/// asks for them more than once.
+const MEMORIES_FRESH: Duration = Duration::from_secs(2);
 
-/// The Project's Beads memories (key to text) for its workers, read from
+/// The Project's Beads memories (key to text) for its agents, read from
 /// the Project's database whatever repo the worker is in: workers run with no
 /// `BEADS_DIR`, so a repo's own Beads database stays the repo's.
 ///
 /// With a store, a team Project's memories also hold its program office's
 /// (the group's memory); the team's own win where both have a key.
+///
+/// The store also knows how each memory ages and is used, so
+/// [`relevant`](quark_worker::ProjectMemory::relevant) ranks by more than
+/// words ([`crate::memory_book`]).
 pub struct WorkerMemory {
     bd: PathBuf,
     home: PathBuf,
     store: Option<std::sync::Arc<crate::store::Store>>,
+    read: Mutex<HashMap<String, (std::time::Instant, Vec<BookEntry>)>>,
 }
 
 impl WorkerMemory {
@@ -203,6 +187,7 @@ impl WorkerMemory {
             bd: bd.unwrap_or_else(|| PathBuf::from("bd")),
             home,
             store: None,
+            read: Mutex::default(),
         }
     }
 
@@ -221,6 +206,66 @@ impl WorkerMemory {
             .ok()
             .flatten()
     }
+
+    /// The memories a session of `project` has: its own, and its program
+    /// office's under keys it has none of its own for. `None` without a
+    /// store.
+    async fn book(&self, project: &str) -> quark_core::Result<Option<Vec<BookEntry>>> {
+        let Some(store) = &self.store else {
+            return Ok(None);
+        };
+        if let Some((at, entries)) = self.read.lock().unwrap().get(project) {
+            if at.elapsed() < MEMORIES_FRESH {
+                return Ok(Some(entries.clone()));
+            }
+        }
+        let read = |id: String| async move {
+            let entries = memory_book::current(store, &self.bd, &self.home, &id).await?;
+            crate::memory_embed::catch_up(store, &id, &entries);
+            Ok::<_, quark_core::CoreError>(entries)
+        };
+        let mut own = read(project.to_string()).await?;
+        if let Some(parent) = self.parent(project).await {
+            match read(parent.clone()).await {
+                Ok(group) => {
+                    let has: HashSet<String> = own.iter().map(|e| e.key.clone()).collect();
+                    own.extend(group.into_iter().filter(|e| !has.contains(&e.key)));
+                }
+                Err(e) => {
+                    tracing::warn!(%project, %parent, error = %e, "the group's memories were not read")
+                }
+            }
+        }
+        self.read.lock().unwrap().insert(
+            project.to_string(),
+            (std::time::Instant::now(), own.clone()),
+        );
+        Ok(Some(own))
+    }
+
+    /// The memories that share at least two rare words with `text`, or are
+    /// close to it in meaning: worth a session's attention without it
+    /// asking.
+    pub async fn telling(
+        &self,
+        project: &str,
+        text: &str,
+        limit: usize,
+    ) -> quark_core::Result<Vec<quark_worker::memory::Memory>> {
+        let Some(book) = self.book(project).await? else {
+            return Ok(Vec::new());
+        };
+        if book.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = time::OffsetDateTime::now_utc();
+        Ok(memory_book::rank(&book, text, None, now, usize::MAX)
+            .into_iter()
+            .filter(|h| h.rare >= 2)
+            .take(limit)
+            .map(|h| (h.entry.key.clone(), h.entry.text.clone()))
+            .collect())
+    }
 }
 
 #[async_trait::async_trait]
@@ -229,58 +274,109 @@ impl quark_worker::ProjectMemory for WorkerMemory {
         &self,
         project: &quark_core::ProjectId,
     ) -> quark_core::Result<BTreeMap<String, String>> {
-        let mut own = self.read(project.as_str()).await?;
-        if let Some(parent) = self.parent(project.as_str()).await {
-            match self.read(&parent).await {
-                Ok(group) => {
-                    for (k, v) in group {
-                        own.entry(k).or_insert(v);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(project = %project, parent = %parent, error = %e, "the group's memories were not read")
-                }
-            }
+        match self.book(project.as_str()).await? {
+            Some(book) => Ok(book.into_iter().map(|e| (e.key, e.text)).collect()),
+            None => read_memories(&self.bd, &self.home, project.as_str()).await,
         }
-        Ok(own)
+    }
+
+    async fn relevant(
+        &self,
+        project: &quark_core::ProjectId,
+        query: &str,
+        limit: usize,
+    ) -> quark_core::Result<Vec<quark_worker::memory::Memory>> {
+        let Some(book) = self.book(project.as_str()).await? else {
+            let all = self.memories(project).await?;
+            return Ok(quark_worker::memory::by_words(all, query, limit));
+        };
+        let embedded = if query.trim().is_empty() || book.iter().all(|e| e.embedding.is_none()) {
+            None
+        } else {
+            crate::memory_embed::question(query).await
+        };
+        let now = time::OffsetDateTime::now_utc();
+        let q = embedded.as_ref().map(|(m, v)| (m.as_str(), v.as_slice()));
+        Ok(memory_book::rank(&book, query, q, now, limit)
+            .into_iter()
+            .map(|h| (h.entry.key.clone(), h.entry.text.clone()))
+            .collect())
+    }
+
+    async fn was_read(
+        &self,
+        project: &quark_core::ProjectId,
+        task: Option<&quark_core::TaskId>,
+        keys: &[String],
+    ) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let parent = self.parent(project.as_str()).await;
+        let (own, keys) = (project.as_str().to_string(), keys.to_vec());
+        let task = task.map(|t| t.as_str().to_string());
+        let counted = tokio::task::spawn_blocking(move || {
+            // A key of the Project's own hides the group's.
+            let (mine, theirs): (Vec<_>, Vec<_>) = {
+                let has: HashSet<String> = store
+                    .memory_book(&own)?
+                    .into_iter()
+                    .filter(|e| e.archived.is_none())
+                    .map(|e| e.key)
+                    .collect();
+                keys.into_iter().partition(|k| has.contains(k))
+            };
+            store.record_memory_reads(&own, &mine, task.as_deref())?;
+            if let Some(p) = parent.filter(|_| !theirs.is_empty()) {
+                store.record_memory_reads(&p, &theirs, task.as_deref())?;
+            }
+            Ok::<_, crate::store::StoreError>(())
+        })
+        .await;
+        if let Ok(Err(e)) = counted {
+            tracing::warn!(%project, error = %e, "reads of memories were not counted");
+        }
     }
 }
 
-impl WorkerMemory {
-    /// One Project's own memories.
-    async fn read(&self, project: &str) -> quark_core::Result<BTreeMap<String, String>> {
-        let dir = dir_of(&self.home, project);
-        if !dir.join(".beads").join("metadata.json").is_file() {
-            return Ok(BTreeMap::new());
-        }
-        let (key, value) = agent_env(&self.home, project);
-        let mut cmd = Command::new(&self.bd);
-        cmd.args(["memories", "--json"])
-            .current_dir(&dir)
-            .env(key, value)
-            .env("BD_NON_INTERACTIVE", "1")
-            .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let backend = |m: String| quark_core::CoreError::Backend(format!("bd memories: {m}"));
-        let out = match tokio::time::timeout(PRIME_TIMEOUT, output_retrying_busy(&mut cmd)).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => return Err(backend(e.to_string())),
-            Err(_) => {
-                return Err(backend(format!(
-                    "no answer in {}s",
-                    PRIME_TIMEOUT.as_secs()
-                )))
-            }
-        };
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(backend(err.lines().next().unwrap_or("failed").to_string()));
-        }
-        parse_memories(&out.stdout).map_err(|e| backend(format!("unreadable output: {e}")))
+/// One Project's own memories, as `bd` at `bd` reads them; empty before it
+/// has a database.
+pub async fn read_memories(
+    bd: &Path,
+    home: &Path,
+    project: &str,
+) -> quark_core::Result<BTreeMap<String, String>> {
+    let dir = dir_of(home, project);
+    if !dir.join(".beads").join("metadata.json").is_file() {
+        return Ok(BTreeMap::new());
     }
+    let (key, value) = agent_env(home, project);
+    let mut cmd = Command::new(bd);
+    cmd.args(["memories", "--json"])
+        .current_dir(&dir)
+        .env(key, value)
+        .env("BD_NON_INTERACTIVE", "1")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let backend = |m: String| quark_core::CoreError::Backend(format!("bd memories: {m}"));
+    let out = match tokio::time::timeout(MEMORIES_TIMEOUT, output_retrying_busy(&mut cmd)).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => return Err(backend(e.to_string())),
+        Err(_) => {
+            return Err(backend(format!(
+                "no answer in {}s",
+                MEMORIES_TIMEOUT.as_secs()
+            )))
+        }
+    };
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(backend(err.lines().next().unwrap_or("failed").to_string()));
+    }
+    parse_memories(&out.stdout).map_err(|e| backend(format!("unreadable output: {e}")))
 }
 
 /// `cmd.output()`, tried again briefly on `ETXTBSY`: a `bd` written just
@@ -432,7 +528,7 @@ impl Beads {
             cmd.env(k, v);
         }
         let shown = args.join(" ");
-        let out = match tokio::time::timeout(limit, cmd.output()).await {
+        let out = match tokio::time::timeout(limit, output_retrying_busy(&mut cmd)).await {
             Err(_) => {
                 return Err(BeadsError::Bd {
                     args: shown,
@@ -875,15 +971,21 @@ impl Beads {
         home: &Path,
         project_id: &str,
     ) -> Result<Vec<BeadsMemory>, BeadsError> {
-        let dir = Self::ready_dir(home, project_id)?;
-        let raw: BTreeMap<String, serde_json::Value> = self.json(&dir, &["memories"]).await?;
+        Self::ready_dir(home, project_id)?;
+        let live = memory_book::current(store, &self.bd, home, project_id)
+            .await
+            .map_err(|e| BeadsError::Unavailable(e.to_string()))?;
+        let book = store.memory_book(project_id).unwrap_or_default();
+        let replaced = memory_book::replaced_by(&book);
+        let now = time::OffsetDateTime::now_utc();
         let accepted = store
             .list_memory_proposals(project_id, Some(MemoryProposalState::Accepted))
             .unwrap_or_default();
-        Ok(raw
+        Ok(live
             .into_iter()
-            .filter_map(|(key, v)| Some((key, v.as_str()?.to_string())))
-            .map(|(key, value)| {
+            .map(|e| {
+                let details = Some(memory_book::details(&e, &replaced, now));
+                let (key, value) = (e.key, e.text);
                 let from = accepted
                     .iter()
                     .filter_map(|p| p.entry.as_ref())
@@ -895,9 +997,53 @@ impl Beads {
                     accepted_by: from.and_then(|e| e.accepted_by.clone()),
                     key,
                     value,
+                    details,
                 }
             })
             .collect())
+    }
+
+    /// The Project's memories, key to text.
+    pub async fn raw_memories(
+        &self,
+        home: &Path,
+        project_id: &str,
+    ) -> Result<BTreeMap<String, String>, BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        let raw: BTreeMap<String, serde_json::Value> = self.json(&dir, &["memories"]).await?;
+        Ok(raw
+            .into_iter()
+            .filter_map(|(k, v)| Some((k, v.as_str()?.to_string())))
+            .collect())
+    }
+
+    /// Commits what the database holds. With a server, `bd` leaves each
+    /// write in the working set, where a push does not take it and a reset
+    /// loses it. An older `bd` without the command changes nothing.
+    async fn commit(&self, dir: &Path) {
+        if let Err(e) = self
+            .bd(dir, &["dolt", "commit", "-m", "Project memory"], &[])
+            .await
+        {
+            tracing::debug!(error = %e, "the memories' database was not committed");
+        }
+    }
+
+    /// Stores `text` under `key`, whether or not it is there.
+    pub async fn put_memory(
+        &self,
+        store: &Store,
+        home: &Path,
+        project_id: &str,
+        key: &str,
+        text: &str,
+    ) -> Result<(), BeadsError> {
+        let dir = Self::ready_dir(home, project_id)?;
+        self.bd(&dir, &["remember", "--key", key, "--", text], &[])
+            .await?;
+        self.commit(&dir).await;
+        changed(store, project_id, None, "memory");
+        Ok(())
     }
 
     /// Every issue (with its labels, dependencies and comments) and every
@@ -966,6 +1112,7 @@ impl Beads {
         let key = memory_key(text, |k| raw.contains_key(k));
         self.bd(&dir, &["remember", "--key", &key, "--", text], &[])
             .await?;
+        self.commit(&dir).await;
         changed(store, project_id, None, "memory");
         Ok(key)
     }
@@ -1223,6 +1370,7 @@ impl Beads {
         }
         self.bd(&dir, &["remember", "--key", key, "--", text], &[])
             .await?;
+        self.commit(&dir).await;
         changed(store, project_id, None, "memory");
         Ok(())
     }
@@ -1247,6 +1395,7 @@ impl Beads {
             return Err(BeadsError::NotFound(format!("no memory {key}")));
         }
         self.bd(&dir, &["forget", key], &[]).await?;
+        self.commit(&dir).await;
         changed(store, project_id, None, "memory");
         Ok(())
     }

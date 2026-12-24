@@ -267,14 +267,14 @@ async fn memory_text(
         return not_found();
     }
     let pid = ProjectId::new(project.clone());
-    let m = match r.memory.memories(&pid).await {
+    let m = match r.memory.relevant(&pid, "", usize::MAX).await {
         Ok(m) => m,
         Err(e) => {
             tracing::warn!(%project, error = %e, "the coordinator's session starts without the Project's memory");
             return (StatusCode::SERVICE_UNAVAILABLE, e.to_string()).into_response();
         }
     };
-    let text = session_memory(&m);
+    let text = session_memory(&m, MAX_SESSION_MEMORY_BYTES);
     let primed = quark_worker::memory::MemoryEvent::Primed {
         role: "coordinator".into(),
         count: m.len(),
@@ -836,30 +836,32 @@ fn prime_hook(urls: &CoordinatorUrls) -> String {
 /// Most bytes [`memory`] answers with.
 pub const MAX_SESSION_MEMORY_BYTES: usize = 8 * 1024;
 
+/// Most bytes of memory in a prompt file, for a harness without a
+/// session-start hook: no harness cuts it, but every session pays for it.
+pub const MAX_PROMPT_MEMORY_BYTES: usize = 16 * 1024;
+
 /// The Project's memory as a coordinator's session starts with it: the
 /// standing rules (`quark-rule-…`) in full, since the coordinator applies
-/// them on its own, then every other memory as its key and first line, with
-/// `bd recall` for the rest. At most [`MAX_SESSION_MEMORY_BYTES`].
-pub fn session_memory(memories: &std::collections::BTreeMap<String, String>) -> String {
+/// them on its own, then the other memories in the order given (the ones
+/// that count most now first) as key and first line, as many as fit in about
+/// `budget` bytes. The `recall` tool finds the rest.
+pub fn session_memory(memories: &[quark_worker::memory::Memory], budget: usize) -> String {
     if memories.is_empty() {
         return String::new();
     }
-    let (rules, rest): (
-        std::collections::BTreeMap<_, _>,
-        std::collections::BTreeMap<_, _>,
-    ) = memories
+    let (mut rules, rest): (Vec<_>, Vec<_>) = memories
         .iter()
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .partition(|(k, _)| k.starts_with("quark-rule-"));
+        .cloned()
+        .partition(|(k, _)| k.starts_with(crate::beads::RULE_KEY_PREFIX));
+    rules.sort();
     let mut out = format!("# Project memory ({})\n\n", memories.len());
-    let budget = MAX_SESSION_MEMORY_BYTES;
     if !rules.is_empty() {
         out.push_str("Standing rules the user set; decide the cases they cover yourself:\n\n");
         for (k, v) in &rules {
             let entry = format!("## {k}\n\n{}\n\n", v.trim());
             if out.len() + entry.len() > budget / 2 {
                 out.push_str(&format!(
-                    "## {k}\n\n(Too long to show here: `bd recall {k}`.)\n\n"
+                    "## {k}\n\n(Too long to show here: `recall` it by its key.)\n\n"
                 ));
                 continue;
             }
@@ -868,13 +870,33 @@ pub fn session_memory(memories: &std::collections::BTreeMap<String, String>) -> 
     }
     if !rest.is_empty() {
         out.push_str(
-            "What the Project learned, one line each. Read one in full with `bd recall <key>`, \
-             search with `bd memories <word>`:\n\n",
+            "What the Project learned, one line each, what counts most now first. Before you \
+             plan or answer from what you remember, search the rest with the `recall` tool: \
+             `query` finds by words, `key` gives one in full.\n\n",
         );
         let left = budget.saturating_sub(out.len()).max(512);
-        out.push_str(&quark_worker::memory::index(&rest, left).replace(
-            "call `recall` with no arguments for the whole list",
-            "`bd memories` lists them all",
+        out.push_str(&quark_worker::memory::index(&rest, rest.len(), left));
+    }
+    out
+}
+
+/// The Project's memory for a session that cannot look more of it up (a
+/// side chat): the memories in full, in the order given, as many as fit in
+/// `budget` bytes.
+pub fn memory_in_full(memories: &[quark_worker::memory::Memory], budget: usize) -> String {
+    let mut out = String::new();
+    let mut left = 0;
+    for (k, v) in memories {
+        let entry = format!("### {k}\n{}\n\n", v.trim());
+        if out.len() + entry.len() > budget {
+            left += 1;
+        } else {
+            out.push_str(&entry);
+        }
+    }
+    if left > 0 {
+        out.push_str(&format!(
+            "({left} more are not shown; the coordinator can look them up with its `recall` tool.)\n"
         ));
     }
     out
@@ -1237,30 +1259,45 @@ mod tests {
 
     #[test]
     fn session_memory_shows_rules_in_full_and_lists_the_rest() {
-        assert_eq!(session_memory(&Default::default()), "");
-        let m: std::collections::BTreeMap<String, String> = [
+        assert_eq!(session_memory(&[], 8192), "");
+        let m = [
+            ("zebra", "Counts most now."),
             (
-                "quark-rule-merge".to_string(),
-                "Merge your own PRs once CI is green.\nRebase first.".to_string(),
+                "gates",
+                "Run the gates on the committed head.\nNot the tree.",
             ),
             (
-                "gates".to_string(),
-                "Run the gates on the committed head.\nNot the tree.".to_string(),
+                "quark-rule-merge",
+                "Merge your own PRs once CI is green.\nRebase first.",
             ),
         ]
-        .into();
-        let out = session_memory(&m);
-        assert!(out.starts_with("# Project memory (2)\n"), "{out}");
+        .map(|(k, v)| (k.to_string(), v.to_string()));
+        let out = session_memory(&m, 8192);
+        assert!(out.starts_with("# Project memory (3)\n"), "{out}");
         assert!(out.contains(
             "## quark-rule-merge\n\nMerge your own PRs once CI is green.\nRebase first."
         ));
-        assert!(out.contains("- `gates`: Run the gates on the committed head.\n"));
+        assert!(out.contains(
+            "- `zebra`: Counts most now.\n- `gates`: Run the gates on the committed head.\n"
+        ));
         assert!(!out.contains("Not the tree."));
     }
 
     #[test]
+    fn a_side_chat_gets_whole_memories_within_its_budget() {
+        let m = [("a", "One."), ("b", &"x".repeat(200)), ("c", "Three.")]
+            .map(|(k, v)| (k.to_string(), v.to_string()));
+        let out = memory_in_full(&m, 100);
+        assert!(
+            out.starts_with("### a\nOne.\n\n### c\nThree.\n\n(1 more"),
+            "{out}"
+        );
+        assert_eq!(memory_in_full(&[], 100), "");
+    }
+
+    #[test]
     fn session_memory_stays_under_its_cap() {
-        let m: std::collections::BTreeMap<String, String> = (0..200)
+        let m: Vec<_> = (0..200)
             .map(|i| {
                 (
                     format!("memory-{i:03}"),
@@ -1269,10 +1306,13 @@ mod tests {
             })
             .chain((0..20).map(|i| (format!("quark-rule-{i:02}"), "rule ".repeat(100))))
             .collect();
-        let out = session_memory(&m);
-        assert!(out.len() <= MAX_SESSION_MEMORY_BYTES + 200, "{}", out.len());
-        assert!(out.contains("`bd memories` lists them all"));
-        assert!(out.contains("(Too long to show here: `bd recall quark-rule-"));
+        for budget in [MAX_SESSION_MEMORY_BYTES, MAX_PROMPT_MEMORY_BYTES] {
+            let out = session_memory(&m, budget);
+            assert!(out.len() <= budget + 200, "{}", out.len());
+            assert!(out.contains("more; call `recall` with a `query`"));
+        }
+        let out = session_memory(&m, MAX_SESSION_MEMORY_BYTES);
+        assert!(out.contains("(Too long to show here: `recall` it by its key.)"));
     }
 
     #[tokio::test]
@@ -1310,7 +1350,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             String::from_utf8(body.to_vec()).unwrap(),
-            session_memory(&[("gates".to_string(), "Run the gates.".to_string())].into())
+            session_memory(
+                &[("gates".to_string(), "Run the gates.".to_string())],
+                MAX_SESSION_MEMORY_BYTES
+            )
         );
         let res = app.oneshot(get("/p1/wrong/memory".into())).await.unwrap();
         assert_eq!(res.status(), StatusCode::NOT_FOUND);

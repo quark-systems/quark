@@ -876,7 +876,7 @@ pub struct SideChats {
     harnesses: Option<Arc<HarnessRegistry>>,
     accounts: Option<Arc<Accounts>>,
     pub(crate) home: PathBuf,
-    bd: PathBuf,
+    memory: crate::beads::WorkerMemory,
     pub(crate) beads: Option<Arc<crate::beads::Beads>>,
     triggers: Option<Arc<quark_triggers::Engine>>,
     asker: Arc<dyn Asker>,
@@ -890,14 +890,17 @@ pub struct SideChats {
 
 impl SideChats {
     pub fn new(store: Arc<Store>, home: PathBuf, asker: Arc<dyn Asker>) -> Self {
+        let memory = crate::beads::WorkerMemory::new(
+            std::env::var_os("QUARK_BD").map(PathBuf::from),
+            home.clone(),
+        )
+        .with_store(store.clone());
         Self {
             store,
             harnesses: None,
             accounts: None,
             home,
-            bd: std::env::var_os("QUARK_BD")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("bd")),
+            memory,
             beads: None,
             triggers: None,
             asker,
@@ -1347,11 +1350,28 @@ impl SideChats {
                 }
             }
         }
-        if let Some(m) = crate::beads::prime_memories(&self.bd, &self.home, &pid).await {
-            out.push_str(&format!(
-                "\n## Project memory and standing rules\n{}\n",
-                m.trim()
-            ));
+        let memories = quark_worker::ProjectMemory::relevant(
+            &self.memory,
+            &quark_core::ProjectId::from(pid.as_str()),
+            "",
+            usize::MAX,
+        )
+        .await;
+        match memories {
+            Ok(m) if !m.is_empty() => {
+                let text = crate::coordinator_http::memory_in_full(
+                    &m,
+                    crate::coordinator_http::MAX_PROMPT_MEMORY_BYTES,
+                );
+                out.push_str(&format!(
+                    "\n## Project memory and standing rules\n{}\n",
+                    text.trim()
+                ));
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::warn!(project = %pid, error = %e, "a side chat starts without the Project's memories")
+            }
         }
         if let Some(a) = &chat.anchor {
             out.push_str(&format!(
@@ -1603,6 +1623,7 @@ impl SideChats {
                     change: quark_systems::MemoryChange::Add,
                     target: None,
                     reason: Some(format!("From side chat \"{}\"", chat.title)),
+                    replaces: Vec::new(),
                 };
                 let (s, p) = (self.store.clone(), pid.clone());
                 blocking(move || s.propose_memory(&p, proposal)).await?;

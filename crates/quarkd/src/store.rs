@@ -34,6 +34,7 @@ mod decisions;
 mod failover;
 mod issue_tracking;
 mod memory;
+mod memory_book;
 mod migrations;
 mod outbox;
 mod owners;
@@ -50,6 +51,7 @@ mod side_chats;
 mod switches;
 mod task_issues;
 pub use issue_tracking::DecisionRecord;
+pub use memory_book::BookEntry;
 pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 

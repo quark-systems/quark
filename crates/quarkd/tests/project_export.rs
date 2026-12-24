@@ -221,6 +221,7 @@ fn seed_decisions_and_proposals(h: &Harness, pid: &str) {
                 change: Default::default(),
                 target: None,
                 reason: None,
+                replaces: Vec::new(),
             },
         )
         .unwrap();

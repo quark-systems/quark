@@ -926,6 +926,7 @@ impl Projector {
                 change: quark_systems::MemoryChange::Add,
                 target: None,
                 reason: None,
+                replaces: Vec::new(),
             };
             let store = self.store.clone();
             let project_id = ws.project_id.clone();
