@@ -464,11 +464,12 @@ impl Supervisor {
             let top = memory
                 .for_brief(project, brief, quark_worker::memory::BRIEF_MEMORIES)
                 .await?;
-            Ok::<_, quark_core::CoreError>((count, top))
+            let charter = memory.charter(project).await;
+            Ok::<_, quark_core::CoreError>((count, top, charter))
         };
         match tokio::time::timeout(MEMORY_READ_TIMEOUT, read).await {
-            Ok(Ok((count, top))) => {
-                let section = quark_worker::memory::brief_section(&top, count)?;
+            Ok(Ok((count, top, charter))) => {
+                let section = quark_worker::memory::brief_section(charter.as_deref(), &top, count)?;
                 let primed = quark_worker::memory::MemoryEvent::Primed {
                     role: "worker".into(),
                     count,

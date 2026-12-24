@@ -967,6 +967,10 @@ async fn settings(
     };
     let id = project.id.clone();
     db(state, move |s| s.update_project(&id, input)).await?;
+    if let Some(text) = p.memory_charter.clone() {
+        let id = project.id.clone();
+        db(state, move |s| s.set_memory_charter(&id, &text, "import")).await?;
+    }
     Ok(())
 }
 

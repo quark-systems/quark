@@ -1129,6 +1129,35 @@ impl SideChats {
         self.run(&chat, &session, prompt, SYSTEM).await
     }
 
+    /// One answer to `prompt`, from a session of its own that can read the
+    /// Project's workspace and change nothing, kept in no chat.
+    pub(crate) async fn judge(
+        &self,
+        project_id: &str,
+        prompt: String,
+        system: &str,
+    ) -> Res<String> {
+        let pick = self.pick(project_id, None, None).await?;
+        let (s, pid) = (self.store.clone(), project_id.to_string());
+        let workspace = blocking(move || s.get_project(&pid))
+            .await?
+            .workspace_path
+            .map(PathBuf::from);
+        let req = AskRequest {
+            harness: pick.harness,
+            bin: pick.bin,
+            model: pick.model,
+            cwd: self.home.join("curator").join(project_id),
+            workspace,
+            prompt,
+            system: system.to_string(),
+            session: None,
+            env: pick.env,
+        };
+        let reply = self.asker.ask(req).await;
+        Ok(reply.map_err(SideChatError::Failed)?.text)
+    }
+
     /// Runs `prompt` in the chat's session, recording which session it was.
     pub(crate) async fn run(
         &self,
@@ -1137,7 +1166,13 @@ impl SideChats {
         prompt: String,
         system: &str,
     ) -> Res<String> {
-        let pick = self.pick(chat, session).await?;
+        let pick = self
+            .pick(
+                &chat.project_id,
+                session.harness.as_deref(),
+                session.model.as_deref(),
+            )
+            .await?;
         let (s, pid) = (self.store.clone(), chat.project_id.clone());
         let workspace = blocking(move || s.get_project(&pid))
             .await?
@@ -1186,31 +1221,34 @@ impl SideChats {
 
     /// The harness to answer with: the chat's own, else the coordinator's
     /// when it can, else the first installed of [`HARNESSES`].
-    async fn pick(&self, chat: &SideChat, session: &crate::store::SideChatSession) -> Res<Pick> {
+    async fn pick(
+        &self,
+        project_id: &str,
+        harness: Option<&str>,
+        model: Option<&str>,
+    ) -> Res<Pick> {
         let Some(reg) = &self.harnesses else {
             // Tests run without harnesses: the asker answers.
-            let harness = session
-                .harness
-                .clone()
-                .unwrap_or_else(|| "claude-code".into());
+            let harness = harness.unwrap_or("claude-code").to_string();
             return Ok(Pick {
-                model: session.model.clone().or_else(|| default_model(&harness)),
+                model: model
+                    .map(str::to_string)
+                    .or_else(|| default_model(&harness)),
                 harness,
                 bin: PathBuf::from("claude"),
                 env: Vec::new(),
             });
         };
-        let (s, pid) = (self.store.clone(), chat.project_id.clone());
+        let (s, pid) = (self.store.clone(), project_id.to_string());
         let agent = blocking(move || s.get_project(&pid)).await?.agent_config;
         let coord = agent
             .as_ref()
             .and_then(|a| reg.resolve(&a.harness))
             .map(|h| h.id().to_string());
         let mut order: Vec<String> = Vec::new();
-        for id in session
-            .harness
+        for id in harness
             .iter()
-            .cloned()
+            .map(|h| h.to_string())
             .chain(coord.clone())
             .chain(HARNESSES.iter().map(|h| h.to_string()))
         {
@@ -1223,13 +1261,12 @@ impl SideChats {
             let Some(bin) = h.detect(reg.env()).await.path else {
                 continue;
             };
-            let model = session
-                .model
-                .clone()
-                .filter(|_| session.harness.as_deref().is_none_or(|x| x == id))
+            let model = model
+                .map(str::to_string)
+                .filter(|_| harness.is_none_or(|x| x == id))
                 .or_else(|| default_model(&id));
             let env = self
-                .env(&chat.project_id, &id, coord.as_deref(), agent.as_ref())
+                .env(project_id, &id, coord.as_deref(), agent.as_ref())
                 .await;
             return Ok(Pick {
                 harness: id,

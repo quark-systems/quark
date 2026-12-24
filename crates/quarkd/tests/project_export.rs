@@ -1044,6 +1044,9 @@ async fn importing_again_finishes_the_settings() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    from.store
+        .set_memory_charter(&pid, "Run the gates.", "user")
+        .unwrap();
     let uri = format!("/v1/projects/{pid}/export");
     let (_, bundle) = raw(&from.app, "GET", &uri, None).await;
     let to = harness();
@@ -1052,6 +1055,8 @@ async fn importing_again_finishes_the_settings() {
     assert_eq!(status, StatusCode::OK, "{body}");
     let icon = || to.store.get_project(&pid).unwrap().icon;
     assert_eq!(icon().as_deref(), Some("rocket"));
+    let charter = to.store.memory_curator(&pid).unwrap().charter.unwrap();
+    assert_eq!(charter.text, "Run the gates.");
     let note = to
         .home
         .path()

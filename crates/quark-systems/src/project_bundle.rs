@@ -377,6 +377,9 @@ pub struct BundleProject {
     pub icon: Option<String>,
     #[serde(default)]
     pub icon_color: Option<String>,
+    /// The memory charter every session reads first.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_charter: Option<String>,
 }
 
 /// What importing a bundle did, or with `dry_run` would do, per target.

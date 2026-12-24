@@ -1103,6 +1103,9 @@ fn comment_lines(comments: &[quark_systems::ArtifactComment], me: &str) -> Strin
     out
 }
 
+/// How the reason to forget a memory starts when a doc says it now.
+pub const MOVED_TO_DOCS: &str = "Moved to the docs: ";
+
 /// A coordinator's proposal to revise or forget the memory `key`.
 fn change_proposal(change: MemoryChange, key: &str, text: &str, why: &str) -> Result<NewProposal> {
     let key = key.trim();
@@ -1521,8 +1524,12 @@ impl Hands for EngineHands {
                     key.trim()
                 ))
             }
-            ToolCall::ForgetMemory { key, why } => {
-                let proposal = change_proposal(MemoryChange::Forget, key, why, why)?;
+            ToolCall::ForgetMemory { key, why, moved_to } => {
+                let why = match moved_to {
+                    Some(doc) => format!("{MOVED_TO_DOCS}{}. {why}", doc.trim()),
+                    None => why.clone(),
+                };
+                let proposal = change_proposal(MemoryChange::Forget, key, &why, &why)?;
                 let (store, pid) = (self.store.clone(), ws.project_id.clone());
                 blocking(move || store.propose_memory(&pid, proposal)).await?;
                 Ok(format!(
@@ -2958,6 +2965,7 @@ mod tests {
                 &ToolCall::ForgetMemory {
                     key: "old-stack".into(),
                     why: "The stack was deleted.".into(),
+                    moved_to: None,
                 },
             )
             .await
@@ -2968,6 +2976,7 @@ mod tests {
                 &ToolCall::ForgetMemory {
                     key: "--all".into(),
                     why: "x".into(),
+                    moved_to: None,
                 },
             )
             .await;

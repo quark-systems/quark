@@ -367,6 +367,11 @@ async fn split_into(
         .collect();
 
     let book = src.store.memory_book(&project.id)?;
+    let charter = src
+        .store
+        .memory_curator(&project.id)?
+        .charter
+        .map(|c| c.text);
 
     // Which target takes each item: `None` leaves it in the source.
     let rest = spec.targets.iter().position(|t| t.rest);
@@ -662,6 +667,7 @@ async fn split_into(
         let mut settings = bundle_project(project);
         settings.repos = repos.clone();
         settings.name = t.name.trim().to_string();
+        settings.memory_charter = charter.clone();
         if let Some(goal) = &t.goal {
             settings.goal = Some(goal.clone());
         }
@@ -1209,6 +1215,7 @@ pub fn bundle_project(p: &Project) -> BundleProject {
         merge_targets: p.merge_targets.clone(),
         icon: p.icon.clone(),
         icon_color: p.icon_color.clone(),
+        memory_charter: None,
     }
 }
 

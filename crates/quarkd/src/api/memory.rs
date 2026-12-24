@@ -310,7 +310,12 @@ async fn accept_change(
             home,
             &project_id,
             &key,
-            MemoryArchiveReason::Forgotten,
+            match proposal.reason.as_deref() {
+                Some(r) if r.starts_with(crate::coordinator_hands::MOVED_TO_DOCS) => {
+                    MemoryArchiveReason::MovedToDocs
+                }
+                _ => MemoryArchiveReason::Forgotten,
+            },
             None,
         )
         .await?;

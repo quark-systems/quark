@@ -327,3 +327,100 @@ pub struct UpdateMemoryDetails {
     #[serde(default)]
     pub topic: Option<String>,
 }
+
+/// What the curator proposes to do with memories.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CurationAction {
+    /// `keep` says it newer: archive `keys`.
+    Supersede,
+    /// They say the same: `keep` gets `text`, and `keys` are archived.
+    Merge,
+    /// No longer true: archive `keys`.
+    Expire,
+    /// Checked and still true: `keys` count as fresh again.
+    Verify,
+    /// Belongs in the repo's docs: ask the coordinator for a pull request.
+    Graduate,
+    /// `text` becomes the Project's charter.
+    Charter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CurationState {
+    /// Waiting for the user.
+    Proposed,
+    Accepted,
+    Declined,
+    /// A later run took its place.
+    Lapsed,
+}
+
+/// One change the curator proposes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct CurationItem {
+    pub id: String,
+    pub action: CurationAction,
+    /// The memories it is about, by key.
+    pub keys: Vec<String>,
+    /// The memory that stays, for a supersede or merge.
+    pub keep: Option<String>,
+    /// The merged memory's text, or the charter.
+    pub text: Option<String>,
+    pub why: String,
+    pub state: CurationState,
+    pub created_at: String,
+    pub decided_at: Option<String>,
+    /// `curator` when automatic archiving applied it.
+    pub decided_by: Option<String>,
+}
+
+/// What every session of a Project is told first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryCharter {
+    /// Markdown.
+    pub text: String,
+    pub updated_at: String,
+    pub updated_by: String,
+}
+
+/// The curator of a Project's memory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct MemoryCurator {
+    /// Whether it runs by itself, at night and after many new memories.
+    pub enabled: bool,
+    /// Whether it archives what is replaced or expired without asking.
+    pub auto_archive: bool,
+    pub running: bool,
+    pub last_run: Option<String>,
+    /// What the last run did, in a sentence.
+    pub last_note: Option<String>,
+    pub charter: Option<MemoryCharter>,
+    /// What waits for the user, then the latest decided.
+    pub items: Vec<CurationItem>,
+}
+
+/// Change the curator's settings; an absent field stays.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct UpdateMemoryCurator {
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub auto_archive: Option<bool>,
+}
+
+/// Write the charter; empty removes it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct WriteMemoryCharter {
+    pub text: String,
+}
+
+/// Decide some of what the curator proposes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, ToSchema)]
+pub struct DecideCuration {
+    #[serde(default)]
+    pub accept: Vec<String>,
+    #[serde(default)]
+    pub decline: Vec<String>,
+}

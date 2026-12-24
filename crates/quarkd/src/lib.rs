@@ -60,6 +60,7 @@ pub mod link_prompt;
 pub mod login_identity;
 pub mod memory;
 pub mod memory_book;
+pub mod memory_curator;
 pub mod memory_embed;
 pub mod memory_guard;
 pub mod metrics;
@@ -747,6 +748,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let task_issues_task = api::spawn_task_issues(state.clone());
     let issue_poller_task = api::spawn_issue_poller(state.clone());
     let memory_triage_task = api::spawn_memory_triage(state.clone());
+    let memory_curator_task = api::spawn_memory_curator(state.clone());
     let mut remote_tasks = Vec::new();
     // A hosted core's token-gated app, served on the hosted listener below.
     let mut hosted_core_app = None;
@@ -887,6 +889,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     task_issues_task.abort();
     issue_poller_task.abort();
     memory_triage_task.abort();
+    memory_curator_task.abort();
     if let Some(t) = triggers_task {
         t.abort();
     }

@@ -35,6 +35,7 @@ mod failover;
 mod issue_tracking;
 mod memory;
 mod memory_book;
+mod memory_curator;
 mod migrations;
 mod outbox;
 mod owners;
@@ -52,6 +53,7 @@ mod switches;
 mod task_issues;
 pub use issue_tracking::DecisionRecord;
 pub use memory_book::BookEntry;
+pub use memory_curator::NewCuration;
 pub use switches::SwitchRow;
 pub use task_issues::TaskIssueLink;
 

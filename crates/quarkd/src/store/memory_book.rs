@@ -318,6 +318,37 @@ impl Store {
         })
     }
 
+    /// Notes that the memories `keys` were checked and are still true.
+    pub fn verify_memories(&self, project_id: &str, keys: &[String]) -> Result<()> {
+        self.write(|tx, _| {
+            for key in keys {
+                tx.execute(
+                    "UPDATE memory_book SET verified_at = ?3 WHERE project_id = ?1 AND key = ?2",
+                    params![project_id, key, now_rfc3339()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Sets the topic of each memory that has none.
+    pub fn fill_memory_topics(
+        &self,
+        project_id: &str,
+        topics: &BTreeMap<String, String>,
+    ) -> Result<()> {
+        self.write(|tx, _| {
+            for (key, topic) in topics {
+                tx.execute(
+                    "UPDATE memory_book SET topic = ?3
+                     WHERE project_id = ?1 AND key = ?2 AND topic IS NULL",
+                    params![project_id, key, topic],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     /// Keeps the embeddings `model` made, unless the text changed since.
     pub fn set_memory_embeddings(
         &self,

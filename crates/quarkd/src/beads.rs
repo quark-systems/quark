@@ -303,6 +303,14 @@ impl quark_worker::ProjectMemory for WorkerMemory {
             .collect())
     }
 
+    async fn charter(&self, project: &quark_core::ProjectId) -> Option<String> {
+        let (store, pid) = (self.store.clone()?, project.to_string());
+        tokio::task::spawn_blocking(move || crate::memory_curator::charter_text(&store, &pid))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn was_read(
         &self,
         project: &quark_core::ProjectId,
@@ -426,6 +434,10 @@ impl Beads {
     pub fn with_auto_setup(mut self) -> Self {
         self.auto_setup = true;
         self
+    }
+
+    pub fn bd_path(&self) -> &Path {
+        &self.bd
     }
 
     pub fn auto_setup(&self) -> bool {

@@ -236,7 +236,13 @@ pub enum ToolCall {
         why: String,
     },
     /// Propose removing a Project memory.
-    ForgetMemory { key: String, why: String },
+    ForgetMemory {
+        key: String,
+        why: String,
+        /// The doc that says it now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        moved_to: Option<String>,
+    },
     /// The Project's memory proposals: pending ones, or every one with how
     /// it was decided.
     MemoryProposals {
@@ -665,8 +671,11 @@ impl ToolCall {
                 blank("text", text)?;
                 blank("why", why)
             }
-            ToolCall::ForgetMemory { key, why } => {
+            ToolCall::ForgetMemory { key, why, moved_to } => {
                 blank("key", key)?;
+                if let Some(doc) = moved_to {
+                    blank("moved_to", doc)?;
+                }
                 blank("why", why)
             }
             ToolCall::MemoryProposals { state } => match state.as_deref() {
@@ -1301,7 +1310,8 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(
                 json!({
                     "key": text("The memory's key."),
-                    "why": text("One line on why, for the user's review.")
+                    "why": text("One line on why, for the user's review."),
+                    "moved_to": text("The doc that says it now, when a merged pull request moved it there.")
                 }),
                 &["key", "why"],
             ),

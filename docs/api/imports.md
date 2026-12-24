@@ -24,7 +24,7 @@ The bundle is a gzipped tar:
 | Path | Holds |
 | :--- | :--- |
 | `manifest.json` | format, when it was written, the source Project, and per target its counts, its Project repo's `main` and the SHA-256 of every file |
-| `targets/<dir>/project.json` | the Project's settings: name, goal, repos, agent config, dispatch preset, delivery, standing approval, merge targets, icon. No id, paths or anything only true on this machine |
+| `targets/<dir>/project.json` | the Project's settings: name, goal, repos, agent config, dispatch preset, delivery, standing approval, merge targets, icon, memory charter. No id, paths or anything only true on this machine |
 | `targets/<dir>/project.git` | the Project repo as a git bundle: `project.yaml`, `instructions.md`, `dispatch.yaml`, `memory/`, `library/`, `holdout/`, with history |
 | `targets/<dir>/lfs/` | the Git LFS objects the Project repo points to |
 | `targets/<dir>/issues.jsonl` | Beads issues as `bd export` writes them, with labels, dependencies and comments |
