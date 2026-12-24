@@ -297,3 +297,21 @@ test("coordinator commands: shown as a card the moment you ask, from a button or
   await expect(box).toHaveValue("");
   await expect(chat.locator(".tx-user").filter({ hasText: "plan the release" }).first()).toBeVisible({ timeout: 300 });
 });
+
+test("an open conversation follows a Cluster that was restored to an earlier point, without a reload", async ({ page, request }) => {
+  const mock = "http://127.0.0.1:7392/mock";
+  await open(page, "#/p/quark");
+  const chat = page.getByTestId("coordinator-chat");
+  await expect(chat.locator(".tx-user").first()).toBeVisible();
+  // The app sees events that the restored Cluster no longer has.
+  for (let i = 0; i < 40; i++) await request.post(`${mock}/notice`, { data: { project_id: "quark", kind: "now", text: `Before the restore ${i}` } });
+  const box = chat.getByLabel("Message the coordinator");
+  await box.fill("half a thought");
+  await request.post(`${mock}/restore`, { data: { events: 40 } });
+  // What happens there next shows here by itself.
+  await request.post(`${mock}/coordinators/quark/working`, { data: { working: true, command: "echo after-the-restore" } });
+  await expect(chat).toContainText("echo after-the-restore", { timeout: 15_000 });
+  await request.post(`${mock}/coordinators/quark/working`, { data: { working: false } });
+  await expect(box).toHaveValue("half a thought");
+  await box.fill("");
+});
