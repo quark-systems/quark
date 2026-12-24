@@ -9,7 +9,7 @@ use quark_systems::{
 use rusqlite::{params, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 
-use super::{append_event, Event, Result, Store, StoreError};
+use super::{append_event, without_secrets, Event, Result, Store, StoreError};
 use crate::now_rfc3339;
 
 const CHAT: &str = "SELECT id, project_id, title, anchor_kind, anchor_id, anchor_title, state,
@@ -370,6 +370,8 @@ impl Store {
         brief_id: Option<&str>,
     ) -> Result<SideChatMessage> {
         let id = new_id("scm");
+        let text = &*quark_redact::redact_prose(text);
+        let extra = &without_secrets(extra)?;
         self.write(|tx, events| {
             get_chat(tx, chat_id)?;
             let extra = if *extra == MessageExtra::default() {

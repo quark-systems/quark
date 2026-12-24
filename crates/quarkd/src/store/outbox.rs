@@ -329,9 +329,10 @@ pub(crate) fn claim_logged_message(
     }) else {
         return Ok(Logged::Unknown);
     };
+    // Delivered: nothing types it in again, so what it held can go.
     tx.execute(
-        "UPDATE coordinator_outbox SET seen = 1 WHERE id = ?1",
-        [&m.id],
+        "UPDATE coordinator_outbox SET seen = 1, text = ?2 WHERE id = ?1",
+        params![m.id, quark_redact::redact_prose(&m.text)],
     )?;
     Ok(if m.entry_id.is_some() {
         Logged::Duplicate

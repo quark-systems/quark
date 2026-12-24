@@ -2223,6 +2223,7 @@ fn append_event(
     mut payload: serde_json::Value,
 ) -> Result<()> {
     // Agents print keys and people paste them: a transcript is kept without.
+    // What else is stored loses them in `append_subject_event`.
     if matches!(
         event_type,
         EventType::CoordinatorMessage | EventType::WorkerTranscript
@@ -2242,6 +2243,12 @@ fn append_subject_event(
     subject: Option<(&str, usize)>,
 ) -> Result<()> {
     let ts = now_rfc3339();
+    // Stored without secrets; the clients connected now get it as it is, so
+    // a queued message can still be edited. Terminal output is raw bytes.
+    let mut stored = payload.clone();
+    if event_type != EventType::WorkerOutput {
+        quark_redact::redact_json(&mut stored);
+    }
     tx.execute(
         "INSERT INTO events (project_id, type, ts, payload, subject, size)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -2249,7 +2256,7 @@ fn append_subject_event(
             project_id,
             event_type.as_str(),
             ts,
-            payload.to_string(),
+            stored.to_string(),
             subject.map(|s| s.0),
             subject.map(|s| s.1 as i64)
         ],
@@ -2655,9 +2662,18 @@ fn mark_answered(tx: &Transaction, events: &mut Vec<Event>, decision: &Decision)
     Ok(())
 }
 
+/// A copy of `value` with secrets redacted in all its text.
+fn without_secrets<T: serde::Serialize + serde::de::DeserializeOwned>(value: &T) -> Result<T> {
+    let mut json = serde_json::to_value(value)?;
+    quark_redact::redact_json(&mut json);
+    Ok(serde_json::from_value(json)?)
+}
+
 /// Inserts `d` under the Project's next number, which it sets on `d`; a
 /// question still with the coordinator gets its number when it opens.
 fn insert_decision(tx: &Transaction, engine_id: &str, d: &mut Decision) -> Result<()> {
+    d.question = quark_redact::redact_prose(&d.question).into_owned();
+    d.brief = without_secrets(&d.brief)?;
     d.number = match d.state {
         DecisionState::WithCoordinator => 0,
         _ => next_number(tx, &d.project_id)?,
@@ -3391,6 +3407,51 @@ mod tests {
             })
             .unwrap();
         assert_eq!(kept, "the token: String is [redacted]");
+    }
+
+    #[test]
+    fn side_chats_questions_and_sent_messages_are_kept_without_secrets() {
+        const KEY: &str = "ghp_abcdefghijklmnopqrstuvwxyz0123";
+        let store = Store::open_in_memory().unwrap();
+        let p = project(&store);
+        let ask = format!("Use {KEY}?");
+        let brief = DecisionBrief::default();
+        let d = store
+            .ask_from_coordinator(&p.id, "k", &ask, brief.clone(), None)
+            .unwrap();
+        assert_eq!(d.question, "Use [redacted]?");
+        // Asked again, it is the same question and not a new one.
+        let again = store
+            .ask_from_coordinator(&p.id, "k", &ask, brief, None)
+            .unwrap();
+        assert_eq!(again.id, d.id);
+
+        let m = store
+            .new_outbox_message(&p.id, &ask, quark_systems::OutboxState::Sending)
+            .unwrap();
+        // Not delivered yet, so it is still whole.
+        assert_eq!(store.outbox_message(&m.id).unwrap().text, ask);
+        let entry: TranscriptEntry = serde_json::from_value(serde_json::json!({
+            "role": "user", "text": ask, "is_error": false, "truncated": false, "ts": null
+        }))
+        .unwrap();
+        let source = TranscriptSource::Coordinator {
+            project_id: p.id.clone(),
+        };
+        store
+            .apply_transcript(&p.id, &source, "/log", 1, &[entry])
+            .unwrap();
+        assert_eq!(store.outbox_message(&m.id).unwrap().text, "Use [redacted]?");
+        let leaked: i64 = store
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT count(*) FROM events WHERE instr(payload, ?1)",
+                    [KEY],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(leaked, 0);
     }
 
     #[test]
