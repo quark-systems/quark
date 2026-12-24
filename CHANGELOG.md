@@ -18,6 +18,9 @@ page lists every merged pull request.
 
 - A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
   an answer that is not coming (quark#614).
+- On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
+  git@…"), which stopped a group from moving there. Moving again now also retries a project whose setup failed
+  (quark#614).
 
 ## 0.5.0-beta.3
 

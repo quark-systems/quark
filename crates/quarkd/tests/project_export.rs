@@ -1061,6 +1061,32 @@ async fn importing_again_finishes_the_settings() {
     assert!(!note.exists());
 }
 
+/// A Project the last import could not set up is set up again.
+#[tokio::test]
+async fn importing_again_sets_a_failed_project_up() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let uri = format!("/v1/projects/{pid}/export");
+    let (_, bundle) = raw(&from.app, "GET", &uri, None).await;
+    let to = harness();
+    let import = || post_bundle(&to.app, "/v1/imports/project?wait_secs=60", bundle.clone());
+    import().await;
+    to.store
+        .set_project_status(
+            &pid,
+            quark_systems::ProjectStatus::Failed,
+            Some("Cloning app: no network"),
+            None,
+            None,
+        )
+        .unwrap();
+    let (status, body) = import().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["targets"][0]["outcome"], "imported", "{body}");
+    let p = to.store.get_project(&pid).unwrap();
+    assert_eq!(p.status, quark_systems::ProjectStatus::Ready);
+}
+
 /// A target whose answer began before its import failed: the error is in a
 /// 200, and nothing here changes.
 #[tokio::test]

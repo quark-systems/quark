@@ -585,6 +585,19 @@ async fn target(
             super::routes::start_provisioning(state, &id);
         }
     }
+    if existing
+        .as_ref()
+        .is_some_and(|(p, _)| p.status == ProjectStatus::Failed)
+    {
+        // An earlier import could not set it up; whatever stopped it may be
+        // fixed by now.
+        let pid = id.clone();
+        db(state, move |s| {
+            s.set_project_status(&pid, ProjectStatus::Provisioning, None, None, None)
+        })
+        .await?;
+        super::routes::start_provisioning(state, &id);
+    }
     let deadline = Instant::now() + wait;
     let project = match ready(state, &id, deadline).await {
         Ok(p) => p,

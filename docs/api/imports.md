@@ -83,7 +83,7 @@ On import (also in a preview):
 - Memory proposals still under review keep their id and state. Beads issues and memories are upserted with `bd import`, keeping their ids.
 - With `dry_run=true` the bundle is checked and the report says what would be made. A Project not ready within `wait_secs` (default 120) is reported `pending`; importing the same bundle again finishes it and counts what is already there as `present`.
 - A bundle of many Projects takes minutes. After 20 seconds the answer starts anyway, a 200 with a space every 10 seconds ahead of the JSON, so that nothing in between (CloudFront gives up after 60 silent seconds) cuts the connection. An import that fails after that answers its `error` in that 200, so look for `error` before reading the report. `:move` and `:return` answer the same way (`crates/quarkd/src/api/long_answer.rs`).
-- The import goes on when the caller leaves. Asking again waits for the one still going on, then reports what it made; settings an earlier import did not get to are applied then.
+- The import goes on when the caller leaves. Asking again waits for the one still going on, then reports what it made; settings an earlier import did not get to are applied then, and a Project whose setup failed is set up again.
 - On a data plane any member may import (it creates a Project). A bundle whose Project is already there and owned by someone else is refused with 409.
 - No sign-in, key or token comes with a bundle. The person adds their own agents where the Project now runs.
 
