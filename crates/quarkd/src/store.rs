@@ -276,12 +276,16 @@ impl Store {
                 let (seq, project_id, ty, ts, payload) = row?;
                 let event_type = EventType::parse(&ty)
                     .ok_or_else(|| StoreError::Invalid(format!("unknown event type {ty}")))?;
+                let mut payload = serde_json::from_str(&payload)?;
+                if event_type == EventType::CoordinatorOutbox {
+                    outbox::restore_text(c, &mut payload)?;
+                }
                 out.push(Event {
                     seq,
                     project_id,
                     event_type,
                     ts,
-                    payload: serde_json::from_str(&payload)?,
+                    payload,
                 });
             }
             Ok(out)
@@ -3429,8 +3433,18 @@ mod tests {
         let m = store
             .new_outbox_message(&p.id, &ask, quark_systems::OutboxState::Sending)
             .unwrap();
-        // Not delivered yet, so it is still whole.
+        // Not delivered yet, so it is still whole, also for an app that
+        // reconnects: it may edit the text and send it back.
+        let replayed = |store: &Store| {
+            let events = store.events_after(0, 1000).unwrap();
+            let e = events
+                .iter()
+                .rfind(|e| e.event_type == EventType::CoordinatorOutbox)
+                .unwrap();
+            e.payload["text"].as_str().unwrap().to_string()
+        };
         assert_eq!(store.outbox_message(&m.id).unwrap().text, ask);
+        assert_eq!(replayed(&store), ask);
         let entry: TranscriptEntry = serde_json::from_value(serde_json::json!({
             "role": "user", "text": ask, "is_error": false, "truncated": false, "ts": null
         }))
@@ -3442,6 +3456,7 @@ mod tests {
             .apply_transcript(&p.id, &source, "/log", 1, &[entry])
             .unwrap();
         assert_eq!(store.outbox_message(&m.id).unwrap().text, "Use [redacted]?");
+        assert_eq!(replayed(&store), "Use [redacted]?");
         let leaked: i64 = store
             .read(|c| {
                 Ok(c.query_row(
