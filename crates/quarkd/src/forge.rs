@@ -111,8 +111,13 @@ impl ForgePr {
 }
 
 /// One state for a set of checks: any failure fails, else anything
-/// unfinished is pending.
+/// unfinished is pending. The statuses Quark's own review loop posts are
+/// left out: the loop itself tells the worker and holds the merge.
 pub fn checks_state(checks: &[Check]) -> ChecksState {
+    let checks: Vec<&Check> = checks
+        .iter()
+        .filter(|c| !quark_verify::health::is_own_status(&c.name))
+        .collect();
     if checks.is_empty() {
         ChecksState::None
     } else if checks
@@ -201,6 +206,153 @@ pub trait Forge: Send + Sync {
     ) -> Result<Vec<String>, ForgeError> {
         Ok(Vec::new())
     }
+
+    /// Make the pull request at `url` a draft, or mark it ready for review.
+    /// One that already is stays as it is.
+    async fn set_draft(&self, _url: &str, _draft: bool) -> Result<(), ForgeError> {
+        Err(ForgeError::Command(
+            "this forge cannot change drafts".into(),
+        ))
+    }
+
+    /// Post a review on the pull request at `url`. A forge that
+    /// refuses to request changes (GitHub, from the pull request's own
+    /// author) gets it as a comment, and one that refuses the inline
+    /// comments gets them in the review's body.
+    async fn post_review(
+        &self,
+        _url: &str,
+        _review: &NewReview,
+    ) -> Result<PostedReview, ForgeError> {
+        Err(ForgeError::Command("this forge cannot post reviews".into()))
+    }
+
+    /// Dismiss a review that asked for changes, once they are made: a later
+    /// comment does not lift it.
+    async fn dismiss_review(&self, _url: &str, _id: u64, _message: &str) -> Result<(), ForgeError> {
+        Err(ForgeError::Command(
+            "this forge cannot dismiss reviews".into(),
+        ))
+    }
+
+    /// Comment on the pull request at `url`; the comment's web URL.
+    async fn post_comment(&self, _url: &str, _body: &str) -> Result<String, ForgeError> {
+        Err(ForgeError::Command(
+            "this forge cannot post comments".into(),
+        ))
+    }
+
+    /// Set a status on commit `sha` of the repository the pull request at
+    /// `url` belongs to. The newest one per context counts.
+    async fn set_status(
+        &self,
+        _url: &str,
+        _sha: &str,
+        _status: &NewStatus,
+    ) -> Result<(), ForgeError> {
+        Err(ForgeError::Command(
+            "this forge cannot set commit statuses".into(),
+        ))
+    }
+}
+
+/// A review to post.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewReview {
+    /// The commit it reviewed.
+    pub commit: String,
+    pub body: String,
+    /// Ask for changes, rather than only comment.
+    pub request_changes: bool,
+    /// Comments on lines the diff shows on its new side.
+    pub comments: Vec<NewInlineComment>,
+}
+
+/// A review as the forge took it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostedReview {
+    pub id: u64,
+    pub url: String,
+    /// Whether it asks for changes; the forge may have allowed only a comment.
+    pub requested_changes: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewInlineComment {
+    pub path: String,
+    /// The line in the head's version of the file.
+    pub line: u64,
+    pub body: String,
+}
+
+impl NewReview {
+    /// The body GitHub's REST API takes.
+    fn payload(&self, request_changes: bool, inline: bool) -> serde_json::Value {
+        let mut body = self.body.clone();
+        let comments: Vec<serde_json::Value> = if inline {
+            self.comments
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "path": c.path, "line": c.line, "side": "RIGHT", "body": c.body
+                    })
+                })
+                .collect()
+        } else {
+            for c in &self.comments {
+                body.push_str(&format!("\n\n`{}:{}`: {}", c.path, c.line, c.body));
+            }
+            Vec::new()
+        };
+        serde_json::json!({
+            "commit_id": self.commit,
+            "event": if request_changes { "REQUEST_CHANGES" } else { "COMMENT" },
+            "body": body,
+            "comments": comments,
+        })
+    }
+}
+
+/// A commit status to set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewStatus {
+    /// Its name, such as `quark/review`.
+    pub context: String,
+    pub state: StatusState,
+    pub description: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusState {
+    Pending,
+    Success,
+    Failure,
+    /// It could not be decided.
+    Error,
+}
+
+impl StatusState {
+    fn as_str(self) -> &'static str {
+        match self {
+            StatusState::Pending => "pending",
+            StatusState::Success => "success",
+            StatusState::Failure => "failure",
+            StatusState::Error => "error",
+        }
+    }
+}
+
+/// GitHub's limit on a status description, in characters.
+const MAX_STATUS: usize = 140;
+
+/// `s` in at most `max` characters, cut with an ellipsis.
+fn clip(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max - 1).collect();
+    out.push('…');
+    out
 }
 
 /// A pull request's head.
@@ -335,12 +487,25 @@ impl GhForge {
 
     /// Runs gh and returns stdout, cut at `max` bytes, and whether it was cut.
     async fn run(&self, args: &[&str], max: usize) -> Result<(Vec<u8>, bool), ForgeError> {
+        self.run_with(args, None, max).await
+    }
+
+    /// As [`GhForge::run`], with `input` on gh's stdin.
+    async fn run_with(
+        &self,
+        args: &[&str],
+        input: Option<&[u8]>,
+        max: usize,
+    ) -> Result<(Vec<u8>, bool), ForgeError> {
         let mut child = Command::new(&self.gh)
             .args(args)
             .env("GH_PROMPT_DISABLED", "1")
             .env("GH_NO_UPDATE_NOTIFIER", "1")
             .env("NO_COLOR", "1")
-            .stdin(Stdio::null())
+            .stdin(match input {
+                Some(_) => Stdio::piped(),
+                None => Stdio::null(),
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -349,6 +514,7 @@ impl GhForge {
                 std::io::ErrorKind::NotFound => ForgeError::Missing,
                 _ => ForgeError::Command(e.to_string()),
             })?;
+        let stdin = child.stdin.take();
         let mut stdout = child.stdout.take().expect("piped");
         let mut stderr = child.stderr.take().expect("piped");
         let work = async {
@@ -365,7 +531,13 @@ impl GhForge {
                     out.extend_from_slice(&buf[..n]);
                 }
             };
-            let (r1, r2) = tokio::join!(read_out, stderr.read_to_end(&mut err));
+            let write_in = async {
+                if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                    // gh that exits before reading it all says why on stderr.
+                    let _ = tokio::io::AsyncWriteExt::write_all(&mut stdin, input).await;
+                }
+            };
+            let (r1, r2, ()) = tokio::join!(read_out, stderr.read_to_end(&mut err), write_in);
             r1.map_err(|e| ForgeError::Command(e.to_string()))?;
             r2.map_err(|e| ForgeError::Command(e.to_string()))?;
             Ok::<_, ForgeError>((out, err))
@@ -423,6 +595,44 @@ impl GhForge {
         let reviews = page(format!("{base}/pulls/{}/reviews?per_page=100", r.number)).await?;
         parse_gh_comments(&issue, &inline, &reviews)
     }
+}
+
+impl GhForge {
+    /// `method` a REST path of the pull request's host with a JSON body.
+    async fn send(
+        &self,
+        host: &str,
+        method: &str,
+        path: &str,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value, ForgeError> {
+        let args = [
+            "api",
+            "--hostname",
+            host,
+            "-X",
+            method,
+            path,
+            "--input",
+            "-",
+        ];
+        let input = body.to_string();
+        let (out, _) = self
+            .run_with(&args, Some(input.as_bytes()), 4 * 1024 * 1024)
+            .await?;
+        serde_json::from_slice(&out).map_err(|e| ForgeError::Parse(e.to_string()))
+    }
+}
+
+/// The `html_url` of what a write made.
+fn html_url(v: &serde_json::Value) -> String {
+    v["html_url"].as_str().unwrap_or_default().to_string()
+}
+
+/// Whether GitHub understood the request and refused what it asks, such as
+/// changes requested on one's own pull request.
+fn is_unprocessable(e: &ForgeError) -> bool {
+    matches!(e, ForgeError::Command(m) if m.contains("HTTP 422"))
 }
 
 /// Percent-encodes one path segment or ref for a REST path.
@@ -544,6 +754,84 @@ impl Forge for GhForge {
     async fn close(&self, url: &str) -> Result<(), ForgeError> {
         Self::github(url)?;
         self.run(&["pr", "close", url], 64 * 1024).await.map(drop)
+    }
+
+    async fn set_draft(&self, url: &str, draft: bool) -> Result<(), ForgeError> {
+        Self::github(url)?;
+        let args: &[&str] = if draft {
+            &["pr", "ready", url, "--undo"]
+        } else {
+            &["pr", "ready", url]
+        };
+        self.run(args, 64 * 1024).await.map(drop)
+    }
+
+    async fn post_review(&self, url: &str, review: &NewReview) -> Result<PostedReview, ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path = format!("repos/{}/pulls/{}/reviews", r.repo, r.number);
+        // GitHub refuses the whole review for one thing it does not take
+        // (changes requested on the author's own pull request, a line the
+        // diff does not show) without a reliable word on which.
+        let mut tries = vec![(review.request_changes, true)];
+        if !review.comments.is_empty() {
+            tries.push((review.request_changes, false));
+        }
+        if review.request_changes {
+            tries.push((false, true));
+            if !review.comments.is_empty() {
+                tries.push((false, false));
+            }
+        }
+        let mut refused = None;
+        for (request_changes, inline) in tries {
+            let body = review.payload(request_changes, inline);
+            match self.send(&r.host, "POST", &path, &body).await {
+                Ok(v) => {
+                    return Ok(PostedReview {
+                        id: v["id"].as_u64().unwrap_or_default(),
+                        url: html_url(&v),
+                        requested_changes: request_changes,
+                    })
+                }
+                Err(e) if is_unprocessable(&e) => refused = Some(e),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(refused.expect("at least one try"))
+    }
+
+    async fn dismiss_review(&self, url: &str, id: u64, message: &str) -> Result<(), ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path = format!(
+            "repos/{}/pulls/{}/reviews/{id}/dismissals",
+            r.repo, r.number
+        );
+        let body = serde_json::json!({ "message": message, "event": "DISMISS" });
+        self.send(&r.host, "PUT", &path, &body).await.map(drop)
+    }
+
+    async fn post_comment(&self, url: &str, body: &str) -> Result<String, ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path = format!("repos/{}/issues/{}/comments", r.repo, r.number);
+        let v = self
+            .send(&r.host, "POST", &path, &serde_json::json!({ "body": body }))
+            .await?;
+        Ok(html_url(&v))
+    }
+
+    async fn set_status(&self, url: &str, sha: &str, status: &NewStatus) -> Result<(), ForgeError> {
+        Self::github(url)?;
+        let r = PrRef::parse(url).ok_or_else(|| ForgeError::Parse(url.into()))?;
+        let path = format!("repos/{}/statuses/{}", r.repo, path_escape(sha));
+        let body = serde_json::json!({
+            "context": status.context,
+            "state": status.state.as_str(),
+            "description": clip(&status.description, MAX_STATUS),
+        });
+        self.send(&r.host, "POST", &path, &body).await.map(drop)
     }
 
     async fn pull_requests_for_branch(
@@ -742,6 +1030,33 @@ pub struct StubForge {
     closed: Mutex<Vec<String>>,
     branches: Mutex<HashMap<(String, String), Vec<String>>>,
     missing: Mutex<HashSet<String>>,
+    posts: Mutex<Vec<StubPost>>,
+}
+
+/// A write the [`StubForge`] received besides closing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StubPost {
+    Draft {
+        url: String,
+        draft: bool,
+    },
+    Review {
+        url: String,
+        review: NewReview,
+    },
+    Dismiss {
+        url: String,
+        id: u64,
+    },
+    Comment {
+        url: String,
+        body: String,
+    },
+    Status {
+        url: String,
+        sha: String,
+        status: NewStatus,
+    },
 }
 
 impl StubForge {
@@ -803,6 +1118,24 @@ impl StubForge {
         self.reads.lock().unwrap().clone()
     }
 
+    /// Everything posted, oldest first.
+    pub fn posts(&self) -> Vec<StubPost> {
+        self.posts.lock().unwrap().clone()
+    }
+
+    fn post(&self, post: StubPost) -> String {
+        let mut posts = self.posts.lock().unwrap();
+        let url = match &post {
+            StubPost::Draft { url, .. }
+            | StubPost::Review { url, .. }
+            | StubPost::Dismiss { url, .. }
+            | StubPost::Comment { url, .. }
+            | StubPost::Status { url, .. } => format!("{url}#post-{}", posts.len() + 1),
+        };
+        posts.push(post);
+        url
+    }
+
     /// URLs closed with [`Forge::close`], oldest first.
     pub fn closed(&self) -> Vec<String> {
         self.closed.lock().unwrap().clone()
@@ -820,6 +1153,57 @@ impl Forge for StubForge {
             pr.state = PullRequestState::Closed;
         }
         self.closed.lock().unwrap().push(url.into());
+        Ok(())
+    }
+
+    async fn set_draft(&self, url: &str, draft: bool) -> Result<(), ForgeError> {
+        if let Some(pr) = self.prs.lock().unwrap().get_mut(url) {
+            pr.state = if draft {
+                PullRequestState::Draft
+            } else {
+                PullRequestState::Open
+            };
+        }
+        self.post(StubPost::Draft {
+            url: url.into(),
+            draft,
+        });
+        Ok(())
+    }
+
+    async fn post_review(&self, url: &str, review: &NewReview) -> Result<PostedReview, ForgeError> {
+        let url = self.post(StubPost::Review {
+            url: url.into(),
+            review: review.clone(),
+        });
+        Ok(PostedReview {
+            id: self.posts.lock().unwrap().len() as u64,
+            url,
+            requested_changes: review.request_changes,
+        })
+    }
+
+    async fn dismiss_review(&self, url: &str, id: u64, _message: &str) -> Result<(), ForgeError> {
+        self.post(StubPost::Dismiss {
+            url: url.into(),
+            id,
+        });
+        Ok(())
+    }
+
+    async fn post_comment(&self, url: &str, body: &str) -> Result<String, ForgeError> {
+        Ok(self.post(StubPost::Comment {
+            url: url.into(),
+            body: body.into(),
+        }))
+    }
+
+    async fn set_status(&self, url: &str, sha: &str, status: &NewStatus) -> Result<(), ForgeError> {
+        self.post(StubPost::Status {
+            url: url.into(),
+            sha: sha.into(),
+            status: status.clone(),
+        });
         Ok(())
     }
 
@@ -1101,6 +1485,122 @@ fn gh_check(c: GhCheck) -> Option<Check> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A `gh` that logs its arguments and stdin, and refuses with 422 while
+    /// stdin contains `refuse`.
+    #[cfg(unix)]
+    fn logging_gh(dir: &std::path::Path, refuse: &str) -> GhForge {
+        use std::os::unix::fs::PermissionsExt;
+        let log = dir.join("log");
+        let script = dir.join("gh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nin=$(cat)\necho \"$*\" >> {log}\nprintf '%s\\n' \"$in\" >> {log}\n\
+                 case \"$in\" in *'{refuse}'*) echo 'gh: Unprocessable Entity (HTTP 422)' >&2; exit 1;; esac\n\
+                 echo '{{\"id\": 7, \"html_url\": \"https://github.com/a/b/pull/1#x\"}}'\n",
+                log = log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        GhForge::new(script.display().to_string())
+    }
+
+    #[cfg(unix)]
+    fn sent(dir: &std::path::Path) -> Vec<String> {
+        std::fs::read_to_string(dir.join("log"))
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refused_review_is_posted_as_a_comment() {
+        let url = "https://github.com/a/b/pull/1";
+        let review = NewReview {
+            commit: "abc".into(),
+            body: "Round 1".into(),
+            request_changes: true,
+            comments: vec![NewInlineComment {
+                path: "src/a.rs".into(),
+                line: 7,
+                body: "Off by one".into(),
+            }],
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let posted = logging_gh(dir.path(), "REQUEST_CHANGES")
+            .post_review(url, &review)
+            .await
+            .unwrap();
+        assert_eq!((posted.id, posted.requested_changes), (7, false));
+        let log = sent(dir.path());
+        assert_eq!(
+            log[0],
+            "api --hostname github.com -X POST repos/a/b/pulls/1/reviews --input -"
+        );
+        let last: serde_json::Value = serde_json::from_str(log.last().unwrap()).unwrap();
+        assert_eq!(last["event"], "COMMENT");
+        assert_eq!(last["comments"][0]["line"], 7);
+
+        // A line outside the diff goes in the body, and still asks for changes.
+        let dir = tempfile::tempdir().unwrap();
+        let posted = logging_gh(dir.path(), "\"line\"")
+            .post_review(url, &review)
+            .await
+            .unwrap();
+        assert!(posted.requested_changes);
+        let last: serde_json::Value =
+            serde_json::from_str(sent(dir.path()).last().unwrap()).unwrap();
+        assert_eq!(last["body"], "Round 1\n\n`src/a.rs:7`: Off by one");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn posts_comments_statuses_and_drafts() {
+        let url = "https://github.com/a/b/pull/1";
+        let dir = tempfile::tempdir().unwrap();
+        let gh = logging_gh(dir.path(), "never");
+        assert_eq!(
+            gh.post_comment(url, "hello").await.unwrap(),
+            "https://github.com/a/b/pull/1#x"
+        );
+        let status = NewStatus {
+            context: "quark/verify".into(),
+            state: StatusState::Failure,
+            description: "é".repeat(200),
+        };
+        gh.set_status(url, "abc", &status).await.unwrap();
+        gh.set_draft(url, true).await.unwrap();
+        gh.dismiss_review(url, 7, "Fixed").await.unwrap();
+        let log = sent(dir.path());
+        assert!(log[0].contains("repos/a/b/issues/1/comments"));
+        assert!(log[2].contains("repos/a/b/statuses/abc"));
+        let body: serde_json::Value = serde_json::from_str(&log[3]).unwrap();
+        assert_eq!(body["state"], "failure");
+        assert_eq!(body["description"].as_str().unwrap().chars().count(), 140);
+        assert_eq!(log[4], format!("pr ready {url} --undo"));
+        assert!(log[6].contains("-X PUT repos/a/b/pulls/1/reviews/7/dismissals"));
+    }
+
+    #[test]
+    fn quarks_own_statuses_are_not_checks() {
+        let failed = |name: &str| Check {
+            name: name.into(),
+            status: CheckStatus::Failure,
+            conclusion: Some("failure".into()),
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+        };
+        assert_eq!(checks_state(&[failed("quark/verify")]), ChecksState::None);
+        assert_eq!(
+            checks_state(&[failed("quark/verify"), failed("ci")]),
+            ChecksState::Failing
+        );
+    }
 
     #[test]
     fn parses_repository_pages() {
