@@ -2,8 +2,8 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use quark_systems::{
-    DispatchDefaults, DispatchRules, DispatchRulesSource, DispatchTest, ErrorBody, HarnessDefaults,
-    PutDispatchDefaults, PutDispatchRules, TestDispatch,
+    DispatchDefaults, DispatchQueue, DispatchRules, DispatchRulesSource, DispatchTest, ErrorBody,
+    HarnessDefaults, PutDispatchDefaults, PutDispatchRules, QueueControls, TestDispatch,
 };
 use std::path::PathBuf;
 
@@ -571,6 +571,107 @@ pub async fn put_harness_defaults(
     Ok(Json(HarnessDefaults { defaults }))
 }
 
+fn no_queue() -> ApiError {
+    ApiError::new(
+        StatusCode::NOT_IMPLEMENTED,
+        "unsupported",
+        "this engine keeps no dispatch queue",
+    )
+}
+
+#[derive(Debug, serde::Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct QueueQuery {
+    /// Only this Project's controls and backlog.
+    pub project_id: Option<String>,
+}
+
+/// What holds dispatch back, and how many tasks waited for a worker lately.
+///
+/// The waiting tasks themselves are the Projects' tasks in state `queued`,
+/// each with why it waits in `state_note`.
+#[utoipa::path(
+    get,
+    path = "/v1/dispatch/queue",
+    tag = "dispatch",
+    params(QueueQuery),
+    responses(
+        (status = 200, body = DispatchQueue),
+        (status = 501, description = "The engine keeps no queue (`unsupported`)", body = ErrorBody)
+    )
+)]
+pub async fn get_queue(
+    State(state): State<AppState>,
+    axum::extract::Query(q): axum::extract::Query<QueueQuery>,
+) -> Result<Json<DispatchQueue>, ApiError> {
+    let queue = state.engine.queue(q.project_id.as_deref()).await?;
+    queue.map(Json).ok_or_else(no_queue)
+}
+
+/// Pause or resume dispatch for every Project.
+///
+/// While paused, no new worker starts; running workers carry on and waiting
+/// tasks keep their place. `max_workers` is per Project and refused here.
+#[utoipa::path(
+    put,
+    path = "/v1/dispatch/queue",
+    tag = "dispatch",
+    request_body = QueueControls,
+    responses(
+        (status = 200, body = DispatchQueue),
+        (status = 400, body = ErrorBody),
+        (status = 501, description = "The engine keeps no queue (`unsupported`)", body = ErrorBody)
+    )
+)]
+pub async fn put_queue(
+    State(state): State<AppState>,
+    Json(input): Json<QueueControls>,
+) -> Result<Json<DispatchQueue>, ApiError> {
+    if input.max_workers.is_some() {
+        return Err(ApiError::invalid("max_workers is set per Project"));
+    }
+    set_queue(&state, None, input).await
+}
+
+/// Pause or resume one Project's dispatch, and set how many workers it runs
+/// at once.
+///
+/// Both are replaced. A lower limit stops no running worker: new ones wait
+/// until the Project is under it.
+#[utoipa::path(
+    put,
+    path = "/v1/projects/{id}/dispatch/queue",
+    tag = "dispatch",
+    params(("id" = String, Path, description = "Project id")),
+    request_body = QueueControls,
+    responses(
+        (status = 200, body = DispatchQueue),
+        (status = 400, body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 501, description = "The engine keeps no queue (`unsupported`)", body = ErrorBody)
+    )
+)]
+pub async fn put_project_queue(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(input): Json<QueueControls>,
+) -> Result<Json<DispatchQueue>, ApiError> {
+    let project = db(&state, move |s| s.get_project(&id)).await?;
+    set_queue(&state, Some(project.id), input).await
+}
+
+async fn set_queue(
+    state: &AppState,
+    project: Option<String>,
+    controls: QueueControls,
+) -> Result<Json<DispatchQueue>, ApiError> {
+    if !state.engine.set_queue(project.as_deref(), controls).await? {
+        return Err(no_queue());
+    }
+    let queue = state.engine.queue(project.as_deref()).await?;
+    queue.map(Json).ok_or_else(no_queue)
+}
+
 /// This module's endpoints, plus schemas the generator does not reach from
 /// them (event payloads), merged into the served document by
 /// [`super::ApiDoc`].
@@ -585,7 +686,10 @@ pub async fn put_harness_defaults(
         put_defaults,
         delete_defaults,
         get_harness_defaults,
-        put_harness_defaults
+        put_harness_defaults,
+        get_queue,
+        put_queue,
+        put_project_queue
     ),
     components(schemas(
         quark_systems::DispatchRecord,
@@ -601,6 +705,11 @@ pub(super) fn router() -> axum::Router<AppState> {
     use axum::routing::{get, post};
     axum::Router::new()
         .route("/v1/projects/{id}/dispatch", get(self::get).put(put))
+        .route(
+            "/v1/projects/{id}/dispatch/queue",
+            axum::routing::put(put_project_queue),
+        )
+        .route("/v1/dispatch/queue", get(get_queue).put(put_queue))
         .route("/v1/projects/{id}/dispatch:test", post(test))
         .route("/v1/projects/{id}/dispatch:reset", post(reset))
         .route(

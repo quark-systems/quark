@@ -602,6 +602,34 @@ pub async fn list_task_messages(
     Ok(Json(state.engine.messages(&ws, &task).await?))
 }
 
+/// Take back a message no worker has received yet.
+///
+/// One already typed into the worker's session cannot be taken back, nor
+/// can the answer to a worker's question.
+#[utoipa::path(
+    delete,
+    path = "/v1/tasks/{id}/messages/{message}",
+    tag = "tasks",
+    params(
+        ("id" = String, Path, description = "Task id"),
+        ("message" = String, Path, description = "`TaskMessage.id`")
+    ),
+    responses(
+        (status = 204, description = "The worker will not get the message"),
+        (status = 400, description = "The worker already has it, or it answers a question", body = ErrorBody),
+        (status = 404, body = ErrorBody),
+        (status = 502, body = ErrorBody, description = "The engine refused or failed the call")
+    )
+)]
+pub async fn withdraw_task_message(
+    State(state): State<AppState>,
+    Path((id, message)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    let (ws, task) = engine_target(&state, id).await?;
+    state.engine.withdraw_message(&ws, &task, &message).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Dispatches `POST /v1/tasks/{id}:<action>`.
 pub async fn task_action(
     state: State<AppState>,
@@ -2200,6 +2228,7 @@ async fn run_command(
         get_task,
         send_task_message,
         list_task_messages,
+        withdraw_task_message,
         cancel_task,
         interrupt_task,
         wake_task,
@@ -2272,6 +2301,10 @@ pub(super) fn router() -> axum::Router<AppState> {
         .route(
             "/v1/tasks/{id}/messages",
             get(list_task_messages).post(send_task_message),
+        )
+        .route(
+            "/v1/tasks/{id}/messages/{message}",
+            axum::routing::delete(withdraw_task_message),
         )
         .route("/v1/tasks/{id}/transcript", get(task_transcript))
         .route("/v1/tasks/{id}/events", get(list_task_events))

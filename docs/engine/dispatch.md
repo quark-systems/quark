@@ -125,6 +125,15 @@ Two engine-wide actions come from the same pass, recorded under the engine proje
 - **Disk:** a host whose fresh sample is under its free-disk threshold has its idle pool worktrees pruned once per low-disk episode (`dispatch.pruned`, through an `IdlePool`).
 - **Health:** a host unhealthy for `unhealthy_after` (10 minutes) raises one decision (`dispatch.host_unhealthy`), closed by `dispatch.host_recovered`.
 
+## Pausing, limits and the backlog
+
+A person holds dispatch back from the app's Queue tab (`GET/PUT /v1/dispatch/queue`, `PUT /v1/projects/{id}/dispatch/queue`; `Dispatcher::set_controls`). Each change is a `dispatch.controls` event, under the engine project for every Project or under the Project itself, so it survives a restart.
+
+- **Pause** places nothing new. Waiting tasks keep their place with the reason "Dispatch is paused", and running workers carry on.
+- **Workers at once** (`max_workers`) replaces the configured cap for that Project. Lowering it stops no worker; new ones wait until the Project is under it.
+
+`Dispatcher::queue` also answers how many tasks waited at each step of the last hours (quarkd asks for 6 hours in steps of 5 minutes). That history is kept in memory, rebuilt from the log when quarkd starts.
+
 ## Hosts
 
 `quark_hosts::EventHosts` is the `HostRegistry`: registrations and health changes are `host.change` events, so the host list survives restarts.

@@ -832,6 +832,20 @@ impl Store {
         })
     }
 
+    /// Every task of a Project by its engine's own id: its id here and its
+    /// title.
+    pub fn tasks_by_engine_id(
+        &self,
+        project_id: &str,
+    ) -> Result<HashMap<String, (String, String)>> {
+        self.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT engine_id, id, title FROM tasks WHERE project_id = ?1")?;
+            let rows = stmt.query_map([project_id], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?))))?;
+            Ok(rows.collect::<std::result::Result<_, _>>()?)
+        })
+    }
+
     /// Where to reach a task in its engine: the owning Project, the engine's
     /// own task id and the Project's workspace, if one is attached.
     pub fn task_target(&self, id: &str) -> Result<TaskTarget> {

@@ -63,6 +63,19 @@ pub struct Choice {
     pub by: Decider,
 }
 
+/// How a person holds back dispatch, for one Project or for all of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Controls {
+    /// No new worker starts while this is on. Workers already running, and
+    /// tasks still being matched to an agent, carry on.
+    #[serde(default)]
+    pub paused: bool,
+    /// The most workers a Project runs at once; `None` leaves it to the
+    /// hosts. Only a Project's own controls use it.
+    #[serde(default)]
+    pub max_workers: Option<u32>,
+}
+
 /// Payload of every `dispatch.*` event; the kind is `dispatch.<type>`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -103,6 +116,10 @@ pub enum DispatchEvent {
     },
     /// A host reported unhealthy is healthy again.
     HostRecovered { host: HostId },
+    /// A person changed what holds dispatch back. The event has no task;
+    /// its Project says whose controls these are, and the engine project
+    /// holds those of every Project.
+    Controls { controls: Controls },
 }
 
 impl DispatchEvent {
@@ -120,6 +137,7 @@ impl DispatchEvent {
             DispatchEvent::Pruned { .. } => "pruned",
             DispatchEvent::HostUnhealthy { .. } => "host_unhealthy",
             DispatchEvent::HostRecovered { .. } => "host_recovered",
+            DispatchEvent::Controls { .. } => "controls",
         };
         EventKind::new(format!("{PREFIX}.{name}"))
     }

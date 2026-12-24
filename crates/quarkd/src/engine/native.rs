@@ -360,6 +360,39 @@ impl EngineAdapter for NativeEngine {
         Ok(w.steers.iter().map(task_message).collect())
     }
 
+    async fn withdraw_message(
+        &self,
+        ws: &WorkspaceRef,
+        task: &str,
+        message_id: &str,
+    ) -> Result<(), EngineError> {
+        self.supervisor
+            .withdraw(&project(ws), &task_id(task)?, message_id)
+            .await
+            .map_err(engine_error)
+    }
+
+    async fn queue(
+        &self,
+        project_id: Option<&str>,
+    ) -> Result<Option<quark_systems::DispatchQueue>, EngineError> {
+        match &self.dispatch {
+            Some(d) => d.queue(project_id).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn set_queue(
+        &self,
+        project_id: Option<&str>,
+        controls: quark_systems::QueueControls,
+    ) -> Result<bool, EngineError> {
+        match &self.dispatch {
+            Some(d) => d.set_queue(project_id, controls).await.map(|()| true),
+            None => Ok(false),
+        }
+    }
+
     async fn worker_unhealthy(
         &self,
         ws: &WorkspaceRef,

@@ -372,6 +372,39 @@ pub trait EngineAdapter: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Take back a steering message no worker has received yet.
+    async fn withdraw_message(
+        &self,
+        _ws: &WorkspaceRef,
+        _task_id: &str,
+        _message_id: &str,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::Invalid(
+            "this engine cannot take a message back".into(),
+        ))
+    }
+
+    /// Whether dispatch is paused, each Project's limits, and how many
+    /// tasks waited for a worker lately, for one Project or all of them.
+    /// `None` when the engine keeps no queue.
+    async fn queue(
+        &self,
+        _project_id: Option<&str>,
+    ) -> Result<Option<quark_systems::DispatchQueue>, EngineError> {
+        Ok(None)
+    }
+
+    /// Pause or resume dispatch for one Project, or for all of them when
+    /// `project_id` is `None`, and set how many workers the Project runs at
+    /// once. `Ok(false)` when the engine keeps no queue.
+    async fn set_queue(
+        &self,
+        _project_id: Option<&str>,
+        _controls: quark_systems::QueueControls,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+
     /// The task's worker cannot work until a person acts: its agent's
     /// sign-in was refused. `written_at` is when the agent reported it.
     /// Returns whether the engine recorded anything new. Engines that do not

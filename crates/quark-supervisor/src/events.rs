@@ -89,6 +89,8 @@ pub enum SupervisorEvent {
     Steer { id: String, text: String },
     /// A steering message reached the worker of `generation`.
     Delivered { id: String, generation: String },
+    /// A steering message was taken back before any worker received it.
+    Withdrawn { id: String },
     /// The session of `generation` ended.
     Exited {
         generation: String,
@@ -131,6 +133,7 @@ impl SupervisorEvent {
             SupervisorEvent::Launched { .. } => "launched",
             SupervisorEvent::Steer { .. } => "steer",
             SupervisorEvent::Delivered { .. } => "delivered",
+            SupervisorEvent::Withdrawn { .. } => "withdrawn",
             SupervisorEvent::Exited { .. } => "exited",
             SupervisorEvent::Unhealthy { .. } => "unhealthy",
             SupervisorEvent::Healthy { .. } => "healthy",

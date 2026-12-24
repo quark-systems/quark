@@ -166,6 +166,8 @@ const RULES: &[Rule] = &[
     // (api/accounts.rs `ensure_may_change`).
     rule(W, "/v1/accounts*", Action::Steer),
     rule(W, "/v1/projects/{id}/github-token", Action::Admin),
+    // Holding a Project's own workers back is steering it, not changing its rules.
+    rule(W, "/v1/projects/{id}/dispatch/queue", Action::Steer),
     rule(W, "/v1/projects/{id}/dispatch*", Action::Admin),
     rule(W, "/v1/dispatch/defaults", Action::Admin),
     rule(W, "/v1/harness-defaults", Action::Admin),
@@ -229,7 +231,7 @@ const RULES: &[Rule] = &[
     // Doing the work.
     rule(W, "/v1/pull-requests/{id}/comments", Action::Steer),
     rule(W, "/v1/tasks/{id}", Action::Steer),
-    rule(W, "/v1/tasks/{id}/messages", Action::Steer),
+    rule(W, "/v1/tasks/{id}/messages*", Action::Steer),
     rule(W, "/v1/projects/{id}/tasks:clear", Action::Steer),
     rule(W, "/v1/coordinators/{id}", Action::Steer),
     rule(W, "/v1/coordinators/{id}/messages*", Action::Steer),
@@ -1939,6 +1941,9 @@ mod tests {
             ("POST", "/v1/pull-requests/pr1/comments", Steer),
             ("POST", "/v1/tasks/t1", Steer),
             ("POST", "/v1/tasks/t1/messages", Steer),
+            ("DELETE", "/v1/tasks/t1/messages/m1", Steer),
+            ("PUT", "/v1/projects/p1/dispatch/queue", Steer),
+            ("PUT", "/v1/dispatch/queue", Admin),
             ("POST", "/v1/projects/p1/tasks:clear", Steer),
             ("POST", "/v1/coordinators/c1", Steer),
             ("POST", "/v1/coordinators/c1/messages", Steer),

@@ -2195,6 +2195,96 @@
         }
       }
     },
+    "/v1/dispatch/queue": {
+      "get": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "What holds dispatch back, and how many tasks waited for a worker lately.",
+        "description": "The waiting tasks themselves are the Projects' tasks in state `queued`,\neach with why it waits in `state_note`.",
+        "operationId": "get_queue",
+        "parameters": [
+          {
+            "name": "project_id",
+            "in": "query",
+            "description": "Only this Project's controls and backlog.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Pause or resume dispatch for every Project.",
+        "description": "While paused, no new worker starts; running workers carry on and waiting\ntasks keep their place. `max_workers` is per Project and refused here.",
+        "operationId": "put_queue",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueControls"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/events": {
       "get": {
         "tags": [
@@ -5243,6 +5333,76 @@
           },
           "409": {
             "description": "`main` has another `revision` (`dispatch_changed`), the file there does not compile (`dispatch_invalid`), the checkout has an uncommitted edit of it (`uncommitted_changes`), or the Project has no Project repo (`no_project_repo`)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/projects/{id}/dispatch/queue": {
+      "put": {
+        "tags": [
+          "dispatch"
+        ],
+        "summary": "Pause or resume one Project's dispatch, and set how many workers it runs\nat once.",
+        "description": "Both are replaced. A lower limit stops no running worker: new ones wait\nuntil the Project is under it.",
+        "operationId": "put_project_queue",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Project id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/QueueControls"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DispatchQueue"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "The engine keeps no queue (`unsupported`)",
             "content": {
               "application/json": {
                 "schema": {
@@ -12027,6 +12187,47 @@
         }
       }
     },
+    "/v1/tasks/{id}/cost": {
+      "get": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "What a task's workers cost, turn by turn, by model and kind of token.",
+        "description": "Read from the agents' own session logs, so a turn shows once it has\nended (or its log has gone quiet for two minutes). `steps` is empty when\nnone was read, or the agent records no usage.",
+        "operationId": "task_cost",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TaskCost"
+                }
+              }
+            }
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/tasks/{id}/diff": {
       "get": {
         "tags": [
@@ -12297,6 +12498,70 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The engine refused or failed the call",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/tasks/{id}/messages/{message}": {
+      "delete": {
+        "tags": [
+          "tasks"
+        ],
+        "summary": "Take back a message no worker has received yet.",
+        "description": "One already typed into the worker's session cannot be taken back, nor\ncan the answer to a worker's question.",
+        "operationId": "withdraw_task_message",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Task id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "message",
+            "in": "path",
+            "description": "`TaskMessage.id`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "The worker will not get the message"
+          },
+          "400": {
+            "description": "The worker already has it, or it answers a question",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorBody"
+                }
+              }
+            }
+          },
+          "404": {
             "content": {
               "application/json": {
                 "schema": {
@@ -14789,6 +15054,25 @@
           }
         }
       },
+      "BacklogPoint": {
+        "type": "object",
+        "description": "How many tasks waited for a worker during one step of time.",
+        "required": [
+          "at",
+          "waiting"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "The step's start (RFC 3339 UTC)."
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          }
+        }
+      },
       "BeadsChanged": {
         "type": "object",
         "description": "A `beads.changed` event: something in the database changed, from Quark,\nan agent or a sync. Clients read the issues again.",
@@ -16042,6 +16326,73 @@
           }
         }
       },
+      "CostPart": {
+        "type": "object",
+        "description": "One kind of token.",
+        "required": [
+          "tokens"
+        ],
+        "properties": {
+          "tokens": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Absent when the price is unknown, or the harness gives one figure\nfor the whole call."
+          }
+        }
+      },
+      "CostStep": {
+        "type": "object",
+        "description": "One turn's cost.",
+        "required": [
+          "id",
+          "at",
+          "trigger",
+          "models"
+        ],
+        "properties": {
+          "at": {
+            "type": "string",
+            "description": "When it started (RFC 3339), or was read when the log does not say."
+          },
+          "id": {
+            "type": "string"
+          },
+          "models": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ModelCost"
+            },
+            "description": "Each model it used, most expensive first."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The message that started it, for `message`."
+          },
+          "trigger": {
+            "$ref": "#/components/schemas/CostTrigger"
+          }
+        }
+      },
+      "CostTrigger": {
+        "type": "string",
+        "description": "What started a turn.",
+        "enum": [
+          "brief",
+          "message",
+          "other"
+        ]
+      },
       "CreateAccount": {
         "type": "object",
         "description": "Add an account for a harness.",
@@ -16870,6 +17221,35 @@
               "null"
             ],
             "description": "The engine's typed-resolution fields, kept as `dispatch.yaml` has them."
+          }
+        }
+      },
+      "DispatchQueue": {
+        "type": "object",
+        "description": "What holds dispatch back, and how many tasks waited for a worker lately.",
+        "required": [
+          "paused",
+          "projects",
+          "backlog"
+        ],
+        "properties": {
+          "backlog": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BacklogPoint"
+            },
+            "description": "The most tasks waiting for a worker in each step of the last 6\nhours, oldest first."
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "Dispatch is paused for every Project."
+          },
+          "projects": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProjectQueue"
+            },
+            "description": "Every Project with controls of its own."
           }
         }
       },
@@ -20610,6 +20990,50 @@
           "unknown"
         ]
       },
+      "ModelCost": {
+        "type": "object",
+        "description": "What one model used and cost in a turn.",
+        "required": [
+          "model",
+          "calls",
+          "fresh",
+          "cache_write",
+          "cache_read",
+          "output"
+        ],
+        "properties": {
+          "cache_read": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "cache_write": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "calls": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "fresh": {
+            "$ref": "#/components/schemas/CostPart",
+            "description": "Input tokens neither read from the prompt cache nor written to it."
+          },
+          "model": {
+            "type": "string",
+            "description": "As the harness reported it; empty when it did not say."
+          },
+          "output": {
+            "$ref": "#/components/schemas/CostPart"
+          },
+          "usd": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "US dollars; absent when the model has no known price."
+          }
+        }
+      },
       "ModelSelection": {
         "type": "string",
         "description": "How a harness chooses its model.",
@@ -22369,6 +22793,31 @@
           }
         }
       },
+      "ProjectQueue": {
+        "type": "object",
+        "description": "One Project's dispatch controls.",
+        "required": [
+          "project_id",
+          "paused"
+        ],
+        "properties": {
+          "max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers it runs at once; absent leaves it to the hosts.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean"
+          },
+          "project_id": {
+            "type": "string"
+          }
+        }
+      },
       "ProjectSecret": {
         "type": "object",
         "description": "One of a Project's secrets, without its value.",
@@ -23199,6 +23648,28 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "QueueControls": {
+        "type": "object",
+        "description": "Hold dispatch back, or let it go on.",
+        "required": [
+          "paused"
+        ],
+        "properties": {
+          "max_workers": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "The most workers the Project runs at once, at least 1; absent\nleaves it to the hosts. Not allowed for every Project together.",
+            "minimum": 0
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "No new worker starts while this is on; running workers carry on."
           }
         }
       },
@@ -24472,6 +24943,13 @@
             },
             "description": "Every model used, most expensive first."
           },
+          "by_task": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TaskSpend"
+            },
+            "description": "The workers that spent the most in the window, most expensive first,\nat most 20."
+          },
           "coordinator": {
             "$ref": "#/components/schemas/TokenSpend"
           },
@@ -25293,6 +25771,22 @@
           }
         }
       },
+      "TaskCost": {
+        "type": "object",
+        "description": "What a task's workers cost, turn by turn.\n\nA turn runs from one prompt (the brief, a message, a wake) to the next.\nAgents record what each model call used but not what each tool cost, so a\nturn is the smallest step there is; work a harness hands to its own\nsub-agents is counted only where it logs it in the same session.",
+        "required": [
+          "steps"
+        ],
+        "properties": {
+          "steps": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CostStep"
+            },
+            "description": "Oldest first."
+          }
+        }
+      },
       "TaskDelivery": {
         "type": "string",
         "description": "How a task's changes reach a pull request.",
@@ -25513,6 +26007,26 @@
           "verb": {
             "type": "string",
             "description": "The last status line's verb, as written."
+          }
+        }
+      },
+      "TaskSpend": {
+        "type": "object",
+        "description": "One task's workers' tokens and cost.",
+        "required": [
+          "task_id",
+          "title",
+          "spend"
+        ],
+        "properties": {
+          "spend": {
+            "$ref": "#/components/schemas/TokenSpend"
+          },
+          "task_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
           }
         }
       },

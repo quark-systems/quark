@@ -6,6 +6,7 @@ use quark_core::event::kinds;
 use quark_core::{EventLog, HostId, NewEvent, ProjectId, TaskId};
 use quark_eventlog::SqliteEventLog;
 use quark_systems::CreateProject;
+use quarkd::engine::EngineTask;
 use quarkd::store::Store;
 use serde_json::{json, Value};
 use time::OffsetDateTime;
@@ -129,6 +130,56 @@ async fn metrics_count_the_projects_own_events() {
     assert!(m["log_started_at"].is_string());
     assert_eq!(m["accounts"], json!([]));
     assert_eq!(m["unavailable"].as_array().unwrap().len(), 2);
+
+    // What each worker cost, under the ids the app knows its tasks by.
+    let snapshot = quarkd::engine::FleetSnapshot {
+        tasks: vec![EngineTask {
+            id: "a".into(),
+            title: "Event stream".into(),
+            kind: None,
+            state: quark_systems::TaskState::Done,
+            state_note: None,
+            state_source: None,
+            harness: Some("claude".into()),
+            pull_request_url: None,
+            pull_request_urls: Vec::new(),
+            terminal: None,
+            worktree: None,
+            worktree_at: None,
+            host: None,
+            unhealthy: None,
+            unanswered_since: None,
+            parked_at: None,
+        }],
+    };
+    store.apply_snapshot(p, &snapshot).unwrap();
+    let turn = |id: &str| {
+        json!({"agent": "worker", "harness": "claude", "id": id, "models": [{"model": "claude-sonnet-5-5",
+            "input": 1_000_000, "output": 100_000, "cache_read": 0, "cache_write": 0, "calls": 3}]})
+    };
+    append(&events, 60, p, "a", quarkd::usage::KIND, turn("t1")).await;
+    append(&events, 30, p, "a", quarkd::usage::KIND, turn("t2")).await;
+    append(&events, 30, p, "gone", quarkd::usage::KIND, turn("t3")).await;
+    let id = &store.list_tasks(p).unwrap()[0].id;
+    let (_, m) = get(&app, &format!("/v1/projects/{p}/metrics")).await;
+    let by_task = m["spend"]["by_task"].as_array().unwrap();
+    assert_eq!(by_task.len(), 1, "{by_task:?}");
+    assert_eq!(by_task[0]["task_id"], *id);
+    assert_eq!(by_task[0]["title"], "Event stream");
+    assert_eq!(by_task[0]["spend"]["turns"], 2);
+    let (code, c) = get(&app, &format!("/v1/tasks/{id}/cost")).await;
+    assert_eq!(code, 200, "{c}");
+    assert_eq!(c["steps"].as_array().unwrap().len(), 2);
+    assert_eq!(c["steps"][0]["trigger"], "brief");
+    assert_eq!(c["steps"][0]["models"][0]["output"]["usd"], 1.0);
+    let (code, _) = get(&app, "/v1/tasks/nope/cost").await;
+    assert_eq!(code, 404);
+    // This engine keeps no queue.
+    let (code, e) = get(&app, "/v1/dispatch/queue").await;
+    assert_eq!(
+        (code.as_u16(), &e["error"]["code"]),
+        (501, &json!("unsupported"))
+    );
 
     let (_, m) = get(&app, &format!("/v1/projects/{p}/metrics?days=30")).await;
     assert_eq!(m["throughput"]["per_day"].as_array().unwrap().len(), 30);

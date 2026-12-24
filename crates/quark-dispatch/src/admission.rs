@@ -163,7 +163,7 @@ pub fn admit(
     if let Some(max) = pl.max_workers {
         if total >= max {
             return Admission::Hold {
-                reason: format!("Project {project} already runs {total} of its {max} workers"),
+                reason: format!("this Project already runs {total} of its {max} workers"),
                 refusals: Vec::new(),
             };
         }
