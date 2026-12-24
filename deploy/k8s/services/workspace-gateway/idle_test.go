@@ -380,6 +380,7 @@ func TestIdleSettings(t *testing.T) {
 type fakeIdleDDB struct {
 	mu      sync.Mutex
 	leaseCF bool
+	updCF   bool
 	scan    []map[string]types.AttributeValue
 	updates []*dynamodb.UpdateItemInput
 	puts    []*dynamodb.PutItemInput
@@ -413,6 +414,9 @@ func (f *fakeIdleDDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, in)
+	if f.updCF {
+		return nil, &types.ConditionalCheckFailedException{Message: aws.String("changed")}
+	}
 	return &dynamodb.UpdateItemOutput{}, nil
 }
 

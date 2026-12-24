@@ -157,6 +157,9 @@ type idleWorkspace struct {
 	Cluster bool
 	// Seen: when someone last used the Cluster's app (idle_seen, clusters.go activePath). Activity, like a Quark event.
 	Seen time.Time
+	// Restarts and RestartedAt: a Cluster's restarts after a crash (keeper.go).
+	Restarts    int64
+	RestartedAt time.Time
 }
 
 type idleActors interface {
@@ -501,14 +504,22 @@ type idleDDB interface {
 type ddbIdleStore struct {
 	// clusterTimeout is every Quark Cluster's idle timeout (CLUSTER_IDLE_TIMEOUT); 0: IDLE_TIMEOUT.
 	clusterTimeout  time.Duration
+	leaseKey        string // "": idleLeaseKey
 	ddb             idleDDB
 	users, realtime string
 	now             func() time.Time
 }
 
+func (d *ddbIdleStore) lease() string {
+	if d.leaseKey != "" {
+		return d.leaseKey
+	}
+	return idleLeaseKey
+}
+
 func (d *ddbIdleStore) Lease(ctx context.Context, holder string, until time.Time) (bool, error) {
 	_, err := d.ddb.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.users,
-		Item:                      map[string]types.AttributeValue{"pk": s(idleLeaseKey), "holder": s(holder), "expires": n(until.Unix())},
+		Item:                      map[string]types.AttributeValue{"pk": s(d.lease()), "holder": s(holder), "expires": n(until.Unix())},
 		ConditionExpression:       aws.String("attribute_not_exists(pk) OR #e < :now OR #h = :me"),
 		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":now": n(d.now().Unix()), ":me": s(holder)}})
@@ -521,7 +532,7 @@ func (d *ddbIdleStore) Lease(ctx context.Context, holder string, until time.Time
 
 func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 	// Expire rather than delete: the gateway's IAM has UpdateItem on users, not DeleteItem (github.tf).
-	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(idleLeaseKey),
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(d.lease()),
 		UpdateExpression:          aws.String("SET #e = :zero"),
 		ConditionExpression:       aws.String("#h = :me"),
 		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
@@ -535,7 +546,7 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
-		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen")
+		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -550,7 +561,8 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 				if dataPlaneID.MatchString(dp) {
 					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
 						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
-						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen")})
+						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen"),
+						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at")})
 				}
 				continue
 			}
