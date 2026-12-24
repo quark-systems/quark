@@ -12,6 +12,7 @@
 //!   anything is broken.
 //! - Dependabot's own jobs don't count: a failed update is not a broken
 //!   main, and no pull request could turn it green.
+//! - Quark's own `quark/review` and `quark/verify` statuses don't count.
 //! - Otherwise anything still running makes it pending, any checks at all make
 //!   it green, and a commit with no checks is `none`, which counts as green.
 
@@ -134,6 +135,18 @@ pub struct HealthRead {
     pub red: Vec<String>,
 }
 
+/// The status Quark's review loop sets on a pull request's head for its review.
+pub const REVIEW_STATUS: &str = "quark/review";
+/// The status it sets for its verification.
+pub const VERIFY_STATUS: &str = "quark/verify";
+
+/// Whether a check is one of Quark's own statuses. They are Quark's verdict
+/// on the commit, not one of the repository's checks: the loop that set them
+/// tells the worker and holds the merge itself.
+pub fn is_own_status(name: &str) -> bool {
+    matches!(name, REVIEW_STATUS | VERIFY_STATUS)
+}
+
 const RED_CONCLUSIONS: [&str; 4] = ["failure", "timed_out", "startup_failure", "action_required"];
 const GREEN_CONCLUSIONS: [&str; 3] = ["success", "neutral", "skipped"];
 
@@ -172,6 +185,9 @@ pub fn classify(tip: &str, runs: &[CheckRun], statuses: &[CommitStatus]) -> Heal
         }
     }
     for status in statuses {
+        if status.context.as_deref().is_some_and(is_own_status) {
+            continue;
+        }
         any = true;
         let state = status.state.as_deref().unwrap_or("");
         if matches!(state, "failure" | "error") {
@@ -240,6 +256,9 @@ pub fn ran_checks(runs: &[CheckRun], statuses: &[CommitStatus]) -> (BTreeSet<Str
         }
     }
     for status in statuses {
+        if status.context.as_deref().is_some_and(is_own_status) {
+            continue;
+        }
         if let Some(context) = &status.context {
             ran.insert(context.clone());
         }
@@ -292,6 +311,12 @@ mod tests {
             &[],
         );
         assert_eq!(r.state, HealthState::Red);
+    }
+
+    #[test]
+    fn quarks_own_statuses_do_not_count() {
+        let own = CommitStatus::new(REVIEW_STATUS, "failure");
+        assert_eq!(classify("t", &[], &[own]).state, HealthState::None);
     }
 
     #[test]

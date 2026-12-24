@@ -13,7 +13,7 @@ It implements `VerifyPipeline` and `MergeGuard` from `quark-core`, ported from f
 4. Only a person overrides rule 3, by answering the red-main episode's one decision. The override lasts until main is green again.
 5. A merge refuses when main's health can't be read; a dispatch goes ahead.
 
-Main's health is read from its tip: the newest run of each check and every commit status. A failure, timeout, startup failure or required action is red; cancelled, neutral, skipped and stale are not. Otherwise anything running is pending, any checks are green, and no checks at all count as green.
+Main's health is read from its tip: the newest run of each check and every commit status. A failure, timeout, startup failure or required action is red; cancelled, neutral, skipped and stale are not. Otherwise anything running is pending, any checks are green, and no checks at all count as green. Quark's own `quark/review` and `quark/verify` statuses are left out: they are its verdict on a pull request, not the repository's checks.
 An episode opens on the first red read and closes on the first green one; a pending or unreadable read keeps it open with its recorded failing checks.
 
 ### Refusals that end on their own
