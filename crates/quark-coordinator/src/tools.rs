@@ -296,6 +296,9 @@ pub enum ToolCall {
         /// Words in the title, description or labels.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         q: Option<String>,
+        /// Another Project in the group whose issues to list instead.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        project: Option<String>,
     },
     /// One issue with its links and comments.
     Issue { id: String },
@@ -1130,7 +1133,8 @@ pub fn catalog() -> Vec<ToolSpec> {
             input_schema: object(
                 json!({
                     "filter": {"type": "string", "enum": ISSUE_FILTERS, "description": "ready (default), open (everything not closed), in_progress, blocked, closed or all."},
-                    "q": text("Words in the title, description or labels.")
+                    "q": text("Words in the title, description or labels."),
+                    "project": text("Another Project in your group (a team or the program office), by name or id, to list its issues instead: to find the one yours waits for.")
                 }),
                 &[],
             ),
@@ -1138,11 +1142,11 @@ pub fn catalog() -> Vec<ToolSpec> {
         ToolSpec {
             name: "issue",
             description: "One issue in full: description, status, labels, what it waits for and what waits for it, related issues and comments.",
-            input_schema: object(json!({"id": text("The issue's id (quark-e1c).")}), &["id"]),
+            input_schema: object(json!({"id": text("The issue's id (quark-e1c); one in another Project of your group as <project>:<issue>.")}), &["id"]),
         },
         ToolSpec {
             name: "create_issue",
-            description: "File an issue: anything with a done-state (a bug, a follow-up, a cleanup, a leftover resource, unaddressed review comments, an unmet acceptance criterion, work the user asked for that no task covers). It is recorded as yours on the Project owner's behalf. Read `issues` first so you do not file a duplicate.",
+            description: "File an issue: anything with a done-state (a bug, a follow-up, a cleanup, a leftover resource, unaddressed review comments, an unmet acceptance criterion, work the user asked for that no task covers). When it waits for another team's issue, name that in `blocked_by`; saying so in the description does not hold it back. It is recorded as yours on the Project owner's behalf. Read `issues` first so you do not file a duplicate.",
             input_schema: object(
                 json!({
                     "title": text("What needs doing, in a few words."),
@@ -1313,7 +1317,7 @@ pub fn catalog() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "report_status",
-            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task.",
+            description: "Tell the parent Project's coordinator how this team stands, in a few lines: what landed, what is next, what waits on another team. Send it when something the other teams depend on changes, not after every task. Link the issues that wait on another team first (`update_issue`, `blocked_by`).",
             input_schema: object(json!({"text": text("The status, a few lines.")}), &["text"]),
         },
         ToolSpec {
@@ -1515,7 +1519,7 @@ mod tests {
                 "plan": {"to": "Lake", "issues": ["quark-e1c"], "labels": ["lake"], "decisions": ["D-3"]},
                 "revision": 1
             }),
-            "issues" => json!({"filter": "blocked", "q": "login"}),
+            "issues" => json!({"filter": "blocked", "q": "login", "project": "Engine"}),
             "issue" => json!({"id": "quark-e1c"}),
             "create_issue" => {
                 json!({"title": "Fix login", "type": "bug", "priority": 1, "labels": ["ui"], "blocked_by": ["quark-a1"], "parent": "quark-9b8"})

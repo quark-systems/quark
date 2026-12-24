@@ -313,33 +313,6 @@ pub struct TaskDiff {
     pub truncated: bool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn task_state_round_trip() {
-        for s in [
-            TaskState::Queued,
-            TaskState::Running,
-            TaskState::NeedsDecision,
-            TaskState::Blocked,
-            TaskState::Paused,
-            TaskState::InReview,
-            TaskState::Done,
-            TaskState::Failed,
-            TaskState::Cancelled,
-            TaskState::Unknown,
-        ] {
-            assert_eq!(TaskState::parse(s.as_str()), s);
-            assert_eq!(
-                serde_json::to_string(&s).unwrap(),
-                format!("\"{}\"", s.as_str())
-            );
-        }
-    }
-}
-
 /// How and why a task's worker was dispatched: the issue it was started
 /// for, the brief it received, and the delivery contract it was given. Parts
 /// the daemon has no record of are absent.
@@ -391,4 +364,31 @@ pub enum TaskDelivery {
     Direct,
     /// The change stays local; no PR.
     LocalOnly,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_state_round_trip() {
+        for s in [
+            TaskState::Queued,
+            TaskState::Running,
+            TaskState::NeedsDecision,
+            TaskState::Blocked,
+            TaskState::Paused,
+            TaskState::InReview,
+            TaskState::Done,
+            TaskState::Failed,
+            TaskState::Cancelled,
+            TaskState::Unknown,
+        ] {
+            assert_eq!(TaskState::parse(s.as_str()), s);
+            assert_eq!(
+                serde_json::to_string(&s).unwrap(),
+                format!("\"{}\"", s.as_str())
+            );
+        }
+    }
 }

@@ -1747,6 +1747,99 @@ async fn an_issue_waits_for_another_projects_until_it_closes() {
 }
 
 #[tokio::test]
+async fn a_coordinator_is_asked_to_link_what_its_issue_names() {
+    if !installed() {
+        eprintln!("skipped: bd and dolt are not installed");
+        return;
+    }
+    let h = harness();
+    let access = ready_named(&h, "Agent Access").await;
+    let engine = ready_named(&h, "Engine").await;
+    let office = ready_named(&h, "Tempo").await;
+    let issues = quarkd::issues::Issues::new(
+        Arc::new(Beads::new(
+            Some(bd().into()),
+            "http://127.0.0.1:7380".into(),
+        )),
+        h.store.clone(),
+        h.home.path().to_path_buf(),
+    );
+    let run = |pid: String, tool: &'static str, args: Value| {
+        let issues = &issues;
+        async move {
+            let call = quark_coordinator::ToolCall::parse(tool, &args).unwrap();
+            quarkd::coordinator_issues::run(issues, &pid, &call)
+                .await
+                .unwrap()
+        }
+    };
+    let filed = |said: &str| {
+        said["Filed ".len()..]
+            .split(':')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+
+    let said = run(
+        engine.clone(),
+        "create_issue",
+        json!({"title": "Serve the gateway"}),
+    )
+    .await
+    .unwrap();
+    let blocker = filed(&said);
+    let needs =
+        json!({"title": "Sign agents in", "description": format!("Needs Engine's {blocker}.")});
+
+    // Not in one group: nothing to say, and nothing to read.
+    let said = run(access.clone(), "create_issue", needs).await.unwrap();
+    assert!(!said.contains("Not linked"), "{said}");
+    let waiting = filed(&said);
+    let theirs = json!({"project": "Engine", "filter": "open"});
+    assert!(run(access.clone(), "issues", theirs.clone()).await.is_err());
+
+    for team in [&access, &engine] {
+        h.store.set_project_parent(team, Some(&office)).unwrap();
+    }
+    let list = run(access.clone(), "issues", theirs).await.unwrap();
+    assert!(list.contains("Serve the gateway"), "{list}");
+    let one = json!({"id": format!("Engine:{blocker}")});
+    let one = run(access.clone(), "issue", one).await.unwrap();
+    assert!(one.contains("Serve the gateway"), "{one}");
+
+    // Reading it, or writing the other's id on it, asks for the link.
+    let link = format!("[\"Engine:{blocker}\"]");
+    let said = run(access.clone(), "issue", json!({"id": waiting}))
+        .await
+        .unwrap();
+    assert!(
+        said.contains("Not linked") && said.contains(&link),
+        "{said}"
+    );
+    let comment = json!({"id": waiting, "comment": format!("Still on {blocker}")});
+    let said = run(access.clone(), "update_issue", comment.clone())
+        .await
+        .unwrap();
+    assert!(said.contains(&link), "{said}");
+
+    // Linked, it is not asked again, from either side.
+    let said = run(
+        access.clone(),
+        "update_issue",
+        json!({"id": waiting, "blocked_by": [format!("Engine:{blocker}")]}),
+    )
+    .await
+    .unwrap();
+    assert!(said.contains("stays out of the ready list"), "{said}");
+    let said = run(access.clone(), "update_issue", comment).await.unwrap();
+    assert!(!said.contains("Not linked"), "{said}");
+    let back = json!({"id": blocker, "comment": format!("{waiting} waits for this")});
+    let said = run(engine.clone(), "update_issue", back).await.unwrap();
+    assert!(!said.contains("Not linked"), "{said}");
+}
+
+#[tokio::test]
 async fn a_project_moves_as_its_teams_and_the_move_can_be_undone() {
     let from = harness();
     let pid = ready_project(&from).await;

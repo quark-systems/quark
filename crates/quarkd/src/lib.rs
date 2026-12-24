@@ -55,6 +55,7 @@ pub mod housekeeping;
 pub mod internal;
 pub mod issue_drafts;
 pub mod issues;
+pub mod link_prompt;
 pub mod login_identity;
 pub mod memory;
 pub mod metrics;

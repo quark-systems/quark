@@ -8,6 +8,12 @@ page lists every merged pull request.
 
 ## Unreleased
 
+### Added
+
+- Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
+  or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
+  teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).
+
 ### Fixed
 
 - A program office sees which teams have not reported since it last messaged them, and asks again instead of waiting for
