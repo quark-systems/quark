@@ -14,8 +14,8 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{
     api_task_ids, append_event, decision_from_row, decision_from_row_at, insert_decision,
-    mark_answered, new_id, number_if_unset, Result, Store, StoreError, COORDINATOR,
-    DECISION_COLUMNS, DECISION_SELECT,
+    mark_answered, new_id, number_if_unset, without_secrets, Result, Store, StoreError,
+    COORDINATOR, DECISION_COLUMNS, DECISION_SELECT,
 };
 
 /// `a` then each of `b` not in it.
@@ -76,8 +76,9 @@ impl Store {
         answers: Option<&str>,
     ) -> Result<Decision> {
         let engine_id = coordinator_decision_id(key);
+        let question = &*quark_redact::redact_prose(question);
         self.write(|tx, events| {
-            let brief = api_task_ids(tx, project_id, brief.normalized())?;
+            let brief = without_secrets(&api_task_ids(tx, project_id, brief.normalized())?)?;
             let pending = |sql_where: &str, a: &str| -> Result<Option<Decision>> {
                 Ok(tx
                     .query_row(

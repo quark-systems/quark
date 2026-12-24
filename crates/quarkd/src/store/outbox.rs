@@ -10,7 +10,7 @@
 //! ([`Store::claim_logged_message`]).
 
 use quark_systems::{EventType, OutboxMessage, OutboxState, TranscriptEntry, TranscriptRole};
-use rusqlite::{params, OptionalExtension, Row, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{append_event, new_id, Event, Result, Store, StoreError};
 use crate::now_rfc3339;
@@ -49,6 +49,26 @@ fn emit(tx: &Transaction, events: &mut Vec<Event>, m: &OutboxMessage) -> Result<
         EventType::CoordinatorOutbox,
         serde_json::to_value(m)?,
     )
+}
+
+/// Gives a logged outbox event the text its row holds now. The log keeps the
+/// text without secrets, but the app lets a person edit a waiting message, so
+/// a replay must not hand it `[redacted]` to save over what they wrote.
+pub(super) fn restore_text(c: &Connection, payload: &mut serde_json::Value) -> Result<()> {
+    let Some(id) = payload["id"].as_str() else {
+        return Ok(());
+    };
+    let text: Option<String> = c
+        .query_row(
+            "SELECT text FROM coordinator_outbox WHERE id = ?1",
+            [id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if let Some(text) = text {
+        payload["text"] = text.into();
+    }
+    Ok(())
 }
 
 fn set_state(
@@ -329,9 +349,10 @@ pub(crate) fn claim_logged_message(
     }) else {
         return Ok(Logged::Unknown);
     };
+    // Delivered: nothing types it in again, so what it held can go.
     tx.execute(
-        "UPDATE coordinator_outbox SET seen = 1 WHERE id = ?1",
-        [&m.id],
+        "UPDATE coordinator_outbox SET seen = 1, text = ?2 WHERE id = ?1",
+        params![m.id, quark_redact::redact_prose(&m.text)],
     )?;
     Ok(if m.entry_id.is_some() {
         Logged::Duplicate
