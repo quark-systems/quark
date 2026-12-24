@@ -12,6 +12,8 @@
 //! - **Starting workers**: `dispatch.spawn_failed` in the last
 //!   [`RECENT`].
 //! - **Accounts**: an enabled account that is signed out or out of quota.
+//! - **Memory** of a hosted Quark: a warning from 80%, and no new work from
+//!   90% ([`crate::memory_guard`]).
 //! - **This machine**: a required setup check that is missing (the same
 //!   checks as Setup and `quarkd doctor`) and low disk, read at most every
 //!   [`SETUP_EVERY`].
@@ -33,6 +35,7 @@ use time::{Duration, OffsetDateTime};
 use utoipa::ToSchema;
 
 use crate::harness::HarnessRegistry;
+use crate::memory_guard::{self, Memory, MemoryGuard};
 use crate::setup::{self, CheckOptions, CheckStatus, SetupReport};
 
 /// Start failures this recent count.
@@ -187,6 +190,8 @@ pub struct Inputs {
     pub setup: Option<SetupReport>,
     /// A Quark Cluster: host trouble is for the person who runs it.
     pub hosted: bool,
+    /// How full a hosted Quark's memory is.
+    pub memory: Option<Memory>,
 }
 
 fn parse(ts: &str) -> Option<OffsetDateTime> {
@@ -214,6 +219,7 @@ pub fn fold(i: Inputs) -> SystemHealth {
     starts(&i, &mut checks);
     accounts(&i, &mut checks);
     machine(&i, &mut checks);
+    memory(&i, &mut checks);
     fold_checks(checks, &fmt(now))
 }
 
@@ -583,6 +589,37 @@ fn machine(i: &Inputs, out: &mut Vec<HealthCheck>) {
     }
 }
 
+fn memory(i: &Inputs, out: &mut Vec<HealthCheck>) {
+    let Some(m) = i.memory.filter(|m| m.share() >= memory_guard::WARN) else {
+        return;
+    };
+    let full = m.share() >= memory_guard::HOLD;
+    out.push(HealthCheck {
+        id: if full { "memory.full" } else { "memory.high" }.into(),
+        area: "machine".into(),
+        state: HealthState::NeedsYou,
+        blocks_work: full,
+        title: if full {
+            "New workers wait: Quark is almost out of memory.".into()
+        } else {
+            "Quark is running low on memory.".into()
+        },
+        summary: if full {
+            "Workers already running go on. If memory runs out, Quark restarts from its last \
+             snapshot and loses what came after it. Archive projects you don't use, or ask an \
+             admin to give it more memory."
+        } else {
+            "At 90% new workers and projects wait for room. Archive projects you don't use, or \
+             ask an admin to give it more memory."
+        }
+        .into(),
+        detail: Some(format!("{} in use", m.describe())),
+        since: None,
+        projects: Vec::new(),
+        action: None,
+    });
+}
+
 /// Start failures in the event log since `since`, oldest first.
 pub fn spawn_failures(events_db: &Path, since: OffsetDateTime) -> Vec<(String, String)> {
     let read = || -> rusqlite::Result<Vec<(String, String)>> {
@@ -621,6 +658,7 @@ pub struct Probe {
     pub harnesses: Arc<HarnessRegistry>,
     pub home: PathBuf,
     pub hosted: bool,
+    pub memory: Option<MemoryGuard>,
     pub github_connect_url: Option<String>,
 }
 
@@ -713,6 +751,7 @@ impl Probe {
             spawn_failures,
             setup: Some(setup),
             hosted: self.hosted,
+            memory: self.memory.as_ref().and_then(|m| m.read()),
         })
     }
 }
@@ -906,6 +945,26 @@ mod tests {
             c.detail.as_deref(),
             Some("worker host not connected; no host has room")
         );
+    }
+
+    #[test]
+    fn a_full_hosted_quark_warns_then_stops_new_work() {
+        let at = |used: u64| {
+            fold(Inputs {
+                now: Some(now()),
+                memory: Some(Memory { used, total: 100 }),
+                hosted: true,
+                ..Default::default()
+            })
+        };
+        assert_eq!(at(79).level, HealthLevel::Ok);
+        let warned = at(80);
+        assert_eq!(warned.level, HealthLevel::Degraded);
+        assert_eq!(warned.checks[0].id, "memory.high");
+        assert_eq!(at(89).level, HealthLevel::Degraded);
+        let full = at(90);
+        assert_eq!(full.level, HealthLevel::Down);
+        assert_eq!(full.checks[0].id, "memory.full");
     }
 
     #[test]

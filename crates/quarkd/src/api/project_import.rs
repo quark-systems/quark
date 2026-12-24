@@ -12,11 +12,12 @@
 //! target reported `pending` is finished by importing again.
 
 use std::path::Path as FsPath;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use futures_util::StreamExt;
 use quark_auth::Claims;
@@ -31,6 +32,7 @@ use utoipa::{IntoParams, OpenApi};
 
 use super::{db, ApiError, AppState};
 use crate::project_import::{self, ImportError, Loaded};
+use crate::runtime::DaemonRuntime;
 use crate::store::LinkKey;
 
 /// The largest bundle accepted: 4 GiB.
@@ -39,7 +41,7 @@ const DEFAULT_WAIT: u64 = 120;
 
 #[derive(OpenApi)]
 #[openapi(
-    paths(import, import_into),
+    paths(import, import_into, room),
     components(schemas(ProjectImportReport, ImportedTarget))
 )]
 pub struct Api;
@@ -47,6 +49,7 @@ pub struct Api;
 pub fn router() -> axum::Router<AppState> {
     axum::Router::new()
         .route("/v1/imports/project", axum::routing::post(import))
+        .route("/v1/imports/room", axum::routing::get(room))
         .route("/v1/projects/{id}/import", axum::routing::post(import_into))
 }
 
@@ -65,6 +68,10 @@ pub struct ImportQuery {
     /// move here was undone) takes the bundle's state and runs again.
     #[serde(default)]
     pub moved: bool,
+    /// How many Projects the bundle holds, so one that would not fit in a
+    /// Quark Cluster's memory is refused before it is sent; default 1.
+    #[serde(default)]
+    pub projects: Option<u64>,
     /// Set by a split where the Project lives: repos in local folders work
     /// for the teams too.
     #[serde(skip)]
@@ -101,15 +108,19 @@ impl From<ImportError> for ApiError {
         (status = 200, body = ProjectImportReport),
         (status = 400, description = "Not a bundle, or one that does not match its manifest", body = ErrorBody),
         (status = 409, description = "A Project with the bundle's id belongs to someone else", body = ErrorBody),
-        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
     )
 )]
 pub async fn import(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
+    headers: HeaderMap,
     Query(q): Query<ImportQuery>,
     body: Body,
 ) -> Result<Response, ApiError> {
+    check_room(&rt, &q, &headers)?;
     run(state, claims.as_deref(), q, None, body).await
 }
 
@@ -128,17 +139,67 @@ pub async fn import(
         (status = 200, body = ProjectImportReport),
         (status = 400, description = "Not a bundle of this Project", body = ErrorBody),
         (status = 409, description = "The Project belongs to someone else", body = ErrorBody),
-        (status = 413, description = "Larger than 4 GiB", body = ErrorBody)
+        (status = 413, description = "Larger than 4 GiB", body = ErrorBody),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
     )
 )]
 pub async fn import_into(
     State(state): State<AppState>,
     claims: Option<axum::Extension<Claims>>,
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
+    headers: HeaderMap,
     Path(id): Path<String>,
     Query(q): Query<ImportQuery>,
     body: Body,
 ) -> Result<Response, ApiError> {
+    check_room(&rt, &q, &headers)?;
     run(state, claims.as_deref(), q, Some(id), body).await
+}
+
+#[derive(Debug, Clone, Default, Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct RoomQuery {
+    /// How many Projects would come; default 1.
+    #[serde(default)]
+    pub projects: Option<u64>,
+    /// The bundle's size in bytes, when known.
+    #[serde(default)]
+    pub bytes: Option<u64>,
+}
+
+/// Whether an import would fit.
+///
+/// A move asks the target before it exports, and again before it sends the
+/// bundle. Only a Quark Cluster ever says no: its memory is limited.
+#[utoipa::path(
+    get,
+    path = "/v1/imports/room",
+    tag = "imports",
+    params(RoomQuery),
+    responses(
+        (status = 204, description = "It fits"),
+        (status = 507, description = "`low_memory`: it would not fit in this Quark Cluster's memory", body = ErrorBody)
+    )
+)]
+pub async fn room(
+    axum::Extension(rt): axum::Extension<Arc<DaemonRuntime>>,
+    Query(q): Query<RoomQuery>,
+) -> Result<StatusCode, ApiError> {
+    if let Some(m) = &rt.memory {
+        m.room_for(q.projects.unwrap_or(1), q.bytes.unwrap_or(0))?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Refuses a bundle that would not fit, before its body is read (a hosted
+/// Quark's temporary files are in memory too).
+fn check_room(rt: &DaemonRuntime, q: &ImportQuery, headers: &HeaderMap) -> Result<(), ApiError> {
+    let Some(m) = &rt.memory else { return Ok(()) };
+    let bytes = headers
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse().ok())
+        .unwrap_or(0);
+    m.room_for(q.projects.unwrap_or(1), bytes)
 }
 
 /// Takes the bundle in, then imports it as a task of its own: a group takes

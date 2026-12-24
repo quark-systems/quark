@@ -282,6 +282,7 @@ async fn starts_tasks_through_native_dispatch() {
             families: ProviderFamilies::builtin(),
             settings: Settings::default(),
             pool: None,
+            hold: None,
         },
         sup.clone(),
     )

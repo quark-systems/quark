@@ -66,6 +66,11 @@ fn installed() -> bool {
 }
 
 fn harness() -> Harness {
+    harness_with(None)
+}
+
+/// A Quark whose memory reads `memory`: a hosted one, when given.
+fn harness_with(memory: Option<quarkd::memory_guard::Memory>) -> Harness {
     let store = Arc::new(Store::open_in_memory().unwrap());
     let home = tempfile::tempdir().unwrap();
     let harnesses = Arc::new(HarnessRegistry::new(
@@ -97,9 +102,14 @@ fn harness() -> Harness {
     };
     Harness {
         home,
-        app: api::router(state).layer(axum::Extension(Arc::new(
-            quarkd::runtime::DaemonRuntime::default(),
-        ))),
+        app: api::router_with_runtime(
+            state,
+            Arc::new(quarkd::runtime::DaemonRuntime {
+                memory: memory.map(|m| quarkd::memory_guard::MemoryGuard::reading(move || Some(m))),
+                ..Default::default()
+            }),
+            &[],
+        ),
         store,
     }
 }
@@ -1111,6 +1121,38 @@ async fn a_move_reads_an_error_after_a_long_answer() {
     let message = body["error"]["message"].as_str().unwrap();
     assert!(message.ends_with("the disk is full"), "{message}");
     assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+}
+
+#[tokio::test]
+async fn a_move_that_does_not_fit_in_memory_never_starts() {
+    let from = harness();
+    let pid = ready_project(&from).await;
+    let full = harness_with(Some(quarkd::memory_guard::Memory {
+        used: 51 << 27,
+        total: 6 << 30,
+    }));
+    let url = serve(full.app.clone()).await;
+    let (status, body) = call(
+        &from.app,
+        "POST",
+        &format!("/v1/projects/{pid}:move"),
+        Some(json!({"to": url, "token": "t"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
+    assert_eq!(body["error"]["code"], "low_memory");
+    assert!(from.store.get_project(&pid).unwrap().archived_at.is_none());
+    assert!(full.store.list_projects().unwrap().is_empty());
+
+    // An older sender doesn't ask first; its bundle is refused unread.
+    let (status, body) = call(
+        &full.app,
+        "POST",
+        &format!("/v1/projects/{pid}/import?moved=true"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::INSUFFICIENT_STORAGE, "{body}");
 }
 
 #[tokio::test]

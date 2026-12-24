@@ -113,14 +113,19 @@ pub async fn list_projects(
     responses(
         (status = 201, body = Project),
         (status = 400, body = ErrorBody),
-        (status = 409, description = "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first", body = ErrorBody)
+        (status = 409, description = "No agent is set up to run the Project's work (`no_agent`): install a harness and sign in to an account first", body = ErrorBody),
+        (status = 507, description = "`low_memory`: a Quark Cluster without the memory for one more Project", body = ErrorBody)
     )
 )]
 pub async fn create_project(
     State(state): State<AppState>,
     claims: Option<axum::Extension<quark_auth::Claims>>,
+    axum::Extension(rt): axum::Extension<std::sync::Arc<crate::runtime::DaemonRuntime>>,
     Json(input): Json<CreateProject>,
 ) -> Result<(StatusCode, Json<Project>), ApiError> {
+    if let Some(m) = &rt.memory {
+        m.room_for(1, 0)?;
+    }
     // On a data plane its creator is accountable for its commits.
     let owner = super::owners::caller_as_owner(claims.as_deref());
     Ok((

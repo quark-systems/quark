@@ -59,6 +59,7 @@ pub mod issues;
 pub mod link_prompt;
 pub mod login_identity;
 pub mod memory;
+pub mod memory_guard;
 pub mod metrics;
 pub mod native;
 pub mod native_coordinator;
@@ -263,6 +264,8 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
         None => sessions,
     };
     let layout = provision::Layout::new(&config.home).with_user_memory(config.user_memory.clone());
+    // A hosted quarkd's sandbox is killed when it runs out of memory.
+    let memory = hosted.then(memory_guard::MemoryGuard::system);
     // Native dispatch (slice 5) starts the native engine's tasks.
     let dispatch = match &native {
         Some(n) => {
@@ -284,6 +287,9 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                     host(),
                 )) as Arc<dyn quark_dispatch::IdlePool>
             });
+            parts.hold = memory
+                .clone()
+                .map(|m| Arc::new(move || m.hold_reason()) as quark_dispatch::Hold);
             let d =
                 engine::native_dispatch_engine::NativeDispatch::open(parts, n.supervisor.clone())
                     .await
@@ -594,6 +600,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                         harnesses: harnesses.clone(),
                         home: layout.home.clone(),
                         hosted,
+                        memory: memory.clone(),
                         github_connect_url: config.github_connect_url(),
                     })
                     .with_issues(
@@ -718,6 +725,7 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
     let runtime = Arc::new(runtime::DaemonRuntime {
         instance_id,
         hosted,
+        memory,
         capabilities,
         github_connect_url: config.github_connect_url(),
         activity: Arc::new(runtime::ActivityTracker::new()),
