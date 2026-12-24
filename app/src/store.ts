@@ -754,7 +754,7 @@ function dropStream(why: string) {
   void probeAndReconnect(generation);
 }
 
-/** Reconnects when the open stream has stopped bringing events the daemon has. */
+/** Reconnects when the open stream has stopped bringing events the daemon has, and starts over when the daemon went back. */
 export async function checkStream(): Promise<void> {
   const sock = ws;
   const gen = generation;
@@ -772,6 +772,7 @@ export async function checkStream(): Promise<void> {
       return;
     }
     missedChecks = 0;
+    if (head < before && current()) { void start(); return; }
     if (head <= before) return;
     await new Promise((r) => setTimeout(r, STREAM_GRACE_MS));
     if (current() && state.lastSeq === before) dropStream(`the daemon is at event ${head}`);
@@ -802,6 +803,14 @@ function applyHealthMetadata(health: Health) {
 function instanceChanged(health: Health): boolean {
   const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
   return Boolean(prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId);
+}
+
+/**
+ * Whether the daemon is behind the last event this app saw. A Cluster restored from a snapshot counts its
+ * events again from there, so what it sends would pass for duplicates until it caught up.
+ */
+function wentBack(health: Health): boolean {
+  return health.last_seq < state.lastSeq;
 }
 
 /** Pause event stream and polling when auth fails (401). */
@@ -843,7 +852,7 @@ async function probeAndReconnect(gen: number) {
   try {
     const health = await within(api.health(), STREAM_WAIT_MS, "The health check");
     if (gen !== generation || state.asleep || state.authExpired) return;
-    if (instanceChanged(health)) {
+    if (instanceChanged(health) || wentBack(health)) {
       void start();
       return;
     }
@@ -937,7 +946,7 @@ export async function resumeWorkspace(): Promise<void> {
   const prevInstanceId = state.instanceId ?? state.health?.instance_id ?? null;
   const health = await wakeHealth(gen);
   if (gen !== generation) return;
-  if (!hadHealth || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
+  if (!hadHealth || wentBack(health) || (prevInstanceId && health.instance_id && health.instance_id !== prevInstanceId)) {
     await start();
     return;
   }

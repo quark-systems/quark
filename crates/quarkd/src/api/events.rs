@@ -49,10 +49,10 @@ pub async fn stream(
     // Subscribe and fix the starting point before completing the handshake,
     // so a client that has connected cannot miss an event committed after.
     let live = state.store.subscribe();
-    let last = match q.cursor {
-        Some(c) => c.max(0),
-        None => db(&state, |s| s.last_seq()).await?,
-    };
+    let head = db(&state, |s| s.last_seq()).await?;
+    // A client ahead of this quarkd saw it before it was restored from an
+    // earlier copy. Waiting for its number would hide every event until then.
+    let last = q.cursor.map_or(head, |c| c.clamp(0, head));
     Ok(ws.on_upgrade(move |socket| async move {
         if let Err(e) = run(socket, state, live, last).await {
             tracing::debug!(error = %e, "event stream closed");
