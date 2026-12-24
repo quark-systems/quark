@@ -43,9 +43,11 @@ var (
 	}
 	// NAME=value, NAME: value, "name": "value" (also inside a JSON string), where the name says secret.
 	secretAssigned = regexp.MustCompile(`(?i)(\b[A-Z0-9_\-]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API[_\-]?KEY|ACCESS[_\-]?KEY|PRIVATE[_\-]?KEY|SIGNING[_\-]?KEY|CREDENTIALS?|AUTHORIZATION|COOKIE|_AUTH)(?:[_\-][A-Z0-9_\-]*)?(?:\\?["'])?\s*[:=]\s*(?:\\?["'])?)([^\s"',;&\\\[{(<$][^\s"',;&\\]{3,})`)
-	// Values that are plainly no secret. Numbers matter most: "tokens":1234 must stay JSON.
-	notSecret = regexp.MustCompile(`(?i)^(?:[0-9.\-+_%]*|true|false|null|none|some|missing|unset|bearer|basic|//.*)[}\]).:]*$`)
+	// Values that are plainly no secret.
+	notSecret = regexp.MustCompile(`(?i)^(?:true|false|null|none|some|missing|unset|bearer|basic|//.*)[}\]).:]*$`)
 
+	numeric       = regexp.MustCompile(`^[0-9.\-+_%]*[}\]).:]*$`)
+	passwordName  = regexp.MustCompile(`(?i)passw|secret`)
 	secretEnvName = regexp.MustCompile(`(?i)(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_KEY|PRIVATE_KEY|SIGNING_KEY|CREDENTIALS?)$`)
 )
 
@@ -83,11 +85,18 @@ func (r redactor) redact(s string) string {
 	}
 	return secretAssigned.ReplaceAllStringFunc(s, func(m string) string {
 		g := secretAssigned.FindStringSubmatch(m)
-		if len(g) != 3 || notSecret.MatchString(g[2]) {
+		if len(g) != 3 || notSecret.MatchString(g[2]) || isCount(g[1], g[2]) {
 			return m
 		}
 		return g[1] + redacted
 	})
+}
+
+// isCount is whether the number value is a count and not a secret, by what stands before it. A bare JSON number is one,
+// and must stay for the line to stay JSON ("tokens":1234). So is tokens=1234, but not password=1234.
+func isCount(before, value string) bool {
+	return numeric.MatchString(value) && !strings.HasSuffix(before, `"`) && !strings.HasSuffix(before, "'") &&
+		(strings.ContainsAny(before, `"'`) || !passwordName.MatchString(before))
 }
 
 type redactedWriter struct {

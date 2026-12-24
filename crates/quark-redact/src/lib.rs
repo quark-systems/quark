@@ -124,16 +124,31 @@ fn assignments() -> &'static Regex {
     )
 }
 
-/// Whether an assigned value is plainly no secret: a number, a flag, a word
-/// saying it is absent. Numbers matter most: `"tokens":1234` must stay JSON.
+/// Whether an assigned value is plainly no secret: a flag, or a word saying
+/// it is absent.
 fn harmless(value: &str) -> bool {
-    let v = value.trim_end_matches(['}', ']', ')', '.', ':']);
-    v.chars().all(|c| c.is_ascii_digit() || ".-+_%".contains(c))
-        || matches!(
-            v.to_ascii_lowercase().as_str(),
-            "true" | "false" | "null" | "none" | "some" | "missing" | "unset"
-        )
-        || v.starts_with("//")
+    let v = bare(value);
+    matches!(
+        v.to_ascii_lowercase().as_str(),
+        "true" | "false" | "null" | "none" | "some" | "missing" | "unset"
+    ) || v.starts_with("//")
+}
+
+fn bare(value: &str) -> &str {
+    value.trim_end_matches(['}', ']', ')', '.', ':'])
+}
+
+/// Whether the number `value` is a count and not a secret, by what stands
+/// `before` it. A bare JSON number is one, and must stay for the line to stay
+/// JSON (`"tokens":1234`). So is `tokens=1234`, but not `password=1234`.
+fn count(before: &str, value: &str) -> bool {
+    let number = bare(value)
+        .chars()
+        .all(|c| c.is_ascii_digit() || ".-+_%".contains(c));
+    let name = before.to_ascii_lowercase();
+    number
+        && !before.ends_with(['"', '\''])
+        && (before.contains(['"', '\'']) || !(name.contains("passw") || name.contains("secret")))
 }
 
 fn known() -> &'static RwLock<Vec<String>> {
@@ -254,7 +269,8 @@ fn clean(text: &str, secret: impl Fn(&str) -> bool) -> Cow<'_, str> {
         let scheme = ["bearer", "basic"]
             .iter()
             .any(|s| c[2].eq_ignore_ascii_case(s));
-        if scheme || harmless(&c[2]) || !secret(&c[2]) {
+        let numeric = bare(&c[2]).chars().all(|c| c.is_ascii_digit());
+        if scheme || harmless(&c[2]) || count(&c[1], &c[2]) || !(numeric || secret(&c[2])) {
             c[0].to_owned()
         } else {
             format!("{}{REDACTED}", &c[1])
@@ -359,6 +375,8 @@ mod tests {
             ("GET /v1/auth/github/callback?code=abc123&state=xyz HTTP".into(), "GET /v1/auth/github/callback?code=[redacted]&state=[redacted] HTTP".into()),
             ("https://b.s3.amazonaws.com/k?X-Amz-Credential=A%2Fb&X-Amz-Signature=beef&X-Amz-Expires=60".into(), "https://b.s3.amazonaws.com/k?X-Amz-Credential=[redacted]&X-Amz-Signature=[redacted]&X-Amz-Expires=60".into()),
             ("Set-Cookie: a=b; Path=/; session=xyz".into(), "Set-Cookie: [redacted]".into()),
+            (r#"{"password":"1234567890"}"#.into(), r#"{"password":"[redacted]"}"#.into()),
+            ("DB_PASSWORD=1234567890".into(), "DB_PASSWORD=[redacted]".into()),
             (r#"{"password": "hunter2hunter2"}"#.into(), r#"{"password": "[redacted]"}"#.into()),
             (r#"{"error":"got {\"refresh_token\":\"abcd-efgh\"}"}"#.into(), r#"{"error":"got {\"refresh_token\":\"[redacted]\"}"}"#.into()),
             (format!("rt_{}", "Ab-_".repeat(11).split_at(43).0), "[redacted]".into()),
@@ -371,7 +389,7 @@ mod tests {
     #[test]
     fn leaves_ordinary_lines_alone() {
         for text in [
-            r#"{"input_tokens":123456,"max_tokens":1000000,"token_count":-1}"#,
+            r#"{"password":12345678,"input_tokens":123456,"max_tokens":1000000,"token_count":-1}"#,
             "tokens: 12345, threshold=700000",
             "kept a host token for the account",
             "issue not found: tempo-9gz4",

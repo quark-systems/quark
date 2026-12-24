@@ -24,6 +24,7 @@ func TestLogsHoldNoSecrets(t *testing.T) {
 		"sent plain-words-only":                                           "sent [redacted]",
 		"path /invite/" + inv:                                             "path /invite/[redacted]",
 		`answer {"refresh_token":"abcd-efgh"}`:                            `answer {"refresh_token":"[redacted]"}`,
+		`{"password":"1234567890","tokens":1234}`:                         `{"password":"[redacted]","tokens":1234}`,
 		"input_tokens=1234 token=none /dp/dp_a1/v1/health tsk_01a0fe6f61": "input_tokens=1234 token=none /dp/dp_a1/v1/health tsk_01a0fe6f61",
 	} {
 		var b bytes.Buffer
