@@ -11,7 +11,7 @@ test("inbox: lanes across projects, filters, last steps, and settling a memory i
   await open(page, "#/");
   await page.getByTestId("ll-inbox").click();
   await expect(page).toHaveURL(/#\/inbox$/);
-  await expect(page.getByTestId("inbox-summary")).toContainText("need you");
+  await expect(page.getByTestId("inbox-summary")).toContainText(/needs? you/);
   const needs = page.getByTestId("inbox-needs"), running = page.getByTestId("inbox-running");
   await expect(needs.getByTestId("inbox-card").first()).toBeVisible();
   await expect(needs.getByTestId("project-label").first()).toBeVisible();

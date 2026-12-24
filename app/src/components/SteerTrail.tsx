@@ -32,7 +32,7 @@ export function SteerTrail({ taskId, messages, why, reload }: {
         <div className="flex min-w-0 flex-col gap-2">
           <div className="flex min-w-0 items-center gap-2 text-s text-dim">
             <StateShape state={last.status === "answered" ? "done" : "busy"} />
-            <span className="flex-none text-fg" role="status" data-testid="steer-status">{at.word}{at.at ? ` ${ago(at.at)}` : ""}</span>
+            <span className="flex-none text-fg" aria-live="polite" data-testid="steer-status">{at.word}{at.at ? ` ${ago(at.at)}` : ""}</span>
             <Fit className="min-w-0 flex-1">{last.text}</Fit>
             <Button kind="quiet" aria-expanded={open} onClick={() => setOpen(!open)}>{open ? "Hide" : had.length > 1 ? `All ${had.length} messages` : "Details"}</Button>
           </div>
