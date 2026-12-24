@@ -12,10 +12,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -42,7 +44,11 @@ type sizedUpgrader interface {
 
 type coreMemoryStore interface {
 	CoreMemory(ctx context.Context, dp string) (gib int64, err error) // 0: the template's
-	SetCoreMemory(ctx context.Context, dp string, gib int64) error
+	// SetCoreMemory; with a wake, the core is resumed then unless Awake was called before: it has to run again even when
+	// this gateway dies half way.
+	SetCoreMemory(ctx context.Context, dp string, gib int64, wake time.Time) error
+	Awake(ctx context.Context, dp string) error
+	WakeSoon(ctx context.Context, dp string, at time.Time) error
 }
 
 // coreMemory is what Quark Cloud shows of it.
@@ -134,12 +140,16 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		clusterError(w, http.StatusConflict, "busy", "it is being upgraded; try again in a few minutes")
 		return
 	}
-	if err := c.memory.SetCoreMemory(r.Context(), dp, gib); err != nil {
+	asleep := state == ateapi.ActorState_ACTOR_STATE_SUSPENDED || state == ateapi.ActorState_ACTOR_STATE_SUSPENDING
+	var wake time.Time
+	if !asleep { // once the move below has surely ended: resumed half way, the core could not be moved
+		wake = time.Now().Add(upgradeTimeout + wakeEarly)
+	}
+	if err := c.memory.SetCoreMemory(r.Context(), dp, gib, wake); err != nil {
 		c.endUpgrade(dp)
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
 	}
-	asleep := state == ateapi.ActorState_ACTOR_STATE_SUSPENDED || state == ateapi.ActorState_ACTOR_STATE_SUSPENDING
 	base := context.WithoutCancel(r.Context())
 	go func() {
 		defer c.endUpgrade(dp)
@@ -147,11 +157,8 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		defer cancel()
 		err := c.moveToTemplate(ctx, dp, ref, coreTemplate, opts)
 		c.g.forgetRunning(ref)
-		if err == nil && !asleep {
-			if err = c.g.waker.Resume(ctx, ref); err == nil {
-				push := func(ctx context.Context, dp string) error { return c.pushSettings(ctx, dp, "") }
-				err = handSettings(ctx, dp, push, 5*time.Second)
-			}
+		if !asleep {
+			err = c.startMoved(ctx, dp, ref, err)
 		}
 		if err != nil {
 			slog.Error("core memory", "dp", dp, "gib", gib, "err", err)
@@ -160,6 +167,24 @@ func (c *clusters) setMemory(w http.ResponseWriter, r *http.Request, dp string) 
 		slog.Info("core memory", "dp", dp, "gib", gib)
 	}()
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// startMoved resumes a core that was up before it was moved, or before the move failed with moveErr. What can't be
+// resumed now, e.g. while the pool is full, the idle controller goes on trying.
+func (c *clusters) startMoved(ctx context.Context, dp string, ref actorRef, moveErr error) error {
+	err := moveErr
+	if err == nil {
+		err = c.g.waker.Resume(ctx, ref)
+	}
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	if err != nil {
+		return errors.Join(err, c.memory.WakeSoon(sctx, dp, time.Now()))
+	}
+	if err := c.memory.Awake(sctx, dp); err != nil {
+		slog.Warn("core memory: clear its wake", "dp", dp, "err", err)
+	}
+	return handSettings(ctx, dp, func(ctx context.Context, dp string) error { return c.pushSettings(ctx, dp, "") }, 5*time.Second)
 }
 
 type coreMemoryDDB interface {
@@ -180,13 +205,37 @@ func (d *ddbCoreMemory) CoreMemory(ctx context.Context, dp string) (int64, error
 	return num(out.Item, "core_memory_gib"), nil
 }
 
-func (d *ddbCoreMemory) SetCoreMemory(ctx context.Context, dp string, gib int64) error {
-	in := &dynamodb.UpdateItemInput{TableName: &d.table, Key: key("CLUSTER#" + dp), ConditionExpression: aws.String("attribute_exists(pk)"),
-		UpdateExpression: aws.String("REMOVE core_memory_gib")}
+func (d *ddbCoreMemory) SetCoreMemory(ctx context.Context, dp string, gib int64, wake time.Time) error {
+	vals := map[string]types.AttributeValue{}
+	var set []string
+	expr := ""
 	if gib > 0 {
-		in.UpdateExpression = aws.String("SET core_memory_gib = :g")
-		in.ExpressionAttributeValues = map[string]types.AttributeValue{":g": n(gib)}
+		set, vals[":g"] = append(set, "core_memory_gib = :g"), n(gib)
+	} else {
+		expr = " REMOVE core_memory_gib"
 	}
-	_, err := d.ddb.UpdateItem(ctx, in)
+	if !wake.IsZero() {
+		set, vals[":w"] = append(set, "idle_wake_at = :w, keep_resuming = :w"), n(wake.Unix())
+	}
+	if len(set) > 0 {
+		expr = "SET " + strings.Join(set, ", ") + expr
+	}
+	return d.update(ctx, dp, strings.TrimSpace(expr), vals)
+}
+
+func (d *ddbCoreMemory) Awake(ctx context.Context, dp string) error {
+	return d.update(ctx, dp, "REMOVE idle_wake_at, keep_resuming", nil)
+}
+
+func (d *ddbCoreMemory) WakeSoon(ctx context.Context, dp string, at time.Time) error {
+	return d.update(ctx, dp, "SET idle_wake_at = :w, keep_resuming = :w", map[string]types.AttributeValue{":w": n(at.Unix())})
+}
+
+func (d *ddbCoreMemory) update(ctx context.Context, dp, expr string, vals map[string]types.AttributeValue) error {
+	if len(vals) == 0 {
+		vals = nil // DynamoDB refuses an empty map
+	}
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.table, Key: key("CLUSTER#" + dp),
+		ConditionExpression: aws.String("attribute_exists(pk)"), UpdateExpression: &expr, ExpressionAttributeValues: vals})
 	return err
 }

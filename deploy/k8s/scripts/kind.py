@@ -1150,9 +1150,25 @@ def deployed_templates() -> dict[str, dict]:
     }
 
 
+# The last part: a Quark Cluster core's copy with that many GiB (services/workspace-gateway/core_memory.go).
+TEMPLATE_NAME = re.compile(r"workspace-([a-z0-9-]+?)-v\d+(?:-m(\d+)g)?")
+
+
 def persona_of(actor: dict) -> str | None:
-    m = re.fullmatch(r"workspace-([a-z0-9-]+)-v\d+", actor["actorTemplate"]["name"])
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
     return m[1] if m else None
+
+
+def sized_like(actor: dict, template: dict) -> dict:
+    """The template with the memory the actor's own has, when that is more."""
+    m = TEMPLATE_NAME.fullmatch(actor["actorTemplate"]["name"])
+    limits = template.get("resources", {}).get("limits", {})
+    if not m or not m[2] or int(m[2]) << 30 <= limits.get("memoryBytes", 0):
+        return template
+    return template | {
+        "metadata": template["metadata"] | {"name": f"{template['metadata']['name']}-m{m[2]}g"},
+        "resources": template["resources"] | {"limits": limits | {"memoryBytes": int(m[2]) << 30}},
+    }
 
 
 def outdated_workspaces() -> list[tuple[dict, dict, str]]:
@@ -1166,8 +1182,9 @@ def outdated_workspaces() -> list[tuple[dict, dict, str]]:
         if old in CLUSTER_TEMPLATES and old not in templates:
             continue
         persona = old if old in templates else DEFAULT_PERSONA
-        if templates[persona]["metadata"]["name"] != a["actorTemplate"]["name"]:
-            found.append((a, templates[persona], persona))
+        template = sized_like(a, templates[persona])
+        if template["metadata"]["name"] != a["actorTemplate"]["name"]:
+            found.append((a, template, persona))
     return found
 
 
@@ -1616,6 +1633,14 @@ def selftest() -> None:
     assert again[0] == made["base"]["metadata"]["name"] and len({*again, edited}) == 3, (again, edited)
     other = base | {"containers": [base["containers"][0] | {"image": "example.com/mine@sha256:3"}]}
     assert kind_template("x", other, local, "0.3.12")["containers"][0]["image"] == "example.com/mine@sha256:3"
+    core = {
+        "metadata": {"name": "workspace-quark-core-v8"},
+        "resources": {"limits": {"memoryBytes": 24 << 30}},
+    }
+    big = sized_like({"actorTemplate": {"name": "workspace-quark-core-v7-m48g"}}, core)
+    assert big["metadata"]["name"] == "workspace-quark-core-v8-m48g"
+    assert big["resources"]["limits"]["memoryBytes"] == 48 << 30
+    assert sized_like({"actorTemplate": {"name": "workspace-quark-core-v7"}}, core) == core
     assert reserved(16, 28949872, 14, 14) == {"cpu": "2", "memory": "14269808Ki"}
     assert reserved(8, 8 * 2**20, 14, 14) == {"cpu": "0", "memory": "0Ki"}  # smaller host: nothing to reserve
     assert kib("14Gi") == kib("14680064Ki") == 14 * 2**20

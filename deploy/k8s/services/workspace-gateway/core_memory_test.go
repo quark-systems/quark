@@ -63,9 +63,10 @@ func (f *fakeSized) UpgradeSized(_ context.Context, _ actorRef, _ string, _ egre
 }
 
 type fakeCoreMemory struct {
-	mu  sync.Mutex
-	gib int64
-	err error
+	mu    sync.Mutex
+	gib   int64
+	err   error
+	wakes []string // what was done about its wake
 }
 
 func (f *fakeCoreMemory) CoreMemory(context.Context, string) (int64, error) {
@@ -73,11 +74,26 @@ func (f *fakeCoreMemory) CoreMemory(context.Context, string) (int64, error) {
 	defer f.mu.Unlock()
 	return f.gib, f.err
 }
-func (f *fakeCoreMemory) SetCoreMemory(_ context.Context, _ string, gib int64) error {
+func (f *fakeCoreMemory) SetCoreMemory(_ context.Context, _ string, gib int64, wake time.Time) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.gib = gib
+	if !wake.IsZero() {
+		f.wakes = append(f.wakes, "later")
+	}
 	return f.err
+}
+func (f *fakeCoreMemory) Awake(context.Context, string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wakes = append(f.wakes, "clear")
+	return nil
+}
+func (f *fakeCoreMemory) WakeSoon(context.Context, string, time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.wakes = append(f.wakes, "soon")
+	return nil
 }
 
 func TestAnAdminGivesARuntimeMoreMemory(t *testing.T) {
@@ -120,6 +136,25 @@ func TestAnAdminGivesARuntimeMoreMemory(t *testing.T) {
 	}
 	<-wk.done
 	settled()
+	if !slices.Equal(mem.wakes, []string{"later", "clear"}) {
+		t.Errorf("its wake: %v", mem.wakes)
+	}
+	// With no room for it now, or not moved, it is still brought back.
+	mem.wakes = nil
+	noRoom := errors.New("pool full")
+	wk.mu.Lock()
+	wk.resumeErr = noRoom
+	wk.mu.Unlock()
+	if err := f.c.startMoved(context.Background(), "dp_abc", clusterRef("dp_abc"), nil); !errors.Is(err, noRoom) {
+		t.Errorf("no room: %v", err)
+	}
+	if err := f.c.startMoved(context.Background(), "dp_abc", clusterRef("dp_abc"), errors.New("not moved")); err == nil {
+		t.Error("a failed move was reported as done")
+	}
+	if !slices.Equal(mem.wakes, []string{"soon", "soon"}) {
+		t.Errorf("its wake: %v", mem.wakes)
+	}
+	mem.wakes = nil
 	// One that sleeps stays asleep, and the template's own size is no override.
 	wk.mu.Lock()
 	wk.state = ateapi.ActorState_ACTOR_STATE_SUSPENDED
@@ -134,8 +169,8 @@ func TestAnAdminGivesARuntimeMoreMemory(t *testing.T) {
 		t.Fatalf("moved to %d GiB, want the template's", got)
 	}
 	settled()
-	if _, resumes := wk.counts(); resumes != 1 {
-		t.Errorf("%d resumes, want 1", resumes)
+	if _, resumes := wk.counts(); resumes != 2 || len(mem.wakes) != 0 {
+		t.Errorf("%d resumes, want the 2 before; its wake: %v", resumes, mem.wakes)
 	}
 	// An upgrade keeps the size, and doesn't guess it.
 	mem.gib = 48
@@ -168,9 +203,18 @@ func TestCoreMemoryStore(t *testing.T) {
 	if gib, err := d.CoreMemory(context.Background(), "dp_abc"); gib != 32 || err != nil {
 		t.Fatal(gib, err)
 	}
-	for gib, want := range map[int64]string{48: "SET core_memory_gib = :g", 0: "REMOVE core_memory_gib"} {
-		if err := d.SetCoreMemory(context.Background(), "dp_abc", gib); err != nil || *f.in.UpdateExpression != want || str(f.in.Key, "pk") != "CLUSTER#dp_abc" {
-			t.Errorf("%d: %v %s", gib, err, *f.in.UpdateExpression)
+	for _, c := range []struct {
+		gib  int64
+		wake time.Time
+		want string
+	}{
+		{48, time.Time{}, "SET core_memory_gib = :g"},
+		{0, time.Time{}, "REMOVE core_memory_gib"},
+		{48, idleNow, "SET core_memory_gib = :g, idle_wake_at = :w, keep_resuming = :w"},
+		{0, idleNow, "SET idle_wake_at = :w, keep_resuming = :w REMOVE core_memory_gib"},
+	} {
+		if err := d.SetCoreMemory(context.Background(), "dp_abc", c.gib, c.wake); err != nil || *f.in.UpdateExpression != c.want || str(f.in.Key, "pk") != "CLUSTER#dp_abc" {
+			t.Errorf("%d: %v %s", c.gib, err, *f.in.UpdateExpression)
 		}
 	}
 }
