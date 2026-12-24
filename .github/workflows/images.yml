@@ -90,7 +90,8 @@ jobs:
               echo "file=deploy/k8s/images/base/Containerfile" >> "$GITHUB_OUTPUT"
               echo "target=base" >> "$GITHUB_OUTPUT"
               echo "contexts=quark-src=$STAGE" >> "$GITHUB_OUTPUT"
-              printf 'args<<EOF\nQUARK_COMMIT=%s\nQUARK_REF=checkout\nEOF\n' "$SHA" >> "$GITHUB_OUTPUT" ;;
+              # OS_PATCHES moves weekly so the cached apt layer takes Ubuntu's security fixes (see the Containerfile).
+              printf 'args<<EOF\nQUARK_COMMIT=%s\nQUARK_REF=checkout\nOS_PATCHES=%s\nEOF\n' "$SHA" "$(date -u +%G-W%V)" >> "$GITHUB_OUTPUT" ;;
             *)
               echo "context=deploy/k8s/services/$IMAGE" >> "$GITHUB_OUTPUT"
               echo "file=deploy/k8s/services/$IMAGE/Containerfile" >> "$GITHUB_OUTPUT" ;;

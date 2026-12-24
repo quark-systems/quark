@@ -106,10 +106,13 @@ SHELL ["/bin/bash", "-euo", "pipefail", "-c"]
 # ---- OS packages ------------------------------------------------------------
 # Includes the shared libraries Chrome for Testing needs, plus libnss3-tools
 # (certutil) for importing the MITM CA into Chrome's NSS store.
-# The upgrade takes Ubuntu's security fixes for what UBUNTU_IMAGE ships (its digest only moves with Dependabot), so a
-# rebuild alone clears fixable OS CVEs; update-workspace-images forces one when the scan finds a CRITICAL there.
+# The upgrade takes Ubuntu's security fixes for what UBUNTU_IMAGE ships (its digest only moves with Dependabot).
+# A cached layer keeps the packages it was built with, so CI passes OS_PATCHES (the ISO week) to rerun this step
+# at least weekly; a new value is all it takes to pick up fixes sooner.
 # Always-Include-Phased-Updates: a container has no machine-id, so phased fixes would otherwise be held back.
-RUN apt-get update \
+ARG OS_PATCHES=none
+RUN echo "OS patches: ${OS_PATCHES}" \
+ && apt-get update \
  && apt-get upgrade -y --no-install-recommends -o APT::Get::Always-Include-Phased-Updates=true \
  && apt-get install -y --no-install-recommends \
       ca-certificates curl wget gnupg git git-lfs jq ripgrep fd-find fzf tree \
