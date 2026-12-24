@@ -745,3 +745,13 @@ export declare function TreeCell(p: TreeCellProps): JSX.Element;
 export interface ChartSeries { label: string; color: string; points: (number | null)[] }
 export interface LineChartProps { series: ChartSeries[]; label: string; threshold?: number; from?: string; to?: string; height?: number }
 export declare function LineChart(p: LineChartProps): JSX.Element;
+
+// A runtime's live map: columns, chips and lines share one positioned box, mapWidth(columns) by mapHeight(rows).
+export interface HostColumnProps { /** Its place from the left. */ index: number; /** The longest column's chip count: sets the height of all. */ rows: number; name: string; /** A StatePill. */ state: ReactNode; /** "24 GiB · node-a1". */ meta?: string; cpu: number | null; memory: number | null; /** "Coordinators", "Workers", "Last ran". */ heading: string; foot: ReactNode; look?: 'awake' | 'asleep' | 'trouble'; selected?: boolean; onOpen?: () => void; /** WorkerChips. */ children?: ReactNode }
+export declare function HostColumn(p: HostColumnProps): JSX.Element;
+export interface WorkerChipProps { /** Its place in the column, from 0. */ row: number; name: string; /** Index into GROUP_FILL: its project's color. */ group: number; /** A StatusDot. */ dot?: ReactNode; /** "Codex · needs a person". */ detail: string; /** Waits for a person: tinted. */ asks?: boolean; /** Not running now. */ faded?: boolean }
+export declare function WorkerChip(p: WorkerChipProps): JSX.Element;
+export interface MapLink { /** [column, row] of each end. */ from: [number, number]; to: [number, number]; group: number; /** Its machine is down or on its way. */ dashed?: boolean }
+export declare function MapLinks(p: { links: MapLink[]; columns: number; rows: number }): JSX.Element;
+export declare function mapWidth(columns: number): number;
+export declare function mapHeight(rows: number): number;

@@ -5341,7 +5341,10 @@ async fn admins_choose_how_runtimes_move_to_a_new_release_and_members_read_it() 
 
 /// A Quark Cluster with one node at 93% memory, whose metrics also say how
 /// much the fleet's runtimes use.
-struct FleetCluster;
+#[derive(Default)]
+struct FleetCluster {
+    held: Arc<std::sync::Mutex<Option<Value>>>,
+}
 
 #[async_trait]
 impl quark_control::clusters::Clusters for FleetCluster {
@@ -5365,6 +5368,60 @@ impl quark_control::clusters::Clusters for FleetCluster {
     }
     fn github_at_egress(&self) -> bool {
         false
+    }
+    async fn state(
+        &self,
+        _: &str,
+    ) -> anyhow::Result<Option<quark_control::clusters::ClusterState>> {
+        Ok(Some(quark_control::clusters::ClusterState {
+            state: "running".into(),
+            current: Some(true),
+            wake_error: None,
+            wake_error_since: None,
+            node: Some("n-fleet-test".into()),
+        }))
+    }
+    async fn machines(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<Value>,
+    ) -> anyhow::Result<(u16, Value)> {
+        Ok((
+            200,
+            json!([{"name": "w1", "id": "u1", "state": "crashed"},
+                   {"name": "w2", "id": "u2", "state": "running", "node": "n-only-wakes"}]),
+        ))
+    }
+    async fn nodes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<Value>,
+    ) -> anyhow::Result<(u16, Value)> {
+        let mut held = self.held.lock().unwrap();
+        match (method, path) {
+            ("GET", "") => Ok((
+                200,
+                json!({"nodes": [
+                    {"name": "n-fleet-test", "workers": 2, "taking": 2, "held": null},
+                    {"name": "n-only-wakes", "workers": 1, "taking": if held.is_some() { 0 } else { 1 }, "held": *held},
+                ]}),
+            )),
+            ("PUT", "/n-only-wakes/hold") => {
+                *held = Some(json!({"since": "2026-12-24T10:00:00Z", "by": body.unwrap()["by"]}));
+                Ok((204, Value::Null))
+            }
+            ("DELETE", "/n-only-wakes/hold") => {
+                *held = None;
+                Ok((204, Value::Null))
+            }
+            _ => Ok((
+                404,
+                json!({"error": {"code": "not_found", "message": "no runtime can wake on that node"}}),
+            )),
+        }
     }
     async fn fleet(&self, query: &str) -> anyhow::Result<(u16, Value)> {
         if query.starts_with("history") {
@@ -5408,7 +5465,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
         idp: Arc::new(FakeIdp),
         github: Arc::new(FakeGitHub),
-        clusters: Some(Arc::new(FleetCluster)),
+        clusters: Some(Arc::new(FleetCluster::default())),
         sites: Arc::new(FakeSites),
         openai: Arc::new(FakeOpenAi),
         kiro: Arc::new(FakeKiro),
@@ -5478,7 +5535,19 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     assert!(alarm["escalates_at"].is_string());
 
     // Snoozed, it stays listed but isn't counted; woken, it counts again.
-    let busy = v["alarm_counts"]["busy"].as_u64().unwrap();
+    // (Other tests' runtimes come and go in the same database, so each count
+    // is held against its own answer's alarms.)
+    let snoozed_and_counted = |v: &Value| {
+        let all = v["alarms"].as_array().unwrap();
+        let counted = all
+            .iter()
+            .filter(|a| a["state"] == "busy" && a["snoozed_until"].is_null())
+            .count();
+        assert_eq!(v["alarm_counts"]["busy"], counted, "{v}");
+        let a = all.iter().find(|a| a["id"] == "node-memory:n-fleet-test");
+        a.unwrap()["snoozed_until"].is_string()
+    };
+    assert!(!snoozed_and_counted(&v));
     let (s, _, _) = call(
         &r,
         "PUT",
@@ -5489,7 +5558,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
-    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy - 1);
+    assert!(snoozed_and_counted(&v));
     let (s, _, _) = call(
         &r,
         "PUT",
@@ -5509,7 +5578,7 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
     .await;
     assert_eq!(s, StatusCode::NO_CONTENT);
     let (_, v, _) = call(&r, "GET", "/v1/instance/alarms", Some(at), None).await;
-    assert_eq!(v["alarm_counts"]["busy"].as_u64().unwrap(), busy);
+    assert!(!snoozed_and_counted(&v));
 
     // History goes to the Quark Cluster, checked first.
     let (s, v, _) = call(
@@ -5533,6 +5602,195 @@ async fn the_instance_admin_sees_the_fleet_and_its_alarms() {
         .await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}");
     }
+}
+
+/// The instance admin's map of one runtime, from its heartbeat and the Quark
+/// Cluster, and stopping new wakes on a node.
+#[tokio::test]
+async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
+    let Ok(url) = std::env::var("QUARK_CONTROL_TEST_DATABASE_URL") else {
+        eprintln!("skipped: QUARK_CONTROL_TEST_DATABASE_URL not set");
+        return;
+    };
+    let db = Db::connect(&DbConfig {
+        url,
+        tls: false,
+        ca_pem: None,
+    })
+    .await
+    .unwrap();
+    let admin = person();
+    let admin_id = admin.split_once(':').unwrap().0.to_string();
+    let r = quark_control::router(Arc::new(App {
+        db,
+        issuer: Issuer::new(URL, KeyPair::generate().unwrap()),
+        idp: Arc::new(FakeIdp),
+        github: Arc::new(FakeGitHub),
+        clusters: Some(Arc::new(FleetCluster::default())),
+        sites: Arc::new(FakeSites),
+        openai: Arc::new(FakeOpenAi),
+        kiro: Arc::new(FakeKiro),
+        sign_in: quark_control::sign_in::Policy::parse("open", &admin_id, Arc::new(FakeLookup))
+            .unwrap(),
+    }));
+    let a = sign_in(&r, &admin).await;
+    let at = a["access_token"].as_str().unwrap();
+    let (_, org, _) = call(
+        &r,
+        "POST",
+        "/v1/orgs",
+        Some(at),
+        Some(json!({"name": "Map Org"})),
+    )
+    .await;
+    let org = org["id"].as_str().unwrap().to_string();
+    let (s, made, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/orgs/{org}/data-planes"),
+        Some(at),
+        Some(json!({"name": "map", "region": "us-west-2"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{made}");
+    let dp = made["data_plane"]["id"].as_str().unwrap().to_string();
+    let key = KeyPair::generate().unwrap();
+    let (s, v, _) = call(
+        &r,
+        "POST",
+        &format!("/v1/data-planes/{dp}/register"),
+        None,
+        Some(
+            json!({"code": made["registration_code"], "jwk": key.public(),
+                    "address": "https://core.test/dp", "version": "1"}),
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let ct = Issuer::new(v["core_issuer"].as_str().unwrap().to_string(), key)
+        .core(
+            &dp,
+            URL,
+            &org,
+            Duration::from_secs(300),
+            OffsetDateTime::now_utc(),
+        )
+        .unwrap();
+    let path = format!("/v1/instance/runtimes/{dp}");
+    let (s, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["reported_at"], Value::Null, "it has not reported yet");
+
+    let beat = |fleet: Value| {
+        json!({"address": "https://core.test/dp", "version": "1", "epoch": 1, "nodes": 0, "fleet": fleet,
+               "projects": [{"id": "prj_1", "name": "Selah", "status": "ready", "updated_at": "2026-12-24T00:00:00Z",
+                             "activity": "working", "agents": ["claude-code"]}]})
+    };
+    let report = json!({
+        "hosts": [{"id": "worker-host-1", "machine": "w1", "health": "unreachable", "reason": "repairing it: restarting",
+                   "since": "2026-12-24T00:00:00Z"}],
+        "workers": [{"id": "t1", "project": "prj_1", "title": "Fix it", "harness": "codex", "state": "running",
+                     "host": "worker-host-1", "parked": false},
+                    {"id": "t2", "project": "prj_1", "title": "Next", "state": "queued"}],
+        "workers_total": 2,
+    });
+    // A report that makes no sense is left out; the heartbeat still counts.
+    for fleet in [report, json!({"hosts": "many"})] {
+        let (s, v, _) = call(
+            &r,
+            "POST",
+            &format!("/v1/data-planes/{dp}/heartbeat"),
+            Some(&ct),
+            Some(beat(fleet)),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    }
+    let (s, v, _) = call(&r, "GET", &path, Some(at), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["org"]["name"], &v["state"], &v["node"]),
+        (&json!("Map Org"), &json!("running"), &json!("n-fleet-test"))
+    );
+    assert_eq!(v["projects"][0]["agents"], json!(["claude-code"]));
+    assert_eq!(v["workers_total"], 2);
+    assert_eq!(v["workers"][0]["host"], "worker-host-1");
+    let hosts = v["worker_hosts"].as_array().unwrap();
+    assert_eq!(hosts.len(), 2);
+    assert_eq!(hosts[0]["state"], "crashed");
+    assert_eq!(hosts[0]["reason"], "repairing it: restarting");
+    assert_eq!(hosts[1]["node"], "n-only-wakes");
+    assert!(v["reported_at"].is_string());
+
+    // The fleet counts its workers, and a crashed host is an alarm.
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    let rt = f["orgs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|o| o["runtimes"].as_array().unwrap())
+        .find(|r| r["id"] == dp.as_str())
+        .unwrap();
+    assert_eq!(rt["workers_running"], 1);
+    let alarm = format!("worker-host:{dp}/w1");
+    assert!(f["alarms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == alarm.as_str()));
+    let node = |f: &Value, name: &str| {
+        f["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    // A node the metrics don't know is listed from the Quark Cluster's word.
+    let n = node(&f, "n-only-wakes");
+    assert_eq!(
+        (&n["ready"], &n["takes_runtimes"], &n["held"]),
+        (&json!(true), &json!(true), &Value::Null)
+    );
+    assert_eq!(f["totals"]["nodes"], 2);
+
+    let hold = "/v1/instance/nodes/n-only-wakes/hold";
+    let (s, v, _) = call(&r, "PUT", hold, Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT, "{v}");
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    let n = node(&f, "n-only-wakes");
+    assert_eq!(n["held"]["by"], a["user"]["name"]);
+    assert_eq!(
+        (&n["taking_wakes"], &n["ready"]),
+        (&json!(false), &json!(true))
+    );
+    let (s, _, _) = call(&r, "DELETE", hold, Some(at), None).await;
+    assert_eq!(s, StatusCode::NO_CONTENT);
+    let (_, f, _) = call(&r, "GET", "/v1/instance/fleet", Some(at), None).await;
+    assert_eq!(node(&f, "n-only-wakes")["held"], Value::Null);
+    for (node, want) in [
+        ("n-gone", StatusCode::NOT_FOUND),
+        ("Bad%20Name", StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/v1/instance/nodes/{node}/hold");
+        let (s, _, _) = call(&r, "PUT", &path, Some(at), None).await;
+        assert_eq!(s, want, "{node}");
+    }
+
+    // Nobody else may look or stop anything.
+    let other = person();
+    let b = sign_in(&r, &other).await;
+    if let Some(bt) = b["access_token"].as_str() {
+        for (m, p) in [("GET", path.as_str()), ("PUT", hold), ("DELETE", hold)] {
+            let (s, _, _) = call(&r, m, p, Some(bt), None).await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{m} {p}");
+        }
+    } else {
+        panic!("{b}");
+    }
+    let (s, _, _) = call(&r, "GET", "/v1/instance/runtimes/dp_none", Some(at), None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
 }
 
 /// Codex signed in with a person's ChatGPT plan: OpenAI's device sign-in,

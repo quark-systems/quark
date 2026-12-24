@@ -81,6 +81,11 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/releases", get(crate::releases::list))
         // The instance admin's fleet view (deployment admins).
         .route("/v1/instance/fleet", get(crate::instance::fleet))
+        .route("/v1/instance/runtimes/{id}", get(crate::runtime_map::map))
+        .route(
+            "/v1/instance/nodes/{node}/hold",
+            put(crate::instance::hold_node).delete(crate::instance::release_node),
+        )
         .route("/v1/instance/alarms", get(crate::instance::alarms_now))
         .route("/v1/instance/history", get(crate::instance::history))
         .route(

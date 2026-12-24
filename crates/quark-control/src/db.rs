@@ -126,6 +126,10 @@ const MIGRATIONS: &[(&str, &str)] = &[
         "030_refresh_parent",
         include_str!("../migrations/030_refresh_parent.sql"),
     ),
+    (
+        "031_runtime_fleet",
+        include_str!("../migrations/031_runtime_fleet.sql"),
+    ),
 ];
 
 /// The most one heartbeat adds to a Cluster's awake time: a little over the
@@ -2892,6 +2896,19 @@ impl Db {
                 .await?;
             }
         }
+        if let Some(v) = &beat.fleet {
+            if let Some(report) = crate::runtime_map::Report::read(v) {
+                tx.execute(
+                    "INSERT INTO runtime_fleet (data_plane_id, report)
+                     SELECT $1, $2 FROM data_planes WHERE id = $1 AND status = 'active'
+                     ON CONFLICT (data_plane_id) DO UPDATE SET report = EXCLUDED.report, reported_at = now()",
+                    &[&id, &serde_json::to_value(&report)?],
+                )
+                .await?;
+            } else {
+                tracing::warn!(runtime = %id, "left out a heartbeat's report of its worker hosts: not one, or too big");
+            }
+        }
         let awake = since.map_or(0, |s| s.clamp(0.0, MAX_AWAKE_PER_BEAT).round() as i32);
         if awake > 0 {
             tx.execute(
@@ -3029,7 +3046,7 @@ impl Db {
                         CASE WHEN p.activity = 'working'
                               AND (d.last_seen IS NULL OR d.last_seen < now() - interval '3 minutes')
                              THEN 'idle' ELSE p.activity END,
-                        p.last_active
+                        p.last_active, coalesce(p.agents, '{}')
                    FROM runtime_projects p JOIN data_planes d ON d.id = p.data_plane_id
                   WHERE d.status <> 'deleted'
                   ORDER BY lower(p.name), p.project_id",
@@ -3043,7 +3060,45 @@ impl Db {
                 name: r.get(2),
                 activity: r.get(3),
                 last_active: r.get(4),
+                agents: r.get(5),
             })
+            .collect())
+    }
+
+    /// What a runtime last reported about its worker hosts, and when.
+    pub async fn runtime_report(
+        &self,
+        id: &str,
+    ) -> anyhow::Result<Option<(crate::runtime_map::Report, OffsetDateTime)>> {
+        let row = self
+            .conn()
+            .await?
+            .query_opt(
+                "SELECT report, reported_at FROM runtime_fleet WHERE data_plane_id = $1",
+                &[&id],
+            )
+            .await?;
+        Ok(row.and_then(|r| {
+            let report = serde_json::from_value(r.get(0)).ok()?;
+            Some((report, r.get(1)))
+        }))
+    }
+
+    /// Every runtime's workers at work (not queued, parked or waiting for a
+    /// person), by runtime.
+    pub async fn workers_running(&self) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+        Ok(self
+            .conn()
+            .await?
+            .query(
+                "SELECT data_plane_id,
+                        jsonb_array_length(jsonb_path_query_array(report, '$.workers[*] ? (@.state == \"running\")'))::int8
+                   FROM runtime_fleet",
+                &[],
+            )
+            .await?
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
             .collect())
     }
 
@@ -3526,6 +3581,8 @@ pub struct InstanceProject {
     pub name: String,
     pub activity: Option<String>,
     pub last_active: Option<String>,
+    /// The agents it uses; its coordinator's first.
+    pub agents: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -3619,6 +3676,10 @@ pub struct Heartbeat {
     /// core too old to say.
     #[serde(default)]
     pub sign_in_quota: Option<Vec<SignInQuota>>,
+    /// Its worker hosts and workers (`runtime_map::Report`); `None` from a
+    /// core too old to say.
+    #[serde(default)]
+    pub fleet: Option<serde_json::Value>,
 }
 
 /// The latest quota reading of one of the owner's own sign-ins, as a

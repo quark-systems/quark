@@ -1,4 +1,4 @@
-/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"},{"name":"StatTile"},{"name":"Meter"},{"name":"Menu"},{"name":"ScopeMark"},{"name":"ScopeStrip"},{"name":"AlarmRow"},{"name":"StackBar"},{"name":"GroupChip"},{"name":"NodeCard"},{"name":"TreeCell"},{"name":"LineChart"}]} */
+/* @ds-bundle: {"format":4,"namespace":"QS","components":[{"name":"Button"},{"name":"FilterChip"},{"name":"StatusDot"},{"name":"Badge"},{"name":"ProductMark"},{"name":"OptionCard"},{"name":"FieldList"},{"name":"AgentCallout"},{"name":"EvidenceList"},{"name":"TierChip"},{"name":"RingChip"},{"name":"RuleState"},{"name":"AiLabel"},{"name":"Countdown"},{"name":"AccuracyMeter"},{"name":"TextInput"},{"name":"Textarea"},{"name":"Table"},{"name":"Pagination"},{"name":"Select"},{"name":"CodeBlock"},{"name":"Drawer"},{"name":"Icon"},{"name":"IconButton"},{"name":"SegmentedControl"},{"name":"Tabs"},{"name":"KindMark"},{"name":"ArtifactCard"},{"name":"ObjectRef"},{"name":"Prose"},{"name":"CommentThread"},{"name":"ThreadCard"},{"name":"CommentPin"},{"name":"ActivityLog"},{"name":"ActivityChip"},{"name":"SearchBox"},{"name":"SectionNav"},{"name":"SettingRow"},{"name":"StatePill"},{"name":"CitedAnswer"},{"name":"SuggestionCard"},{"name":"BriefCard"},{"name":"QueuedNote"},{"name":"StepRow"},{"name":"ChatRow"},{"name":"DiscussButton"},{"name":"Popover"},{"name":"CandidateChip"},{"name":"CandidateSet"},{"name":"ModelPicker"},{"name":"CandidateEditor"},{"name":"QuarkLoader"},{"name":"StatTile"},{"name":"Meter"},{"name":"Menu"},{"name":"ScopeMark"},{"name":"ScopeStrip"},{"name":"AlarmRow"},{"name":"StackBar"},{"name":"GroupChip"},{"name":"NodeCard"},{"name":"TreeCell"},{"name":"LineChart"},{"name":"HostColumn"},{"name":"WorkerChip"},{"name":"MapLinks"}]} */
 (function () {
   var h = window.React.createElement;
   var F = window.React.Fragment;
@@ -1325,6 +1325,39 @@
       (p.from || p.to) ? h('figcaption', { className: 'qs-chart-axis' }, h('span', null, p.from), h('span', null, p.to)) : null);
   }
 
+  // A runtime's live map: HostColumn, WorkerChip and MapLinks. Mirrors the app's ui/RuntimeMap. Sizes are
+  // fixed, so the lines come from a chip's column and row and are never measured.
+  var MAP = { column: 200, gap: 16, head: 200, chip: 46, step: 54, pad: 8 };
+  function mapWidth(columns) { return Math.max(0, columns * (MAP.column + MAP.gap) - MAP.gap); }
+  function mapHeight(rows) { return MAP.head + Math.max(3, rows) * MAP.step + 44; }
+  function HostColumn(p) {
+    return h('section', { className: cx('qs-hostcol', 'qs-hostcol-' + (p.look || 'awake'), p.selected && 'qs-hostcol-selected'), 'aria-label': p.name,
+      style: { left: p.index * (MAP.column + MAP.gap), width: MAP.column, height: mapHeight(p.rows) } },
+      h('div', { className: 'qs-hostcol-head' },
+        p.onOpen ? h('button', { type: 'button', className: 'qs-hostcol-name qs-hostcol-link', onClick: p.onOpen }, p.name) : h('span', { className: 'qs-hostcol-name' }, p.name),
+        h('span', { className: 'qs-hostcol-state' }, p.state),
+        h('span', { className: 'qs-hostcol-meta' }, p.meta),
+        h('div', { className: 'qs-hostcol-meters' }, 'CPU', h(Meter, { percent: p.cpu, label: 'CPU, ' + p.name, compact: true }),
+          'Memory', h(Meter, { percent: p.memory, label: 'Memory, ' + p.name, compact: true }))),
+      h('span', { className: 'qs-hostcol-heading', style: { top: MAP.head - 22 } }, p.heading),
+      h('ul', { className: 'qs-hostcol-chips' }, p.children),
+      h('div', { className: 'qs-hostcol-foot' }, p.foot));
+  }
+  function WorkerChip(p) {
+    return h('li', { className: cx('qs-workerchip', p.asks ? 'qs-workerchip-asks' : p.faded && 'qs-workerchip-faded'),
+      style: { top: MAP.head + p.row * MAP.step, left: MAP.pad, right: MAP.pad, height: MAP.chip } },
+      h('span', { className: 'qs-workerchip-line' }, h('i', { 'aria-hidden': 'true', style: { background: GROUP_FILL[p.group % GROUP_FILL.length] } }), h('span', { className: 'qs-workerchip-name' }, p.name)),
+      h('span', { className: 'qs-workerchip-line' }, p.dot || null, h('span', { className: 'qs-workerchip-detail' }, p.detail)));
+  }
+  function MapLinks(p) {
+    function y(row) { return MAP.head + row * MAP.step + MAP.chip / 2; }
+    return h('svg', { className: 'qs-maplinks', 'aria-hidden': 'true', width: mapWidth(p.columns), height: mapHeight(p.rows) },
+      (p.links || []).map(function (l, i) {
+        var x1 = l.from[0] * (MAP.column + MAP.gap) + MAP.column - MAP.pad, x2 = l.to[0] * (MAP.column + MAP.gap) + MAP.pad, m = (x1 + x2) / 2, y1 = y(l.from[1]), y2 = y(l.to[1]);
+        return h('path', { key: i, d: 'M' + x1 + ' ' + y1 + ' C' + m + ' ' + y1 + ' ' + m + ' ' + y2 + ' ' + x2 + ' ' + y2, fill: 'none', strokeWidth: 1.5,
+          stroke: GROUP_FILL[l.group % GROUP_FILL.length], strokeDasharray: l.dashed ? '4 3' : undefined });
+      }));
+  }
 
   window.QS = Object.assign(window.QS || {}, {
     Button: Button, FilterChip: FilterChip, StatusDot: StatusDot, Badge: Badge, ProductMark: ProductMark,
@@ -1340,6 +1373,7 @@
     Popover: Popover, CandidateChip: CandidateChip, FloorTag: FloorTag, CandidateSet: CandidateSet, ModelPicker: ModelPicker, CandidateEditor: CandidateEditor,
     QuarkLoader: QuarkLoader, WAKING_LINES: WAKING_LINES,
     StatTile: StatTile, Meter: Meter, meterLevel: meterLevel, Menu: Menu, ScopeMark: ScopeMark, ScopeStrip: ScopeStrip, PersonMark: PersonMark, AlarmRow: AlarmRow,
-    StackBar: StackBar, GroupChip: GroupChip, GROUP_FILL: GROUP_FILL, NodeCard: NodeCard, TreeCell: TreeCell, LineChart: LineChart
+    StackBar: StackBar, GroupChip: GroupChip, GROUP_FILL: GROUP_FILL, NodeCard: NodeCard, TreeCell: TreeCell, LineChart: LineChart,
+    HostColumn: HostColumn, WorkerChip: WorkerChip, MapLinks: MapLinks, mapWidth: mapWidth, mapHeight: mapHeight
   });
 })();

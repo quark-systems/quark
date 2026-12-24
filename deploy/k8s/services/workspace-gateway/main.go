@@ -327,6 +327,11 @@ func main() {
 			bridge: func(ctx context.Context, ref actorRef, port int) (io.ReadWriteCloser, error) {
 				return dialBridgePort(ctx, d, ref, pairPort, port)
 			}}
+		cl.nodes = newNodeHolds(&ddbNodeHolds{ddb: ddb, table: users}, prov)
+		if g.resources != nil {
+			cl.nodes.ready = g.resources.nodeReady
+		}
+		go cl.nodes.run(ctx)
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {

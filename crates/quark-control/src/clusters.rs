@@ -152,6 +152,45 @@ pub trait Clusters: Send + Sync {
     async fn fleet(&self, _query: &str) -> anyhow::Result<(u16, serde_json::Value)> {
         anyhow::bail!("this Quark Cluster reports no fleet")
     }
+    /// The nodes runtimes wake on, and which take no new wakes
+    /// (workspace-gateway nodes.go): `method` on `/_nodes<path>`. Returns
+    /// its status and JSON body.
+    async fn nodes(
+        &self,
+        _method: &str,
+        _path: &str,
+        _body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster can't hold nodes")
+    }
+}
+
+/// A runtime's worker host as the Quark Cluster knows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Machine {
+    pub name: String,
+    /// Substrate's word: `running`, `suspended` (asleep), `crashed`, …
+    pub state: String,
+    /// The node it runs on; none while asleep.
+    pub node: Option<String>,
+}
+
+/// The runtime's worker hosts now; `None` when the Quark Cluster didn't say.
+pub async fn machines_of(c: &dyn Clusters, data_plane: &str) -> Option<Vec<Machine>> {
+    let Ok((200, v)) = c.machines(data_plane, "GET", "", None).await else {
+        return None;
+    };
+    let word = |m: &serde_json::Value, k: &str| m[k].as_str().unwrap_or_default().to_string();
+    Some(
+        v.as_array()?
+            .iter()
+            .map(|m| Machine {
+                name: word(m, "name"),
+                state: word(m, "state"),
+                node: m["node"].as_str().map(str::to_string),
+            })
+            .collect(),
+    )
 }
 
 /// What the Quark Cluster says about a Cluster's core.
@@ -167,6 +206,9 @@ pub struct ClusterState {
     /// When the wakes that keep failing began (RFC 3339).
     #[serde(default)]
     pub wake_error_since: Option<String>,
+    /// The node it runs on; none while asleep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
 }
 
 /// The Quark Cluster has no room to wake a runtime: others are awake.
@@ -227,11 +269,18 @@ impl Gateway {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> anyhow::Result<(u16, serde_json::Value)> {
+        self.send(method, format!("{}{path}", self.at(data_plane)), body)
+            .await
+    }
+
+    async fn send(
+        &self,
+        method: &str,
+        url: String,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
         let method = reqwest::Method::from_bytes(method.as_bytes())?;
-        let mut req = self
-            .http
-            .request(method, format!("{}{path}", self.at(data_plane)))
-            .bearer_auth(&self.token);
+        let mut req = self.http.request(method, url).bearer_auth(&self.token);
         if let Some(b) = body {
             req = req.json(&b);
         }
@@ -375,6 +424,7 @@ impl Clusters for Gateway {
             current: v["current"].as_bool(),
             wake_error: v["wake_error"].as_str().map(str::to_string),
             wake_error_since: v["wake_error_since"].as_str().map(str::to_string),
+            node: v["node"].as_str().map(str::to_string),
         }))
     }
 
@@ -620,6 +670,18 @@ impl Clusters for Gateway {
         let status = res.status().as_u16();
         let body = res.json().await.unwrap_or(serde_json::Value::Null);
         Ok((status, body))
+    }
+
+    async fn nodes(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let url = format!("{}/_nodes{path}", self.url);
+        tokio::time::timeout(Duration::from_secs(12), self.send(method, url, body))
+            .await
+            .context("the Quark Cluster took too long")?
     }
 }
 

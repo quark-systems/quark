@@ -651,6 +651,7 @@ impl Core {
         projects: &[ProjectSummary],
         refused: &[RefusedSignIn],
         quota: &[SignInQuota],
+        fleet: Option<&crate::fleet_report::FleetReport>,
     ) -> anyhow::Result<()> {
         let token = self.issuer.core(
             &self.cfg.data_plane,
@@ -674,6 +675,7 @@ impl Core {
                 "projects": projects,
                 "refused_sign_ins": refused,
                 "sign_in_quota": quota,
+                "fleet": fleet,
             }))
             .send()
             .await?
@@ -681,24 +683,40 @@ impl Core {
         Ok(())
     }
 
-    /// Heartbeat every minute until dropped.
+    /// Heartbeat every minute until dropped. `places` holds the worker hosts
+    /// to report; `None` when the runtime has none.
     pub fn spawn_heartbeats(
         self: Arc<Self>,
         store: Arc<crate::store::Store>,
+        places: Option<crate::worker_hosts::Places>,
     ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
             loop {
-                let s = store.clone();
-                let (projects, refused, quota) = tokio::task::spawn_blocking(move || {
+                let (s, places) = (store.clone(), places.clone().unwrap_or_default());
+                let (projects, refused, quota, fleet) = tokio::task::spawn_blocking(move || {
+                    // Read once for all three: it is every Project's tasks.
+                    let read = projects_and_tasks(&s);
+                    let (summaries, refused, fleet) = match &read {
+                        Ok((projects, tasks)) => (
+                            project_summaries(&s, projects, tasks).unwrap_or_default(),
+                            refused_sign_ins(&s, tasks).unwrap_or_default(),
+                            Some(crate::fleet_report::report(&s, &places, tasks)),
+                        ),
+                        Err(_) => Default::default(),
+                    };
                     (
-                        project_summaries(&s).unwrap_or_default(),
-                        refused_sign_ins(&s).unwrap_or_default(),
+                        summaries,
+                        refused,
                         sign_in_quota(&s).unwrap_or_default(),
+                        fleet,
                     )
                 })
                 .await
                 .unwrap_or_default();
-                if let Err(e) = self.heartbeat(0, &projects, &refused, &quota).await {
+                if let Err(e) = self
+                    .heartbeat(0, &projects, &refused, &quota, fleet.as_ref())
+                    .await
+                {
                     tracing::warn!(error = %format!("{e:#}"), "control plane heartbeat failed");
                 }
                 tokio::time::sleep(HEARTBEAT_EVERY).await;
@@ -720,12 +738,11 @@ pub struct RefusedSignIn {
 /// The owner's sign-ins whose agents refused them, from the tasks a refused
 /// sign-in blocked. Quark Cloud shows such a sign-in as broken until it is
 /// saved again after `since`.
-fn refused_sign_ins(s: &crate::store::Store) -> anyhow::Result<Vec<RefusedSignIn>> {
-    let mut tasks = Vec::new();
-    for p in s.list_projects()? {
-        tasks.extend(s.list_tasks(&p.id)?);
-    }
-    Ok(refused_of(&s.account_rows()?, &tasks))
+fn refused_sign_ins(
+    s: &crate::store::Store,
+    tasks: &[quark_systems::Task],
+) -> anyhow::Result<Vec<RefusedSignIn>> {
+    Ok(refused_of(&s.account_rows()?, tasks))
 }
 
 fn refused_of(
@@ -1001,19 +1018,30 @@ mod repository_name_tests {
     }
 }
 
-/// Every Project with what is happening in it, as `GET /v1/status` folds it.
-fn project_summaries(s: &crate::store::Store) -> anyhow::Result<Vec<ProjectSummary>> {
+/// Every Project, and every Project's tasks.
+fn projects_and_tasks(
+    s: &crate::store::Store,
+) -> anyhow::Result<(Vec<quark_systems::Project>, Vec<quark_systems::Task>)> {
     let projects = s.list_projects()?;
     let mut tasks = Vec::new();
     for p in &projects {
         tasks.extend(s.list_tasks(&p.id)?);
     }
+    Ok((projects, tasks))
+}
+
+/// Every Project with what is happening in it, as `GET /v1/status` folds it.
+fn project_summaries(
+    s: &crate::store::Store,
+    projects: &[quark_systems::Project],
+    tasks: &[quark_systems::Task],
+) -> anyhow::Result<Vec<ProjectSummary>> {
     let mut decisions = s.list_decisions(Some(quark_systems::DecisionState::Open))?;
     decisions.extend(s.list_decisions(Some(quark_systems::DecisionState::Answered))?);
     let prs = s.list_pull_requests(None, None)?;
     let view = crate::status::fold(
-        &projects,
-        &tasks,
+        projects,
+        tasks,
         &decisions,
         &prs,
         time::OffsetDateTime::now_utc(),

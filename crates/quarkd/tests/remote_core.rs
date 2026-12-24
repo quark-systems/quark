@@ -479,6 +479,10 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
                 ..quark_systems::AccountQuota::empty(quark_systems::QuotaState::Known, None)
             },
         }],
+        Some(&quarkd::fleet_report::FleetReport {
+            workers_total: 1,
+            ..Default::default()
+        }),
     )
     .await
     .unwrap();
@@ -496,6 +500,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
     );
     assert_eq!(beat["sign_in_quota"][0]["kind"], "claude");
     assert_eq!(beat["sign_in_quota"][0]["quota"]["remaining_percent"], 12.0);
+    assert_eq!(beat["fleet"]["workers_total"], 1);
     assert_eq!(beat["address"], "https://core.test/dp_1");
 
     // A restart reuses the key and registration, and bumps the epoch.
@@ -503,7 +508,7 @@ async fn a_core_registers_once_and_heartbeats_with_its_own_key() {
         .await
         .unwrap();
     assert_eq!(again.info.epoch, 2);
-    again.heartbeat(0, &[], &[], &[]).await.unwrap();
+    again.heartbeat(0, &[], &[], &[], None).await.unwrap();
     assert_eq!(cp.beats.lock().unwrap().len(), 2);
 
     // A fresh home with no code can't start.

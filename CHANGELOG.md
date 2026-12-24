@@ -10,6 +10,9 @@ page lists every merged pull request.
 
 ### Added
 
+- On Quark Cloud, an instance admin can open a runtime from Fleet and see it as a live map: its coordinators, its
+  worker hosts with their CPU and memory, and the workers on each, coloured by project. They can also stop new wakes on
+  a node, and allow them again: what runs there stays until it sleeps, then wakes on another node.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).

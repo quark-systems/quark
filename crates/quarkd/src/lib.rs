@@ -42,6 +42,7 @@ pub mod engine;
 pub mod failover;
 pub mod firstmate;
 pub mod fleet_check;
+pub mod fleet_report;
 pub mod forge;
 pub mod gates;
 pub mod group_brief;
@@ -750,7 +751,10 @@ pub async fn serve(config: Config, engine: EngineKind) -> anyhow::Result<()> {
                 core.info.clone(),
             )
         };
-        remote_tasks.push(core.clone().spawn_heartbeats(state.store.clone()));
+        remote_tasks.push(core.clone().spawn_heartbeats(
+            state.store.clone(),
+            native.as_ref().map(|n| n.places.clone()),
+        ));
         // Quark Cloud checks Projects' custom secrets and passes those at the
         // edge on to the Quark Cluster.
         project_secrets::set_cloud(core.clone());

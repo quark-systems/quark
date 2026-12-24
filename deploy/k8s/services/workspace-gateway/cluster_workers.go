@@ -12,8 +12,8 @@ package main
 // The core relinks whenever its link drops (quarkd worker_hosts.rs start_relay); this gateway never redials on its
 // own, since a dial through the router resumes a suspended actor.
 //
-//	GET    /_clusters/<dp>/machines                 [{"name", "id", "state"}]
-//	GET    /_clusters/<dp>/machines/<name>          {"name", "id", "state"}, or 404
+//	GET    /_clusters/<dp>/machines                 [{"name", "id", "state", "node"}]
+//	GET    /_clusters/<dp>/machines/<name>          {"name", "id", "state", "node"}, or 404
 //	PUT    /_clusters/<dp>/machines/<name>          create or wake it; returns once it runs
 //	POST   /_clusters/<dp>/machines/<name>/link     {"knock": "<the core's knock line>"}: 202, joined in the background
 //	POST   /_clusters/<dp>/machines/<name>/suspend  put it to sleep (its link goes with it)
@@ -122,6 +122,7 @@ type machineJSON struct {
 	Name  string `json:"name"`
 	ID    string `json:"id"`
 	State string `json:"state"`
+	Node  string `json:"node,omitempty"` // the Kubernetes node it runs on; none while asleep
 }
 
 func machineOf(a *ateapi.Actor) machineJSON {
@@ -129,6 +130,7 @@ func machineOf(a *ateapi.Actor) machineJSON {
 		Name:  strings.TrimPrefix(a.GetMetadata().GetName(), workerPrefix),
 		ID:    a.GetMetadata().GetUid(),
 		State: strings.ToLower(strings.TrimPrefix(a.GetStatus().GetState().String(), "ACTOR_STATE_")),
+		Node:  a.GetStatus().GetWorkerAssignment().GetNodeName(),
 	}
 }
 

@@ -1,0 +1,15 @@
+<!-- @dsCard group="Instance admin" height=200 subtitle="Working, waiting for a person, not running" -->
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>WorkerChip preview</title></head>
+<body>
+<div id="root"></div>
+<script>
+  var Q = window.QS, h = React.createElement;
+  ReactDOM.createRoot(document.getElementById('root')).render(h('ul', { style: { position: 'relative', width: 200, height: 190, margin: 0, padding: 0, marginTop: -200, top: 0 } },
+    h(Q.WorkerChip, { row: 0, name: 'Fix gripper torque when the arm is cold', group: 0, dot: h(Q.StatusDot, { status: 'busy' }), detail: 'Claude Code \u00b7 working' }),
+    h(Q.WorkerChip, { row: 1, name: 'Depth calibration', group: 1, dot: h(Q.StatusDot, { status: 'agent' }), detail: 'Codex \u00b7 needs a person', asks: true }),
+    h(Q.WorkerChip, { row: 2, name: 'Encoder fuzzing', group: 2, dot: h(Q.StatusDot, { status: 'idle' }), detail: 'Kiro CLI \u00b7 stopped', faded: true })));
+</script>
+</body>
+</html>
