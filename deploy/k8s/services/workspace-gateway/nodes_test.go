@@ -25,6 +25,7 @@ type fakeNodeWorkers struct {
 	state  map[string]ateapi.WorkerState
 	actors map[string]ateapi.ActorState // Worker -> its one actor's state
 	fail   error                        // SetWorkerAvailable answers it
+	before func(available bool)         // SetWorkerAvailable calls it first
 }
 
 func (f *fakeNodeWorkers) Workers(context.Context) ([]*ateapi.Worker, error) {
@@ -51,6 +52,9 @@ func (f *fakeNodeWorkers) SetWorkerAvailable(_ context.Context, w string, availa
 	if f.fail != nil {
 		return f.fail
 	}
+	if f.before != nil {
+		f.before(available)
+	}
 	f.state[w] = unavailable
 	if available {
 		f.state[w] = active
@@ -58,7 +62,25 @@ func (f *fakeNodeWorkers) SetWorkerAvailable(_ context.Context, w string, availa
 	return nil
 }
 
-type memNodeHolds struct{ st nodeHoldState }
+type memNodeHolds struct {
+	st     nodeHoldState
+	holder string
+	until  time.Time
+}
+
+func (m *memNodeHolds) Lease(_ context.Context, holder string, now, until time.Time) (bool, error) {
+	if m.holder != holder && now.Before(m.until) {
+		return false, nil
+	}
+	m.holder, m.until = holder, until
+	return true, nil
+}
+func (m *memNodeHolds) Unlease(_ context.Context, holder string) error {
+	if m.holder == holder {
+		m.until = time.Time{}
+	}
+	return nil
+}
 
 func (m *memNodeHolds) Load(context.Context) (nodeHoldState, error) {
 	c := nodeHoldState{held: map[string]nodeHold{}, marked: map[string]bool{}}
@@ -84,7 +106,7 @@ func nodesFixture(t *testing.T) (*clusterFixture, *fakeNodeWorkers, *memNodeHold
 	fw := &fakeNodeWorkers{node: map[string]string{"wa": "n1", "wb": "n1", "wc": "n2"},
 		state:  map[string]ateapi.WorkerState{"wa": active, "wb": unavailable, "wc": active},
 		actors: map[string]ateapi.ActorState{"wa": ateapi.ActorState_ACTOR_STATE_RUNNING}}
-	st := &memNodeHolds{nodeHoldState{held: map[string]nodeHold{}, marked: map[string]bool{}}}
+	st := &memNodeHolds{st: nodeHoldState{held: map[string]nodeHold{}, marked: map[string]bool{}}}
 	f.c.nodes = newNodeHolds(st, fw)
 	return f, fw, st
 }
@@ -177,9 +199,50 @@ func TestNodeReleaseLeavesDownAndFailedWorkers(t *testing.T) {
 	}
 }
 
+// Two replicas: one gives the node back while the other is still taking its Workers out.
+func TestNodeReleaseDuringAnotherReplicasHold(t *testing.T) {
+	_, fw, st := nodesFixture(t)
+	a, b := newNodeHolds(st, fw), newNodeHolds(st, fw)
+	ctx := context.Background()
+	_ = st.Hold(ctx, "n1", nodeHold{By: "Ada"})
+	fw.before = func(available bool) {
+		if available {
+			return
+		}
+		fw.before = nil
+		_ = st.Release(ctx, "n1")
+		if err := b.reconcile(ctx); err != nil {
+			t.Error(err)
+		}
+	}
+	if err := a.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if !st.st.marked["wa"] {
+		t.Fatal("taken out with no record of it")
+	}
+	if err := b.reconcile(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if fw.state["wa"] != active || len(st.st.marked) != 0 {
+		t.Fatalf("not given back: %v marked %v", fw.state, st.st.marked)
+	}
+	// A replica that died mid-pass holds the lease only until it ends.
+	st.holder, st.until = "gone", time.Now().Add(nodeHoldLease)
+	_ = st.Hold(ctx, "n1", nodeHold{By: "Ada"})
+	if _ = b.reconcile(ctx); fw.state["wa"] != active {
+		t.Fatal("ran without the lease")
+	}
+	b.now = func() time.Time { return time.Now().Add(nodeHoldLease + time.Second) }
+	if _ = b.reconcile(ctx); fw.state["wa"] != unavailable {
+		t.Fatal("the lease never ended")
+	}
+}
+
 type fakeHoldDDB struct {
-	item map[string]types.AttributeValue
-	in   []*dynamodb.UpdateItemInput
+	refuse bool
+	item   map[string]types.AttributeValue
+	in     []*dynamodb.UpdateItemInput
 }
 
 func (f *fakeHoldDDB) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*dynamodb.Options)) (*dynamodb.GetItemOutput, error) {
@@ -187,6 +250,9 @@ func (f *fakeHoldDDB) GetItem(context.Context, *dynamodb.GetItemInput, ...func(*
 }
 func (f *fakeHoldDDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput, _ ...func(*dynamodb.Options)) (*dynamodb.UpdateItemOutput, error) {
 	f.in = append(f.in, in)
+	if f.refuse {
+		return nil, &types.ConditionalCheckFailedException{}
+	}
 	return &dynamodb.UpdateItemOutput{}, nil
 }
 
@@ -217,5 +283,19 @@ func TestDDBNodeHolds(t *testing.T) {
 	}
 	if f.in[1].ExpressionAttributeNames["#n"] != "hold#n1" || f.in[1].ExpressionAttributeValues != nil {
 		t.Errorf("release %+v", f.in[1])
+	}
+	now := time.Unix(100, 0)
+	if ok, err := d.Lease(ctx, "me", now, now.Add(time.Minute)); !ok || err != nil {
+		t.Errorf("lease: %v %v", ok, err)
+	}
+	if in := f.in[4]; str(in.Key, "pk") != nodeLeaseKey || in.ConditionExpression == nil || num(in.ExpressionAttributeValues, ":until") != 160 {
+		t.Errorf("lease %+v", in)
+	}
+	f.refuse = true
+	if ok, err := d.Lease(ctx, "me", now, now.Add(time.Minute)); ok || err != nil {
+		t.Errorf("someone else's lease: %v %v", ok, err)
+	}
+	if err := d.Unlease(ctx, "me"); err != nil {
+		t.Errorf("unlease: %v", err)
 	}
 }

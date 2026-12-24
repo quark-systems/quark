@@ -114,7 +114,7 @@ export interface RuntimeMap {
   version: string | null; last_seen: string | null; wake_error: string | null;
   core: { cpu: number; memory_used_bytes: number; memory_total_bytes: number } | null;
   projects: { id: string; name: string; activity: string | null; last_active: string | null; agents?: string[] }[];
-  worker_hosts: MapHost[]; workers: MapWorker[]; workers_total: number;
+  worker_hosts: MapHost[]; workers: MapWorker[]; workers_total: number; workers_running: number;
   /** Null: it never reported its workers. */
   reported_at: string | null; at: string;
 }

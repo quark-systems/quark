@@ -3085,15 +3085,13 @@ impl Db {
     }
 
     /// Every runtime's workers at work (not queued, parked or waiting for a
-    /// person), by runtime.
+    /// person), by runtime. The core counts them: `workers` may be cut short.
     pub async fn workers_running(&self) -> anyhow::Result<std::collections::HashMap<String, i64>> {
         Ok(self
             .conn()
             .await?
             .query(
-                "SELECT data_plane_id,
-                        jsonb_array_length(jsonb_path_query_array(report, '$.workers[*] ? (@.state == \"running\")'))::int8
-                   FROM runtime_fleet",
+                "SELECT data_plane_id, COALESCE((report->>'workers_running')::int8, 0) FROM runtime_fleet",
                 &[],
             )
             .await?

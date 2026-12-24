@@ -29,6 +29,8 @@ pub struct FleetReport {
     pub workers: Vec<WorkerReport>,
     /// Every worker there is, `workers` holding at most [`MAX_WORKERS`].
     pub workers_total: usize,
+    /// Every one at work, also when `workers` is cut short.
+    pub workers_running: usize,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -138,6 +140,10 @@ fn fold(
         core: None,
         hosts: hosts.iter().map(|(id, h)| host_of(id, h)).collect(),
         workers_total: live.len(),
+        workers_running: live
+            .iter()
+            .filter(|t| t.state == TaskState::Running && t.parked_at.is_none())
+            .count(),
         workers: live
             .into_iter()
             .take(MAX_WORKERS)
@@ -270,7 +276,7 @@ mod tests {
         );
         let ids: Vec<&str> = r.workers.iter().map(|w| w.id.as_str()).collect();
         assert_eq!(ids, ["a", "r", "q"]);
-        assert_eq!(r.workers_total, 3);
+        assert_eq!((r.workers_total, r.workers_running), (3, 1));
         assert_eq!(r.workers[0].memory_bytes, Some(3));
         assert_eq!(r.workers[1].memory_bytes, None);
         assert!(r.workers[1].parked);
@@ -302,7 +308,7 @@ mod tests {
     fn a_report_is_bounded_and_carries_no_secret() {
         let many: Vec<Task> = (0..MAX_WORKERS + 5)
             .map(|i| {
-                let mut t = task(&format!("t{i:03}"), "queued", None);
+                let mut t = task(&format!("t{i:03}"), "running", None);
                 t.title = format!(
                     "{} {}",
                     "use ghp_0123456789abcdefghijABCDEFGHIJ012345",
@@ -314,6 +320,7 @@ mod tests {
         let r = fold(&Default::default(), &HashMap::new(), &many);
         assert_eq!(r.workers.len(), MAX_WORKERS);
         assert_eq!(r.workers_total, MAX_WORKERS + 5);
+        assert_eq!(r.workers_running, MAX_WORKERS + 5);
         assert!(r.workers[0].title.chars().count() <= MAX_TITLE);
         assert!(!r.workers[0].title.contains("ghp_0123"));
     }

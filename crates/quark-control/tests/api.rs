@@ -5692,7 +5692,7 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
         "workers": [{"id": "t1", "project": "prj_1", "title": "Fix it", "harness": "codex", "state": "running",
                      "host": "worker-host-1", "parked": false},
                     {"id": "t2", "project": "prj_1", "title": "Next", "state": "queued"}],
-        "workers_total": 2,
+        "workers_total": 260, "workers_running": 230,
     });
     // A report that makes no sense is left out; the heartbeat still counts.
     for fleet in [report, json!({"hosts": "many"})] {
@@ -5713,7 +5713,10 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
         (&json!("Map Org"), &json!("running"), &json!("n-fleet-test"))
     );
     assert_eq!(v["projects"][0]["agents"], json!(["claude-code"]));
-    assert_eq!(v["workers_total"], 2);
+    assert_eq!(
+        (&v["workers_total"], &v["workers_running"]),
+        (&json!(260), &json!(230))
+    );
     assert_eq!(v["workers"][0]["host"], "worker-host-1");
     let hosts = v["worker_hosts"].as_array().unwrap();
     assert_eq!(hosts.len(), 2);
@@ -5731,7 +5734,7 @@ async fn the_instance_admin_sees_a_runtimes_workers_and_holds_a_node() {
         .flat_map(|o| o["runtimes"].as_array().unwrap())
         .find(|r| r["id"] == dp.as_str())
         .unwrap();
-    assert_eq!(rt["workers_running"], 1);
+    assert_eq!(rt["workers_running"], 230);
     let alarm = format!("worker-host:{dp}/w1");
     assert!(f["alarms"]
         .as_array()

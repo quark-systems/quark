@@ -36,6 +36,9 @@ pub struct Report {
     /// Every worker there is, when more than `workers` names.
     #[serde(default)]
     pub workers_total: u64,
+    /// Every one at work, when more than `workers` names.
+    #[serde(default)]
+    pub workers_running: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,6 +212,7 @@ pub async fn map(
         "projects": projects,
         "worker_hosts": hosts(machines.as_deref(), report),
         "workers": report.workers,
+        "workers_running": report.workers_running,
         "workers_total": report.workers_total.max(report.workers.len() as u64),
         // None: a core too old to report its workers, or one that never has.
         "reported_at": reported.as_ref().map(|(_, at)| rfc(*at)),

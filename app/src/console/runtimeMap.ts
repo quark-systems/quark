@@ -111,7 +111,7 @@ export function links(cols: MapColumn[]): MapLink[] {
   })));
 }
 
-/** Tasks that wait for a place, oldest first as the runtime lists them. */
+/** Workers that wait for a place, oldest first as the runtime lists them. */
 export function waiting(m: Pick<RuntimeMap, "workers">, project: string | null = null): MapWorker[] {
   return m.workers.filter((w) => w.state === "queued" && (!project || w.project === project));
 }
@@ -119,8 +119,8 @@ export function waiting(m: Pick<RuntimeMap, "workers">, project: string | null =
 /** The "Up next" line. */
 export function upNext(m: RuntimeMap, project: string | null = null): string {
   const n = waiting(m, project).length;
-  if (!n) return "No tasks waiting.";
-  const some = `${plural(n, "task")} waiting: ${waiting(m, project).slice(0, 3).map((w) => w.title).join(", ")}${n > 3 ? ` and ${n - 3} more` : ""}.`;
+  if (!n) return "No workers waiting.";
+  const some = `${plural(n, "worker")} waiting: ${waiting(m, project).slice(0, 3).map((w) => w.title).join(", ")}${n > 3 ? ` and ${n - 3} more` : ""}.`;
   return m.state === "running" ? some : `${some} ${n === 1 ? "It starts" : "They start"} when the runtime wakes.`;
 }
 
@@ -135,6 +135,6 @@ export function memoryByProject(m: RuntimeMap, h: MapHost): { project: string; n
 
 /** "3 projects · 2 worker hosts · 4 workers at work". */
 export function summary(m: RuntimeMap): string {
-  const at = m.state === "running" ? m.workers.filter((w) => w.state === "running" && !w.parked).length : 0;
+  const at = m.state === "running" ? m.workers_running : 0;
   return [plural(m.projects.length, "project"), plural(m.worker_hosts.length, "worker host"), `${plural(at, "worker")} at work`].join(" · ");
 }

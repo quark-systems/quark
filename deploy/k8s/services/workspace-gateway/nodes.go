@@ -5,8 +5,8 @@ package main
 //
 // Substrate places actors only on ACTIVE Workers, so a hold is every Worker (ateom pod) on the node marked UNAVAILABLE,
 // which leaves its actors alone. Substrate's own controller marks a Ready pod's Worker ACTIVE again on any change of the
-// pod, and a new pod may start there, so each gateway replica puts holds back every nodeHoldEvery. All of it is
-// idempotent, so replicas don't coordinate.
+// pod, and a new pod may start there, so the gateway puts holds back every nodeHoldEvery. One replica at a time, under a
+// lease (META#held-nodes-lease): a hold and a release passing each other could leave a Worker out with no record of it.
 //
 // META#held-nodes in the users table: `hold#<node>` {since, by} for each held node, and `marked`, the Workers a hold
 // made UNAVAILABLE. Only those are given back on release: one that Substrate itself took out stays out.
@@ -19,6 +19,7 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"io"
@@ -44,6 +45,10 @@ const (
 	nodeHoldKey   = "META#held-nodes"
 	nodeHoldAttr  = "hold#"
 	nodeHoldEvery = 15 * time.Second
+	nodeLeaseKey  = "META#held-nodes-lease"
+	// A pass gives up well before its lease ends, so no call of it can land in another replica's pass.
+	nodeHoldPass  = time.Minute
+	nodeHoldLease = nodeHoldPass + 30*time.Second
 	// A wake that already chose a Worker fails and retries if the Worker goes UNAVAILABLE under it, so a hold waits for
 	// it to finish, but no longer than this.
 	nodeHoldWakeWait = 2 * time.Minute
@@ -66,6 +71,9 @@ type nodeHoldStore interface {
 	Release(ctx context.Context, node string) error
 	Mark(ctx context.Context, worker string) error
 	Unmark(ctx context.Context, worker string) error
+	// Lease takes the right to change Workers until then; false while another holder has it.
+	Lease(ctx context.Context, holder string, now, until time.Time) (bool, error)
+	Unlease(ctx context.Context, holder string) error
 }
 
 // nodeWorkers is what holds need of ate-api (ateProvisioner).
@@ -82,24 +90,24 @@ type nodeHolds struct {
 	// ready says whether Kubernetes calls a node Ready; false for ok when nobody can say (no Prometheus). nil: never.
 	ready func(ctx context.Context, node string) (ready, ok bool)
 	now   func() time.Time
+	// me names this replica in the lease.
+	me string
 
 	mu      sync.Mutex           // one reconcile at a time in this replica
 	waiting map[string]time.Time // Worker -> since when a hold waits for a wake on it
 }
 
 func newNodeHolds(store nodeHoldStore, workers nodeWorkers) *nodeHolds {
-	return &nodeHolds{store: store, workers: workers, now: time.Now, waiting: map[string]time.Time{}}
+	return &nodeHolds{store: store, workers: workers, now: time.Now, me: rand.Text(), waiting: map[string]time.Time{}}
 }
 
 func (n *nodeHolds) run(ctx context.Context) {
 	t := time.NewTicker(nodeHoldEvery)
 	defer t.Stop()
 	for {
-		rctx, cancel := context.WithTimeout(ctx, time.Minute)
-		if err := n.reconcile(rctx); err != nil && ctx.Err() == nil {
+		if err := n.reconcile(ctx); err != nil && ctx.Err() == nil {
 			slog.Warn("node holds", "err", err)
 		}
-		cancel()
 		select {
 		case <-ctx.Done():
 			return
@@ -108,12 +116,31 @@ func (n *nodeHolds) run(ctx context.Context) {
 	}
 }
 
-// reconcile takes the Workers of held nodes out, and gives back those a hold took out on nodes no longer held.
+// reconcile takes the Workers of held nodes out, and gives back those a hold took out on nodes no longer held. While
+// another replica does so it does nothing: a later pass sees whatever that one missed.
 func (n *nodeHolds) reconcile(ctx context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	ctx, cancel := context.WithTimeout(ctx, nodeHoldPass)
+	defer cancel()
+	// Most of the time nothing is held, and nothing needs the lease.
 	st, err := n.store.Load(ctx)
 	if err != nil || (len(st.held) == 0 && len(st.marked) == 0) {
+		return err
+	}
+	now := n.now()
+	if ok, err := n.store.Lease(ctx, n.me, now, now.Add(nodeHoldLease)); err != nil || !ok {
+		return err
+	}
+	defer func() {
+		uctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := n.store.Unlease(uctx, n.me); err != nil {
+			slog.Warn("node holds: lease", "err", err) // it ends by itself
+		}
+	}()
+	// Again, now that nobody else changes it.
+	if st, err = n.store.Load(ctx); err != nil {
 		return err
 	}
 	ws, err := n.workers.Workers(ctx)
@@ -437,4 +464,31 @@ func (d *ddbNodeHolds) Mark(ctx context.Context, worker string) error {
 
 func (d *ddbNodeHolds) Unmark(ctx context.Context, worker string) error {
 	return d.update(ctx, "DELETE #n :v", "marked", &types.AttributeValueMemberSS{Value: []string{worker}})
+}
+
+func (d *ddbNodeHolds) Lease(ctx context.Context, holder string, now, until time.Time) (bool, error) {
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.table, Key: key(nodeLeaseKey),
+		UpdateExpression:          aws.String("SET #h = :me, #e = :until"),
+		ConditionExpression:       aws.String("attribute_not_exists(pk) OR #e < :now OR #h = :me"),
+		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":now": n(now.Unix()), ":until": n(until.Unix()), ":me": s(holder)}})
+	var cf *types.ConditionalCheckFailedException
+	if errors.As(err, &cf) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+func (d *ddbNodeHolds) Unlease(ctx context.Context, holder string) error {
+	// Expire rather than delete: the gateway's IAM has UpdateItem on users, not DeleteItem.
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.table, Key: key(nodeLeaseKey),
+		UpdateExpression:          aws.String("SET #e = :zero"),
+		ConditionExpression:       aws.String("#h = :me"),
+		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
+		ExpressionAttributeValues: map[string]types.AttributeValue{":zero": n(0), ":me": s(holder)}})
+	var cf *types.ConditionalCheckFailedException
+	if errors.As(err, &cf) {
+		return nil
+	}
+	return err
 }

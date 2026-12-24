@@ -157,7 +157,7 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
 * **Nodes that take no new wakes** (`nodes.go`). A Quark Cloud instance admin can stop new wakes on a node (`PUT
   /_nodes/<node>/hold`, `DELETE` to allow them again, `GET /_nodes` to list). Every Worker on it is marked UNAVAILABLE
   in Substrate, so nothing new is placed there; what runs there is left alone and wakes elsewhere next time. Substrate
-  marks a Ready pod's Worker ACTIVE again whenever the pod changes, so each replica puts holds back every 15 seconds. A
+  marks a Ready pod's Worker ACTIVE again whenever the pod changes, so one replica at a time, under a lease, puts holds back every 15 seconds. A
   wake already under way on a Worker is waited for, at most 2 minutes. Kept in the users table (`META#held-nodes`), with
   the Workers the hold took out, so a release gives back only those.
 * **Eviction suspend** (`idle.go`, always on, even with `IDLE_TIMEOUT=0`). When a worker goes away (WorkerPool roll or

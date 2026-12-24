@@ -20,7 +20,7 @@ const map = (m: Partial<RuntimeMap> = {}): RuntimeMap => ({
   worker_hosts: [host({}), host({ name: "w2", id: "worker-host-2", state: "suspended", node: null, health: "asleep" })],
   workers: [worker({}), worker({ id: "t2", project: "b", title: "Depth", state: "needs_decision" }), worker({ id: "t3", title: "Lens", host: "worker-host-2", state: "in_review", parked: true }),
     worker({ id: "t4", title: "Docs", state: "queued", host: null })],
-  workers_total: 4, reported_at: "2026-12-24T10:00:00Z", at: "2026-12-24T10:00:30Z", ...m,
+  workers_total: 4, workers_running: 1, reported_at: "2026-12-24T10:00:00Z", at: "2026-12-24T10:00:30Z", ...m,
 });
 const AWAKE = { state: "done" as const, word: "Awake" };
 
@@ -80,11 +80,11 @@ describe("the map", () => {
     expect(summary(map({ state: "suspended" }))).toBe("2 projects · 2 worker hosts · 0 workers at work");
   });
   it("says what waits", () => {
-    expect(upNext(map())).toBe("1 task waiting: Docs.");
-    expect(upNext(map({ state: "suspended" }))).toBe("1 task waiting: Docs. It starts when the runtime wakes.");
-    expect(upNext(map(), "b")).toBe("No tasks waiting.");
+    expect(upNext(map())).toBe("1 worker waiting: Docs.");
+    expect(upNext(map({ state: "suspended" }))).toBe("1 worker waiting: Docs. It starts when the runtime wakes.");
+    expect(upNext(map(), "b")).toBe("No workers waiting.");
     const five = Array.from({ length: 5 }, (_, i) => worker({ id: `q${i}`, title: `T${i}`, state: "queued", host: null }));
-    expect(upNext(map({ workers: five }))).toBe("5 tasks waiting: T0, T1, T2 and 2 more.");
+    expect(upNext(map({ workers: five }))).toBe("5 workers waiting: T0, T1, T2 and 2 more.");
   });
   it("adds up memory by project", () => {
     const m = map();
