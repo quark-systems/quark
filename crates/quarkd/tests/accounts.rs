@@ -373,15 +373,20 @@ async fn quota_is_read_once_per_account_and_changes_stream() {
     s.accounts.refresh_quota(None).await.unwrap();
     let events = quota_events(&s.store);
     assert_eq!(events.len(), 4);
-    assert_eq!(events[2]["account_id"], "default-claude-code");
+    // Accounts are read side by side, so either reading can land first.
+    let of = |account: &str| {
+        let mut new = events[2..].iter();
+        new.find(|e| e["account_id"] == account).unwrap()
+    };
+    let default = of("default-claude-code");
     // A read that did not finish keeps the last reading, saying why.
-    assert_eq!(events[2]["quota"]["state"], "known");
-    assert_eq!(events[2]["quota"]["remaining_percent"], 40.0);
+    assert_eq!(default["quota"]["state"], "known");
+    assert_eq!(default["quota"]["remaining_percent"], 40.0);
     assert_eq!(
-        events[2]["quota"]["detail"],
+        default["quota"]["detail"],
         "Showing the last reading; the latest read failed: the claude quota read timed out after 60s"
     );
-    assert_eq!(events[3]["quota"]["remaining_percent"], 0.0);
+    assert_eq!(of(&id)["quota"]["remaining_percent"], 0.0);
 }
 
 fn agent(pool: Option<&str>) -> AgentConfig {
