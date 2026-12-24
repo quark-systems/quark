@@ -39,16 +39,22 @@ pub fn group_of(store: &Store, pid: &str) -> Result<Vec<Project>> {
 pub fn in_group(store: &Store, pid: &str, who: &str) -> std::result::Result<Project, IssueError> {
     let who = who.trim();
     let group = group_of(store, pid).map_err(|e| IssueError::Failed(e.to_string()))?;
-    group
-        .iter()
-        .find(|p| p.id == who)
-        .or_else(|| group.iter().find(|p| p.name.eq_ignore_ascii_case(who)))
-        .cloned()
-        .ok_or_else(|| {
-            IssueError::NotFound(format!(
-                "{who:?} is not in this Project's group; `group` lists it"
-            ))
-        })
+    let found: Vec<&Project> = match group.iter().find(|p| p.id == who) {
+        Some(p) => vec![p],
+        None => group
+            .iter()
+            .filter(|p| p.name.eq_ignore_ascii_case(who))
+            .collect(),
+    };
+    match found.as_slice() {
+        [p] => Ok((*p).clone()),
+        [] => Err(IssueError::NotFound(format!(
+            "{who:?} is not in this Project's group; `group` lists it"
+        ))),
+        _ => Err(IssueError::Invalid(format!(
+            "more than one Project in this group is called {who:?}; name it by its id"
+        ))),
+    }
 }
 
 /// The words of `text` that could be issue ids (`tempo-yngz`, `ENG-12`,
@@ -241,5 +247,12 @@ mod tests {
         assert!(in_group(&store, &engine, "Alone").is_err());
         assert!(in_group(&store, &engine, "Engine").is_err());
         assert!(group_of(&store, &alone).unwrap().is_empty());
+        // Two of one name are told apart by id.
+        let twin = project(&store, "Lake", Some(&office));
+        assert!(matches!(
+            in_group(&store, &engine, "Lake"),
+            Err(IssueError::Invalid(_))
+        ));
+        assert_eq!(in_group(&store, &engine, &twin).unwrap().id, twin);
     }
 }
