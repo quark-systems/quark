@@ -39,6 +39,8 @@ page lists every merged pull request.
 - On a Quark Cluster, a second project with the same repo could not be set up ("already cloned from https://…, not
   git@…"), which stopped a group from moving there. Moving again now also retries a project whose setup failed
   (quark#614).
+- A device that loses its connection while Quark Cloud renews its sign-in stays signed in. Before, the next renewal
+  counted as a stolen sign-in, and the person had to sign in again.
 
 ## 0.5.0-beta.3
 

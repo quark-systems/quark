@@ -34,6 +34,9 @@ pub use api::router;
 
 /// Refresh tokens last this long unused, and rotate on every use.
 pub const REFRESH_TTL: Duration = Duration::from_secs(30 * 24 * 3600);
+/// How long a spent refresh token may be tried again while its replacement is
+/// unused. Long enough for a phone that lost the answer and was put away.
+pub const REFRESH_RETRY: Duration = Duration::from_secs(24 * 3600);
 /// Session and user tokens.
 pub const ACCESS_TTL: Duration = Duration::from_secs(15 * 60);
 /// From the redirect to the provider to its callback.
