@@ -13,6 +13,11 @@ page lists every merged pull request.
 - On Quark Cloud, an instance admin can open a runtime from Fleet and see it as a live map: its coordinators, its
   worker hosts with their CPU and memory, and the workers on each, coloured by project. They can also stop new wakes on
   a node, and allow them again: what runs there stays until it sleeps, then wakes on another node.
+- A Quark Cluster that stays awake saves a snapshot every few hours and after an upgrade, so a crash costs less work. It
+  pauses for a moment to do so, in a quiet minute; agents carry on where they were. `CLUSTER_SNAPSHOT_FORCE_AFTER` lets
+  one that is never quiet be paused at work.
+- A Quark Cluster that crashes comes back by itself, from its last snapshot, within about a minute. One that keeps
+  crashing is given more time between tries, up to an hour, and shows in the instance alarms. Opening Quark tries at once.
 - A Quark Cluster watches its memory. System health warns at 80%. At 90%, new workers and new projects wait until there
   is room. A move or import that would not fit is refused before it starts, and the message says how much it needs.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,

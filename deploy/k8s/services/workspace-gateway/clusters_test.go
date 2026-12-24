@@ -515,6 +515,11 @@ func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
 	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "1" {
 		t.Fatalf("after the idle suspend: %d %v", w.Code, w.Header())
 	}
+	// Asleep only while its snapshot is made (keeper.go): the tab keeps asking.
+	f.c.pauses = fakePauses(true)
+	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || !strings.Contains(w.Body.String(), "waking") {
+		t.Fatalf("while being saved: %d %v %s", w.Code, w.Header(), w.Body)
+	}
 	if _, resumes := wk.counts(); resumes != 0 {
 		t.Fatalf("woke it: %d", resumes)
 	}

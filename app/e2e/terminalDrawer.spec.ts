@@ -17,6 +17,8 @@ test("terminal drawer: Ctrl+` opens the Project's shell, keys reach it, and Cmd+
   const term = drawer.locator('[data-testid^="shell-term-"]');
   await expect(term).toBeVisible();
   await expect(drawer.getByText("opening…")).toHaveCount(0);
+  // Keys reach the shell once its stream is live, which its prompt shows.
+  await expect(term).toContainText("$");
   await term.click();
   await page.keyboard.type("echo drawer-ok");
   await expect(term).toContainText("echo drawer-ok");

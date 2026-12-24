@@ -285,7 +285,12 @@ func TestIdleScheduledWake(t *testing.T) {
 		if len(st.calls) != 0 || len(*logs) != 0 {
 			t.Fatalf("gave up early: store %v logs %+v", st.calls, *logs)
 		}
-		st.ws[0].WakeAt = ago(2 * time.Hour)
+		st.ws[0].WakeAt, st.ws[0].KeepResuming = ago(2*time.Hour), true
+		c.tick(context.Background())
+		if len(st.calls) != 0 || len(*logs) != 0 {
+			t.Fatalf("gave up a core the keeper was bringing back: store %v logs %+v", st.calls, *logs)
+		}
+		st.ws[0].KeepResuming = false
 		c.tick(context.Background())
 		if !slices.Equal(st.calls, []string{"clear-wake"}) || len(*logs) != 1 || (*logs)[0].Result != "failed" {
 			t.Fatalf("store %v logs %+v", st.calls, *logs)
@@ -380,6 +385,7 @@ func TestIdleSettings(t *testing.T) {
 type fakeIdleDDB struct {
 	mu      sync.Mutex
 	leaseCF bool
+	updCF   bool
 	scan    []map[string]types.AttributeValue
 	updates []*dynamodb.UpdateItemInput
 	puts    []*dynamodb.PutItemInput
@@ -413,6 +419,9 @@ func (f *fakeIdleDDB) UpdateItem(_ context.Context, in *dynamodb.UpdateItemInput
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.updates = append(f.updates, in)
+	if f.updCF {
+		return nil, &types.ConditionalCheckFailedException{Message: aws.String("changed")}
+	}
 	return &dynamodb.UpdateItemOutput{}, nil
 }
 
@@ -475,7 +484,7 @@ func TestDDBIdleStore(t *testing.T) {
 	for i, want := range []string{
 		"SET idle_suspended = :at REMOVE idle_awake_since, idle_wake_at",
 		"SET idle_suspended = :at, idle_wake_at = :w REMOVE idle_awake_since",
-		"SET idle_awake_since = :t REMOVE idle_wake_at",
+		"SET idle_awake_since = :t REMOVE idle_wake_at, keep_resuming",
 		"SET evict_suspended = :at REMOVE idle_awake_since, idle_wake_at",
 		"SET evict_suspended = :at, idle_wake_at = :w REMOVE idle_awake_since",
 	} {

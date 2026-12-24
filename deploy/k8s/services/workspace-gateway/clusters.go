@@ -121,6 +121,7 @@ type clusters struct {
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
+	pauses   clusterPauses // Clusters being paused for a snapshot (keeper.go); nil: none are
 }
 
 // clusterActivity keeps when someone last used a Cluster's app, which the idle controller counts as activity
@@ -366,6 +367,13 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 				if node := a.GetStatus().GetWorkerAssignment().GetNodeName(); node != "" {
 					out["node"] = node
 				}
+				if state == "crashed" { // the keeper is waiting to restart it, or about to
+					crash := a.GetStatus().GetCrash()
+					out["wake_error"] = crashProblem(crash.GetMessage())
+					if t := crash.GetCrashTime(); t != nil {
+						out["wake_error_since"] = t.AsTime().UTC().Format(time.RFC3339)
+					}
+				}
 			}
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -441,6 +449,13 @@ func (c *clusters) wake(w http.ResponseWriter, r *http.Request, dp string) {
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// isUpgrading: this gateway is upgrading the Cluster.
+func (c *clusters) isUpgrading(dp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upgrading[dp]
 }
 
 // upgradeTimeout bounds one actor's upgrade: a 24 GiB worker host's snapshot alone takes about 7 minutes.
@@ -791,6 +806,9 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
 	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
+	if asleep && c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
+		ok, asleep = false, false // only being saved: the app keeps polling, and is back in a moment
+	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -902,7 +920,10 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
 	defer cancel()
 	for {
-		ok, wk := c.g.awake(ctx, ref)
+		ok, asleep, wk := c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		if asleep {
+			ok, wk = c.g.awake(ctx, ref)
+		}
 		if ok {
 			break
 		}
@@ -949,6 +970,14 @@ func wakeProblem(err error) string {
 		return "The Quark Cluster has no room for it right now: other runtimes are awake. It keeps trying, and wakes as soon as one goes to sleep."
 	}
 	return "The last try failed (" + shortErr(err) + "). Trying again."
+}
+
+// crashProblem is a crashed core as admins read it.
+func crashProblem(message string) string {
+	if message != "" {
+		message = " (" + shortErr(errors.New(message)) + ")"
+	}
+	return "It stopped unexpectedly" + message + ". Quark restarts it from its last snapshot, and waits longer each time it stops again."
 }
 
 // wakeFailure is the error of the last wake of ref when it failed within the last minute, else "", with when its

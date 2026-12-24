@@ -291,6 +291,8 @@ func main() {
 	// Quark Clusters (clusters.go): Quark Cloud's API and people's /dp/<id>/ requests, on a listener of its own that
 	// oauth2-proxy's headers never reach.
 	var clusterSrv *http.Server
+	keeperDone := make(chan struct{})
+	close(keeperDone)
 	if tok := os.Getenv("CLUSTER_API_TOKEN"); tok != "" {
 		k := os.Getenv("CLUSTER_KMS_KEY")
 		if k == "" {
@@ -332,6 +334,20 @@ func main() {
 			cl.nodes.ready = g.resources.nodeReady
 		}
 		go cl.nodes.run(ctx)
+		var snaps snapshotConfig
+		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
+		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "0"))
+		if err := errors.Join(err1, err2); err != nil || snaps.every < 0 || snaps.force < 0 {
+			slog.Error("CLUSTER_SNAPSHOT_EVERY and CLUSTER_SNAPSHOT_FORCE_AFTER are durations", "err", err)
+			os.Exit(2)
+		}
+		cl.pauses = ddbPauses{ddb: ddb, table: users}
+		keep := &keeper{store: &ddbKeeperStore{ddbIdleStore{ddb: ddb, users: users, leaseKey: keeperLeaseKey, now: time.Now}},
+			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second,
+			snapshots: snaps, spawn: func(f func()) { go f() },
+			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
+		keeperDone = make(chan struct{})
+		go func() { defer close(keeperDone); keep.run(ctx) }()
 		clusterSrv = &http.Server{Addr: env("CLUSTER_LISTEN_ADDR", ":8090"), Handler: cl, ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute}
 		go func() {
 			if err := clusterSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
@@ -350,10 +366,14 @@ func main() {
 		ch := make(chan os.Signal, 1)
 		signal.Notify(ch, syscall.SIGTERM, syscall.SIGINT)
 		<-ch
-		stop() // the idle controller: it releases its lease, so the other replica takes over at its next tick
-		select {
-		case <-ctlDone:
-		case <-time.After(5 * time.Second):
+		stop() // the idle controller and the keeper: they release their leases, so the other replica takes over at its next tick
+		grace := time.After(5 * time.Second)
+		for _, done := range []chan struct{}{ctlDone, keeperDone} {
+			select {
+			case <-done:
+			case <-grace:
+				grace = time.After(0)
+			}
 		}
 		// Shutdown does not wait for upgraded (WebSocket) connections; clients reconnect to the other replica.
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

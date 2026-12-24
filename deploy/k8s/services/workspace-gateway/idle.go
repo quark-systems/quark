@@ -157,6 +157,18 @@ type idleWorkspace struct {
 	Cluster bool
 	// Seen: when someone last used the Cluster's app (idle_seen, clusters.go activePath). Activity, like a Quark event.
 	Seen time.Time
+	// Restarts and RestartedAt: a Cluster's restarts after a crash (keeper.go).
+	Restarts    int64
+	RestartedAt time.Time
+	// SnapshotAt and SnapshotTemplate: its last snapshot while running (keeper.go); Suspended: its last idle suspend.
+	SnapshotAt       time.Time
+	SnapshotTemplate string
+	// SnapshotTried: when the keeper last began one, whether or not it was saved.
+	SnapshotTried time.Time
+	// KeepResuming: WakeAt is no scheduled task but the keeper's: its core should be running, so waking it is never
+	// given up (keeper.go).
+	KeepResuming bool
+	Suspended    time.Time
 }
 
 type idleActors interface {
@@ -286,7 +298,8 @@ func (c *idleController) check(ctx context.Context, w idleWorkspace, b bedrockAc
 			c.suspendSSOStale(ctx, w, b, now)
 			return
 		}
-		if c.cfg.def <= 0 { // idle suspend off: the controller runs for evictions and SSO staleness only
+		// Idle suspend off: the controller runs for evictions and SSO staleness only, and the keeper's clock (keeper.go).
+		if c.cfg.def <= 0 && !w.Cluster {
 			return
 		}
 		if w.AwakeSince.IsZero() { // first look since it (re)started
@@ -476,7 +489,7 @@ func (c *idleController) wake(ctx context.Context, w idleWorkspace, now time.Tim
 	err := c.actors.Resume(ctx, w.Ref)
 	switch {
 	case err == nil:
-	case now.Sub(w.WakeAt) < wakeGiveUp: // e.g. RESOURCE_EXHAUSTED while the pool is full: next tick tries again
+	case w.KeepResuming || now.Sub(w.WakeAt) < wakeGiveUp: // e.g. RESOURCE_EXHAUSTED while the pool is full: next tick tries again
 		slog.Warn("scheduled wake; retrying", "user", w.User, "err", err)
 		return
 	default:
@@ -501,14 +514,22 @@ type idleDDB interface {
 type ddbIdleStore struct {
 	// clusterTimeout is every Quark Cluster's idle timeout (CLUSTER_IDLE_TIMEOUT); 0: IDLE_TIMEOUT.
 	clusterTimeout  time.Duration
+	leaseKey        string // "": idleLeaseKey
 	ddb             idleDDB
 	users, realtime string
 	now             func() time.Time
 }
 
+func (d *ddbIdleStore) lease() string {
+	if d.leaseKey != "" {
+		return d.leaseKey
+	}
+	return idleLeaseKey
+}
+
 func (d *ddbIdleStore) Lease(ctx context.Context, holder string, until time.Time) (bool, error) {
 	_, err := d.ddb.PutItem(ctx, &dynamodb.PutItemInput{TableName: &d.users,
-		Item:                      map[string]types.AttributeValue{"pk": s(idleLeaseKey), "holder": s(holder), "expires": n(until.Unix())},
+		Item:                      map[string]types.AttributeValue{"pk": s(d.lease()), "holder": s(holder), "expires": n(until.Unix())},
 		ConditionExpression:       aws.String("attribute_not_exists(pk) OR #e < :now OR #h = :me"),
 		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
 		ExpressionAttributeValues: map[string]types.AttributeValue{":now": n(d.now().Unix()), ":me": s(holder)}})
@@ -521,7 +542,7 @@ func (d *ddbIdleStore) Lease(ctx context.Context, holder string, until time.Time
 
 func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 	// Expire rather than delete: the gateway's IAM has UpdateItem on users, not DeleteItem (github.tf).
-	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(idleLeaseKey),
+	_, err := d.ddb.UpdateItem(ctx, &dynamodb.UpdateItemInput{TableName: &d.users, Key: key(d.lease()),
 		UpdateExpression:          aws.String("SET #e = :zero"),
 		ConditionExpression:       aws.String("#h = :me"),
 		ExpressionAttributeNames:  map[string]string{"#e": "expires", "#h": "holder"},
@@ -535,7 +556,8 @@ func (d *ddbIdleStore) Release(ctx context.Context, holder string) error {
 
 func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) {
 	pe, names := proj("pk", "email", "user", "ws_atespace", "ws_actor", "ws_status", "idle_timeout_min", "idle_awake_since",
-		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen")
+		"idle_wake_at", "evict_suspended", "sso_seen", "idle_seen", "keep_restarts", "keep_restarted_at",
+		"keep_snapshot_at", "keep_snapshot_template", "keep_snapshot_tried", "keep_resuming", "idle_suspended")
 	in := &dynamodb.ScanInput{TableName: &d.users, ProjectionExpression: pe, ExpressionAttributeNames: names}
 	var out, extras []idleWorkspace
 	owners := map[string]idleWorkspace{} // USER#<id> by id, for its extra workspaces' timeout and SSO freshness
@@ -550,7 +572,11 @@ func (d *ddbIdleStore) Workspaces(ctx context.Context) ([]idleWorkspace, error) 
 				if dataPlaneID.MatchString(dp) {
 					out = append(out, idleWorkspace{Key: pk, User: dp, Ref: clusterRef(dp), Status: statusReady,
 						Timeout: d.clusterTimeout, AwakeSince: unix(it, "idle_awake_since"), WakeAt: unix(it, "idle_wake_at"),
-						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen")})
+						Evicted: unix(it, "evict_suspended"), Cluster: true, Seen: unix(it, "idle_seen"),
+						Restarts: num(it, "keep_restarts"), RestartedAt: unix(it, "keep_restarted_at"),
+						SnapshotAt: unix(it, "keep_snapshot_at"), SnapshotTemplate: str(it, "keep_snapshot_template"),
+						SnapshotTried: unix(it, "keep_snapshot_tried"), KeepResuming: !unix(it, "keep_resuming").IsZero(),
+						Suspended: unix(it, "idle_suspended")})
 				}
 				continue
 			}
@@ -639,7 +665,7 @@ func (d *ddbIdleStore) update(ctx context.Context, pk, expr string, vals map[str
 }
 
 func (d *ddbIdleStore) MarkAwake(ctx context.Context, pk string, since time.Time) error {
-	return d.update(ctx, pk, "SET idle_awake_since = :t REMOVE idle_wake_at", map[string]types.AttributeValue{":t": n(since.Unix())})
+	return d.update(ctx, pk, "SET idle_awake_since = :t REMOVE idle_wake_at, keep_resuming", map[string]types.AttributeValue{":t": n(since.Unix())})
 }
 
 // Seen records that someone is using Cluster dp's app (clusters.go activePath).
@@ -661,7 +687,7 @@ func (d *ddbIdleStore) MarkSuspended(ctx context.Context, pk string, at, wake ti
 }
 
 func (d *ddbIdleStore) ClearWake(ctx context.Context, pk string) error {
-	return d.update(ctx, pk, "REMOVE idle_wake_at", nil)
+	return d.update(ctx, pk, "REMOVE idle_wake_at, keep_resuming", nil)
 }
 
 func (d *ddbIdleStore) MarkEvicted(ctx context.Context, pk string, at, wake time.Time) error {
