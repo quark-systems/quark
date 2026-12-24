@@ -15,6 +15,7 @@ package main
 //	POST   /_clusters/<dp>/wake     start waking its core: 202, or 409 no_room when there's no room for it
 //	       (GET's wake_error_since: when its run of failed wakes began)
 //	POST   /_clusters/<dp>/upgrade  move its core and worker hosts to the newest image (each cold-boots next)
+//	PUT    /_clusters/<dp>/memory   {"gib": 32}, 0 for the template's: give its core that much (core_memory.go)
 //	ANY    /_clusters/<dp>/machines/...  its worker hosts (cluster_workers.go)
 //	ANY    /dp/<dp>/...     A person's request with a Quark Cloud user token for <dp> (Authorization, or
 //	       access_token on a WebSocket upgrade), or a browser's Quark Cloud session cookie, which is traded with
@@ -57,8 +58,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/kms"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
-
-	ateapi "go.ate.dev/substrate/api/ateapi/v1"
 )
 
 // coreTemplate is the persona name of the core's template (template-quark-core.yaml). loadPersonas leaves it out, so
@@ -121,7 +120,9 @@ type clusters struct {
 	// active records that someone is using a Cluster's app (activePath); nil records nothing. activeAt throttles it.
 	active   clusterActivity
 	activeAt map[string]time.Time
-	pauses   clusterPauses // Clusters being paused for a snapshot (keeper.go); nil: none are
+	memory   coreMemoryStore // cores with memory of their own (core_memory.go); nil: all have the template's
+	maxGiB   int64           // the most an admin may give one
+	pauses   clusterPauses   // Clusters being paused for a snapshot (keeper.go); nil: none are
 }
 
 // clusterActivity keeps when someone last used a Cluster's app, which the idle controller counts as activity
@@ -215,6 +216,12 @@ func newClusters(g *gateway, transport http.RoundTripper, token, cloudURL, cloud
 				slog.Warn("cluster upstream", "err", err, "path", r.URL.Path)
 				g.forgetRunning(r.Context().Value(actorKey{}).(actorRef))
 			}
+			// A pause cuts what only reads (keeper.go drain waits for the rest): it can be asked again.
+			if dp, _ := r.Context().Value(dataPlaneKey{}).(string); (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+				c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
+				saving(w, r)
+				return
+			}
 			// Just resumed, its pod is up but Quark isn't listening yet: a page load keeps waiting.
 			if wantsPage(r) {
 				w.Header().Set("Retry-After", wakeRetry)
@@ -297,6 +304,9 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	if sub == "machines" || strings.HasPrefix(sub, "machines/") {
 		c.serveMachines(w, r, dp, strings.TrimPrefix(sub, "machines"))
 		return
+	} else if sub == "memory" {
+		c.setMemory(w, r, dp)
+		return
 	} else if sub == "suspend" || sub == "upgrade" || sub == "wake" {
 		if r.Method != http.MethodPost {
 			clusterError(w, http.StatusMethodNotAllowed, "method", "POST")
@@ -361,8 +371,11 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 		}
 		if c.workers != nil {
 			if a, err := c.workers.actors.Actor(r.Context(), ref); err == nil {
-				if current, ok := c.onCurrentTemplate(a, coreTemplate); ok {
+				if current, memory, ok := c.coreTemplateState(r.Context(), dp, a); ok {
 					out["current"] = current
+					if memory != nil {
+						out["memory"] = memory
+					}
 				}
 				if node := a.GetStatus().GetWorkerAssignment().GetNodeName(); node != "" {
 					out["node"] = node
@@ -394,25 +407,6 @@ func (c *clusters) manage(w http.ResponseWriter, r *http.Request) {
 	default:
 		clusterError(w, http.StatusMethodNotAllowed, "method", "PUT, GET or DELETE")
 	}
-}
-
-// templateNamer says which template a persona's actors belong on (provision.go).
-type templateNamer interface {
-	TemplateName(persona string) (string, error)
-}
-
-// onCurrentTemplate says whether the actor runs its persona's current template, the newest image; ok is false when
-// that can't be told.
-func (c *clusters) onCurrentTemplate(a *ateapi.Actor, persona string) (current, ok bool) {
-	namer, isNamer := c.g.upgrader.(templateNamer)
-	if !isNamer {
-		return false, false
-	}
-	want, err := namer.TemplateName(persona)
-	if err != nil {
-		return false, false
-	}
-	return a.GetActorTemplate().GetName() == want, true
 }
 
 // suspend puts a Cluster to sleep: its worker hosts, then its core. Asleep already is fine; it wakes on its next use.
@@ -458,6 +452,23 @@ func (c *clusters) isUpgrading(dp string) bool {
 	return c.upgrading[dp]
 }
 
+// beginUpgrade claims the Cluster for an upgrade here; false while one runs.
+func (c *clusters) beginUpgrade(dp string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.upgrading[dp] {
+		return false
+	}
+	c.upgrading[dp] = true
+	return true
+}
+
+func (c *clusters) endUpgrade(dp string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.upgrading, dp)
+}
+
 // upgradeTimeout bounds one actor's upgrade: a 24 GiB worker host's snapshot alone takes about 7 minutes.
 var upgradeTimeout = 30 * time.Minute
 
@@ -484,23 +495,15 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 		clusterError(w, http.StatusBadGateway, "unavailable", err.Error())
 		return
 	}
-	c.mu.Lock()
-	if c.upgrading[dp] {
-		c.mu.Unlock()
+	if !c.beginUpgrade(dp) {
 		w.WriteHeader(http.StatusAccepted)
 		return
 	}
-	c.upgrading[dp] = true
-	c.mu.Unlock()
 	core := refs[len(refs)-1]
 	order := append([]actorRef{core}, refs[:len(refs)-1]...)
 	base := context.WithoutCancel(r.Context())
 	go func() {
-		defer func() {
-			c.mu.Lock()
-			delete(c.upgrading, dp)
-			c.mu.Unlock()
-		}()
+		defer c.endUpgrade(dp)
 		for _, ref := range order {
 			persona := workerTemplate
 			if ref == core {
@@ -509,7 +512,7 @@ func (c *clusters) upgrade(w http.ResponseWriter, r *http.Request, dp string) {
 				c.workers.drop(ref)
 			}
 			ctx, cancel := context.WithTimeout(base, upgradeTimeout)
-			err := c.g.upgrader.Upgrade(ctx, ref, persona, opts, func(string) {})
+			err := c.moveToTemplate(ctx, dp, ref, persona, opts)
 			cancel()
 			if err != nil {
 				slog.Error("cluster upgrade", "dp", dp, "actor", ref.name, "err", err)
@@ -801,14 +804,14 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 		c.seen(w, r, dp)
 		return
 	}
+	if !c.hold(w, r, dp, rest) {
+		return
+	}
 	ref := clusterRef(dp)
 	// Asleep stays asleep for an open tab's own traffic (its polls and reconnects), so the idle controller can put a
 	// Cluster to sleep under it: only a page load or a request that asks (X-Quark-Wake: 1, the app's Resume) wakes it.
 	page := wantsPage(r)
 	ok, asleep, wk := c.g.check(r.Context(), ref, page || r.Header.Get(wakeHeader) == "1")
-	if asleep && c.pauses != nil && c.pauses.Pausing(r.Context(), dp) {
-		ok, asleep = false, false // only being saved: the app keeps polling, and is back in a moment
-	}
 	if asleep {
 		w.Header().Set(asleepHeader, "1")
 		w.Header().Set("Cache-Control", "no-store")
@@ -848,6 +851,48 @@ func (c *clusters) serveCluster(w http.ResponseWriter, r *http.Request) {
 	c.proxy.ServeHTTP(w, r2)
 }
 
+// savingHeader is on a 503 for a request that went no further than here, because the Cluster is being paused for a
+// snapshot (keeper.go): the app sends it again by itself (app/src/api/client.ts).
+const savingHeader = "X-Quark-Saving"
+
+// holdFor is how long a request waits here for the end of a pause: well under the 60 s that CloudFront and browsers give
+// an answer. A pause takes seconds; past this the app does the waiting.
+var holdFor = 20 * time.Second
+
+const holdPoll = 250 * time.Millisecond
+
+// hold keeps a request here while its Cluster is being paused for a snapshot, so that it is neither lost nor answered
+// with an error, and is true when it may go on. The app's health check is answered at once: that is how it learns of the
+// pause.
+func (c *clusters) hold(w http.ResponseWriter, r *http.Request, dp, rest string) bool {
+	if c.pauses == nil {
+		return true
+	}
+	for until := time.Now().Add(holdFor); c.pauses.Pausing(r.Context(), dp); {
+		if rest == "/v1/health" || time.Now().After(until) {
+			saving(w, r)
+			return false
+		}
+		select {
+		case <-r.Context().Done():
+			return false
+		case <-time.After(holdPoll):
+		}
+	}
+	return true
+}
+
+func saving(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set(savingHeader, "1")
+	w.Header().Set("Retry-After", "1")
+	w.Header().Set("Cache-Control", "no-store")
+	if wantsPage(r) {
+		wakingPage(w, wake{})
+		return
+	}
+	clusterError(w, http.StatusServiceUnavailable, "saving", "Quark is saving a snapshot. This wasn't sent; try again in a moment.")
+}
+
 // appOrigins are the desktop app's origins, as quarkd allows them (crates/quarkd/src/api/mod.rs APP_ORIGINS).
 var appOrigins = map[string]bool{
 	"tauri://localhost":      true,
@@ -868,7 +913,7 @@ func appOrigin(r *http.Request) string {
 
 func appCORS(w http.ResponseWriter, origin string) {
 	w.Header().Set("Access-Control-Allow-Origin", origin)
-	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", Retry-After, "+socketAuthHeader)
+	w.Header().Set("Access-Control-Expose-Headers", asleepHeader+", "+wakeHeaderErr+", "+savingHeader+", Retry-After, "+socketAuthHeader)
 	w.Header().Set(socketAuthHeader, "gateway")
 	w.Header().Set("Vary", "Origin")
 }
@@ -920,7 +965,11 @@ func (c *clusters) serveHook(w http.ResponseWriter, r *http.Request, dp, rest st
 	ctx, cancel := context.WithTimeout(r.Context(), hookWait)
 	defer cancel()
 	for {
-		ok, asleep, wk := c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		var ok, asleep bool
+		var wk wake
+		if c.pauses == nil || !c.pauses.Pausing(ctx, dp) { // else the keeper resumes it
+			ok, asleep, wk = c.g.check(ctx, ref, false) // a crashed core is the keeper's: webhooks don't restart it
+		}
 		if asleep {
 			ok, wk = c.g.awake(ctx, ref)
 		}

@@ -105,6 +105,7 @@ pub async fn compute_activity(
         waiting: open_decisions,
         last_activity: latest.and_then(|t| t.format(&Rfc3339).ok()),
         next_due: next_due.and_then(|t| t.format(&Rfc3339).ok()),
+        open_writes: Some(runtime.activity.open_writes()),
     })
 }
 

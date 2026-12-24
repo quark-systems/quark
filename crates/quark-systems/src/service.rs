@@ -155,6 +155,10 @@ pub struct WorkspaceActivity {
     /// `None` when no timed rules are enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_due: Option<String>,
+    /// People's requests that change something and are not answered yet. The
+    /// platform pauses the sandbox for a snapshot only once there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_writes: Option<usize>,
 }
 
 /// Daemons from before `api_min` served only contract 1.

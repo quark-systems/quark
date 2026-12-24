@@ -3,12 +3,14 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
   Account, AccountQuotaChanged, api, ApiError, Artifact, ArtifactChanged, ArtifactComment, apiMismatch, BeadsStatus, Capabilities, ConnectionKind, connectionKind, CheckUpdated, Collection, DaemonEvent, Decision, DispatchRecord, Health, IssueDraft, MemoryProposal, NotAvailable, Notice, Preferences, Project, PullRequest,
-  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
+  COMMENT_THREAD_ANCHOR, ISSUE_DRAFT_ANCHOR, OutboxMessage, ReviewUpdated, setAuthExpiredHandler, setSavingHandler, setWorkspaceAsleepHandler, SideChat, socketTo, StandingRule, Task, TerminalOutput, TranscriptEntry, TranscriptItem, TRANSCRIPT_PAGE, WorkspaceAsleepError,
 } from "./api";
 
 export interface AppState {
   connected: boolean;
   asleep: boolean;
+  /** A snapshot of the Cluster is being saved: it is away for some seconds, and what is sent now waits for it. */
+  saving: boolean;
   authExpired: boolean;
   instanceId: string | null;
   lastSeq: number;
@@ -75,7 +77,7 @@ export interface AppState {
 export const NOTICES_KEPT = 50;
 
 export const initialState: AppState = {
-  connected: false, asleep: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
+  connected: false, asleep: false, saving: false, authExpired: false, instanceId: null, lastSeq: 0, error: null, health: null,
   projects: {}, tasks: {}, decisions: {}, rules: {}, memoryProposals: {}, artifacts: {}, artifactComments: {}, chat: {}, outbox: {}, transcripts: {}, taskActivity: {}, dispatch: {},
   pullRequests: {}, prsAvailable: null, prActivity: {}, merges: {},
   accounts: {}, accountOrder: [], accountsAvailable: null,
@@ -767,12 +769,14 @@ export async function checkStream(): Promise<void> {
     try {
       head = (await within(api.health(), STREAM_WAIT_MS, "The health check")).last_seq;
     } catch {
+      if (current() && state.saving) { dropStream("a snapshot is being saved"); return; }
       // One slow answer proves nothing; two in a row and the stream is no better off.
       if (current() && state.lastSeq === before && ++missedChecks >= 2) dropStream("the daemon did not answer twice");
       return;
     }
     missedChecks = 0;
     if (head < before && current()) { void start(); return; }
+    if (state.saving) set({ saving: false }); // over, and the stream came through it
     if (head <= before) return;
     await new Promise((r) => setTimeout(r, STREAM_GRACE_MS));
     if (current() && state.lastSeq === before) dropStream(`the daemon is at event ${head}`);
@@ -830,11 +834,12 @@ export function markAsleep() {
   const sock = ws;
   ws = null;
   sock?.close();
-  set({ asleep: true, connected: false });
+  set({ asleep: true, saving: false, connected: false });
 }
 
 setAuthExpiredHandler(markAuthExpired);
 setWorkspaceAsleepHandler(markAsleep);
+setSavingHandler(() => { if (!state.saving) set({ saving: true }); });
 
 function scheduleHealthProbe(gen: number, delay: number) {
   clearReconnectTimer();
@@ -847,7 +852,7 @@ function scheduleHealthProbe(gen: number, delay: number) {
 }
 
 async function probeAndReconnect(gen: number) {
-  const delay = backoff;
+  const delay = state.saving ? Math.min(backoff, 1000) : backoff; // back in seconds: don't make people wait longer
   backoff = Math.min(backoff * 2, 5000);
   try {
     const health = await within(api.health(), STREAM_WAIT_MS, "The health check");
@@ -896,7 +901,7 @@ function openSocket(to: { url: string; protocols?: string[] }, gen: number) {
   const opening = setTimeout(() => {
     if (ws === sock && gen === generation) dropStream("it did not open");
   }, STREAM_WAIT_MS);
-  sock.onopen = () => { clearTimeout(opening); backoff = 250; set({ connected: true, error: null }); };
+  sock.onopen = () => { clearTimeout(opening); backoff = 250; set({ connected: true, saving: false, error: null }); };
   sock.onmessage = (m) => {
     if (ws !== sock) return; // a stream already left
     let e: DaemonEvent;
@@ -983,7 +988,7 @@ export async function start() {
   } catch (e) {
     if (gen !== generation) return;
     if (e instanceof WorkspaceAsleepError || state.asleep || state.authExpired) return;
-    set({ error: `Cannot reach the daemon: ${String((e as Error).message ?? e)}` });
+    if (!state.saving) set({ error: `Cannot reach the daemon: ${String((e as Error).message ?? e)}` });
   }
   if (gen !== generation || state.asleep || state.authExpired) return;
   state = { ...state, lastSeq: cursor ?? 0 };

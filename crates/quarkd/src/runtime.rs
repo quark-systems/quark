@@ -18,6 +18,7 @@ use time::OffsetDateTime;
 pub struct ActivityTracker {
     last_activity: Mutex<Option<OffsetDateTime>>,
     in_flight_ops: AtomicUsize,
+    open_writes: AtomicUsize,
 }
 
 impl ActivityTracker {
@@ -51,6 +52,19 @@ impl ActivityTracker {
         }
     }
 
+    /// Count a person's request that changes something as open until the
+    /// returned guard is dropped.
+    pub fn begin_write(self: &Arc<Self>) -> WriteGuard {
+        self.open_writes.fetch_add(1, Ordering::SeqCst);
+        WriteGuard {
+            tracker: self.clone(),
+        }
+    }
+
+    pub fn open_writes(&self) -> usize {
+        self.open_writes.load(Ordering::SeqCst)
+    }
+
     pub fn has_in_flight(&self) -> bool {
         self.in_flight_ops.load(Ordering::SeqCst) > 0
     }
@@ -64,6 +78,17 @@ pub struct OpGuard {
 impl Drop for OpGuard {
     fn drop(&mut self) {
         self.tracker.in_flight_ops.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard for a person's open request.
+pub struct WriteGuard {
+    tracker: Arc<ActivityTracker>,
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        self.tracker.open_writes.fetch_sub(1, Ordering::SeqCst);
     }
 }
 

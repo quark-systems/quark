@@ -163,6 +163,15 @@ pub trait Clusters: Send + Sync {
     ) -> anyhow::Result<(u16, serde_json::Value)> {
         anyhow::bail!("this Quark Cluster can't hold nodes")
     }
+    /// Gives a runtime `gib` GiB of memory, 0 for the default; one that is up
+    /// restarts. Returns the Quark Cluster's status and JSON body.
+    async fn set_memory(
+        &self,
+        _data_plane: &str,
+        _gib: u32,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        anyhow::bail!("this Quark Cluster can't change a runtime's memory")
+    }
 }
 
 /// A runtime's worker host as the Quark Cluster knows it.
@@ -209,6 +218,19 @@ pub struct ClusterState {
     /// The node it runs on; none while asleep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
+    /// How much memory it is given; none from a Quark Cluster that can't
+    /// change it for one runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<CoreMemory>,
+}
+
+/// A runtime's memory, in GiB (workspace-gateway core_memory.go).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CoreMemory {
+    pub gib: u32,
+    /// What a runtime nobody changed has.
+    pub default_gib: u32,
+    pub max_gib: u32,
 }
 
 /// The Quark Cluster has no room to wake a runtime: others are awake.
@@ -425,6 +447,7 @@ impl Clusters for Gateway {
             wake_error: v["wake_error"].as_str().map(str::to_string),
             wake_error_since: v["wake_error_since"].as_str().map(str::to_string),
             node: v["node"].as_str().map(str::to_string),
+            memory: serde_json::from_value(v["memory"].clone()).ok(),
         }))
     }
 
@@ -680,6 +703,18 @@ impl Clusters for Gateway {
     ) -> anyhow::Result<(u16, serde_json::Value)> {
         let url = format!("{}/_nodes{path}", self.url);
         tokio::time::timeout(Duration::from_secs(12), self.send(method, url, body))
+            .await
+            .context("the Quark Cluster took too long")?
+    }
+
+    async fn set_memory(
+        &self,
+        data_plane: &str,
+        gib: u32,
+    ) -> anyhow::Result<(u16, serde_json::Value)> {
+        let url = format!("{}/memory", self.at(data_plane));
+        let body = serde_json::json!({ "gib": gib });
+        tokio::time::timeout(Duration::from_secs(12), self.send("PUT", url, Some(body)))
             .await
             .context("the Quark Cluster took too long")?
     }

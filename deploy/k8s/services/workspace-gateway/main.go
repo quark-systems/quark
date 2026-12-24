@@ -336,14 +336,19 @@ func main() {
 		go cl.nodes.run(ctx)
 		var snaps snapshotConfig
 		snaps.every, err1 = time.ParseDuration(env("CLUSTER_SNAPSHOT_EVERY", "4h"))
-		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "0"))
+		snaps.force, err2 = time.ParseDuration(env("CLUSTER_SNAPSHOT_FORCE_AFTER", "4h"))
 		if err := errors.Join(err1, err2); err != nil || snaps.every < 0 || snaps.force < 0 {
 			slog.Error("CLUSTER_SNAPSHOT_EVERY and CLUSTER_SNAPSHOT_FORCE_AFTER are durations", "err", err)
 			os.Exit(2)
 		}
-		cl.pauses = ddbPauses{ddb: ddb, table: users}
+		if cl.maxGiB, err = strconv.ParseInt(env("CLUSTER_CORE_MEMORY_MAX_GIB", "64"), 10, 64); err != nil || cl.maxGiB < 0 {
+			slog.Error("CLUSTER_CORE_MEMORY_MAX_GIB is a number of GiB", "err", err)
+			os.Exit(2)
+		}
+		cl.memory = &ddbCoreMemory{ddb: ddb, table: users}
+		cl.pauses = &ddbPauses{ddb: ddb, table: users}
 		keep := &keeper{store: &ddbKeeperStore{ddbIdleStore{ddb: ddb, users: users, leaseKey: keeperLeaseKey, now: time.Now}},
-			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second,
+			actors: keptActors{prov, g}, busy: cl.isUpgrading, log: g.log, holder: host, now: time.Now, pause: 5 * time.Second, settle: pauseSettle,
 			snapshots: snaps, spawn: func(f func()) { go f() },
 			settings: func(ctx context.Context, dp string) error { return cl.pushSettings(ctx, dp, "") }}
 		keeperDone = make(chan struct{})

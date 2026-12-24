@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { MapHost, MapWorker, RuntimeMap } from "./api";
-import { columns, hostState, links, memoryByProject, summary, upNext, workerWord } from "./runtimeMap";
+import { columns, hostState, links, memoryByProject, memoryChoices, summary, upNext, workerWord } from "./runtimeMap";
 import { onlyWakeNode, wakeAction } from "./instanceModel";
 import { readRoute, routeHref } from "./route";
 import type { InstanceNode } from "./api";
@@ -119,5 +119,12 @@ describe("stopping wakes on a node", () => {
     const n1 = node({ taking_wakes: true }), n2 = node({ name: "n2", taking_wakes: true }), held = node({ name: "n3", taking_wakes: false, held: { since: "", by: "" } });
     expect(onlyWakeNode(n1, [n1, n2])).toBe(false);
     expect(onlyWakeNode(n1, [n1, held])).toBe(true);
+  });
+});
+
+describe("a runtime's memory", () => {
+  it("offers the default, the sizes above it, and the one it has", () => {
+    expect(memoryChoices({ gib: 24, default_gib: 24, max_gib: 64 })).toEqual([24, 32, 48, 64]);
+    expect(memoryChoices({ gib: 40, default_gib: 3, max_gib: 60 })).toEqual([3, 16, 24, 32, 40, 48, 60]);
   });
 });

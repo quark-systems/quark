@@ -4,13 +4,13 @@
 // workers with each heartbeat, so the map is at most a minute behind. Names, states and use only.
 import React, { useCallback, useEffect, useState } from "react";
 import {
-  AlarmRow, Banner, Button, Drawer, EmptyState, Facts, FilterChip, GroupChip, HostColumn, Icon, MapLinks, Meter, QuarkLoader, SectionLabel, SegmentedControl,
+  AlarmRow, Banner, Button, Dialog, Drawer, EmptyState, Facts, Field, FilterChip, GroupChip, HostColumn, Icon, MapLinks, Meter, QuarkLoader, SectionLabel, SegmentedControl, Select,
   StackBar, StatePill, StatTile, StatusDot, TreeCell, WorkerChip, mapHeight, mapWidth, meterLevel, useToast,
 } from "../ui";
-import { api, type InstanceAlarm, type RuntimeMap } from "./api";
+import { api, type InstanceAlarm, type RuntimeMap, type RuntimeMemory } from "./api";
 import { alarmNote, alarmWhen, bytes, clock, lasted, runtimeName, runtimeWord } from "./instanceModel";
 import { Table, Td } from "./kit";
-import { columns, links, memoryByProject, summary, upNext, type MapColumn } from "./runtimeMap";
+import { columns, links, memoryByProject, memoryChoices, summary, upNext, type MapColumn } from "./runtimeMap";
 
 const REFRESH_MS = 30_000;
 type View = "map" | "tree";
@@ -77,6 +77,7 @@ export function RuntimePage({ id, fleet }: { id: string; fleet: { href: string; 
         <span className="text-xs font-semibold tracking-[0.04em] text-faint uppercase">Up next</span>
         <span className="min-w-0 flex-1 text-s text-fg wrap-anywhere">{upNext(map, picked)}</span>
       </div>
+      {map.memory && <Memory map={map} memory={map.memory} changed={load} />}
       <p className="m-0 max-w-[760px] text-s text-dim">
         {view === "map" && "Lines join a project's coordinator to its workers; dashed, the worker's host is down or connecting. "}
         {more > 0 && `${more} more workers aren't shown. `}
@@ -84,6 +85,43 @@ export function RuntimePage({ id, fleet }: { id: string; fleet: { href: string; 
         Names, states and use only, never transcripts or code.
       </p>
       <HostDrawer map={map} col={cols.find((c) => c.host && c.key === host) ?? null} close={() => setHost(null)} />
+    </div>
+  );
+}
+
+/** What the runtime itself is given: its coordinators, their issues and clones. Worker hosts have their own. */
+function Memory({ map, memory, changed }: { map: RuntimeMap; memory: RuntimeMemory; changed: () => Promise<void> }) {
+  const toast = useToast();
+  const [open, setOpen] = useState(false);
+  const [gib, setGib] = useState(memory.gib);
+  const awake = map.state === "running";
+  const down = map.state === "crashed";
+  const size = (g: number) => `${g} GiB${g === memory.default_gib ? " (default)" : ""}`;
+  return (
+    <div className="flex flex-wrap items-center gap-2.5 rounded-l border border-line bg-surface-1 px-3.5 py-2.5" data-testid="runtime-memory">
+      <span className="text-xs font-semibold tracking-[0.04em] text-faint uppercase">Memory</span>
+      <span className="min-w-0 flex-1 text-s text-fg">
+        {size(memory.gib)}{awake && map.core ? `, ${bytes(map.core.memory_used_bytes)} in use` : ""}. Its worker hosts have their own.
+      </span>
+      <Button onClick={() => { setGib(memory.gib); setOpen(true); }} data-testid="runtime-memory-change">Change</Button>
+      <Dialog open={open} onOpenChange={setOpen} form testid="runtime-memory-dialog" title={`Change the memory of ${runtimeName(map)}'s runtime?`} keep="Cancel"
+        action={awake ? "Change and restart" : "Change memory"} running="Changing…" canAct={gib !== memory.gib}
+        consequences={[
+          awake ? "It is saved and restarts now, which takes a few minutes. Its agents stop, then pick up where they were."
+            : down ? "It comes back now from its last snapshot. What came after that is lost."
+            : "It has the new memory when it next wakes.",
+          "It also moves to the current release, if it isn't on it.",
+        ]}
+        onAction={async () => {
+          await api.setRuntimeMemory(map.id, gib === memory.default_gib ? null : gib);
+          await changed(); toast(`Memory set to ${gib} GiB`);
+        }}>
+        <Field label="Memory">
+          <Select value={String(gib)} onValueChange={(v) => setGib(Number(v))} aria-label="Memory" testid="runtime-memory-size">
+            {memoryChoices(memory).map((g) => <option key={g} value={String(g)}>{size(g)}</option>)}
+          </Select>
+        </Field>
+      </Dialog>
     </div>
   );
 }

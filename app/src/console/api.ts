@@ -109,9 +109,13 @@ export interface MapWorker {
   id: string; project: string; title: string; harness: string | null; state: string; host: string | null; parked: boolean; memory_bytes: number | null; since: string | null;
 }
 /** One runtime with its worker hosts and workers (crates/quark-control/src/runtime_map.rs). */
+/** GiB a runtime is given; `default_gib` when nobody changed it. */
+export interface RuntimeMemory { gib: number; default_gib: number; max_gib: number }
 export interface RuntimeMap {
   id: string; status: string; state: string | null; node: string | null; owner: CloudUser | null; org: { id: string; name: string } | null;
   version: string | null; last_seen: string | null; wake_error: string | null;
+  /** Absent or null: this Quark Cluster can't change it for one runtime, or didn't say. */
+  memory?: RuntimeMemory | null;
   core: { cpu: number; memory_used_bytes: number; memory_total_bytes: number } | null;
   projects: { id: string; name: string; activity: string | null; last_active: string | null; agents?: string[] }[];
   worker_hosts: MapHost[]; workers: MapWorker[]; workers_total: number; workers_running: number;
@@ -287,6 +291,8 @@ export const api = {
   signIn: () => call<SignInRule>("GET", "/v1/sign-in"),
   instanceFleet: () => call<InstanceFleet>("GET", "/v1/instance/fleet"),
   instanceRuntime: (id: string) => call<RuntimeMap>("GET", `/v1/instance/runtimes/${encodeURIComponent(id)}`),
+  /** Gives a runtime more memory, or the default again (null). One that is up restarts. */
+  setRuntimeMemory: (id: string, gib: number | null) => call<null>("PUT", `/v1/instance/runtimes/${encodeURIComponent(id)}/memory`, { gib }),
   /** Stops new wakes on a node, or allows them again. */
   holdNode: (node: string, hold: boolean) => call<null>(hold ? "PUT" : "DELETE", `/v1/instance/nodes/${encodeURIComponent(node)}/hold`),
   instanceAlarms: () => call<{ alarms: InstanceAlarm[]; repaired: InstanceAlarm[]; alarm_counts: AlarmCounts }>("GET", "/v1/instance/alarms"),

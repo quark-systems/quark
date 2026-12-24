@@ -135,6 +135,8 @@ type quarkActivity struct {
 	Waiting       bool  `json:"waiting"`       // a run waits on the user (approval, question)
 	LastActivity  int64 `json:"lastActivity"`  // newest Quark event, SSH input or editor edit, unix seconds
 	NextScheduled int64 `json:"nextScheduled"` // earliest enabled scheduled task, unix seconds; 0: none
+	// OpenWrites: people's requests that change something and are not answered yet; nil: a quarkd that doesn't count them.
+	OpenWrites *int64 `json:"openWrites"`
 }
 
 type bedrockActivity struct {

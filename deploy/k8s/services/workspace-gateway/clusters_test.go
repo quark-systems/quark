@@ -516,12 +516,41 @@ func TestClusterStaysAsleepRightAfterTheIdleSuspend(t *testing.T) {
 		t.Fatalf("after the idle suspend: %d %v", w.Code, w.Header())
 	}
 	// Asleep only while its snapshot is made (keeper.go): the tab keeps asking.
-	f.c.pauses = fakePauses(true)
-	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || !strings.Contains(w.Body.String(), "waking") {
+	f.c.pauses = &fakePauses{left: 1}
+	if w := poll(); w.Code != 503 || w.Header().Get("X-Quark-Workspace-Asleep") != "" || w.Header().Get("X-Quark-Saving") != "1" {
 		t.Fatalf("while being saved: %d %v %s", w.Code, w.Header(), w.Body)
 	}
 	if _, resumes := wk.counts(); resumes != 0 {
 		t.Fatalf("woke it: %d", resumes)
+	}
+}
+
+// A message sent while the Cluster is paused for a snapshot waits, and reaches the core once: never an error, never twice.
+func TestAMessageSentDuringASnapshotIsHeld(t *testing.T) {
+	f := newClusterFixture(t, 200)
+	tok := f.token(t, nil)
+	send := func(method string, pauses *fakePauses) *httptest.ResponseRecorder {
+		f.c.pauses = pauses
+		r := httptest.NewRequest(method, "/dp/dp_abc/v1/projects/p1/coordinator/messages", strings.NewReader(`{"text":"hi"}`))
+		r.Header.Set("Authorization", "Bearer "+tok)
+		w := httptest.NewRecorder()
+		f.c.ServeHTTP(w, r)
+		return w
+	}
+	if w := send("POST", &fakePauses{left: 2}); w.Code != 200 {
+		t.Fatalf("held: %d %s", w.Code, w.Body)
+	}
+	<-f.seen
+	defer func(d time.Duration) { holdFor = d }(holdFor)
+	holdFor = 0
+	w := send("POST", &fakePauses{left: 1000})
+	if w.Code != 503 || w.Header().Get("X-Quark-Saving") != "1" || !strings.Contains(w.Body.String(), "wasn't sent") {
+		t.Fatalf("a long pause: %d %v %s", w.Code, w.Header(), w.Body)
+	}
+	select {
+	case <-f.seen:
+		t.Fatal("reached the core although the app sends it again")
+	default:
 	}
 }
 

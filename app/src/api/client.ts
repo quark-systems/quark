@@ -16,6 +16,8 @@ export class ApiError extends Error {
 /** Initial contract for platform P4; adjust header name if workspace-gateway picks a different one. */
 export const ASLEEP_HEADER = "x-quark-workspace-asleep";
 export const WAKE_HEADER = "x-quark-wake";
+/** On a 503 for a request the gateway kept from the Cluster, because a snapshot of it is being saved. */
+export const SAVING_HEADER = "x-quark-saving";
 
 /** Returned when the workspace gateway responds 503 with ASLEEP_HEADER. */
 export class WorkspaceAsleepError extends ApiError {
@@ -164,6 +166,13 @@ export function setAuthExpiredHandler(fn: (() => void) | null) { onAuthExpired =
 let onWorkspaceAsleep: (() => void) | null = null;
 export function setWorkspaceAsleepHandler(fn: (() => void) | null) { onWorkspaceAsleep = fn; }
 
+let onSaving: (() => void) | null = null;
+/** Told whenever an answer says a snapshot is being saved. */
+export function setSavingHandler(fn: (() => void) | null) { onSaving = fn; }
+/** Longer than the gateway lets a snapshot take. */
+const SAVING_FOR_MS = 300_000;
+const SAVING_EVERY_MS = 1_000;
+
 export const enc = (s: string) => encodeURIComponent(s);
 
 // ---- remote data planes (docs/engine/remote-control-plane.md) ----
@@ -287,7 +296,9 @@ export async function remoteToken(fresh = false): Promise<string | null> {
 
 /**
  * `fetch` for the daemon's own URLs: carries the data plane's token when remote, and
- * asks for a fresh one once if the core refuses it.
+ * asks for a fresh one once if the core refuses it. A request the gateway didn't pass on
+ * because a snapshot is being saved is sent again until it is through, so nothing a person
+ * sends then is lost; only the health check, which is how the app follows that, is answered.
  */
 export async function daemonFetch(url: string, init: RequestInit = {}): Promise<Response> {
   // The token goes only to the data plane itself, never to another host.
@@ -301,8 +312,16 @@ export async function daemonFetch(url: string, init: RequestInit = {}): Promise<
     if (token) noteSocketAuth(url, r);
     return r;
   };
-  const r = await send(false);
-  return r.status === 401 && remote && own && connectionId() === asked ? send(true) : r;
+  const until = Date.now() + SAVING_FOR_MS;
+  for (;;) {
+    let r = await send(false);
+    if (r.status === 401 && remote && own && connectionId() === asked) r = await send(true);
+    if (r.status !== 503 || r.headers.get(SAVING_HEADER) !== "1" || connectionId() !== asked) return r;
+    onSaving?.();
+    if (url === daemonUrl() + "/v1/health" || Date.now() >= until) return r;
+    await new Promise((done) => setTimeout(done, SAVING_EVERY_MS));
+    if (init.signal?.aborted || connectionId() !== asked) return r;
+  }
 }
 
 /**

@@ -3,7 +3,8 @@ import {
   AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
   isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
 } from "./store";
-import { api, ASLEEP_HEADER, type DaemonEvent, type Health, type Task, WAKE_HEADER } from "./api";
+import { api, ASLEEP_HEADER, type DaemonEvent, type Health, SAVING_HEADER, type Task, WAKE_HEADER } from "./api";
+import { liveStatus } from "./shell/connectionStatus";
 
 const task = (over: Partial<Task> = {}): Task => ({
   id: "t1", project_id: "p1", title: "Fix the parser", state: "queued",
@@ -270,6 +271,31 @@ describe("capabilities, session pause, wake, and instance_id", () => {
 
     await vi.advanceTimersByTimeAsync(10_000);
     expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("says a snapshot is being saved, and is back from the last event when it is over", async () => {
+    vi.useFakeTimers();
+    let saving = false;
+    stubDaemon((path) => {
+      if (saving) return jsonResponse({ error: { code: "saving", message: "saving" } }, 503, { [SAVING_HEADER]: "1" });
+      if (path === "/v1/health") return jsonResponse({ status: "ok", version: "0.4.1", engine: "native", last_seq: 10, instance_id: "inst-1" });
+      return jsonResponse([]);
+    });
+    await start();
+    await socketOpened();
+    FakeWebSocket.instances[0].emitOpen();
+    saving = true;
+    FakeWebSocket.instances[0].emitClose();
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(getState()).toMatchObject({ saving: true, connected: false, asleep: false });
+    expect(liveStatus(getState(), 1).word).toBe("Saving a snapshot…");
+
+    saving = false;
+    await vi.advanceTimersByTimeAsync(2_500);
+    await socketOpened();
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1].emitOpen();
+    expect(getState()).toMatchObject({ saving: false, connected: true });
   });
 
   it("pauses on 503 with ASLEEP_HEADER, stops reconnects, and wakes with X-Quark-Wake", async () => {

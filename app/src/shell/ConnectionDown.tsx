@@ -59,6 +59,7 @@ export function ConnectionDownBar() {
   const loaded = useStore((s) => !!s.health);
   const authExpired = useStore((s) => s.authExpired);
   const lost = useStore((s) => !!s.health && !s.connected && !s.asleep && !s.authExpired);
+  const saving = useStore((s) => s.saving);
   const [quiet, setQuiet] = useState(false);
   useEffect(() => {
     if (!lost) { setQuiet(false); return; }
@@ -84,6 +85,13 @@ export function ConnectionDownBar() {
     );
   }
   if (!lost || !quiet) return null;
+  if (saving) {
+    return (
+      <div className="session-banner" role="status" data-testid="saving-snapshot">
+        <span className="min-w-0 wrap-anywhere">Saving a snapshot of your work. You can keep typing: what you send goes through in a few seconds.</span>
+      </div>
+    );
+  }
   return (
     <div className="session-banner" role="status" data-testid="connection-lost">
       <span className="min-w-0 wrap-anywhere">Lost {c.name}. Trying again…</span>

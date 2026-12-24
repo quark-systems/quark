@@ -132,12 +132,16 @@ browser ─▶ Envoy Gateway `edge` ─▶ oauth2-proxy (SSO) ─▶ workspace-g
   `Retry-After: 5` that reloads itself. It's never cached, so it clears as soon as the script sets it back to `ready`.
   If the script died, an `updating` flag older than 30 min (`staleUpdate`) reads as `ready`. Quark tabs that are already
   open show Quark's own reconnecting state until the workspace is back.
+* **A core's memory** (`core_memory.go`). `PUT /_clusters/<dp>/memory` gives one Cluster's core more than the template's,
+  up to `CLUSTER_CORE_MEMORY_MAX_GIB` (64), kept as `core_memory_gib` on `CLUSTER#<dp>` and through upgrades.
 * **Crashes and snapshots of Quark Clusters** (`keeper.go`). One replica (lease `META#keeper-leader`) looks at every
-  Cluster's core each 30 s. A `CRASHED` one goes back to its last snapshot and is resumed: at once, then after 1, 5 and
-  15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A running one is paused for a new snapshot (suspend, then resume: memory
-  kept, connections cut) once the last is `CLUSTER_SNAPSHOT_EVERY` (4h; 0: never) old or from before an upgrade. That
-  waits for a minute without work or input, for as long as it takes. With `CLUSTER_SNAPSHOT_FORCE_AFTER` (0: off) a
-  core that is never quiet is paused at work once its snapshot is that long overdue, or 30 min after an upgrade.
+  Cluster's core each 30 s. A `CRASHED` one goes back to its last snapshot and is resumed: at once, then after 1, 5
+  and 15 min when it crashes again, then hourly. While the pool is full it is tried each minute until there is room. A
+  running one is paused for a new snapshot (suspend, then resume: memory kept, connections cut) once the last is
+  `CLUSTER_SNAPSHOT_EVERY` (4h; 0: never) old or from before an upgrade. That waits for a minute without work or
+  input, or, once the snapshot is `CLUSTER_SNAPSHOT_FORCE_AFTER` (4h; 0: never) overdue, pauses it at work. Nobody's
+  request fails for it: every replica holds new ones first (up to 20 s, then a 503 with `X-Quark-Saving: 1`, which the
+  app sends again), and the pause waits for the core to answer the changes it already has, or is put off.
 * **Idle suspend** (`idle.go`, on unless `IDLE_TIMEOUT=0`). Substrate never suspends an actor by itself, so one replica
   at a time (lease `META#idle-leader` in the users table, renewed each tick) checks every `ready` workspace each
   `IDLE_CHECK_EVERY` (1m) and suspends a RUNNING actor (`DURABILITY_MODE_SYNCHRONOUS`) once its agents have been quiet
