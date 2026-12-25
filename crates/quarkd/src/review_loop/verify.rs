@@ -83,6 +83,7 @@ impl ReviewLoop {
     ) -> Result<Verified, String> {
         let drivers = self.drivers(&run.owner.pull_request, &run.head.sha).await?;
         if drivers.is_empty() {
+            self.ask_for_driver(&run.owner.pull_request).await;
             return Ok(Verified {
                 stage: stage(GateState::Skipped, "no verification driver in the repo"),
                 evidence: None,
@@ -104,6 +105,7 @@ impl ReviewLoop {
             done.push(v);
             self.keep_verifications(run, &done).await;
         }
+        self.keep_current(&run.owner.pull_request).await;
         let stage = outcome(&done);
         let gate = Gate {
             kind: GateKind::Verify,

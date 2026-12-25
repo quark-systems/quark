@@ -1,0 +1,134 @@
+#!/usr/bin/env node
+// fake-gh: a stand-in for GitHub behind the `gh` CLI (installed as `gh` on the
+// daemon's PATH by `quark-verify launch --harness fake --env QV_GH_LOG=...`),
+// so a journey can prove what Quark reads from and posts to a pull request
+// without an account or a repository anyone else sees.
+//
+// It serves one repository: the bare git repo $QV_GH_REPO, as github.com/acme/<its
+// name>. Branch heads, diffs and files come from git. Everything GitHub would
+// keep is the log $QV_GH_LOG, one JSON line each, folded on every call: a
+// journey opens a pull request by adding {"type":"pr","number":1,"title":...,
+// "head":...,"base":"main"}, and reads Quark's writes back from the same file.
+// It answers only what quarkd's forge asks (crates/quarkd/src/forge.rs), and
+// fails loudly on anything else.
+import { execFileSync } from "node:child_process";
+import { appendFileSync, readFileSync } from "node:fs";
+import { basename } from "node:path";
+
+const args = process.argv.slice(2);
+const { QV_GH_LOG: log, QV_GH_REPO: repo } = process.env;
+const fail = (m) => { process.stderr.write(m + "\n"); process.exit(1); };
+if (!log || !repo) fail("fake-gh: QV_GH_LOG and QV_GH_REPO are not set");
+const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 1 << 28 });
+const slug = `acme/${basename(repo, ".git")}`;
+const events = readFileSync(log, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+const of = (type, n) => events.filter((e) => e.type === type && (n == null || e.number === n));
+const now = new Date().toISOString();
+const record = (e) => { const full = { id: events.length + 1, at: now, ...e }; appendFileSync(log, JSON.stringify(full) + "\n"); return full; };
+const out = (v) => process.stdout.write(typeof v === "string" ? v : JSON.stringify(v));
+
+const flag = (name) => { const i = args.indexOf(name); return i < 0 ? undefined : args[i + 1]; };
+const print = (v) => {
+  const jq = flag("--jq");
+  out(jq ? execFileSync("jq", ["-r", jq], { input: JSON.stringify(v), encoding: "utf8" }) : v);
+};
+
+function pull(url) {
+  const n = Number(url.split("/").pop());
+  const pr = of("pr", n)[0];
+  if (!pr || !url.includes(`github.com/${slug}/pull/`)) fail(`GraphQL: Could not resolve to a PullRequest with the number of ${n}.`);
+  let sha = null;
+  try { sha = git("rev-parse", `refs/heads/${pr.head}`).trim(); } catch { fail(`fake-gh: no branch ${pr.head}`); }
+  return { ...pr, sha, url: `https://github.com/${slug}/pull/${n}`, draft: of("draft", n).at(-1)?.draft ?? false };
+}
+
+const user = { login: "quark-verify" };
+const statuses = (sha) => {
+  const last = new Map();
+  for (const s of of("status")) if (s.sha === sha) last.set(s.context, s);
+  return [...last.values()].map((s) => ({ __typename: "StatusContext", context: s.context, state: s.state.toUpperCase(), targetUrl: null }));
+};
+
+function view(url) {
+  const pr = pull(url);
+  const reviews = of("review", pr.number).map((r) => ({
+    id: `R_${r.id}`, author: user, body: r.body, submittedAt: r.at, commit: { oid: r.commit_id ?? pr.sha },
+    state: of("dismiss", pr.number).some((d) => d.review === r.id) ? "DISMISSED" : r.event === "REQUEST_CHANGES" ? "CHANGES_REQUESTED" : "COMMENTED",
+  }));
+  return {
+    number: pr.number, title: pr.title, body: "", state: "OPEN", isDraft: pr.draft, author: user,
+    headRefName: pr.head, baseRefName: pr.base, headRefOid: pr.sha, mergeable: "MERGEABLE", reviewDecision: "",
+    additions: 1, deletions: 0, changedFiles: 1, createdAt: pr.at ?? now, updatedAt: now, mergedAt: null, closedAt: null,
+    statusCheckRollup: statuses(pr.sha), reviews,
+  };
+}
+
+function rest(method, path) {
+  const [route, query = ""] = path.split("?");
+  const parts = route.split("/").map(decodeURIComponent);
+  if (parts.slice(0, 3).join("/") !== `repos/${slug}`) fail(`gh: Not Found (HTTP 404) ${path}`);
+  const [kind, id, what, sub, action] = parts.slice(3);
+  const n = Number(id);
+  const html = (anchor) => `https://github.com/${slug}/pull/${n}#${anchor}`;
+  const body = method === "GET" ? null : JSON.parse(readFileSync(0, "utf8"));
+  const key = `${method} ${kind}${what ? `/${what}` : ""}${action ? `/${action}` : ""}`;
+  switch (key) {
+    case "GET pulls": {
+      const head = decodeURIComponent(new URLSearchParams(query).get("head") ?? "").split(":").pop();
+      return of("pr").filter((p) => !head || p.head === head).map((p) => ({ html_url: `https://github.com/${slug}/pull/${p.number}` }));
+    }
+    case "GET issues/comments":
+      return of("comment", n).map((c) => ({ id: c.id, node_id: `C_${c.id}`, user, body: c.body, created_at: c.at, updated_at: c.at, html_url: html(`issuecomment-${c.id}`) }));
+    case "GET pulls/comments":
+      return of("review", n).flatMap((r) => (r.comments ?? []).map((c, i) => ({
+        id: r.id * 1000 + i, node_id: `I_${r.id}_${i}`, user, body: c.body, path: c.path, line: c.line, side: c.side ?? "RIGHT", commit_id: r.commit_id,
+        pull_request_review_id: r.id, created_at: r.at, updated_at: r.at, html_url: html(`discussion_r${r.id * 1000 + i}`),
+      })));
+    case "GET pulls/reviews":
+      return of("review", n).map((r) => ({ id: r.id, node_id: `R_${r.id}` }));
+    case "POST issues/comments": {
+      const c = record({ type: "comment", number: n, body: body.body });
+      return { id: c.id, html_url: html(`issuecomment-${c.id}`) };
+    }
+    case "POST pulls/reviews": {
+      // As GitHub answers an author who asks for changes on their own change.
+      if (body.event === "REQUEST_CHANGES") fail("gh: Review Can not request changes on your own pull request (HTTP 422)");
+      const r = record({ type: "review", number: n, ...body });
+      return { id: r.id, html_url: html(`pullrequestreview-${r.id}`) };
+    }
+    case "PUT pulls/reviews/dismissals":
+      record({ type: "dismiss", number: n, review: Number(sub) });
+      return { id: Number(sub) };
+    case `POST statuses`:
+      return record({ type: "status", sha: id, context: body.context, state: body.state, description: body.description });
+    default:
+  }
+  if (method === "GET" && kind === "contents") {
+    const ref = new URLSearchParams(query).get("ref") ?? "main";
+    const dir = parts.slice(4).join("/");
+    let tree;
+    try { tree = git("ls-tree", `${ref}:${dir}`); } catch { fail("gh: Not Found (HTTP 404)"); }
+    return tree.split("\n").filter(Boolean).map((l) => ({ name: l.split("\t")[1], type: l.split(" ")[1] === "tree" ? "dir" : "file" }));
+  }
+  return fail(`fake-gh: ${method} ${path} is not served`);
+}
+
+const [cmd, sub, target] = args;
+if (cmd === "pr" && sub === "view") {
+  const v = view(target);
+  const wanted = (flag("--json") ?? "").split(",");
+  out(Object.fromEntries(wanted.map((f) => [f, v[f]])));
+} else if (cmd === "pr" && sub === "diff") {
+  const pr = pull(target);
+  out(git("diff", `${pr.base}...${pr.sha}`));
+} else if (cmd === "pr" && sub === "ready") {
+  record({ type: "draft", number: pull(target).number, draft: args.includes("--undo") });
+} else if (cmd === "repo" && sub === "view") {
+  print({ defaultBranchRef: { name: "main" } });
+} else if (cmd === "api") {
+  const taken = new Set(["--hostname", "-X", "--input", "--jq", "-H"]);
+  const path = args.slice(1).find((a, i) => !a.startsWith("-") && !taken.has(args[i]));
+  print(rest(flag("-X") ?? "GET", path));
+} else {
+  fail(`fake-gh: ${args.join(" ")} is not served`);
+}

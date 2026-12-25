@@ -68,7 +68,7 @@ Each call is recorded as `coordinator.tool` before it runs and `coordinator.tool
 
 | Tool | Does |
 |---|---|
-| `start_task` | start a task with a title and self-contained instructions, and the dispatch rule it fits when known (used only when no classifier is configured; a classifier always decides); dispatch picks the agent (an `agent` is refused, since naming one skipped the rules) |
+| `start_task` | start a task with a title and self-contained instructions, and the dispatch rule it fits when known (used only when no classifier is configured; a classifier always decides); dispatch picks the agent (an `agent` is refused, since naming one skipped the rules); `skill` gives the worker one of the [skills Quark ships](verify.md#getting-a-driver) |
 | `steer`, `answer` | message a worker; answer its question by key (a `screen-…` question is a prompt on its screen, answered by choice number) |
 | `choose_profile` | pick the agent when dispatch escalated |
 | `relaunch`, `cancel` | replace a worker in the same worktree; stop a task (its worktree and unlanded work are kept) |

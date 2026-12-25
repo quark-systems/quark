@@ -1,6 +1,6 @@
 //! The review loop: a round on each new head of a task's pull request.
 //!
-//! Every [`INTERVAL`] it looks for open pull requests whose task is in review
+//! Every [`INTERVAL`] (`QUARK_REVIEW_LOOP_SECS` changes it) it looks for open pull requests whose task is in review
 //! and whose head has no verdict yet, in the repos whose Project turned the
 //! loop on (`verification.loop` in `project.yaml`, see [`crate::gates`]). A
 //! round:
@@ -19,6 +19,7 @@
 //! times.
 
 mod claim;
+mod drivers;
 mod escalate;
 mod patch;
 pub mod report;
@@ -49,6 +50,15 @@ pub const INTERVAL: Duration = Duration::from_secs(30);
 /// Rounds that run at once, over all Projects: each may build and test a repo.
 const AT_ONCE: usize = 2;
 
+/// [`INTERVAL`], or `QUARK_REVIEW_LOOP_SECS` when set.
+fn interval() -> Duration {
+    std::env::var("QUARK_REVIEW_LOOP_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .filter(|&s| s > 0)
+        .map_or(INTERVAL, Duration::from_secs)
+}
+
 pub struct ReviewLoop {
     store: Arc<Store>,
     engine: Arc<dyn EngineAdapter>,
@@ -59,6 +69,8 @@ pub struct ReviewLoop {
     claims: claim::Claims,
     /// Reads the files a verifier shows.
     files: WorkerFiles,
+    /// Asks coordinators for verification drivers.
+    triggers: Option<Arc<quark_triggers::Engine>>,
     /// How often a running review is looked at, and how long it may take.
     review_every: Duration,
     review_for: Duration,
@@ -78,7 +90,8 @@ impl ReviewLoop {
             slots: Arc::new(Semaphore::new(AT_ONCE)),
             claims: claim::Claims::default(),
             files: WorkerFiles::default(),
-            review_every: review::EVERY,
+            triggers: None,
+            review_every: review::EVERY.min(interval()),
             review_for: review::AT_MOST,
         })
     }
@@ -98,6 +111,15 @@ impl ReviewLoop {
         Arc::new(Self { files, ..me })
     }
 
+    /// Ask coordinators for verification drivers through `triggers`.
+    pub fn with_triggers(
+        self: Arc<Self>,
+        triggers: Option<Arc<quark_triggers::Engine>>,
+    ) -> Arc<Self> {
+        let me = Arc::into_inner(self).expect("set up before it is shared");
+        Arc::new(Self { triggers, ..me })
+    }
+
     /// Look at a running review every `every`, and give up on it after
     /// `at_most`.
     pub fn with_review_times(self: Arc<Self>, every: Duration, at_most: Duration) -> Arc<Self> {
@@ -115,7 +137,7 @@ impl ReviewLoop {
             tracing::error!(error = %e, "rounds left running were not dropped");
         }
         let mut rounds = tokio::task::JoinSet::new();
-        let mut ticker = tokio::time::interval(INTERVAL);
+        let mut ticker = tokio::time::interval(interval());
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             ticker.tick().await;
@@ -163,6 +185,7 @@ impl ReviewLoop {
         self.release_drafts().await;
         self.close_settled().await;
         self.settle_disputes().await;
+        self.end_upkeep().await;
     }
 
     async fn db<T: Send + 'static>(
@@ -613,7 +636,11 @@ pub async fn settings_for(store: &Arc<Store>, pr: &PullRequest) -> ReviewLoopSet
 /// What `pr`'s Project declares for the loop, or `None` when its
 /// `project.yaml` cannot be read.
 async fn rules_for(store: &Arc<Store>, pr: &PullRequest) -> Option<LoopRules> {
-    let (store, project) = (store.clone(), pr.project_id.clone());
+    rules_of(store, &pr.project_id).await
+}
+
+async fn rules_of(store: &Arc<Store>, project: &str) -> Option<LoopRules> {
+    let (store, project) = (store.clone(), project.to_string());
     tokio::task::spawn_blocking(move || {
         let bare = store.get_project(&project).ok()?.project_repo_path?;
         match rules(Path::new(&bare)) {

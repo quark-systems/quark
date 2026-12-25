@@ -122,6 +122,9 @@ pub enum ToolCall {
         /// task starts and closes it when its work lands.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         issue: Option<String>,
+        /// A skill Quark ships that the worker follows.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        skill: Option<String>,
     },
     /// Send a running worker a message.
     Steer {
@@ -1061,7 +1064,8 @@ pub fn catalog() -> Vec<ToolSpec> {
                     "rule": rule_schema(),
                     "agent": agent_schema(),
                     "user_named": {"type": "boolean", "description": "The user named `agent` for this task. Required with `agent`."},
-                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself.")
+                    "issue": text("The issue this task does, by its id (`quark-e1c`). Quark claims it when the task starts, closes it when the task's work lands, and opens it again if the task is cancelled; do not update or close it yourself."),
+                    "skill": {"type": "string", "enum": ["create-verification", "maintain-verification"], "description": "A skill of Quark's that the worker follows. `create-verification` writes a repo's verification driver, which launches its app and uses it; `maintain-verification` checks an existing one and fixes it. The brief then only says which app or surface it is for."}
                 }),
                 &["title", "brief"],
             ),
@@ -1547,7 +1551,8 @@ mod tests {
     fn every_listed_tool_parses_and_round_trips() {
         let args = |name: &str| match name {
             "start_task" => {
-                json!({"title": "t", "brief": "b", "rule": "rule_1", "issue": "quark-e1c"})
+                json!({"title": "t", "brief": "b", "rule": "rule_1", "issue": "quark-e1c",
+                       "skill": "create-verification"})
             }
             "steer" => json!({"task": "t1", "text": "x"}),
             "answer" => json!({"task": "t1", "key": "k", "answer": "a"}),

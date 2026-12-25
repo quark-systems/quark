@@ -44,6 +44,9 @@ page lists every merged pull request.
 - Once a change passes its review, the review loop has an agent launch the app and use what the change touches, as a
   person would. A feature that does not work fails the round, and its screenshots and logs show under Evidence. The
   repository says how to launch and use its app in a `.agents/skills/verify-*` skill; without one the step is skipped.
+- Quark gives a repository that skill when it has none: the coordinator starts a task that writes it, for a web, desktop
+  or mobile app, a command line, a service, Kubernetes, or a data or ML pipeline. A weekly check keeps it current, which
+  you can change or remove under Automation.
 - Coordinators are asked to link issues when one team waits on another: an issue that names another team's open issue,
   or a status report that names a team, says what is not linked yet and how to link it. A team can now read the other
   teams' issues to find the one it waits for, and `group` shows each team's links (quark#614).

@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use quark_systems::{
-    Evidence, GateState, PullRequest, ReviewRound, ReviewSettings, RoundStage, RoundStageKind,
-    RoundState,
+    Evidence, GateKind, GateState, PullRequest, ReviewRound, ReviewSettings, RoundStage,
+    RoundStageKind, RoundState,
 };
 use quark_verify::health::{REVIEW_STATUS, VERIFY_STATUS};
 
@@ -171,7 +171,13 @@ pub fn comment(
             ));
         }
     }
-    if round.verifications.iter().any(|v| !v.features.is_empty()) {
+    let kept = evidence
+        .iter()
+        .flat_map(|e| &e.gates)
+        .filter(|g| g.kind == GateKind::Verify)
+        .flat_map(|g| &g.cases)
+        .any(|c| !c.artifacts.is_empty());
+    if kept {
         out.push_str("\nThe screenshots and logs are on this pull request's page in Quark.\n");
     }
     for (file, path) in logs.iter().take(LOGS) {

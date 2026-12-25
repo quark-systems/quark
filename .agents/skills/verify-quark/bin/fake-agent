@@ -64,6 +64,10 @@ hooks=.claude/settings.local.json
 status_file=${QUARK_STATUS_FILE:-}
 
 hook() { # UserPromptSubmit | Stop | SessionEnd
+  # A worker's hooks come on its command line and post to quarkd.
+  if [ -n "${QUARK_HOOK_URL:-}" ]; then
+    curl -fsS -m 5 -X POST -d '' "$QUARK_HOOK_URL/$1" </dev/null >/dev/null 2>&1
+  fi
   [ -f "$hooks" ] && command -v jq >/dev/null || return 0
   jq -r --arg e "$1" '.hooks[$e][]?.hooks[]?.command // empty' "$hooks" 2>/dev/null |
     while IFS= read -r c; do bash -c "$c" </dev/null >/dev/null 2>&1; done

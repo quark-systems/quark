@@ -207,6 +207,7 @@ async fn unknown_tasks_and_unserved_operations_are_refused() {
         repo: None,
         agent: None,
         rule: None,
+        skill: None,
     };
     assert!(engine.start_task(&ws, &task).await.is_err());
     assert!(engine
@@ -320,6 +321,7 @@ async fn starts_tasks_through_native_dispatch() {
         repo: None,
         agent: None,
         rule: None,
+        skill: None,
     };
     let s = engine.start_task(&ws, &fix).await.unwrap();
     assert_eq!(s.task_id, "fix-the-parser");
@@ -359,6 +361,14 @@ async fn starts_tasks_through_native_dispatch() {
     assert_eq!(queued.state, TaskState::Queued);
     assert_eq!(queued.title, "Fix the parser");
 
+    // Only a skill Quark ships.
+    let unknown = NewTask {
+        skill: Some("fly".into()),
+        ..fix.clone()
+    };
+    let refused = engine.start_task(&ws, &unknown).await.unwrap_err();
+    assert!(refused.to_string().contains("create-verification"));
+
     // A pool with no accounts escalates; the coordinator's pick goes on.
     let pooled = NewTask {
         title: "Write docs".into(),
@@ -371,6 +381,7 @@ async fn starts_tasks_through_native_dispatch() {
             pool: Some("team".into()),
         }),
         rule: None,
+        skill: None,
     };
     let s3 = engine.start_task(&ws, &pooled).await.unwrap();
     assert!(

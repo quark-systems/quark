@@ -893,3 +893,61 @@ async fn declared_drivers_run_one_after_the_other_and_a_broken_one_blames_nobody
     assert_eq!(h.statuses().last().unwrap().1, StatusState::Error);
     assert!(h.told().is_empty());
 }
+
+#[tokio::test]
+async fn a_repo_gets_its_driver_asked_for_once_and_checked_every_week() {
+    let mut h = harness(ON).await;
+    let log =
+        Arc::new(quark_eventlog::SqliteEventLog::open(h.dir.path().join("events.db")).unwrap());
+    let triggers = quarkd::native_triggers::Triggers::open(
+        h.store.clone(),
+        log,
+        h.engine.clone(),
+        &h.dir.path().join("channels"),
+    )
+    .await
+    .unwrap()
+    .engine();
+    h.rounds = ReviewLoop::new(h.store.clone(), h.engine.clone(), h.forge.clone())
+        .with_review_times(Duration::from_millis(1), Duration::from_millis(50))
+        .with_triggers(Some(triggers.clone()));
+    let project = quark_core::ProjectId::from(h.project_id.as_str());
+
+    // No driver: the step is skipped and the coordinator told, once.
+    for (sha, y) in [("aaa1111", "+y"), ("bbb2222", "+z")] {
+        h.push(sha, &DIFF.replace("+y", y)).await;
+        h.result(GateState::Passed);
+        h.engine.set_review(vec![found(vec![])]);
+        h.rounds.pass().await;
+    }
+    assert_eq!(h.pr().rounds.len(), 2);
+    assert_eq!(h.pr().rounds[1].state, RoundState::Passed);
+    let notes = triggers.inbox(&project).await;
+    assert_eq!(notes.len(), 1);
+    assert!(notes[0].body.contains("quark-systems/quark has no"));
+    assert!(notes[0].body.contains("`create-verification`"));
+    assert!(triggers.rules(&project).await.is_empty());
+
+    // Once it has one, a rule asks for a check every week.
+    h.forge.set_directories(".agents/skills", &["verify-app"]);
+    h.push("ccc3333", &DIFF.replace("+y", "+w")).await;
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![]), verified(vec![])]);
+    h.rounds.pass().await;
+    let rules = triggers.rules(&project).await;
+    assert_eq!(rules.len(), 1);
+    assert_eq!(
+        rules[0].rule.id.as_str(),
+        "verification-driver.quark-systems.quark"
+    );
+
+    // It is made once; turning the step off ends it.
+    h.rounds.pass().await;
+    assert_eq!(triggers.rules(&project).await.len(), 1);
+    declare(
+        h.dir.path(),
+        "verification: { loop: { enabled: true, verify: { enabled: false } } }\n",
+    );
+    h.rounds.pass().await;
+    assert!(triggers.rules(&project).await.is_empty());
+}

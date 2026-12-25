@@ -121,6 +121,7 @@ pub(super) const MIGRATIONS: &[Migration] = &[
     migration!("0073_round_reviews", additive),
     migration!("0074_accepted_rounds", additive),
     migration!("0075_round_verifications", additive),
+    migration!("0076_verification_driver_asks", additive),
 ];
 
 /// The schema version a fully migrated database has.

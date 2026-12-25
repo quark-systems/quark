@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+# journey-review-loop: the review loop end to end (features/review-loop.md).
+# One run of quarkd --engine native with the fake harness and a fake GitHub
+# (bin/fake-gh). The loop is turned on in the app's Settings. A worker's pull
+# request then goes through four rounds: its check fails, the reviewer blocks
+# it, the verifier finds a feature broken, and it passes. The agents are no
+# LLMs: the journey pushes what a worker would and gives the reviewer's and
+# verifier's answers through their own status files.
+#
+#   quark-verify journey review-loop [--keep] [-- <launch args>]
+#
+# Every check prints one line, PASS, FAIL or SKIP. The summary lands in
+# $QUARK_VERIFY_HOME/journeys/ and the evidence in the run's
+# evidence/review-loop/. Exits 1 when any check fails. Needs tmux 3.2+, jq,
+# git, curl and node. Takes about three minutes; the loop
+# looks for pushes every 2 seconds instead of 30.
+set -uo pipefail
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+Q=${QV_HELPER:-$here/quark-verify}
+base=${QUARK_VERIFY_HOME:-${XDG_CACHE_HOME:-$HOME/.cache}/quark-verify}
+
+keep=0 launch_args=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --keep) keep=1; shift ;;
+    --) shift; launch_args=("$@"); break ;;
+    *) echo "journey-review-loop: unknown argument $1" >&2; exit 2 ;;
+  esac
+done
+
+stamp=$(date -u +%Y%m%dT%H%M%SZ)
+mkdir -p "$base/journeys"
+summary=$base/journeys/review-loop-$stamp.txt
+fails=0 ev=""
+say() {
+  echo "$*"; echo "$*" >>"$summary"
+  [ -z "$ev" ] || echo "$*" >>"$ev/result.txt"
+}
+pass() { say "PASS $*"; }
+fail() { say "FAIL $*"; fails=$((fails + 1)); }
+finish() {
+  echo
+  echo "summary: $(grep -c '^PASS' "$summary") passed, $(grep -c '^FAIL' "$summary") failed ($summary)"
+  [ "$fails" -eq 0 ]
+  exit
+}
+check() { # what cmd... ; one line for the command's result
+  local what=$1; shift
+  if "$@" >/dev/null 2>&1; then pass "$what"; else fail "$what"; fi
+}
+for t in tmux jq git curl node; do
+  command -v "$t" >/dev/null || { say "SKIP everything: $t is not installed"; finish; }
+done
+
+api() { "$Q" api "$@" 2>/dev/null; }
+browser() { "$Q" browser "$@" >/dev/null 2>&1; }
+shot() { "$Q" browser screenshot --path "review-loop/$1.png" >/dev/null 2>&1 || true; }
+wait_for() { # secs cmd... ; true once cmd succeeds
+  local deadline=$((SECONDS + $1)); shift
+  until "$@"; do [ $SECONDS -lt "$deadline" ] || return 1; sleep 1; done
+}
+
+run_id=$stamp-review
+export QUARK_VERIFY_RUN=$run_id
+fixture=$base/$run_id-fixture
+gh_log=$fixture/github.jsonl
+mkdir -p "$fixture"
+: >"$gh_log"
+echo "== review-loop (run $run_id)"
+if ! "$Q" launch --run "$run_id" --engine native --harness fake \
+  --env QUARK_REVIEW_LOOP_SECS=2 --env "QV_GH_LOG=$gh_log" --env "QV_GH_REPO=$fixture/shop.git" ${launch_args[@]+"${launch_args[@]}"} \
+  >/dev/null 2>"$base/journeys/launch-$run_id.log"; then
+  fail "launch failed (log $base/journeys/launch-$run_id.log)"
+  finish
+fi
+# shellcheck disable=SC2329 # run by the EXIT trap
+cleanup() {
+  [ "$keep" = 1 ] && return
+  "$Q" cleanup >/dev/null 2>&1 || true
+  rm -rf "$fixture"
+}
+trap cleanup EXIT
+eval "$("$Q" env)"
+ev=$QV_EVIDENCE/review-loop; mkdir -p "$ev"
+say "---- review-loop: run $run_id, build $QV_COMMIT, engine $QV_ENGINE, harness $QV_HARNESS, GitHub faked"
+
+# --- A repo with a check and a verification driver ---------------------------
+
+commit() { # dir message
+  git -C "$1" add -A
+  git -C "$1" -c user.name=quark-verify -c user.email=verify@quark.invalid commit -q -m "$2"
+}
+git init -q --bare -b main "$fixture/shop.git"
+git -C "$fixture" clone -q shop.git work 2>/dev/null
+mkdir -p "$fixture/work/.agents/skills/verify-shop/features"
+echo "# Shop" >"$fixture/work/README.md"
+printf -- '---\nname: verify-shop\ndescription: Launch the shop and use it.\n---\n' >"$fixture/work/.agents/skills/verify-shop/SKILL.md"
+echo "# Features" >"$fixture/work/.agents/skills/verify-shop/features/README.md"
+commit "$fixture/work" "Shop"
+git -C "$fixture/work" push -q origin main 2>/dev/null
+
+project=$(api POST /v1/projects "$(jq -nc --arg r "$fixture/shop.git" \
+  '{name: "Shop", goal: "Sell things", repos: [{url: $r}],
+    agent_config: {harness: "claude-code", effort: "low"}, delivery: "gated"}')" | jq -r '.id // empty')
+ready() { api GET "/v1/projects/$project" | jq -e '.status == "ready"' >/dev/null; }
+if [ -z "$project" ] || ! wait_for 120 ready; then
+  fail "project: did not provision ($(api GET "/v1/projects/$project" | jq -r '.status_detail // "no id"' | tail -1))"
+  finish
+fi
+ws=$(api GET "/v1/projects/$project" | jq -r '.workspace_path')
+bare=$(api GET "/v1/projects/$project" | jq -r '.project_repo_path')
+pass "project: ready from the local repo"
+
+# The check and the workers' agent, declared in the Project repo as a person would.
+git clone -q "$bare" "$fixture/project" 2>/dev/null
+node - "$fixture/project/project.yaml" <<'JS'
+const { readFileSync, writeFileSync } = require("node:fs");
+const p = process.argv[2];
+const text = readFileSync(p, "utf8");
+const lines = text.split("\n");
+const at = lines.findIndex((l) => /^\s*-\s*name:\s*"?shop"?\s*$/.test(l));
+if (at < 0) { console.error(text); process.exit(1); }
+const pad = " ".repeat(lines[at].indexOf("name:"));
+lines.splice(at + 1, 0, `${pad}verification:`, `${pad}  checks:`, `${pad}    - { name: "test", run: "test ! -e broken" }`);
+writeFileSync(p, lines.join("\n"));
+JS
+commit "$fixture/project" "Declare a check"
+check "project: a check is declared in project.yaml" git -C "$fixture/project" push -q origin HEAD:main
+
+# --- Turning it on, in Settings ----------------------------------------------
+
+settings() { api GET "/v1/projects/$project/settings" | jq -c '.verification.review_loop'; }
+check "settings: the loop is off until someone turns it on" jq -e '.enabled == false' <(settings)
+browser open "#/p/$project/settings"
+browser click --role link --name Merging --exact
+browser wait --testid review-loop-enabled --timeout 15000
+browser click --role switch --name "Run a round on each push"
+on() { settings | jq -e '.enabled and .review.enabled and .verify.enabled and .max_rounds == 3' >/dev/null; }
+if wait_for 20 on; then pass "app: the switch in Settings turned it on"; else fail "app: the switch did not turn it on ($(settings))"; fi
+shot 01-settings
+
+# --- A worker with a pull request --------------------------------------------
+
+mcp=$(jq -r '.mcpServers["quark-coordinator"].url // empty' "$ws/.mcp.json" 2>/dev/null)
+tool() { # name arguments
+  curl -s -X POST -H 'content-type: application/json' "$mcp" \
+    -d "$(jq -nc --arg n "$1" --argjson a "$2" '{jsonrpc: "2.0", id: 1, method: "tools/call", params: {name: $n, arguments: $a}}')" |
+    jq -r '.result.content[0].text // (.error | tostring)'
+}
+agent='{"harness": "claude-code", "effort": "low"}'
+# The reviewer and the verifier come from the Project's dispatch rules.
+api GET "/v1/projects/$project/dispatch-rules" >"$ev/dispatch-rules.json"
+title="Add a search page"
+say "     start_task: $(tool start_task "$(jq -nc --arg t "$title" --argjson a "$agent" \
+  '{title: $t, brief: "Add a page that finds things by name.", agent: $a, user_named: true}')")"
+task() { api GET "/v1/projects/$project/tasks" | jq -c --arg t "$title" '.[] | select(.title == $t)'; }
+running() { task | jq -e '.state == "running"' >/dev/null; }
+wait_for 60 running || { fail "worker: not running ($(task))"; finish; }
+task_id=$(task | jq -r .id)
+branch=$(task | jq -r .branch)
+tree=$(find "$base/$run_id/instance/treehouse" -maxdepth 6 -name .git 2>/dev/null | while read -r g; do
+  d=$(dirname "$g"); [ "$(git -C "$d" branch --show-current 2>/dev/null)" = "$branch" ] && echo "$d"; done | head -1)
+[ -n "$tree" ] || { fail "worker: no worktree on $branch"; finish; }
+push() { # message
+  commit "$tree" "$1"; git -C "$tree" push -q origin "HEAD:$branch" 2>/dev/null
+}
+steer() { api POST "/v1/tasks/$task_id/messages" "$(jq -nc --arg t "$1" '{text: $t}')" >/dev/null; }
+
+echo "search" >"$tree/search.txt"; touch "$tree/broken"
+push "Add a search page"
+url=https://github.com/acme/shop/pull/1
+jq -nc --arg h "$branch" --arg t "$title" '{type: "pr", number: 1, title: $t, head: $h, base: "main"}' >>"$gh_log"
+steer "QV-STATUS done: $url"
+
+pr() { api GET /v1/pull-requests | jq -r '.[0].id // empty'; }
+has_pr() { [ -n "$(pr)" ]; }
+wait_for 60 has_pr || { fail "worker: its pull request was not recorded"; finish; }
+pr_id=$(pr)
+pass "worker: its pull request is recorded"
+
+round() { api GET "/v1/pull-requests/$pr_id" | jq -c --argjson n "$1" '.rounds[] | select(.number == $n)'; }
+round_is() { round "$1" | jq -e --arg s "$2" '.state == $s' >/dev/null; }
+posted() { jq -sc "$1" "$gh_log"; } # filter over GitHub's log
+# Answers the review task at `$2` (a jq path in the round) of round `$1` with
+# `$3`, one line of JSON: the fake agent puts it in its status file.
+respond() {
+  local id=""
+  asked() { id=$(round "$1" | jq -r "$2 // empty"); [ -n "$id" ]; }
+  wait_for 90 asked "$1" "$2" || { fail "round $1: no agent was asked for $2 ($(round "$1"))"; return 1; }
+  api POST "/v1/tasks/$id/messages" "$(jq -nc --arg t "QV-STATUS $3" '{text: $t}')" >/dev/null ||
+    fail "round $1: its agent could not be reached"
+}
+# What Quark posts comes in steps, the last ones after the round has its state.
+github() { # what filter [head]
+  shown() { posted . | jq -e --arg h "${2:-}" "$1" >/dev/null; }
+  if wait_for 15 shown "$2" "${3:-}"; then pass "github: $1"; else fail "github: $1"; fi
+}
+say "     round states are read back from /v1; GitHub's side from its log"
+
+# --- Round 1: the check fails ------------------------------------------------
+
+if wait_for 120 round_is 1 failed; then
+  pass "round 1: failed on the check ($(round 1 | jq -c '[.stages[] | {(.kind): .state}] | add'))"
+else
+  fail "round 1: not failed ($(round 1))"
+fi
+check "round 1: no agent was spent on it" jq -e '.review == null and (.verifications | length) == 0' <(round 1)
+github "the pull request became a draft" 'any(.[]; .type == "draft" and .draft)'
+github "quark/verify failed on the commit" 'any(.[]; .type == "status" and .context == "quark/verify" and .state == "failure")'
+github "a report names the check" 'any(.[]; .type == "comment" and (.body | contains("test")))'
+told() { api GET "/v1/tasks/$task_id/messages" | jq -e --arg w "$1" 'any(.[]; .text | contains($w))' >/dev/null; }
+if wait_for 20 told "ound 1"; then pass "worker: told what failed"; else fail "worker: not told of round 1"; fi
+
+# --- Round 2: the reviewer blocks it -----------------------------------------
+
+rm "$tree/broken"; push "Fix the check"; steer "QV-STATUS done: $url"
+respond 2 .review.task_id '{"tool":"review","summary":"Search ignores case only in part.","findings":[{"severity":"blocking","path":"search.txt","line":1,"message":"An empty query is not handled."}]}'
+if wait_for 120 round_is 2 failed; then pass "round 2: failed on the reviewer's blocking finding"; else fail "round 2: not failed ($(round 2))"; fi
+github "the review is posted with its finding on the line" 'any(.[]; .type == "review" and any(.comments[]?; .path == "search.txt" and (.body | contains("empty query"))))'
+github "quark/review failed on the commit" 'any(.[]; .type == "status" and .context == "quark/review" and .state == "failure")'
+if wait_for 20 told "empty query"; then pass "worker: told the finding"; else fail "worker: not told the finding"; fi
+browser open "#/pr/$pr_id"; browser wait --testid pr-rounds --timeout 15000; shot 02-review-blocked
+
+# --- Round 3: a feature does not work ----------------------------------------
+
+echo "search, or everything when empty" >"$tree/search.txt"; push "Handle an empty query"; steer "QV-STATUS done: $url"
+respond 3 .review.task_id '{"tool":"review","summary":"Looks right.","findings":[]}'
+respond 3 '.verifications[0].task_id' '{"tool":"review","summary":"Search works, sorting does not.","findings":[],"features":[{"feature":"search","result":"passed","note":"Found by name.","evidence":[]},{"feature":"sort","result":"failed","note":"Sorting by price changes nothing.","evidence":[]}]}'
+if wait_for 120 round_is 3 failed; then pass "round 3: failed on the feature that does not work"; else fail "round 3: not failed ($(round 3))"; fi
+github "the report lists the features tried" 'any(.[]; .type == "comment" and (.body | contains("Sorting by price")))'
+if told "Sorting by price"; then fail "worker: told of the last failed round before a person decided"; else pass "worker: not told of the last failed round yet"; fi
+
+# --- After the third, a person decides ---------------------------------------
+
+decision() { api GET "/v1/decisions" | jq -c '[.[] | select(.project_id == "'"$project"'" and .state == "open")][0] // empty'; }
+decided() { [ -n "$(decision)" ]; }
+if wait_for 30 decided; then
+  pass "decision: three failed rounds asked a person: $(decision | jq -r '.question // .title')"
+  id=$(decision | jq -r .id)
+  browser open "#/inbox"; browser wait --testid decision-row --timeout 15000; shot 03-decision
+  api POST "/v1/decisions/$id:answer" '{"answer": "Keep fixing"}' >"$ev/answer.json"
+  if wait_for 20 told "Sorting by price"; then pass "decision: \"Keep fixing\" told the worker which feature"; else fail "decision: the worker was not told"; fi
+else
+  fail "decision: nobody was asked after three failed rounds"
+fi
+
+# --- Round 4: it passes ------------------------------------------------------
+
+echo "search and sort" >"$tree/search.txt"; push "Sort by price"; steer "QV-STATUS done: $url"
+respond 4 .review.task_id '{"tool":"review","summary":"Looks right.","findings":[{"severity":"suggestion","message":"A test for sorting would help."}]}'
+respond 4 '.verifications[0].task_id' '{"tool":"review","summary":"Both work.","findings":[],"features":[{"feature":"search","result":"passed","note":"","evidence":[]},{"feature":"sort","result":"passed","note":"","evidence":[]}]}'
+if wait_for 120 round_is 4 passed; then pass "round 4: passed"; else fail "round 4: not passed ($(round 4))"; fi
+github "the pull request is ready for review" '[.[] | select(.type == "draft")][-1].draft == false'
+head=$(git -C "$fixture/shop.git" rev-parse "refs/heads/$branch")
+github "both statuses are green on the head" '[.[] | select(.type == "status" and .sha == $h)] | group_by(.context) | map(.[-1].state) == ["success", "success"]' "$head"
+browser open "#/pr/$pr_id"; browser wait --testid round-verification --timeout 15000; shot 04-passed
+check "app: the board lists no reviewer or verifier" jq -e 'length == 1' <(api GET "/v1/projects/$project/tasks")
+
+# --- A rebase, and the weekly check ------------------------------------------
+
+rules() { api GET "/v1/projects/$project/automation" | jq -c '[.rules[].rule // .rules[] | .id]'; }
+check "automation: the driver has a weekly check" jq -e 'any(.[]; startswith("verification-driver."))' <(rules)
+
+echo "news" >"$fixture/work/NEWS.md"; commit "$fixture/work" "News"; git -C "$fixture/work" push -q origin main 2>/dev/null
+git -C "$tree" fetch -q origin
+git -C "$tree" -c user.name=quark-verify -c user.email=verify@quark.invalid rebase -q origin/main
+git -C "$tree" push -q --force origin "HEAD:$branch" 2>/dev/null
+steer "QV-STATUS done: $url"
+head=$(git -C "$fixture/shop.git" rev-parse "refs/heads/$branch")
+carried() { posted "any(.[]; .type == \"status\" and .sha == \"$head\" and .context == \"quark/verify\" and .state == \"success\")" | grep -q true; }
+if wait_for 90 carried; then pass "rebase: the verdict carried over to the rebased commit"; else fail "rebase: no verdict on the rebased commit"; fi
+
+# --- Evidence ----------------------------------------------------------------
+
+api GET "/v1/pull-requests/$pr_id" >"$ev/pull-request.json"
+cp "$gh_log" "$ev/github.jsonl"
+"$Q" events --since 0 --for 2 >"$ev/events.jsonl" 2>/dev/null
+finish

@@ -254,6 +254,10 @@ pub struct NewTask {
     /// Ignored when `agent` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rule: Option<String>,
+    /// A skill Quark ships ([`quark_supervisor::skills`]) that the worker
+    /// follows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill: Option<String>,
 }
 
 /// Where a task the engine was asked to start stands.

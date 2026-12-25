@@ -74,7 +74,7 @@ function Verification({ v, project }: { v: RoundVerification; project: string })
   return (
     <div className="flex min-w-0 flex-col gap-1" data-testid="round-verification">
       <span className="break-words text-dim">
-        {v.surface ? `${v.surface}: ` : ""}{v.summary != null ? "tried by " : "being tried by "}
+        {v.summary == null ? `Trying ${v.surface ?? "the app"}: ` : v.surface ? `${v.surface} tried by ` : "Tried by "}
         {v.task_id ? <a href={href({ name: "task", id: v.task_id })}>{agentName(v)}</a> : agentName(v)}
       </span>
       {features.length > 0 && (

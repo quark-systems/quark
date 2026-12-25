@@ -24,7 +24,7 @@ Answer these from the codebase, and ask the user only what you cannot observe:
 
 - **Surface:** what does a user actually touch? A web UI, a CLI or TUI, a desktop app, an API, a daemon, a library? A repo can have several; name every one, pick the primary, and say which the skill drives.
 - **Run:** how does the app start locally? Prefer the repo's own documented commands (package scripts, Makefile, README, CI workflow). Note ports, env vars, data directories, seed data, auth, and external tools it shells out to.
-- **Drive:** how can an agent interact with it programmatically? Existing harnesses first: Playwright or Cypress specs, test hooks the app already exposes, expect scripts, PTY or tmux helpers, curl-able endpoints, a debug port. Only then pick a generic recipe: a browser over CDP for web, Electron and webview apps; a tmux or PTY session for CLI and TUI; plain HTTP or WebSocket for services.
+- **Drive:** how can an agent interact with it programmatically? Existing harnesses first: Playwright or Cypress specs, test hooks the app already exposes, expect scripts, PTY or tmux helpers, curl-able endpoints, a debug port. Only then pick a generic recipe: a browser over CDP for web, Electron and webview apps; a tmux or PTY session for CLI and TUI; plain HTTP or WebSocket for services. [`references/surfaces/`](references/surfaces/README.md) has a recipe for each kind: web, desktop, mobile, CLI, service, Kubernetes, data pipeline, ML pipeline.
 - **Observe:** what evidence can be captured? Screenshots, accessibility snapshots, terminal transcripts, response bodies, event streams, logs, exit codes, database rows, files and git refs.
 - **Isolate:** can two instances run side by side (ports, data directories, profiles, sockets, servers they share)? If yes, the skill picks free ports and private directories per run. If not, say so: refusing to double-drive a shared instance beats corrupting the user's session.
 - **Gates:** what does the repo already verify? Read CI, the scripted end-to-end specs, and the Project's `verification` declaration (`checks`, `journeys`, holdout) if one exists. The feature map must say which of those already covers each feature.
@@ -54,6 +54,7 @@ The map is the repo's maintained verification source; a proof that drives one co
 
 The README index also carries a coverage table that feeds the journeys gate: one row per feature with its id, the scripted end-to-end tests that already cover it (spec file and test title), the modes it can be driven in (for example against a demo backend or the real one), and its prerequisites.
 A feature no scripted journey covers is marked `none`; those rows are the backlog for new journeys, and a new journey cites the feature id it covers so the two stay linked.
+When you hand over, list them as follow-ups, so that someone can file them.
 
 ## 4. Prove the generated skill before handing it over
 

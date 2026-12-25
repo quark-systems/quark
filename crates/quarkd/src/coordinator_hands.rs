@@ -1625,6 +1625,7 @@ impl Hands for EngineHands {
                 agent,
                 rule,
                 issue,
+                skill,
                 ..
             } => {
                 let task = NewTask {
@@ -1633,6 +1634,7 @@ impl Hands for EngineHands {
                     repo: repo.clone(),
                     agent: agent.as_ref().map(agent_config),
                     rule: rule.clone(),
+                    skill: skill.clone(),
                 };
                 if let Some(issue) = issue {
                     let (store, pid, i) =
@@ -3008,6 +3010,7 @@ mod tests {
             rule: None,
             user_named: false,
             issue: Some("qk-7".into()),
+            skill: None,
         };
         let out = hands.run(&p, &start).await.unwrap();
         assert!(
@@ -3084,6 +3087,7 @@ mod tests {
             rule: None,
             user_named: true,
             issue: None,
+            skill: None,
         };
         let out = hands.run(&p, &named).await.unwrap();
         assert_eq!(out, "Started stub-2 on claude fable.");
