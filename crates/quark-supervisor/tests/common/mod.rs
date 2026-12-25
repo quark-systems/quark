@@ -36,7 +36,10 @@ while IFS= read -r line; do
   printf '%s\n' "$clean" >> "$dir/received"
   case "$clean" in
     /exit) exit 0 ;;
-    crash*) exit 3 ;;
+    # Clear first: the brief a spawn types and the note a recovery types
+    # are echoed on the screen, and would otherwise make two exits on the
+    # same agent state show different screens.
+    crash*) printf '\033[2J\033[H'; echo "fake agent ready"; echo "crashing on: $clean"; exit 3 ;;
     ask*) echo "needs-decision [key=k1]: which way?" >> "$QUARK_STATUS_FILE" ;;
     block*) echo "blocked: waiting on a token" >> "$QUARK_STATUS_FILE" ;;
     resume*) echo "working: back at it" >> "$QUARK_STATUS_FILE" ;;
