@@ -107,6 +107,9 @@ impl OverviewModel {
     }
 
     fn apply(&mut self, e: &Event) {
+        if e.task.as_ref().is_some_and(|t| t.is_review()) {
+            return;
+        }
         let p = self
             .projects
             .entry(e.project.as_str().to_string())
@@ -227,6 +230,7 @@ impl TaskFold {
             WorkerMessage::Done { summary, .. } => summary,
             WorkerMessage::Learned { .. }
             | WorkerMessage::Artifact { .. }
+            | WorkerMessage::Review { .. }
             | WorkerMessage::Signal { .. } => return,
         };
         if !note.is_empty() {

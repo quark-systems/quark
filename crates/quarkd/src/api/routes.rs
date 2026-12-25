@@ -495,6 +495,9 @@ pub async fn list_tasks(
     Query(q): Query<TaskListQuery>,
 ) -> Result<Json<Vec<Task>>, ApiError> {
     let mut tasks = db(&state, move |s| s.list_tasks(&id)).await?;
+    // A round of the review loop names its review task; `GET /v1/tasks/{id}`
+    // has it.
+    tasks.retain(|t| t.kind != Some(quark_systems::TaskKind::Review));
     if !q.include_cleared {
         tasks.retain(|t| t.cleared_at.is_none());
     }
@@ -1128,7 +1131,7 @@ pub(super) const MAX_ANSWERED_BY_BYTES: usize = 128;
         (status = 200, body = Decision, description = "The answer is recorded"),
         (status = 400, body = ErrorBody),
         (status = 404, body = ErrorBody),
-        (status = 409, body = ErrorBody, description = "`already_answered`, or `workspace_missing`"),
+        (status = 409, body = ErrorBody, description = "`already_answered`, `stale_answer` (the pull request it is about has changed) or `workspace_missing`"),
         (status = 502, body = ErrorBody, description = "The engine refused or failed the call")
     )
 )]
@@ -1295,6 +1298,16 @@ pub(crate) async fn answer(
     } else if crate::store::is_imported_decision(&target.engine_id) {
         // A question that came in with a Project import (quark#614): what
         // asked it stayed behind, so only the coordinator hears the answer.
+        tell_coordinator = true;
+    } else if let Some(pr) = crate::store::escalated_pull_request(&target.engine_id) {
+        // The review loop's: the worker goes on, or the change is accepted.
+        crate::review_loop::ReviewLoop::new(
+            state.store.clone(),
+            state.engine.clone(),
+            state.forge.clone(),
+        )
+        .answer(pr, &input.answer, why.as_deref(), &answered_by)
+        .await?;
         tell_coordinator = true;
     } else if crate::store::is_daemon_decision(&target.engine_id) {
         // The daemon's own question about a rate limit: the answer

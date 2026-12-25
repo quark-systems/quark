@@ -23,6 +23,7 @@ export interface DockContext {
 
 type Lookup = {
   tasks: Record<string, { project_id: string; title: string }>;
+  reviewers?: Record<string, { project_id: string; title: string }>;
   pullRequests: Record<string, { project_id: string; title?: string | null; repo: string; number: number }>;
   decisions: Record<string, { project_id: string; question: string }>;
 };
@@ -31,7 +32,7 @@ type Lookup = {
 export function dockContext(route: Route, s: Lookup, fallbackProject: string | null): DockContext {
   const at = (projectId: string | undefined, about: string | null): DockContext =>
     projectId ? { projectId, pinned: true, about, link: about ? href(route) : null } : { projectId: fallbackProject, pinned: false, about: null, link: null };
-  if (route.name === "task") { const t = s.tasks[route.id]; return at(t?.project_id, t?.title ?? null); }
+  if (route.name === "task") { const t = s.tasks[route.id] ?? s.reviewers?.[route.id]; return at(t?.project_id, t?.title ?? null); }
   if (route.name === "pr" || (route.name === "pulls" && route.id)) { const p = s.pullRequests[route.id!]; return at(p?.project_id, p ? p.title ?? `${p.repo}#${p.number}` : null); }
   if ((route.name === "inbox" || route.name === "decisions") && route.id) { const d = s.decisions[route.id]; return at(d?.project_id, d?.question ?? null); }
   if ("project" in route && typeof route.project === "string") return at(route.project, null);
@@ -54,12 +55,13 @@ export const Dock = forwardRef<HTMLInputElement, { mod?: string }>(function Dock
   const route = useRoute();
   const projects = useStore((s) => s.projects);
   const tasks = useStore((s) => s.tasks);
+  const reviewers = useStore((s) => s.reviewers);
   const pullRequests = useStore((s) => s.pullRequests);
   const decisions = useStore((s) => s.decisions);
   const showHidden = useShowHidden();
   const sorted = useMemo(() => Object.values(projects).filter((p) => !p.archived_at && (!p.hidden || showHidden)).sort((a, b) => a.name.localeCompare(b.name)), [projects, showHidden]);
   const fallback = lastProject && projects[lastProject] ? lastProject : sorted[0]?.id ?? null;
-  const ctx = dockContext(route, { tasks, pullRequests, decisions }, fallback);
+  const ctx = dockContext(route, { tasks, reviewers, pullRequests, decisions }, fallback);
   const [picked, setPicked] = useState<string | null>(null);
   const projectId = ctx.pinned ? ctx.projectId : picked && projects[picked] ? picked : ctx.projectId;
   useEffect(() => { if (ctx.pinned) lastProject = ctx.projectId; }, [ctx.pinned, ctx.projectId]);

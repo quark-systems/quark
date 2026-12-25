@@ -6,7 +6,7 @@ import { enc, req } from "./client";
 export type TaskState =
   | "queued" | "running" | "needs_decision" | "blocked" | "paused"
   | "in_review" | "done" | "failed" | "cancelled" | "unknown";
-export type TaskKind = "ship" | "scout";
+export type TaskKind = "ship" | "scout" | "review";
 export interface Task {
   id: string; project_id: string; title: string; state: TaskState;
   kind?: TaskKind | null; state_note?: string | null; harness?: string | null;

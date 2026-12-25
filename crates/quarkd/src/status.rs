@@ -7,7 +7,8 @@ use std::collections::{HashMap, HashSet};
 
 use quark_systems::{
     AttentionItem, AttentionKind, ChecksState, Decision, DecisionState, Project, ProjectSummary,
-    PullRequest, PullRequestState, StatusView, Task, TaskState, Tone, ToneCounts, WorkerSummary,
+    PullRequest, PullRequestState, StatusView, Task, TaskKind, TaskState, Tone, ToneCounts,
+    WorkerSummary,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -19,7 +20,7 @@ pub const FAILED_SHOWN: Duration = Duration::days(3);
 /// [`FAILED_SHOWN`].
 /// Cleared workers never are.
 fn listed(t: &Task, now: OffsetDateTime) -> bool {
-    if t.cleared_at.is_some() {
+    if t.cleared_at.is_some() || t.kind == Some(TaskKind::Review) {
         return false;
     }
     match t.state {

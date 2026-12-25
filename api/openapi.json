@@ -2037,7 +2037,7 @@
             }
           },
           "409": {
-            "description": "`already_answered`, or `workspace_missing`",
+            "description": "`already_answered`, `stale_answer` (the pull request it is about has changed) or `workspace_missing`",
             "content": {
               "application/json": {
                 "schema": {
@@ -18611,6 +18611,14 @@
           }
         }
       },
+      "FindingSeverity": {
+        "type": "string",
+        "description": "How much a finding matters.",
+        "enum": [
+          "blocking",
+          "suggestion"
+        ]
+      },
       "FirstmateImportReport": {
         "type": "object",
         "description": "What an import did, or with `dry_run` would do.",
@@ -23176,6 +23184,9 @@
           "project_id": {
             "type": "string"
           },
+          "review_loop": {
+            "$ref": "#/components/schemas/ReviewLoopMetrics"
+          },
           "spend": {
             "$ref": "#/components/schemas/SpendMetrics",
             "description": "Tokens and their cost, from every worker and coordinator turn in\nthe window."
@@ -24619,6 +24630,74 @@
           "none"
         ]
       },
+      "ReviewFinding": {
+        "type": "object",
+        "description": "One thing a reviewer found.",
+        "required": [
+          "severity",
+          "message"
+        ],
+        "properties": {
+          "line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "message": {
+            "type": "string"
+          },
+          "path": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`null` for the change as a whole."
+          },
+          "severity": {
+            "$ref": "#/components/schemas/FindingSeverity"
+          }
+        }
+      },
+      "ReviewLoopMetrics": {
+        "type": "object",
+        "description": "How many rounds the review loop took, over the pull requests whose first\npassed round was in the window.",
+        "required": [
+          "pull_requests",
+          "first_time_green"
+        ],
+        "properties": {
+          "first_time_green": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Pull requests that passed their first round.",
+            "minimum": 0
+          },
+          "first_time_green_rate": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "`first_time_green` over `pull_requests`, 0 to 1."
+          },
+          "pull_requests": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "rounds_per_pull_request": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Mean rounds up to and with the first that passed."
+          }
+        }
+      },
       "ReviewLoopSettings": {
         "type": "object",
         "description": "How the review loop runs. Kept in the Project repo's `project.yaml` under\n`verification.loop`; a source's own `verification.loop` overrides it.",
@@ -24636,9 +24715,19 @@
             "type": "boolean",
             "description": "Off until someone turns it on: each round costs machine time."
           },
+          "max_rounds": {
+            "type": "integer",
+            "format": "int32",
+            "description": "Failed rounds in a row before a person decides, instead of the worker\ngetting the findings again; at least 1. With 1, every failed round is\ntheirs to decide.",
+            "minimum": 1
+          },
           "post_to_pr": {
             "type": "boolean",
             "description": "Post each round's report and commit status on the pull request."
+          },
+          "review": {
+            "$ref": "#/components/schemas/ReviewSettings",
+            "description": "The step where another agent reads the change."
           }
         }
       },
@@ -24655,6 +24744,13 @@
           "started_at"
         ],
         "properties": {
+          "accepted_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Who accepted the change although this round failed; the loop then\nholds it back no more."
+          },
           "carried": {
             "type": "boolean",
             "description": "Nothing ran: this head has the change an earlier round judged (it was\nonly rebased), so that verdict holds."
@@ -24692,6 +24788,17 @@
             ],
             "description": "The report on the pull request."
           },
+          "review": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoundReview",
+                "description": "Its review, from the moment the reviewer starts."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stages": {
             "type": "array",
             "items": {
@@ -24703,6 +24810,51 @@
           },
           "state": {
             "$ref": "#/components/schemas/RoundState"
+          }
+        }
+      },
+      "ReviewSettings": {
+        "type": "object",
+        "description": "How a round's review runs: `verification.loop.review` in `project.yaml`.",
+        "properties": {
+          "block_on": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FindingSeverity"
+            },
+            "description": "The findings that fail a round. The others are only posted.",
+            "default": [
+              "blocking"
+            ]
+          },
+          "cross_model": {
+            "type": "boolean",
+            "description": "Without a `reviewer`, prefer another agent than the one that wrote\nthe change, then another model.",
+            "default": true
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "reviewer": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AgentConfig",
+                "description": "The agent that reviews; one of the Project's own when absent."
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "rules": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "A file in the Project repo with what reviewers must look for here.",
+            "default": null
           }
         }
       },
@@ -24739,6 +24891,53 @@
           }
         }
       },
+      "RoundReview": {
+        "type": "object",
+        "description": "A round's review by another agent.",
+        "required": [
+          "findings"
+        ],
+        "properties": {
+          "findings": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReviewFinding"
+            }
+          },
+          "harness": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "task_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The reviewer's task, whose worker can be opened."
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The review on the pull request."
+          }
+        }
+      },
       "RoundStage": {
         "type": "object",
         "description": "One step's result.",
@@ -24768,7 +24967,8 @@
         "enum": [
           "checks",
           "journeys",
-          "holdout"
+          "holdout",
+          "review"
         ]
       },
       "RoundState": {
@@ -26579,7 +26779,8 @@
         "description": "What a task delivers.",
         "enum": [
           "ship",
-          "scout"
+          "scout",
+          "review"
         ]
       },
       "TaskMessage": {

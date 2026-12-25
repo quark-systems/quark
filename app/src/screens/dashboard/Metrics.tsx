@@ -66,6 +66,10 @@ export function Metrics({ project: pid }: { project: string }) {
             <Tile label="Pass rate" value={pct(m.gates.pass_rate)} sub="finished tasks that ended done" testId="metrics-pass" />
             <Tile label="First-time green" value={pct(m.gates.first_time_green_rate)}
               sub={`${m.gates.first_time_green} done with no failure, blocker or relaunch`} testId="metrics-ftg" />
+            {!!m.review_loop?.pull_requests && (
+              <Tile label="Rounds per PR" value={(m.review_loop.rounds_per_pull_request ?? 0).toFixed(1)}
+                sub={`${pct(m.review_loop.first_time_green_rate)} of ${plural(m.review_loop.pull_requests, "PR")} passed the first round`} testId="metrics-rounds" />
+            )}
             <Tile label="Interventions" value={String(m.interventions.decisions + m.interventions.blockers)}
               sub={`${plural(m.interventions.decisions, "decision")}, ${plural(m.interventions.blockers, "blocker")}` +
                 (m.interventions.per_finished_task != null ? `; ${m.interventions.per_finished_task.toFixed(1)} per finished task` : "")} testId="metrics-interventions" />

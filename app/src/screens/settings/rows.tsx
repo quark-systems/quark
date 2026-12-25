@@ -3,7 +3,7 @@
 // passes the tags (Changed, Needs attention, Commits to project repo).
 import React, { useEffect, useState } from "react";
 import {
-  api, ApiError, CompactionSettings, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, SourceVerification,
+  api, ApiError, CompactionSettings, HarnessInfo, NotAvailable, Project, ProjectAutomation, ProjectCloudAccount, ProjectSettings, ReviewLoopSettings, ReviewSettings, SourceVerification,
 } from "../../api";
 import { href } from "../../nav";
 import { addProject, useStore } from "../../store";
@@ -26,7 +26,7 @@ import { IssueTracking } from "../dashboard/IssueTracking";
 import { Dispatch } from "../Dispatch";
 import { AwayPolicy, TriggerRules } from "./automation";
 import { SettingDef } from "./registry";
-import { Badge, Button, ButtonLink, FieldHint, FormError, SettingRow, TextInput, Toggle } from "../../ui";
+import { Badge, Button, ButtonLink, Field, FieldHint, FormError, Select, SettingRow, TextInput, Toggle } from "../../ui";
 
 /** What every row can read and change. */
 export interface SettingsCtx {
@@ -301,9 +301,9 @@ function GateSource({ v }: { v: SourceVerification }) {
   );
 }
 
-const LOOP_SWITCHES: { key: keyof ReviewLoopSettings; label: string; help: string }[] = [
+const LOOP_SWITCHES: { key: "enabled" | "post_to_pr" | "draft"; label: string; help: string }[] = [
   { key: "enabled", label: "Run a round on each push", help: "Starts once the worker hands its pull request in. Merging without asking waits for a passed round." },
-  { key: "post_to_pr", label: "Post the report on the pull request", help: "A comment for each round and a quark/verify status on its commit." },
+  { key: "post_to_pr", label: "Post the report on the pull request", help: "A comment for each round, the review with its findings, and the quark/verify and quark/review statuses on its commit." },
   { key: "draft", label: "Keep the pull request a draft until a round passes", help: "Quark marks it ready then." },
 ];
 
@@ -335,11 +335,63 @@ function ReviewLoop({ ctx }: { ctx: SettingsCtx }) {
           </div>
         </div>
       ))}
+      {loop.enabled && loop.max_rounds != null && <MaxRounds value={loop.max_rounds} busy={busy} onChange={(max_rounds) => void set({ max_rounds })} />}
+      {loop.enabled && loop.review && <Reviewer review={loop.review} busy={busy} onChange={(review) => void set({ review })} />}
       {own.map((v) => (
         <FieldHint key={v.source}><span className="font-mono">{v.source}</span> sets its own in project.yaml: {v.review_loop!.enabled ? "on" : "off"}.</FieldHint>
       ))}
       {err && <FormError testid="settings-error">{err.text}
         {err.stale && <> <Button kind="quiet" onClick={() => { setErr(null); void ctx.reload(); }}>Load again</Button></>}</FormError>}
+    </>
+  );
+}
+
+const ROUND_CHOICES = [1, 2, 3, 5, 10];
+
+function MaxRounds({ value, busy, onChange }: { value: number; busy: boolean; onChange: (n: number) => void }) {
+  const choices = ROUND_CHOICES.includes(value) ? ROUND_CHOICES : [...ROUND_CHOICES, value].sort((a, b) => a - b);
+  return (
+    <Field group label="Ask me after" hint="Until then each failed round goes back to the worker. You then choose between more rounds and accepting the change as it is.">
+      <Select value={String(value)} onValueChange={(v) => onChange(Number(v))} disabled={busy} aria-label="Ask me after">
+        {choices.map((n) => <option key={n} value={String(n)}>{n === 1 ? "Every failed round" : `${n} failed rounds in a row`}</option>)}
+      </Select>
+    </Field>
+  );
+}
+
+/** Values of the reviewer choice that name no agent. */
+const OTHER = ":other", ANY = ":any";
+
+function Reviewer({ review, busy, onChange }: { review: ReviewSettings; busy: boolean; onChange: (r: ReviewSettings) => void }) {
+  const [harnesses, setHarnesses] = useState<HarnessInfo[]>([]);
+  useEffect(() => { api.harnesses().then(setHarnesses).catch(() => setHarnesses([])); }, []);
+  const chosen = review.reviewer?.harness;
+  const workers = harnesses.filter((h) => h.id === chosen || (h.roles.includes("worker") && h.install.installed));
+  const pick = (v: string) => {
+    if (v === OTHER || v === ANY) onChange({ ...review, reviewer: null, cross_model: v === OTHER });
+    else onChange({ ...review, reviewer: { harness: v } });
+  };
+  return (
+    <>
+      <div className="flex items-start gap-2.5 font-sans text-control" data-testid="review-loop-review">
+        <Toggle checked={review.enabled} disabled={busy} label="Have another agent review the change" onCheckedChange={(enabled) => onChange({ ...review, enabled })} />
+        <div className="flex min-w-0 flex-col gap-0.5">
+          <span className="text-fg">Have another agent review the change</span>
+          <span className="text-s text-dim">Once its checks pass. A blocking finding fails the round. Every review uses tokens.</span>
+        </div>
+      </div>
+      {review.enabled && (
+        <Field group label="Reviewer" hint={review.rules
+          ? <>Follows <span className="font-mono">{review.rules}</span> in the project repo.</>
+          : <>Give it rules of your own with <span className="font-mono">verification.loop.review.rules</span> in project.yaml.</>}>
+          <Select value={chosen ?? (review.cross_model ? OTHER : ANY)} onValueChange={pick} disabled={busy} aria-label="Reviewer">
+            <option value={OTHER}>A different agent than the author</option>
+            <option value={ANY}>Any of the project's agents</option>
+            {chosen && !workers.some((h) => h.id === chosen) && <option value={chosen}>{chosen}</option>}
+            {workers.map((h) => <option key={h.id} value={h.id}>{h.name}{h.id === chosen && review.reviewer?.model ? ` (${review.reviewer.model})` : ""}</option>)}
+          </Select>
+        </Field>
+      )}
     </>
   );
 }

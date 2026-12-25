@@ -12,6 +12,9 @@ pub enum TaskKind {
     Ship,
     /// Produces a report, never a pull request.
     Scout,
+    /// Reads another task's pull request for the review loop. Left out of
+    /// task lists; a round names its review task.
+    Review,
 }
 
 /// Neutral task lifecycle state. Engine adapters map their own states onto
@@ -80,6 +83,7 @@ impl TaskKind {
         match self {
             TaskKind::Ship => "ship",
             TaskKind::Scout => "scout",
+            TaskKind::Review => "review",
         }
     }
 
@@ -87,6 +91,7 @@ impl TaskKind {
         match s {
             "ship" => Some(TaskKind::Ship),
             "scout" => Some(TaskKind::Scout),
+            "review" => Some(TaskKind::Review),
             _ => None,
         }
     }

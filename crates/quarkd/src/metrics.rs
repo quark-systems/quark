@@ -18,8 +18,8 @@ use quark_core::{Event, TaskId};
 use quark_supervisor::SupervisorEvent;
 use quark_systems::{
     AccountFailover, CoordinatorMetrics, CoordinatorTurns, DayCount, Failovers, GateMetrics,
-    Interventions, LeadTime, ModelSpend, ProjectMetrics, SpendMetrics, TaskSpend, Throughput,
-    TokenSpend, UnavailableMetric,
+    Interventions, LeadTime, ModelSpend, ProjectMetrics, ReviewLoopMetrics, SpendMetrics,
+    TaskSpend, Throughput, TokenSpend, UnavailableMetric,
 };
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
@@ -86,7 +86,9 @@ pub fn compute(
     let mut tasks: BTreeMap<&TaskId, TaskStory> = BTreeMap::new();
     let mut interventions = Interventions::default();
     for e in events {
-        let Some(task) = &e.task else { continue };
+        let Some(task) = e.task.as_ref().filter(|t| !t.is_review()) else {
+            continue;
+        };
         let story = tasks.entry(task).or_default();
         story.first_event.get_or_insert(e.ts);
         match e.kind.as_str() {
@@ -220,6 +222,7 @@ pub fn compute(
             first_time_green,
             first_time_green_rate: ratio(first_time_green, throughput.done),
         },
+        review_loop: review_loop(events, in_window),
         lead_time: LeadTime {
             tasks: lead.len() as u32,
             median_s: percentile(&lead, 0.5),
@@ -232,6 +235,36 @@ pub fn compute(
         coordinator,
         spend,
         unavailable,
+    }
+}
+
+/// Rounds up to each pull request's first passed one. A round that was only
+/// carried over a rebase judged nothing new.
+fn review_loop(events: &[Event], in_window: impl Fn(OffsetDateTime) -> bool) -> ReviewLoopMetrics {
+    let mut first: BTreeMap<String, (u32, OffsetDateTime)> = BTreeMap::new();
+    for e in events
+        .iter()
+        .filter(|e| e.kind.as_str() == quark_verify::kinds::ROUND)
+    {
+        match e.decode::<quark_verify::Round>() {
+            Ok(r) if r.passed && !r.carried => {
+                first.entry(r.pull_request).or_insert((r.number, e.ts));
+            }
+            _ => {}
+        }
+    }
+    let rounds: Vec<u32> = first
+        .into_values()
+        .filter(|(_, at)| in_window(*at))
+        .map(|(number, _)| number)
+        .collect();
+    let pull_requests = rounds.len() as u32;
+    let first_time_green = rounds.iter().filter(|n| **n == 1).count() as u32;
+    ReviewLoopMetrics {
+        pull_requests,
+        rounds_per_pull_request: ratio(rounds.iter().sum(), pull_requests),
+        first_time_green,
+        first_time_green_rate: ratio(first_time_green, pull_requests),
     }
 }
 
@@ -425,6 +458,35 @@ mod tests {
 
     fn review() -> TaskEvent {
         TaskEvent::InReview { pull_request: None }
+    }
+
+    #[test]
+    fn counts_rounds_up_to_the_first_that_passed() {
+        let mut log = Log(Vec::new());
+        let mut round = |at, pr: &str, number, passed, carried| {
+            let r = quark_verify::Round {
+                pull_request: pr.into(),
+                head: "abc".into(),
+                number,
+                passed,
+                carried,
+                stages: vec![],
+                report: None,
+            };
+            let payload = serde_json::to_value(r).unwrap();
+            log.push(at, "t", quark_verify::kinds::ROUND, payload);
+        };
+        round(datetime!(2026-09-01 01:00 UTC), "old", 1, true, false);
+        round(datetime!(2026-10-06 01:00 UTC), "old", 2, true, false);
+        round(datetime!(2026-10-06 02:00 UTC), "a", 1, true, false);
+        round(datetime!(2026-10-06 03:00 UTC), "a", 1, true, true);
+        round(datetime!(2026-10-06 04:00 UTC), "b", 1, false, false);
+        round(datetime!(2026-10-06 05:00 UTC), "b", 2, true, false);
+        round(datetime!(2026-10-06 06:00 UTC), "c", 1, false, false);
+        let m = compute("p", &log.0, &[], datetime!(2026-10-07 12:00 UTC), 7).review_loop;
+        assert_eq!((m.pull_requests, m.first_time_green), (2, 1));
+        assert_eq!(m.rounds_per_pull_request, Some(1.5));
+        assert_eq!(m.first_time_green_rate, Some(0.5));
     }
 
     #[test]

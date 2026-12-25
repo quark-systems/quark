@@ -61,5 +61,5 @@ pub use slice::{Divergence, Slice};
 pub use task::{TaskEvent, TaskMachine};
 pub use telemetry::Telemetry;
 pub use verify::{MainHealth, MergeGuard, Permit, Verdict, VerifyPipeline};
-pub use worker::{WorkerMessage, WorkerProtocol};
+pub use worker::{Finding, Severity, WorkerMessage, WorkerProtocol};
 pub use worktree::WorktreeProvider;

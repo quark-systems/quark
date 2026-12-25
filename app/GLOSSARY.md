@@ -114,8 +114,12 @@ Adapted from the `CONTEXT.md` discipline of AgentsInTheCloud (MIT, Copyright (c)
   _Avoid_: policy, standing approval, auto-approve, yolo.
 - **Review loop**: Quark judging each push to a worker's pull request and sending failures back to the worker, until a push passes. Off until you turn it on in the project's Settings.
   _Avoid_: verification loop, auto-review, CI (that is the repository's own).
-- **Round**: one pass of the review loop on one push, numbered from 1 on each pull request. It passed, failed or could not run.
+- **Round**: one pass of the review loop on one push, numbered from 1 on each pull request. It passed, failed or could not run. You can accept a change whose round failed; the round stays failed.
   _Avoid_: run, iteration, attempt.
+- **Reviewer**: another agent that reads the change in a round. It changes nothing and is on no list of workers; its round links to it.
+  _Avoid_: critic, judge, second opinion.
+- **Finding**: one thing a reviewer found. A blocking one fails the round; a suggestion is only posted.
+  _Avoid_: issue (that is tracked work), comment, violation.
 - **Memory**: what the project learned and agents are told when it bears on their work. Each has a kind (rule, how it works, gotcha, snapshot), a topic and a strength that fades with age, except a rule's.
   _Avoid_: learnings, notes, knowledge base.
 - **Charter**: the few rules and facts every coordinator and worker of a project is told first. At most 8 KB; a team reads its program office's before its own.

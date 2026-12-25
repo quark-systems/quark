@@ -224,6 +224,10 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          that asks the user for access to their private folders. If you cannot find a file, \
          ask for its path.\n",
     );
+    if i.task.is_review() {
+        out.push_str(&review_report(status, i.urls.is_some()));
+        return out;
+    }
     if i.urls.is_some() {
         out.push_str(
             "\nIf you have Quark's own tools (`report`, `ask`, `learned`, `pull_request`, \
@@ -246,6 +250,27 @@ fn compose_brief(i: &Inputs<'_>, status: &Path) -> String {
          version. The file is copied when the line is read, and you get a message if it could \
          not be published. Never put secrets in one.\n",
         status.display()
+    ));
+    out
+}
+
+/// How a review task reports: its findings, once.
+fn review_report(status: &Path, tools: bool) -> String {
+    let mut out = String::from("\nWhen you have read the whole change, report once and stop. ");
+    if tools {
+        out.push_str(
+            "If you have the tool `review` (from the MCP server `quark`), call it with your \
+             `summary` and `findings`. Without it, append",
+        );
+    } else {
+        out.push_str("Append");
+    }
+    out.push_str(&format!(
+        " one line of JSON to {}, such as {}. `path` and `line` name a line the change adds or \
+         leaves in place, relative to the repo's root; leave both out for a finding about the \
+         change as a whole. With nothing to report, give an empty `findings`.\n",
+        status.display(),
+        r#"`{"tool":"review","summary":"...","findings":[{"severity":"blocking","path":"src/a.rs","line":12,"message":"..."}]}`"#,
     ));
     out
 }

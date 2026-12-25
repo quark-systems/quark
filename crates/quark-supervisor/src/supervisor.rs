@@ -2322,7 +2322,11 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
-        let message = self.confirm_pull_requests(&w, &record, &env.message).await;
+        let review = env.task.is_review();
+        let message = match review {
+            true => env.message.clone(),
+            false => self.confirm_pull_requests(&w, &record, &env.message).await,
+        };
         // The forge may take seconds: the task may have been cancelled or
         // relaunched meanwhile, and a stale `done` would undo that.
         let current = self.fleet.get(project, &env.task).and_then(|w| w.current);
@@ -2332,13 +2336,17 @@ impl Supervisor {
         let Some(record) = self.ledger.states().get(project, &env.task) else {
             return 0;
         };
-        let events = crate::rules::message_transitions(
-            record.state,
-            &record.open_decisions,
-            &record.pull_requests,
-            &record.removed_pull_requests,
-            &message,
-        );
+        let events = if review {
+            crate::rules::review_transitions(record.state, &message)
+        } else {
+            crate::rules::message_transitions(
+                record.state,
+                &record.open_decisions,
+                &record.pull_requests,
+                &record.removed_pull_requests,
+                &message,
+            )
+        };
         let mut n = 0;
         for e in events {
             match self.transition(project, &env.task, e).await {

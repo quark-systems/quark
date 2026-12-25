@@ -802,6 +802,10 @@ fn describe(ran: &Ran) -> String {
 
 /// The occasion an event stands for, with a one-line summary.
 pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
+    // The review loop reads a review task's result; nobody else waits on it.
+    if e.task.as_ref().is_some_and(|t| t.is_review()) {
+        return None;
+    }
     let task = e
         .task
         .as_ref()
@@ -832,6 +836,7 @@ pub fn occasion(e: &Event) -> Option<(Occasion, String)> {
                 )),
                 WorkerMessage::Learned { .. }
                 | WorkerMessage::Artifact { .. }
+                | WorkerMessage::Review { .. }
                 | WorkerMessage::Signal { .. } => None,
             }
         }

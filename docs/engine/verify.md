@@ -61,22 +61,58 @@ A task can open more than one pull request, such as a stack where each is based 
 
 ```yaml
 verification:
-  loop: { enabled: true, post_to_pr: true, draft: true }
+  loop:
+    enabled: true
+    post_to_pr: true
+    draft: true
+    max_rounds: 3                    # or always_escalate, which is 1
+    review:
+      enabled: true
+      reviewer: { harness: codex }   # leave out for one of the Project's own agents
+      cross_model: true
+      block_on: [blocking]           # add `suggestion` to fail on every finding
+      rules: review-rules.md         # a file in the Project repo
 ```
+
+Everything but `enabled` shows its default, except `reviewer` and `rules`, which are unset.
 
 A source's own `verification.loop` overrides it field by field. Every 30 seconds quarkd looks for open pull requests whose task is in review and whose head has no verdict, and runs at most two rounds at once. A round:
 
-1. makes the pull request a draft (`draft`) and sets the `quark/verify` status to pending;
+1. makes the pull request a draft (`draft`) and sets the `quark/verify` and `quark/review` statuses to pending;
 2. runs the repo's gates on exactly that head, without rebasing it;
-3. posts a report comment with the end of each failed log, sets the status (`post_to_pr`), and records `verify.round`;
-4. marks the pull request ready when it passed, else sends the worker what failed. Its next push gets the next round.
+3. when they pass, has another agent review the change (`review`, below);
+4. posts the review, a report comment with the end of each failed log and the statuses (`post_to_pr`), and records `verify.round`;
+5. marks the pull request ready when it passed, else sends the worker what failed, until `max_rounds` rounds failed in a row. Its next push gets the next round.
 
-- **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
+- **Rebases.** A head that makes the same change as one that passed, whatever its line numbers, keeps that verdict and runs nothing. Whitespace counts as a change. A rebase that resolved a conflict changes the diff, so it gets a round of its own.
 - **Rounds that cannot run** (the clone cannot fetch, say) blame nobody: the status is `error`, the worker is not told, and the head is tried again after 5, 10 and 15 minutes.
-- **Merging.** Standing approval waits for a passed round on the head. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
+- **Merging.** Standing approval waits for a round on the head that passed or was accepted. A person can still merge without one; the app asks twice, and Quark marks the draft ready first. The merge runs the gates again on the head it merges.
 - **Holdout tests.** The report and the message name only each category and whether it passed.
 - **Logs** in a report go through the redactor, and only their end is quoted. They are as public as the pull request.
+- **One at a time.** A task has one round running at a time. A push meanwhile gets its round after that.
+- A passed draft that GitHub does not mark ready is tried again until it does.
 - Turning the loop off marks the drafts it made ready.
+
+### When a person decides
+
+A person gets one decision about a pull request, with its rounds and what blocks the last one, when:
+
+- **the worker had its tries**: `max_rounds` rounds failed since one passed. The worker is not sent the last one. With 1 (or `always_escalate`) every failed round is asked about;
+- **the worker disagrees**: it reports `disputed: <why>` instead of pushing, or reports done and five minutes later has pushed nothing.
+
+`crates/quarkd/src/review_loop/escalate.rs` asks and acts on the answer. *Keep fixing*, or any answer in their own words, sends the worker what failed with those words, and the count starts over. *Accept it as it is* keeps the round's verdict but lets the change through: its statuses turn to success, a comment says a person accepted it (not who), the draft is marked ready, and a rebase that changes nothing keeps that. Without an answer nothing more happens to the pull request until someone pushes. The question closes by itself when a round passes, a newer round goes to the worker, the pull request is merged or closed, or the loop is turned off.
+
+The Metrics tab counts how many rounds pull requests took to pass, and how many passed the first.
+
+### The review
+
+The reviewer is a task of its own, `review.<task>.<n>`, started through dispatch, so it runs under the Project's agents, accounts and worker hosts and leaves a transcript. Its worktree starts at the pull request's branch. It gets the task's brief, the commands that show the change, the Project's review rules and what the last review found, and it answers once with a summary and findings (the MCP tool `review`, or one line of JSON in its status file). Each finding is `blocking` or a `suggestion`, with a file and line where it has one.
+
+- **Who reviews.** `reviewer` names the agent. Without it the Project's dispatch rules supply one: first the other candidates of the rule the author's agent is in, then the default's, then the rest. With `cross_model` another harness goes before another model of the author's, and the author's own agent is last. An agent with no account to run under is passed over.
+- **What it can fail.** A finding whose severity is in `block_on` fails the round and goes to the worker. The others are only posted.
+- **On the pull request** the findings are comments on their lines, in a review that asks for changes when one blocks. GitHub does not let an account ask for changes on its own pull request, so there it is a comment. Once a round passes, the change requests of earlier rounds are dismissed.
+- **Not a worker.** A review task has the kind `review`, which `GET /v1/projects/{id}/tasks` leaves out. It wakes no coordinator, owns no pull request and asks no one anything: a question ends it. When it is over its worktree goes back, with whatever it changed thrown away.
+- **No review** (no agent could start, it ended without one, or it took over an hour) makes the round one that could not run. So does a push or a merge while it reads.
 
 ## Pieces
 

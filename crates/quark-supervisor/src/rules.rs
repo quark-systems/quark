@@ -85,9 +85,31 @@ pub fn message_transitions(
         }
         WorkerMessage::Learned { .. }
         | WorkerMessage::Artifact { .. }
+        | WorkerMessage::Review { .. }
         | WorkerMessage::Signal { .. } => {}
     }
     events
+}
+
+/// What a review task's message means: its review completes it, and so does
+/// a `done` without one, which the review loop then reads as no review. It
+/// owns no pull request, whatever it names. A question fails it: nobody is
+/// there to answer.
+pub fn review_transitions(state: TaskState, message: &WorkerMessage) -> Vec<TaskEvent> {
+    if state.is_finished() {
+        return Vec::new();
+    }
+    let failed = |reason: String| vec![TaskEvent::Failed { reason }];
+    match message {
+        WorkerMessage::Review { .. } | WorkerMessage::Done { .. } => vec![TaskEvent::Completed],
+        WorkerMessage::Ask { question, .. } => failed(format!("the reviewer asked: {question}")),
+        WorkerMessage::Report { state, note, .. }
+            if matches!(state.to_ascii_lowercase().as_str(), "blocked" | "failed") =>
+        {
+            failed(note.clone())
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The transitions answering the open decision `key` records; `None` when
@@ -248,5 +270,28 @@ mod tests {
         assert_eq!(run(&[], &done(vec![stray.clone(), kept.clone()])), review);
         assert_eq!(run(&[kept], &done(vec![stray.clone()])), review);
         assert_eq!(run(&[], &done(vec![stray])), vec![TaskEvent::Completed]);
+    }
+
+    #[test]
+    fn a_review_ends_its_task_and_records_no_pull_request() {
+        let say = |m: &WorkerMessage| review_transitions(TaskState::Running, m);
+        let named = WorkerMessage::Report {
+            state: "working".into(),
+            note: String::new(),
+            key: None,
+            pull_requests: vec!["https://github.com/o/r/pull/7".into()],
+        };
+        assert!(say(&named).is_empty());
+        let review = WorkerMessage::Review {
+            summary: "Fine.".into(),
+            findings: Vec::new(),
+        };
+        assert_eq!(say(&review), [TaskEvent::Completed]);
+        assert!(review_transitions(TaskState::Cancelled, &review).is_empty());
+        let ask = WorkerMessage::Ask {
+            key: "k".into(),
+            question: "Which?".into(),
+        };
+        assert!(matches!(&say(&ask)[..], [TaskEvent::Failed { .. }]));
     }
 }

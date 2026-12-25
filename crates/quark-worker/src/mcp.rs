@@ -73,7 +73,7 @@ impl McpServer {
         let result = match method {
             "initialize" => Ok(initialize(&params)),
             "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({ "tools": tools() })),
+            "tools/list" => Ok(json!({ "tools": tools_for(who) })),
             "tools/call" => self.call(who, &params).await,
             other => Err((codes::METHOD_NOT_FOUND, format!("unknown method {other}"))),
         };
@@ -291,6 +291,14 @@ fn tool_message(name: &str, args: &Value) -> Result<WorkerMessage, ToolError> {
                 more_pull_requests: prs.collect(),
             }
         }
+        "review" => WorkerMessage::Review {
+            summary: text("summary")?,
+            findings: match args.get("findings") {
+                None | Some(Value::Null) => Vec::new(),
+                Some(f) => serde_json::from_value(f.clone())
+                    .map_err(|e| ToolError::Arguments(format!("`findings`: {e}")))?,
+            },
+        },
         _ => return Err(ToolError::Unknown),
     })
 }
@@ -305,6 +313,46 @@ fn initialize(params: &Value) -> Value {
         "capabilities": { "tools": { "listChanged": false } },
         "serverInfo": { "name": "quark", "version": env!("CARGO_PKG_VERSION") },
         "instructions": INSTRUCTIONS,
+    })
+}
+
+/// The tools `who` is offered: a review task reports a review, and nothing
+/// that is another worker's to say.
+fn tools_for(who: &WorkerIdentity) -> Value {
+    if !who.task.is_review() {
+        return tools();
+    }
+    let recall = tools()
+        .as_array()
+        .and_then(|t| t.iter().find(|t| t["name"] == "recall").cloned());
+    json!([review_tool(), recall])
+}
+
+fn review_tool() -> Value {
+    json!({
+        "name": "review",
+        "description": "Report your review of the change, once, when you have read all of it. Quark posts it on the pull request and sends the blocking findings to the change's author.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": { "type": "string", "description": "Your judgment of the change in one to three sentences" },
+                "findings": {
+                    "type": "array",
+                    "description": "What you found, most serious first; empty when there is nothing",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "severity": { "type": "string", "enum": ["blocking", "suggestion"], "description": "`blocking` when it must be fixed before the change merges" },
+                            "path": { "type": "string", "description": "The file, relative to the repo's root" },
+                            "line": { "type": "integer", "description": "The line in the file as the change leaves it" },
+                            "message": { "type": "string", "description": "What is wrong, when it goes wrong, and what would fix it" }
+                        },
+                        "required": ["severity", "message"]
+                    }
+                }
+            },
+            "required": ["summary", "findings"]
+        }
     })
 }
 
@@ -528,6 +576,51 @@ mod tests {
                 "done"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_review_task_reports_a_review() {
+        let (rec, log, tasks) = setup();
+        tasks.bind(
+            "review.t1.1",
+            crate::recorder::Binding {
+                project: "p".into(),
+                generation: "g1".into(),
+                hook_events: BTreeMap::new(),
+            },
+        );
+        let mcp = McpServer::new(rec);
+        let who = WorkerIdentity::new("review.t1.1", "g1");
+        let r = mcp
+            .handle(&who, req("tools/list", json!({})))
+            .await
+            .unwrap();
+        let names: Vec<_> = r["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(names, ["review", "recall"]);
+        let call = |findings: Value| {
+            let args = json!({ "summary": "One bug.", "findings": findings });
+            req("tools/call", json!({ "name": "review", "arguments": args }))
+        };
+        let bad = mcp.handle(&who, call(json!([{ "severity": "bad", "message": "x" }])));
+        assert_eq!(bad.await.unwrap()["result"]["isError"], true);
+        let good = mcp.handle(
+            &who,
+            call(json!([{ "severity": "blocking", "path": "a.rs", "line": 3, "message": "x" }])),
+        );
+        assert_eq!(good.await.unwrap()["result"]["isError"], false);
+        let events = quark_core::EventLog::read(&log, quark_core::Seq::ZERO, 10)
+            .await
+            .unwrap();
+        let said: WorkerEnvelope = events[0].decode().unwrap();
+        let WorkerMessage::Review { findings, .. } = said.message else {
+            panic!("{said:?}")
+        };
+        assert_eq!((findings[0].line, findings.len()), (Some(3), 1));
     }
 
     #[test]

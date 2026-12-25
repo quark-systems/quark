@@ -8,7 +8,7 @@ import { KeyboardEvent, PointerEvent as ReactPointerEvent, ReactNode, useCallbac
 import { api, ApiError, Decision, NotAvailable, Task, TaskChanges, TranscriptItem } from "../api";
 import { href } from "../nav";
 import { externalLink } from "../links";
-import { loadFullTranscript, loadTranscript, refreshTask, useStore } from "../store";
+import { loadFullTranscript, loadTranscript, refreshTask, useStore, taskOf } from "../store";
 import { attach, getTerm, resetTerm, setTyping, TermHandle } from "../terminal";
 import { ago, errText, isActive, stateMeta } from "../util";
 import { useSteering } from "../steering";
@@ -40,7 +40,7 @@ import { onCluster } from "../cloud";
 type Fit = { expanded: boolean; onExpand: (expanded: boolean) => void };
 
 export function WorkerView({ id, fit }: { id: string; fit: Fit }) {
-  const task = useStore((s) => s.tasks[id]);
+  const task = useStore((s) => taskOf(s, id));
   const connected = useStore((s) => s.connected);
   const [gone, setGone] = useState<null | "missing" | Task>(null);
 
@@ -447,7 +447,7 @@ function useScreenPrompts(taskId: string) {
 
 /** Writes to the worker; the coordinator's own box sits beside it and already knows which worker is open. */
 function WorkerComposer({ taskId }: { taskId: string }) {
-  const task = useStore((s) => s.tasks[taskId]);
+  const task = useStore((s) => taskOf(s, taskId));
   const pid = task?.project_id;
   const labels = useLabels(pid);
   const worker = labels.role("worker");
@@ -507,7 +507,7 @@ const NO_ENTRIES: TranscriptItem[] = [];
 /** A worker's transcript; `full` reads it back from its first entry, for a cleared worker. */
 function TranscriptPanel({ taskId, full = false, projectId }: { taskId: string; full?: boolean; projectId?: string }) {
   const entries = useStore((s) => s.transcripts[taskId]) ?? NO_ENTRIES;
-  const project = useStore((s) => s.tasks[taskId]?.project_id) ?? projectId;
+  const project = useStore((s) => taskOf(s, taskId)?.project_id) ?? projectId;
   const [status, setStatus] = useState<"loading" | "ok" | "unavailable" | "error">("loading");
   const [err, setErr] = useState<string | null>(null);
 

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   AppState, applyEvent, checkStream, effectiveCapabilities, getState, handleEvent, initialState,
   isPaused, NOTICES_KEPT, onOutput, resumeWorkspace, start, STREAM_CHECK_MS, STREAM_GRACE_MS, STREAM_WAIT_MS,
+  taskOf,
 } from "./store";
 import { api, ASLEEP_HEADER, type DaemonEvent, type Health, SAVING_HEADER, type Task, WAKE_HEADER } from "./api";
 import { liveStatus } from "./shell/connectionStatus";
@@ -14,6 +15,13 @@ const ev = (seq: number, type: string, payload: unknown, project_id: string | nu
   ({ seq, type, payload, project_id, ts: "2026-10-02T10:00:00Z" });
 
 describe("applyEvent", () => {
+  it("keeps the review loop's reviewers off the list of workers", () => {
+    let s = applyEvent(initialState, ev(1, "task.created", task({ id: "r1", kind: "review" })));
+    s = applyEvent(s, ev(2, "task.state_changed", { task: task({ id: "r1", kind: "review", state: "done" }), previous_state: "running" }));
+    expect(s.tasks).toEqual({});
+    expect(taskOf(s, "r1")?.state).toBe("done");
+  });
+
   it("merges an account's new quota and ignores accounts not loaded yet", () => {
     const quota = { state: "known" as const, remaining_percent: 40, windows: [], plan: "max", detail: null, checked_at: null };
     const account = {

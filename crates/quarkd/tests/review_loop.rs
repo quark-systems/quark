@@ -3,13 +3,19 @@
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 
+use quark_core::{Finding, Severity};
 use quark_systems::{
-    CheckStatus, CreateProject, Evidence, Gate, GateKind, GateState, Mergeability, ProjectStatus,
-    PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundState, TaskKind, TaskState,
+    CheckStatus, CreateProject, DecisionState, Evidence, Gate, GateKind, GateState, Mergeability,
+    ProjectStatus, PullRequest, PullRequestState, RepoSource, ReviewDecision, RoundStageKind,
+    RoundState, TaskKind, TaskState,
 };
-use quarkd::engine::{EngineTask, FleetSnapshot, StubEngine, StubWrite};
-use quarkd::forge::{ForgePr, StatusState, StubForge, StubPost};
+use quarkd::engine::{
+    EngineTask, FleetSnapshot, Review, ReviewStage, ReviewerChoice, StatusEntry, StubEngine,
+    StubWrite,
+};
+use quarkd::forge::{ForgePr, NewReview, StatusState, StubForge, StubPost};
 use quarkd::pr_center::PrCenter;
 use quarkd::review_loop::ReviewLoop;
 use quarkd::store::Store;
@@ -131,7 +137,8 @@ async fn harness(yaml: &str) -> Harness {
         )
         .unwrap();
     let h = Harness {
-        rounds: ReviewLoop::new(store.clone(), engine.clone(), forge.clone()),
+        rounds: ReviewLoop::new(store.clone(), engine.clone(), forge.clone())
+            .with_review_times(Duration::from_millis(1), Duration::from_millis(50)),
         center: PrCenter::new(store.clone(), engine.clone(), forge.clone()),
         dir,
         store,
@@ -194,7 +201,9 @@ impl Harness {
             .posts()
             .into_iter()
             .filter_map(|p| match p {
-                StubPost::Status { sha, status, .. } => Some((sha, status.state)),
+                StubPost::Status { sha, status, .. } if status.context == "quark/verify" => {
+                    Some((sha, status.state))
+                }
                 _ => None,
             })
             .collect()
@@ -344,6 +353,27 @@ async fn a_round_that_cannot_run_blames_nobody() {
 }
 
 #[tokio::test]
+async fn a_passed_draft_is_marked_ready_once_github_answers_again() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.forge.set_stuck_drafts(true);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().rounds[0].state, RoundState::Passed);
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+    h.forge.set_stuck_drafts(false);
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Open);
+    assert_eq!(h.engine.verified().len(), 1);
+
+    // Made a draft by a person since: it stays one.
+    h.forge
+        .set(URL, forge_pr("aaa1111", PullRequestState::Draft));
+    h.center.refresh().await;
+    h.rounds.pass().await;
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+}
+
+#[tokio::test]
 async fn turning_the_loop_off_makes_its_drafts_ready() {
     let h = harness(ON).await;
     h.result(GateState::Failed);
@@ -352,4 +382,312 @@ async fn turning_the_loop_off_makes_its_drafts_ready() {
     declare(h.dir.path(), "schema: \"quark.project.v1\"\n");
     h.rounds.pass().await;
     assert_eq!(h.pr().state, PullRequestState::Open);
+}
+
+fn found(findings: Vec<Finding>) -> ReviewStage {
+    ReviewStage::Done {
+        review: Review {
+            summary: "Read it all.".into(),
+            findings,
+        },
+        harness: "codex".into(),
+        model: Some("gpt".into()),
+    }
+}
+
+fn finding(severity: Severity, line: Option<u32>, message: &str) -> Finding {
+    Finding {
+        severity,
+        path: line.map(|_| "./a".into()),
+        line,
+        message: message.into(),
+    }
+}
+
+impl Harness {
+    fn review_status(&self) -> Option<(StatusState, String)> {
+        self.forge.posts().into_iter().rev().find_map(|p| match p {
+            StubPost::Status { status, .. } if status.context == "quark/review" => {
+                Some((status.state, status.description))
+            }
+            _ => None,
+        })
+    }
+
+    fn posted_reviews(&self) -> Vec<NewReview> {
+        self.forge
+            .posts()
+            .into_iter()
+            .filter_map(|p| match p {
+                StubPost::Review { review, .. } => Some(review),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn a_blocking_finding_fails_the_round_until_it_is_fixed() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![
+        ReviewStage::Running {
+            harness: Some("codex".into()),
+            model: None,
+        },
+        found(vec![
+            finding(Severity::Blocking, Some(1), "Loses x for @matt."),
+            finding(Severity::Suggestion, None, "Name it better."),
+        ]),
+    ]);
+    h.rounds.pass().await;
+
+    let pr = h.pr();
+    let round = &pr.rounds[0];
+    assert_eq!(
+        (round.state, pr.state),
+        (RoundState::Failed, PullRequestState::Draft)
+    );
+    let stage = round.stages.last().unwrap();
+    assert_eq!(stage.kind, RoundStageKind::Review);
+    assert_eq!(
+        stage.summary.as_deref(),
+        Some("1 blocking finding, 1 suggestion")
+    );
+    let review = round.review.as_ref().unwrap();
+    assert_eq!(review.findings[0].path.as_deref(), Some("a"));
+    assert!(review.url.is_some());
+
+    let posted = h.posted_reviews().remove(0);
+    assert!(posted.request_changes && posted.commit == "aaa1111");
+    assert_eq!(
+        (posted.comments[0].path.as_str(), posted.comments[0].line),
+        ("a", 1)
+    );
+    assert!(!posted.comments[0].body.contains("@matt"));
+    assert!(posted.body.contains("Name it better.") && posted.body.contains("codex (gpt)"));
+    assert_eq!(h.review_status().unwrap().0, StatusState::Failure);
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Success);
+    let told = h.told().remove(0);
+    assert!(told.contains("a:1: Loses x"), "{told}");
+    assert!(!told.contains("Name it better."), "{told}");
+
+    // The next reviewer hears of it, and a passed round lifts the request.
+    h.push("bbb2222", &DIFF.replace("+y", "+z")).await;
+    h.engine.set_review(vec![found(vec![])]);
+    h.rounds.pass().await;
+    let (asked, ended) = h.engine.reviews();
+    assert!(asked[1].brief.contains("- blocking: a:1: Loses x"));
+    assert_eq!(asked[1].branch, "quark/ship");
+    assert_eq!(ended, ["review.ship.1", "review.ship.2"]);
+    assert_eq!(h.pr().rounds[1].state, RoundState::Passed);
+    assert_eq!(h.pr().state, PullRequestState::Open);
+    let dismissed = |h: &Harness| {
+        let posts = h.forge.posts();
+        posts
+            .iter()
+            .filter(|p| matches!(p, StubPost::Dismiss { .. }))
+            .count()
+    };
+    assert_eq!(dismissed(&h), 1);
+    assert_eq!(h.review_status().unwrap().0, StatusState::Success);
+}
+
+#[tokio::test]
+async fn nobody_reviews_a_change_whose_checks_fail() {
+    let h = harness(ON).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert!(h.engine.reviews().0.is_empty());
+    let round = &h.pr().rounds[0];
+    assert_eq!(round.stages.last().unwrap().state, GateState::Skipped);
+    assert_eq!(h.review_status().unwrap().0, StatusState::Error);
+}
+
+#[tokio::test]
+async fn a_review_that_never_ends_or_is_overtaken_blames_nobody() {
+    let h = harness(ON).await;
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![ReviewStage::Running {
+        harness: None,
+        model: None,
+    }]);
+    h.rounds.pass().await;
+    let round = &h.pr().rounds[0];
+    assert_eq!(round.state, RoundState::Error);
+    assert!(round.error.as_deref().unwrap().contains("did not finish"));
+    assert_eq!(h.engine.reviews().1.len(), 1);
+    assert!(h.told().is_empty() && h.posted_reviews().is_empty());
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Success);
+    assert_eq!(h.review_status().unwrap().0, StatusState::Error);
+}
+
+#[tokio::test]
+async fn the_projects_settings_say_who_reviews_and_what_blocks() {
+    let h = harness(ON).await;
+    std::fs::write(h.dir.path().join("p/rules.md"), "Never use unwrap.").unwrap();
+    declare(
+        h.dir.path(),
+        "verification:\n  loop:\n    enabled: true\n    review:\n      \
+         reviewer: { harness: pi, model: m }\n      \
+         block_on: [blocking, suggestion]\n      rules: rules.md\n",
+    );
+    h.result(GateState::Passed);
+    h.engine.set_review(vec![found(vec![finding(
+        Severity::Suggestion,
+        None,
+        "Name it better.",
+    )])]);
+    h.rounds.pass().await;
+    let asked = h.engine.reviews().0.remove(0);
+    let ReviewerChoice::Agent(agent) = &asked.reviewer else {
+        panic!("{asked:?}")
+    };
+    assert_eq!(
+        (agent.harness.as_str(), agent.model.as_deref()),
+        ("pi", Some("m"))
+    );
+    assert!(asked.brief.contains("Never use unwrap."));
+    assert_eq!(h.pr().rounds[0].state, RoundState::Failed);
+
+    declare(
+        h.dir.path(),
+        "verification:\n  loop: { enabled: true, review: { enabled: false } }\n",
+    );
+    h.push("ccc3333", &DIFF.replace("+y", "+w")).await;
+    h.rounds.pass().await;
+    assert_eq!(h.engine.reviews().0.len(), 1);
+    assert_eq!(h.pr().rounds[1].state, RoundState::Passed);
+}
+
+fn questions(h: &Harness) -> Vec<quark_systems::Decision> {
+    h.store.list_decisions(Some(DecisionState::Open)).unwrap()
+}
+
+/// Answers the one open question, as the API does.
+async fn answer(h: &Harness, text: &str) {
+    let d = questions(h).remove(0);
+    h.rounds
+        .answer(&h.pr().id, text, None, "matt")
+        .await
+        .unwrap();
+    h.store.answer_decision(&d.id, text, "matt").unwrap();
+}
+
+async fn fail(h: &Harness, head: &str) {
+    h.push(head, &DIFF.replace("+y", &format!("+{head}"))).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+}
+
+const TWICE: &str =
+    "verification:\n  loop: { enabled: true, max_rounds: 2, review: { enabled: false } }\n";
+
+#[tokio::test]
+async fn after_the_last_round_a_person_decides_and_may_send_the_worker_on() {
+    let h = harness(TWICE).await;
+    fail(&h, "bbb1111").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (1, 0));
+    fail(&h, "bbb2222").await;
+    // The worker waits for the answer.
+    assert_eq!(h.told().len(), 1);
+    let d = &questions(&h)[0];
+    assert!(d.question.contains("failed 2 rounds in a row"), "{d:?}");
+    let context = d.brief.context.as_deref().unwrap();
+    assert!(context.contains("- Round 1 failed: Checks") && context.contains("- Round 2 failed"));
+    assert_eq!(d.brief.recommended.as_deref(), Some("Keep fixing"));
+    h.rounds.pass().await;
+    assert_eq!(questions(&h).len(), 1);
+
+    answer(&h, "Skip the flaky case").await;
+    let told = h.told();
+    assert!(told[1].starts_with("Round 2 of") && told[1].ends_with("Skip the flaky case"));
+    // Two more rounds before the next question.
+    fail(&h, "bbb3333").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (3, 0));
+    fail(&h, "bbb4444").await;
+    assert_eq!((h.told().len(), questions(&h).len()), (3, 1));
+
+    // Someone fixed it meanwhile: nothing is left to ask.
+    h.push("bbb5555", &DIFF.replace("+y", "+fixed")).await;
+    h.result(GateState::Passed);
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+}
+
+#[tokio::test]
+async fn an_accepted_change_is_ready_and_stays_so_over_a_rebase() {
+    let h = harness(
+        "verification:\n  loop: { enabled: true, max_rounds: always_escalate, review: { enabled: false } }\n",
+    )
+    .await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert!(h.told().is_empty());
+    assert_eq!(h.pr().state, PullRequestState::Draft);
+    assert!(quarkd::review_loop::holds(&h.store, &h.pr()).await);
+
+    answer(&h, "Accept it as it is").await;
+    let pr = h.pr();
+    assert_eq!(pr.state, PullRequestState::Open);
+    assert_eq!(pr.rounds[0].state, RoundState::Failed);
+    assert_eq!(pr.rounds[0].accepted_by.as_deref(), Some("matt"));
+    assert!(!quarkd::review_loop::holds(&h.store, &pr).await);
+    assert_eq!(h.statuses().last().unwrap().1, StatusState::Success);
+    let comment = h.comments().pop().unwrap();
+    assert!(comment.contains("Accepted after round 1") && !comment.contains("matt"));
+
+    h.push("bbb2222", &DIFF.replace("@@ -1 +1 @@", "@@ -9 +9 @@"))
+        .await;
+    h.rounds.pass().await;
+    assert_eq!(h.engine.verified().len(), 1);
+    assert!(!quarkd::review_loop::holds(&h.store, &h.pr()).await);
+    assert!(questions(&h).is_empty() && h.told().is_empty());
+}
+
+#[tokio::test]
+async fn a_worker_that_disagrees_gets_a_person_to_decide() {
+    let h = harness(ON).await;
+    h.result(GateState::Failed);
+    h.rounds.pass().await;
+    assert!(h.told()[0].contains("disputed: <why>"));
+    let task = h.pr().task_id.unwrap();
+    let say = |kind: &str, note: &str, at: u64| {
+        let line = StatusEntry {
+            kind: kind.into(),
+            decision_key: None,
+            note: note.into(),
+            raw: format!("{kind}: {note}"),
+        };
+        h.store.apply_status(&task, at, &[line], at + 1).unwrap();
+    };
+    // A `done` may only be ahead of its push.
+    say("done", "pushed", 0);
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+    say("disputed", "the test is wrong", 1);
+    // It pushed after all, and the pull request was not read again yet.
+    h.forge.set(URL, forge_pr("ccc", PullRequestState::Draft));
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+    h.forge
+        .set(URL, forge_pr("aaa1111", PullRequestState::Draft));
+    h.rounds.pass().await;
+    let d = &questions(&h)[0];
+    assert!(d.question.starts_with("The worker disagrees with round 1"));
+    assert!((d.brief.context.as_deref().unwrap()).starts_with("The worker says: the test is wrong"));
+    assert_eq!(d.brief.recommended, None);
+
+    answer(&h, "Keep fixing").await;
+    assert!(h.told()[1].ends_with("wants it fixed."));
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
+
+    // Turned off, the loop asks nothing more.
+    say("disputed", "still wrong", 2);
+    h.rounds.pass().await;
+    assert_eq!(questions(&h).len(), 1);
+    declare(h.dir.path(), "schema: \"quark.project.v1\"\n");
+    h.rounds.pass().await;
+    assert!(questions(&h).is_empty());
 }

@@ -1,11 +1,17 @@
 // What the filters know about each setting: whether it differs from what a new project starts with
 // ("Changed"), and whether something about it needs a look ("Needs attention"), read from what the
 // page loaded. A setting that has not loaded yet is neither.
-import type { Project, ProjectAutomation, ProjectCloudAccount, ProjectPersona, ProjectSettings } from "../../api";
+import type { Project, ProjectAutomation, ProjectCloudAccount, ProjectPersona, ProjectSettings, ReviewSettings } from "../../api";
 import type { SettingState } from "./registry";
 
 export const DEFAULT_COMPACTION = { auto: true, at_percent: 70 };
 export const DEFAULT_DIGEST_SECS = 3600;
+export const DEFAULT_MAX_ROUNDS = 3;
+
+/** Whether a project's review differs from Quark's: on, by another agent, failing on blocking findings. */
+function reviewChanged(r?: ReviewSettings): boolean {
+  return !!r && (!r.enabled || !!r.reviewer || !r.cross_model || !!r.rules || r.block_on.join() !== "blocking");
+}
 
 export function settingStates(project: Project, s: ProjectSettings | null, a: ProjectAutomation | null, persona: ProjectPersona | null): Record<string, SettingState> {
   const out: Record<string, SettingState> = {};
@@ -24,9 +30,9 @@ export function settingStates(project: Project, s: ProjectSettings | null, a: Pr
     if (s.verification.error) set("gates", { attention: s.verification.error });
     const loop = s.verification.review_loop;
     const sources = s.verification.sources;
-    if (loop && (loop.enabled || !loop.post_to_pr || !loop.draft)) set("review-loop", { changed: true });
-    if (loop?.enabled && sources.length && !sources.some((v) => v.checks.length || v.journeys || v.holdout.categories.length))
-      set("review-loop", { attention: "On, but no source declares checks, journeys or holdout tests to run" });
+    if (loop && (loop.enabled || !loop.post_to_pr || !loop.draft || (loop.max_rounds ?? DEFAULT_MAX_ROUNDS) !== DEFAULT_MAX_ROUNDS || reviewChanged(loop.review))) set("review-loop", { changed: true });
+    if (loop?.enabled && !loop.review?.enabled && sources.length && !sources.some((v) => v.checks.length || v.journeys || v.holdout.categories.length))
+      set("review-loop", { attention: "On, but no agent reviews and no source declares checks, journeys or holdout tests to run" });
     if (sources.some((v) => !v.holdout.enabled)) set("holdout", { changed: true });
     const empty = sources.filter((v) => v.holdout.enabled && v.holdout.categories.length === 0).map((v) => v.source);
     if (empty.length) set("holdout", { attention: `On with no tests under holdout/ for ${empty.join(", ")}` });

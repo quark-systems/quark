@@ -45,12 +45,12 @@ use quark_dispatch::{
 };
 use quark_supervisor::{SpawnRequest, Supervisor};
 use quark_systems::{
-    AgentConfig, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus, TaskKind,
-    TaskState,
+    AgentConfig, DispatchCandidate, DispatchChoice, DispatchRule, DispatchStatus, TaskState,
 };
 
 use super::{
-    EngineError, EngineResolution, EngineTask, NewTask, StartOutcome, TaskStart, WorkspaceRef,
+    EngineError, EngineResolution, EngineTask, NewTask, ReviewRequest, ReviewStage, ReviewerChoice,
+    StartOutcome, TaskStart, WorkspaceRef,
 };
 
 /// Where a Project workspace keeps its source repos' primary checkouts.
@@ -352,6 +352,141 @@ impl NativeDispatch {
         )))
     }
 
+    /// Start a reviewer of `author`'s pull request: a review task in a
+    /// worktree of the author's repo at the pull request's branch. When the
+    /// first agent has no account to run under, the next one is tried.
+    pub async fn start_review(
+        &self,
+        ws: &WorkspaceRef,
+        author: &TaskId,
+        review: &ReviewRequest,
+    ) -> Result<String, EngineError> {
+        let p = self.roots.remember(ws);
+        let (_, worker) = self
+            .supervisor
+            .task(&p, author)
+            .ok_or_else(|| EngineError::TaskNotFound(author.to_string()))?;
+        let mut agents = match &review.reviewer {
+            ReviewerChoice::Agent(a) => vec![profile_of(a)],
+            ReviewerChoice::Any { cross_model } => {
+                let g = worker.current.as_ref();
+                let a = &worker.assignment;
+                let by = Profile {
+                    harness: g.map_or(&a.harness, |g| &g.harness).clone(),
+                    model: g.map_or(&a.model, |g| &g.model).clone(),
+                    ..Profile::default()
+                };
+                let config = self.roots.config(&p).await.unwrap_or_default();
+                reviewers(&config, &by, *cross_model)
+            }
+        }
+        .into_iter();
+        let prefix = format!("{}{author}.", TaskId::REVIEW);
+        let pending = self.dispatcher.pending().await.map_err(engine_error)?;
+        let mut n = 0;
+        let earlier = (self.supervisor.fleet().all().into_iter())
+            .map(|w| (w.project, w.task))
+            .chain(pending.into_iter().map(|x| (x.project, x.task)))
+            .filter(|(q, _)| q == &p);
+        for (_, t) in earlier {
+            if let Some(k) = t.as_str().strip_prefix(&prefix) {
+                n = n.max(k.parse::<usize>().unwrap_or(0));
+                self.end_review(ws, &t).await?;
+            }
+        }
+        let first = agents.next();
+        let mut submitted = None;
+        // An id whose task was withdrawn is in neither list above.
+        for k in n + 1..=n + MAX_SUFFIX {
+            let t = TaskId::new(format!("{prefix}{k}"));
+            let request = Request {
+                title: review.title.clone(),
+                brief: review.brief.clone(),
+                repo: worker.assignment.repo.clone(),
+                branch: format!("quark/{t}"),
+                base: Some(review.branch.clone()),
+                isolation: IsolationMode::Native,
+                policy: Default::default(),
+                env: BTreeMap::new(),
+                profile: first.clone(),
+            };
+            match self.dispatcher.submit(p.clone(), t.clone(), request).await {
+                Ok(stage) => {
+                    submitted = Some((t, stage));
+                    break;
+                }
+                Err(CoreError::Invalid(m)) if m.contains("already dispatched") => continue,
+                Err(e) => return Err(engine_error(e)),
+            }
+        }
+        let Some((t, mut stage)) = submitted else {
+            return Err(EngineError::Invalid(format!(
+                "no free review id for {author}"
+            )));
+        };
+        while let Stage::Escalated { reason } = &stage {
+            let Some(next) = agents.next() else {
+                let reason = format!("no agent could review: {reason}");
+                self.end_review(ws, &t).await?;
+                return Err(EngineError::Command(reason));
+            };
+            stage = (self.dispatcher.choose(&p, &t, next).await).map_err(engine_error)?;
+        }
+        match self.settle(&p, &t, stage).await {
+            Ok(_) => Ok(t.to_string()),
+            Err(e) => {
+                let _ = self.end_review(ws, &t).await;
+                Err(e)
+            }
+        }
+    }
+
+    /// Where a review the supervisor does not have stands.
+    pub async fn review_waits(
+        &self,
+        p: &ProjectId,
+        t: &TaskId,
+    ) -> Result<ReviewStage, EngineError> {
+        let pending = self.dispatcher.pending().await.map_err(engine_error)?;
+        if pending.iter().any(|x| &x.project == p && &x.task == t) {
+            return Ok(ReviewStage::Running {
+                harness: None,
+                model: None,
+            });
+        }
+        Ok(ReviewStage::Failed(self.spawner.failure(p, t).map_or_else(
+            || "the reviewer is gone".into(),
+            |e| format!("the reviewer did not start: {e}"),
+        )))
+    }
+
+    /// Stop a review task wherever it is, and give its worktree back.
+    pub async fn end_review(&self, ws: &WorkspaceRef, t: &TaskId) -> Result<(), EngineError> {
+        let p = self.roots.remember(ws);
+        if !t.is_review() {
+            return Err(EngineError::Invalid(format!("{t} is not a review")));
+        }
+        match self.dispatcher.withdraw(&p, t).await {
+            // It is with the supervisor, or gone.
+            Ok(()) | Err(CoreError::NotFound(_)) | Err(CoreError::Invalid(_)) => {}
+            Err(e) => return Err(engine_error(e)),
+        }
+        let Some((record, worker)) = self.supervisor.task(&p, t) else {
+            return Ok(());
+        };
+        if !record.state.is_finished() {
+            self.supervisor.cancel(&p, t).await.map_err(engine_error)?;
+        }
+        if !worker.is_released() {
+            // Its changes are nobody's: a reviewer delivers findings.
+            self.supervisor
+                .discard_teardown(&p, t)
+                .await
+                .map_err(engine_error)?;
+        }
+        Ok(())
+    }
+
     /// The coordinator's agent for a task whose dispatch escalated.
     pub async fn choose(
         &self,
@@ -514,6 +649,38 @@ impl NativeDispatch {
     }
 }
 
+/// The Project's agents in the order they are asked to review `by`'s work.
+/// First the ones dispatch would have picked instead of `by` (the same
+/// rule's), then the default's, then every other rule's. With `cross_model`
+/// another harness comes before another model of `by`'s own, and `by`
+/// itself is last.
+fn reviewers(config: &DispatchConfig, by: &Profile, cross_model: bool) -> Vec<Profile> {
+    let harness = |p: &Profile| super::engine_harness(&p.harness).to_string();
+    let own = harness(by);
+    let same = |p: &Profile| harness(p) == own && p.model == by.model;
+    let (peers, others): (Vec<_>, Vec<_>) = config
+        .rules
+        .iter()
+        .partition(|r| r.profiles.iter().any(same));
+    let mut out: Vec<Profile> = Vec::new();
+    let all = peers
+        .iter()
+        .flat_map(|r| &r.profiles)
+        .chain(&config.default)
+        .chain(others.iter().flat_map(|r| &r.profiles))
+        .chain(std::iter::once(by));
+    for p in all {
+        let seen = |q: &Profile| q.harness == p.harness && q.model == p.model && q.pool == p.pool;
+        if !out.iter().any(seen) {
+            out.push(p.clone());
+        }
+    }
+    if cross_model {
+        out.sort_by_key(|p| (harness(p) == own, same(p)));
+    }
+    out
+}
+
 fn started(t: &TaskId, outcome: StartOutcome) -> TaskStart {
     TaskStart {
         task_id: t.to_string(),
@@ -553,7 +720,7 @@ fn queued_task(p: &Pending) -> EngineTask {
     EngineTask {
         id: p.task.to_string(),
         title: p.request.title.clone(),
-        kind: Some(TaskKind::Ship),
+        kind: Some(super::native::kind_of(&p.task)),
         state: TaskState::Queued,
         state_note: Some(note(p)),
         state_source: Some(super::native::SOURCE.to_string()),
@@ -1044,5 +1211,30 @@ mod tests {
         }
         assert!(source_repo(root, Some("nope")).is_err());
         assert!(source_repo(root, Some("../app")).is_err());
+    }
+
+    #[test]
+    fn another_harness_reviews_first_and_the_author_last() {
+        let config = DispatchConfig::parse(
+            r#"{"rules":[
+                {"when":"small","use":{"harness":"pi"}},
+                {"when":"big","use":[{"harness":"claude","model":"opus"},{"harness":"codex"}]}],
+              "default":[{"harness":"claude","model":"sonnet"},{"harness":"codex"}]}"#,
+        )
+        .unwrap();
+        let by = Profile {
+            harness: "claude-code".into(),
+            model: Some("opus".into()),
+            ..Profile::default()
+        };
+        let order = |cross| -> Vec<String> {
+            let all = reviewers(&config, &by, cross);
+            all.iter().map(Profile::label).collect()
+        };
+        assert_eq!(
+            order(true)[..3],
+            ["codex:-", "pi:-", "claude:sonnet"].map(String::from)
+        );
+        assert_eq!(order(false)[0], "claude:opus");
     }
 }

@@ -4,11 +4,11 @@
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
-use crate::GateState;
+use crate::{AgentConfig, GateState};
 
 /// How the review loop runs. Kept in the Project repo's `project.yaml` under
 /// `verification.loop`; a source's own `verification.loop` overrides it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct ReviewLoopSettings {
     /// Off until someone turns it on: each round costs machine time.
     pub enabled: bool,
@@ -16,6 +16,79 @@ pub struct ReviewLoopSettings {
     pub post_to_pr: bool,
     /// Keep a pull request a draft until a round passes.
     pub draft: bool,
+    /// Failed rounds in a row before a person decides, instead of the worker
+    /// getting the findings again; at least 1. With 1, every failed round is
+    /// theirs to decide.
+    #[serde(default = "default_max_rounds")]
+    #[schema(minimum = 1)]
+    pub max_rounds: u32,
+    /// The step where another agent reads the change.
+    #[serde(default)]
+    pub review: ReviewSettings,
+}
+
+pub fn default_max_rounds() -> u32 {
+    3
+}
+
+/// How a round's review runs: `verification.loop.review` in `project.yaml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct ReviewSettings {
+    pub enabled: bool,
+    /// The agent that reviews; one of the Project's own when absent.
+    pub reviewer: Option<AgentConfig>,
+    /// Without a `reviewer`, prefer another agent than the one that wrote
+    /// the change, then another model.
+    pub cross_model: bool,
+    /// The findings that fail a round. The others are only posted.
+    pub block_on: Vec<FindingSeverity>,
+    /// A file in the Project repo with what reviewers must look for here.
+    pub rules: Option<String>,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            reviewer: None,
+            cross_model: true,
+            block_on: vec![FindingSeverity::Blocking],
+            rules: None,
+        }
+    }
+}
+
+/// How much a finding matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingSeverity {
+    /// Must be fixed before the change merges.
+    Blocking,
+    Suggestion,
+}
+
+/// One thing a reviewer found.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct ReviewFinding {
+    pub severity: FindingSeverity,
+    /// `null` for the change as a whole.
+    pub path: Option<String>,
+    pub line: Option<u32>,
+    pub message: String,
+}
+
+/// A round's review by another agent.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct RoundReview {
+    /// The reviewer's task, whose worker can be opened.
+    pub task_id: Option<String>,
+    pub harness: Option<String>,
+    pub model: Option<String>,
+    pub summary: Option<String>,
+    pub findings: Vec<ReviewFinding>,
+    /// The review on the pull request.
+    pub url: Option<String>,
 }
 
 impl Default for ReviewLoopSettings {
@@ -24,6 +97,8 @@ impl Default for ReviewLoopSettings {
             enabled: false,
             post_to_pr: true,
             draft: true,
+            max_rounds: default_max_rounds(),
+            review: ReviewSettings::default(),
         }
     }
 }
@@ -58,6 +133,8 @@ pub enum RoundStageKind {
     Checks,
     Journeys,
     Holdout,
+    /// Another agent read the change.
+    Review,
 }
 
 /// One step's result.
@@ -83,10 +160,24 @@ pub struct ReviewRound {
     pub carried: bool,
     pub state: RoundState,
     pub stages: Vec<RoundStage>,
+    /// Its review, from the moment the reviewer starts.
+    pub review: Option<RoundReview>,
     /// The report on the pull request.
     pub report_url: Option<String>,
     /// Why it could not run.
     pub error: Option<String>,
     pub started_at: String,
     pub completed_at: Option<String>,
+    /// Who accepted the change although this round failed; the loop then
+    /// holds it back no more.
+    #[serde(default)]
+    pub accepted_by: Option<String>,
+}
+
+impl ReviewRound {
+    /// Whether the change may go on: the round passed, or a person accepted
+    /// it as it is.
+    pub fn cleared(&self) -> bool {
+        self.state == RoundState::Passed || self.accepted_by.is_some()
+    }
 }

@@ -89,7 +89,7 @@ export function mergeBlocker(pr: PullRequest, below?: PullRequest | null, closed
   if (pr.checks_state === "failing") return { reason: "Checks are failing.", hard: true };
   if (pr.checks_state === "pending") return { reason: "Checks are still running.", hard: true };
   if (pr.review_decision === "changes_requested") return { reason: "A reviewer requested changes.", hard: false };
-  if (round && !(round.state === "passed" && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
+  if (round && !((round.state === "passed" || round.accepted_by) && round.head_sha === pr.head_sha)) return { reason: roundReason(round, pr), hard: false };
   if (pr.state === "draft") return { reason: "This PR is still a draft.", hard: false };
   return null;
 }
@@ -146,7 +146,7 @@ export const prTitle = (pr: PullRequest) => pr.title ?? `${pr.repo}#${pr.number}
 
 // ---- verification evidence (ADR-15) ----
 
-export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests" };
+export const GATE_LABEL: Record<string, string> = { checks: "Repository checks", journeys: "Playwright journeys", holdout: "Holdout tests", review: "Review" };
 
 /** Colors an evidence state (run, gate or case); unknown states read as in progress. */
 export function evidenceOutcome(state: string): { cls: string; glyph: string; label: string } {

@@ -47,6 +47,7 @@ mod project_secrets;
 pub(crate) mod project_splits;
 pub(crate) mod project_transfers;
 mod pull_requests;
+mod review_escalations;
 mod review_rounds;
 mod screen_prompts;
 mod side_chats;
@@ -73,6 +74,7 @@ pub use pull_requests::{
     artifact_id, artifact_path, BaseClosed, CoordinatorMerge, PrOwner, PrSyncTarget, Retarget,
     StrandedMerge,
 };
+pub use review_escalations::{escalated_pull_request, Dispute, DISPUTED};
 pub use screen_prompts::{coordinator_prompt_key, CoordinatorPrompt};
 pub use side_chats::{
     one_line as side_chat_one_line, BriefBody, MessageExtra, SideChatSession, COMMENT_ANCHOR,
